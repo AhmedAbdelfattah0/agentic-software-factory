@@ -389,20 +389,41 @@ const fakeDeps = (decide) => ({ startLauncher: fakeLauncher(decide), isAlive: ()
 const commitOk = (w) => ({ outcome: 'adopted', facts: { commit: w.commit, tree: 't', parent: w.base, candidate: w.X } });
 const fileCount = (d) => readdirSync(d).length;
 
-test('M1: 10,000 consecutive waits keep ONE record: the journal size and the run-dir file count stay constant', { skip: SKIP, timeout: 1800000 }, async (t) => {
+test('M1: consecutive waits keep ONE record: the run-dir file count and the journal size do not grow (wait 20 vs wait 150)', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);
   const over = fakeDeps((s) => (s.op === 'commit' ? commitOk(w) : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' }));
-  for (let i = 0; i < 4; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
-  const size0 = statSync(journalFile(w.dir)).size, files0 = fileCount(join(w.dir, 'runs', 'T1'));
-  for (let i = 0; i < 10000; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
-  const J = journal(w.dir);
-  const push = Object.values(J.ops).filter((o) => o.op === 'push');
-  assert.equal(push.length, 1, 'one push op');
-  assert.ok(push[0].wait.count >= 10000, `wait count ${push[0].wait.count}`);
-  assert.deepEqual(J.blocked, {});
-  assert.equal(fileCount(join(w.dir, 'runs', 'T1')), files0, 'no run-dir file per wait');
-  const grew = statSync(journalFile(w.dir)).size - size0;
-  assert.ok(grew <= 8, `the journal grew ${grew} bytes over 10,000 waits (only the wait-count digits may grow)`);
+  const pushOp = () => Object.values(journal(w.dir)?.ops ?? {}).filter((o) => o.op === 'push');
+  while ((pushOp()[0]?.wait?.count ?? 0) < 20) await tick(opts(w.dir), worldDeps(w.dir, over));
+  const size20 = statSync(journalFile(w.dir)).size, files20 = fileCount(join(w.dir, 'runs', 'T1'));
+  while (pushOp()[0].wait.count < 150) await tick(opts(w.dir), worldDeps(w.dir, over));
+  const push = pushOp();
+  assert.equal(push.length, 1, 'one push op for all 150 waits');
+  assert.deepEqual(journal(w.dir).blocked, {});
+  assert.equal(fileCount(join(w.dir, 'runs', 'T1')), files20, 'no run-dir file per wait');
+  const grew = statSync(journalFile(w.dir)).size - size20;
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes from wait 20 to wait 150 (only the wait-count digits may grow)`);
+});
+
+test('D11 unit: the wait path has no count or duration branch: a record of 1,000,000 waits since 400 days ago still waits, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const w = pubWorld(t);
+  const over = fakeDeps((s) => (s.op === 'commit' ? commitOk(w) : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' }));
+  const pushOp = () => Object.values(journal(w.dir)?.ops ?? {}).find((o) => o.op === 'push');
+  while (!pushOp()?.wait) await tick(opts(w.dir), worldDeps(w.dir, over));
+  await waitLive(w.dir);
+  const J = journal(w.dir), o = J.ops[pushOp().op_id];
+  const since = new Date(Date.now() - 400 * 86400000).toISOString();
+  Object.assign(o.wait, { count: 1000000, since });
+  writeFileSync(journalFile(w.dir), JSON.stringify(J));
+  const r = await tick(opts(w.dir), worldDeps(w.dir, over));
+  assert.deepEqual(r.out.blocked, {}, 'neither the count nor the duration Blocks');
+  assert.ok(r.out.tickets.T1.publishing, 'the next tick re-runs the wait');
+  assert.equal(r.out.tickets.T1.waits.count, 1000001, 'the injected run settled as one more wait');
+  assert.equal(r.out.tickets.T1.waits.since, since);
+  await tick(opts(w.dir), worldDeps(w.dir, over));
+  const after = pushOp();
+  assert.equal(after.wait.count, 1000002, 'the same op, one more wait');
+  assert.equal(after.wait.since, since, 'since is kept');
+  assert.deepEqual(journal(w.dir).blocked, {});
 });
 
 test('m2: nothing_ran counts only CONSECUTIVE launch failures: 1,000 waits with 4 scattered no-result children never Block; 4 in a row do', { skip: SKIP, timeout: 900000 }, async (t) => {
