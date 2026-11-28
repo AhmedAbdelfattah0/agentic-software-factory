@@ -413,8 +413,11 @@ on an empty directory; CI on a fresh clone is the arbiter. Every RED input the e
 be part of the Git-defined candidate (on the base, or tracked or untracked-not-ignored in the candidate); a file that exists
 only in the work tree (ignored) makes the renewal refuse `red_input_not_in_candidate`. Every overlay path has one canonical
 spelling (NFC, no `./`; absolute, escaping or NUL paths refuse `red_input_path_invalid`) and every input is read by one
-reader: a path Git lists as deleted is absent (never read from disk), and no component may be a symbolic link
-(`red_input_symlink`, fail closed). The
+reader whose membership is candidate-id's own (`candidate-id.mjs --entries`, additive: the listed entries the identity
+hashes, so deletions, ignored files and the pinned exclusions are decided there): an unlisted path is refused
+(`red_input_not_in_candidate`), a listed symlink or a symlinked component refuses `red_input_symlink`, and the bytes are
+verified against the listed size and sha256 (`red_input_changed`); ship-ready revalidates the recorded overlay through the
+same reader. The
 export fails closed (`red_base_unsupported`) on a `.git` path in any case, a case-fold collision or an entry below a
 symlink, and verifies each file's bytes and exec bit. Fidelity limits: LFS files are their pointer blobs as stored; `eol`,
 `ident` and `working-tree-encoding` are not applied; gitlinks are empty directories; overlaid files are written without

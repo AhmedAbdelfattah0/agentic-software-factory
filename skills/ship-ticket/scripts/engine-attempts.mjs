@@ -87,7 +87,7 @@ export function redChanges(E, ev) {
   // read through the ONE reader that recorded them (engine-succession.mjs candidateReader): an absence holds only while Git
   // lists nothing at the path; a symlink there, or anything outside the Git-defined candidate, differs from the record
   if (ev.base_tree?.overlay?.length) {
-    const R = candidateReader(ctx.repoRoot, ev.base_tree.commit);
+    const R = candidateReader(ctx.repoRoot, ev.base_tree.commit, S.pinned_exclusions ?? []);
     for (const x of ev.base_tree.overlay) if (!changed.includes(x.from) && R.digestOf(x.from) !== x.digest) changed.push(x.from);
   }
   const moved = ev.base_commit !== undefined && ev.base_commit !== E.baseCommit;

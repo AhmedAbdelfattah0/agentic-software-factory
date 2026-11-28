@@ -32,6 +32,7 @@
  */
 import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { reconcileRedRunners } from './gate.mjs';
 import { tmpdir, devNull } from 'node:os';
 import { join, posix } from 'node:path';
@@ -149,37 +150,59 @@ export function canonPath(p, { dir = false } = {}) {
   return !c || c === '.' || posix.isAbsolute(c) || c === '..' || c.startsWith('../') ? null : c;
 }
 
+const CANDIDATE_CLI = fileURLToPath(new URL('./candidate-id.mjs', import.meta.url));
+const sha256hex = (b) => createHash('sha256').update(b).digest('hex');
+
 /**
- * THE one reader of candidate bytes for RED (the only way an overlay input is read, recorded or digested): `read(rel)` takes
- * the canonical spelling of `rel`; the path must be in the candidate as Git defines it (tracked and not deleted against the
- * base `commit`, or untracked-not-ignored: the sets candidate-id hashes), else it is ABSENT (never read from disk, whatever is
- * there); every component below the repository root is lstat'ed (no symlink, final or intermediate: red_input_symlink) and
- * the final one must be a regular file. -> { path, bytes } | { path, absent: true } | { path, code }. `digestOf(rel)`:
- * 'missing' for absent, the bytes' digest, or `refused:<code>` (so a symlink appearing at a recorded path invalidates).
+ * THE one reader of candidate bytes for RED (the only way an overlay input is read, recorded or digested). Membership is
+ * candidate-id's OWN decision, never re-implemented here: its additive `--entries` listing (candidate-id.mjs) names every
+ * entry the candidate identity hashes, with kind, size and sha256 (deletions, ignored files and the pinned exclusions are
+ * decided by candidate-id's code). `read(rel)` takes the canonical spelling: a listed file is read after an lstat walk of
+ * every component (no symlink, final or intermediate: red_input_symlink) and VERIFIED against the listed size and sha256
+ * (a change between listing and read refuses: red_input_changed); kind symlink -> red_input_symlink; kind deleted -> absent;
+ * not listed -> the base version when the base has it (unchanged), else unlisted (red_input_not_in_candidate).
+ * -> { path, bytes } | { path, absent } | { path, base } | { path, unlisted } | { path, code }. `digestOf(rel)` gives the
+ * comparable record: 'sha256:<listed>', 'missing' (deleted), 'base' (unchanged), or `refused:<code>`.
  */
-export function candidateReader(root, commit) {
-  const list = (args) => { const r = git(root, [...ISOLATED, ...args], { maxBuffer: 256 * 1024 * 1024 }); if (r.status !== 0) throw coded('red_base_unavailable', `git ${args.join(' ')}: ${r.stderr.trim()}`); return r.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')); };
-  const tracked = new Set(list(['ls-files', '-z']));
-  const deleted = new Set(list(['diff', '--no-renames', '--name-only', '--diff-filter=D', '-z', commit]));
-  const untracked = new Set(list(['ls-files', '-o', '--exclude-standard', '-z']));
-  const inCandidate = (c) => (tracked.has(c) && !deleted.has(c)) || untracked.has(c);
+export function candidateReader(root, commit, exclusions = []) {
+  const r = underHardenedGit(() => spawnSync(process.execPath, [CANDIDATE_CLI, '--repo', root, '--base', commit, ...[...new Set(exclusions)].flatMap(e => ['--exclude', e]), '--entries'],
+    { encoding: 'utf8', timeout: 120000, maxBuffer: 256 * 1024 * 1024 }));
+  let list;
+  try { list = r.status === 0 ? JSON.parse(r.stdout).entries : null; } catch { list = null; }
+  if (!Array.isArray(list)) throw coded('candidate_unavailable', `candidate-id --entries: ${String(r.stderr || r.error?.message || 'no listing').trim()}`);
+  const listed = new Map(list.map(e => [canonPath(e.path) ?? e.path, e]));
   const read = (rel) => {
     const c = canonPath(rel);
     if (c === null) return { path: String(rel), code: 'red_input_path_invalid' };
-    if (!inCandidate(c)) return { path: c, absent: true };
-    let at = root, st = null;
+    const e = listed.get(c);
+    if (!e) return inBase(root, commit, c) ? { path: c, base: true } : { path: c, unlisted: true };
+    if (e.kind === 'deleted') return { path: c, absent: true };
+    if (e.kind === 'symlink') return { path: c, code: 'red_input_symlink' };
+    if (e.kind !== 'file') return { path: c, code: 'red_input_not_regular' };
+    let at = root;
     for (const seg of c.split('/')) {
       at = join(at, seg);
-      try { st = lstatSync(at); } catch { return { path: c, absent: true }; }
+      let st;
+      try { st = lstatSync(at); } catch { return { path: c, code: 'red_input_changed' }; }
       if (st.isSymbolicLink()) return { path: c, code: 'red_input_symlink' };
     }
-    if (!st.isFile()) return { path: c, code: 'red_input_not_regular' };
-    return { path: c, bytes: readFileSync(at) };
+    let bytes;
+    try { bytes = readFileSync(at); } catch { return { path: c, code: 'red_input_changed' }; }
+    if (bytes.length !== e.size || sha256hex(bytes) !== e.sha256) return { path: c, code: 'red_input_changed' };
+    return { path: c, bytes };
   };
-  const digestOf = (rel) => { const r = read(rel); return r.bytes ? digest(r.bytes) : r.absent ? 'missing' : `refused:${r.code}`; };
-  /** Something is on disk at `c` (lstat) that the Git-defined candidate does not contain (ignored): never read, only named. */
-  const stray = (c) => { if (inCandidate(c)) return false; try { lstatSync(join(root, c)); return true; } catch { return false; } };
-  return { read, digestOf, inCandidate, stray };
+  const digestOf = (rel) => {
+    const c = canonPath(rel), e = c === null ? null : listed.get(c);
+    if (c === null) return 'refused:red_input_path_invalid';
+    if (!e) return inBase(root, commit, c) ? 'base' : 'missing';
+    return e.kind === 'file' ? `sha256:${e.sha256}` : e.kind === 'deleted' ? 'missing' : `refused:${e.kind}`;
+  };
+  const inCandidate = (c) => listed.has(c) && listed.get(c).kind !== 'deleted';
+  /** The base blob of an unchanged path (Git-defined: the base is the approved tree), raw bytes, or null. */
+  const baseBytes = (c) => { const b = spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'cat-file', 'blob', `${commit}:${c}`], { cwd: root, env: exportEnv(), maxBuffer: 256 * 1024 * 1024 }); return b.status === 0 ? b.stdout : null; };
+  /** Something is on disk at `c` (lstat) that the candidate identity does not contain (ignored, excluded): never read, only named. */
+  const stray = (c) => { if (listed.has(c) || inBase(root, commit, c)) return false; try { lstatSync(join(root, c)); return true; } catch { return false; } };
+  return { read, digestOf, inCandidate, stray, baseBytes };
 }
 
 export function redOverlay(root, S, node, specs, commit, changedPaths) {
@@ -188,9 +211,9 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   // (membership, implementation overlap, symlink check, copy, absence record, messages) reads only those.
   let invalid = null;
   const canon = (p) => { const c = canonPath(p); if (c === null) invalid ??= String(p); return c; };
-  const R = candidateReader(root, commit);
+  const R = candidateReader(root, commit, S.pinned_exclusions ?? []);
   const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
-  const own = n.writes ?? [], impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []);
+  const own = (n.writes ?? []).map(w => canonPath(w) ?? w), impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []).map(w => canonPath(w) ?? w);
   const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];
   const add = (path, from) => { if (path === null || from === null || overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
@@ -200,8 +223,9 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
     const file = queue.shift();
     if (!SCANNED.test(file)) continue;
     const got = R.read(file);
-    if (!got.bytes) continue; // refused or absent: decided below for every overlay entry
-    const text = got.bytes.toString('utf8');
+    const bytes = got.bytes ?? (got.base ? R.baseBytes(got.path) : null);
+    if (!bytes) continue; // refused, absent or unlisted: decided below for every overlay entry
+    const text = bytes.toString('utf8');
     for (const m of text.matchAll(IMPORT_RE)) {
       const spec = m[1];
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue; // packages: the declared environment only (never the checkout's)
@@ -242,13 +266,19 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   for (const [path, from] of overlay) {
     const r = R.read(from);
     if (r.code === 'red_input_symlink') return no('red_input_symlink', [`${r.path} is (or lies below) a symbolic link: a RED input is copied by its own bytes, never through a link (unsupported, fail closed)`]);
+    if (r.code === 'red_input_changed') return no('red_input_changed', [`${r.path} changed between the candidate listing and the read (size or sha256 differ): refused`]);
     if (r.code) return no(r.code, [`${r.path} is not a regular repository file: refused`]);
-    if (r.absent) {
-      if (inBase(root, commit, r.path)) { absent.push(r.path); continue; } // deleted by the candidate: deleted in the export too (applied, and bound)
-      return no('red_input_not_in_candidate', [`${r.path} exists only in the work tree (ignored or not part of the candidate): `
-        + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
+    if (r.absent) { absent.push(r.path); continue; } // deleted by the candidate: deleted in the export too (applied, and bound)
+    if (r.code === undefined && r.base) { // unchanged against the base: the export already holds those bytes
+      if (path === from) continue;
+      const bytes = R.baseBytes(r.path);
+      if (!bytes) return no('red_input_changed', [`${r.path}: the base blob cannot be read`]);
+      entries.push({ path, from, bytes, digest: 'base' });
+      continue;
     }
-    entries.push({ path, from, bytes: r.bytes, digest: digest(r.bytes) });
+    if (r.unlisted) return no('red_input_not_in_candidate', [`${r.path} exists only in the work tree (ignored, excluded or not part of the candidate): `
+      + 'a RED input must be part of the candidate identity (tracked or untracked-not-ignored, not pinned-excluded); add it to the candidate']);
+    entries.push({ path, from, bytes: r.bytes, digest: `sha256:${sha256hex(r.bytes)}` });
   }
   return { ok: true, overlay: entries.sort((a, b) => (a.path < b.path ? -1 : 1)), absent: [...new Set(absent)].sort() };
 }
@@ -563,8 +593,8 @@ function redInvalid(X, N, d, t) {
   if (!ev) return null;
   if (t.kind === 'base') return { changed: [], moved: true };
   if (!ev.base_commit) return { changed: [], moved: true };
-  const impl = transitiveDependents(N, d).flatMap(k => N.nodes[k].writes ?? []);
-  const own = N.nodes[d].writes ?? []; // unfiltered: the implementation exclusion is per changed path (below), as in redOverlay
+  const impl = transitiveDependents(N, d).flatMap(k => N.nodes[k].writes ?? []).map(w => canonPath(w) ?? w);
+  const own = (N.nodes[d].writes ?? []).map(w => canonPath(w) ?? w); // unfiltered: the implementation exclusion is per changed path (below), as in redOverlay
   const touched = t.candidate_delta.map(x => x.path).filter(p => own.some(w => overlap(p, w)) && !impl.some(i => overlap(p, i)));
   const what = redChanges(X, ev);
   if (!what && !touched.length) return null;
@@ -774,7 +804,7 @@ export function successionShipRefusal(E) {
   if (!successionOn(S)) return null;
   const base = S.base.merge_base;
   const stale = Object.entries(S.nodes).filter(([, n]) => (n.redSpecs ?? []).length && n.state !== 'cancelled')
-    .filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base).map(([d]) => d);
+    .filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base || (S.gates.red[d].base_tree && redChanges(E, S.gates.red[d]))).map(([d]) => d); // the recorded overlay revalidated through the one reader
   if (stale.length) return no('red_renewal_pending', [`RED of ${stale.join(', ')} is not recorded on the current base ${base} (gate red renews it on the approved base)`]);
   const gen = (S.succession?.generations ?? []).findLast(x => x.review_required);
   if (!gen) return null;
