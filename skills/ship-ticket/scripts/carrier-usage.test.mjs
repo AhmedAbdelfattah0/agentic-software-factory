@@ -392,7 +392,7 @@ process.stdin.resume(); process.stdin.on('end', () => { appendFileSync('.specs/o
   assert.equal(result.succeeded, false);
 });
 
-test('integration (D10): a worker 3x past its duration estimate is never killed; after it exits its process tree is reaped', async (t) => {
+test('integration (D10): a worker 3x past its duration estimate is never killed; after it exits its process tree is reaped', { skip: process.platform === 'win32' && 'win32: a tree is reaped only while its leader lives (taskkill /T); after the leader exits it is not observable (known limit N7)' }, async (t) => {
   const fx = fixture(t);
   const pidFile = join(fx.root, 'grandchild.pid');
   const env = fakeCli(t, fx, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs';

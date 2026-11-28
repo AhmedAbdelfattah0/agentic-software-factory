@@ -193,7 +193,9 @@ export function attemptsVerdict(S, { isAlive = groupAlive, info = processInfo } 
   let live = false, unknown = false;
   for (const a of S.attempts) {
     if (!isObj(a)) { unknown = true; continue; }
-    if (!LIVE.includes(a.status) && a.quiesced === true) continue;
+    // D10: an attempt that completed with a valid result and left a `leftover_process` note is settled for capacity (real
+    // host pressure is still measured by the admission snapshot); it never holds a claim forever.
+    if (!LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined)) continue;
     if (a.status === 'intent' && a.pid == null && a.pgid == null) continue;
     const id = groupIdentity({ pgid: a.pgid, leader_start: a.leader_start }, isAlive, info);
     if (id === 'verified') live = true; else if (id === 'unknown') unknown = true;

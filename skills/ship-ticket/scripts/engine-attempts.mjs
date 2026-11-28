@@ -202,8 +202,18 @@ const unquiet = (S, a, item) => {
   pushJudgment(S, 'quiescence_unknown', a.node, `cannot prove process group ${a.pgid ?? a.pid} has exited; nothing recorded`);
 };
 
-/** D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result (record()'s own success predicate). */
-const completedValid = (a, env) => Boolean(env) && env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, io.readIfExists(env.stdout_file));
+/**
+ * D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result: record()'s own success predicate (exit 0, no
+ * spawn error, a provider result) AND its ownership check (a snapshot is available and every change is inside its write set
+ * or a verified RUN-STATE append). Read-only (no event). Anything else keeps the strict quiescence_unknown path.
+ */
+function completedValid(E, a, env) {
+  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  const now = io.snapshot(E.ctx.repoRoot);
+  if (!now || !a.pre_snapshot) return false;
+  const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
+  return changed.every(p => under(p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+}
 
 /**
  * Settle an attempt with no in-process owner, or one whose launcher just exited. Envelope present
@@ -232,7 +242,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     env ??= io.readJson(a.envelope_file);
     if (!env && alive === true) return 'live';
   }
-  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, completedValid(a, env)))) return unquiet(S, a, item);
+  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
   // Released and ran, but left no envelope (a crash): its usage is unknown, never zero, so the
   // budget is flagged unenforceable instead of admitting a redispatch against an under-count.
@@ -270,7 +280,8 @@ async function settleRunner(E, a) {
 export function clearSpent(S) {
   const spent = (j) => {
     const mine = S.attempts.filter(a => a.node === j.node);
-    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && a.quiesced === true);
+    // D10: an attempt that left with a leftover_process note (completed, valid) is not a live hazard either
+    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined));
   };
   const cleared = S.judgments.filter(spent).map(j => ({ code: j.code, node: j.node }));
   S.judgments = S.judgments.filter(j => !spent(j));

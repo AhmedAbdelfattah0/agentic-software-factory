@@ -164,7 +164,7 @@ stops shell interpolation of file names; it does not make a declaration trusted.
 - Not scanned: a secret that was staged and then cleaned from the working copy, and intermediate commits between
   base and HEAD (declare a history-mode scanner such as `gitleaks git <base>..HEAD` as its own check if wanted).
 - A descendant that leaves the process group (`setsid`, daemonizing) is not reaped after the check exits (Windows:
-  `taskkill /T`, with a direct-child fallback reported as a degraded kill).
+  no tree is reaped after the check exits).
 - A changed file inside a directory argument (for example `semgrep --config rules/`) is not seen by `checker_modified`: name the files.
 - A bare command name is not looked up on PATH for `checker_modified`; only paths on disk are compared.
 - The `t0_check` evidence row is written by `run-log.mjs`, whose repository resolution trims pathnames (a checkout whose
@@ -195,8 +195,8 @@ node scripts/fast-checks.mjs run --repo <repo> --base <base sha> [--ticket <key>
   declaration, a bad `--base`, or a file set git cannot list. Execution duration is passive telemetry (D10): a
   check's `timeout_ms` is its recorded estimate (`estimated_ms`, beside the measured `duration_ms`); no check is
   killed or failed for running long (`timed_out` stays `false`), and a hung check keeps the run waiting. Each check
-  runs in its own process group, reaped after it exits (on Windows `taskkill /T`; whether the tree is gone
-  afterwards is not observable there). Windows `.cmd` shims need their real executable; a very large file list can
+  runs in its own process group, reaped after it exits (POSIX; on Windows the tree is not reaped once the check has
+  exited, a known limit). Windows `.cmd` shims need their real executable; a very large file list can
   exceed the OS argument limit and fails closed.
 - A file-scoped check with no changed files is reported `skipped`, not `pass`; `verify` refuses a `skipped` check
   when files changed (`fast_check_skipped`).

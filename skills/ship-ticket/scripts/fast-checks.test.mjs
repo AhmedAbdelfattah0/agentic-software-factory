@@ -311,7 +311,7 @@ test('D10: a check 4x past its timeout_ms estimate is not killed: it completes, 
   assert.ok(c.duration_ms >= 1600, `the measured duration is recorded (${c.duration_ms} ms) and exceeds the estimate`);
 });
 
-test('Codex 3 (D10): after the check exits, the whole process tree is reaped: a descendant heartbeat STOPS', async (t) => {
+test('Codex 3 (D10): after the check exits, the whole process tree is reaped: a descendant heartbeat STOPS', { skip: process.platform === 'win32' && 'win32: a tree is reaped only while its leader lives (taskkill /T); after the leader exits it is not observable (known limit N7)' }, async (t) => {
   const fx = fixture(t, (d, x) => {
     const spawner = join(x.tools, 'spawner.mjs');
     writeFileSync(spawner, `import { spawn } from 'node:child_process';

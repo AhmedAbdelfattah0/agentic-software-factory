@@ -60,6 +60,36 @@ test('D10 (a) a proof runner 2.5x past its duration estimate is not terminated: 
   assert.ok(S.local_proof.commands.every(c => c.result === 'pass'), JSON.stringify(S.local_proof.commands));
 });
 
+test('D10 (a) a worker that exits 0 but wrote outside its write set is NOT a valid result: with an unprovable group it stays unknown, quiescence_unknown, lock kept', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/outside.txt': 'x' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { drive } = await import('./run-engine.mjs');
+  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  assert.equal(r.outcome, 'judgment', JSON.stringify(r));
+  const s = fx.readState(), a = s.attempts[0];
+  assert.deepEqual([a.status, a.leftover_process], ['unknown', undefined]);
+  assert.equal(s.locks['db:test'], a.attempt_id, 'the lock stays held: no second writer may run beside the unproven group');
+  assert.ok(s.judgments.some(j => j.code === 'quiescence_unknown'), JSON.stringify(s.judgments));
+});
+
+test('D10 compat: a state written before D10 with timed_out attempts, late_envelope and deadline.timed_out still loads, verifies and drives', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'b1' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive', { until: 'a' }));
+  fx.editState((S) => {
+    S.attempts.push({ attempt_id: 'att-old-timeout', kind: 'node', node: 'a', status: 'timed_out', quiesced: true, pid: 999998, pgid: 999998,
+      late_envelope: { file: '/gone', exit_code: 0 },
+      ...(S.durable ? { deadline: { schema: 'ship-ticket-deadline-v0', limit_ms: 1000, clock: 'uv_hrtime+boot_id', boot_id: 'old', start_ns: '1', observed_ns: '1', charged_ms: 1001,
+        unmeasured: [], measurement: 'unqualified', over_while_alive: { charged_ms: 1001 }, timed_out: { charged_ms: 1001, signalled: true } } } : {}) });
+  });
+  ok(fx.cli('status'));
+  const r = fx.cli('drive');
+  ok(r);
+  assert.equal(r.out.nodes.b.state, 'done', r.stdout);
+  assert.equal(fx.readState().attempts.find(a => a.attempt_id === 'att-old-timeout').status, 'timed_out', 'the recorded field is kept as telemetry');
+});
+
 // ---------------------------------------------------------------- (c) validation: timeoutMs is an optional estimate
 
 test('D10 (c) timeoutMs is optional: the carrier and the DAG accept a task, a dispatch and a config without it', (t) => {
@@ -117,12 +147,12 @@ test('D10 (d) every setTimeout site in the sources is a classified infrastructur
 test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no elapsed-time kill, and do carry the telemetry and settle paths', () => {
   const attempts = src('engine-attempts.mjs');
   const run = body(attempts, 'async function runAttempt(');
-  assert.match(run, /await exited;\n\s+await settle\(E, a, \{ wait: 2000, owned: true \}\);/, 'the launcher waits for its attempt to end by itself, then settles');
+  assert.match(run, /await exited;\s+await settle\(E, a, \{ wait: 2000, owned: true \}\);/, 'the launcher waits for its attempt to end by itself, then settles');
   assert.match(run, /armAttempt\(S, a, estimate,/, 'the estimate is recorded');
   assert.doesNotMatch(run, /setTimeout|killGroup|taskkill|timedOut/);
   const settle = body(attempts, 'export async function settle(');
   assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false \} = \{\}\)/, 'settle takes no timeout or deadline flag');
-  assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, completedValid\(a, env\)\)/);
+  assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
 
   const runner = body(src('engine-io.mjs'), 'export function gateRunner(');
