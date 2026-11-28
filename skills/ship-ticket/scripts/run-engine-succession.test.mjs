@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync, mkdtempSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync, mkdtempSync, statSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -822,4 +822,62 @@ test('R2-5 (m11, m14) the raw-blob export fails closed on case-fold collisions, 
   assert.equal(okTree(), 2);
   assert.equal(statSync(join(T, `out${n}`, 'tools', 'run.sh')).mode & 0o111, 0o111, 'the exec bit is applied (and verified)');
   assert.equal(statSync(join(T, `out${n}`, 'docs', 'in.txt')).mode & 0o111, 0);
+});
+
+// ------------------------------------------------------------------ round 3 regressions (owner-authorized: REVIEW-PR4b-OPUS-R2-CONFIRM m15, m16)
+
+const nestedImpl = (t) => run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/helpers/h.mjs': 'export const expected = () => 2;\n', 'spec/gen/g.mjs': 'export const g = 1;\n' },
+  nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+    { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs', 'spec/gen'] }],
+  behaviour: { r: { write: { 'spec/red.test.mjs': HSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+
+test('R3-1 (m15, PROBE-F2) an implementation write nested inside the RED node\'s write scope does not hide its test inputs: a helper correction invalidates RED', { skip: SKIP }, (t) => {
+  const { fx } = nestedImpl(t);
+  shipped(fx);
+  writeFileSync(join(fx.repo, 'spec', 'helpers', 'h.mjs'), 'export const expected = (v) => v;\n');
+  vacuousStaysOut(fx, 'spec/helpers/h.mjs');
+});
+
+test('R3-1b (m15) a correction of only the nested implementation path does not invalidate RED (no invalidation loop)', { skip: SKIP }, (t) => {
+  const { fx } = nestedImpl(t);
+  shipped(fx);
+  writeFileSync(join(fx.repo, 'spec', 'gen', 'g.mjs'), 'export const g = 2;\n');
+  const g = succeed(fx, { kind: 'correction', reason: 'generated code fix', paths: ['spec/gen/g.mjs'] });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, [], 'an implementation path is never a RED test input');
+  ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+});
+
+test('R3-2 (m16, PROBE-H) a candidate-deleted own test input is deleted in the base export too: the renewed RED runs without it, no vacuous RED ships', { skip: SKIP }, (t) => {
+  const FSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport { value } from '../src/impl.mjs';\n"
+    + "test('fails on assertion', () => { assert.equal(value(), existsSync(new URL('./fixtures/x.json', import.meta.url)) ? 2 : value()); });\n";
+  const { fx } = baseResident(t, { 'spec/fixtures/x.json': '{}\n' }, FSPEC);
+  shipped(fx);
+  rmSync(join(fx.repo, 'spec', 'fixtures', 'x.json'));
+  const g = succeed(fx, { kind: 'correction', reason: 'drop fixture', paths: ['spec/fixtures/x.json'] });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, ['r']);
+  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'spec_not_failing'); // without the fixture the spec passes on the base: never RED
+  ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
+  refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
+});
+
+test('R3-2b (m16) the deletion is bound in the RED evidence (a re-appearance invalidates); a deletion outside the RED node\'s writes is not applied', { skip: SKIP }, (t) => {
+  // the spec fails while src/extra.mjs (an implementation file on the base) exists; the candidate deleted it before RED
+  const XSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\n"
+    + "test('fails on assertion', () => { assert.equal(existsSync(new URL('../src/extra.mjs', import.meta.url)) && !existsSync(new URL('./fixtures/gone.json', import.meta.url)), false); });\n";
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'src/extra.mjs': 'export const x = 1;\n', 'spec/fixtures/gone.json': '{}\n' },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': XSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  rmSync(join(fx.repo, 'src', 'extra.mjs')); rmSync(join(fx.repo, 'spec', 'fixtures', 'gone.json'));
+  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED: the implementation file stays (base version), the own fixture is gone');
+  const ev = stateOf(fx).gates.red.r;
+  assert.deepEqual(ev.base_tree.overlay.filter(x => x.absent).map(x => x.path), ['spec/fixtures/gone.json'], 'only the own-write deletion is applied and recorded');
+  assert.ok(!ev.base_tree.overlay.some(x => x.path === 'src/extra.mjs'));
+  writeFileSync(join(fx.repo, 'spec', 'fixtures', 'gone.json'), '{}\n');
+  const d = fx.cli('drive');
+  assert.ok(d.status === 0 || d.status === 2, d.stderr);
+  assert.ok(!stateOf(fx).gates.red.r || stateOf(fx).gates.red_invalid?.r, 'the re-appeared input no longer binds RED');
 });

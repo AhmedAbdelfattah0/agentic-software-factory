@@ -181,10 +181,14 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   }
   // every candidate-changed file inside the RED node's OWN writes (a test input whatever its kind: an imported helper, a fixture
   // read with readFileSync, a data file) runs in its candidate version, so RED binds it (redChanges reads the overlay digests)
-  for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w)) && existsSync(join(root, p))) overlay.set(p, p);
+  const absent = [];
+  for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w))) {
+    if (existsSync(join(root, p))) overlay.set(p, p);
+    else if (inBase(root, commit, p)) absent.push(p); // deleted by the candidate: deleted in the export too (applied, and bound)
+  }
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
     return no('red_overlay_implementation', [`${path} is overlaid (${from}) but a dependent of ${node} writes it: the overlay may not carry candidate implementation`]);
-  return { ok: true, overlay: [...overlay.entries()].map(([path, from]) => ({ path, from })).sort((a, b) => (a.path < b.path ? -1 : 1)) };
+  return { ok: true, overlay: [...overlay.entries()].map(([path, from]) => ({ path, from })).sort((a, b) => (a.path < b.path ? -1 : 1)), absent: absent.sort() };
 }
 
 /**
@@ -349,6 +353,11 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
       writeFileSync(join(dir, path), bytes);
       placed.push({ path, from, digest: io.repoFileDigest(root, from) });
     }
+    for (const path of o.absent ?? []) { // the candidate deleted this test input: RED runs without it; 'missing' binds the absence
+      rmSync(join(dir, path), { recursive: true, force: true });
+      placed.push({ path, from: path, absent: true, digest: io.repoFileDigest(root, path) });
+    }
+    placed.sort((a, b) => (a.path < b.path ? -1 : 1));
     const steps = [];
     for (const [i, s] of env.setup.entries()) {
       const r = await setupStep(E, node, s, i, depsFor(dir, pin));
@@ -489,7 +498,7 @@ function redInvalid(X, N, d, t) {
   if (t.kind === 'base') return { changed: [], moved: true };
   if (!ev.base_commit) return { changed: [], moved: true };
   const impl = transitiveDependents(N, d).flatMap(k => N.nodes[k].writes ?? []);
-  const own = (N.nodes[d].writes ?? []).filter(w => !impl.some(i => overlap(i, w)));
+  const own = N.nodes[d].writes ?? []; // unfiltered: the implementation exclusion is per changed path (below), as in redOverlay
   const touched = t.candidate_delta.map(x => x.path).filter(p => own.some(w => overlap(p, w)) && !impl.some(i => overlap(p, i)));
   const what = redChanges(X, ev);
   if (!what && !touched.length) return null;
