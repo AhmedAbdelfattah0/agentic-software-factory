@@ -210,6 +210,21 @@ What it enforces:
   installed or activated) are not writers: `prepareAgentTask` routes them through
   the same tier-to-`modelMap` code (REVIEW is always `strong`), forces the codex
   `read-only` sandbox and the claude `dontAsk` mode, and accepts no ownership.
+  Its second-opinion legs take the ordered `review_routes` of role
+  `second_opinion` in the approved wave manifest (`{role, provider, model,
+  budget_ms?}`; a provider id must have a verified carrier adapter), one
+  attempt per route, falling back only on an actual failure (never because a
+  leg is slow: duration is passive telemetry, a slow leg keeps its ticket
+  waiting; `budget_ms` is informational), and record `second_opinion: <provider:model>`
+  with `same_provider`; a launched or provider-reported model that is not exactly
+  the requested one is refused. Use full model ids: an obviously malformed id is
+  refused at wave validation; an alias that is a valid id is caught at run time
+  by the served-model equality for a provider that reports its model (claude),
+  not for one that reports none (codex: adapter-level check only). Map every
+  builder tier in `modelMap`: a builder on the default model of the primary's or
+  route 1's provider Blocks the review before either launches; a fallback route on
+  such a provider is skipped, and the ticket ends `second_opinion_unavailable`
+  only if no later route is usable.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
   and is not a `writes_outside_ownership` violation.
@@ -858,7 +873,7 @@ not list goes to the OWNER (fail closed).
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is retried by the supervisor, and only that ticket is Blocked (`retries_exhausted`) once the retries are spent. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
 **`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
