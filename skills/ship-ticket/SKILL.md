@@ -212,8 +212,9 @@ table, and an in-flight worker is not one of them.
   budget.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
-  carrier/process status. Then verify cancellation, and keep REVIEW's deadline,
-  recovery budget and reviewer-independence rules. The builder never takes over a
+  carrier/process status. Then verify cancellation, and keep REVIEW's recovery
+  budget and reviewer-independence rules (a second-opinion leg's duration is
+  telemetry only, never a deadline). The builder never takes over a
   review.
 - A reply of "still running" is valid only if a watcher or an active bounded
   wait covers that item.

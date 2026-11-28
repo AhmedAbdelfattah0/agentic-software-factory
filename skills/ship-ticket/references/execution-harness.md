@@ -221,8 +221,10 @@ What it enforces:
   refused at wave validation; an alias that is a valid id is caught at run time
   by the served-model equality for a provider that reports its model (claude),
   not for one that reports none (codex: adapter-level check only). Map every
-  builder tier in `modelMap`: a builder on the default model of a reviewer's
-  provider Blocks that review before the reviewer launches.
+  builder tier in `modelMap`: a builder on the default model of the primary's or
+  route 1's provider Blocks the review before either launches; a fallback route on
+  such a provider is skipped, and the ticket ends `second_opinion_unavailable`
+  only if no later route is usable.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
   and is not a `writes_outside_ownership` violation.

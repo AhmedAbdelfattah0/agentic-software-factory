@@ -457,8 +457,9 @@ review with `config.unitReview` needs a provider other than the primary's (see
 
 If the primary finishes first, wait for the second opinion (its duration is telemetry only).
 Verify the cancellation route before launch; an advisory prompt is not a
-watchdog. If the Codex carrier cannot enforce its budget or be stopped, treat
-Codex as unavailable and run Fable.
+cancellation route. A carrier that cannot be stopped (no verified cancellation
+route) is a launch precondition failure, not a time rule: treat that route as
+unavailable and run the next one. Duration never makes a route unavailable.
 
 Reconcile under [review.md](review.md). Planning debate does **not** apply to code
 review: retain one repair batch and one targeted primary confirmation. PR-side

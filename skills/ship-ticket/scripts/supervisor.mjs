@@ -407,7 +407,7 @@ async function settle(J, ctx, o) {
     return J.move(o.op_id, 'recorded', { result: classify(ctx, o, env) });
   }
   const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-  if (id === 'verified') return o; // still running; the sweep enforces its bound
+  if (id === 'verified') return o; // still running; the sweep enforces its bound if it has one (a second-opinion leg has none: D10)
   if (o.state === 'acted' && id === 'gone') {
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -452,7 +452,6 @@ function reportedModels(o) {
   if (text === null) return null;
   try { const names = reportedModelNames(o.route.provider, text); return Array.isArray(names) && names.length ? names : null; } catch { return null; }
 }
-/** A served model id is the requested one, or its dated/variant form (`<id>-<suffix>`, `<id>[...]`). */
 /**
  * Explicit canonical equality (review round 1): a served model is the requested full id, or one listed for it in
  * SERVED_EQUIVALENTS. The table is EMPTY: no provider dated variant is accepted until it is listed here, deliberately.

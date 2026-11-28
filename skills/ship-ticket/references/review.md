@@ -249,7 +249,7 @@ pass or approver. A route falls back only on an actual failure: the Fable
 fallback runs after Codex only when Codex is unavailable, fails, is refused or is
 out of quota. Duration is telemetry only; a slow leg keeps its ticket waiting.
 It is mandatory: when the primary finishes first, wait for it. Follow [cross-model.md](cross-model.md) for carrier,
-cancellation and fallback; do not import the PLAN debate into REVIEW.
+cancellation (a launch precondition, never a time limit) and fallback; do not import the PLAN debate into REVIEW.
 
 ## Output contract
 
