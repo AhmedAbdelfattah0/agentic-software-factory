@@ -5,7 +5,7 @@
  * barrier, budget admission, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -79,7 +79,9 @@ export function redChanges(E, ev) {
   const changed = Object.entries(ev.spec_digests ?? {}).filter(([f, digest]) => io.repoFileDigest(ctx.repoRoot, f) !== digest).map(([f]) => f);
   // PR-4b: on a succession run the overlaid test inputs RED executed in the base tree (base_tree.overlay: helpers, designed
   // baseline harnesses) bind it too; frozen evidence carries no base_tree, so every other run reads spec digests only, as before
-  for (const x of ev.base_tree?.overlay ?? []) if (!changed.includes(x.from) && io.repoFileDigest(ctx.repoRoot, x.from) !== x.digest) changed.push(x.from);
+  // a recorded absence holds only while NOTHING is at the path (lstat: a symlink, dangling or not, is present)
+  const present = (f) => { try { lstatSync(join(ctx.repoRoot, f)); return true; } catch { return false; } };
+  for (const x of ev.base_tree?.overlay ?? []) if (!changed.includes(x.from) && (x.absent ? present(x.from) : io.repoFileDigest(ctx.repoRoot, x.from) !== x.digest)) changed.push(x.from);
   const moved = ev.base_commit !== undefined && ev.base_commit !== E.baseCommit;
   return changed.length || moved ? { changed, moved } : null;
 }

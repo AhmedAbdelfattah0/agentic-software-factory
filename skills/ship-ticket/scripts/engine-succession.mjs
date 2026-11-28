@@ -30,7 +30,7 @@
  * binding (base commit, fingerprints): units the generation invalidates get one generation-authorized re-check and unit
  * re-review that spend no run-wide ceiling and count no invalidation storm (engine-units.mjs, engine-unit-review.mjs).
  */
-import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { reconcileRedRunners } from './gate.mjs';
 import { tmpdir, devNull } from 'node:os';
@@ -353,9 +353,15 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
       writeFileSync(join(dir, path), bytes);
       placed.push({ path, from, digest: io.repoFileDigest(root, from) });
     }
+    const ownScope = (p) => (node.writes ?? []).some(w => p === w || p.startsWith(w + '/'));
     for (const path of o.absent ?? []) { // the candidate deleted this test input: RED runs without it; 'missing' binds the absence
       rmSync(join(dir, path), { recursive: true, force: true });
       placed.push({ path, from: path, absent: true, digest: io.repoFileDigest(root, path) });
+      // a directory the deletions leave EMPTY is gone in the candidate too (git tracks no empty directory): remove it, walking up
+      // to the first non-empty one; never above the export root, never outside the node's own writes
+      for (let d = posix.dirname(path); d !== '.' && ownScope(d); d = posix.dirname(d)) {
+        try { if (readdirSync(join(dir, d)).length) break; rmdirSync(join(dir, d)); } catch { break; }
+      }
     }
     placed.sort((a, b) => (a.path < b.path ? -1 : 1));
     const steps = [];

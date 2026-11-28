@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync, mkdtempSync, statSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync, mkdtempSync, statSync, rmSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -880,4 +880,47 @@ test('R3-2b (m16) the deletion is bound in the RED evidence (a re-appearance inv
   const d = fx.cli('drive');
   assert.ok(d.status === 0 || d.status === 2, d.stderr);
   assert.ok(!stateOf(fx).gates.red.r || stateOf(fx).gates.red_invalid?.r, 'the re-appeared input no longer binds RED');
+});
+
+// ------------------------------------------------------------------ round 3b regressions (owner-authorized, m16 only: VERIFY-PR4b-DIRDELETE)
+
+/** Fails on assertion while `check` (relative to the spec) exists (impl v1 != 2); passes trivially when it is absent. */
+const DSPEC = (check) => "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport { value } from '../src/impl.mjs';\n"
+  + `test('fails on assertion', () => { assert.equal(value(), existsSync(new URL('${check}', import.meta.url)) ? 2 : value()); });\n`;
+for (const [tag, check, files, deleted] of [
+  ['DIR', './fixtures', { 'spec/fixtures/a.json': '{}\n' }, null],
+  ['DIRNEST', './fixtures', { 'spec/fixtures/a.json': '{}\n', 'spec/fixtures/sub/b.json': '{}\n' }, null],
+  ['FILE', './fixtures/sub/b.json', { 'spec/fixtures/a.json': '{}\n', 'spec/fixtures/sub/b.json': '{}\n' }, null],
+]) test(`R3b-${tag} (m16) a correction deleting the fixture directory: the export loses the emptied directories too, no vacuous RED`, { skip: SKIP }, (t) => {
+  const { fx } = baseResident(t, files, DSPEC(check));
+  shipped(fx);
+  rmSync(join(fx.repo, 'spec', 'fixtures'), { recursive: true });
+  const g = succeed(fx, { kind: 'correction', reason: 'drop fixtures', paths: deleted ?? Object.keys(files) });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, ['r']);
+  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'spec_not_failing'); // the candidate has no fixtures dir: neither has the export
+  ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
+  refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
+});
+
+test('R3b-KEEP (m16 negative) a directory that still holds another tracked file is not removed from the export', { skip: SKIP }, (t) => {
+  const { fx } = baseResident(t, { 'spec/fixtures/x.json': '{}\n', 'spec/fixtures/keep.json': '{}\n' }, DSPEC('./fixtures'));
+  shipped(fx);
+  rmSync(join(fx.repo, 'spec', 'fixtures', 'x.json'));
+  ok(succeed(fx, { kind: 'correction', reason: 'drop one fixture', paths: ['spec/fixtures/x.json'] }));
+  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'the fixtures dir still exists in the export (keep.json): RED fails on the base');
+  assert.deepEqual(stateOf(fx).gates.red.r.base_tree.overlay.filter(x => x.absent).map(x => x.path), ['spec/fixtures/x.json']);
+});
+
+test('R3b-SYM (m16) a deleted test input re-added as a DANGLING symlink is present, not absent: RED is invalidated', { skip: SKIP }, (t) => {
+  const { fx } = baseResident(t, { 'spec/fixtures/x.json': '{}\n', 'spec/fixtures/keep.json': '{}\n' }, DSPEC('./fixtures/keep.json'));
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  rmSync(join(fx.repo, 'spec', 'fixtures', 'x.json'));
+  ok(fx.gate('red', { node: 'r', command: 'unit' }));
+  assert.deepEqual(stateOf(fx).gates.red.r.base_tree.overlay.filter(x => x.absent).map(x => x.path), ['spec/fixtures/x.json']);
+  symlinkSync('does-not-exist', join(fx.repo, 'spec', 'fixtures', 'x.json'));
+  fx.cli('drive');
+  const S = stateOf(fx);
+  assert.ok(!S.gates.red.r && S.gates.red_invalid?.r, 'the recorded absence no longer holds: RED invalidated');
+  assert.deepEqual(S.gates.red_invalid.r.changed, ['spec/fixtures/x.json']);
 });
