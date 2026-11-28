@@ -1671,7 +1671,9 @@ const RETIRED_VOCABULARY = [
   // D9 (owner decision 2026-11-28): token usage is passive telemetry and never gates anything.
   [/\bbudget_stop\b|\bstop_dispatch\b|\bbudget_unenforceable\b/g, 'D9: token usage never gates anything; there is no token-budget stop, state or flag', ['ship-ticket']],
   [/\bToken budget comes first\b|\bcapped by cost\b|\brequest to save tokens\b/gi, 'D9: token cost never decides concurrency, routing or redundancy', ['ship-ticket']],
-  [/\bspent[- ]budget\b|\b(?:approved |token )?budget is spent\b|\btoken (?:budget )?ceiling\b|`?config\.budget`? headroom/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
+  // Token-qualified only (round 1): "approved budget" and the owner-class lists meant config.budget; other budgets (second
+  // reviewer, review, Fable exception, probe, evidence size) and negations ("there is no token ceiling") stay allowed.
+  [/\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|`?config\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceiling (?:is|was) (?:spent|reached)\b|`?config\.budget`? headroom/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
 ];
 
 function cmdHelp() {

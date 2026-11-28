@@ -315,6 +315,14 @@ function checkLimit(v, label) {
   return v;
 }
 
+/**
+ * Judgment and stop codes of the token-budget gating that D9 removed. An older engine may have left one in a retained
+ * drive output or in state; the consumers (engine-accepted.mjs, engine-attempts.mjs clearSpent and drive) treat it as
+ * already cleared. Used ONLY for that legacy normalisation; nothing raises these codes.
+ */
+export const OBSOLETE_TOKEN_JUDGMENTS = Object.freeze(['budget_stop', 'budget_spent', 'budget_unknown']);
+export const isObsoleteTokenJudgment = (j) => OBSOLETE_TOKEN_JUDGMENTS.includes(j?.code);
+
 /** Passive estimate/actual/delta record; the delta is null when no estimate is set. */
 const measured = (estimate, used) => ({ estimate, used, delta: estimate === null ? null : used - estimate });
 
@@ -334,7 +342,7 @@ export function evaluateBudget(records, budget = {}, { metric = 'processed_token
   const tokens = (e) => keys.reduce((a, k) => a + (typeof e[k] === 'number' ? e[k] : 0), 0);
   const ticketEstimate = checkLimit(budget?.ticket_tokens, 'ticket_tokens');
   const phaseEstimate = checkLimit(budget?.phase_tokens, 'phase_tokens');
-  let used = 0, inFlight = 0, unknown = false, phaseUsed = 0, noPhase = 0, noPhaseTokens = 0;
+  let used = 0, inFlight = 0, unknown = false, phaseUsed = 0, phaseUnknown = false, noPhase = 0, noPhaseTokens = 0;
   for (const e of records) {
     checkRecord(e);
     const known = hasKnownUsage(e);
@@ -342,12 +350,12 @@ export function evaluateBudget(records, budget = {}, { metric = 'processed_token
     if (!known) unknown = true;
     used += n;
     if (e.in_flight === true) inFlight += n;
-    if (phase !== undefined && e.phase === phase) phaseUsed += n;
+    if (phase !== undefined && e.phase === phase) { phaseUsed += n; if (!known) phaseUnknown = true; }
     if (typeof e.phase !== 'string') { noPhase++; noPhaseTokens += n; }
   }
   return {
     schema: 'ship-ticket-budget-v2', metric, used, ticket: measured(ticketEstimate, used),
-    phase: phaseEstimate !== null && phase !== undefined ? { name: phase, ...measured(phaseEstimate, phaseUsed) } : null,
+    phase: phaseEstimate !== null && phase !== undefined ? { name: phase, ...measured(phaseEstimate, phaseUsed), usage_unknown: phaseUnknown } : null,
     usage_unknown: unknown, in_flight_tokens: inFlight,
     phase_unknown: { records: noPhase, tokens: noPhaseTokens },
   };

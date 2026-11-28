@@ -264,7 +264,7 @@ unit · file ownership · expected size and risk · overhead vs value>. <If spli
 `config.acceptanceIds`, `config.unitRecheckCeiling` and its reasoning, and whether
 `config.unitReview` is on.>
 
-**Token estimate (optional):** `config.budget`: <estimated tokens for this ticket, or none>. Token usage never gates anything: the estimate is passive telemetry recorded beside the actual usage and the difference for retrospective analysis, never a ceiling, and usage over it by any amount needs no re-plan, approval or new START ([execution-harness.md](execution-harness.md) "Token telemetry").
+**Token estimate (optional):** `config.budget`: `{ "ticket_tokens": <positive integer> }` (optionally `phase_tokens`), or leave `config.budget` out. A value the engine cannot read is recorded as no estimate. Token usage never gates anything: the estimate is passive telemetry recorded beside the actual usage and the difference for retrospective analysis, never a ceiling, and usage over it by any amount needs no re-plan, approval or new START ([execution-harness.md](execution-harness.md) "Token telemetry").
 
 ## 3. Risks & unknowns
 | Risk / unknown | Why it matters | What I'll do |

@@ -34,7 +34,7 @@ import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
-import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
+import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, clearObsoleteToken } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
@@ -636,6 +636,8 @@ export async function drive(ctx) {
     if (transient.length) return { ...view(E, transient), outcome: 'judgment' };
     await deliver(E);
     const live = await reconcile(E, 0);
+    const obsolete = clearObsoleteToken(E.S); // D9: a token judgment an older engine persisted never stops this drive
+    if (obsolete.length) note(E.S, 'JUDGMENT_CLEARED', { cleared_judgments: obsolete, reason: 'obsolete_token_judgment' });
     transient.push(...drift(E));
     unitDrift(E);
     reconcileReviews(E); // idempotent: also recovers a crash between a unit re-check and its binding

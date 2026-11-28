@@ -420,10 +420,10 @@ test('4505921051 a re-imported execution with strictly larger counters replaces 
   assert.deepEqual(addUsageRecords(again.records, [rec(30, { source: 'codex' })]).refused, ['s1'], 'another source never replaces');
 });
 
-test('4505920974 suggestions compare the unrounded values (50.04 and 1.2004 fire)', () => {
+test('4505920974 suggestions compare the unrounded values (1.2004 fires; the token share prescribes nothing, D9)', () => {
   const m = { orchestrator_share_pct: 50, ui_ticket: true, review_to_build_ratio: 1.2, review_repairs: 0 };
   assert.deepEqual(suggest(m).map(s => s.rule), []);
-  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['split_session', 'parity_probe_first']);
+  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['parity_probe_first']);
 });
 
 test('4505920963 eval counts a done review repair whose record is missing (candidate_unavailable)', () => {

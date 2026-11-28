@@ -877,6 +877,43 @@ test('validate rejects retired vocabulary in a skill', (t) => {
   assert.match(r.out, /❌ beta: .*SKILL\.md:\d+ uses retired 'GATE 1' — there was never a GATE 1 or GATE 2/);
 });
 
+// D9: the retired token-gating phrases need their token qualifier; other budgets and negations stay allowed.
+const D9_REJECTED = [
+  'At 100% no new dispatch (`budget_stop`, a judgment point).',
+  'It stops when the approved budget is spent.',
+  'An owner-reserved class (security, approval, ownership, spent budget, a drift).',
+  'So do a security, approval, ownership or spent-budget class.',
+  'Each ticket carries its `config.budget` token ceiling.',
+  'Check the `config.budget` headroom before each round.',
+  'The token budget is spent, so stop.',
+  'Token budget comes first.',
+];
+const D9_ALLOWED = [
+  'There is no token ceiling.',
+  'Token usage never gates anything; no token ceiling exists.',
+  'When the second-reviewer budget is spent, park the ticket.',
+  'The review budget is spent only on a real dispatch.',
+  'The Fable exception budget is spent in runs.',
+  'When the probe budget is spent the ticket is Blocked.',
+  'An evidence-size budget is spent per call.',
+];
+test('D9: validate rejects each retired token-gating phrase in ship-ticket', (t) => {
+  for (const line of D9_REJECTED) {
+    const w = validWorld(t);
+    w.writeSkill('ship-ticket', [line]);
+    const r = w.validate();
+    assert.equal(r.status, 1, line + '\n' + r.out);
+    assert.match(r.out, /❌ ship-ticket: .*SKILL\.md:\d+ uses retired '.+' — D9: /, line);
+  }
+});
+test('D9: validate allows other budgets and negated token-ceiling text in ship-ticket', (t) => {
+  const w = validWorld(t);
+  w.writeSkill('ship-ticket', D9_ALLOWED);
+  const r = w.validate();
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /D9: /);
+});
+
 // code-quality owns the NG/BE rule rows, so the old row header is retired there too.
 test('validate rejects the retired rule-row header in a code-quality stack reference', (t) => {
   const w = validWorld(t);

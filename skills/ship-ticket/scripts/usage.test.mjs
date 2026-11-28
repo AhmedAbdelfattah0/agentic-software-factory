@@ -218,7 +218,7 @@ test('RED usage: phase usage counts only that phase', () => {
     rec({ source: 'carrier', source_execution_id: 'p2', phase: 'REPAIR', input_tokens: 100, output_tokens: 0 }),
   ];
   const r = evaluateBudget(records, { ticket_tokens: 10000, phase_tokens: 1000 }, { phase: 'BUILD' });
-  assert.deepEqual(r.phase, { name: 'BUILD', estimate: 1000, used: 850, delta: -150 });
+  assert.deepEqual(r.phase, { name: 'BUILD', estimate: 1000, used: 850, delta: -150, usage_unknown: false });
   assert.deepEqual(r.ticket, { estimate: 10000, used: 950, delta: -9050 });
   assert.equal(evaluateBudget(records, { ticket_tokens: 10000, phase_tokens: 1000 }, { phase: 'REPAIR' }).phase.used, 100);
 });

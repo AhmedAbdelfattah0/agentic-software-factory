@@ -79,6 +79,64 @@ test('D9 (a) repair: a review repair dispatches with REVIEW usage 200% over the 
   eventsOk(fx);
 });
 
+// ------------------------------------------------------------------ (a) legacy token judgments (round 1)
+
+test('D9 (a) a persisted budget_stop from an older engine: drive clears it (recorded), dispatches and completes; a non-token judgment beside it still stops', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { config: { budget: { ticket_tokens: 100, phase_tokens: 100 } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const old = { code: 'budget_stop', node: null, reason: 'BUILD phase budget reached (746274/600000)', at: '2026-11-28T14:00:00Z' };
+  fx.editState(s => { s.judgments = [old]; });
+  const r = fx.cli('drive');
+  ok(r);
+  assert.equal(fx.runs('a').length, 1);
+  const S = fx.readState();
+  assert.deepEqual(S.judgments, []);
+  const ev = S.events.find(e => e.type === 'JUDGMENT_CLEARED');
+  assert.deepEqual(ev?.cleared_judgments, [{ code: 'budget_stop', node: null }], JSON.stringify(S.events));
+  assert.equal(ev.reason, 'obsolete_token_judgment');
+
+  const mixed = fixture(t, { config: { budget: { ticket_tokens: 100 } } });
+  ok(mixed.cli('init', { dag: mixed.dagFile }));
+  mixed.editState(s => { s.judgments = [old, { code: 'ownership_violation', node: 'a', reason: 'r', at: '2026-11-28T14:00:00Z' }]; });
+  const m = mixed.cli('drive');
+  assert.equal(m.status, 2, m.stdout + m.stderr);
+  assert.deepEqual(codes(m.out), ['ownership_violation']);
+  assert.equal(mixed.runs('a').length, 0, 'the non-token judgment still stops dispatch');
+});
+
+test('D9 (a) resume drops a persisted budget_stop through the spent-judgment path and keeps every other judgment', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { config: { budget: { ticket_tokens: 100 } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.editState(s => { s.judgments = [{ code: 'budget_stop', node: null, reason: 'r', at: 'x' }, { code: 'ownership_violation', node: 'a', reason: 'r', at: 'x' }]; });
+  fx.cli('resume');
+  const S = fx.readState();
+  assert.deepEqual(S.judgments.map(j => j.code), ['ownership_violation']);
+  assert.deepEqual(S.events.filter(e => e.type === 'RESUME').at(-1).cleared_judgments, [{ code: 'budget_stop', node: null }]);
+});
+
+// ------------------------------------------------------------------ (c) telemetry is fail-soft (round 1)
+
+test('D9 (c) a malformed estimate or an unreadable usage file never fails status or drive: the telemetry reads null / usage_unknown', { skip: WIN_SKIP }, (t) => {
+  for (const bad of [0, 'none', 1.5, -3]) {
+    const fx = fixture(t, { config: { budget: { ticket_tokens: bad, phase_tokens: bad } } });
+    ok(fx.cli('init', { dag: fx.dagFile }), String(bad));
+    const s = fx.cli('status');
+    ok(s, String(bad));
+    assert.deepEqual(s.out.budget.ticket, { estimate: null, used: 0, delta: null }, String(bad));
+    ok(fx.cli('drive'), String(bad));
+    assert.equal(fx.runs('a').length, 1);
+  }
+  const fx = fixture(t, { config: { budget: { ticket_tokens: 100 } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  mkdirSync(join(fx.usageFile(), 'x'), { recursive: true }); // the usage path is a directory: unreadable
+  const s = fx.cli('status');
+  ok(s);
+  assert.equal(s.out.budget.usage_unknown, true);
+  assert.equal(s.out.budget.ticket.estimate, 100);
+  ok(fx.cli('drive'));
+  assert.equal(fx.runs('a').length, 1);
+});
+
 // ------------------------------------------------------------------ (c) telemetry
 
 test('D9 (c) telemetry: status reports estimate, actual and delta; engine usage keeps role and source; unknown usage is recorded, not read as 0', { skip: WIN_SKIP }, (t) => {
@@ -103,7 +161,7 @@ test('D9 (c) evaluateBudget is a measurement: estimate/used/delta at 1,000% over
     { provider: 'claude', run_id: 'r', source: 'carrier', source_execution_id: 'n1', input_tokens: 400, output_tokens: 0, in_flight: true }];
   const v = evaluateBudget(recs, { ticket_tokens: 700, phase_tokens: 600 }, { phase: 'BUILD' });
   assert.deepEqual(v, { schema: 'ship-ticket-budget-v2', metric: 'processed_tokens', used: 7000,
-    ticket: { estimate: 700, used: 7000, delta: 6300 }, phase: { name: 'BUILD', estimate: 600, used: 6600, delta: 6000 },
+    ticket: { estimate: 700, used: 7000, delta: 6300 }, phase: { name: 'BUILD', estimate: 600, used: 6600, delta: 6000, usage_unknown: false },
     usage_unknown: false, in_flight_tokens: 400, phase_unknown: { records: 1, tokens: 400 } });
   assert.deepEqual(evaluateBudget(recs, {}).ticket, { estimate: null, used: 7000, delta: null }, 'no estimate: actual only');
 });
@@ -133,8 +191,13 @@ test('D9 (b) guard: token telemetry has exactly its passive readers, and no engi
   const accepted = src('engine-accepted.mjs');
   assert.match(accepted, /D9: statusOut\.budget \(token estimate\/actual\/delta\) is passive telemetry and never a blocker/);
   assert.doesNotMatch(accepted, /statusOut\.budget\b(?!\s*\(token)/, 'the accepted view never reads the token telemetry');
+  // The retired codes survive in exactly one place: the legacy-normalisation list, whose only readers drop or ignore them.
+  const LEGACY = "export const OBSOLETE_TOKEN_JUDGMENTS = Object.freeze(['budget_stop', 'budget_spent', 'budget_unknown']);";
+  assert.ok(src('usage.mjs').includes(LEGACY));
+  assert.deepEqual(SOURCES.filter(f => /\bisObsoleteTokenJudgment\b/.test(src(f))).sort(), ['engine-accepted.mjs', 'engine-attempts.mjs', 'usage.mjs']);
+  assert.match(attempts, /if \(isObsoleteTokenJudgment\(j\)\) return true; \/\/ D9/, 'clearSpent drops them');
   for (const f of SOURCES) {
-    assert.doesNotMatch(src(f), /budget_stop|stop_dispatch|dispatch_allowed|budget_spent|budget_unknown|budget_unenforceable|budgetOk/, f);
+    assert.doesNotMatch(src(f).replace(LEGACY, ''), /budget_stop|stop_dispatch|dispatch_allowed|budget_spent|budget_unknown|budget_unenforceable|budgetOk/, f);
   }
 });
 

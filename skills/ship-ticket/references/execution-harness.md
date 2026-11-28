@@ -852,7 +852,10 @@ is no warning, judgment point or stop for it at node, phase, ticket or wave leve
 `status.budget` reports `ticket` (`{estimate, used, delta}`), `usage_unknown` (true when some usage is
 unreported: a malformed import line, or an attempt that ran but settled without an envelope, which is counted
 as unknown, never 0) and `phase_unknown` (`{records, tokens}`) when imported usage carries no phase; `eval.mjs`
-reports the per-phase totals. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
+reports the per-phase totals. The telemetry is fail-soft: an estimate the engine cannot read is recorded as no estimate,
+and an unreadable usage file as `usage_unknown`, never an error. A token judgment an older engine left (in state or in a
+retained drive output) is treated as already cleared: `drive` drops it (a `JUDGMENT_CLEARED` event) and so does `resume`
+(its `cleared_judgments`), and `next` ignores it; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
 no-progress detection, deadlines and timeouts, host admission, quality gates and reviews, security and
 authorization boundaries, and real provider quota or availability errors (429, quota exhausted), which are
 provider facts, not token budgets.
@@ -970,10 +973,10 @@ node <SHIP_TICKET_SKILL>/scripts/eval.mjs report --repo <R> (--ticket <T> | --al
 ```
 
 Read-only (`ship-ticket-eval-v1`). Reads the run log, the engine state and usage
-files; anything a source does not carry is `unknown`, never zero. Exactly three
-suggestions exist and are printed, never applied: orchestrator share above 50% →
-split the session; review/build above 1.2 on a UI ticket → run the parity probe
-first; more than one REVIEW repair → the brief was too weak.
+files; anything a source does not carry is `unknown`, never zero. Exactly two
+suggestions exist and are printed, never applied: review/build above 1.2 on a UI
+ticket → run the parity probe first; more than one REVIEW repair → the brief was too weak. The orchestrator's
+token share (`orchestrator_share_pct`) is reported as a measurement only; it prescribes nothing.
 
 ## Docker ownership
 
