@@ -56,6 +56,7 @@ import { securityOn, sha, planNarrativeDigest } from './engine-dag.mjs';
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
+import { withoutObsoleteTokenJudgments } from './usage.mjs';
 
 export const VIEW_SCHEMA = 'ship-ticket-accepted-view-v1';
 export const NEXT_SCHEMA = 'ship-ticket-next-v1';
@@ -118,6 +119,8 @@ function lastDrive(last, S, freshness) {
   if (!isObj(d.nodes) || !Object.values(d.nodes).every(n => isObj(n) && typeof n.state === 'string')) return no('nodes is not a map of { state }');
   if (!Array.isArray(d.repairs) || !d.repairs.every(r => isObj(r) && typeof r.id === 'string' && typeof r.state === 'string')) return no('repairs is not a list of { id, state }');
   if (!Array.isArray(d.judgments) || !d.judgments.every(j => isObj(j) && typeof j.code === 'string')) return no('judgments is not a list of { code }');
+  // D9 (ingestion of a retained drive output): an older engine's token judgment is neutralised; ending only in one reads as waiting/done.
+  const kept = withoutObsoleteTokenJudgments(d.judgments);
   const ids = Object.keys(S.nodes ?? {});
   if (JSON.stringify(Object.keys(d.nodes).sort()) !== JSON.stringify([...ids].sort())) return no('its node set differs from the state');
   const moved = ids.filter(id => d.nodes[id].state !== S.nodes[id].state);
@@ -127,12 +130,14 @@ function lastDrive(last, S, freshness) {
   // the outcome must be the one drive computes from its own fields (run-engine.mjs drive)
   const finished = Object.values(d.nodes).every(n => ['done', 'cancelled'].includes(n.state)) && d.repairs.every(r => !['pending', 'running'].includes(r.state));
   if ((d.outcome === 'judgment') !== (d.judgments.length > 0) || (d.outcome === 'done' && !finished)) return no(`outcome ${d.outcome} is inconsistent with its judgments, nodes and repairs`);
+  const outcome = d.outcome === 'judgment' && !kept.length ? (finished ? 'done' : 'waiting') : d.outcome;
+  const judgments = kept.map(j => ({ code: j.code, node: typeof j.node === 'string' ? j.node : null }));
   // A refusal that carries a binding judgment is taken as is, never as stale: drive returns it before doing any work
   // (run-engine.mjs drive -> verifyBinding), and it can only make next STOP (INIT not_accepted, owner), never accept anything.
-  if (d.judgments.some(j => BINDING.has(j.code))) return { usable: true, file: last.file, outcome: d.outcome, judgments: d.judgments.map(j => ({ code: j.code, node: typeof j.node === 'string' ? j.node : null })) };
+  if (kept.some(j => BINDING.has(j.code))) return { usable: true, file: last.file, outcome, judgments };
   const stale = freshnessProblems(freshness);
   if (stale.length) return no(`changed since: ${stale.join('; ')}`);
-  return { usable: true, file: last.file, outcome: d.outcome, judgments: d.judgments.map(j => ({ code: j.code, node: typeof j.node === 'string' ? j.node : null })) };
+  return { usable: true, file: last.file, outcome, judgments };
 }
 
 /** What moved since the binding and the node fingerprints were recorded (empty when fresh; unread counts as moved). */
@@ -290,10 +295,7 @@ export function acceptedView(input) {
   if (S.run_id !== input.runId) block('run_mismatch', 'owner', `the engine state belongs to run ${S.run_id}, not ${input.runId}`, [at(['run_id'], S.run_id)]);
   if ((statusOut.judgments ?? []).length) block(statusOut.judgments[0].code, 'judgment', 'the engine reports open judgment(s)', [], { judgments: statusOut.judgments.map(j => ({ code: j.code, node: j.node ?? null, reason: j.reason })) });
   if ((statusOut.authority_untrusted ?? []).length) block('authority_untrusted', 'owner', 'RUN-STATE authority line(s) appeared while work was live: the owner re-appends them', [], { lines: statusOut.authority_untrusted });
-  // status evaluates the ticket budget only (no phase); a spent phase budget shows as the drive's own budget_stop judgment
-  const b = statusOut.budget;
-  if (b?.ticket?.state === 'stop_dispatch') block('budget_spent', 'owner', 'the ticket token budget is spent', [], { budget: b });
-  else if (b && ((b.flags ?? []).length || b.ticket?.state === 'unknown')) block('budget_unknown', 'unknown', 'the budget cannot be evaluated', [], { budget: b });
+  // D9: statusOut.budget (token estimate/actual/delta) is passive telemetry and never a blocker, at any overrun or unknown usage
   const live = (S.attempts ?? []).map((a, i) => [a, i]).filter(([a]) => LIVE.includes(a.status));
   if (live.length) block('attempts_live', 'unknown', 'attempts are live or their quiescence is unproven', live.map(([a, i]) => at(['attempts', i, 'status'], a.status)));
   if (L.usable && L.outcome === 'judgment' && !L.judgments.some(j => BINDING.has(j.code))) block('drive_judgment', 'judgment', 'the drive output ended in a judgment', [{ source: 'last', file: L.file, pointer: '/outcome', value: 'judgment' }], { judgments: L.judgments });

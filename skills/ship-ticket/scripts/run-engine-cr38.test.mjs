@@ -348,7 +348,7 @@ test('4505924499 with engine state the carrier refuses a REPAIR whose writes lea
 
 // ------------------------------------------------------------------ MINOR: attempts, scope, unit checks
 
-test('4505924504 a released attempt that settles without an envelope counts as unknown usage (budget_unenforceable)', { skip: WIN_SKIP }, (t) => {
+test('4505924504 a released attempt that settles without an envelope counts as unknown usage (usage_unknown)', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { config: { timeoutMs: 1000, budget: { ticket_tokens: 1000000 } }, behaviour: { a: { hang: true } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const r = fx.cli('drive');
@@ -356,7 +356,7 @@ test('4505924504 a released attempt that settles without an envelope counts as u
   const a = fx.readState().attempts.find(x => x.kind === 'node');
   assert.equal(a.status, 'timed_out');
   assert.ok(fx.readState().usage.some(u => u.source_execution_id === a.attempt_id), 'the attempt has a usage record');
-  assert.deepEqual(fx.cli('status').out.budget.flags, ['budget_unenforceable']);
+  assert.equal(fx.cli('status').out.budget.usage_unknown, true);
 });
 
 const unitNode = (id, extra = {}) => ({ id, writes: [`src/${id}.txt`], checks: ['ok'], ...extra });
@@ -420,10 +420,10 @@ test('4505921051 a re-imported execution with strictly larger counters replaces 
   assert.deepEqual(addUsageRecords(again.records, [rec(30, { source: 'codex' })]).refused, ['s1'], 'another source never replaces');
 });
 
-test('4505920974 suggestions compare the unrounded values (50.04 and 1.2004 fire)', () => {
+test('4505920974 suggestions compare the unrounded values (1.2004 fires; the token share prescribes nothing, D9)', () => {
   const m = { orchestrator_share_pct: 50, ui_ticket: true, review_to_build_ratio: 1.2, review_repairs: 0 };
   assert.deepEqual(suggest(m).map(s => s.rule), []);
-  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['split_session', 'parity_probe_first']);
+  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['parity_probe_first']);
 });
 
 test('4505920963 eval counts a done review repair whose record is missing (candidate_unavailable)', () => {
