@@ -177,7 +177,7 @@ export function prFailures(pr, cmp, input, S) {
   if (pr.head?.sha !== input.head_sha) f.push(hard('head_moved', `PR head ${pr.head?.sha}, evaluated ${input.head_sha}`));
   const B = recordedBase(S);
   if (B) {
-    if (pr.base?.ref !== B.ref) f.push(hard('base_ref_mismatch', `${pr.base?.ref} vs ${B.ref}`));
+    if (pr.base?.ref !== B.ref.replace(/^refs\/heads\//, '')) f.push(hard('base_ref_mismatch', `${pr.base?.ref} vs ${B.ref}`)); // the pinned ref is a remote branch name
     if (pr.base?.sha !== B.sha) f.push(hard('base_moved', `base tip ${pr.base?.sha}, recorded ${B.sha}: a moved base needs revalidation (successor generation)`));
     const mb = cmp?.merge_base_commit?.sha;
     if (!SHA40.test(mb ?? '')) f.push(pending('merge_base_unreadable'));
@@ -406,7 +406,7 @@ export async function runMerge(input, inputFile, io = {}) {
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha) : [pending('ci_unreadable', ci.reason)]));
   const B = S ? recordedBase(S) : null;
   if (pr && B) {
-    const c = readCoupling(gh, input.repo, B.ref, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
+    const c = readCoupling(gh, input.repo, pr.base?.ref ?? B.ref, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
     else if (!c.covered) failures.push(authority('deploy_coupling_not_covered', { uncovered: c.uncovered, unknown: c.unknown, coupled: c.coupled }));
   }
