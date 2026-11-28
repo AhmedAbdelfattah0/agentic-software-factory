@@ -43,6 +43,21 @@ crash suites cover deterministic faults and SIGKILL for accidental or buggy work
 The engine is POSIX. Locks are per run; there are no cross-run locks between two ship-ticket runs on
 one host.
 
+## Execution duration
+
+Execution duration is passive telemetry (owner decision D10). The engine, the carrier, the runners, the T0 checks, the
+sweep (`reconcile --deadlines`) and the supervisor never stop, fail or settle work because it ran longer than its
+estimate: there is no owner timer, runner timer, carrier timer, sweep kill or tick watchdog. Estimates (`timeoutMs`, the
+supervisor's per-op bounds) and actual durations are recorded; nothing warns or asks for approval. Infrastructure
+timeouts remain and bound no development work: lock acquisition, connection and handshake (the subscription check),
+short git/ps/sysctl reads, the 5 s post-exit result-pipe close and the sweep's bounded bookkeeping subprocess.
+
+Limits (accepted): a slow attempt and a hung one cannot be told apart, so a hung one keeps its locks and the run waits
+until the owner ends it; process existence alone is not health. Perfect cleanup is not required: a completed attempt
+with a valid result whose group cannot be proven gone is recorded with a `leftover_process` note and its locks released
+(one best-effort retire first, never a signal to an unverified group); a failed attempt or one without a valid result
+keeps `quiescence_unknown`. A run state holding such a note is refused by a pre-D10 engine (`legacy_state`).
+
 ## Platform notes
 
 - CLI and harness suites run in CI on ubuntu, macOS and Windows (Node 22). Engine property and

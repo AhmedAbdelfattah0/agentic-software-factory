@@ -1,8 +1,10 @@
 /**
  * The one way an attempt of the durable run engine (worker, RED runner or proof runner) leaves the
  * live set: `retire()` proves its whole process group gone (killing and awaiting survivors) and only
- * then gives it a terminal status and releases its resource locks. run-engine.mjs `commit()` refuses
- * to persist a terminal attempt that did not pass through here. Node built-ins only, no local
+ * then gives it a terminal status and releases its resource locks; D10: an attempt that COMPLETED with
+ * a valid result leaves through `retireOrLeave()` even when its group cannot be proven gone (a
+ * `leftover_process` note). run-engine.mjs `commit()` refuses to persist a terminal attempt that did
+ * not pass through here. Node built-ins only, no local
  * imports, so gate.mjs can use it without a module cycle.
  */
 import { spawnSync } from 'node:child_process';
@@ -154,9 +156,42 @@ export async function retire(S, a, isAlive, status, { bootEnded = false, owned =
 function proven(S, a, status) {
   a.quiesced = true;
   if (status) a.status = status;
-  for (const [r, holder] of Object.entries(S.locks ?? {})) if (holder === a.attempt_id) delete S.locks[r];
+  releaseLocks(S, a);
   return true;
 }
 
-/** The persistence guard: attempts in a terminal status that never passed through retire(). */
-export const unretired = (S) => (S.attempts ?? []).filter(a => !LIVE.includes(a.status) && a.quiesced !== true);
+const releaseLocks = (S, a) => { for (const [r, holder] of Object.entries(S.locks ?? {})) if (holder === a.attempt_id) delete S.locks[r]; };
+
+/**
+ * D10 (owner, 2026-11-28): perfect process cleanup is not a release requirement. Retire attempt `a` exactly as retire()
+ * does, ONCE (best effort, the same identity rules: an unverified group is never signalled). When its group cannot be
+ * proven gone and `valid` is true (the caller's own acceptance predicate held: the attempt COMPLETED with a valid result),
+ * the attempt still leaves the live set: `status` applied, `leftover_process` recorded (a telemetry note, not a judgment,
+ * a Block or a warning; `quiesced` stays unset, quiescence is never claimed) and its locks released; returns true.
+ * Without a valid result this is retire() unchanged (false: `unknown`, locks kept, the caller raises quiescence_unknown).
+ */
+export async function retireOrLeave(S, a, isAlive, status, how = {}, valid = false) {
+  if (await retire(S, a, isAlive, status, how)) return true;
+  if (!valid) return false;
+  a.status = status;
+  a.leftover_process = { pgid: a.pgid ?? null, pid: a.pid ?? null, reason: 'process group not proven gone after the attempt completed' };
+  releaseLocks(S, a);
+  return true;
+}
+
+/** D10: a runner result is COMPLETED and valid when gateRunner accepted its sealed frame: an exit code, no refusal or error. */
+export const runnerCompleted = (r) => Boolean(r) && !r.error && Number.isInteger(r.exitCode) && r.timedOut !== true;
+
+/**
+ * The one settle of a RED, proof, unit-check, early-check or evidence runner after gateRunner's `done`: today's rule (an
+ * unproven group -> false: the caller records `unknown` and quiescence_unknown, nothing recorded), except that a completed
+ * valid result (runnerCompleted) is never stalled on cleanup: retireOrLeave (D10).
+ */
+export async function retireRunner(S, a, isAlive, result) {
+  const valid = runnerCompleted(result);
+  if (result?.quiescent !== true && !valid) return false;
+  return retireOrLeave(S, a, isAlive, 'exited', { owned: true }, valid);
+}
+
+/** The persistence guard: attempts in a terminal status that never passed through retire() or retireOrLeave(). */
+export const unretired = (S) => (S.attempts ?? []).filter(a => !LIVE.includes(a.status) && a.quiesced !== true && a.leftover_process === undefined);

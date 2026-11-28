@@ -1359,7 +1359,7 @@ const T0_REPORT_LINES = [
   '',
   'This repository declares T0 fast checks. Before you hand over, on your working tree (committed or not), run',
   '`node scripts/fast-checks.mjs run --repo <repo> --base <base sha>` from the ship-ticket skill directory and fix',
-  'every failure; a timeout is a failure. Then add the `report` object it prints as a fifth key `t0`, so the block',
+  'every failure. Then add the `report` object it prints as a fifth key `t0`, so the block',
   'has these five keys. The orchestrator checks it with `fast-checks.mjs verify` and does not freeze a candidate whose',
   '`t0` is missing (`fast_check_missing`) or failed; the carrier itself does not refuse it. T0 is fast feedback, not proof of',
   'correctness.',

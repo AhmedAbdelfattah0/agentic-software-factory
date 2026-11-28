@@ -44,6 +44,8 @@ if (beh === 'held') process.exit(75);
 if (beh === 'lock') { process.stderr.write('run-engine: lock_held'); process.exit(1); } // the engine refused before doing anything
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stderr.write('run-engine: lock_held'); process.exit(1); } }
 if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
+// D10: a lingering descendant AND no valid result (the engine refused before doing anything): the strict path stays.
+if (beh === 'linger_lock') { require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref(); process.stderr.write('run-engine: lock_held'); process.exit(1); }
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));
 const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(S)); fs.renameSync(sf + '.tmp', sf); };

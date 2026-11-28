@@ -642,13 +642,12 @@ test('X mark failed->pending that clears quiescence_unknown records the authoriz
   assert.equal(ev.reason, 'owner confirmed the worker tree is gone');
 });
 
-test('X a timeout uses the clamped value the dispatch was validated with', async (t) => {
-  // A DAG timeout below the carrier minimum is clamped to 1000 ms for both validation and the timer.
-  const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { waitFor: '/nonexistent-never' } } });
+test('X (D10) a DAG timeoutMs below 1 s is recorded as the normalized 1000 ms estimate; a worker past it is never killed', async (t) => {
+  const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 1500 } } });
   await init(fx.ctx());
-  const started = Date.now();
   const r = await drive(fx.ctx());
-  assert.equal(r.nodes.a.state, 'failed');
-  assert.ok(Date.now() - started >= 1000, 'the timer fired at the clamped 1000 ms, not at 1 ms');
+  assert.equal(r.nodes.a.state, 'done');
+  const a = fx.readState().attempts.find(x => x.node === 'a');
+  if (a.deadline) assert.equal(a.deadline.limit_ms, 1000, 'the estimate is the normalized value');
   await delay(0);
 });

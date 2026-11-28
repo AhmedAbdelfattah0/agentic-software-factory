@@ -140,23 +140,25 @@ test('a durable state whose policy version, S.durable and placement disagree is 
 
 // ---------------------------------------------------------------- N1/N2: the deadline sweep (test clock)
 
-test('N1 kill -9 driver + hung worker: frozen recovery leaves it running; the sweep kills it after its persisted deadline (timed_out)', { skip: SKIP }, async (t) => {
+test('N1 (D10) kill -9 driver + hung worker: the sweep at 10x and 100x its recorded estimate never signals it; it keeps running, its measured duration is recorded', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
   assert.equal(fx.cli('resume').status, 0);
   assert.ok(groupAlive(a.pgid), 'resume does not bound a live worker');
   const clock = await clockFor(a);
-  await sweep(fx, clock.at(LIMIT_MS - 1));
-  assert.ok(groupAlive(a.pgid), 'before its deadline the worker is not signalled');
-  await sweep(fx, clock.at(LIMIT_MS + 1));
-  assert.ok(await waitUntil(() => !groupAlive(a.pgid), 10000), 'HAZARD: after kill -9 of its driver nothing bounded the hung worker');
-  const b = attemptOf(fx.repo, a.attempt_id);
-  assert.equal(b.status, 'timed_out');
-  assert.equal(b.quiesced, true);
-  assert.equal(b.deadline.timed_out.signalled, true);
-  assert.equal(readJson(stateOf(fx.repo)).nodes.a.state, 'failed');
+  for (const factor of [10, 100]) {
+    const r = await sweep(fx, clock.at(LIMIT_MS * factor));
+    assert.deepEqual(r.swept.map(x => [x.attempt_id, x.action, x.charged_ms]), [[a.attempt_id, 'none', LIMIT_MS * factor]]);
+    assert.ok(groupAlive(a.pgid), `at ${factor}x its estimate the worker is not signalled: elapsed time never kills it`);
+    const b = attemptOf(fx.repo, a.attempt_id);
+    assert.deepEqual([b.status, b.deadline.limit_ms, b.deadline.charged_ms], ['launched', LIMIT_MS, LIMIT_MS * factor], 'estimate and actual are recorded');
+    assert.equal(b.deadline.timed_out, undefined);
+  }
+  const s = readJson(stateOf(fx.repo));
+  assert.equal(s.nodes.a.state, 'running');
+  assert.deepEqual(codes(s), [], 'no judgment, no warning');
 });
 
-test('N2 90% consumed across repeated enforcer outages, restarts, a sleep and wall-clock steps: consumed execution never disappears, the deadline fires once past it', { skip: SKIP }, async (t) => {
+test('N2 90% consumed across repeated enforcer outages, restarts, a sleep and wall-clock steps: consumed execution never disappears; reaching the estimate signals nothing (D10)', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
   const clock = await clockFor(a);
   const realNow = Date.now;
@@ -179,14 +181,15 @@ test('N2 90% consumed across repeated enforcer outages, restarts, a sleep and wa
   await sweep(fx, clock.at(Math.round(LIMIT_MS * 0.5))); // a backwards reading never reduces a recorded charge
   assert.equal(charged(), Math.round(LIMIT_MS * 0.9), 'consumed execution never disappears');
   await sweep(fx, clock.at(LIMIT_MS));
-  assert.ok(await waitUntil(() => !groupAlive(a.pgid), 10000), 'the first observation at the deadline kills the group');
-  assert.equal(attemptOf(fx.repo, a.attempt_id).status, 'timed_out');
+  assert.equal(charged(), LIMIT_MS, 'the measured duration reaches the estimate');
+  assert.ok(groupAlive(a.pgid), 'D10: reaching the estimate signals nothing');
+  assert.equal(attemptOf(fx.repo, a.attempt_id).status, 'launched');
 });
 
 // ---------------------------------------------------------------- N3 and Codex 1: no signal without positive identity
 
 for (const [name, edit] of [['null', (b) => { b.leader_start = null; }], ['mismatched (a reused pid)', (b) => { b.leader_start = 'Thu Jan  1 00:00:00 1970'; }]]) {
-  test(`N3 ${name} leader_start: an expired deadline sends no signal, the attempt is unknown and its slot stays charged`, { skip: SKIP }, async (t) => {
+  test(`N3 ${name} leader_start: past its estimate, no signal, no judgment (D10); the live attempt keeps its slot`, { skip: SKIP }, async (t) => {
     const { fx, a } = await orphanedHang(t, { resources: ['db:main'] });
     const file = stateOf(fx.repo), s0 = readJson(file);
     edit(s0.attempts.find(x => x.attempt_id === a.attempt_id));
@@ -194,10 +197,10 @@ for (const [name, edit] of [['null', (b) => { b.leader_start = null; }], ['misma
     await sweep(fx, (await clockFor(a)).at(LIMIT_MS * 2));
     assert.ok(groupAlive(a.pgid), 'no signal reached the unverified group');
     const s = readJson(file), b = s.attempts.find(x => x.attempt_id === a.attempt_id);
-    assert.equal(b.status, 'unknown');
+    assert.equal(b.status, 'launched', 'elapsed time changes nothing');
     assert.notEqual(b.quiesced, true);
     assert.equal(s.locks['db:main'], a.attempt_id, 'the attempt keeps its resource lock (capacity stays charged)');
-    assert.ok(codes(s).includes('quiescence_unknown'));
+    assert.deepEqual(codes(s), []);
   });
 }
 
@@ -249,21 +252,28 @@ test('L1: a group already gone whose overrun was never seen alive is not turned 
   assert.equal(readJson(stateOf(fx.repo)).nodes.a.state, 'pending', 'resume re-queues it (no writes, no envelope), as before S1');
 });
 
-test('Codex 4 + L2: a sweep from another worktree kills an expired verified group; the deadline wins over an envelope written after it (kept as evidence); nothing is recorded against the caller\'s tree', { skip: SKIP }, async (t) => {
+test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt past its estimate; its result, completed after the estimate, is accepted once; nothing is recorded against the caller\'s tree', { skip: SKIP }, async (t) => {
   const fx = fixture(t, { config: { ...(await DEFAULT()), timeoutMs: LIMIT_MS }, commit: true, behaviour: { a: { hang: true } } });
   const { wt, cli } = linked(fx, 'feature');
   assert.equal(cli('init', { dag: fx.dagFile }).status, 0);
   const state = () => (existsSync(durableState(fx.repo)) ? durableState(fx.repo) : join(fx.repo, '.git', 'worktrees', 'feature', 'ai-skills', 'ship-ticket', 'T-1.state.json'));
   const a = await killDriverAfterLaunch(t, fx, wt, state);
-  writeFileSync(a.envelope_file, JSON.stringify({ exit_code: 0, stdout_file: a.out_file })); // "completed" after its deadline
   const { reconcileDeadlines } = await engine();
-  await reconcileDeadlines?.(fx.ctx({ deadlineClock: (await clockFor(a)).at(LIMIT_MS + 1) })); // from the MAIN checkout
-  assert.ok(await waitUntil(() => !groupAlive(a.pgid), 10000), 'the expired verified group was killed');
-  const s = readJson(state()), b = s.attempts.find(x => x.attempt_id === a.attempt_id);
-  assert.equal(b.status, 'timed_out', 'the deadline wins over the late envelope');
-  assert.equal(s.nodes.a.state, 'failed');
-  assert.equal(b.late_envelope?.exit_code, 0, 'the late envelope is kept as evidence');
-  assert.equal(b.envelope, undefined, 'it was never recorded as the attempt\'s result');
+  await reconcileDeadlines?.(fx.ctx({ deadlineClock: (await clockFor(a)).at(LIMIT_MS * 100) })); // from the MAIN checkout
+  assert.ok(groupAlive(a.pgid), 'never signalled for its duration');
+  let b = readJson(state()).attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.deepEqual([b.status, b.late_envelope, b.deadline.timed_out], ['launched', undefined, undefined]);
+  // the worker completes (100x after its estimate): a valid result, then its group ends
+  writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
+  writeFileSync(a.envelope_file, JSON.stringify({ exit_code: 0, stdout_file: a.out_file }));
+  killQuietly(a.pgid);
+  assert.ok(await waitUntil(() => !groupAlive(a.pgid), 10000));
+  assert.equal(cli('resume').status, 0);
+  const s = readJson(state());
+  b = s.attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.equal(b.status, 'exited');
+  assert.equal(s.nodes.a.state, 'done', 'the result completed after its estimate is accepted');
+  assert.equal(s.attempts.filter(x => x.node === 'a').length, 1, 'and never repeated');
 });
 
 test('L3: after a reboot (another boot id) the attempt is settled through settle(): a result written before the reboot is recorded, no pgid is probed or signalled', { skip: SKIP }, async (t) => {

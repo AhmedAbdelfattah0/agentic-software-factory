@@ -17,8 +17,13 @@ export const normDigest = (d) => (typeof d === 'string' ? d.replace(/^sha256-/, 
 export const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 /** A judgment point for STATUS.judgments. */
 export const judgment = (code, node, reason) => ({ code, ...(node ? { node } : {}), reason });
-/** The timeout the carrier validates (1 s .. 1 h); the engine's timers use the same clamped value. */
-export const clampTimeout = (ms) => Math.min(3600000, Math.max(1000, ms));
+/**
+ * D10: the recorded duration ESTIMATE of an attempt (config.timeoutMs, or an early-check entry's own timeoutMs), never a
+ * limit: no timer, sweep or gate reads it to stop work. The 1 s .. 1 h normalization of the former timer clamp is kept only
+ * so that proof command digests and the recorded `deadline.limit_ms`/`timeout_ms` of existing runs stay byte-identical;
+ * null when no estimate is configured.
+ */
+export const estimateMs = (ms) => (Number.isInteger(ms) && ms > 0 ? Math.min(3600000, Math.max(1000, ms)) : null);
 export const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const strings = (v) => Array.isArray(v) && v.every(x => typeof x === 'string');
 /** Plan roots a worker may never own (carrier.mjs PLAN_ROOTS). */
@@ -180,7 +185,7 @@ function validateSecurity(nodes, c, bad) {
  * S5 (P5a): `config.earlyChecks` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) enables the pre-review
  * `gate prove` (engine-prove.mjs): the repository's declared working-tree early checks and the bounded proof, both before REVIEW.
  * Only with it may a testCommands entry carry the per-entry fields below; a DAG without it is validated and run as before.
- *   timeoutMs  the entry's own deadline (1 s .. 1 h; default config.timeoutMs)
+ *   timeoutMs  the entry's own duration estimate (1 s .. 1 h; default config.timeoutMs): telemetry only, never a limit (D10)
  *   resource, role ('setup' | 'consumer' | 'teardown'), after [entry names]: the D8 setup/consumer/teardown contract.
  * The run order is the declaration order (bound by the DAG digest): the engine never reorders entries. `after` may name only an
  * EARLIER entry, and for each declared resource every consumer must declare (directly or through `after`) every setup of it, and
@@ -222,7 +227,7 @@ function validateEarlyChecks(c, bad) {
   for (const [i, name] of names.entries()) {
     const e = cmds[name];
     if (e.timeoutMs !== undefined && !(Number.isInteger(e.timeoutMs) && e.timeoutMs >= 1000 && e.timeoutMs <= 3600000))
-      bad(`config.testCommands.${name}.timeoutMs must be an integer in [1000, 3600000] (the entry's own deadline)`);
+      bad(`config.testCommands.${name}.timeoutMs must be an integer in [1000, 3600000] (the entry's own duration estimate, never a limit)`);
     if ((e.role === undefined) !== (e.resource === undefined)) bad(`config.testCommands.${name}: resource and role are declared together`);
     if (e.role !== undefined && !ENTRY_ROLES.includes(e.role)) bad(`config.testCommands.${name}.role must be ${ENTRY_ROLES.join('|')}`);
     if (e.resource !== undefined && !(typeof e.resource === 'string' && SAFE_NAME.test(e.resource))) bad(`config.testCommands.${name}.resource must be a safe name`);
@@ -263,7 +268,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
   if (typeof c.provider !== 'string') bad('config.provider required');
   if (!['subscription', 'api', undefined].includes(c.billing)) bad('config.billing must be subscription or api');
   if (!Number.isInteger(c.width ?? 1) || (c.width ?? 1) < 1 || (c.width ?? 1) > 32) bad('config.width must be 1..32');
-  if (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1) bad('config.timeoutMs must be a positive integer');
+  // D10: config.timeoutMs is an optional duration estimate (telemetry), never a limit; a present value is a positive integer.
+  if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1)) bad('config.timeoutMs must be a positive integer');
   const ex = c.candidateExclusions;
   const pinned = ticket ? [`.specs/plans/${ticket}.md`, 'session-log.md'] : null;
   if (ex !== undefined && !(strings(ex) && (ticket ? exactExclusions(ex, ticket)
@@ -287,7 +293,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   }
   if (c.testKinds !== undefined && !(isObj(c.testKinds) && Object.keys(c.testKinds).join() === 'policy' && c.testKinds.policy === 1)) bad('config.testKinds must be exactly { policy: 1 }');
   // S1 (P1): every new run is a durable run (lib/run-placement.mjs: state, log, usage, attempts and lock in the git common
-  // dir; a persisted deadline per launched attempt). `false` is the documented escape hatch to the legacy per-worktree
+  // dir; a persisted duration record per launched attempt, D10: telemetry only). `false` is the documented escape hatch to the legacy per-worktree
   // placement; `{ version: 1 }` states the default explicitly. An engine without S1 refuses the field (unknown config).
   if (c.durableRun !== undefined && c.durableRun !== false && !(isObj(c.durableRun) && Object.keys(c.durableRun).join() === 'version' && c.durableRun.version === 1))
     bad('config.durableRun must be false (the legacy per-worktree placement) or exactly { version: 1 }');

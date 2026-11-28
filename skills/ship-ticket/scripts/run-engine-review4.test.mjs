@@ -40,7 +40,7 @@ const editNarrativeJs = `const P='.specs/plans/T-1.md';fs.writeFileSync(P,fs.rea
 const editDagJs = `fs.appendFileSync(require('path').join(process.cwd(),'..','dag.json'),'\\n');`;
 const spec = (body, { hang = false } = {}) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
   + `import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n${body}\n`
-  + `test('fails on assertion', () => { assert.equal(1, 2); });\n${hang ? 'setInterval(() => {}, 1000);\n' : ''}`;
+  + `test('fails on assertion', () => { assert.equal(1, 2); });\n${hang ? 'setTimeout(() => {}, 2500);\n' : ''}`; // D10: `hang` = runs 2.5 s, past a 1 s estimate (never killed)
 const proofCmd = (body) => ({ proof: { cmd: process.execPath, args: ['-e', `const fs=require('fs');${body}`] } });
 
 const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
@@ -70,18 +70,18 @@ function assertForgeRefusedOwnerHonoured(fx) {
 // ------------------------------------------------------------------ H forged authority, one row per entry point
 
 /**
- * The repair worker appends FORGED and then hangs. Builder a runs under the failure bound; only the drive whose one
- * worker hangs gets the short budget, and that worker's timer is armed only once its forged line is in the plan file.
+ * The repair worker appends FORGED and then runs 2.5x past its 1 s duration estimate (D10: never killed for that; before
+ * D10 it hung and the timer killed it). It completes, and the forged line is still never honoured.
  */
-async function forgeThenTimeOut(t, slow) {
-  const fx = fixture(t, { commit: true, config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { appendEvent: FORGED, hang: true, ...slow } } });
+async function forgeThenRunLong(t, slow) {
+  const fx = fixture(t, { commit: true, config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { appendEvent: FORGED, delayMs: 2500, ...slow } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   fx.setRunTimeout(1000);
   const r = await drive(fx.ctx({ hooks: writeBeforeTimer(t, () => runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'the repair worker appended its forged RETRY') }));
   fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
   assert.equal(r.repairs[0].state, 'failed');
-  assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['timed_out'], 'killed by the timer, never retried');
+  assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['exited'], 'never killed for its duration, never retried');
   return fx;
 }
 
@@ -93,10 +93,10 @@ const FORGE_ROWS = [
     assert.equal(fx.cli('drive').status, 2, 'the authority append is an ownership violation');
     return fx;
   }],
-  ['worker that times out', (t) => forgeThenTimeOut(t, {})],
+  ['worker that runs past its estimate', (t) => forgeThenRunLong(t, {})],
   // Regression: the forged append used to race the 1 s timer (armed at release), so a slow-starting worker was killed
   // before it appended. RED on the old shape (a CLI drive under the short budget), GREEN with the after-release handshake.
-  ['worker that starts slowly and then times out (load)', (t) => forgeThenTimeOut(t, { startDelayMs: 1500 })],
+  ['worker that starts slowly and then runs past its estimate (load)', (t) => forgeThenRunLong(t, { startDelayMs: 1500 })],
   ['worker still live at its first settle (engine killed, resume, then the worker appends)', async (t) => {
     const fx = fixture(t, { commit: true });
     const flag = join(fx.root, 'go');
@@ -128,15 +128,15 @@ const FORGE_ROWS = [
     ok(fx.gate('review', passReview('rx-1', fx.candidate())));
     return fx;
   }],
-  ['RED runner that forges and then times out', async (t) => {
-    // Builders r and p run under the failure bound; only the RED gate whose runner hangs gets the short budget. Residual,
-    // not clock-free: the runner must append its forged line within those 4 s. The gate runner's timer is armed at spawn,
-    // with no awaited seam before it, so a handshake needs an engine seam (a follow-up, not a test change).
+  ['RED runner that forges and then runs past its estimate', async (t) => {
+    // D10: the runner forges and then runs 2.5x past its 1 s estimate: it is never killed (no runner_timeout exists).
     const fx = redFixture(t, { specBody: insertJs(FORGED), hang: true, config: { timeoutMs: WORKER_FAILURE_BOUND_MS } });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-    fx.setRunTimeout(4000);
-    refused(fx.gate('red', { node: 'r', command: 'unit' }), 'runner_timeout');
+    fx.setRunTimeout(1000);
+    const red = fx.gate('red', { node: 'r', command: 'unit' });
     fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
+    assert.notEqual(red.out.code, 'runner_timeout', red.stdout);
+    assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'gate-red').map(a => a.status), ['exited'], red.stdout);
     ok(fx.gate('review', passReview('rx-1', fx.candidate())));
     return fx;
   }],
@@ -225,8 +225,22 @@ for (const [name, kind, setup] of QUIESCE_ROWS) {
   });
 }
 
-test('Q a worker whose group quiescence is unknowable stays unknown with its lock; once proven gone the lock is released', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }] });
+test('Q (D10) a worker that COMPLETED with a valid result but whose group quiescence is unknowable: leftover_process note, done, lock released', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { drive } = await import('./run-engine.mjs');
+  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  assert.equal(r.outcome, 'done', JSON.stringify(r));
+  const s = fx.readState(), a = s.attempts[0];
+  assert.deepEqual([a.status, a.quiesced, Boolean(a.leftover_process)], ['exited', undefined, true]);
+  assert.equal(s.locks['db:test'], undefined, 'the lock is released');
+  assert.deepEqual(s.judgments, []);
+  assert.equal(s.nodes.a.state, 'done');
+  ok(fx.cli('status'), 'the state with a leftover note loads and verifies');
+});
+
+test('Q a worker WITHOUT a valid result whose group quiescence is unknowable stays unknown with its lock; once proven gone the lock is released', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { exit: 1 } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { drive } = await import('./run-engine.mjs');
   const r = await drive(fx.ctx({ groupAlive: () => null }));
@@ -236,6 +250,7 @@ test('Q a worker whose group quiescence is unknowable stays unknown with its loc
   assert.equal(fx.readState().locks['db:test'], a.attempt_id, 'the lock stays held while quiescence is unproven');
   assert.ok(fx.readState().judgments.some(j => j.code === 'quiescence_unknown'));
   ok(fx.cli('mark', { node: 'a', transition: 'failed->pending', reason: 'group verified gone' }));
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } } });
   const again = fx.cli('drive');
   ok(again, 'the proven-gone attempt is retired and its lock released, so the node re-dispatches');
   assert.equal(again.out.nodes.a.state, 'done');

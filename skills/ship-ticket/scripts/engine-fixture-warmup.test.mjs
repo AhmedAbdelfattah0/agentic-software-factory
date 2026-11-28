@@ -16,6 +16,8 @@ test('fixture warms the fake claude, leaving no run log line and an auth exec th
 });
 
 // ---- Guard (load-sensitive engine tests, PR #84): a short run-wide timeoutMs must not bound work that should finish by itself.
+// D10: nothing enforces timeoutMs any more (it is a duration estimate); the guard is kept so a short value stays a deliberate,
+// documented choice.
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,19 +35,17 @@ const SHORT_TIMEOUT_ALLOWED = [
   ['gate-security.test.mjs', "baselineCandidate: 'sha256:base', timeoutMs: 1000, resources: [], ...over });", 1, 'redIn: gateRed function input with a fake spawnRunner'],
   ['run-engine-cr38.test.mjs', "const DAG = (node = {}, config = {}) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000, ...config },", 1, 'validated only, never driven'],
   ['run-engine-cr38.test.mjs', "const redInput = (specs) => ({ state: { nodes: {} }, node: 'r', command: { cmd: 'x', args: [] }, format: 'tap', specs, baselineCandidate: 'sha256:base', timeoutMs: 1000 });", 1, 'gateRed function input, never spawned'],
-  ['run-engine-cr38.test.mjs', "const fx = fixture(t, { config: { timeoutMs: 1000, budget: { ticket_tokens: 1000000 } }, behaviour: { a: { hang: true } } });", 1, "4505924504 hang-only: the run's one worker hangs, no proof or check runs"],
-  ['run-engine-repair.test.mjs', "const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { waitFor: '/nonexistent-never' } } });", 1, "hang-only: the clamp test's one worker never finishes"],
   ['run-engine-record.test.mjs', "const dag = (config = {}) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000, ...config }, nodes: [{ id: 'a', promptFile: '/p' }] });", 1, 'validated only, never driven'],
   ['run-engine-record.test.mjs', "const DAG = JSON.stringify({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000 }, nodes: [{ id: 'a', promptFile: '/p' }] });", 1, 'digest literal only, never driven'],
   ['run-engine-unit-review.test.mjs', "const dagOf = (nodes, config = {}) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000, testCommands: { ok: PASS }, ...config },", 1, 'validated only, never driven'],
   ['run-engine-unit-review.test.mjs', "writeFileSync(f, J({ phase: 'REPAIR', provider: 'claude', nodeId: `repair-${rx}`, workdir: fx.repo, ownership: { writes: [rx === 'urx-1' ? 'src/a.txt' : 'src/b.txt'] }, timeoutMs: 10000,", 1, 'carrier inspect input: validated, nothing is dispatched'],
   ['run-engine-units.test.mjs', "config: { provider: 'claude', timeoutMs: 1000, testCommands: { ok: PASS }, ...config },", 1, 'dagOf: validated only, never driven'],
-  ['run-engine-prove-r1.test.mjs', "c2: { ...consumer('c2', true), timeoutMs: 1500, resource: 'db', role: 'consumer', after: ['seed'] },", 1, 'S5 R2: per-entry deadline of the one hanging consumer only; the run-wide bound stays 120 s'],
-  ['run-engine-prove-r1.test.mjs', "const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: { hang: { cmd: NODE, args: ['-e', ''], timeoutMs: 1000 } } } });", 1, 'S5 K5: the one entry runs on an injected unkillable launcher that never finishes; nothing else runs'],
-  ['run-engine-prove-r2.test.mjs', "const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: { hang: { cmd: NODE, args: ['-e', ''], timeoutMs: 1000 } } } });", 1, 'S5 K6: the one entry runs on an injected REAL launcher child that never finishes; nothing else runs'],
-  ['run-engine-prove.test.mjs', "slow: entry(holder.root, 'slow', hang, { timeoutMs: 1500, resource: 'db', role: 'consumer', after: ['seed'] }),", 1, 'S5 per-entry deadline of the one hanging proof entry only; the run-wide bound stays 120 s'],
+  ['run-engine-prove-r1.test.mjs', "c2: { ...consumer('c2', true), timeoutMs: 1500, resource: 'db', role: 'consumer', after: ['seed'] },", 1, 'S5 R2: the per-entry duration estimate of the one failing consumer (D10: never a limit)'],
+  ['run-engine-prove.test.mjs', "slow: entry(holder.root, 'slow', hang, { timeoutMs: 1500, resource: 'db', role: 'consumer', after: ['seed'] }),", 1, 'S5 E4: the per-entry duration estimate a slow entry exceeds (D10: never a limit)'],
   ['run-engine-prove.test.mjs', "const withField = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['-e', ''], timeoutMs: 5000 } } } });", 1, 'init is refused (dag_invalid), never driven'],
-  ['run-engine.test.mjs', "const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { hang: true } } });", 2, "hang-only: AC1 and AC4, the run's one worker hangs on every attempt"],
+  ['run-engine.test.mjs', "const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 2 * HANG_TIMEOUT_MS } } });", 1, 'D10 AC4: the estimate the worker exceeds on purpose; nothing enforces it'],
+  ['run-engine-repair.test.mjs', "const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 1500 } } });", 1, 'D10 X: the normalized estimate the worker exceeds; nothing enforces it'],
+  ['carrier-usage.test.mjs', 'const result = await dispatch(config(fx, { timeoutMs: 1000 }), { env, verifySubscription: () => true, handleSignals: false });', 1, 'D10: the estimate the worker exceeds on purpose; nothing enforces it'],
   ['run-engine.test.mjs', "const base = { schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000 }, nodes: [{ id: 'a', promptFile: 'p.txt' }] };", 1, 'validated only, never driven'],
 ];
 

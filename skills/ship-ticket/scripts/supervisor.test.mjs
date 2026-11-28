@@ -317,28 +317,27 @@ test('never drive or repair while a review op of that ticket is live', { skip: S
 
 // ------------------------------------------------------------------------------------------------- deadlines, sweep, non-overlap
 
-test('a hung drive is killed at its persisted bound by the sweep; the next tick records it timed out and does not re-run it', { skip: SKIP }, async (t) => {
+test('D10: a drive 100x past its recorded duration estimate is never killed by the sweep; the sweep reports measured vs estimated duration only', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await tick(opts(dir), worldDeps(dir));
   const op = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
   await waitFor(() => count(dir, (e) => e.kind === 'drive') === 1, 'drive started');
+  t.after(() => { try { process.kill(-op.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(alive(op.pgid));
-  const within = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(within.out.ops[op.op_id], 'within_bound');
-  setClock(dir, 1000000000 + (DRIVE_BOUND_MS + 1) * 1e6);
-  const s = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s.out.ops[op.op_id], 'killed');
-  assert.equal(s.out.settlement, 'recorded');
-  assert.equal(alive(op.pgid), false);
+  assert.equal(op.deadline.limit_ms, DRIVE_BOUND_MS, 'the estimate is recorded on the op');
+  for (const factor of [10, 100]) {
+    setClock(dir, 1000000000 + factor * DRIVE_BOUND_MS * 1e6);
+    const s = await sweep(opts(dir), worldDeps(dir));
+    assert.deepEqual(s.out.ops[op.op_id], { charged_ms: factor * DRIVE_BOUND_MS, estimate_ms: DRIVE_BOUND_MS }, JSON.stringify(s.out));
+    assert.equal(s.out.settlement, undefined, 'nothing is settled by the sweep');
+    assert.ok(alive(op.pgid), `still running at ${factor}x its estimate: elapsed time never kills it`);
+  }
   const t2 = await tick(opts(dir), worldDeps(dir));
-  const J = journal(dir);
-  // the killed drive recorded nothing in the engine: nothing ran, so it is re-tried under a derived generation (bounded)
-  assert.equal(J.ops[op.op_id].result.outcome, 'nothing_ran');
-  assert.ok(J.ops[op.op_id].result.timed_out, 'the bound that killed it is kept');
-  assert.equal(t2.out.tickets.T1.launched.op_id, `${op.op_id}.r1`);
+  assert.equal(journal(dir).ops[op.op_id].state, 'acted', 'still the same live op: never re-run, never Blocked');
+  assert.equal(t2.out.tickets.T1?.launched, undefined, 'no second drive while the first runs');
 });
 
-test('the sweep runs and enforces while a tick hangs holding the journal lock; it kills the tick at its bound; ticks never overlap', { skip: SKIP }, async (t) => {
+test('D10: the sweep never kills a tick that hangs holding the journal lock, however far past its estimate; ticks never overlap', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]);
   const hung = spawn(process.execPath, [HELPER, 'tick', dir, 'after-tick-start:1 hang'], { env: { ...process.env, SUP_WORLD: dir }, stdio: 'ignore' });
   t.after(() => { try { hung.kill('SIGKILL'); } catch { /* gone */ } });
@@ -346,15 +345,17 @@ test('the sweep runs and enforces while a tick hangs holding the journal lock; i
   const busy = await tick(opts(dir), worldDeps(dir));
   assert.equal(busy.out.outcome, 'busy', 'a second tick while one runs does nothing');
   assert.equal(effects(dir).length, 0);
-  const s1 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s1.out.tick, 'within_bound');
-  assert.deepEqual(Object.keys(s1.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
-  setClock(dir, 1000000000 + (TICK_BOUND_MS + 1) * 1e6);
-  const s2 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s2.out.tick, 'killed');
+  setClock(dir, 1000000000 + 100 * TICK_BOUND_MS * 1e6);
+  const s = await sweep(opts(dir), worldDeps(dir));
+  assert.deepEqual(s.out.tick, { charged_ms: 100 * TICK_BOUND_MS, estimate_ms: TICK_BOUND_MS });
+  assert.deepEqual(Object.keys(s.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(hung.exitCode, null, 'the hung tick is not killed');
+  assert.equal(hung.signalCode, null);
+  hung.kill('SIGKILL'); // the owner ends it (the accepted slow-vs-hung limitation); then the wave resumes
   await waitFor(() => hung.exitCode !== null || hung.signalCode !== null, 'hung tick gone');
   setClock(dir, 1000000000);
-  const J = await settleAll(dir); // the dead tick's lock is recovered (dead pid); the wave resumes from persisted state
+  const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1);
 });
 
@@ -474,10 +475,24 @@ test('a ticket whose plan binding fails later is parked alone; a wave never STAR
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind !== 'drive'), 0, 'the unbound ticket took no new step');
 });
 
-test('an envelope alone is not terminal: a launch whose group still has a live member stays unsettled, then Blocks (bounded)', { skip: SKIP }, async (t) => {
+test('D10: a finished launch with a valid result whose group still has a live member is recorded with a leftover_process note, never Blocked', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger' } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(existsSync(d.files.envelope));
+  assert.equal(d.state, 'recorded');
+  assert.equal(d.result.outcome, 'ran');
+  assert.deepEqual(d.result.leftover_process, { pgid: d.pgid }, 'a telemetry note, not a judgment');
+  assert.equal(J.blocked.T1, undefined, 'never Blocked for cleanup');
+  assert.ok(J.ship_ready.T2);
+});
+
+test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
+  const J = await settleAll(dir);
+  const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));
   assert.notEqual(d.state, 'recorded');
   assert.equal(J.blocked.T1.code, 'group_not_quiescent');

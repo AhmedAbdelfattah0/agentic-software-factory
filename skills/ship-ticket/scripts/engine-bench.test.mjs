@@ -106,13 +106,12 @@ test('S4 six nodes in two waves and a join all complete within the configured wi
   assert.deepEqual(r.shows.start_waves, [['n1', 'n2', 'n3'], ['n4', 'n5'], ['n6']]);
 });
 
-test('S5 failure and recovery: one retry on a provider error, none on a timeout, no second writer after a crash, a judgment for a crash with writes', { skip: N7_SKIP }, async () => {
+test('S5 failure and recovery: one retry on a provider error, a worker over its duration estimate completes once (D10), no second writer after a crash, a judgment for a crash with writes', { skip: N7_SKIP }, async () => {
   const r = await scenario('S5');
   assertResult(r, 'S5');
   const s = r.shows;
   assert.deepEqual([s.provider_error.node.state, s.provider_error.node.retries, s.provider_error.node.attempts, s.provider_error.writer_runs], ['failed', 1, 2, 2]);
-  assert.deepEqual([s.timeout.node.state, s.timeout.node.retries, s.timeout.node_attempts_recorded], ['failed', 0, 1]);
-  assert.match(s.timeout.reason, /timeout/, 'the failure is the timeout, not something incidental');
+  assert.deepEqual([s.over_estimate.node.state, s.over_estimate.node_attempts_recorded, s.over_estimate.writer_runs, s.over_estimate.judgments], ['done', 1, 1, []]);
   assert.match(s.provider_error.reason, /provider error/);
   assert.equal(s.engine_crash.killed_by, 'SIGKILL');
   assert.equal(s.engine_crash.state_after_resume_while_live, 'running');

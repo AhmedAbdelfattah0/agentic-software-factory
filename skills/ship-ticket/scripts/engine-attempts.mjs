@@ -8,14 +8,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { schedule, admit } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, LIVE, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, clampTimeout } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -203,18 +202,23 @@ const unquiet = (S, a, item) => {
   pushJudgment(S, 'quiescence_unknown', a.node, `cannot prove process group ${a.pgid ?? a.pid} has exited; nothing recorded`);
 };
 
+/** D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result (record()'s own success predicate). */
+const completedValid = (a, env) => Boolean(env) && env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, io.readIfExists(env.stdout_file));
+
 /**
  * Settle an attempt with no in-process owner, or one whose launcher just exited. Envelope present
  * or group gone: retire() kills and awaits any surviving group member first (whole-group
  * quiescence); only then is it recorded. A live group without an envelope -> 'live' (never a
- * duplicate writer); unknown quiescence -> judgment, locks kept; quiescent with no relevant writes
- * (or never released) -> re-queued.
+ * duplicate writer, however long it runs: elapsed time never settles an attempt, D10); unknown
+ * quiescence -> judgment, locks kept, EXCEPT a completed valid result (D10: retireOrLeave records
+ * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
+ * writes (or never released) -> re-queued.
  */
-export async function settle(E, a, { timedOut = false, wait = 0, owned = false, deadlineWins = false, bootEnded = false } = {}) {
+export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
   const { S } = E;
   const item = itemOf(S, a);
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
-  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the deadline sweep).
+  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the sweep).
   const how = { owned, bootEnded };
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
   let env = io.readJson(a.envelope_file);
@@ -226,18 +230,14 @@ export async function settle(E, a, { timedOut = false, wait = 0, owned = false, 
     let alive = E.alive(a.pgid);
     for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = io.readJson(a.envelope_file); }
     env ??= io.readJson(a.envelope_file);
-    if (!env && alive === true && !timedOut) return 'live';
+    if (!env && alive === true) return 'live';
   }
-  if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
-  // S1 (Codex 4): a deadline the sweep proved expired while the group was alive wins over an envelope written after it:
-  // the envelope is kept as evidence (late_envelope), never recorded as the attempt's result.
-  if (env && deadlineWins) { a.late_envelope = { file: a.envelope_file, exit_code: env.exit_code ?? null }; env = null; }
+  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, completedValid(a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
-  // Released and ran, but left no envelope (timeout, crash): its usage is unknown, never zero, so the
+  // Released and ran, but left no envelope (a crash): its usage is unknown, never zero, so the
   // budget is flagged unenforceable instead of admitting a redispatch against an under-count.
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
     source: 'engine', source_execution_id: a.attempt_id });
-  if (timedOut) { a.status = 'timed_out'; item.state = 'failed'; item.reason = 'timeout (never retried automatically)'; return; }
   const changed = changes(E, a);
   if (changed === null) {
     a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
@@ -301,12 +301,12 @@ export async function reconcile(E, wait) {
 async function runAttempt(E, job) {
   const { ctx, S, P } = E;
   const { item } = job, cfg = S.config, platform = ctx.platform ?? process.platform;
-  const timeoutMs = clampTimeout(cfg.timeoutMs);
+  const estimate = estimateMs(cfg.timeoutMs); // D10: the recorded duration estimate, never a limit
   item.state = 'running';
   let plan;
   try {
     plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-      ownership: { writes: job.writes, othersOwned: job.othersOwned }, timeoutMs, billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+      ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
       promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
       complexity: job.complexity ?? item.complexity ?? 'medium', modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
   } catch (e) { item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; }
@@ -341,20 +341,14 @@ async function runAttempt(E, job) {
     await io.boundary(ctx.hooks, 'after-spawn', { attempt_id: id });
     if (!child.pid) { await exited; await settleSpawnFailure(E, a, item); return true; }
     a.pid = child.pid; a.pgid = platform === 'win32' ? null : child.pid; a.leader_start = leaderStart(a.pgid); a.status = 'launched';
-    armAttempt(S, a, timeoutMs, ctx.deadlineClock); // S1: persisted with the pid, before the release byte
+    armAttempt(S, a, estimate, ctx.deadlineClock); // S1: persisted with the pid, before the release byte (D10: telemetry record)
     await E.commit();
     await io.boundary(ctx.hooks, 'after-pid', { attempt_id: id, pid: a.pid, pgid: a.pgid });
     await new Promise(r => child.stdin.end(io.RELEASE, r));
     await io.boundary(ctx.hooks, 'after-release', { attempt_id: id });
-    let timedOut = false, killing = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killing = platform === 'win32' ? spawnSync('taskkill', ['/pid', String(a.pid), '/T', '/F'], { stdio: 'ignore', timeout: 30000 }) : io.killGroup(a.pgid, E.alive);
-    }, timeoutMs);
+    // D10: no timer. The attempt runs until it ends by itself, however far past its estimate; elapsed time never kills it.
     await exited;
-    clearTimeout(timer);
-    await killing;
-    await settle(E, a, { timedOut, wait: 2000, owned: true });
+    await settle(E, a, { wait: 2000, owned: true });
     await E.commit();
     return true;
   } finally { E.live.delete(id); }

@@ -12,10 +12,10 @@ import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { gateRed, gateReview, gateShipReady, specResults } from './gate.mjs';
 import * as io from './engine-io.mjs';
-import { retire, leaderStart, LIVE } from './engine-quiesce.mjs';
+import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, waiverState } from './engine-authority.mjs';
-import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, clampTimeout, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
+import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
@@ -98,7 +98,7 @@ async function redGate(E, input, candidate) {
   if (pin.code) return gateNo(pin.code, [pin.reason]);
   const baseCommit = baseCommit_(E.ctx.repoRoot, E.S);
   const v = await gateRed({ state: E.S, node: node.id, command: { cmd: runner.cmd, args: runner.args ?? [] }, format: runner.format,
-    specs: pin.specs, baselineCandidate: candidate, timeoutMs: clampTimeout(E.S.config.timeoutMs), resources: [...node.resources], ...(slot ? { slot } : {}) }, runnerDeps(E));
+    specs: pin.specs, baselineCandidate: candidate, timeoutMs: estimateMs(E.S.config.timeoutMs), resources: [...node.resources], ...(slot ? { slot } : {}) }, runnerDeps(E));
   E.S = v.state; // gateRed re-verified the binding (deps.verifyBinding) before committing any evidence
   if (v.ok && slot) Object.assign(E.S.gates.red_addendum[slot.key], { command: runner.name, base_commit: baseCommit });
   else if (v.ok) { Object.assign(E.S.gates.red[node.id], { command: runner.name, base_commit: baseCommit }); delete E.S.gates.red_invalid?.[node.id]; }
@@ -270,14 +270,14 @@ export async function runProof(E, { only = null, resolved = null } = {}) { // S5
     const args = c.evidence ? (c.args ?? []).filter(x => x !== '{files}').map(x => x.replace('{report}', REPORT_FD)) : c.args ?? [];
     let result;
     try {
-      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: resolved?.[name] ?? c.cmd, args }, timeoutMs, ...(c.evidence ? { report: true } : {}) });
+      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: resolved?.[name] ?? c.cmd, args }, ...(c.evidence ? { report: true } : {}) }); // D10: no time limit
       Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
-      armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only
+      armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
       await E.commit();
       launch.release();
       result = await launch.done;
     } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
-    if (result.quiescent !== true || !(await retire(E.S, a, E.alive, 'exited', { owned: true }))) {
+    if (!(await retireRunner(E.S, a, E.alive, result))) {
       a.status = 'unknown';
       const reason = `cannot prove proof runner group ${a.pgid ?? a.pid} (${name}) has exited; no local proof recorded`;
       if (!E.S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === name)) E.S.judgments.push(judgment('quiescence_unknown', name, reason));
@@ -545,14 +545,14 @@ async function runEvidence(E, M, d, point) {
   await E.commit();
   let result, typed = null;
   try {
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command: d.command, timeoutMs: clampTimeout(S.config.timeoutMs), report: true });
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command: d.command, report: true }); // D10: no time limit
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
-    armAttempt(S, a, clampTimeout(S.config.timeoutMs), E.ctx.deadlineClock); // S1: durable run only
+    armAttempt(S, a, estimateMs(S.config.timeoutMs), E.ctx.deadlineClock); // S1: durable run only (D10: telemetry record)
     await E.commit();
     launch.release();
     result = await launch.done;
   } catch (e) { typed = TYPED_RUNNER_REFUSALS.has(e?.code) ? e.code : null; result = { exitCode: null, timedOut: false, error: e.message, quiescent: true }; } // retire() decides
-  if (result.quiescent !== true || !(await retire(S, a, E.alive, 'exited', { owned: true }))) {
+  if (!(await retireRunner(S, a, E.alive, result))) {
     a.status = 'unknown';
     const reason = `cannot prove evidence runner group ${a.pgid ?? a.pid} (${T.entry}) has exited; no evidence recorded`;
     if (!S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === T.entry)) S.judgments.push(judgment('quiescence_unknown', T.entry, reason));

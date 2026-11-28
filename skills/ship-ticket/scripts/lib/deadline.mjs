@@ -1,14 +1,19 @@
 /**
- * Persisted attempt deadlines and the D5 consumed-execution measurement (S1, P1). Node built-ins only, no local imports.
+ * Persisted attempt duration records and the D5 consumed-execution measurement (S1, P1). Node built-ins only, no local imports.
+ *
+ * D10 (owner, 2026-11-28): execution duration is PASSIVE TELEMETRY. The record keeps its S1 name and fields (`deadline`,
+ * `limit_ms`, `charged_ms`; persisted state is never renamed), but `limit_ms` is the recorded ESTIMATE and `charged_ms`
+ * the measured duration: nothing in the engine or the supervisor signals, fails or settles an attempt because a record
+ * shows its estimate exceeded. The boot identity stays a recovery proof (another boot id: every process of the start boot
+ * is gone).
  *
  * STATUS: the measurement mechanism below is UNQUALIFIED. Its design and the G0 falsification fixtures (§8 P1-M a-f) are in
  * lib/deadline-g0.test-helper.mjs and the S1 report; not every fixture can run on a host in-session (a real wall-clock
  * step, host sleep and reboot cannot), so G0 has NOT passed and `MEASUREMENT_QUALIFIED` is false. While it is false the
- * engine never derives a signal from a measurement: the real clock is bound for ARMING only (the persisted origin), never
- * for enforcement; the sweep (`run-engine.mjs reconcile --deadlines`) classifies identity and records the attempt as
- * unmeasured, and the launcher's in-process timers stay the only enforcer. `resolveSweepClock` is the gate: the real clock
- * when MEASUREMENT_QUALIFIED, else only a clock created by `testClock()` (in-process tests; the CLI never passes one);
- * any other injected clock is refused (`deadline_clock_refused`).
+ * real clock is bound for ARMING only (the persisted origin); the sweep (`run-engine.mjs reconcile --deadlines`) records the
+ * attempt as unmeasured. `resolveSweepClock` gates measuring: the real clock when MEASUREMENT_QUALIFIED, else only a clock
+ * created by `testClock()` (in-process tests; the CLI never passes one); any other injected clock is refused
+ * (`deadline_clock_refused`).
  *
  * Mechanism (as designed, for falsification):
  * - Clock: `process.hrtime.bigint()`, libuv `uv_hrtime`. On darwin with libuv 1.51 (Node 22) it was MEASURED on the S1 host
@@ -22,10 +27,8 @@
  * - Charge: no ticks. `charged_ms = max(charged_ms, (now_ns - start_ns) / 1e6)` at every observation on the start boot.
  *   Execution consumed while no enforcer runs is therefore charged in full at the next observation (never dropped, never
  *   capped: `min(now - last_tick, TICK_CAP)` is rejected); the max() keeps a recorded charge from ever decreasing.
- * - Sleep: on darwin the clock counts host sleep, so sleep is CHARGED as execution. Justification (conservative): a
- *   deadline bounds how long a slot can stay held; charging sleep can only end an attempt earlier (timed_out, the
- *   existing failure route, re-run), never let one run past its bound. On Linux sleep is not charged (the worker is
- *   suspended with the host, so no execution is invented either way).
+ * - Sleep: on darwin the clock counts host sleep, so sleep is CHARGED as execution (the recorded duration is then an upper
+ *   bound; D10: it decides nothing). On Linux sleep is not charged (the worker is suspended with the host).
  * - Reboot: a different boot id proves every process of the start boot gone (settled by identity, no signal). The
  *   interval from the last observation to the reboot cannot be measured: it is recorded EXPLICITLY in `unmeasured`
  *   ({ reason: 'boot_changed', after_ms }), never as zero; `charged_ms` keeps the last measured value as a lower bound.
@@ -77,7 +80,7 @@ export function resolveSweepClock(injected) {
   return MEASUREMENT_QUALIFIED ? realClock() : null;
 }
 
-/** The persisted deadline of a just-launched attempt (its group is the attempt's pgid): limit and clock origin. */
+/** The persisted duration record of a just-launched attempt (its group is the attempt's pgid): estimate and clock origin. */
 export function armRecord(limitMs, clock = realClock()) {
   const start = clock.nowNs();
   return { schema: DEADLINE_SCHEMA, limit_ms: limitMs, clock: CLOCK_ID, boot_id: clock.bootId, start_ns: String(start),
@@ -94,7 +97,8 @@ export function armAttempt(S, a, limitMs, clock = null) {
 }
 
 /**
- * Charge `rec` at `clock` (mutates and returns it): { charged_ms, expired, boot_ended, measured }. `measured` false means
+ * Charge `rec` at `clock` (mutates and returns it): { charged_ms, expired, boot_ended, measured }. D10: `expired` (the
+ * measured duration reached the estimate) is telemetry; no caller acts on it. `measured` false means
  * this observation measured nothing (unknown or changed boot); an unmeasured interval is appended once per cause.
  */
 export function observe(rec, clock) {

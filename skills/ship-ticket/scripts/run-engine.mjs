@@ -12,7 +12,7 @@
  * and run-engine-repair.test.mjs.
  *
  * CLI: run-engine.mjs init|status|drive|resume|mark|clear-unit|rebind|archive --repo <dir> --ticket <key> --run-id <id>
- *      run-engine.mjs reconcile --deadlines true ... (S1: the persisted-deadline sweep of a durable run; reconcileDeadlines)
+ *      run-engine.mjs reconcile --deadlines true ... (S1: the recovery sweep of a durable run; D10: never stops work by elapsed time; reconcileDeadlines)
  *        [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>] [--unit <unit>]
  *      run-engine.mjs archive ... [--retire true]; run-engine.mjs adopt ... --from <archive dir> (S-13a, engine-adopt.mjs)
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
@@ -71,7 +71,7 @@ function worktreeTop(repoRoot) {
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 const CTX_KEYS = new Set(['repoRoot', 'ticket', 'runId', 'dagFile', 'env', 'verifySubscription', 'handleSignals', 'spawn',
   'pid', 'host', 'processInfo', 'groupAlive', 'platform', 'fs', 'hooks', 'allowApiBilling', 'until', 'admissionProbe', 'policy', 'catalogFile', 'now']);
-CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the deadline sweep (never set by the CLI)
+CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the sweep's duration record (never set by the CLI)
 CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorization of the locked snapshot (hostClaimAuthorizer)
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
@@ -835,27 +835,22 @@ export async function archive(ctx) {
 }
 
 /**
- * S1 (P1): the deadline sweep, `reconcile --deadlines true`: an enforcer that is NOT the launcher of the attempts it
- * checks. Invoked in-session (no scheduler is installed). It runs under the run's lock: a driving process holds that lock
- * for its whole command, so while one is alive (even hung) the sweep waits for the lock and that driver's in-process timers
- * are the only bound. Durable runs only (`deadlines_unsupported` otherwise: a legacy attempt has no persisted deadline). It
- * may run from another worktree than the run's (its own may be gone); it then never observes that caller's plan and never
- * records ownership or fingerprints against the caller's tree (an expired attempt is settled by the timeout branch only).
+ * S1 (P1), D10: the sweep, `reconcile --deadlines true` (the flag name is kept for its callers): a recovery pass by a process
+ * that is NOT the launcher of the attempts it checks. Invoked in-session or by the supervisor's sweep job. It runs under the
+ * run's lock: while a driving process holds that lock (even a hung one) the sweep waits for the lock. Durable runs only
+ * (`deadlines_unsupported` otherwise: a legacy attempt has no persisted record). It may run from another worktree than the
+ * run's (its own may be gone); it then never observes that caller's plan and never records ownership or fingerprints
+ * against the caller's tree.
  *
- * The D5 measurement is UNQUALIFIED (lib/deadline.mjs MEASUREMENT_QUALIFIED false), and resolveSweepClock is the gate: the
- * CLI binds no clock, so the sweep measures nothing and signals nothing; each released LIVE attempt with a persisted
- * deadline records `deadline.last_sweep { measured: false, reason: 'measurement_unqualified', identity }`. With a clock
- * (only an in-process testClock() until G0 passes):
- * - expired while the group is 'verified' (engine-quiesce.mjs groupIdentity: leader alive with exactly the recorded
- *   `leader_start`): `deadline.over_while_alive` is recorded, the group is killed, and the attempt is settled through
- *   settle(..., { timedOut, deadlineWins }): `timed_out`, an envelope written after the deadline kept as `late_envelope`.
- * - expired with identity 'unknown' (null or mismatched leader_start, a failed probe, a dead leader with live members): NO
- *   signal; status `unknown`, a quiescence_unknown judgment, every lock kept (capacity stays charged).
- * - group 'gone': a timeout only when an over-limit charge was recorded while it was verified alive (L1); otherwise the
- *   charge cannot tell when it ended, nothing is invented: the attempt is left to `resume` (action none).
- * - another boot id: proven gone by boot identity (no probe, no signal), settled through settle(..., { bootEnded }) in the
- *   owning worktree (an envelope from before the reboot is recorded normally); the unmeasured interval is recorded.
- * `deadline.timed_out` is written only when the attempt really ends `timed_out`.
+ * D10 (owner, 2026-11-28): execution duration is passive telemetry. The sweep NEVER signals, fails or marks an attempt
+ * because of elapsed time, however far past its recorded estimate (`deadline.limit_ms`) it is: a slow attempt and a hung
+ * one cannot be told apart, and both keep running (accepted limitation). What it still does:
+ * - telemetry: with a clock (resolveSweepClock: only an in-process testClock() while MEASUREMENT_QUALIFIED is false) the
+ *   persisted record is observed, so `deadline.charged_ms` is the measured duration so far; without one each released LIVE
+ *   attempt records `deadline.last_sweep { measured: false, reason: 'measurement_unqualified', identity }`.
+ * - recovery: another boot id proves the attempt's group gone by boot identity (no probe, no signal); it is settled
+ *   through settle(..., { bootEnded }) in the owning worktree (an envelope from before the reboot is recorded normally),
+ *   and the unmeasured interval is recorded.
  * Returns { ticket, run_id, measurement, swept: [{ attempt_id, kind, identity, action, charged_ms?, status }] }.
  */
 export async function reconcileDeadlines(ctx) {
@@ -865,10 +860,6 @@ export async function reconcileDeadlines(ctx) {
     if (E.S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${E.S.run_id}, not ${ctx.runId}`);
     const measurement = clock === null ? 'unqualified' : MEASUREMENT_QUALIFIED ? 'qualified' : 'test_clock';
     const swept = [];
-    const unknown = (a, reason) => {
-      a.status = 'unknown';
-      if (!E.S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === a.node)) E.S.judgments.push(judgment('quiescence_unknown', a.node, reason));
-    };
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
       if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
@@ -879,7 +870,7 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, action: 'none', reason: 'measurement_unqualified', status: a.status });
         continue;
       }
-      const m = observe(a.deadline, clock);
+      const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
       row.charged_ms = m.charged_ms;
       if (m.boot_ended) {
         if (runner(a) || E.foreign) {
@@ -890,19 +881,7 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, identity: 'gone_by_boot', action: 'settled', status: a.status });
         continue;
       }
-      if (identity === 'verified' && m.measured && m.expired) a.deadline.over_while_alive = { charged_ms: m.charged_ms };
-      const overAlive = a.deadline.over_while_alive !== undefined;
-      if (!m.measured || !m.expired || (identity === 'gone' && !overAlive)) { swept.push({ ...row, action: 'none', status: a.status }); continue; }
-      if (identity === 'unknown') {
-        unknown(a, `deadline of ${a.attempt_id} expired (${m.charged_ms}/${a.deadline.limit_ms} ms) but its process group ${a.pgid ?? a.pid} has no verified identity: not signalled, its capacity stays charged`);
-        swept.push({ ...row, action: 'no_signal', status: a.status });
-        continue;
-      }
-      if (identity === 'verified') await io.killGroup(a.pgid, E.alive);
-      if (runner(a)) { if (!(await retire(E.S, a, E.alive, 'timed_out'))) unknown(a, `cannot prove ${a.kind} runner group ${a.pgid} has exited after its deadline`); }
-      else await settle(E, a, { timedOut: true, deadlineWins: true });
-      if (a.status === 'timed_out') a.deadline.timed_out = { charged_ms: m.charged_ms, signalled: identity === 'verified' };
-      swept.push({ ...row, action: identity === 'verified' ? 'killed' : 'settled', status: a.status });
+      swept.push({ ...row, action: 'none', status: a.status });
     }
     if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
     return { ticket: ctx.ticket, run_id: ctx.runId, measurement, swept };
