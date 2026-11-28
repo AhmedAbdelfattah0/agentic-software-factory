@@ -34,6 +34,7 @@ import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
+import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
@@ -164,6 +165,8 @@ function open(ctx, prefer) {
     load() {
       if (!existsSync(P.state)) throw coded('no_state', `no engine state for ${ctx.ticket}; run init`);
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
+      // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
+      if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
       E.policy = runPolicy(E.S, ctx.policy);
       // S-01b2 P5r: the version 2 flag, S.test_kinds and config.testKinds come together or not at all (rev 5 section 6 row 8)
@@ -327,7 +330,7 @@ function view(E, transient = []) {
     judgments: [...S.judgments, ...transient.filter(j => !(j.code === 'security_reapproval' && S.security?.reapproval)), ...failed, ...failedRepairs,
       ...redInvalidJudgments(S), ...(units ? unitJudgments(S, units) : []), ...(unitReviewOn(S) ? unitReviewJudgments(S, units) : []), ...securityJudgments(S)],
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
-    budget: budget && { ticket: budget.ticket, phase: budget.phase, flags: budget.flags,
+    budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
       ...(budget.phase_unknown.records ? { phase_unknown: budget.phase_unknown } : {}) },
     authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)),
     telemetry_degraded: structuredClone(S.telemetry_degraded),

@@ -904,6 +904,9 @@ test('T-C2 / T-C3 / T-C6: with every event kind added (and an events-only ticket
   // S-28a: versions 9-12 (5-8 with a repository identity) are supported too
   assert.equal(expected.policy_refusal.stderr.split(V1).length, 2, 'the base capture names version 1 exactly once');
   expected.policy_refusal.stderr = expected.policy_refusal.stderr.replace(V1, V12);
+  // D9 (round 1): the second intended difference, shared with T-C1 (the split_session prescription was removed).
+  const { withoutSplitSession } = await import('../legacy-golden.capture.test-helper.mjs');
+  assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The control: the injected rows really reach the CLIs and would move the legacy figures if they were not stripped.
   const rows = injected.T1.flatMap((r) => (typeof r === 'string' ? r.split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [r])).filter((r) => r.run_id === 'run-1');

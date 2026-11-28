@@ -1668,6 +1668,13 @@ const RETIRED_VOCABULARY = [
   [/\bbuild sequence\b/gi, 'ship-ticket uses an execution DAG whose table order does not serialize ready nodes', ['ship-ticket']],
   [/\bGATE [12]\b/g, 'there was never a GATE 1 or GATE 2', null],
   [/Claude Code\'s built-in review/g, '/code-review belongs to the CodeRabbit plugin; a fresh reviewer subagent is the independent route', null],
+  // D9 (owner decision 2026-11-28): token usage is passive telemetry and never gates anything.
+  [/\bbudget_stop\b|\bstop_dispatch\b|\bbudget_unenforceable\b/g, 'D9: token usage never gates anything; there is no token-budget stop, state or flag', ['ship-ticket']],
+  [/\bToken budget comes first\b|\bcapped by cost\b|\brequest to save tokens\b/gi, 'D9: token cost never decides concurrency, routing or redundancy', ['ship-ticket']],
+  // Token-qualified only (round 1): "approved budget" and the owner-class lists meant config.budget; other budgets (second
+  // reviewer, review, Fable exception, probe, evidence size) and negations ("there is no token ceiling") stay allowed.
+  // Round 2: a negation right before the phrase ("no", "not", "never", "without") is allowed text, never a rule.
+  [/(?<!\b(?:no|not|never|without) `?)(?:\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|\bconfig\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceilings? (?:(?:is|was) (?:spent|reached)|(?:must |will |shall )?stops?)\b|\bconfig\.budget`? headroom)/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
 ];
 
 function cmdHelp() {
