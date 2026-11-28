@@ -220,7 +220,12 @@ test('a review in flight at session loss is collected exactly once from its rece
   const J0 = journal(dir);
   const legs = Object.values(J0.ops).filter((o) => /review\.(primary|second)/.test(o.op_id));
   assert.equal(legs.length, 2);
-  for (const o of legs) { assert.equal(o.state, 'acted'); assert.ok(o.pgid && o.leader_start && o.deadline, 'pgid, leader_start and the deadline were persisted before release'); }
+  for (const o of legs) {
+    assert.equal(o.state, 'acted');
+    assert.ok(o.pgid && o.leader_start, 'pgid and leader_start were persisted before release');
+    // the primary leg keeps its bound; a second-opinion leg has none (owner D10: duration is passive telemetry)
+    if (o.op === 'review.primary') assert.ok(o.deadline, 'the deadline was persisted before release'); else assert.equal(o.deadline, null);
+  }
   assert.ok(legs.every((o) => alive(o.pgid)), 'the legs outlive the tick that launched them');
   const mid = await tick(opts(dir), worldDeps(dir));
   assert.equal(mid.out.tickets.T1?.skipped, 'op_live', 'no new effect while the review is live');
@@ -599,13 +604,13 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
 const routesOf = (dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).review_routes;
 const secondLegs = (dir, key = 'T1') => effects(dir).filter((e) => e.kind === 'agent' && e.leg === 'second' && e.ticket === key);
 
-test('second opinion: the first manifest route runs (Codex), stamped from the launch, recorded cross-provider; its bound is the 10-minute budget', { skip: SKIP }, async (t) => {
+test('second opinion: the first manifest route runs (Codex), stamped from the launch, recorded cross-provider; it has no time bound (D10)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]);
   const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
-  assert.equal(SUP.SECOND_OPINION_BUDGET_MS, 10 * 60 * 1000);
   const so = J.ops['rtest:T1:review.second:rx-1'];
-  assert.equal(so.bound_ms, SUP.SECOND_OPINION_BUDGET_MS, 'one attempt, on the policy budget');
+  assert.equal(so.bound_ms, null, 'duration is passive telemetry: no kill bound');
+  assert.equal(so.deadline, null);
   assert.deepEqual(so.requested, { provider: 'codex', model: 'codex-strong-5' });
   assert.deepEqual(so.launched, { provider: 'codex', model: 'codex-strong-5' }, 'what the carrier adapter actually built');
   const c = J.ops['rtest:T1:review:rx-1'];
@@ -615,9 +620,9 @@ test('second opinion: the first manifest route runs (Codex), stamped from the la
   assert.equal(input.second_opinion.reviewer_identity, 'codex:codex-strong-5', 'identity stamped from the launch, not self-reported');
   assert.equal(input.second_opinion.route, 'codex:codex-strong-5');
   assert.equal(secondLegs(dir).length, 1);
-  // a budget_ms in the route is that route's per-attempt bound (at most the policy figure)
+  // a budget_ms in the route is informational only: still no bound
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ ...CODEX_ROUTE, budget_ms: 120000 }] });
-  assert.equal((await settleAll(dir2)).ops['rtest:T1:review.second:rx-1'].bound_ms, 120000);
+  assert.equal((await settleAll(dir2)).ops['rtest:T1:review.second:rx-1'].bound_ms, null);
 });
 
 test('second opinion: Codex unavailable (nonexistent binary; a usage-limit reply) -> exactly ONE attempt on the next route (Fable), recorded same-provider', { skip: SKIP }, async (t) => {
@@ -691,13 +696,12 @@ test('second opinion provenance: a launched model that differs from the requeste
   assert.ok((await settleAll(dir3)).ship_ready.T1);
 });
 
-test('wave validation: an unknown provider, a missing second_opinion route or a budget above the policy is refused before any effect', { skip: SKIP }, async (t) => {
+test('wave validation: an unknown provider or a missing second_opinion route is refused before any effect', { skip: SKIP }, async (t) => {
   const cases = [
     [[{ role: 'second_opinion', provider: 'nosuch', model: 'm-1' }], 'review_route_provider_unknown'],
     [[{ role: 'second_opinion', provider: 'gemini', model: 'm-1' }], 'review_route_provider_unknown'], // a carrier provider without a verified adapter
     [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], 'second_opinion_route_missing'],
     [null, 'second_opinion_route_missing'],
-    [[{ ...CODEX_ROUTE, budget_ms: SUP.SECOND_OPINION_BUDGET_MS + 1 }], 'second_opinion_budget_invalid'],
   ];
   for (const [routes, code] of cases) {
     const dir = world(t, [{ key: 'T1' }], { routes });
@@ -741,25 +745,22 @@ test('the unreleased legacy same-provider route is gone: no reference to it anyw
   assert.ok(readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').includes('reviewRoutesOf'), 'the walk saw the supervisor source');
 });
 
-test('second-opinion budget: the sweep kills a hung Codex leg at the 10-minute bound, then exactly one fallback attempt runs', { skip: SKIP }, async (t) => {
+test('D10: a slow second-opinion leg is never killed for time and never triggers a fallback; its ticket alone waits', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'hang' } } }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   await tick(opts(dir), worldDeps(dir));
   const codex = journal(dir).ops['rtest:T1:review.second:rx-1'];
   await waitFor(() => secondLegs(dir).length === 1, 'codex leg started');
-  const within = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(within.out.ops[codex.op_id], 'within_bound');
-  setClock(dir, 1000000000 + (SUP.SECOND_OPINION_BUDGET_MS + 1) * 1e6);
+  setClock(dir, 1000000000 + 48 * 3600 * 1e9); // two days later on the test clock
   const s = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s.out.ops[codex.op_id], 'killed');
-  assert.notEqual(s.out.ops['rtest:T1:review.primary:rx-1'], 'killed', 'the primary leg keeps its own bound');
-  const J = await settleAll(dir);
-  assert.ok(['timed_out', 'failed', 'lost'].includes(J.ops[codex.op_id].result.outcome), JSON.stringify(J.ops[codex.op_id].result));
-  assert.deepEqual(secondLegs(dir).map((e) => e.provider), ['codex', 'claude']);
-  assert.equal(J.ops['rtest:T1:review:rx-1'].same_provider, true);
-  assert.ok(J.ship_ready.T1);
+  assert.equal(s.out.ops[codex.op_id], undefined, 'no deadline: the sweep never measures or signals it');
+  assert.ok(alive(codex.pgid), 'the slow leg is still running');
+  for (let i = 0; i < 3; i++) await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir);
+  assert.equal(J.ops['rtest:T1:review.second-2:rx-1'], undefined, 'no fallback because a leg is slow');
+  assert.equal(J.blocked.T1, undefined);
+  assert.equal(J.ship_ready.T1, undefined, 'never accepted while waiting');
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
 });
-
-// ------------------------------------------------------------------------------------------------- PR-5b: classifier follow-ups (S7a/PR-2)
 
 test('a launch that never started (fork failure, throwing admission seam) is nothing_ran: retried, never a final no_progress', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }, { key: 'T2' }]);

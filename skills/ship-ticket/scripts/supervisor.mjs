@@ -51,9 +51,11 @@
  * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
  * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
  * wave binding, so a changed list is `wave_plan_changed`). A provider id is resolved only through the carrier's adapter lookup
- * (supportsAgentProvider; an unknown id or no second_opinion route refuses the wave). ONE attempt per route, in order, each on
- * its budget (route budget_ms, default SECOND_OPINION_BUDGET_MS); the next route only after the previous one was unusable
- * (failed, refused, timed out, no artifact such as a usage-limit reply). None usable -> that ticket alone is Blocked
+ * (supportsAgentProvider; an unknown id or no second_opinion route refuses the wave). ONE attempt per route, in order; the
+ * next route only after the previous one ACTUALLY failed (non-zero exit, refusal, launch failure, provider unavailable, usage
+ * limit, no artifact). Owner D10: duration is passive telemetry, so a second-opinion leg has NO deadline: a slow leg keeps
+ * its ticket waiting (ticket-local, never skipped, never accepted); a route's budget_ms is informational only. None usable
+ * -> that ticket alone is Blocked
  * `second_opinion_unavailable`. Provenance: the requested route is stamped at intent; what the carrier adapter built (provider,
  * model, argv) and, when the provider reports it, the model it served must match it, else `second_opinion_provenance_mismatch`
  * (a refusal, never a pass and never a fallback). The artifact's route and reviewer_identity are stamped `<provider>:<model>`
@@ -96,8 +98,6 @@ export const TICK_BOUND_MS = 15 * 60 * 1000;
 export const DRIVE_BOUND_MS = 4 * 60 * 60 * 1000;
 export const GATE_BOUND_MS = 2 * 60 * 60 * 1000;
 export const AGENT_BOUND_MS = 45 * 60 * 1000;
-/** PR-5b: the policy's per-attempt budget of a second-opinion route (cross-model.md: 10 minutes); a route's budget_ms may lower it. */
-export const SECOND_OPINION_BUDGET_MS = 10 * 60 * 1000;
 const PROVENANCE_MISMATCH = 'second_opinion_provenance_mismatch';
 export const RECONCILE_BOUND_MS = 120 * 1000;
 /** PR-2 seam: the exit status by which `host-admit run` reports "held, the command did not run" (host-admit.mjs owns it). */
@@ -209,8 +209,8 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
 
 /**
  * PR-5b: a supervised wave's review routes (the manifest object itself is checked: wave.mjs validates the shape when it parses
- * the file). Every provider id must have a verified carrier adapter; a `second_opinion` route is required; its budget is at most
- * the policy figure. Other roles are optional and not routed by this release.
+ * the file). Every provider id must have a verified carrier adapter; a `second_opinion` route is required. Other roles are
+ * optional and not routed by this release.
  */
 function reviewRoutesCheck(m) {
   const all = Array.isArray(m?.review_routes) ? m.review_routes : [];
@@ -218,9 +218,7 @@ function reviewRoutesCheck(m) {
   if (unknown) return { ok: false, code: 'review_route_provider_unknown', detail: `review route provider ${JSON.stringify(unknown?.provider)} has no verified carrier adapter` };
   const second = reviewRoutesOf(m, 'second_opinion');
   if (!second.length) return { ok: false, code: 'second_opinion_route_missing', detail: 'the approved wave manifest names no second_opinion review route: the mandatory second opinion has no route' };
-  const over = second.find((r) => r.budget_ms !== undefined && !(Number.isInteger(r.budget_ms) && r.budget_ms >= 1000 && r.budget_ms <= SECOND_OPINION_BUDGET_MS));
-  if (over) return { ok: false, code: 'second_opinion_budget_invalid', detail: `a second_opinion attempt budget is 1000..${SECOND_OPINION_BUDGET_MS} ms (policy), not ${over.budget_ms}` };
-  return { ok: true, all, second: second.map((r) => ({ provider: r.provider, model: r.model, budget_ms: r.budget_ms ?? SECOND_OPINION_BUDGET_MS })) };
+  return { ok: true, all, second: second.map((r) => ({ provider: r.provider, model: r.model })) };
 }
 
 const live = (o) => o.state !== 'recorded';
@@ -293,7 +291,8 @@ async function act(J, ctx, o) {
   if (!child.pid) return J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
   await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
-    deadline: armRecord(o.bound_ms, deps.armClock ?? undefined), ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid');
+    // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
+    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid');
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
   child.unref();
@@ -302,7 +301,7 @@ async function act(J, ctx, o) {
 
 /** The routed, read-only agent task of a review leg or an RCA: prepareAgentTask (tier -> modelMap), billing env, subscription check. */
 function agentLaunch(ctx, o) {
-  const plan = agentPlan(ctx, { route: o.route, requested: o.requested, nodeId: o.node_id, workdir: o.cwd, timeoutMs: Math.min(o.bound_ms, 3600000), promptFile: o.files.prompt });
+  const plan = agentPlan(ctx, { route: o.route, requested: o.requested, nodeId: o.node_id, workdir: o.cwd, timeoutMs: Math.min(o.bound_ms ?? 3600000, 3600000), promptFile: o.files.prompt });
   const env = childEnv(plan.provider, plan.billing, ctx.deps.env);
   if (plan.billing === 'subscription' && ctx.deps.verifySubscription(plan.provider, env) === false)
     throw coded('subscription_unverified', `subscription authentication not verified for ${plan.provider}`);
@@ -525,7 +524,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
         attempts.push({ op_id: null, outcome: 'ineligible', why: `reviewer_independence_unmapped_builder: ${unmappedWhy(`route ${soRoutes[i].provider}:${soRoutes[i].model}`, soRoutes[i].provider)}` });
         continue;
       }
-      started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: rx, bound: soRoutes[i].budget_ms, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
+      started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: rx, bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
         nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts) }));
       so = 'started';
     } else if (live(o)) so = 'live';

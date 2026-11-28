@@ -213,8 +213,9 @@ What it enforces:
   Its second-opinion legs take the ordered `review_routes` of role
   `second_opinion` in the approved wave manifest (`{role, provider, model,
   budget_ms?}`; a provider id must have a verified carrier adapter), one
-  attempt per route on a 10-minute budget (not enforced while the sweep is inert:
-  `MEASUREMENT_QUALIFIED=false`), and record `second_opinion: <provider:model>`
+  attempt per route, falling back only on an actual failure (never because a
+  leg is slow: duration is passive telemetry, a slow leg keeps its ticket
+  waiting; `budget_ms` is informational), and record `second_opinion: <provider:model>`
   with `same_provider`; a launched or provider-reported model that is not exactly
   the requested one is refused. Use full model ids: an obviously malformed id is
   refused at wave validation; an alias that is a valid id is caught at run time
