@@ -400,7 +400,7 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
   const launched = [];
   const ctx = { deps: { isAlive: () => false, readState: () => greenState() }, ticket: (k) => ({ key: k, worktree: '/w', run_id: 'r' }),
     act: async () => { throw new Error('a released op is never re-acted'); },
-    launch: async (J, c, tk, a) => { launched.push(a); const id = opId('r', tk.key, a.op, a.gen); await J.intent({ op_id: id, ticket: tk.key, kind: 'launch', op: a.op, gen: a.gen, files: files(a.gen), ...a.extra }); return { op_id: id }; } };
+    launch: async (J, c, tk, a) => { launched.push(a); const id = opId('r', tk.key, a.op, a.gen); await J.intent({ op_id: id, ticket: tk.key, kind: 'launch', op: a.op, gen: a.gen, files: files(a.gen), ...a.record }); return { op_id: id }; } };
   const { settleMerge } = await import('./merge-ops.mjs');
   const res = (n, v) => writeFileSync(files(n).out, JSON.stringify({ schema: 'ship-ticket-merge-result-v1', ...v }));
   const seed = (J, n, over) => { const id = opId('r', n.toUpperCase(), 'merge', `h${HEAD}.a1`); J.doc.ops[id] = { op_id: id, ticket: n.toUpperCase(), kind: 'launch', op: 'merge', gen: `h${HEAD}.a1`, files: files(n), pid: 999999, pgid: 999999, leader_start: 'x', state: 'acted', probes: 0, ...over }; return id; };
@@ -415,7 +415,7 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     // 3. "did not act" but the marker exists -> never trusted: ambiguous, one probe child launched
     const c = seed(J, 't3'); res('t3', { acted: false, outcome: 'prevented', failures: [] }); writeFileSync(`${files('t3').input}.acting`, 'x');
     assert.equal((await settleMerge(J, ctx, J.op(c))).state, 'ambiguous');
-    assert.deepEqual(launched.map((l) => [l.op, l.extra.probe_of]), [['merge.probe', c]]);
+    assert.deepEqual(launched.map((l) => [l.op, l.record.probe_of]), [['merge.probe', c]]);
     // 4. the marker and no result (the child died inside the merge command) -> ambiguous; probes bounded; then only T5 Blocked
     const e = seed(J, 't5'); writeFileSync(`${files('t5').input}.acting`, 'x');
     for (let i = 1; i <= 3; i++) {

@@ -581,7 +581,7 @@ async function probeStep(J, ctx, o) {
   }
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], bound: MERGE_BOUND_MS, direct: true,
-    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, extra: { probe_of: o.op_id } });
+    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });
   return J.op(o.op_id);
 }
 

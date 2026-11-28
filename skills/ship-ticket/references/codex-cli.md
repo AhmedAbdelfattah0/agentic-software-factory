@@ -125,9 +125,10 @@ substitute with `carrier.degraded: true` and the frozen acknowledgement, else
 
 ## REVIEW carrier
 
-The binary plus a verified watchdog/cancellation route suffices; absence of the
+The binary plus a verified cancellation route suffices; absence of the
 PLAN relay alone does not disable REVIEW. Prefer the existing read-only relay
-when available, with its explicit `--timeout` set to the remaining budget.
+when available. The second opinion has no time bound (duration is telemetry only):
+a slow leg keeps its ticket waiting.
 Otherwise use `codex exec -s read-only -c model_reasoning_effort=high` with the scope
 packet on stdin. An instructed `codex review` is also valid:
 
@@ -135,10 +136,10 @@ packet on stdin. An instructed `codex review` is also valid:
 codex review -c model_reasoning_effort=high "<instructions including exact scope>"
 ```
 
-For bare binary commands, use the host's verified external watchdog within the
-second-opinion budget; these commands have no relay timeout flag. A native timed wait
-is not such a watchdog. Without enforcement/cancellation, treat Codex as
-unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
+For bare binary commands, verify an external cancellation route before launch;
+these commands have no relay timeout flag, and a native timed wait is not a
+cancellation route. Without a cancellation route (a launch precondition, not a
+time rule), treat Codex as unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
 produce a result. The second opinion is never skipped; required primary
 handling is in [review.md](review.md).
 Supply the exact merge-base-to-working-tree retrieval recipe,
