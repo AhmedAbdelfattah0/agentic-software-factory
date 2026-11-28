@@ -133,12 +133,15 @@ test('a ticket runs to SHIP_READY with every effect exactly once; Owner Merge ne
   assert.equal(effects(dir).length, happyKinds.length, 'idempotent: later ticks add no effect');
 });
 
-test('Automatic Merge is persisted and enforced as never merged here (merge executor is PR-6b); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
+test('Automatic Merge is persisted; without an explicit scope nothing is covered (needs-owner-authority, never a silent Owner Merge); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }], { merge_strategy: 'automatic' });
   const J = await settleAll(dir);
   assert.equal(J.binding.merge_strategy, 'automatic');
-  assert.match(J.ship_ready.T1.merge, /prevented: merge executor not implemented/);
+  // PR-6b (merge-ops.mjs): the manifest states no merge_scope, so the ticket is parked needs-owner-authority, not merged
+  assert.equal(J.ship_ready.T1.merge, 'needs-owner-authority');
+  assert.deepEqual(J.ship_ready.T1.reasons, ['merge_scope_unstated', 'merge_class_undeclared']);
   assert.ok(!effects(dir).some((e) => /merge|push|pr/.test(e.kind)), 'no publication effect at all');
+  assert.ok(!Object.values(J.ops).some((o) => o.op.startsWith('merge')), 'no merge op was armed');
   const changed = await tick(opts(dir), worldDeps(dir, { readManifest: () => ({ ok: true, manifest: { ...JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), merge_strategy: 'owner' }, digest: worldDeps(dir).verifyWave().digest }) }));
   assert.equal(changed.code, 2);
   assert.equal(changed.out.code, 'wave_plan_changed');

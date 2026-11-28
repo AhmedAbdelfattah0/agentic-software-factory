@@ -1,0 +1,560 @@
+#!/usr/bin/env node
+/**
+ * PR-6b (S7b; CONSOLIDATED §7.2 merge-strategy contract, rulings AC1-AC4, G6; TRACK-A Q/A; DEBATE D-g): the MERGE operation
+ * of the supervisor and its mandatory conditions. DISABLED BY DEFAULT: nothing merges unless the wave manifest persisted
+ * `merge_strategy: automatic` AND the ticket is inside the explicit AC1 `merge_scope` (wave.mjs). Under Owner Merge the
+ * Factory validates and records `awaiting_owner_merge`; it never merges. A ticket outside the scope is parked
+ * `needs-owner-authority` (a parked reason, never a silent switch of the run to Owner Merge). A mid-run change of the
+ * strategy or scope changes the manifest digest and the supervisor refuses it as a plan change (`wave_plan_changed`).
+ *
+ * ONE LIFECYCLE OWNER: the supervisor's launch-op protocol (supervisor.mjs launch/act: intent -> receipt -> detached launcher
+ * in its own group -> pid/pgid/leader_start/deadline committed at intent -> release byte -> acted). Every `gh` call runs in a
+ * DETACHED child (`merge-ops.mjs run|probe --input <file>`), never under the journal lock. This module adds only:
+ *   mergeStep    the owner_publish step: scope (AC1), publication of the exact head (PR-6a), then ONE launch op
+ *                `<repo>:<ticket>:merge:h<head sha>.a<k>` (k counts earlier attempts of that head that provably did not act)
+ *   runMerge     the child: re-reads EVERY condition at act time (nothing cached from the tick but the pointers), and only
+ *                when all hold runs the ONE merge command (mergeArgv): explicit PR, repo, method and the exact evaluated head
+ *                (`--match-head-commit`). No queue/auto flag, no admin bypass, no force: those flags never appear here.
+ *                Before invoking it the child durably writes `<input>.acting`; without that marker the merge was never
+ *                invoked, so an attempt without it provably did nothing.
+ *   settleMerge  classifies a finished child from its own output and the marker; an unconfirmed merge is `ambiguous`,
+ *                never replayed: up to MAX_PROBES read-only probe children (reconcileMerge), then the ticket alone is
+ *                Blocked naming the op. A CLI exit or error alone never decides applied/not-applied.
+ *
+ * Mandatory conditions (§7.2), each evaluated in the child, at act time, for the exact final head:
+ *   AC1 scope       manifest scope covers the ticket's declared class (merge_class) plus the classes its engine risk labels
+ *                   map to (RISK_LABEL_CLASSES; unknown = uncovered). Outside -> needs-owner-authority.
+ *   publication     PR-6a recorded a push and a PR for the head (journal ops `push` and `pr_create`, see publicationOf).
+ *   engine state    byte-identical to the state the tick read `owner_publish` from (so its accepted view still holds: every
+ *                   phase accepted, REASSESS included = security findings resolved, no judgment, no blocker).
+ *   exact head      worktree HEAD == recorded head == live PR head, worktree clean outside the pinned exclusions (so the
+ *                   reviewed candidate digest is the head COMMIT's content, not a tree digest alone); the last review record
+ *                   is a PASS on that candidate with an explicit second-opinion PASS (`second_opinion_outcome`).
+ *   final gates     local_proof and ship_ready name the candidate, every proof command passed; C4(a): the recorded range
+ *                   (pinned base: ref, tip, merge-base) equals the live PR base and merge-base, so no gate row of another
+ *                   range is reused (a same-content candidate on a moved base is refused).
+ *   CI              a snapshot of the PR head (ci-snapshot.mjs) that is snapshot_valid and classifies `no_failure_observed`.
+ *                   billing_blocked is NOT green (AC2 inactive: no qualified CI equivalent counts).
+ *   obligations     no open stage obligation for a stage that exists in this run (only future stages may stay open).
+ *   migration order a migrations ticket merges only after its wave deps and every earlier migrations ticket merged.
+ *   deploy coupling (AC4) verified BEFORE merge from the effective configuration: every repository environment, every
+ *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
+ *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
+ *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe.
+ * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held (re-evaluated
+ * next tick, at most PENDING_LIMIT attempts per head, then prevented).
+ *
+ * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
+ * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;
+ * nothing else of that file (its authorization-evidence policy) is used.
+ *
+ *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
+ *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
+ */
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { isEntrypoint } from './harness.mjs';
+import { readSnapshot } from './ci-snapshot.mjs';
+import { classifySnapshot } from './ci-classify.mjs';
+import { opId, MAX_PROBES } from './supervisor-journal.mjs';
+import { groupIdentity } from './engine-quiesce.mjs';
+import { SENSITIVE_CLASSES } from './wave.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
+export const MERGE_OP = 'merge';
+export const PROBE_OP = 'merge.probe';
+export const VALIDATE_OP = 'merge.validate';
+const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
+export const INPUT_SCHEMA = 'ship-ticket-merge-input-v1';
+export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
+export const ORIGIN = 'https://api.github.com';
+/** The persisted bound of one merge/probe child (the sweep enforces it like every launch op). */
+export const MERGE_BOUND_MS = 30 * 60 * 1000;
+export const GH_READ_TIMEOUT_MS = 60 * 1000;
+export const MERGE_CALL_TIMEOUT_MS = 120 * 1000;
+/** Held (pending) attempts per head before the ticket is prevented (CI still running, a read failed, base deps unmerged). */
+export const PENDING_LIMIT = 60;
+/** Engine risk labels (harness.mjs RISK_EVIDENCE keys) that imply an AC1 sensitive class. Exact table; any other label maps to none. */
+export const RISK_LABEL_CLASSES = Object.freeze({ payments: 'payments', migration: 'migrations', schema: 'migrations', tenancy: 'rls' });
+/**
+ * PR-6a SEAM (assumed record shape; PR-6a is not merged): recorded journal ops of the ticket named `push` and `pr_create` whose
+ * `result.outcome` is one of PUBLICATION.done. pr_create.result = { repo: 'owner/name', number, head_sha (40 hex), base };
+ * push.result = { head_sha (40 hex), ... }. The merge is armed only when a PR record and a push record name the same head.
+ */
+export const PUBLICATION = Object.freeze({ push: 'push', pr: 'pr_create', done: Object.freeze(['pushed', 'adopted', 'created']) });
+const SHA40 = /^[0-9a-f]{40}$/;
+const MERGE_SHA = /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/;
+const SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+// ------------------------------------------------------------------------------------------------- AC1 scope (pure)
+
+/** The ticket's sensitive classes: declared (manifest merge_class) plus mapped from the engine's risk labels. */
+export function ticketClasses(t, S) {
+  const declared = isObj(t?.merge_class) ? t.merge_class : null;
+  const mapped = (Array.isArray(S?.risk_labels) ? S.risk_labels : []).map((l) => RISK_LABEL_CLASSES[l]).filter(Boolean);
+  return { declared, classes: [...new Set([...(declared?.sensitive ?? []), ...mapped])].sort() };
+}
+
+/** AC1: is ticket `t` inside the run-start Automatic Merge scope? { ok, reasons, classes }. `all` alone never covers a class. */
+export function coverage(manifest, t, S) {
+  const reasons = [];
+  const scope = isObj(manifest?.merge_scope) ? manifest.merge_scope : null;
+  if (manifest?.merge_strategy !== 'automatic') reasons.push('strategy_not_automatic');
+  if (!scope) reasons.push('merge_scope_unstated');
+  const c = ticketClasses(t, S);
+  if (!c.declared) reasons.push('merge_class_undeclared');
+  if (scope && c.declared) {
+    if (scope.tickets !== 'all' && !(scope.tickets === 'STANDARD-only' && c.declared.profile === 'STANDARD' && !(S?.risk_labels ?? []).length)) reasons.push('profile_outside_scope');
+    for (const k of c.classes) if (!SENSITIVE_CLASSES.includes(k) || scope[k] !== true) reasons.push(`sensitive_class_not_covered:${k}`);
+  }
+  return { ok: reasons.length === 0, reasons, classes: c.classes };
+}
+
+// ------------------------------------------------------------------------------------------------- PR-6a publication seam
+
+/** The recorded publication of ticket `key` in journal document `doc`: { ok, reason } | { ok, repo, number, head_sha, base }. */
+export function publicationOf(doc, key) {
+  const rec = (op) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === key && o.op === op && o.state === 'recorded' && PUBLICATION.done.includes(o.result?.outcome));
+  const prs = rec(PUBLICATION.pr);
+  if (!prs.length) return { ok: false, reason: 'pr_not_recorded' };
+  const pr = prs.at(-1).result;
+  if (!(typeof pr.repo === 'string' && SLUG.test(pr.repo) && Number.isSafeInteger(pr.number) && pr.number > 0 && SHA40.test(pr.head_sha ?? '') && typeof pr.base === 'string' && pr.base))
+    return { ok: false, reason: 'pr_record_malformed' };
+  if (!rec(PUBLICATION.push).some((o) => o.result.head_sha === pr.head_sha)) return { ok: false, reason: 'push_not_recorded_for_head' };
+  return { ok: true, repo: pr.repo, number: pr.number, head_sha: pr.head_sha, base: pr.base };
+}
+
+// ------------------------------------------------------------------------------------------------- conditions (pure)
+
+const hard = (code, detail = null) => ({ code, kind: 'hard', detail });
+const pending = (code, detail = null) => ({ code, kind: 'pending', detail });
+const authority = (code, detail = null) => ({ code, kind: 'authority', detail });
+
+/** The recorded range of the run: the freeze base of record (identity stage), else the pinned base. */
+export const recordedBase = (S) => [S?.ship_ready?.base, S?.freeze?.base, S?.base].find((b) => isObj(b) && SHA40.test(b.sha ?? '') && SHA40.test(b.merge_base ?? '') && typeof b.ref === 'string') ?? null;
+
+/** Conditions read from the engine state alone, for candidate X. */
+export function engineFailures(S, X) {
+  const f = [];
+  if (typeof X !== 'string' || !X) return [hard('candidate_unknown')];
+  const last = (S?.review_chain ?? []).at(-1);
+  if (!last || !['original', 'confirmation'].includes(last.kind) || last.outcome !== 'PASS') f.push(hard('review_not_passed', last ? `${last.kind} ${last.outcome}` : 'no review'));
+  else {
+    if (last.candidate_id !== X || S.freeze?.candidate !== X) f.push(hard('review_not_exact_head', `review ${last.candidate_id}, freeze ${S.freeze?.candidate}, head candidate ${X}`));
+    // AC3: an independent second-opinion PASS on that same record; a primary PASS alone (or no recorded verdict) is not one
+    if (!(typeof last.second_opinion_route === 'string' && last.second_opinion_route) || last.second_opinion_outcome !== 'PASS')
+      f.push(hard('second_opinion_pass_unproven', `second_opinion_outcome ${JSON.stringify(last.second_opinion_outcome ?? null)}`));
+  }
+  const lp = S?.local_proof;
+  if (!isObj(lp) || lp.candidate_id !== X) f.push(hard('local_gates_not_on_final_head', `local_proof ${lp?.candidate_id ?? null}`));
+  else if (!Array.isArray(lp.commands) || !lp.commands.length || !lp.commands.every((c) => c?.result === 'pass' && c.exit_code === 0)) f.push(hard('local_gates_not_green'));
+  if (S?.ship_ready?.candidate_id !== X) f.push(hard('ship_ready_not_on_final_head'));
+  if (!recordedBase(S)) f.push(hard('range_unbound', 'no recorded base (ref, tip, merge-base): the gates cannot be bound to the final range'));
+  const st = S?.stage;
+  if (st !== undefined) {
+    const stages = Array.isArray(st?.stages) ? st.stages : null;
+    const open = (Array.isArray(st?.obligations) ? st.obligations : []).filter((o) => o?.status === 'open');
+    if (!stages || !Array.isArray(st.obligations)) f.push(hard('stage_record_unreadable'));
+    else for (const o of open) if (stages.includes(o.deferred_stage) || o.deferred_stage === st.merge_stage) f.push(hard('current_stage_obligation_open', o.row));
+  }
+  return f;
+}
+
+/** Live PR and range against the recorded publication and base. */
+export function prFailures(pr, cmp, input, S) {
+  const f = [];
+  if (!isObj(pr)) return [pending('pr_unreadable')];
+  if (pr.number !== input.number || String(pr.base?.repo?.full_name ?? '').toLowerCase() !== input.repo.toLowerCase()) f.push(hard('pr_identity_mismatch'));
+  if (pr.merged === true) f.push(hard('pr_already_merged'));
+  else if (pr.state !== 'open') f.push(hard('pr_not_open', pr.state));
+  if (pr.draft === true) f.push(hard('pr_draft'));
+  if (pr.head?.sha !== input.head_sha) f.push(hard('head_moved', `PR head ${pr.head?.sha}, evaluated ${input.head_sha}`));
+  const B = recordedBase(S);
+  if (B) {
+    if (pr.base?.ref !== B.ref) f.push(hard('base_ref_mismatch', `${pr.base?.ref} vs ${B.ref}`));
+    if (pr.base?.sha !== B.sha) f.push(hard('base_moved', `base tip ${pr.base?.sha}, recorded ${B.sha}: a moved base needs revalidation (successor generation)`));
+    const mb = cmp?.merge_base_commit?.sha;
+    if (!SHA40.test(mb ?? '')) f.push(pending('merge_base_unreadable'));
+    else if (mb !== B.merge_base) f.push(hard('range_moved', `merge-base ${mb}, recorded ${B.merge_base}`));
+  }
+  return f;
+}
+
+/** CI: green only for a valid snapshot of the exact head that classifies no_failure_observed. Billing is never green (AC2). */
+export function ciFailures(snapshot, classification, head) {
+  if (!isObj(snapshot) || snapshot.state !== 'snapshot_valid' || snapshot.head_sha !== head) return [pending('ci_not_green', `snapshot ${snapshot?.state ?? 'unread'}: ${(snapshot?.reasons ?? []).slice(0, 3).join(', ')}`)];
+  const c = classification?.classification;
+  if (c === 'no_failure_observed') return [];
+  if (c === 'failed_code' || c === 'ci_mixed_execution') return [hard('ci_failed', c)];
+  if (c === 'billing_blocked') return [pending('ci_billing_blocked', 'AC2: no qualified CI equivalent counts; prevented until valid CI evidence exists')];
+  return [pending('ci_not_green', c ?? 'unclassified')];
+}
+
+/** Migration merge order: a migrations ticket waits for its wave deps and every earlier migrations ticket. */
+export function migrationFailures(input) {
+  if (!input.classes.includes('migrations')) return [];
+  const merged = new Set(input.merged ?? []);
+  const waiting = [...(input.ticket.deps ?? []), ...input.earlier_migrations].filter((k) => !merged.has(k));
+  return waiting.length ? [pending('migration_order_pending', waiting.join(', '))] : [];
+}
+
+// ------------------------------------------------------------------------------------------------- deploy coupling (AC4)
+
+/**
+ * The environments a workflow file can deploy to, by a line scan for the `environment` key (block, flow or scalar form) and
+ * job-level calls of a REMOTE reusable workflow. It only ever ADDS coupling (over-approximates): it never clears a repository,
+ * and anything it cannot name (an expression, an unresolved mapping, a remote reusable workflow) is `unknown`.
+ */
+export function workflowCoupling(text) {
+  const envs = new Set(), unknown = [];
+  const lines = String(text).split(/\r?\n/);
+  const clean = (v) => v.replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(?:-\s+)?(["']?)environment\2\s*:(.*)$/.exec(lines[i]);
+    if (m) {
+      let value = clean(m[3]);
+      if (value === '') { // block mapping: its `name:` on a deeper line
+        const name = lines.slice(i + 1).find((l, j, a) => /^\s*\S/.test(l) && (l.match(/^\s*/)[0].length <= m[1].length ? (a.length = j, false) : /^\s*name\s*:/.test(l)));
+        value = name ? clean(name.replace(/^\s*name\s*:/, '')) : '';
+      } else if (value.startsWith('{')) value = clean(/name\s*:\s*([^,}]+)/.exec(value)?.[1] ?? '');
+      if (!value || value.includes('${{')) unknown.push(`environment_unresolved@${i + 1}`); else envs.add(value);
+    }
+    const u = /^\s*(?:-\s+)?uses\s*:(.*)$/.exec(lines[i]);
+    if (u) { const v = clean(u[1]); if (v.includes('.github/workflows/') && !v.startsWith('./')) unknown.push(`remote_reusable_workflow:${v}`); }
+  }
+  return { environments: [...envs].sort(), unknown };
+}
+
+/** AC4 decision over the effective configuration reads. -> { covered, coupled, uncovered, unknown }. */
+export function deployCoupling({ environments, workflowTexts, rules, authorized }) {
+  const coupled = new Set(environments);
+  const unknown = [];
+  for (const [path, text] of Object.entries(workflowTexts)) {
+    const w = workflowCoupling(text);
+    for (const e of w.environments) coupled.add(e);
+    unknown.push(...w.unknown.map((u) => `${path}:${u}`));
+  }
+  if (rules.some((r) => r?.type === 'workflows')) unknown.push('org_required_workflows');
+  const uncovered = [...coupled].filter((e) => !authorized.includes(e)).sort();
+  return { covered: uncovered.length === 0 && unknown.length === 0, coupled: [...coupled].sort(), uncovered, unknown };
+}
+
+// ------------------------------------------------------------------------------------------------- gh client
+
+/** The default `gh` runner of a child: argv only (no shell), bounded, non-interactive. */
+export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_MS) => {
+  const r = spawnSync('gh', args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, env: { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' } });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.code ?? null };
+};
+/** One read-only `gh api` call -> { ok, value } | { ok: false, reason }. `pages`: --paginate --slurp (an array of pages). */
+function ghJson(gh, path, { pages = false } = {}) {
+  const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
+  if (r.status !== 0) return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}` };
+  try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
+}
+/** The subset of an Octokit client reconcileMerge uses, over `gh api`. */
+export const ghClient = (gh) => ({ rest: { pulls: { get: async ({ owner, repo, pull_number }) => {
+  const r = ghJson(gh, `repos/${owner}/${repo}/pulls/${pull_number}`);
+  if (!r.ok) throw new Error(`pulls.get: ${r.reason}`);
+  return { data: r.value };
+} } } });
+
+/*
+ * reconcileMerge: adapted from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
+ * actions/setup/js/merge_pull_request_evidence.cjs. MIT License, Copyright GitHub, Inc.
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+ * modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice
+ * shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY
+ * OF ANY KIND. Changes: ES module export; the logger is injected (upstream calls `core.warning` without importing core).
+ */
+/**
+ * A negative read cannot disprove a committed write after a lost response.
+ * Only a merged PR on the evaluated head with a valid merge revision confirms it.
+ * @returns {Promise<string|null>} the merge commit sha, or null (indeterminate)
+ */
+export async function reconcileMerge(client, owner, repo, pullNumber, headSha, logger = { warning: () => {} }) {
+  try {
+    const { data } = await client.rest.pulls.get({ owner, repo, pull_number: pullNumber });
+    if (data?.merged === true && data.head?.sha === headSha && typeof data.merge_commit_sha === 'string' && MERGE_SHA.test(data.merge_commit_sha)) {
+      return data.merge_commit_sha;
+    }
+    logger.warning('Merge outcome remains indeterminate after read-only reconciliation; do not retry the merge automatically');
+  } catch {
+    logger.warning('Read-only merge reconciliation failed; the merge outcome remains indeterminate');
+  }
+  return null;
+}
+
+/** THE merge command (the only one this module builds): explicit PR, repo, method and the exact evaluated head. */
+export function mergeArgv({ number, repo, method, head }) {
+  if (!Number.isSafeInteger(number) || number <= 0 || !SLUG.test(repo) || !['merge', 'squash'].includes(method) || !SHA40.test(head)) throw new Error('mergeArgv: bad arguments');
+  return ['pr', 'merge', String(number), '--repo', repo, `--${method}`, '--match-head-commit', head];
+}
+
+// ------------------------------------------------------------------------------------------------- the child: reads
+
+function gitOut(git, cwd, args) { const r = git(cwd, args); return r.status === 0 ? r.stdout : null; }
+const defaultGit = (cwd, args) => { const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: GH_READ_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 }); return { status: r.status, stdout: r.stdout ?? '' }; };
+const excluded = (p, ex) => ex.some((e) => p === e || p.startsWith(e.replace(/\/$/, '') + '/'));
+
+/** Worktree HEAD is the evaluated head and the tree is clean outside the pinned exclusions (candidate == head commit content). */
+export function worktreeFailures(git, worktree, head, exclusions) {
+  const h = gitOut(git, worktree, ['rev-parse', 'HEAD']);
+  if (h === null) return [pending('worktree_unreadable')];
+  if (h.trim() !== head) return [hard('worktree_head_mismatch', `HEAD ${h.trim()}, evaluated ${head}`)];
+  const st = gitOut(git, worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (st === null) return [pending('worktree_unreadable')];
+  const entries = st.split('\0').filter(Boolean);
+  const dirty = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i], path = e.slice(3);
+    if (/^[RC]/.test(e)) i++; // a rename/copy carries its source path as the next entry
+    if (!excluded(path, exclusions)) dirty.push(path);
+  }
+  return dirty.length ? [hard('worktree_not_clean', dirty.slice(0, 5).join(', '))] : [];
+}
+
+/** Capture the CI snapshot files of `head` (the commands ci-snapshot.mjs documents) into `dir` and read it. */
+export function captureCi(gh, repo, head, dir) {
+  const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
+  const cr = ghJson(gh, `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`, { pages: true });
+  if (!cr.ok) return { ok: false, reason: `check-runs ${cr.reason}` };
+  const runs = ghJson(gh, `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`, { pages: true });
+  if (!runs.ok) return { ok: false, reason: `runs ${runs.reason}` };
+  mkdirSync(join(dir, 'jobs'), { recursive: true });
+  mkdirSync(join(dir, 'annotations'), { recursive: true });
+  writeFileSync(join(dir, 'check-runs.jsonl'), cr.value.map((p) => page(p, 'check_runs')).join('\n') + '\n');
+  for (const run of runs.value.flatMap((p) => p.workflow_runs ?? [])) {
+    for (let a = 1; a <= (Number.isSafeInteger(run.run_attempt) ? run.run_attempt : 1); a++) {
+      const jobs = ghJson(gh, `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`, { pages: true });
+      if (!jobs.ok) return { ok: false, reason: `jobs ${jobs.reason}` };
+      writeFileSync(join(dir, 'jobs', `run-${run.id}-${a}.jsonl`), jobs.value.map((p) => page(p, 'jobs')).join('\n') + '\n');
+    }
+  }
+  for (const c of cr.value.flatMap((p) => p.check_runs ?? []).filter((c) => (c.output?.annotations_count ?? 0) > 0)) {
+    const ann = ghJson(gh, `repos/${repo}/check-runs/${c.id}/annotations?per_page=100`, { pages: true });
+    if (!ann.ok) return { ok: false, reason: `annotations ${ann.reason}` };
+    writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.value.flat().map((x) => JSON.stringify(x)).join('\n') + '\n');
+  }
+  const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
+  return { ok: true, snapshot, classification: classifySnapshot(snapshot) };
+}
+
+/** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
+export function readCoupling(gh, repo, baseRef, trees, authorized) {
+  const env = ghJson(gh, `repos/${repo}/environments?per_page=100`, { pages: true });
+  if (!env.ok) return { unreadable: `environments ${env.reason}` };
+  const rules = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}?per_page=100`, { pages: true });
+  if (!rules.ok) return { unreadable: `branch rules ${rules.reason}` };
+  const workflowTexts = {};
+  for (const sha of trees) {
+    const tree = ghJson(gh, `repos/${repo}/git/trees/${sha}?recursive=1`);
+    if (!tree.ok || tree.value?.truncated !== false || !Array.isArray(tree.value?.tree)) return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
+    for (const e of tree.value.tree.filter((e) => e.type === 'blob' && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(e.path))) {
+      const blob = ghJson(gh, `repos/${repo}/git/blobs/${e.sha}`);
+      if (!blob.ok || blob.value?.encoding !== 'base64') return { unreadable: `workflow ${e.path} ${blob.ok ? 'not base64' : blob.reason}` };
+      workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = Buffer.from(blob.value.content, 'base64').toString('utf8');
+    }
+  }
+  return deployCoupling({ environments: env.value.flatMap((p) => (p.environments ?? []).map((x) => x.name)), workflowTexts, rules: rules.value.flat(), authorized });
+}
+
+// ------------------------------------------------------------------------------------------------- the child: run
+
+const out = (o) => ({ schema: RESULT_SCHEMA, ...o });
+const decideOutcome = (failures) => (failures.some((f) => f.kind === 'authority') ? 'needs_owner_authority' : failures.some((f) => f.kind === 'hard') ? 'prevented' : failures.length ? 'held' : null);
+export const markerOf = (inputFile) => `${inputFile}.acting`;
+function writeMarker(file) { const fd = openSync(file, 'wx', 0o600); try { writeFileSync(fd, 'acting\n'); fsyncSync(fd); } finally { closeSync(fd); } }
+
+/**
+ * The merge child. Evaluates EVERY condition now; acts (validate mode never) only when none failed. io: { gh, git, logger }.
+ * Returns the one result printed to stdout: { acted, outcome, failures, ... }.
+ */
+export async function runMerge(input, inputFile, io = {}) {
+  const gh = io.gh ?? ghRunner(), git = io.git ?? defaultGit, logger = io.logger ?? { warning: () => {} };
+  if (input?.schema !== INPUT_SCHEMA || !['automatic', 'validate'].includes(input.mode) || !SLUG.test(input.repo ?? '') || !SHA40.test(input.head_sha ?? ''))
+    return out({ acted: false, outcome: 'held', failures: [pending('merge_input_invalid')] });
+  const failures = [];
+  // engine: the state the tick read owner_publish from, byte for byte
+  let S = null;
+  try {
+    const bytes = readFileSync(input.state_file);
+    if (sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
+    S = JSON.parse(bytes.toString('utf8'));
+  } catch { failures.push(pending('engine_state_unreadable')); }
+  if (S) failures.push(...engineFailures(S, input.candidate_id));
+  failures.push(...migrationFailures(input));
+  failures.push(...worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []));
+  const prR = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const pr = prR.ok ? prR.value : null;
+  if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
+    if (pr.head?.sha === input.head_sha && MERGE_SHA.test(pr.merge_commit_sha ?? '')) return out({ acted: false, outcome: 'merged_externally', merge_commit_sha: pr.merge_commit_sha, failures: [] });
+    return out({ acted: false, outcome: 'prevented', failures: [hard('pr_merged_other_head', pr.head?.sha ?? null)] });
+  }
+  const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? ghJson(gh, `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
+  failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
+  if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
+  const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
+  failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha) : [pending('ci_unreadable', ci.reason)]));
+  const B = S ? recordedBase(S) : null;
+  if (pr && B) {
+    const c = readCoupling(gh, input.repo, B.ref, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
+    if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
+    else if (!c.covered) failures.push(authority('deploy_coupling_not_covered', { uncovered: c.uncovered, unknown: c.unknown, coupled: c.coupled }));
+  }
+  const repoR = ghJson(gh, `repos/${input.repo}`);
+  const method = repoR.ok ? (repoR.value.allow_merge_commit === true ? 'merge' : repoR.value.allow_squash_merge === true ? 'squash' : null) : null;
+  if (!repoR.ok) failures.push(pending('repo_settings_unreadable', repoR.reason));
+  else if (!method) failures.push(hard('merge_method_unavailable', 'neither merge commits nor squash merges are allowed'));
+  if (input.mode === 'validate') return out({ acted: false, outcome: 'validated', failures });
+  const verdict = decideOutcome(failures);
+  if (verdict) return out({ acted: false, outcome: verdict, failures });
+  // every condition holds now: the ONE merge command, once, after the durable marker
+  writeMarker(markerOf(inputFile));
+  const [owner, name] = input.repo.split('/');
+  const r = gh(mergeArgv({ number: input.number, repo: input.repo, method, head: input.head_sha }), MERGE_CALL_TIMEOUT_MS);
+  const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, logger);
+  if (sha) return out({ acted: true, outcome: 'merged', merge_commit_sha: sha, method, exit: r.status, failures: [] });
+  const after = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const moved = after.ok && after.value.merged === false && (after.value.head?.sha !== input.head_sha || after.value.state === 'closed');
+  return out({ acted: true, outcome: moved ? 'head_moved' : 'unconfirmed', method, exit: r.status, failures: moved ? [hard('head_moved', after.value.head?.sha ?? null)] : [] });
+}
+
+/** A read-only probe of an ambiguous merge: merged (confirmed) | not_merged (head moved or PR closed unmerged) | indeterminate. */
+export async function runProbe(input, io = {}) {
+  const gh = io.gh ?? ghRunner();
+  const [owner, name] = String(input.repo).split('/');
+  const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
+  if (sha) return out({ outcome: 'merged', merge_commit_sha: sha });
+  const pr = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
+  return out({ outcome: 'indeterminate' });
+}
+
+// ------------------------------------------------------------------------------------------------- supervisor integration
+
+export const isMergeOp = (o) => o?.kind === 'launch' && OPS.has(o.op);
+/** The wave node state of a terminal ship-ready record. */
+export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.merge === 'needs-owner-authority' ? 'waiting_owner' : 'ship_ready');
+const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : 0);
+const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
+
+/**
+ * The supervisor's owner_publish step (stepTicket, re-run every tick from a fresh nextStep). ctx: the tick's context plus
+ * { manifest, launch, act } (supervisor.mjs). Terminal outcomes are written to J.doc.ship_ready; a held merge writes nothing,
+ * so the ticket is stepped again next tick.
+ */
+export async function mergeStep(J, ctx, t, S) {
+  const { deps } = ctx, key = t.key, repoKey = ctx.repo(t);
+  const ops = Object.values(J.doc.ops).filter((o) => o.ticket === key && OPS.has(o.op));
+  const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...rec }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
+  const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
+  if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha }); // never a second merge
+  const pub = (deps.publication ?? publicationOf)(J.doc, key);
+  const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], bound: MERGE_BOUND_MS, direct: true,
+    input: childInput(ctx, J, t, S, pub, mode) });
+  if (ctx.strategy !== 'automatic') { // Owner Merge: validate, record, never merge
+    if (!pub.ok) return write({ merge: 'awaiting_owner_merge', validation: `not validated: ${pub.reason}` });
+    const v = J.op(opId(repoKey, key, VALIDATE_OP, `h${pub.head_sha}.v`));
+    if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
+    return write({ merge: 'awaiting_owner_merge', validation: v.result?.outcome === 'validated' ? { failures: v.result.failures } : `not validated: ${v.result?.outcome ?? 'unknown'}` });
+  }
+  const cov = coverage(ctx.manifest, t, S);
+  if (!cov.ok) return write({ merge: 'needs-owner-authority', reasons: cov.reasons }); // parked; the run's strategy is unchanged
+  if (!pub.ok) return { parked: 'publication_not_recorded', reason: pub.reason }; // merge is never armed without PR-6a's push + PR for the head
+  const attempts = ops.filter((o) => o.op === MERGE_OP && o.gen.startsWith(`h${pub.head_sha}.a`));
+  const last = attempts.at(-1)?.result;
+  if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
+  if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: attempts.at(-1).op_id, failures: last.failures ?? [] });
+  if (attempts.length >= PENDING_LIMIT) return write({ merge: 'prevented', reason: `held ${PENDING_LIMIT} times`, op_id: attempts.at(-1).op_id, failures: last?.failures ?? [] });
+  return { merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') };
+}
+
+/** The child's input: pointers and the journal-derived facts; every condition is re-read by the child itself. */
+function childInput(ctx, J, t, S, pub, mode) {
+  const file = ctx.deps.stateFile(t);
+  let digest = null;
+  try { digest = sha256(readFileSync(file)); } catch { /* the child reports engine_state_unreadable */ }
+  const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
+  const order = ctx.manifest.tickets.map((x) => x.key);
+  const earlier = ctx.manifest.tickets.slice(0, order.indexOf(t.key)).filter((x) => (x.merge_class?.sensitive ?? []).includes('migrations')).map((x) => x.key);
+  return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
+    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, number: pub.number, head_sha: pub.head_sha,
+    state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
+}
+
+/**
+ * Settle one merge / probe / validate op (supervisor settle delegates here). Never replays: a release that may have reached
+ * the merge command is ambiguous until a probe confirms it, a bounded number of times, then the ticket alone is Blocked.
+ */
+export async function settleMerge(J, ctx, o) {
+  const { deps } = ctx;
+  if (o.state === 'intent' && !o.pid) return ctx.act(J, ctx, o); // never released: nothing ran
+  if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
+  if (o.state === 'ambiguous' && o.result_why === 'unconfirmed') return probeStep(J, ctx, o);
+  const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
+  if (id === 'verified') return o; // still running; the sweep enforces its bound
+  const env = readJson(o.files.envelope);
+  if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone
+    if ((o.probes ?? 0) >= MAX_PROBES) return o;
+    if (await J.probe(o.op_id, `group identity ${id}, no envelope`)) await J.block(o.ticket, 'identity_unknown', `op ${o.op_id}: no envelope and the group is not proven gone`, { op_id: o.op_id });
+    return J.op(o.op_id);
+  }
+  const res = readJson(o.files.out);
+  const acting = existsSync(markerOf(o.files.input));
+  if (o.op !== MERGE_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : { outcome: 'nothing_ran', acted: false } }); // read-only children
+  const final = res?.schema === RESULT_SCHEMA && ((res.acted === false && !acting) || (res.acted === true && ['merged', 'head_moved'].includes(res.outcome)));
+  if (final) return J.move(o.op_id, 'recorded', { result: res.outcome === 'head_moved' ? { ...res, outcome: 'prevented' } : res });
+  if (!res && !acting) return J.move(o.op_id, 'recorded', { result: { acted: false, outcome: 'held', failures: [pending('merge_child_no_result')] } }); // never invoked the merge
+  // the merge command may have been invoked and its outcome is not confirmed: ambiguous, never replayed
+  if (o.state !== 'ambiguous') o = await J.move(o.op_id, 'ambiguous', { why: 'merge invoked, outcome unconfirmed', result_why: 'unconfirmed', child: res ?? null });
+  else o = await J.update(o.op_id, { result_why: 'unconfirmed', child: res ?? null });
+  return probeStep(J, ctx, o);
+}
+
+/** Bounded read-only probes of an ambiguous merge op (each one a detached probe child). */
+async function probeStep(J, ctx, o) {
+  const t = ctx.ticket(o.ticket);
+  const probes = Object.values(J.doc.ops).filter((p) => p.op === PROBE_OP && p.probe_of === o.op_id);
+  if (probes.some((p) => p.state !== 'recorded')) return o; // a probe is running; it settles on its own
+  const last = probes.at(-1)?.result;
+  if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile' } });
+  if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
+  if (probes.length >= MAX_PROBES || !t) {
+    if (!J.doc.blocked[o.ticket]) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome stayed indeterminate after ${probes.length} probes; never retried`, { op_id: o.op_id });
+    return o;
+  }
+  const merge = readJson(o.files.input) ?? {};
+  await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], bound: MERGE_BOUND_MS, direct: true,
+    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, extra: { probe_of: o.op_id } });
+  return J.op(o.op_id);
+}
+
+// ------------------------------------------------------------------------------------------------- CLI
+
+export async function main(argv) {
+  const [cmd, flag, file, ...rest] = argv;
+  if (!['run', 'probe'].includes(cmd) || flag !== '--input' || !file || rest.length) { process.stderr.write('usage: merge-ops.mjs run|probe --input <file>\n'); return 2; }
+  let input = null;
+  try { input = JSON.parse(readFileSync(file, 'utf8')); } catch { /* reported below */ }
+  const res = cmd === 'probe' ? await runProbe(input ?? {}) : await runMerge(input, file);
+  process.stdout.write(JSON.stringify(res) + '\n');
+  return 0;
+}
+
+if (isEntrypoint(import.meta.url)) {
+  main(process.argv.slice(2)).then((c) => { process.exitCode = c; }, (e) => {
+    // an unexpected error: it acted only if the durable marker exists (then the outcome is unconfirmed, never 'not merged')
+    const acted = typeof process.argv[4] === 'string' && existsSync(markerOf(process.argv[4]));
+    process.stdout.write(JSON.stringify(out({ acted, outcome: acted ? 'unconfirmed' : 'held', failures: [pending('merge_child_error', String(e?.message))] })) + '\n');
+    process.exitCode = 1;
+  });
+}

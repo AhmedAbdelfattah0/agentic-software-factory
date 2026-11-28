@@ -5,8 +5,9 @@
  * carrier's routing (carrier.mjs prepareAgentTask: the same tier -> modelMap code as every writer), the engine's durable
  * launcher (engine-io.mjs startLauncher: own process group, release handshake, atomic completion envelope), the engine's
  * process identity (engine-quiesce.mjs), the persisted deadline record (lib/deadline.mjs) and its durable I/O
- * (supervisor-journal.mjs on lib/durable-io.mjs). It adds no scheduler, no new store beyond the one wave journal, and no
- * merge: Automatic Merge is persisted and enforced as "never merged here" until the merge executor (PR-6b) exists.
+ * (supervisor-journal.mjs on lib/durable-io.mjs). It adds no scheduler and no new store beyond the one wave journal. The merge
+ * (PR-6b) is merge-ops.mjs: never under Owner Merge; under Automatic Merge only inside the explicit AC1 scope with every
+ * §7.2 condition re-read at act time, as a launch op of this same protocol (a detached child, never under the journal lock).
  *
  * CLI (exit 0 done, 2 refused, 1 usage):
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
@@ -24,7 +25,8 @@
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
  *   dispatch review confirmation            -> primary + second-opinion legs, then the collect op (no reconciliation)
- *   stop owner_publish                      -> recorded ship-ready; merge per the persisted strategy (never merged here)
+ *   stop owner_publish                      -> merge-ops.mjs mergeStep per the persisted strategy (Owner Merge: validate and
+ *                                              record awaiting_owner_merge; Automatic Merge: scope, publication, merge op)
  *   stop after two failed review rounds     -> an RCA op (routed agent task) -> a different evidence-backed path ->
  *                                              `succeed` (PR-4b: not merged, refused -> ticket Blocked), else ticket Blocked
  *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
@@ -70,6 +72,9 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+// ---- PR-6b merge (begin) ----
+import { mergeStep, settleMerge, isMergeOp, nodeStateOf } from './merge-ops.mjs';
+// ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
@@ -150,6 +155,10 @@ const defaultDeps = () => ({
     ? { provider: S.config.provider, modelMap: { strong: S.config.modelMap.review_second }, billing: S.config.billing } : null),
   hooks: undefined,
   env: process.env,
+  // ---- PR-6b merge (begin): the engine state file the merge child re-hashes (the tick read owner_publish from these bytes) ----
+  stateFile: (t) => enginePaths(t.worktree, t.key)?.state ?? null,
+  publication: undefined, // merge-ops publicationOf (PR-6a's recorded push + pr_create) unless injected
+  // ---- PR-6b merge (end) ----
 });
 
 /** Injected deps over the defaults; an injected `undefined` keeps the default. */
@@ -226,7 +235,11 @@ async function act(J, ctx, o) {
   mkdirSync(dirname(f.out), { recursive: true });
   for (const x of [f.out, f.envelope, f.receipt]) rmSync(x, { force: true }); // an earlier unreleased attempt's files: nothing ran
   let spec, env;
-  try { ({ spec, env } = o.spec_kind === 'agent' ? agentLaunch(ctx, o) : { spec: deps.admitted(o.argv), env: deps.env }); }
+  try {
+    ({ spec, env } = o.spec_kind === 'agent' ? agentLaunch(ctx, o)
+      : o.spec_kind === 'direct' ? { spec: { file: o.argv[0], args: o.argv.slice(1), shell: false }, env: deps.env } // PR-6b: a merge-ops child (not admitted: not heavy)
+        : { spec: deps.admitted(o.argv), env: deps.env });
+  }
   catch (e) { return J.move(o.op_id, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'refused', reason: e.message } }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
@@ -256,7 +269,7 @@ function agentLaunch(ctx, o) {
 }
 
 /** Intent (or the existing record) for a launch op, then act on it when it is at intent with no pid. */
-async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, input, collect }) {
+async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, input, collect, direct, extra }) {
   const id = opId(ctx.repo(t), t.key, op, gen);
   let o = J.op(id);
   if (o && o.state !== 'intent') return { op_id: id, state: o.state, existing: true };
@@ -266,8 +279,8 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, 
     if (prompt !== undefined) writeFileSync(files.prompt, prompt, { mode: 0o600 });
     if (input !== undefined) writeFileSync(files.input, JSON.stringify(input), { mode: 0o600 });
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'launch', op, gen, cwd: t.worktree, bound_ms: bound, files,
-      seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}),
-      ...(route ? { spec_kind: 'agent', route, node_id: nodeId } : { spec_kind: 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
+      seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}), ...(extra ?? {}),
+      ...(route ? { spec_kind: 'agent', route, node_id: nodeId } : { spec_kind: direct ? 'direct' : 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
   }
   if (o.pid) return { op_id: id, state: o.state };
   o = await act(J, ctx, o);
@@ -306,6 +319,7 @@ function classify(ctx, o, env) {
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o) {
   const { deps } = ctx;
+  if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
@@ -527,11 +541,9 @@ async function stepTicket(J, ctx, t) {
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
-  if (n.code === 'owner_publish') {
-    J.doc.ship_ready[t.key] = { at_seq: seqOf(S), merge: ctx.strategy === 'owner' ? 'awaiting_owner_merge' : 'prevented: merge executor not implemented (PR-6b); awaiting owner merge' };
-    await J.commit();
-    return { ship_ready: J.doc.ship_ready[t.key] };
-  }
+  // ---- PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented"; nextStep is fresh this tick ----
+  if (n.code === 'owner_publish') return mergeStep(J, ctx, t, S);
+  // ---- PR-6b merge (end) ----
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
@@ -550,7 +562,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
-  const ctx = { deps, strategy: w.merge_strategy, ticket: (k) => byKey.get(k) ?? null,
+  const ctx = { deps, strategy: w.merge_strategy, ticket: (k) => byKey.get(k) ?? null, manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -574,7 +586,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const nodes = w.manifest.tickets.map((t) => {
         let state;
         if (J.doc.blocked[t.key]) state = 'failed';
-        else if (J.doc.ship_ready[t.key]) state = 'ship_ready';
+        else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else { try { state = deps.readTicket(t).state; } catch { state = 'corrupt'; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0, owns: t.owns ?? [] };

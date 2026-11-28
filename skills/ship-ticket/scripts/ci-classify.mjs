@@ -30,7 +30,7 @@
  *       every check's latest attempt is `success`, every failure cleared => no_failure_observed / NOT_CLASSIFIED
  *       anything else (a latest skipped, neutral or cancelled check)      => unavailable
  * Rules: R1 app `github-actions`; R2 conclusion failure|startup_failure AND started_at..completed_at <= BILLING_MAX_SECONDS;
- * R3 steps an ARRAY, empty or all skipped, AND runner_name ''; R4 every annotation message EXACTLY in the versioned allowlist;
+ * R3 steps an ARRAY, empty or all skipped, AND runner_name ''; R4 every annotation message EXACTLY in the versioned allowlist (v2, below);
  * R5 a failure that EXECUTED a step is a code failure, billing never consulted; R6 non-Actions checks are never billing.
  *
  * PROVISIONAL PARAMETER: BILLING_MAX_SECONDS = 10 is an ESTIMATE (cons:F 1.3 "proposed threshold"). It rests on ONE
@@ -55,9 +55,20 @@ import { CODES as SHAPE_CODES, isTimestamp, validate } from './lib/shape.mjs';
 export const SCHEMA = 'ci-classification-v1';
 export const SNAPSHOT_SCHEMA = SNAPSHOT_SCHEMA_ID;
 export const BILLING_MAX_SECONDS = 10;
-export const BILLING_ALLOWLIST_VERSION = 'github-actions-billing-annotation-v1';
+/**
+ * BILLING ALLOWLIST v2 (PR-6b, CONSOLIDATED §7 B / G6): an EXACT table built from the annotation ACTUALLY RETRIEVED read-only
+ * on 2026-11-28 (`gh api repos/<owner>/<repo>/check-runs/140638171120/annotations`, the StoreCraft `ci` run 46037984363
+ * `verify` job, head da7371c1; the same message on all 6 zero-step jobs of that head). The snapshot carries only the
+ * annotation `message`, so the table is of messages, compared whole (no substring, no case folding, no trimming). The
+ * retrieved annotation's other fields (path `.github`, start_line 1, end_line 1, annotation_level `failure`, title '') are
+ * recorded in fixtures/ci-classify/retrieved-billing-da7371c1 and in IMPL-PR6b-REPORT.md, not matched here.
+ * v1's single message (the same text cut after "increased.") was never retrieved, so it is NOT carried into v2: a v1-only
+ * annotation is now `unavailable` (fail closed). AC2 stays INACTIVE: `billing_blocked` is never a pass, never green, and
+ * nothing treats it as a qualified CI equivalent (ci_state stays UNAVAILABLE).
+ */
+export const BILLING_ALLOWLIST_VERSION = 'github-actions-billing-annotation-v2';
 export const BILLING_ANNOTATION_ALLOWLIST = Object.freeze([
-  'The job was not started because recent account payments have failed or your spending limit needs to be increased.',
+  "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings",
 ]);
 /** The single source of the classification -> (ci_state, code) mapping. */
 export const CLASSIFICATIONS = Object.freeze({

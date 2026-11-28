@@ -1,0 +1,106 @@
+/**
+ * Fake GitHub of merge-ops.test.mjs (PR-6b). Fake providers only: no network. ONE implementation serves both the in-process
+ * runner (`fakeGh(worldFile)`, injected as io.gh) and the `gh` executable put first on PATH for the real detached children
+ * (`installFakeGh(dir)`), so the two can never disagree. The world is a JSON file (mutated by a merge) and every call is
+ * appended to `<world>.calls.jsonl`.
+ *
+ * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
+ *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text }, fail: { <path prefix>: true },
+ *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
+ *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
+ */
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const ORIGIN = 'https://api.github.com';
+export const REPO = 'example-owner/example-repo';
+export const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), MB = 'c'.repeat(40), MERGED = 'd'.repeat(40), X = 'cand-x';
+
+const ok = (v) => ({ status: 0, stdout: JSON.stringify(v), stderr: '' });
+const fail = (code = 1, stderr = 'HTTP 500') => ({ status: code, stdout: '', stderr });
+
+/** A green world: one successful Actions check on the head, no environments, no rules, one workflow without an environment. */
+export function greenWorld(over = {}) {
+  const job = { id: 501, name: 'test', run_id: 900, run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: '2026-11-28T10:00:00Z',
+    completed_at: '2026-11-28T10:01:00Z', runner_name: 'GitHub Actions 1', check_run_url: `${ORIGIN}/repos/${REPO}/check-runs/501`, steps: [{ name: 'run', status: 'completed', conclusion: 'success', number: 1 }] };
+  const check = { id: 501, name: 'test', head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: job.started_at, completed_at: job.completed_at,
+    url: `${ORIGIN}/repos/${REPO}/check-runs/501`, app: { slug: 'github-actions' }, output: { annotations_count: 0 } };
+  return {
+    repo: REPO,
+    pr: { number: 7, state: 'open', merged: false, draft: false, merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
+    compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
+    check_runs: [check], runs: [{ id: 900, run_attempt: 1 }], jobs: { '900-1': [job] }, annotations: {},
+    environments: [], rules: [{ type: 'pull_request' }],
+    trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
+    blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
+    fail: {}, merge: 'apply', ...over };
+}
+
+/** The green engine state of candidate X (pinned base, exact-head review with a second-opinion PASS, proof, ship-ready). */
+export const greenState = (over = {}) => ({ seq: 9, events: [], phase: 'published', durable: true, pinned_exclusions: ['.specs'], risk_labels: [],
+  review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }],
+  freeze: { candidate: X }, local_proof: { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }] },
+  ship_ready: { candidate_id: X, base: { remote: 'origin', identity: 'i', ref: 'main', sha: BASE, merge_base: MB } },
+  config: { provider: 'claude', modelMap: { strong: 'claude-strong-x' } }, ...over });
+
+/** The fake `gh`: (args) -> { status, stdout, stderr }. Reads and mutates the world file; logs every call. */
+export function fakeGh(worldFile) {
+  return (args) => {
+    const W = JSON.parse(readFileSync(worldFile, 'utf8'));
+    appendFileSync(`${worldFile}.calls.jsonl`, JSON.stringify(args) + '\n');
+    const save = () => writeFileSync(worldFile, JSON.stringify(W));
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      const head = args[args.indexOf('--match-head-commit') + 1];
+      if (W.merge === 'kill_parent') { if (process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL'); return fail(); } // only as the executable
+      if (W.merge === 'queue') return ok({});
+      if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
+      W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
+      if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
+      save();
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (args[0] !== 'api') return fail(2, 'fake gh: unsupported');
+    const path = args.at(-1), pages = args.includes('--slurp');
+    if (Object.keys(W.fail ?? {}).some((p) => path.startsWith(p))) return fail();
+    const R = `repos/${W.repo}`;
+    const page = (list, key) => (pages ? [{ total_count: list.length, [key]: list }] : { total_count: list.length, [key]: list });
+    if (path === `${R}/pulls/${W.pr.number}`) {
+      if (W.lose_next_pull) { W.lose_next_pull = false; save(); return fail(); }
+      return ok(W.pr);
+    }
+    if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base } });
+    if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
+    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs, 'workflow_runs'));
+    let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
+    if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));
+    m = /\/check-runs\/(\d+)\/annotations/.exec(path);
+    if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);
+    if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
+    if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
+    m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
+    if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
+    m = /\/git\/blobs\/([0-9a-z]+)/.exec(path);
+    if (m) return W.blobs[m[1]] !== undefined ? ok({ encoding: 'base64', content: Buffer.from(W.blobs[m[1]]).toString('base64') }) : fail(1, 'HTTP 404');
+    if (path === R) return ok(W.repo_settings);
+    return fail(1, `fake gh: no route ${path}`);
+  };
+}
+
+/** Put a `gh` executable (this fake) first on a PATH: returns the bin dir. The world file is env FAKE_GH, or with FAKE_GH_DIR
+ *  `<FAKE_GH_DIR>/gh-<basename of the cwd>.json` (a merge child runs in its ticket's worktree). */
+export function installFakeGh(dir) {
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'gh'), `#!${process.execPath}\nimport(${JSON.stringify(pathToFileURL(join(HERE, 'merge-ops.test-helper.mjs')).href)}).then(({ fakeGh }) => {\n`
+    + String.raw`  const p = require('node:path'); process.env.FAKE_GH_EXEC = '1';
+  const w = process.env.FAKE_GH_DIR ? p.join(process.env.FAKE_GH_DIR, 'gh-' + p.basename(process.cwd()) + '.json') : process.env.FAKE_GH;
+  const r = fakeGh(w)(process.argv.slice(2)); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status;
+});
+`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  return bin;
+}
+export const calls = (worldFile) => { try { return readFileSync(`${worldFile}.calls.jsonl`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+export const mergeCalls = (worldFile) => calls(worldFile).filter((a) => a[0] === 'pr' && a[1] === 'merge');
