@@ -141,36 +141,76 @@ const inBase = (root, commit, p) => git(root, ['cat-file', '-e', `${commit}:${p}
  * the base and has no designed baseline harness: Blocked). Files the candidate changed inside the dependents' writes are the
  * implementation under test: the base version is used. Package imports are resolved by the declared environment only.
  */
-export function redOverlay(root, S, node, specs, commit, changedPaths) {
-  // ONE canonical spelling per path, fixed where the path ENTERS the overlay (declared specs, redBaseline, import-resolved
-  // targets, the candidate change set): every later step (membership, implementation overlap, symlink check, copy source and
-  // destination, absence record, messages) reads only that spelling. An absolute or escaping path is refused, fail closed.
-  let invalid = null;
-  const canon = (p) => {
-    const c = typeof p === 'string' ? posix.normalize(p).replace(/^(\.\/)+/, '').replace(/\/+$/, '') : '';
-    if (!c || c === '.' || posix.isAbsolute(c) || c === '..' || c.startsWith('../')) { invalid ??= String(p); return null; }
-    return c;
+/** The one canonical spelling of a repository-relative path (NFC; no `./`, `//` or trailing `/`), or null (absolute, escaping, NUL, empty). */
+export function canonPath(p, { dir = false } = {}) {
+  if (typeof p !== 'string' || p.includes('\0')) return null;
+  const c = posix.normalize(p.normalize('NFC')).replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  if (dir && (c === '.' || c === '')) return '.';
+  return !c || c === '.' || posix.isAbsolute(c) || c === '..' || c.startsWith('../') ? null : c;
+}
+
+/**
+ * THE one reader of candidate bytes for RED (the only way an overlay input is read, recorded or digested): `read(rel)` takes
+ * the canonical spelling of `rel`; the path must be in the candidate as Git defines it (tracked and not deleted against the
+ * base `commit`, or untracked-not-ignored: the sets candidate-id hashes), else it is ABSENT (never read from disk, whatever is
+ * there); every component below the repository root is lstat'ed (no symlink, final or intermediate: red_input_symlink) and
+ * the final one must be a regular file. -> { path, bytes } | { path, absent: true } | { path, code }. `digestOf(rel)`:
+ * 'missing' for absent, the bytes' digest, or `refused:<code>` (so a symlink appearing at a recorded path invalidates).
+ */
+export function candidateReader(root, commit) {
+  const list = (args) => { const r = git(root, [...ISOLATED, ...args], { maxBuffer: 256 * 1024 * 1024 }); if (r.status !== 0) throw coded('red_base_unavailable', `git ${args.join(' ')}: ${r.stderr.trim()}`); return r.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')); };
+  const tracked = new Set(list(['ls-files', '-z']));
+  const deleted = new Set(list(['diff', '--no-renames', '--name-only', '--diff-filter=D', '-z', commit]));
+  const untracked = new Set(list(['ls-files', '-o', '--exclude-standard', '-z']));
+  const inCandidate = (c) => (tracked.has(c) && !deleted.has(c)) || untracked.has(c);
+  const read = (rel) => {
+    const c = canonPath(rel);
+    if (c === null) return { path: String(rel), code: 'red_input_path_invalid' };
+    if (!inCandidate(c)) return { path: c, absent: true };
+    let at = root, st = null;
+    for (const seg of c.split('/')) {
+      at = join(at, seg);
+      try { st = lstatSync(at); } catch { return { path: c, absent: true }; }
+      if (st.isSymbolicLink()) return { path: c, code: 'red_input_symlink' };
+    }
+    if (!st.isFile()) return { path: c, code: 'red_input_not_regular' };
+    return { path: c, bytes: readFileSync(at) };
   };
+  const digestOf = (rel) => { const r = read(rel); return r.bytes ? digest(r.bytes) : r.absent ? 'missing' : `refused:${r.code}`; };
+  /** Something is on disk at `c` (lstat) that the Git-defined candidate does not contain (ignored): never read, only named. */
+  const stray = (c) => { if (inCandidate(c)) return false; try { lstatSync(join(root, c)); return true; } catch { return false; } };
+  return { read, digestOf, inCandidate, stray };
+}
+
+export function redOverlay(root, S, node, specs, commit, changedPaths) {
+  // ONE canonical spelling per path (canonPath), fixed where the path ENTERS the overlay (declared specs, redBaseline,
+  // import-resolved targets, the candidate change set); ONE reader (candidateReader) of every input's bytes. Every later step
+  // (membership, implementation overlap, symlink check, copy, absence record, messages) reads only those.
+  let invalid = null;
+  const canon = (p) => { const c = canonPath(p); if (c === null) invalid ??= String(p); return c; };
+  const R = candidateReader(root, commit);
   const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
   const own = n.writes ?? [], impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []);
   const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];
   const add = (path, from) => { if (path === null || from === null || overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
   for (const s of specs) add(canon(s.file), canon(s.file));
-  if (invalid !== null) return no('red_input_path_invalid', [`${JSON.stringify(invalid)} is not a repository-relative path (absolute or escaping): refused`]);
+  if (invalid !== null) return no('red_input_path_invalid', [`${JSON.stringify(invalid)} is not a repository-relative path (absolute, escaping or NUL): refused`]);
   while (queue.length) {
     const file = queue.shift();
     if (!SCANNED.test(file)) continue;
-    let text;
-    try { text = readFileSync(join(root, file), 'utf8'); } catch { continue; } // a missing spec fails RED on its own (spec_missing / load)
+    const got = R.read(file);
+    if (!got.bytes) continue; // refused or absent: decided below for every overlay entry
+    const text = got.bytes.toString('utf8');
     for (const m of text.matchAll(IMPORT_RE)) {
       const spec = m[1];
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue; // packages: the declared environment only (never the checkout's)
-      const target = canon(posix.join(posix.dirname([...overlay.entries()].find(([, f]) => f === file)?.[0] ?? file), spec));
+      // the import target may be a directory (the repository root included): resolved to a file inside it below
+      const target = canonPath(posix.join(posix.dirname([...overlay.entries()].find(([, f]) => f === file)?.[0] ?? file), spec), { dir: true });
       if (target === null) return no('red_helper_dependency', [`${file} imports ${spec}, outside the repository`]);
-      const resolved = EXTENSIONS.map(x => target + x);
+      const resolved = EXTENSIONS.map(x => canonPath(target + x)).filter(p => p !== null);
       const hitBase = resolved.find(p => inBase(root, commit, p));
-      const hitCand = resolved.find(p => changed.has(p) || existsSync(join(root, p)));
+      const hitCand = resolved.find(p => changed.has(p) || R.inCandidate(p));
       const isImpl = (p) => impl.some(w => overlap(p, w)), isOwn = (p) => own.some(w => overlap(p, w));
       if (!hitBase) { // the base has no such file: a file the candidate adds (or will add), or a broken import (load fails on its own)
         const h = resolved.find(p => harness.has(p));
@@ -178,6 +218,9 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
         const implPath = resolved.find(isImpl);
         if (implPath) return no('red_baseline_missing', [`${file} imports ${hitCand ?? target}, a file the implementation adds that does not exist on the base ${commit}: `
           + 'a new client file needs a designed baseline harness (node redBaseline [{ path, harness }]) in the approved plan; RED is Blocked']);
+        const off = !hitCand && resolved.find(p => R.stray(p));
+        if (off) return no('red_input_not_in_candidate', [`${off} exists only in the work tree (ignored or not part of the candidate): `
+          + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
         if (!hitCand || overlay.has(hitCand)) continue;
         if (isOwn(hitCand)) { add(hitCand, hitCand); continue; }
         return no('red_helper_dependency', [`${file} imports ${hitCand}, a file the candidate adds outside the RED node's and its dependents' writes: `
@@ -191,22 +234,23 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   }
   // every candidate-changed file inside the RED node's OWN writes (a test input whatever its kind: an imported helper, a fixture
   // read with readFileSync, a data file) runs in its candidate version, so RED binds it (redChanges reads the overlay digests)
-  const absent = [];
-  for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w))) {
-    if ((() => { try { lstatSync(join(root, p)); return true; } catch { return false; } })()) overlay.set(p, p); // lstat: a dangling symlink is present (consistent with redChanges)
-    else if (inBase(root, commit, p)) absent.push(p); // deleted by the candidate: deleted in the export too (applied, and bound)
-  }
-  // every copied input is part of the Git-defined candidate: on the base, or in the change set candidate-id hashes (tracked diff
-  // plus untracked non-ignored). A file only on disk (ignored) is absent from a fresh clone: RED never rests on it
-  // a symlinked input is never dereferenced into the export (its target may be ignored): symlinked RED inputs are unsupported
-  const linked = [...overlay.values()].filter(f => { try { return lstatSync(join(root, f)).isSymbolicLink(); } catch { return false; } });
-  if (linked.length) return no('red_input_symlink', [`${linked.join(', ')} is a symbolic link: a RED input is copied by its own bytes, never through a link (unsupported, fail closed)`]);
-  const outside = [...overlay.values()].filter(f => !changed.has(f) && !inBase(root, commit, f));
-  if (outside.length) return no('red_input_not_in_candidate', [`${outside.join(', ')} exists only in the work tree (ignored or not part of the candidate): `
-    + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
+  for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w))) overlay.set(p, p);
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
     return no('red_overlay_implementation', [`${path} is overlaid (${from}) but a dependent of ${node} writes it: the overlay may not carry candidate implementation`]);
-  return { ok: true, overlay: [...overlay.entries()].map(([path, from]) => ({ path, from })).sort((a, b) => (a.path < b.path ? -1 : 1)), absent: absent.sort() };
+  // every input through the ONE reader: bytes, or (in the base, deleted by the candidate) an absence, or a refusal
+  const entries = [], absent = [];
+  for (const [path, from] of overlay) {
+    const r = R.read(from);
+    if (r.code === 'red_input_symlink') return no('red_input_symlink', [`${r.path} is (or lies below) a symbolic link: a RED input is copied by its own bytes, never through a link (unsupported, fail closed)`]);
+    if (r.code) return no(r.code, [`${r.path} is not a regular repository file: refused`]);
+    if (r.absent) {
+      if (inBase(root, commit, r.path)) { absent.push(r.path); continue; } // deleted by the candidate: deleted in the export too (applied, and bound)
+      return no('red_input_not_in_candidate', [`${r.path} exists only in the work tree (ignored or not part of the candidate): `
+        + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
+    }
+    entries.push({ path, from, bytes: r.bytes, digest: digest(r.bytes) });
+  }
+  return { ok: true, overlay: entries.sort((a, b) => (a.path < b.path ? -1 : 1)), absent: [...new Set(absent)].sort() };
 }
 
 /**
@@ -365,15 +409,14 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
     for (const d of [dir, pin.home, pin.tmp]) mkdirSync(d, { mode: 0o700 });
     exportBaseTree(root, commit, dir);
     const placed = [];
-    for (const { path, from } of o.overlay) {
-      const bytes = readFileSync(join(root, from));
+    for (const { path, from, bytes, digest: d } of o.overlay) { // the bytes candidateReader read: the only source of overlay bytes
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), bytes);
-      placed.push({ path, from, digest: io.repoFileDigest(root, from) });
+      placed.push({ path, from, digest: d });
     }
     for (const path of o.absent ?? []) { // the candidate deleted this test input: RED runs without it; 'missing' binds the absence
       rmSync(join(dir, path), { recursive: true, force: true });
-      placed.push({ path, from: path, absent: true, digest: io.repoFileDigest(root, path) });
+      placed.push({ path, from: path, absent: true, digest: 'missing' });
       // RED exports follow git: a directory exists only while it holds a tracked file. A directory the deletions leave EMPTY is
       // removed, walking up to the first non-empty one (never above the export root)
       for (let d = posix.dirname(path); d !== '.'; d = posix.dirname(d)) {

@@ -1009,8 +1009,11 @@ test('RC-TABLE the same file in four spellings reaches every overlay consumer wi
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
   for (const [p, c] of Object.entries({ 'spec/base.mjs': 'b\n', 'spec/gone.mjs': 'g\n', 'lib/x.mjs': 'i\n' })) { mkdirSync(join(repo, dirname(p)), { recursive: true }); writeFileSync(join(repo, p), c); }
+  writeFileSync(join(repo, '.gitignore'), 'spec/ign.mjs\nignored/\n');
   git('add', '-A'); git('commit', '-q', '-m', 'base');
   const commit = git('rev-parse', 'HEAD').stdout.trim();
+  mkdirSync(join(repo, 'ignored', 'd'), { recursive: true }); writeFileSync(join(repo, 'ignored', 'd', 'x.mjs'), 'ignored bytes\n');
+  symlinkSync('../ignored/d', join(repo, 'spec', 'ld')); // an intermediate symlinked directory
   writeFileSync(join(repo, 'spec', 'a.mjs'), 'a\n'); writeFileSync(join(repo, 'spec', 'ign.mjs'), 'i\n'); writeFileSync(join(repo, 'lib', 'x.mjs'), 'i2\n');
   symlinkSync('base.mjs', join(repo, 'spec', 'l.mjs'));
   spawnSync('rm', [join(repo, 'spec', 'gone.mjs')]);
@@ -1028,9 +1031,67 @@ test('RC-TABLE the same file in four spellings reaches every overlay consumer wi
     assert.ok(want(outs[0]), `${what}: ${seen(outs[0])}`);
     assert.deepEqual(outs.map(seen), outs.map(() => seen(outs[0])), `${what}: identical for ${spell(c).join(' | ')}`);
   }
+  for (const sp of spell('spec/ld/x.mjs')) assert.notEqual(redOverlay(repo, S, 'r', [{ file: sp, name: 'n' }], commit, ['spec/ld']).ok, true, `${sp}: never read through a symlinked directory`);
   // the absence record, from the change set in any spelling
   const abs = spell('spec/gone.mjs').map(sp => redOverlay(repo, S, 'r', [{ file: 'spec/a.mjs', name: 'n' }], commit, ['spec/a.mjs', sp]));
   assert.deepEqual(abs.map(r => r.absent), abs.map(() => ['spec/gone.mjs']));
   for (const bad of ['../x.mjs', '/etc/passwd', 'spec/../../x.mjs'])
     assert.equal(redOverlay(repo, S, 'r', [{ file: bad, name: 'n' }], commit, changed()).code, 'red_input_path_invalid', bad);
+});
+
+
+// ------------------------------------------------------------------ one reader of candidate bytes (canon round 1 repair)
+
+for (const [tag, specPath, req, writes] of [['ROOT', 'red.test.cjs', './', ['red.test.cjs']], ['UP', 'spec/red.test.cjs', '../', ['spec']]])
+  test(`RD-${tag} a valid import of the repository root directory (require('${req}')) is resolved, not refused`, { skip: SKIP }, (t) => {
+    const cjs = `const test = require('node:test'); const assert = require('node:assert/strict'); const { value } = require('${req}');\n`
+      + "test('fails on assertion', () => { assert.equal(value(), 2); });\n";
+    const { fx } = run(t, { base: { 'index.js': 'module.exports = { value: () => 1 };\n' }, testCommands: { unit: { ...TAP, args: ['--test', '--test-reporter=tap', specPath] } },
+      nodes: [{ id: 'r', writes, redSpecs: [{ file: specPath, name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['lib'] }],
+      behaviour: { r: { write: { [specPath]: cjs } }, impl: { write: { 'lib/x.js': '1' } } } });
+    ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+    ok(fx.gate('red', { node: 'r', command: 'unit' }), `require('${req}') resolves the base index.js`);
+  });
+
+const LSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\nimport { want } from './lib/h.mjs';\n"
+  + "test('fails on assertion', () => { assert.equal(value(), want); });\n";
+test('RD-M1 a path Git lists as deleted (git rm --cached, then ignored) is ABSENT: its on-disk bytes never reach RED', { skip: SKIP }, (t) => {
+  const { fx, o } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/lib/h.mjs': 'export const want = 2;\n' },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': LSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  o.git('rm', '-q', '--cached', 'spec/lib/h.mjs');
+  writeFileSync(join(fx.repo, '.gitignore'), 'spec/lib\n');
+  writeFileSync(join(fx.repo, 'spec', 'lib', 'h.mjs'), 'export const want = 3;\n'); // ignored bytes on disk (RED would fail on them for the wrong reason)
+  const red = fx.gate('red', { node: 'r', command: 'unit' });
+  assert.notEqual(red.out?.code, 'red_accepted', red.stdout);
+});
+
+test('RD-M2 a tracked directory replaced by a symlink to an ignored directory: RED never reads through it', { skip: SKIP }, (t) => {
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/lib/h.mjs': 'export const want = 2;\n', '.gitignore': 'ignored/\nspec/lib\n' },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': LSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  mkdirSync(join(fx.repo, 'ignored', 'lib'), { recursive: true }); writeFileSync(join(fx.repo, 'ignored', 'lib', 'h.mjs'), 'export const want = 3;\n');
+  rmSync(join(fx.repo, 'spec', 'lib'), { recursive: true });
+  symlinkSync('../ignored/lib', join(fx.repo, 'spec', 'lib'));
+  const red = fx.gate('red', { node: 'r', command: 'unit' });
+  assert.notEqual(red.out?.code, 'red_accepted', red.stdout);
+});
+
+test('RD-NFD an NFD spelling of a base-tracked non-ASCII file is the same path as its NFC spelling for every consumer; NUL is refused by code', async (t) => {
+  const { redOverlay } = await import('./engine-succession.mjs');
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-nfd-')));
+  t.after(() => spawnSync('rm', ['-rf', repo]));
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', '-c', 'core.precomposeunicode=true', ...a], { cwd: repo, encoding: 'utf8' });
+  git('init', '-q');
+  const nfc = 'lib/é.mjs', nfd = 'lib/é.mjs';
+  mkdirSync(join(repo, 'lib')); writeFileSync(join(repo, nfc), 'v1\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const commit = git('rev-parse', 'HEAD').stdout.trim();
+  writeFileSync(join(repo, nfc), 'v2\n');
+  const S = { nodes: { r: { id: 'r', writes: ['spec'], deps: [] }, impl: { id: 'impl', writes: [nfc], deps: ['r'] } } };
+  const outs = [nfc, nfd].map(sp => redOverlay(repo, S, 'r', [{ file: sp, name: 'n' }], commit, [nfc]));
+  assert.equal(outs[0].code, 'red_overlay_implementation', JSON.stringify(outs[0]));
+  assert.deepEqual(outs[1], outs[0], 'NFD and NFC give the identical refusal (one canonical NFC spelling)');
+  assert.equal(redOverlay(repo, S, 'r', [{ file: 'spec/a\0.mjs', name: 'n' }], commit, [nfc]).code, 'red_input_path_invalid');
 });
