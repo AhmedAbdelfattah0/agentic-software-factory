@@ -16,9 +16,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tick } from './supervisor.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, PUBLISH_RETRY_LIMITS } from './publish-ops.mjs';
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, readState, writeState } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -330,19 +330,49 @@ test('Automatic Merge + publication: published, the merge is prevented (PR-6b); 
 
 // ------------------------------------------------------------------------------------------------- refusals
 
-test('no commit yet: parked awaiting_commit (never a blind commit), then adopted once the SHIP commit exists', { skip: SKIP }, async (t) => {
+test('no commit yet: waits (never a blind commit, never Blocked); the same cause twice at the same engine seq parks no_progress; then adopted', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   const J = await runTicks(w.dir, 6);
   assert.deepEqual(J.blocked, {});
   assert.equal(J.ship_ready.T1, undefined);
   const ops = Object.values(J.ops);
-  assert.ok(ops.filter((o) => o.result).length >= 3 && ops.every((o) => o.op === 'commit' && (!o.result || (o.result.outcome === 'parked' && o.result.code === 'awaiting_commit'))), JSON.stringify(ops.map((o) => [o.op, o.result])));
+  assert.equal(ops.length, 2, 'two read-only checks, then no new child while nothing changes');
+  assert.ok(ops.every((o) => o.op === 'commit' && o.result.outcome === 'parked' && o.result.code === 'awaiting_commit' && typeof o.result.at === 'string'), JSON.stringify(ops.map((o) => o.result)));
+  const r = await tick(opts(w.dir), worldDeps(w.dir));
+  assert.equal(r.out.tickets.T1.parked, 'no_progress', 'the existing no_progress park, not a Block');
+  assert.equal(r.out.tickets.T1.cause, 'awaiting_commit');
+  assert.equal(r.out.tickets.T1.waits.count, 2, 'passive telemetry: the wait count');
+  assert.ok(r.out.tickets.T1.waits.since, 'passive telemetry: since when');
   assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base, 'HEAD untouched: the supervisor never creates the commit');
   assert.equal(pushes(w.dir).length, 0);
   sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: the SHIP commit');
   const J2 = await settleAll(w.dir);
-  assert.equal(J2.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'));
+  assert.equal(J2.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'), 'the commit (a work-tree change) ends the park');
   assert.equal(pushes(w.dir).length, 1);
+});
+
+test('D11: a ticket that has waited 10,000 times for the SHIP commit is never Blocked by a count; it keeps checking and publishes', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const S = readState(w.dir, 'T1');
+  const base = `c${w.tickets.T1.X}`;
+  const ops = {};
+  for (let i = 0; i < 10000; i++) {
+    const gen = i ? `${base}.r${i}` : base, id = `rtest:T1:commit:${gen}`;
+    ops[id] = { op_id: id, ticket: 'T1', kind: 'launch', spec_kind: 'publish', mode: 'run', op: 'commit', gen, state: 'recorded', probes: 0, attempt: 1,
+      seq_at: i % 7, wake: `w${i}`, files: {}, result: { outcome: 'parked', code: 'awaiting_commit', reason: 'x', at: new Date(Date.UTC(2026, 10, 1) + i * 120000).toISOString() } };
+  }
+  mkdirSync(dirname(journalFile(w.dir)), { recursive: true });
+  writeFileSync(journalFile(w.dir), JSON.stringify({ schema: 'ship-ticket-wave-journal-v1', wave_id: WAVE_ID, binding: null, tick: null, ops, blocked: {}, ship_ready: {} }));
+  assert.equal(S.seq, 9);
+  const r = await tick(opts(w.dir), worldDeps(w.dir));
+  assert.deepEqual(r.out.blocked, {}, 'no count Blocks a wait');
+  assert.equal(r.out.tickets.T1.waits.count, 10000);
+  assert.equal(r.out.tickets.T1.waits.since, '2026-11-01T00:00:00.000Z');
+  assert.ok(journal(w.dir).ops[`rtest:T1:commit:${base}.r10000`], 'the next check was launched');
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: the SHIP commit');
+  const J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  assert.ok(J.ship_ready.T1.publication);
 });
 
 test('publication before exact-candidate review PASS + SHIP_READY is refused: publish_preconditions_unmet, zero push or PR', { skip: SKIP }, async (t) => {
@@ -581,14 +611,19 @@ test('identity: a fetch or push URL naming another repository is publish_identit
   }
 });
 
-test('a failed probe before the act is nothing-ran: retried (bounded), then retries_exhausted; never a marker or a push', { skip: SKIP }, async (t) => {
+test('D11: the remote unavailable before the act is a WAIT: re-checked every tick, never counted or Blocked, no marker; publishes after', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { pub: { fail: { 'ls-remote': true } } });
-  const J = await settleAll(w.dir);
-  assert.equal(J.blocked.T1.code, 'retries_exhausted');
-  const p = Object.values(J.ops).filter((o) => o.op === 'push');
-  assert.equal(p.length, 4, 'PUBLISH_RETRY_LIMITS.nothing_ran attempts');
-  assert.ok(p.every((o) => o.result.outcome === 'nothing_ran' && !existsSync(o.files.act)));
+  const J = await runTicks(w.dir, 14);
+  assert.deepEqual(J.blocked, {}, 'an outage never becomes a Block by a count');
+  const p = Object.values(J.ops).filter((o) => o.op === 'push' && o.result);
+  assert.ok(p.length > PUBLISH_RETRY_LIMITS.nothing_ran, `more waits (${p.length}) than any launch-failure bound`);
+  assert.ok(p.every((o) => o.result.outcome === 'waiting' && o.result.code === 'remote_unavailable' && !existsSync(o.files.act)));
   assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 0);
+  const world = JSON.parse(readFileSync(join(w.dir, 'world.json'), 'utf8'));
+  writeFileSync(join(w.dir, 'world.json'), JSON.stringify({ ...world, pub: {} }));
+  const J2 = await settleAll(w.dir);
+  assert.ok(J2.ship_ready.T1.publication, 'the outage ended: published');
+  assert.equal(pushes(w.dir).filter((e) => !e.failed).length, 1);
 });
 
 test('kill between the act marker and the push: ambiguous, probes find nothing, Blocked; a later candidate change never replays it', { skip: SKIP }, async (t) => {
