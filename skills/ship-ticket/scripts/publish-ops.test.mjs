@@ -77,7 +77,11 @@ const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringi
 const [c1, c2] = a;
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
-  const g = (args) => spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8' }).stdout.trim();
+  // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection
+  // (CI runners have neither; without it the move silently did nothing and the test raced nothing)
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'u', GIT_AUTHOR_EMAIL: 'u@example.com', GIT_COMMITTER_NAME: 'u', GIT_COMMITTER_EMAIL: 'u@example.com' };
+  const g = (args) => { const r = spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8', env });
+    if (r.status !== 0) { process.stderr.write('fake gh: the head move failed: ' + r.stderr); process.exit(70); } return r.stdout.trim(); };
   const cur = g(['rev-parse', 'refs/heads/' + head]);
   const u = g(['commit-tree', cur + '^{tree}', '-p', cur, '-m', 'unreviewed']);
   g(['update-ref', 'refs/heads/' + head, u, cur]);
@@ -787,11 +791,13 @@ test('Block atomicity: a kill right after a refused outcome or a spent probe bud
 test('a remote head moved to an UNREVIEWED commit during the PR step is never published: before create 0 creates, after create Blocked publish_head_moved', { skip: SKIP }, async (t) => {
   const a = pubWorld(t, { pub: { move_on_list: true } });
   const Ja = await settleAll(a.dir);
+  assert.match(readFileSync(join(a.dir, 'moved'), 'utf8'), /^[0-9a-f]{40}$/, 'the fixture really moved the remote head');
   assert.equal(Ja.blocked.T1?.code, 'publish_head_moved', JSON.stringify(Ja.blocked));
   assert.equal(count(a.dir, 'gh:create'), 0, 'the recheck right before create caught the move');
   assert.equal(Ja.ship_ready.T1, undefined);
   const b = pubWorld(t, { pub: { move_on_create: true } });
   const Jb = await settleAll(b.dir);
+  assert.match(readFileSync(join(b.dir, 'moved'), 'utf8'), /^[0-9a-f]{40}$/, 'the fixture really moved the remote head');
   assert.equal(Jb.blocked.T1?.code, 'publish_head_moved', JSON.stringify(Jb.blocked));
   assert.match(Jb.blocked.T1.reason, /#100/, 'the PR that exists for the moved head is reported');
   assert.equal(count(b.dir, 'gh:create'), 1, 'never replayed');
