@@ -37,7 +37,7 @@ flowchart TB
 - **Queue file.** A markdown file under the repository Git common directory, never committed. It is a
   progress and resume record, never an execution authority: plan approvals, digests and engine state
   stay authoritative.
-- **Cap.** Counted separately in tickets, wall-clock hours and second-reviewer runs. The orchestrator keeps the count.
+- **Cap.** Counted separately in tickets and second-reviewer runs. The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
 - **Merge is always opt-in.** The default is that the owner merges, asked once, in the unified plan.
   Migrations, payments, row-level security and tickets with deploy preconditions always stay owner
   merge. Deploy is always a separate decision.
