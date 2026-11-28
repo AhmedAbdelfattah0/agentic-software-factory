@@ -550,16 +550,8 @@ test('T-C1 legacy golden: eval, run-summary and run-log summary output for old l
   expected.policy_refusal.stderr = expected.policy_refusal.stderr.replace(V1, V12);
   // D9 (round 1): the second intended difference. The token-share `split_session` prescription was removed; the share itself
   // stays a recorded figure. Every captured split_session suggestion and its fired count drop out; nothing else changes.
-  let dropped = 0;
-  const noSplit = (x) => {
-    if (Array.isArray(x)) return x.forEach(noSplit);
-    if (!x || typeof x !== 'object') return;
-    if (Array.isArray(x.suggestions)) { const n = x.suggestions.length; x.suggestions = x.suggestions.filter(s => s.rule !== 'split_session'); dropped += n - x.suggestions.length; }
-    if (x.suggestions_fired && Object.hasOwn(x.suggestions_fired, 'split_session')) delete x.suggestions_fired.split_session;
-    Object.values(x).forEach(noSplit);
-  };
-  noSplit(expected);
-  assert.ok(dropped > 0, 'the base capture fired split_session (the transform is not vacuous)');
+  const { withoutSplitSession } = await import('./legacy-golden.capture.test-helper.mjs');
+  assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The fixtures really exercise the figures (a golden of unknowns would pass vacuously).
   const t1 = got.library.runs.find((r) => r.ticket === 'T1');
