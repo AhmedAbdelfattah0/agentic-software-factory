@@ -411,7 +411,8 @@ path) is applied to the export, imported or not: a changed one is overlaid, a de
 invalidates RED. RED exports follow git: a directory exists only while it holds a tracked file, so a spec must not depend
 on an empty directory; CI on a fresh clone is the arbiter. Every RED input the export copies (specs, imported helpers, own-write inputs) must
 be part of the Git-defined candidate (on the base, or tracked or untracked-not-ignored in the candidate); a file that exists
-only in the work tree (ignored) makes the renewal refuse `red_input_not_in_candidate`. The
+only in the work tree (ignored) makes the renewal refuse `red_input_not_in_candidate`. A symlinked RED input is never
+dereferenced: the renewal refuses `red_input_symlink` (unsupported, fail closed). The
 export fails closed (`red_base_unsupported`) on a `.git` path in any case, a case-fold collision or an entry below a
 symlink, and verifies each file's bytes and exec bit. Fidelity limits: LFS files are their pointer blobs as stored; `eol`,
 `ident` and `working-tree-encoding` are not applied; gitlinks are empty directories; overlaid files are written without

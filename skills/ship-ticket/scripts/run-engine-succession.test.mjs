@@ -966,3 +966,26 @@ for (const [tag, base, accepted] of [
   ok(fx.gate('review', passReview('rx1', candidate(fx, stateOf(fx)))));
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
 });
+
+for (const [tag, base, target] of [
+  ['SYMIGN', { '.gitignore': 'ignored/\n' }, '../ignored/want.mjs'], // a candidate-owned link to an ignored file
+  ['SYMTRK', { 'spec/target.mjs': 'export const want = 2;\n' }, 'target.mjs'], // a link to a tracked file: symlinked RED inputs are unsupported
+]) test(`RO-${tag} a symlinked RED input is never dereferenced into the export: the renewal refuses red_input_symlink`, { skip: SKIP }, (t) => {
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, ...base },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': GSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  if (tag === 'SYMIGN') { mkdirSync(join(fx.repo, 'ignored')); writeFileSync(join(fx.repo, 'ignored', 'want.mjs'), 'export const want = 2;\n'); }
+  symlinkSync(target, join(fx.repo, 'spec', 'helper.mjs'));
+  const red = refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_input_symlink');
+  assert.match(red.out.reasons[0], /spec\/helper\.mjs/);
+});
+
+test('RO-DOT a ./-prefixed redSpecs path is judged by its normalised path (accepted when it is part of the candidate)', { skip: SKIP }, (t) => {
+  const { fx } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: './spec/red.test.mjs', name: 'fails on assertion' }] },
+    { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }] });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const red = fx.gate('red', { node: 'r', command: 'unit' });
+  assert.notEqual(red.out?.code, 'red_input_not_in_candidate', red.stdout);
+  ok(red, 'RED');
+});

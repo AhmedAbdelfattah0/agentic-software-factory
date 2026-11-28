@@ -188,7 +188,11 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   }
   // every copied input is part of the Git-defined candidate: on the base, or in the change set candidate-id hashes (tracked diff
   // plus untracked non-ignored). A file only on disk (ignored) is absent from a fresh clone: RED never rests on it
-  const outside = [...overlay.values()].filter(f => !changed.has(f) && !inBase(root, commit, f));
+  // a symlinked input is never dereferenced into the export (its target may be ignored): symlinked RED inputs are unsupported
+  const linked = [...overlay.values()].filter(f => { try { return lstatSync(join(root, f)).isSymbolicLink(); } catch { return false; } });
+  if (linked.length) return no('red_input_symlink', [`${linked.join(', ')} is a symbolic link: a RED input is copied by its own bytes, never through a link (unsupported, fail closed)`]);
+  const real = (f) => posix.normalize(f).replace(/^(\.\/)+/, ''); // judged by its real path (a redSpecs file may be written ./x)
+  const outside = [...overlay.values()].filter(f => !changed.has(real(f)) && !inBase(root, commit, real(f)));
   if (outside.length) return no('red_input_not_in_candidate', [`${outside.join(', ')} exists only in the work tree (ignored or not part of the candidate): `
     + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
