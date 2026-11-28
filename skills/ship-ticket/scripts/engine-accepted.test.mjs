@@ -688,19 +688,15 @@ test('D9 pure core: token usage over its estimate (10x, either status shape) or 
   }
 });
 
-test('D9 round 1: obsolete token judgments from an older engine (budget_stop, budget_spent, budget_unknown) are ignored where consumed; every other judgment still stops', () => {
+test('D9: a retained drive output\'s obsolete token judgments (budget_stop, budget_spent, budget_unknown) are neutralised at ingestion; every other judgment still stops', () => {
   const TOKEN = [{ code: 'budget_stop', node: null, reason: 'BUILD phase budget reached (746274/600000)' }, { code: 'budget_spent', node: null }, { code: 'budget_unknown', node: null }];
   // a retained pre-D9 drive output that ended in budget_stop only: the next step continues (here the review dispatch)
   const retained = pureNext((i) => { i.last.value.outcome = 'judgment'; i.last.value.judgments = [TOKEN[0]]; });
   assert.equal(retained.action, 'dispatch', JSON.stringify(retained));
   assert.equal(retained.phase, 'REVIEW');
-  // a state-level token judgment reported by status: the next step continues
-  const persisted = pureNext((i) => { i.statusOut.judgments = TOKEN; });
-  assert.equal(persisted.action, 'dispatch', JSON.stringify(persisted));
-  assert.deepEqual(acceptedView(crafted((i) => { i.statusOut.judgments = TOKEN; i.last.value.outcome = 'judgment'; i.last.value.judgments = TOKEN; })).blockers, []);
+  // (state-level lists are neutralised at the engine's state load, so status never reports one: token-budget-passive.test.mjs)
+  assert.deepEqual(acceptedView(crafted((i) => { i.last.value.outcome = 'judgment'; i.last.value.judgments = TOKEN; })).blockers, []);
   // mixed lists: only the non-token judgment stops, and it is the one reported
-  const mixedState = pureNext((i) => { i.statusOut.judgments = [TOKEN[0], { code: 'round_limit', node: null, reason: 'r' }]; });
-  assert.deepEqual([mixedState.action, mixedState.code], ['stop', 'round_limit'], JSON.stringify(mixedState));
   const mixedLast = acceptedView(crafted((i) => { i.last.value.outcome = 'judgment'; i.last.value.judgments = [TOKEN[0], { code: 'ownership_violation', node: 'a' }]; }));
   assert.deepEqual(mixedLast.blockers.map(b => [b.code, b.facts.judgments]), [['drive_judgment', [{ code: 'ownership_violation', node: 'a' }]]]);
 });

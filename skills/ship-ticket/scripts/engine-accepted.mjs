@@ -56,7 +56,7 @@ import { securityOn, sha, planNarrativeDigest } from './engine-dag.mjs';
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
-import { isObsoleteTokenJudgment } from './usage.mjs';
+import { withoutObsoleteTokenJudgments } from './usage.mjs';
 
 export const VIEW_SCHEMA = 'ship-ticket-accepted-view-v1';
 export const NEXT_SCHEMA = 'ship-ticket-next-v1';
@@ -119,8 +119,8 @@ function lastDrive(last, S, freshness) {
   if (!isObj(d.nodes) || !Object.values(d.nodes).every(n => isObj(n) && typeof n.state === 'string')) return no('nodes is not a map of { state }');
   if (!Array.isArray(d.repairs) || !d.repairs.every(r => isObj(r) && typeof r.id === 'string' && typeof r.state === 'string')) return no('repairs is not a list of { id, state }');
   if (!Array.isArray(d.judgments) || !d.judgments.every(j => isObj(j) && typeof j.code === 'string')) return no('judgments is not a list of { code }');
-  // D9: an older engine's token judgment is treated as already cleared; a drive that ended only in one is read as waiting/done.
-  const kept = d.judgments.filter(j => !isObsoleteTokenJudgment(j));
+  // D9 (ingestion of a retained drive output): an older engine's token judgment is neutralised; ending only in one reads as waiting/done.
+  const kept = withoutObsoleteTokenJudgments(d.judgments);
   const ids = Object.keys(S.nodes ?? {});
   if (JSON.stringify(Object.keys(d.nodes).sort()) !== JSON.stringify([...ids].sort())) return no('its node set differs from the state');
   const moved = ids.filter(id => d.nodes[id].state !== S.nodes[id].state);
@@ -293,8 +293,7 @@ export function acceptedView(input) {
   const blockers = [];
   const block = (code, cls, reason, evidence = [], facts = {}) => blockers.push({ code, class: cls, reason, evidence, facts });
   if (S.run_id !== input.runId) block('run_mismatch', 'owner', `the engine state belongs to run ${S.run_id}, not ${input.runId}`, [at(['run_id'], S.run_id)]);
-  const open = (statusOut.judgments ?? []).filter(j => !isObsoleteTokenJudgment(j)); // D9: an older engine's token judgment is already cleared
-  if (open.length) block(open[0].code, 'judgment', 'the engine reports open judgment(s)', [], { judgments: open.map(j => ({ code: j.code, node: j.node ?? null, reason: j.reason })) });
+  if ((statusOut.judgments ?? []).length) block(statusOut.judgments[0].code, 'judgment', 'the engine reports open judgment(s)', [], { judgments: statusOut.judgments.map(j => ({ code: j.code, node: j.node ?? null, reason: j.reason })) });
   if ((statusOut.authority_untrusted ?? []).length) block('authority_untrusted', 'owner', 'RUN-STATE authority line(s) appeared while work was live: the owner re-appends them', [], { lines: statusOut.authority_untrusted });
   // D9: statusOut.budget (token estimate/actual/delta) is passive telemetry and never a blocker, at any overrun or unknown usage
   const live = (S.attempts ?? []).map((a, i) => [a, i]).filter(([a]) => LIVE.includes(a.status));

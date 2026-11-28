@@ -49,6 +49,11 @@ if (beh === 'held') process.exit(75);
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
 if (beh === 'lock') { process.stderr.write('run-engine: lock_held'); process.exit(1); } // the engine refused before doing anything
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stderr.write('run-engine: lock_held'); process.exit(1); } }
+// D9: an older engine's drive that stopped on a judgment list (behaviour { drive: { judgments_once: [...] } }) printed it and
+// moved nothing (no dispatch, no seq): only the first drive does it, later drives run normally
+if (sub === 'drive' && beh && Array.isArray(beh.judgments_once)) { const f = path.join(W, 'judged_once-' + key); if (!fs.existsSync(f)) {
+  fs.writeFileSync(f, '1'); const S0 = JSON.parse(fs.readFileSync(path.join(W, 'state', key + '.json'), 'utf8'));
+  process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: beh.judgments_once, seq: S0.seq })); process.exit(2); } }
 if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));

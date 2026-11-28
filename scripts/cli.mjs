@@ -1673,7 +1673,8 @@ const RETIRED_VOCABULARY = [
   [/\bToken budget comes first\b|\bcapped by cost\b|\brequest to save tokens\b/gi, 'D9: token cost never decides concurrency, routing or redundancy', ['ship-ticket']],
   // Token-qualified only (round 1): "approved budget" and the owner-class lists meant config.budget; other budgets (second
   // reviewer, review, Fable exception, probe, evidence size) and negations ("there is no token ceiling") stay allowed.
-  [/\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|`?config\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceiling (?:is|was) (?:spent|reached)\b|`?config\.budget`? headroom/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
+  // Round 2: a negation right before the phrase ("no", "not", "never", "without") is allowed text, never a rule.
+  [/(?<!\b(?:no|not|never|without) `?)(?:\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|\bconfig\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceilings? (?:(?:is|was) (?:spent|reached)|(?:must |will |shall )?stops?)\b|\bconfig\.budget`? headroom)/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
 ];
 
 function cmdHelp() {

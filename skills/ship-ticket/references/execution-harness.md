@@ -853,9 +853,11 @@ is no warning, judgment point or stop for it at node, phase, ticket or wave leve
 unreported: a malformed import line, or an attempt that ran but settled without an envelope, which is counted
 as unknown, never 0) and `phase_unknown` (`{records, tokens}`) when imported usage carries no phase; `eval.mjs`
 reports the per-phase totals. The telemetry is fail-soft: an estimate the engine cannot read is recorded as no estimate,
-and an unreadable usage file as `usage_unknown`, never an error. A token judgment an older engine left (in state or in a
-retained drive output) is treated as already cleared: `drive` drops it (a `JUDGMENT_CLEARED` event) and so does `resume`
-(its `cleared_judgments`), and `next` ignores it; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
+and an unreadable usage file as `usage_unknown`, never an error. A token judgment an older engine left (in its state, a
+retained drive output or an archive) is neutralised once, where the list enters: the engine's state load (so `status`,
+`drive`, the gates, wave state and `next` never see it), a retained drive output (`next --last`, and the supervisor, which
+takes a new generation of a drive that ended only in one) and an archive's derived judgment list (adoption; the archive's
+bytes are never rewritten). Exact code match only; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
 no-progress detection, deadlines and timeouts, host admission, quality gates and reviews, security and
 authorization boundaries, and real provider quota or availability errors (429, quota exhausted), which are
 provider facts, not token budgets.

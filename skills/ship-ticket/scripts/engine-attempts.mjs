@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { schedule, admit } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
-import { extractUsage, evaluateBudget, addUsageRecords, isObsoleteTokenJudgment } from './usage.mjs';
+import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, LIVE, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -270,24 +270,15 @@ async function settleRunner(E, a) {
 /**
  * Remove and return ({ code, node }[]) the SPENT judgments of `S`: a quiescence_unknown whose every
  * attempt has since been retired (its group proven gone), so the hazard it reported is over. A
- * worker's node stays failed (only mark retries it); a runner's gate can simply run again. A token judgment
- * an older engine left (D9: a code of usage.mjs OBSOLETE_TOKEN_JUDGMENTS) is always spent.
+ * worker's node stays failed (only mark retries it); a runner's gate can simply run again.
  */
 export function clearSpent(S) {
   const spent = (j) => {
-    if (isObsoleteTokenJudgment(j)) return true; // D9: a token judgment an older engine left is spent by definition
     const mine = S.attempts.filter(a => a.node === j.node);
     return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && a.quiesced === true);
   };
   const cleared = S.judgments.filter(spent).map(j => ({ code: j.code, node: j.node }));
   S.judgments = S.judgments.filter(j => !spent(j));
-  return cleared;
-}
-
-/** D9: drop (and return { code, node }[]) only the obsolete token judgments of `S`; every other judgment stays. */
-export function clearObsoleteToken(S) {
-  const cleared = S.judgments.filter(isObsoleteTokenJudgment).map(j => ({ code: j.code, node: j.node ?? null }));
-  if (cleared.length) S.judgments = S.judgments.filter(j => !isObsoleteTokenJudgment(j));
   return cleared;
 }
 

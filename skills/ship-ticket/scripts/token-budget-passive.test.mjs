@@ -12,11 +12,18 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, readdirSync, existsSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, codes, failReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, codes, failReview, passReview } from './engine-test-fixture.mjs';
 import { evaluateBudget } from './usage.mjs';
+import { deriveTicketState } from './wave.mjs';
+import { sourceState, sourceRefusal, computedJudgments } from './engine-adopt.mjs';
+import { tick } from './supervisor.mjs';
+import { makeWorld, worldDeps, opts, journal, effects } from './supervisor.test-helper.mjs';
+import { waitFor } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -79,39 +86,124 @@ test('D9 (a) repair: a review repair dispatches with REVIEW usage 200% over the 
   eventsOk(fx);
 });
 
-// ------------------------------------------------------------------ (a) legacy token judgments (round 1)
+// ------------------------------------------------------------------ (a) obsolete token judgments: one boundary (round 2)
 
-test('D9 (a) a persisted budget_stop from an older engine: drive clears it (recorded), dispatches and completes; a non-token judgment beside it still stops', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { config: { budget: { ticket_tokens: 100, phase_tokens: 100 } } });
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  const old = { code: 'budget_stop', node: null, reason: 'BUILD phase budget reached (746274/600000)', at: '2026-11-28T14:00:00Z' };
-  fx.editState(s => { s.judgments = [old]; });
-  const r = fx.cli('drive');
-  ok(r);
-  assert.equal(fx.runs('a').length, 1);
-  const S = fx.readState();
-  assert.deepEqual(S.judgments, []);
-  const ev = S.events.find(e => e.type === 'JUDGMENT_CLEARED');
-  assert.deepEqual(ev?.cleared_judgments, [{ code: 'budget_stop', node: null }], JSON.stringify(S.events));
-  assert.equal(ev.reason, 'obsolete_token_judgment');
+const OBSOLETE = ['budget_stop', 'budget_spent', 'budget_unknown'];
+const LOOKALIKE = ['budget_stopped', 'BUDGET_STOP', 'budget', 'stop_budget'];
+const REAL = { code: 'ownership_violation', node: 'a', reason: 'r', at: 'x' };
+const J = (code) => ({ code, node: null, reason: 'BUILD phase budget reached (746274/600000)', at: '2026-11-28T14:00:00Z' });
+const statusOf = (fx) => { const r = fx.cli('status'); ok(r); return r.out; };
+const nextOf = (fx, last) => { const r = spawnSync(process.execPath, [join(HERE, 'engine-accepted.mjs'), 'next', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1',
+  ...(last ? ['--last', last] : [])], { encoding: 'utf8', env: fx.env }); return JSON.parse(r.stdout); };
+const pick = (n) => ({ action: n.action, code: n.code ?? null, cmd: n.command?.cmd ?? null, phase: n.phase ?? null });
+/** An archived state for the adoption entry point (the shape engine-adopt.test.mjs archives). */
+const archivedState = (judgments) => ({ schema: 'ship-ticket-engine-state-v1', ticket: 'T-1', run_id: 'run-1', plan_digest: 'sha256:plan', config: {},
+  nodes: { a: { id: 'a', deps: [], reads: [], writes: ['src/a.txt'], state: 'done', attempts: 1, retries: 0, fps: {} } },
+  attempts: [{ attempt_id: 'w1', status: 'exited', quiesced: true }], authority: { through: 1, trusted: [], untrusted: [] }, gates: { red: {} }, events: [], judgments, usage: [] });
+const freshState = () => ({ schema: 'ship-ticket-engine-state-v1', ticket: 'T-1', run_id: 'run-2', plan_digest: 'sha256:plan', config: {}, seq: 0,
+  nodes: { a: { id: 'a', deps: [], reads: [], writes: ['src/a.txt'], state: 'pending', attempts: 0, retries: 0, fps: null } },
+  attempts: [], gates: { red: {} }, events: [], judgments: [], freeze: null, review_chain: [], repairs: [], usage: [] });
+const adoptRefusal = (judgments) => sourceRefusal(sourceState({ state: archivedState(judgments) }, { planText: '', isAlive: () => false, final: { ok: true, authority_present: true } }), freshState());
 
-  const mixed = fixture(t, { config: { budget: { ticket_tokens: 100 } } });
-  ok(mixed.cli('init', { dag: mixed.dagFile }));
-  mixed.editState(s => { s.judgments = [old, { code: 'ownership_violation', node: 'a', reason: 'r', at: '2026-11-28T14:00:00Z' }]; });
-  const m = mixed.cli('drive');
-  assert.equal(m.status, 2, m.stdout + m.stderr);
-  assert.deepEqual(codes(m.out), ['ownership_violation']);
-  assert.equal(mixed.runs('a').length, 0, 'the non-token judgment still stops dispatch');
+/**
+ * Every reader entry point of a judgment list, fed one list. Returns what each observed. `progress(row)` asserts the
+ * run progresses as without the list; `stops(row, code)` asserts the non-token judgment `code` still stops it.
+ */
+const ENTRY_POINTS = {
+  // status, and wave state (deriveTicketState reads ONE status), and `next` (no --last), against the same run without the list
+  status_wave_next: (t, list) => {
+    const fx = fixture(t, { commit: true, config: { budget: { ticket_tokens: 100 } } });
+    ok(fx.cli('init', { dag: fx.dagFile }));
+    const control = { status: statusOf(fx), next: pick(nextOf(fx)) };
+    fx.editState(S => { S.judgments = list; });
+    const status = statusOf(fx);
+    return { control, status, wave: deriveTicketState({ status, runId: 'run-1' }), controlWave: deriveTicketState({ status: control.status, runId: 'run-1' }), next: pick(nextOf(fx)) };
+  },
+  // drive (dispatch) and the retained drive output an older engine printed (`next --last`)
+  drive_and_retained_output: (t, list) => {
+    const fx = fixture(t, { commit: true, config: { budget: { ticket_tokens: 100 } } });
+    ok(fx.cli('init', { dag: fx.dagFile }));
+    const old = { ...statusOf(fx), judgments: list.map(({ code, node, reason }) => ({ code, node, reason })), outcome: 'judgment' };
+    delete old.budget;
+    const last = join(fx.root, 'old-drive.json'); writeFileSync(last, JSON.stringify(old));
+    const viaLast = pick(nextOf(fx, last));
+    fx.editState(S => { S.judgments = list; });
+    const d = fx.cli('drive');
+    return { viaLast, drive: { status: d.status, codes: codes(d.out), ran: fx.runs('a').length } };
+  },
+  // gate ship-ready over a reviewed candidate
+  ship_ready: (t, list) => {
+    const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+    ok(fx.cli('init', { dag: fx.dagFile }));
+    ok(fx.cli('drive'));
+    ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+    fx.editState(S => { S.judgments = list; });
+    const g = fx.gate('ship-ready', {});
+    return { status: g.status, code: g.out?.code ?? null, reasons: g.out?.reasons ?? [] };
+  },
+  // adoption of an archive carrying the list (the archive's bytes are not rewritten: only its derived list is read)
+  adoption: (_t, list) => { const S = archivedState(list); const before = JSON.stringify(S); const r = adoptRefusal(list);
+    return { refusal: r?.code ?? null, reason: r?.reason ?? '', computed: computedJudgments(S).map(j => j.code), unchanged: JSON.stringify(S) === before }; },
+};
+
+test('D9 round 2: each obsolete token code, through EVERY reader entry point, changes nothing; mixed lists stop on the real judgment; look-alikes are untouched', { skip: WIN_SKIP }, (t) => {
+  for (const code of OBSOLETE) {
+    const list = [J(code)];
+    const a = ENTRY_POINTS.status_wave_next(t, list);
+    assert.deepEqual(codes(a.status), [], code);
+    assert.deepEqual(a.wave, a.controlWave, code);
+    assert.notEqual(a.wave.state, 'waiting_owner', code);
+    assert.deepEqual(a.next, a.control.next, code);
+    const b = ENTRY_POINTS.drive_and_retained_output(t, list);
+    assert.deepEqual(b.viaLast, { action: 'run', code: null, cmd: 'drive', phase: 'BUILD' }, code);
+    assert.deepEqual(b.drive, { status: 0, codes: [], ran: 1 }, code);
+    const c = ENTRY_POINTS.ship_ready(t, list);
+    assert.deepEqual([c.status, c.code], [0, 'ship_ready'], `${code} ${JSON.stringify(c)}`);
+    const d = ENTRY_POINTS.adoption(t, list);
+    assert.deepEqual([d.refusal, d.computed, d.unchanged], [null, [], true], code);
+    // mixed: the token code is neutralised, the real judgment still stops at every entry point and is the one reported
+    const mixed = [J(code), REAL];
+    const ma = ENTRY_POINTS.status_wave_next(t, mixed);
+    assert.deepEqual(codes(ma.status), ['ownership_violation'], code);
+    assert.deepEqual(ma.wave, { state: 'waiting_owner', reason: 'ownership_violation' }, code);
+    assert.deepEqual([ma.next.action, ma.next.code], ['stop', 'ownership_violation'], code);
+    const mb = ENTRY_POINTS.drive_and_retained_output(t, mixed);
+    assert.equal(mb.viaLast.action, 'stop', code);
+    assert.deepEqual(mb.drive, { status: 2, codes: ['ownership_violation'], ran: 0 }, code);
+    const mc = ENTRY_POINTS.ship_ready(t, mixed);
+    assert.ok(mc.status === 2 && mc.reasons.includes('judgments_unresolved'), `${code} ${JSON.stringify(mc)}`);
+    const md = ENTRY_POINTS.adoption(t, mixed);
+    assert.deepEqual([md.refusal, md.computed], ['adopt_source_judged', ['ownership_violation']], code);
+    assert.doesNotMatch(md.reason, /budget/, code);
+  }
+  for (const code of LOOKALIKE) {
+    const a = ENTRY_POINTS.status_wave_next(t, [J(code)]);
+    assert.deepEqual(codes(a.status), [code], `look-alike ${code} is a real (unknown) judgment and is kept`);
+    assert.deepEqual(ENTRY_POINTS.adoption(t, [J(code)]).computed, [code]);
+  }
 });
 
-test('D9 (a) resume drops a persisted budget_stop through the spent-judgment path and keeps every other judgment', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { config: { budget: { ticket_tokens: 100 } } });
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  fx.editState(s => { s.judgments = [{ code: 'budget_stop', node: null, reason: 'r', at: 'x' }, { code: 'ownership_violation', node: 'a', reason: 'r', at: 'x' }]; });
-  fx.cli('resume');
-  const S = fx.readState();
-  assert.deepEqual(S.judgments.map(j => j.code), ['ownership_violation']);
-  assert.deepEqual(S.events.filter(e => e.type === 'RESUME').at(-1).cleared_judgments, [{ code: 'budget_stop', node: null }]);
+test('D9 round 2: a supervisor tick over an older engine\'s drive that ended only in a token judgment (seq unmoved) takes a new generation and the ticket progresses; a mixed one stays parked', { skip: WIN_SKIP }, async (t) => {
+  const settle = async (dir) => {
+    for (let i = 0; i < 40; i++) {
+      await tick(opts(dir), worldDeps(dir));
+      for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope), `op ${o.op_id}`);
+      if (journal(dir)?.ship_ready?.T1) return journal(dir);
+    }
+    return journal(dir);
+  };
+  const mk = (judgments) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'd9-sup-'))); t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return makeWorld(dir, [{ key: 'T1', behaviour: { drive: { judgments_once: judgments } } }]).dir; };
+  for (const code of OBSOLETE) {
+    const dir = mk([{ code, node: null }]);
+    const Jn = await settle(dir);
+    assert.ok(Jn.ship_ready?.T1, `${code}: the ticket progressed to SHIP_READY ${JSON.stringify(Object.keys(Jn.ops))}`);
+    assert.ok(Object.keys(Jn.ops).some(id => /drive.*s1\.r1/.test(id)), `${code}: a new generation of the drive ran ${JSON.stringify(Object.keys(Jn.ops))}`);
+  }
+  const dir = mk([{ code: 'budget_stop', node: null }, { code: 'ownership_violation', node: 'a' }]);
+  for (let i = 0; i < 4; i++) { await tick(opts(dir), worldDeps(dir)); for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope), o.op_id); }
+  assert.equal(effects(dir).filter(e => e.kind === 'drive').length, 1, 'mixed: the real judgment keeps the ticket parked (no blind re-run)');
+  assert.equal(journal(dir).ship_ready?.T1, undefined);
 });
 
 // ------------------------------------------------------------------ (c) telemetry is fail-soft (round 1)
@@ -194,8 +286,10 @@ test('D9 (b) guard: token telemetry has exactly its passive readers, and no engi
   // The retired codes survive in exactly one place: the legacy-normalisation list, whose only readers drop or ignore them.
   const LEGACY = "export const OBSOLETE_TOKEN_JUDGMENTS = Object.freeze(['budget_stop', 'budget_spent', 'budget_unknown']);";
   assert.ok(src('usage.mjs').includes(LEGACY));
-  assert.deepEqual(SOURCES.filter(f => /\bisObsoleteTokenJudgment\b/.test(src(f))).sort(), ['engine-accepted.mjs', 'engine-attempts.mjs', 'usage.mjs']);
-  assert.match(attempts, /if \(isObsoleteTokenJudgment\(j\)\) return true; \/\/ D9/, 'clearSpent drops them');
+  // ONE function, applied where judgment lists enter: state load, retained drive outputs (accepted view, supervisor), archives.
+  assert.deepEqual(SOURCES.filter(f => /\bwithoutObsoleteTokenJudgments\b/.test(src(f))).sort(), ['engine-accepted.mjs', 'engine-adopt.mjs', 'run-engine.mjs', 'supervisor.mjs', 'usage.mjs']);
+  assert.match(src('run-engine.mjs'), /E\.S = JSON\.parse\(readFileSync\(P\.state, 'utf8'\)\);\s+\/\/ D9[^\n]*\n\s+if \(E\.S && typeof E\.S === 'object'\) E\.S\.judgments = withoutObsoleteTokenJudgments\(E\.S\.judgments\);/, 'the state-load boundary');
+  assert.doesNotMatch(attempts, /Obsolete|obsolete/, 'no per-consumer patch in the engine attempts (round-1 clearSpent/drive patches removed)');
   for (const f of SOURCES) {
     assert.doesNotMatch(src(f).replace(LEGACY, ''), /budget_stop|stop_dispatch|dispatch_allowed|budget_spent|budget_unknown|budget_unenforceable|budgetOk/, f);
   }

@@ -316,12 +316,14 @@ function checkLimit(v, label) {
 }
 
 /**
- * Judgment and stop codes of the token-budget gating that D9 removed. An older engine may have left one in a retained
- * drive output or in state; the consumers (engine-accepted.mjs, engine-attempts.mjs clearSpent and drive) treat it as
- * already cleared. Used ONLY for that legacy normalisation; nothing raises these codes.
+ * D9: the judgment and stop codes of the removed token-budget gating. An older engine may have left one in its state, a
+ * retained drive output or an archive. ONE function neutralises them where a judgment list ENTERS the system: the engine's
+ * state load (run-engine.mjs open().load: status, drive, gates and every reader of status), a retained drive output
+ * (engine-accepted.mjs lastDrive, supervisor.mjs launchGen) and an archive's derived list (engine-adopt.mjs computedJudgments).
+ * Exact code equality; every other judgment is kept, in order. Archive bytes and digests are never rewritten.
  */
 export const OBSOLETE_TOKEN_JUDGMENTS = Object.freeze(['budget_stop', 'budget_spent', 'budget_unknown']);
-export const isObsoleteTokenJudgment = (j) => OBSOLETE_TOKEN_JUDGMENTS.includes(j?.code);
+export const withoutObsoleteTokenJudgments = (list) => (Array.isArray(list) ? list.filter((j) => !OBSOLETE_TOKEN_JUDGMENTS.includes(j?.code)) : list);
 
 /** Passive estimate/actual/delta record; the delta is null when no estimate is set. */
 const measured = (estimate, used) => ({ estimate, used, delta: estimate === null ? null : used - estimate });

@@ -887,6 +887,8 @@ const D9_REJECTED = [
   'Check the `config.budget` headroom before each round.',
   'The token budget is spent, so stop.',
   'Token budget comes first.',
+  'The token budget ceiling must stop dispatch.',
+  'A token ceiling stops new dispatch when spent.',
 ];
 const D9_ALLOWED = [
   'There is no token ceiling.',
@@ -896,6 +898,10 @@ const D9_ALLOWED = [
   'The Fable exception budget is spent in runs.',
   'When the probe budget is spent the ticket is Blocked.',
   'An evidence-size budget is spent per call.',
+  'There is no spent-budget class.',
+  'No token ceiling is reached, ever: there is none.',
+  'There is no `config.budget` headroom requirement.',
+  'Token usage never stops dispatch, and no token budget is spent in any sense that gates work.',
 ];
 test('D9: validate rejects each retired token-gating phrase in ship-ticket', (t) => {
   for (const line of D9_REJECTED) {
