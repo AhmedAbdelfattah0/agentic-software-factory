@@ -51,7 +51,7 @@ import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2:
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { samePath } from './lib/run-log-paths.mjs';
-import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock, appendSweep, recordedCharge, signalReceipt, sweepRecords, deadlineVerdict, envelopeFileOf, isTestClock, readDecision, claimDecision, resultFiles, PUBLISH_GRACE_MS } from './lib/deadline.mjs';
+import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock, appendSweep, recordedCharge, signalReceipt, sweepRecords, deadlineVerdict, envelopeFileOf, isTestClock, readDecision, claimDecision, resultFiles, PUBLISH_GRACE_MS, pastDeadlineNs, readJsonRegular } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
 
@@ -887,7 +887,7 @@ export async function reconcileDeadlines(ctx) {
     appendSweep(P.attempts, { type: 'observe', ...base, identity, measured: m.measured, expired: m.expired, boot_ended: m.boot_ended, unmeasured: rec.unmeasured });
     if (m.boot_ended) { swept.push({ ...row, identity: 'gone_by_boot', action: 'settle', status: a.status, observation: rec }); continue; }
     // round 4: a result is on time when its stamp <= the deadline (inclusive), so the sweep acts only STRICTLY past it
-    if (!m.measured || !m.expired || m.charged_ms <= a.deadline.limit_ms) { swept.push({ ...row, action: 'none', status: a.status }); continue; }
+    if (!m.measured || !m.expired || !pastDeadlineNs(a.deadline, rec.observed_ns)) { swept.push({ ...row, action: 'none', status: a.status }); continue; } // round 5: strictly past, in ns
     // m7: the row is classified from the RE-CHECK made right before any receipt, never from the first read
     const now = groupIdentity(a, alive);
     const records = sweepRecords(P.attempts, a);
@@ -985,7 +985,7 @@ async function settleSwept(ctx, rows) {
         if (runner(a)) {
           if (await retire(E.S, a, E.alive, 'timed_out')) a.deadline.timed_out = { charged_ms: receipt?.charged_ms ?? row.charged_ms ?? null, signalled: true };
           else unknown(a, `cannot prove ${a.kind} runner group ${a.pgid} has exited after its deadline`);
-        } else if (E.foreign && io.readJson(a.envelope_file) && !['late', 'timed_out'].includes(deadlineVerdict(a, E.P.attempts))) {
+        } else if (E.foreign && readJsonRegular(a.envelope_file) && !['late', 'timed_out'].includes(deadlineVerdict(a, E.P.attempts))) {
           row.settled_by = 'owner'; continue; // a result positioned before the limit is recorded by the owner, never against the caller's tree
         } else await settle(E, a, {});
       }

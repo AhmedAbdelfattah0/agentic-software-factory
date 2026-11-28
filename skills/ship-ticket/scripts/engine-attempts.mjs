@@ -14,7 +14,7 @@ import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './ca
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, LIVE, leaderStart } from './engine-quiesce.mjs';
-import { armAttempt, signalReceipt, deadlineVerdict, envelopePosition, enforcementOptIn, readDecision, claimDecision, acceptClaimNeeded } from './lib/deadline.mjs';
+import { armAttempt, signalReceipt, deadlineVerdict, envelopePosition, enforcementOptIn, readDecision, claimDecision, acceptClaimNeeded, readRegular, readJsonRegular, MAX_OUTPUT_BYTES } from './lib/deadline.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, clampTimeout } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
@@ -145,7 +145,7 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
 function record(E, a, item, env) {
   const { S } = E;
   a.envelope = env;
-  const out = io.readIfExists(env.stdout_file);
+  const out = readRegular(env.stdout_file, MAX_OUTPUT_BYTES)?.toString('utf8') ?? null; // round 5: bounded, never blocks
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
     source: 'engine', source_execution_id: a.attempt_id, ...(out === null ? {} : extractUsage(a.provider, out) ?? {}) });
   const changed = changes(E, a);
@@ -225,7 +225,7 @@ export async function settle(E, a, { timedOut = false, wait = 0, owned = false, 
   // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the deadline sweep).
   const how = { owned, bootEnded };
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
-  let env = io.readJson(a.envelope_file);
+  let env = readJsonRegular(a.envelope_file);
   if (!env && a.status === 'intent') { // never released: no pid was recorded
     if (await retire(S, a, E.alive, 'abandoned', how)) item.state = 'pending'; else unquiet(S, a, item);
     return;
@@ -236,13 +236,13 @@ export async function settle(E, a, { timedOut = false, wait = 0, owned = false, 
   if (!env && !bootEnded) {
     let alive = E.alive(a.pgid);
     // PR-1b: the wait is measured on a monotonic clock (a wall-clock step neither extends nor cuts it)
-    for (const until = performance.now() + wait; alive === true && performance.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = io.readJson(a.envelope_file); }
-    env ??= io.readJson(a.envelope_file);
+    for (const until = performance.now() + wait; alive === true && performance.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = readJsonRegular(a.envelope_file); }
+    env ??= readJsonRegular(a.envelope_file);
     if (!env && alive === true && !timedOut) return 'live';
   }
   if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
   // the decision: the evidence is read again NOW (after the wait and the retirement), never taken from the snapshot above
-  env = io.readJson(a.envelope_file) ?? env;
+  env = readJsonRegular(a.envelope_file) ?? env;
   let verdict = S.durable && a.deadline ? deadlineVerdict(a, E.P.attempts, { env }) : 'unknown';
   // round 2: a result that is not provably on time is recorded only after this settler WINS the attempt's decision
   // (`accepted`, exclusive create); an `expired` claim made first by the sweep makes it late. Decided by the claim, not a re-read.

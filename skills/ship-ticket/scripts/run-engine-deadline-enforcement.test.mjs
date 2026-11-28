@@ -742,3 +742,92 @@ test('round 3: the stamped sealed launcher creates its pre-stamp `.result` marke
   assert.equal(result.exitCode, 0);
   assert.ok(existsSync(join(dir, 'att-r4.envelope.json.result')));
 });
+
+// ---------------------------------------------------------------- review round 5: exact-ns deadline; ONE safe bounded reader; fail-closed markers
+
+test('round 5 (boundary, function level, exact ns): on time iff stamp_ns <= deadline_ns for the worker AND the runner shape (-1 ns, =, +1 ns, +999,999 ns, +1 ms)', async () => {
+  const { deadlineVerdict, appendSweep, pastDeadlineNs } = await import('./lib/deadline.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'verdict-ns-'));
+  try {
+    const start = 10n ** 12n, deadline = start + 100n * 1000000n, at = (dns) => ({ exit_code: 0, mono_ns: String(deadline + dns) });
+    const worker = { attempt_id: 'w', pgid: 1, deadline: { start_ns: String(start), limit_ms: 100, enforcement: 'unqualified_opt_in' } };
+    appendSweep(dir, { type: 'signal', attempt_id: 'r', pgid: 2, leader_start: null, start_ns: String(start), limit_ms: 100, charged_ms: 101, envelope_present: false });
+    const runner = { attempt_id: 'r', pgid: 2 };
+    for (const [shape, a] of [['worker', worker], ['runner', runner]]) {
+      for (const [dns, expect] of [[-1n, 'ontime'], [0n, 'ontime'], [1n, 'late'], [999999n, 'late'], [1000000n, 'late']]) {
+        assert.equal(deadlineVerdict(a, dir, { env: at(dns) }), expect, `${shape} at deadline ${dns >= 0n ? '+' : ''}${dns} ns`);
+      }
+    }
+    assert.equal(pastDeadlineNs(worker.deadline, deadline), false, 'the sweep does not act AT the deadline');
+    assert.equal(pastDeadlineNs(worker.deadline, deadline + 1n), true, 'it acts 1 ns past it');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('round 5 (SIMULATED exact clock): the sweep acts only strictly past the deadline in ns: at the deadline nothing, 1 ns past it the group is killed', { skip: SKIP }, async (t) => {
+  const { fx, a } = await orphanedHang(t, { timeoutMs: 600000 });
+  const { testClock } = await import('./lib/deadline.mjs');
+  const { reconcileDeadlines } = await import('./run-engine.mjs');
+  const deadline = BigInt(a.deadline.start_ns) + BigInt(a.deadline.limit_ms) * 1000000n;
+  const atNs = (ns) => testClock({ bootId: a.deadline.boot_id, nowNs: () => ns });
+  assert.equal((await reconcileDeadlines(fx.ctx({ deadlineClock: atNs(deadline) }))).swept[0].action, 'none');
+  assert.ok(groupAlive(a.pgid));
+  assert.equal((await reconcileDeadlines(fx.ctx({ deadlineClock: atNs(deadline + 1n) }))).swept[0].action, 'killed');
+});
+
+/** Run the engine CLI with a hard spawn timeout; returns { status, out, timedOut }. */
+function boundedCli(fx, cmd, flags, extraEnv, timeout = 20000) {
+  const r = spawnSync(process.execPath, [ENGINE_CLI, ...cmd.split(' '), '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1',
+    ...Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v])], { encoding: 'utf8', env: { ...fx.env, ...extraEnv }, timeout });
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  return { status: r.status, out, timedOut: r.error?.code === 'ETIMEDOUT', stderr: r.stderr };
+}
+
+for (const [where, path] of [['the decision file', (fx, a) => join(fx.attemptsDir(), `${a.attempt_id}.decision`)], ['the sweep file', (fx) => sweepFile(fx)], ['the envelope', (fx, a) => a.envelope_file]]) {
+  for (const [kind, plant] of [['a FIFO', (p) => assert.equal(spawnSync('mkfifo', [p]).status, 0)], ['a symlink to /dev/zero', (p) => symlinkSync('/dev/zero', p)]]) {
+    test(`round 5 (O1/N3; REAL sweep CLI + resume under a timeout, real clock): ${kind} planted at ${where} never hangs or exhausts them; the lock is released, the group killed, the node ends failed`, { skip: SKIP }, async (t) => {
+      const { fx, a } = await orphanedHang(t, { timeoutMs: 1200 });
+      plant(path(fx, a));
+      let last;
+      // an indeterminate decision waits out the publish grace (5 s) before the kill: allow for it
+      const killed = await waitUntil(() => {
+        last = boundedCli(fx, 'reconcile', { deadlines: 'true' }, OPT_IN);
+        assert.equal(last.timedOut, false, `HAZARD: the sweep hung on ${kind} at ${where}`);
+        return !groupAlive(a.pgid);
+      }, 40000);
+      assert.ok(killed, `the group was killed: ${JSON.stringify(last?.out?.swept)} ${last?.stderr}`);
+      const r = boundedCli(fx, 'resume', {}, {});
+      assert.equal(r.timedOut, false, `HAZARD: resume hung on ${kind} at ${where}`);
+      const s = fx.readState();
+      assert.equal(s.nodes.a.state, 'failed', JSON.stringify(s.attempts.find(x => x.attempt_id === a.attempt_id)));
+      assert.ok(['timed_out', 'exited'].includes(s.attempts.find(x => x.attempt_id === a.attempt_id).status));
+      const st = boundedCli(fx, 'status', {}, {});
+      assert.equal(st.status !== null && !/lock_held/.test(st.stderr), true, 'the run lock is free');
+    });
+  }
+}
+
+for (const [variant, marker] of [['worker (stamped)', '.tmp'], ['sealed runner (stamped)', '.result']]) {
+  test(`round 5 (O3, REAL launcher): a ${variant} whose exclusive ${marker} create fails stops: non-zero exit, no authoritative stamp published`, { skip: SKIP }, async (t) => {
+    const { launcherArgs, RELEASE_BYTE } = await import('./launcher.mjs');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(join(tmpdir(), 'marker-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const env = join(dir, 'x.envelope.json');
+    writeFileSync(env + marker, 'planted');
+    writeFileSync(join(dir, 'p'), 'prompt');
+    const spec = marker === '.tmp'
+      ? { file: process.execPath, args: ['-e', ''], shell: false, promptFile: join(dir, 'p'), outFile: join(dir, 'x.out'), envelopeFile: env, attemptId: 'x', monoStamp: true }
+      : { file: process.execPath, args: ['-e', ''], shell: false, sealed: true, outFile: join(dir, 'x.out'), envelopeFile: env, attemptId: 'x', monoStamp: true };
+    const child = spawn(process.execPath, launcherArgs(spec), { stdio: ['pipe', 'pipe', 'ignore'] });
+    let stdout = '';
+    child.stdout.on('data', d => { stdout += d; });
+    const code = await new Promise(r => { child.on('exit', r); child.stdin.end(RELEASE_BYTE); });
+    assert.notEqual(code, 0);
+    assert.equal(existsSync(env), false, 'no envelope published');
+    assert.equal(/mono_ns/.test(stdout), false, 'no stamped frame');
+  });
+}

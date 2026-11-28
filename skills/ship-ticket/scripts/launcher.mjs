@@ -291,14 +291,18 @@ const DURABLE_KEYS = ['promptFile', 'outFile', 'envelopeFile', 'attemptId'];
  * launcher's uv_hrtime at the envelope write, so a settlement can position the envelope on the attempt's deadline without
  * the wall clock. Without it the launcher script and argv stay byte-identical (AC5 pins).
  */
-const LAUNCHER_STAMPED = LAUNCHER.replace('ended_at: new Date().toISOString(),', 'ended_at: new Date().toISOString(), mono_ns: String(process.hrtime.bigint()),');
-if (LAUNCHER_STAMPED === LAUNCHER) throw new Error('launcher: the monotonic stamp anchor is missing');
+const LAUNCHER_STAMPED = LAUNCHER.replace('ended_at: new Date().toISOString(),', 'ended_at: new Date().toISOString(), mono_ns: String(process.hrtime.bigint()),')
+  // round 5 (O3): the stamped worker opens its temp file EXCLUSIVELY without following a symlink; when that create fails (a
+  // planted entry) it stops: non-zero exit, no envelope, no authoritative stamp (fail closed)
+  .replace("const fd = fs.openSync(tmp, 'w', 0o600);", "let fd; try { fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600); } catch { process.exit(1); }");
+if (!LAUNCHER_STAMPED.includes('mono_ns') || !LAUNCHER_STAMPED.includes('O_EXCL')) throw new Error('launcher: the monotonic stamp anchors are missing');
 /** PR-1b round 1: the sealed runner launcher under the opt-in (`monoStamp`) adds `mono_ns` to its result frame header. */
 const SEALED_LAUNCHER_STAMPED = SEALED_LAUNCHER.replace('report_eof: repEof };', 'report_eof: repEof, mono_ns: String(process.hrtime.bigint()) };')
   // round 3: a `<envelope>.result` marker is created BEFORE the stamp (round 4, m14: with the launcher's own CREATE flags,
   // O_EXCL|O_NOFOLLOW, so a planted FIFO or symlink there can neither block nor redirect it), so the sweep sees "result in progress" from the instant
   // the stamp exists (the frame and the forensic copies follow), never signalling a runner that is publishing its result
-  .replace('    const head = {', "    try { if (spec.envelopeFile) fs.closeSync(fs.openSync(spec.envelopeFile + '.result', CREATE, 0o600)); } catch {}\n    const head = {");
+  // round 5 (O3): when that exclusive create fails the runner stops: non-zero exit, NO frame (gateRunner refuses), no stamp
+  .replace('    const head = {', "    if (spec.envelopeFile) { try { fs.closeSync(fs.openSync(spec.envelopeFile + '.result', CREATE, 0o600)); } catch { process.exit(1); } }\n    const head = {");
 if (!SEALED_LAUNCHER_STAMPED.includes('mono_ns') || !SEALED_LAUNCHER_STAMPED.includes("'.result'")) throw new Error('launcher: the sealed monotonic stamp anchors are missing');
 const SEALED_KEYS = ['outFile', 'envelopeFile', 'attemptId'];
 const SAMPLER_OFF = 'SHIP_TICKET_SAMPLER_OFF';

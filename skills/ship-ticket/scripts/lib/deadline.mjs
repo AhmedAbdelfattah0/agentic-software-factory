@@ -33,9 +33,36 @@
  * - Unknown boot id (neither source readable): nothing is measured; the observation is recorded as unmeasured.
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync, openSync, writeSync, fsyncSync, closeSync, linkSync, unlinkSync, lstatSync } from 'node:fs';
+import { readFileSync, openSync, writeSync, fsyncSync, closeSync, linkSync, unlinkSync, lstatSync, fstatSync, readSync, constants as FS } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+
+/**
+ * PR-1b round 5: the ONE safe bounded reader for files a candidate can plant (decision, sweep file, envelope, worker output):
+ * lstat must show a REGULAR file (else null: absent/untrusted), it is opened O_RDONLY|O_NOFOLLOW|O_NONBLOCK, fstat must still
+ * show the same regular inode, and at most `maxBytes` are read (a larger file is untrusted: null). A FIFO, a symlink (e.g. to
+ * /dev/zero) or a device can therefore never block or exhaust the reader. For a regular file within the bound the bytes are
+ * exactly those readFileSync returns.
+ */
+export function readRegular(p, maxBytes) {
+  let st;
+  try { st = lstatSync(p); } catch { return null; }
+  if (!st.isFile() || st.size > maxBytes) return null;
+  let fd;
+  try { fd = openSync(p, FS.O_RDONLY | (FS.O_NOFOLLOW || 0) | (FS.O_NONBLOCK || 0)); } catch { return null; }
+  try {
+    const f = fstatSync(fd);
+    if (!f.isFile() || f.ino !== st.ino || f.dev !== st.dev || f.size > maxBytes) return null;
+    const buf = Buffer.alloc(f.size);
+    let off = 0;
+    while (off < f.size) { const n = readSync(fd, buf, off, f.size - off, off); if (n === 0) break; off += n; }
+    return buf.subarray(0, off);
+  } catch { return null; } finally { closeSync(fd); }
+}
+/** Size bounds for readRegular. */
+export const MAX_ENVELOPE_BYTES = 1 << 20, MAX_SWEEP_BYTES = 64 << 20, MAX_DECISION_BYTES = 64, MAX_OUTPUT_BYTES = 64 << 20;
+/** A JSON file through readRegular, or null (absent, untrusted, oversized or not JSON). */
+export const readJsonRegular = (p, maxBytes = MAX_ENVELOPE_BYTES) => { const b = readRegular(p, maxBytes); if (b === null) return null; try { return JSON.parse(b.toString('utf8')); } catch { return null; } };
 
 export const DEADLINE_SCHEMA = 'ship-ticket-deadline-v0';
 export const CLOCK_ID = 'uv_hrtime+boot_id';
@@ -144,17 +171,24 @@ export function observe(rec, clock) {
 export const SWEEP_FILE = 'deadline-sweep.jsonl';
 export const SWEEP_SCHEMA = 'ship-ticket-deadline-sweep-v0';
 
-/** Append record `rec` (one line, fsynced) to the sweep file of the attempts directory `dir`. */
+/** Append record `rec` (one line, fsynced) to the sweep file of the attempts directory `dir`; false when refused. */
 export function appendSweep(dir, rec) {
   // no mkdir: a released attempt's directory exists; recreating one retired meanwhile would strand a file in it (m8)
-  const fd = openSync(join(dir, SWEEP_FILE), 'a', 0o600);
-  try { writeSync(fd, JSON.stringify({ schema: SWEEP_SCHEMA, ...rec }) + '\n'); fsyncSync(fd); } finally { closeSync(fd); }
+  // round 5: never follows a symlink, never blocks on a FIFO, and refuses anything but a regular file (returns false)
+  let fd;
+  try { fd = openSync(join(dir, SWEEP_FILE), FS.O_WRONLY | FS.O_APPEND | FS.O_CREAT | (FS.O_NOFOLLOW || 0) | (FS.O_NONBLOCK || 0), 0o600); } catch { return false; }
+  try {
+    if (!fstatSync(fd).isFile()) return false;
+    writeSync(fd, JSON.stringify({ schema: SWEEP_SCHEMA, ...rec }) + '\n'); fsyncSync(fd);
+    return true;
+  } finally { closeSync(fd); }
 }
 
 /** Every well-formed sweep record of attempt `a` (same attempt id, pgid and deadline origin) in `dir`. */
 export function sweepRecords(dir, a) {
-  let text;
-  try { text = readFileSync(join(dir, SWEEP_FILE), 'utf8'); } catch { return []; }
+  const bytes = readRegular(join(dir, SWEEP_FILE), MAX_SWEEP_BYTES);
+  if (bytes === null) return [];
+  const text = bytes.toString('utf8');
   const out = [];
   for (const line of text.split('\n')) {
     let r;
@@ -179,20 +213,37 @@ export const recordedCharge = (dir, a) => sweepRecords(dir, a).reduce((m, r) => 
  * null when the envelope carries no stamp. Never the wall clock (`ended_at`, mtimes): a clock step cannot move it.
  */
 export function envelopePosition(env, rec) {
+  const d = stampDelta(env, rec);
+  return d === null ? null : Number(d / 1000000n); // reporting only (ms, floored); decisions use stampLate (exact ns)
+}
+
+/** Round 5: the stamp's offset from the attempt's origin in ns (BigInt), or null (no or invalid stamp, or before the origin). */
+export function stampDelta(env, rec) {
   if (typeof env?.mono_ns !== 'string' || !/^\d+$/.test(env.mono_ns) || typeof rec?.start_ns !== 'string') return null;
   const d = BigInt(env.mono_ns) - BigInt(rec.start_ns);
-  if (d < 0n) return null; // round 4 (m12): a stamp before the attempt's own origin is invalid (treated as unstamped)
-  return Number(d / 1000000n);
+  return d < 0n ? null : d; // m12: a stamp before the attempt's own origin is invalid (treated as unstamped)
 }
+
+/** Round 5: on time iff stamp_ns <= start_ns + limit_ms * 1e6, compared in NANOSECONDS (never floored ms). null: no valid stamp. */
+export function stampLate(env, rec) {
+  const d = stampDelta(env, rec);
+  return d === null ? null : d > BigInt(rec.limit_ms) * 1000000n;
+}
+
+/** Round 5: whether monotonic reading `nowNs` (BigInt or decimal string) is STRICTLY past the deadline of `rec`, in ns. */
+export const pastDeadlineNs = (rec, nowNs) => BigInt(nowNs) - BigInt(rec.start_ns) > BigInt(rec.limit_ms) * 1000000n;
 
 /** The envelope file of attempt `a` in the attempts directory `dir` (a worker records it; a sealed runner's is by id). */
 export const envelopeFileOf = (a, dir) => a.envelope_file ?? join(dir, `${a.attempt_id}.envelope.json`);
-const readEnvelope = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+const readEnvelope = (file) => readJsonRegular(file, MAX_ENVELOPE_BYTES);
 /**
  * Round 4: the publish grace. The sweep stands down (no claim, no signal) for an attempt whose result is being published
  * (`resultFiles` .tmp/.result) only while its measured charge is below limit + PUBLISH_GRACE_MS; then it claims and kills
- * regardless. A candidate able to plant a regular file there can therefore delay the sweep's kill by at most this grace (the
- * owner's own timers kill independently of these files while the driver lives).
+ * regardless. The grace bounds a REGULAR .tmp/.result only: a candidate able to plant one can delay the sweep's kill by at
+ * most this grace (the owner's own timers kill independently while the driver lives). Trade-off: a stamped on-time result
+ * whose publication has not completed within limit + grace is killed and ends timed_out (fail-safe; re-run). KNOWN RESIDUALS
+ * (owner D1 same-user trust boundary, not closed): a planted unparseable regular file at the envelope name, or a planted
+ * `accepted` decision file, keeps the group from being killed by the sweep.
  */
 export const PUBLISH_GRACE_MS = 5000;
 
@@ -208,7 +259,9 @@ const regularFile = (p) => { try { return lstatSync(p).isFile(); } catch { retur
  */
 export function resultFiles(a, dir) {
   const f = envelopeFileOf(a, dir);
-  return { envelope: regularFile(f), publishing: regularFile(f + '.tmp') || regularFile(f + '.result') };
+  // round 5: the publishing markers are checked BEFORE the envelope (a rename between the two checks is then still seen)
+  const publishing = regularFile(f + '.tmp') || regularFile(f + '.result');
+  return { publishing, envelope: regularFile(f) };
 }
 
 // ---- PR-1b round 2: ONE atomic arbitration per attempt ---------------------------------------------------------------
@@ -234,7 +287,9 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 export function readDecision(dir, id) {
   for (let i = 0; i < 50; i++) {
     let v;
-    try { v = readFileSync(decisionFile(dir, id), 'utf8').trim(); } catch (e) { if (e.code === 'ENOENT') return null; v = ''; }
+    try { lstatSync(decisionFile(dir, id)); } catch (e) { if (e.code === 'ENOENT') return null; }
+    // round 5: an entry exists; only a regular file within the bound is read (a FIFO/symlink/device is INDETERMINATE)
+    v = readRegular(decisionFile(dir, id), MAX_DECISION_BYTES)?.toString('utf8').trim() ?? '';
     if (DECISIONS.has(v)) return v;
     pause(2);
   }
@@ -276,14 +331,14 @@ export function deadlineVerdict(a, dir, { env } = {}) {
   const rec = a.deadline ?? (receipt ? { start_ns: receipt.start_ns, limit_ms: receipt.limit_ms } : null);
   // round 3: a VALID monotonic stamp is authoritative for its own result, whatever any decision file or receipt says: a
   // result can be stamped before the deadline and become visible (rename, frame + copies) just after it
-  const pos = result && rec ? envelopePosition(result, rec) : null;
-  if (pos !== null && (decision !== null || receipt || rec.enforcement === OPT_IN || rec.measurement === 'qualified')) return pos > rec.limit_ms ? 'late' : 'ontime'; // round 4: on time when stamp <= deadline (inclusive)
+  const late = result && rec ? stampLate(result, rec) : null;
+  if (late !== null && (decision !== null || receipt || rec.enforcement === OPT_IN || rec.measurement === 'qualified')) return late ? 'late' : 'ontime'; // on time iff stamp_ns <= deadline_ns (inclusive, exact ns)
   if (decision === 'indeterminate') return 'indeterminate';
   // the decision file arbitrates UNSTAMPED results only
   if (decision === 'expired') return result ? 'late' : 'timed_out';
   if (decision === 'accepted') return result ? 'ontime' : receipt ? 'timed_out' : 'unknown';
   if (!rec) return 'unknown';
-  if (result) return pos === null && receipt?.envelope_present === false ? 'late' : 'unknown';
+  if (result) return late === null && receipt?.envelope_present === false ? 'late' : 'unknown';
   return receipt ? 'timed_out' : 'unknown';
 }
 
@@ -295,7 +350,9 @@ export function deadlineVerdict(a, dir, { env } = {}) {
  */
 export function acceptClaimNeeded(a, dir, env) {
   if (!a?.deadline || !env) return false;
-  const pos = envelopePosition(env, a.deadline);
-  if (pos !== null && pos <= a.deadline.limit_ms) return false;
-  return a.deadline.enforcement === OPT_IN || sweepRecords(dir, a).length > 0 || readDecision(dir, a.attempt_id) !== null;
+  if (stampLate(env, a.deadline) === false) return false;
+  // round 5: ANY entry at the sweep file (even one the readers refuse) means a sweep may be arbitrating
+  let sweepEntry = false;
+  try { lstatSync(join(dir, SWEEP_FILE)); sweepEntry = true; } catch { /* none */ }
+  return a.deadline.enforcement === OPT_IN || sweepEntry || sweepRecords(dir, a).length > 0 || readDecision(dir, a.attempt_id) !== null;
 }

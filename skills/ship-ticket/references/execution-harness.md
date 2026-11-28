@@ -352,9 +352,18 @@ signalled. A result carrying a valid monotonic stamp is positioned by its stamp 
 limit it is on time, otherwise late; a stamp before the attempt's origin is invalid). The sweep acts only strictly past the
 limit, and stands down before claiming while a REGULAR result file exists (lstat only, never opened; a FIFO, symlink or
 directory is not trusted): the envelope (the result is published), or the worker's envelope temp file / the sealed runner's
-pre-stamp `.result` marker (being published), the latter only within `PUBLISH_GRACE_MS` (5 s) past the limit. A planted
-regular file can therefore delay the sweep's kill by at most that grace; the owner's timers kill independently while the
-driver lives. There is no post-claim check: a file that appears after the claim belongs to a late stamp. An empty or unreadable decision file is INDETERMINATE:
+pre-stamp `.result` marker (being published), the latter only within `PUBLISH_GRACE_MS` (5 s) past the limit. The grace
+bounds a planted REGULAR `.tmp`/`.result` only: such a file can delay the sweep's kill by at most that grace; the owner's
+timers kill independently while the driver lives. Trade-off of any bounded grace: a stamped on-time result whose publication
+has not completed within limit + `PUBLISH_GRACE_MS` is killed and ends `timed_out` (fail-safe; a re-run is the remedy).
+There is no post-claim check: a file that appears after the claim belongs to a late stamp. Deadlines compare monotonic
+nanoseconds exactly (on time iff stamp <= start + limit). Every file a candidate could plant (the decision file, the sweep
+file, the envelope and its output) is read through one bounded reader (lstat regular file, O_NOFOLLOW|O_NONBLOCK, same inode,
+size bound), so a FIFO or a device symlink can neither block nor exhaust the sweep or a settlement holding the run lock. The
+stamped launchers create their `.tmp`/`.result` exclusively (O_EXCL|O_NOFOLLOW) and stop without a stamp when that fails.
+KNOWN RESIDUALS (the same-user trust boundary, owner decision D1; not closed here): a candidate-planted unparseable REGULAR
+file at the envelope name, or a planted `accepted` decision file, keeps a group from being killed by the sweep (the owner's
+timers still bound it while the driver lives). An empty or unreadable decision file is INDETERMINATE:
 it is never accepted; past the grace the sweep kills the group, and the settler fails the node with
 `deadline_decision_indeterminate` (usage recorded as unknown). In a mixed
 setup (the sweep opted in, the driver not), an unstamped late success is accepted when the settler claims first: lateness
