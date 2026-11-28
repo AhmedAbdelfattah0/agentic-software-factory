@@ -268,8 +268,10 @@ Determine these during UNDERSTAND and record them in the plan:
   with the primary review;
 - the available concurrent worker width and whether the carrier safely supports
   simultaneous disjoint writes in the target worktree;
-- the primary, second-opinion and confirmation time ceilings and a verified
-  deadline/cancellation route, not merely a timed native wait.
+- the primary and confirmation time ceilings and a verified
+  deadline/cancellation route, not merely a timed native wait; the second
+  opinion has no time ceiling (its duration is telemetry only) and needs only a
+  verified cancellation route.
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually

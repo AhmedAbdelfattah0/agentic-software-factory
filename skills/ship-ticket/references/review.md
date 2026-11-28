@@ -79,8 +79,9 @@ Finish these checks before announcing REVIEW or appending its start event:
 - formatters, generators, comments and ticket-produced docs are already current;
 - one independent primary-reviewer route can enforce its deadline and cancel
   unfinished work, including all partitions;
-- the review profile, time ceilings and the second-opinion route (Codex, else
-  Fable) are recorded and preflighted.
+- the review profile, time ceilings (none for the second opinion: its duration
+  is telemetry only) and the second-opinion route (Codex, else Fable) are
+  recorded and preflighted.
 
 An unavailable primary reviewer is `WAIT_FOR_USER` here. Do not enter REVIEW and
 invalidate otherwise usable work merely to discover that required capability is
