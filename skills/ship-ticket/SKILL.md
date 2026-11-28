@@ -361,18 +361,13 @@ PROVE and REVIEW have separate limits:
   keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress, or the approved budget is spent (the
-  ticket's `config.budget` token ceiling, mandatory for any run that uses this
-  path, a single ticket included; orchestrator edit rounds and gate re-runs count
-  against it; and the second-reviewer cap), or the fix would change requirements,
-  scope, security guarantees or an owner-reserved decision. Before EACH correction
-  round (an orchestrator direct edit or a gate re-run included) the orchestrator
-  imports the usage so far with the existing usage tooling and checks the
-  `config.budget` headroom; no headroom, or usage that is unknown or cannot be
-  imported, stops to the owner. `config.budget` is set in the plan template's
-  Budget line before approval, for every plan; a plan without one has no
-  Factory-owned correction and the ticket returns to the owner at the first
-  failure. A backstop ceiling of 6 corrective rounds per ticket is a safety net,
+  two consecutive rounds show no progress, or the second-reviewer cap is spent,
+  or the fix would change requirements, scope, security guarantees or an
+  owner-reserved decision. Token usage never gates anything: `config.budget` is
+  an optional estimate recorded as passive telemetry, and usage over it (by any
+  amount) never stops, warns, re-plans or returns to the owner
+  ([references/execution-harness.md](references/execution-harness.md) "Token
+  telemetry"). A backstop ceiling of 6 corrective rounds per ticket is a safety net,
   not a target. No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
@@ -663,8 +658,8 @@ when triggered and frozen runtime evidence when trust boundaries are triggered.
 It does not repeat deterministic commands or attacks unless a repair invalidates
 their inputs.
 
-**Token budget comes first.** Concurrency is capped by cost, not only by
-dependencies:
+**Models and concurrency.** Token usage never gates anything: concurrency is
+governed by host resource admission, ownership and dependencies, never by token cost:
 
 - **Model.** Set `model` on every subagent call:
   - `haiku` for lookups, survey sweeps, status checks and screenshot capture;
@@ -672,8 +667,8 @@ dependencies:
   - `opus` for the one primary review (code review and the UI-parity grade
     together) and for designing money, auth or security logic. A Sonnet primary
     reviewer missed design and validation defects that a later Opus pass caught
-    (product tickets TICKET-F and TICKET-G, 2026-11-05); one strong review costs less than a
-    cheap one plus a fix ticket on merged code;
+    (product tickets TICKET-F and TICKET-G, 2026-11-05), so the primary review is
+    always strong;
   - `fable` for the fresh second-opinion session when Codex is unavailable
     ([references/cross-model.md](references/cross-model.md)).
 
@@ -687,16 +682,16 @@ dependencies:
   risk classification alone never skips it. `SKIPPED` needs an explicit owner
   exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
-- **Owner budget.** A human request to save tokens overrides this skill's
-  parallelism and redundancy defaults.
+- **Owner instructions.** An explicit human instruction on parallelism or
+  redundancy overrides this skill's defaults.
 - **Fresh orchestrator per ticket or wave.** Start each ticket or wave in a
   fresh session and hand over through the plan file and its RUN-STATE, which
   hold the state. A wave the human hands over together runs in one session,
   in parallel or stacked as the work allows; never refuse or split a requested
   wave citing this rule. Compact between tickets of a wave when the context
   has grown. What to avoid is unrelated work (other waves, skill changes,
-  deploys, long side discussions) in the same orchestrator session: cache
-  reads of the growing context dominate cost.
+  deploys, long side discussions) in the same orchestrator session: the plan
+  file and RUN-STATE, not a long mixed context, carry the hand-over.
 - **Orchestrator tier.** Mechanical orchestration (dispatching, logging, gates,
   git, tracker) runs on the economy or balanced tier (for example Sonnet as the
   session model). Planning, review and reconciliation run as `strong` (Opus)
@@ -725,7 +720,7 @@ dependencies:
   machinery; (d) record RED evidence per spec (`redSpecs` and `redEvidence` in
   the dispatch).
 
-**Keep review cheap.** These rules apply to every ticket, and to multi-ticket
+**Keep review focused.** These rules apply to every ticket, and to multi-ticket
 waves especially:
 
 - **One reviewer.** When REVIEW does not partition a material full-stack diff,
@@ -824,7 +819,7 @@ whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (security, approval, ownership, spent budget,
+owner for an owner-reserved class (security, approval, ownership,
 a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (or the backstop ceiling of 6 corrective rounds is reached). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
@@ -837,7 +832,7 @@ with SHIP's manual confirmations in the SHIP_READY event and the PR body.
 
 Use **FAIL** for:
 
-- two consecutive correction rounds show no progress, or the approved budget is spent;
+- two consecutive correction rounds show no progress, or the second-reviewer cap is spent;
 - REVIEW confirmation fails or requests another candidate change and the
   corrective-iteration rule does not allow a Factory `RETRY` (a residual
   within the plan's recorded ship threshold is a follow-up, not a failure);

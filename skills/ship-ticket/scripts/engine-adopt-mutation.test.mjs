@@ -69,7 +69,7 @@ export const ADOPT_MUTANTS = [
   { tag: 'D21', test: PURE, name: 'latest-state check dropped (a superseded retire archive is final)', file: ADOPT,
     from: '    if (isObj(st) && st.run_id === src.state.run_id && Number(st.seq ?? 0) > Number(src.state.seq ?? 0)) return no(', to: '    if (false) return no(' },
   { tag: 'D22', test: PURE, name: 'stored judgments only (failed nodes, failed repairs, invalid RED, security judgments ignored)', file: ADOPT,
-    from: 'export function computedJudgments(S) {\n  return [...(S.judgments ?? []),', to: 'export function computedJudgments(S) {\n  return [...(S.judgments ?? [])];\n  return [...(S.judgments ?? []),' },  // Merge with S-28a (R14): repository identity equality
+    from: 'export function computedJudgments(S) {\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? []),', to: 'export function computedJudgments(S) {\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? [])];\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? []),' },  // Merge with S-28a (R14): repository identity equality
   { tag: 'D23', test: PURE, name: 'repository identity check dropped (a repoIdentity run adopts work of another repository)', file: ADOPT,
     from: "oldId !== newS.base?.identity)", to: "false)" },
 ];
