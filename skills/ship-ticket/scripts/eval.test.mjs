@@ -140,16 +140,17 @@ test('a gate review record without severities leaves findings unknown, not empty
   assert.equal(evaluateRun(build('T1', 'run-1'), { state }).findings_by_severity, 'unknown');
 });
 
-// ---- eval: the three suggestion rules (both sides) -------------------------------
+// ---- eval: the two suggestion rules (both sides); token share is a measurement only (D9) ----
 
 const rules = (metrics) => suggest(metrics).map((s) => s.rule).sort();
 
-test('rule split-session fires only when orchestrator share is above 50%', () => {
+test('D9: the orchestrator token share is recorded and never prescribes anything (no split_session rule at any share)', () => {
   const at = (orch, other) => evaluateRun(attachUsage(build('T1', 'run-1'), [rec('run-1', 'orchestrator', orch, 0), rec('run-1', 'builder', other, 0)]), {});
-  assert.ok(rules(at(51, 49)).includes('split_session'));
-  assert.ok(!rules(at(50, 50)).includes('split_session'), 'exactly 50% does not fire');
-  assert.ok(!rules(at(10, 90)).includes('split_session'));
-  assert.ok(!rules(evaluateRun(build('T1', 'run-1'), {})).includes('split_session'), 'unknown share does not fire');
+  for (const [orch, other] of [[51, 49], [90, 10], [100, 0], [10, 90]]) {
+    const m = at(orch, other);
+    assert.equal(m.orchestrator_share_pct, orch, 'the share is still measured');
+    assert.deepEqual(rules(m), [], `${orch}%: no token-driven suggestion`);
+  }
 });
 
 test('rule parity-probe fires only for review/build above 1.2 on a UI ticket', () => {
@@ -197,7 +198,7 @@ test('CLI report --ticket prints metrics and suggestions and modifies nothing', 
   const out = JSON.parse(r.stdout);
   assert.equal(out.runs[0].orchestrator_share_pct, 90);
   assert.equal(out.runs[0].admission_refusals, 1);
-  assert.deepEqual(out.runs[0].suggestions.map((s) => s.rule).sort(), ['brief_too_weak', 'split_session']);
+  assert.deepEqual(out.runs[0].suggestions.map((s) => s.rule).sort(), ['brief_too_weak']);
   assert.deepEqual(f.snapshot(), before, 'read-only: the repo log dir is untouched');
 });
 
@@ -547,6 +548,10 @@ test('T-C1 legacy golden: eval, run-summary and run-log summary output for old l
   // S-28a: versions 9-12 (5-8 with a repository identity) are supported too
   assert.equal(expected.policy_refusal.stderr.split(V1).length, 2, 'the base capture names version 1 exactly once');
   expected.policy_refusal.stderr = expected.policy_refusal.stderr.replace(V1, V12);
+  // D9 (round 1): the second intended difference. The token-share `split_session` prescription was removed; the share itself
+  // stays a recorded figure. Every captured split_session suggestion and its fired count drop out; nothing else changes.
+  const { withoutSplitSession } = await import('./legacy-golden.capture.test-helper.mjs');
+  assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The fixtures really exercise the figures (a golden of unknowns would pass vacuously).
   const t1 = got.library.runs.find((r) => r.ticket === 'T1');

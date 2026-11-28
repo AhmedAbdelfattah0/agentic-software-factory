@@ -45,7 +45,8 @@
  *
  * Run-log marker: any interval with the metric `ui_ticket=true` marks a UI ticket.
  *
- * Exactly three suggestion rules exist; they are printed, never applied.
+ * Exactly two suggestion rules exist; they are printed, never applied. The orchestrator token share is a
+ * measurement only (D9: token consumption is retrospective analysis, never a prescription).
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -376,19 +377,14 @@ function rawValues(run) {
 }
 
 /**
- * The three evidence-backed rules. Each fires only on its own condition and
+ * The two evidence-backed rules. Each fires only on its own condition and
  * never on unknown data. Returns `[{rule, message, evidence}]`; nothing is edited.
  * @param {object} metrics an `evaluateRun` result
  * @param {object} [raw] unrounded `orchestrator_share_pct` and `review_to_build_ratio` (thresholds compare these)
  */
 export function suggest(metrics, raw = {}) {
   const out = [];
-  const share = raw.orchestrator_share_pct ?? metrics.orchestrator_share_pct;
   const ratio = raw.review_to_build_ratio ?? metrics.review_to_build_ratio;
-  if (known(metrics.orchestrator_share_pct) && known(share) && share > 50) {
-    out.push({ rule: 'split_session', message: 'The orchestrator used more than half of the tokens: split the session (one fresh session per ticket or wave).',
-      evidence: { orchestrator_share_pct: metrics.orchestrator_share_pct } });
-  }
   if (metrics.ui_ticket === true && known(metrics.review_to_build_ratio) && known(ratio) && ratio > 1.2) {
     out.push({ rule: 'parity_probe_first', message: 'Review took more than 1.2x the build on a UI ticket: run the parity probe first.',
       evidence: { review_to_build_ratio: metrics.review_to_build_ratio } });

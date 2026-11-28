@@ -11,7 +11,7 @@
  * -> (drive) confirmation_owed -> (gate review confirmation) PASS: ship_owed | FAIL: confirmation_fail; ship_owed ->
  * (gate ship-ready) published -> owner_publish. The fake `gate review` keeps the real gate's one-record-per-execution and
  * repair-brief (`repair_prompt_missing`) rules and its unknown-field `bad_input` refusal; behaviour `lock` makes a command
- * fail as the engine does under a held run lock (exit 1, nothing recorded). Other phases: owner_stop (budget_spent), terminal (review_terminal).
+ * fail as the engine does under a held run lock (exit 1, nothing recorded). Other phases: owner_stop (run_mismatch), terminal (review_terminal).
  * PR-5b behaviours: `refuse_noevent` (a gate prints a refusal the engine records no event for); for the fake agent,
  * `second_provider: { <provider>: 'fail' | 'usage_limit' | 'hang' }` (that second-opinion route is unavailable) and
  * `report_model: { <leg>: <model> }` (the claude output names the model it served, as `modelUsage` does).
@@ -49,6 +49,11 @@ if (beh === 'held') process.exit(75);
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
 if (beh === 'lock') { process.stderr.write('run-engine: lock_held'); process.exit(1); } // the engine refused before doing anything
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stderr.write('run-engine: lock_held'); process.exit(1); } }
+// D9: an older engine's drive that stopped on a judgment list (behaviour { drive: { judgments_once: [...] } }) printed it and
+// moved nothing (no dispatch, no seq): only the first drive does it, later drives run normally
+if (sub === 'drive' && beh && Array.isArray(beh.judgments_once)) { const f = path.join(W, 'judged_once-' + key); if (!fs.existsSync(f)) {
+  fs.writeFileSync(f, '1'); const S0 = JSON.parse(fs.readFileSync(path.join(W, 'state', key + '.json'), 'utf8'));
+  process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: beh.judgments_once, seq: S0.seq })); process.exit(2); } }
 if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));
@@ -165,7 +170,7 @@ function fakeNext(dir, t) {
     case 'ship_owed': return go('run', 'gate ship-ready', {});
     case 'published': return stop('owner_publish', 'owner');
     case 'confirmation_fail': return stop('confirmation_fail', 'owner');
-    case 'owner_stop': return stop('budget_spent', 'owner');
+    case 'owner_stop': return stop('run_mismatch', 'owner');
     case 'terminal': return stop('review_terminal', 'owner');
     case 'judgment': return stop('node_failed', 'judgment');
     default: return stop('unknown_phase', 'unknown');
