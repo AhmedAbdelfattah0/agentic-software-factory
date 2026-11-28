@@ -940,3 +940,29 @@ test('R3b-FG (m16, Git-defined export) file-granular RED node writes: deleting t
   ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
   refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
 });
+
+// ------------------------------------------------------------------ RED inputs are part of the Git-defined candidate (VERIFY-PR4b-REDOVERLAY)
+
+const GSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\nimport { want } from './helper.mjs';\n"
+  + "test('fails on assertion', () => { assert.equal(value(), want); });\n";
+for (const [tag, base, accepted] of [
+  ['TRK', { 'spec/helper.mjs': 'export const want = 0;\n' }, true],   // tracked helper on the base, modified by the candidate
+  ['UNTR', {}, true],                                                 // untracked, not ignored: in the candidate
+  ['IGN', { '.gitignore': 'spec/helper.mjs\n' }, false],             // gitignored helper: only on disk, absent from a fresh clone
+  ['SPECIGN', { '.gitignore': 'spec/red.test.mjs\n' }, false],       // the RED spec itself gitignored
+]) test(`RO-${tag} a RED input must be part of the Git-defined candidate (tracked or untracked-not-ignored), else the renewal refuses`, { skip: SKIP }, (t) => {
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, ...base },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': GSPEC, 'spec/helper.mjs': 'export const want = 2;\n' } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const red = fx.gate('red', { node: 'r', command: 'unit' });
+  if (!accepted) {
+    refused(red, 'red_input_not_in_candidate');
+    assert.match(red.out.reasons[0], tag === 'IGN' ? /spec\/helper\.mjs/ : /spec\/red\.test\.mjs/);
+    return;
+  }
+  ok(red, 'RED');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', passReview('rx1', candidate(fx, stateOf(fx)))));
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+});

@@ -186,6 +186,11 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
     if ((() => { try { lstatSync(join(root, p)); return true; } catch { return false; } })()) overlay.set(p, p); // lstat: a dangling symlink is present (consistent with redChanges)
     else if (inBase(root, commit, p)) absent.push(p); // deleted by the candidate: deleted in the export too (applied, and bound)
   }
+  // every copied input is part of the Git-defined candidate: on the base, or in the change set candidate-id hashes (tracked diff
+  // plus untracked non-ignored). A file only on disk (ignored) is absent from a fresh clone: RED never rests on it
+  const outside = [...overlay.values()].filter(f => !changed.has(f) && !inBase(root, commit, f));
+  if (outside.length) return no('red_input_not_in_candidate', [`${outside.join(', ')} exists only in the work tree (ignored or not part of the candidate): `
+    + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
     return no('red_overlay_implementation', [`${path} is overlaid (${from}) but a dependent of ${node} writes it: the overlay may not carry candidate implementation`]);
   return { ok: true, overlay: [...overlay.entries()].map(([path, from]) => ({ path, from })).sort((a, b) => (a.path < b.path ? -1 : 1)), absent: absent.sort() };
