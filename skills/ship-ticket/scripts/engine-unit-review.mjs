@@ -241,6 +241,13 @@ function confirmation(E, input, u, rv, v, bind) {
       + `${rv.awaiting ? `, awaiting ${rv.awaiting}` : ''}${rv.terminal ? ', terminal' : ''})`]);
   }
   if (!v.ok) return { judgment_point: false, ...v };
+  // Cycle integrity (not a count): the confirmation needs its cycle's held confirmation slot. reconcileReviews releases it
+  // when the cycle ended or its evidence went stale since the FAIL, and restored bytes do not reopen it: the unit needs a
+  // new review. (Before D11 the run-wide allowance refused this case only incidentally, when it happened to be full.)
+  if (!ceilingHolds(S).some(h => h.unit === u && h.review_execution === rx && h.slots.includes('confirmation'))) {
+    return no('stale_evidence', [`unit ${u}'s repair cycle ${rx} was released (its evidence went stale or the cycle ended since the FAIL): `
+      + 'a confirmation cannot close it; review the unit again']);
+  }
   spendCeiling(S, u, 'unit_confirmation', { cause: 'repair', review_execution: rx }, { slot: 'confirmation' });
   const record = { ...v.record, ...bind, seq: S.seq };
   R.chain.push(record);

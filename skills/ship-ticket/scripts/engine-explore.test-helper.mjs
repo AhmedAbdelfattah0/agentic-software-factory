@@ -400,6 +400,8 @@ export function twoUnitRoots(mode) {
     [{ kind: 'ufail', unit: A }, { kind: 'edit', path: 'docs/in-b.txt' }], // A holds slots; unrelated B is stale (its re-check is next)
     [{ kind: 'upass', unit: A }, { kind: 'upass', unit: B }], // both units reviewed: the final review is next
     [{ kind: 'edit', path: 'docs/in.txt' }, { kind: 'drive' }, { kind: 'revert', path: 'docs/in.txt' }, { kind: 'drive' }], // two invalidations of A
-    ...(mode === 'fail' || mode === 'infra' ? [[{ kind: 'mark', node: 'i' }, { kind: 'drive' }]] : []), // the integration node's one retry
+    ...(mode === 'fail' || mode === 'infra' ? [[{ kind: 'mark', node: 'i' }, { kind: 'drive' }]] : []), // the integration node's retry (an identical second one is no_progress)
+    // D11: with no count refusing unit cycles, more states compete for the budget; this prefix (expanded last) keeps ship-ready reachable.
+    [{ kind: 'upass', unit: A }, { kind: 'upass', unit: B }, { kind: 'final' }], // the final review accepted: ship-ready is next
   ];
 }

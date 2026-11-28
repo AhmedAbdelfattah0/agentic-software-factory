@@ -206,13 +206,15 @@ test('P5/P12: a local-proof command that moves the base commit (an empty commit,
   assert.deepEqual(S.local_proof.dropped, ['units_unverified']);
 });
 
-test('P8 (Codex trace, D11): a cycle whose hold was released while stale, then restored, still confirms: the record is telemetry, so another unit taking the freed slot strands nothing', { skip: WIN_SKIP }, async (t) => {
+test('P6/P8 (Codex trace, D11): a cycle whose hold was released while stale, then restored, cannot be confirmed (cycle integrity, not a count)', { skip: WIN_SKIP }, async (t) => {
   // Ceiling 3. uA's FAIL spends 1 and holds 2; its repair's re-check spends a held slot (used 2, the
   // confirmation slot still held). Editing uA's input makes the cycle stale and the next command that
   // reconciles (here a refused `gate ship-ready`, which spends nothing) releases the hold. Reverting
   // the input makes uA verified on the same evidence again, awaiting its confirmation, with no hold.
   // An unrelated uB re-check takes the freed slot (used 3). uA's confirmation then reaches
-  // spendCeiling() with no hold at used 3: D11 records it (used 4) instead of refusing it.
+  // spendCeiling() with no hold. Before D11 the full allowance refused it (parent_ceiling) only incidentally; now the
+  // released hold itself refuses it (stale_evidence), whatever the count: the oracle's P6 forbids confirming a cycle
+  // whose input was edited since the FAIL.
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 3 });
   await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' }]);
   assert.deepEqual([d.raw().unit_ceiling.used, d.raw().unit_ceiling.holds.map(h => h.slots)], [2, [['confirmation']]]);
@@ -223,9 +225,9 @@ test('P8 (Codex trace, D11): a cycle whose hold was released while stale, then r
   await steps(d, [{ kind: 'edit', path: 'docs/in-b.txt' }, { kind: 'drive' }]);
   assert.equal(d.raw().unit_ceiling.used, 3, 'the uB re-check took the freed slot');
   const [conf] = await steps(d, [{ kind: 'uconf', unit: 'uA' }]);
-  assert.equal(conf.status, 0, conf.stdout);
-  assert.equal(conf.out.code, 'unit_review_accepted');
-  assert.equal(d.raw().unit_ceiling.used, 4, 'recorded past the configured 3');
+  assert.equal(conf.status, 2, conf.stdout);
+  assert.equal(conf.out.code, 'stale_evidence');
+  assert.equal(d.raw().unit_ceiling.used, 3, 'nothing recorded for a refused confirmation');
 });
 
 test('P12 (seeded seed 20): ship-ready is refused while a done node\'s declared input drifted (status reports post_freeze_drift)', { skip: WIN_SKIP }, async (t) => {
