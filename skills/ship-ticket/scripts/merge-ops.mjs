@@ -11,7 +11,7 @@
  * in its own group -> pid/pgid/leader_start/deadline committed at intent -> release byte -> acted). Every `gh` call runs in a
  * DETACHED child (`merge-ops.mjs run|probe --input <file>`), never under the journal lock. This module adds only:
  *   mergeStep    the owner_publish step: scope (AC1), publication of the exact head (PR-6a), then ONE launch op
- *                `<repo>:<ticket>:merge:h<head sha>.a<k>` (k counts earlier attempts of that head that provably did not act)
+ *                `<repo>:<ticket>:merge:h<head sha>.a1` per head. A hold re-runs that SAME op (owner D11, PR-6a's rearm)
  *   runMerge     the child: re-reads EVERY condition at act time (nothing cached from the tick but the pointers), and only
  *                when all hold runs the ONE merge command (mergeArgv): explicit PR, repo, method and the exact evaluated head
  *                (`--match-head-commit`). No queue/auto flag, no admin bypass, no force: those flags never appear here.
@@ -42,8 +42,19 @@
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
  *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
  *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe.
- * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held (re-evaluated
- * next tick, at most PENDING_LIMIT attempts per head, then prevented).
+ * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held: a WAIT, never
+ * counted or Blocked by count or duration (owner D11). The child's held result (no act marker) RE-ARMS the same op
+ * (supervisor-journal rearm: one record per wait, `wait: { kind, cause, reason, count, since, last_at, keys }`, count/since/
+ * last_at passive telemetry) and the next tick re-runs it with a fresh input. CI pending, an unreadable read, GitHub
+ * unavailable or rate-limited, a moved engine state: all re-checked every tick (nothing local can see them end). Only a
+ * journal-local cause (migration order) parks `no_progress` when it repeats with the engine seq and the merged set unchanged.
+ * Only a genuine launch failure (no result and no marker, never released, never spawned, a child error) counts, and only
+ * CONSECUTIVELY: publish-ops publishLaunchFailed, 4 in a row record `nothing_ran` and Block the ticket alone.
+ *
+ * UNQUALIFIED: Automatic Merge is off by default and has had no real run (fake gh and real local git only). On a repository
+ * whose branch-rules endpoint is refused (HTTP 403 on a private plan without rulesets support), requiredChecks and the deploy
+ * coupling read are unreadable, so every Automatic Merge there HOLDS (a wait, re-checked every tick, never merged); treating
+ * that refusal as "no rules" is an owner decision, not made here.
  *
  * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
  * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;
@@ -52,7 +63,7 @@
  *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
  *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -64,6 +75,7 @@ import { opId, MAX_PROBES } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
+import { publishLaunchFailed } from './publish-ops.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -78,8 +90,6 @@ export const ORIGIN = 'https://api.github.com';
 export const MERGE_BOUND_MS = 30 * 60 * 1000;
 export const GH_READ_TIMEOUT_MS = 60 * 1000;
 export const MERGE_CALL_TIMEOUT_MS = 120 * 1000;
-/** Held (pending) attempts per head before the ticket is prevented (CI still running, a read failed, base deps unmerged). */
-export const PENDING_LIMIT = 60;
 /** Engine risk labels (harness.mjs RISK_EVIDENCE keys) that imply an AC1 sensitive class. Exact table; any other label maps to none. */
 export const RISK_LABEL_CLASSES = Object.freeze({ payments: 'payments', migration: 'migrations', schema: 'migrations', tenancy: 'rls' });
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -335,6 +345,7 @@ export function worktreeFailures(git, worktree, head, exclusions) {
 
 /** Capture the CI snapshot files of `head` (the commands ci-snapshot.mjs documents) into `dir` and read it. */
 export function captureCi(gh, repo, head, dir) {
+  rmSync(dir, { recursive: true, force: true }); // a re-run of the same op (a wait) reads only THIS capture, never a stale page
   const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
   const cr = ghJson(gh, `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`, { pages: true });
   if (!cr.ok) return { ok: false, reason: `check-runs ${cr.reason}` };
@@ -512,11 +523,36 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (!cov.ok) return write({ merge: 'needs-owner-authority', reasons: cov.reasons }); // parked; the run's strategy is unchanged
   if (!pub.ok) return { parked: 'publication_not_recorded', reason: pub.reason }; // merge is never armed without PR-6a's push + PR for the head
   const attempts = ops.filter((o) => o.op === MERGE_OP && o.gen.startsWith(`h${pub.head_sha}.a`));
-  const last = attempts.at(-1)?.result;
+  const cur = attempts.at(-1);
+  const last = cur?.state === 'recorded' ? cur.result : null;
   if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
-  if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: attempts.at(-1).op_id, failures: last.failures ?? [] });
-  if (attempts.length >= PENDING_LIMIT) return write({ merge: 'prevented', reason: `held ${PENDING_LIMIT} times`, op_id: attempts.at(-1).op_id, failures: last?.failures ?? [] });
+  if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
+  if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
+  const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
+  if (isWaiting(cur)) {
+    // the existing no-progress rule, for a journal-local cause only: the same cause on the last two runs with the engine seq and
+    // the merged set unchanged -> PARKED no_progress (no child, no write) until either moves. Provider causes are never parked.
+    const k = waitKey(cur.wait?.cause, S, J);
+    if (k !== null && cur.wait?.keys?.[0] === k && cur.wait?.keys?.[1] === k) return { parked: 'no_progress', cause: cur.wait.cause, ...telemetry };
+    // the SAME op again: its input is rewritten with the current pointers (state digest, merged set) before the re-run
+    writeFileSync(cur.files.input, JSON.stringify(childInput(ctx, J, t, S, pub, 'automatic')), { mode: 0o600 });
+    return { merging: await launchChild(MERGE_OP, cur.gen, 'automatic'), ...telemetry };
+  }
+  // the first run of this head (or a legacy recorded non-terminal attempt): a new op
   return { merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') };
+}
+
+/** A merge op re-armed by a hold or a proven-no-effect launch failure: at intent, no pid (re-run under the SAME id, D11). */
+export const isWaiting = (o) => Boolean(o && o.op === MERGE_OP && o.state === 'intent' && !o.pid && (o.wait || o.failures));
+/** Pending causes the journal or the engine state alone decide (so a repeat with both unchanged is no progress). */
+const LOCAL_CAUSES = new Set(['migration_order_pending']);
+/** Children errors that are launch failures (counted consecutively), not waits. */
+const LAUNCH_FAILURES = new Set(['merge_child_error', 'merge_input_invalid']);
+/** The no-progress key of a wait: null unless every cause is journal-local; else cause | engine seq | merged set. */
+function waitKey(cause, S, J) {
+  if (typeof cause !== 'string' || !cause || !cause.split(',').every((c) => LOCAL_CAUSES.has(c))) return null;
+  const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k).sort();
+  return `${cause}|${seqOf(S)}|${merged.join(',')}`;
 }
 
 /** The child's input: pointers and the journal-derived facts; every condition is re-read by the child itself. */
@@ -542,8 +578,11 @@ function childInput(ctx, J, t, S, pub, mode) {
  */
 export async function settleMerge(J, ctx, o) {
   const { deps } = ctx;
-  if (o.state === 'intent' && !o.pid) return ctx.act(J, ctx, o); // never released: nothing ran
-  if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
+  if (o.state === 'intent' && !o.pid) {
+    if (o.op !== MERGE_OP) return ctx.act(J, ctx, o); // a read-only child never released: nothing ran, act now
+    // a merge op: a waiting one is re-run by mergeStep (fresh owner_publish, fresh input); a never-released one is a launch failure
+    return isWaiting(o) ? o : publishLaunchFailed(J, o, 'never_released');
+  }
   if (o.state === 'ambiguous' && o.result_why === 'unconfirmed') return probeStep(J, ctx, o);
   const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
   if (id === 'verified') return o; // still running; the sweep enforces its bound
@@ -556,9 +595,25 @@ export async function settleMerge(J, ctx, o) {
   const res = readJson(o.files.out);
   const acting = existsSync(markerOf(o.files.input));
   if (o.op !== MERGE_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : { outcome: 'nothing_ran', acted: false } }); // read-only children
+  if (!acting && o.state !== 'ambiguous') {
+    // provably never invoked the merge (no marker): a child that left no result, or failed, is a launch failure of the SAME op
+    // (consecutive count); a hold is a WAIT: the same op is re-armed, one record per wait (D11), never counted
+    const held = res?.schema === RESULT_SCHEMA && res.acted === false && res.outcome === 'held' ? res : null;
+    const fail = !res || res.schema !== RESULT_SCHEMA ? 'no_result' : held && held.failures.find((f) => LAUNCH_FAILURES.has(f?.code))?.code;
+    if (fail) return publishLaunchFailed(J, o, fail, held ? (held.failures[0]?.detail ?? null) : null);
+    if (held) {
+      const t = ctx.ticket(o.ticket);
+      const prev = o.wait ?? null, now = new Date().toISOString();
+      const cause = held.failures.map((f) => f?.code).filter((c) => typeof c === 'string').join(',');
+      const reason = held.failures.slice(0, 3).map((f) => `${f?.code}: ${typeof f?.detail === 'string' ? f.detail : JSON.stringify(f?.detail ?? null)}`).join('; ').slice(0, 500);
+      let key = null;
+      try { key = t ? waitKey(cause, deps.readState(t), J) : null; } catch { /* unreadable: never parks */ }
+      return J.rearm(o.op_id, { failures: 0, wait: { kind: 'held', cause, reason, count: (prev?.count ?? 0) + 1, since: prev?.since ?? now, last_at: now,
+        keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
+    }
+  }
   const final = res?.schema === RESULT_SCHEMA && ((res.acted === false && !acting) || (res.acted === true && ['merged', 'head_moved'].includes(res.outcome)));
   if (final) return J.move(o.op_id, 'recorded', { result: res.outcome === 'head_moved' ? { ...res, outcome: 'prevented' } : res });
-  if (!res && !acting) return J.move(o.op_id, 'recorded', { result: { acted: false, outcome: 'held', failures: [pending('merge_child_no_result')] } }); // never invoked the merge
   // the merge command may have been invoked and its outcome is not confirmed: ambiguous, never replayed
   if (o.state !== 'ambiguous') o = await J.move(o.op_id, 'ambiguous', { why: 'merge invoked, outcome unconfirmed', result_why: 'unconfirmed', child: res ?? null });
   else o = await J.update(o.op_id, { result_why: 'unconfirmed', child: res ?? null });

@@ -6,7 +6,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -16,7 +17,7 @@ import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrat
   runMerge, runProbe, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
 import { tick } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
-import { makeWorld, worldDeps, opts, journal, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, journal, journalFile, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
 import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X } from './merge-ops.test-helper.mjs';
@@ -372,6 +373,111 @@ test('supervisor: the merge child dies after its marker -> ambiguous, bounded pr
   assert.deepEqual(perTicketMerges(dir), { T1: 1, T2: 1 }, 'the ambiguous merge was attempted once and never replayed');
 });
 
+// ------------------------------------------------------------------------------------------------- D11: a wait keeps its op
+
+/**
+ * An in-process launcher (deps.startLauncher) for long wait runs: it "runs" the merge child by writing the result `decide(input)`
+ * chooses (null = a child that left no result) and its envelope, with no process. Everything else (supervisor, journal,
+ * publishStep -> mergeStep, settleMerge) is the real code. The same seam as publish-ops.test.mjs fakeLauncher.
+ */
+function fakeMergeLauncher(decide) {
+  return ({ spec, files }) => {
+    const ee = new EventEmitter();
+    ee.pid = 999992; // no such process
+    ee.unref = () => {};
+    ee.stdin = { on: () => {}, end: (_b, cb) => {
+      const input = JSON.parse(readFileSync(spec.args[spec.args.indexOf('--input') + 1], 'utf8'));
+      const r = decide(input);
+      writeFileSync(files.outFile, r ? JSON.stringify({ schema: 'ship-ticket-merge-result-v1', ...r }) + '\n' : '');
+      writeFileSync(files.envelopeFile, JSON.stringify({ exit_code: r ? 0 : null, signal: r ? null : 'SIGKILL' }));
+      cb();
+    } };
+    return ee;
+  };
+}
+const HELD = { acted: false, outcome: 'held', failures: [{ code: 'ci_runs_in_progress', kind: 'pending', detail: 'ci' }] };
+const fakeDeps = (decide) => ({ startLauncher: fakeMergeLauncher(decide), isAlive: () => false });
+const mergeOpsOf = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge');
+const fileCount = (d) => readdirSync(d).length;
+
+test('D11: 150 consecutive CI-pending holds keep ONE merge op: constant run-dir files and journal size (hold 20 vs 150); never prevented; fresh input per run', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const seen = [];
+  const over = fakeDeps((input) => { seen.push(input.state_sha256); return HELD; });
+  const count = () => mergeOpsOf(dir)[0]?.wait?.count ?? 0;
+  for (let i = 0; i < 400 && count() < 20; i++) await tick(opts(dir), deps(dir, over));
+  assert.equal(count(), 20, `20 holds recorded on the one op (${mergeOpsOf(dir).length} merge ops)`);
+  const size20 = statSync(journalFile(dir)).size, files20 = fileCount(join(dir, 'runs', 'T1'));
+  // the engine state moves (same view): the next run's input carries the fresh digest, never the stale one of the intent
+  const S = JSON.parse(readFileSync(join(dir, 'state', 'T1.json'), 'utf8'));
+  writeFileSync(join(dir, 'state', 'T1.json'), JSON.stringify(S, null, 1));
+  for (let i = 0; i < 400 && count() < 150; i++) await tick(opts(dir), deps(dir, over));
+  assert.equal(mergeOpsOf(dir).length, 1, 'one merge op for all 150 holds');
+  assert.equal(count(), 150);
+  assert.equal(journal(dir).ship_ready.T1, undefined, 'a hold is never a prevented (or any terminal) record');
+  assert.deepEqual(journal(dir).blocked, {});
+  assert.equal(fileCount(join(dir, 'runs', 'T1')), files20, 'no run-dir file per hold');
+  const grew = statSync(journalFile(dir)).size - size20;
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes from hold 20 to hold 150 (only the count digits may grow)`);
+  const sha = createHash('sha256').update(readFileSync(join(dir, 'state', 'T1.json'))).digest('hex');
+  assert.equal(seen.at(-1), sha, 'the re-run input is rewritten with the current engine-state digest');
+  // CI goes green: the SAME op acts and merges
+  const done = fakeDeps(() => ({ acted: true, outcome: 'merged', merge_commit_sha: MERGED, failures: [] }));
+  for (let i = 0; i < 4 && !journal(dir).ship_ready.T1; i++) await tick(opts(dir), deps(dir, done));
+  assert.equal(journal(dir).ship_ready.T1?.merge, 'merged');
+  assert.equal(mergeOpsOf(dir).length, 1);
+});
+
+test('D11 unit: the merge wait has no count or duration branch: 1,000,000 holds since 400 days ago still re-run the SAME op; never prevented', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const over = fakeDeps(() => HELD);
+  for (let i = 0; i < 10 && !mergeOpsOf(dir)[0]?.wait; i++) await tick(opts(dir), deps(dir, over));
+  const J = journal(dir), o = J.ops[mergeOpsOf(dir)[0].op_id];
+  assert.ok(o.wait, 'the hold is recorded on the op as a wait');
+  const since = new Date(Date.now() - 400 * 86400000).toISOString();
+  Object.assign(o.wait, { count: 1000000, since });
+  writeFileSync(journalFile(dir), JSON.stringify(J));
+  const r = await tick(opts(dir), deps(dir, over));
+  assert.deepEqual(r.out.blocked, {});
+  assert.equal(r.out.tickets.T1.merging?.op_id, o.op_id, 'the next tick re-runs the same op');
+  assert.deepEqual([r.out.tickets.T1.waits.count, r.out.tickets.T1.waits.since], [1000001, since], 'the injected run settled as one more hold: passive telemetry');
+  await tick(opts(dir), deps(dir, over));
+  const after = journal(dir).ops[o.op_id];
+  assert.deepEqual([after.wait.count, after.wait.since, mergeOpsOf(dir).length], [1000002, since, 1]);
+  assert.equal(journal(dir).ship_ready.T1, undefined);
+  assert.ok(!/PENDING_LIMIT/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')), 'no pending-attempt limit exists');
+});
+
+test('D11: only CONSECUTIVE launch failures count, in the one record: 3 no-result children between holds never Block; 4 in a row Block retries_exhausted', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  let n = 0;
+  const pattern = (input) => { n += 1; return n % 4 === 0 ? null : HELD; }; // every 4th run leaves no result (and no marker)
+  for (let i = 0; i < 60; i++) await tick(opts(dir), deps(dir, fakeDeps(pattern)));
+  assert.equal(mergeOpsOf(dir).length, 1);
+  assert.deepEqual(journal(dir).blocked, {}, 'scattered launch failures never accumulate');
+  for (let i = 0; i < 8 && !journal(dir).blocked.T1; i++) await tick(opts(dir), deps(dir, fakeDeps(() => null)));
+  const J = journal(dir), m = mergeOpsOf(dir);
+  assert.equal(J.blocked.T1?.code, 'retries_exhausted');
+  assert.equal(m.length, 1, 'the same op, recorded nothing_ran with its Block');
+  assert.deepEqual([m[0].state, m[0].result.outcome, m[0].failures], ['recorded', 'nothing_ran', 4]);
+  assert.equal(J.blocked.T1.op_id, m[0].op_id);
+});
+
+test('D11: a migration-order hold (journal-local cause) parks no_progress when nothing changed; another ticket merging wakes it', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  let runs = 0;
+  const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
+  const over = fakeDeps(() => { runs += 1; return MIG; });
+  for (let i = 0; i < 8; i++) await tick(opts(dir), deps(dir, over));
+  assert.ok(runs <= 3, `the same journal-local cause twice with nothing changed parks (${runs} runs)`);
+  const r = await tick(opts(dir), deps(dir, over));
+  assert.equal(r.out.tickets.T1.parked, 'no_progress');
+  const J = journal(dir); J.ship_ready.T0 = { merge: 'merged' }; writeFileSync(journalFile(dir), JSON.stringify(J));
+  const before = runs;
+  await tick(opts(dir), deps(dir, over));
+  assert.equal(runs, before + 1, 'a merge recorded in the journal ends the park');
+});
+
 test('supervisor: a mid-run change of the merge scope is refused as a plan change', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1', published: false }]);
   await runWith(dir, 1);
@@ -414,9 +520,16 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
   const seed = (J, n, over) => { const id = opId('r', n.toUpperCase(), 'merge', `h${HEAD}.a1`); J.doc.ops[id] = { op_id: id, ticket: n.toUpperCase(), kind: 'launch', op: 'merge', gen: `h${HEAD}.a1`, files: files(n), pid: 999999, pgid: 999999, leader_start: 'x', state: 'acted', probes: 0, ...over }; return id; };
   writeFileSync(files('t5').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
   await withJournal(paths, WAVE_ID, async (J) => {
-    // 1. killed between the pid record and the release byte: unreleased, no marker, no result -> nothing ran (held)
+    // 1. killed between the pid record and the release byte: unreleased, no marker, no result -> nothing ran: a launch failure
+    //    of the SAME op (D11: re-armed at intent with no pid, the consecutive failure count in its one record)
     const a = seed(J, 't1', { state: 'intent' });
-    assert.deepEqual([(await settleMerge(J, ctx, J.op(a))).state, J.op(a).result.outcome], ['recorded', 'held']);
+    const ra = await settleMerge(J, ctx, J.op(a));
+    assert.deepEqual([ra.state, ra.pid, ra.failures, ra.result], ['intent', undefined, 1, undefined]);
+    assert.equal(await settleMerge(J, ctx, J.op(a)), J.op(a), 'a re-armed op is left for mergeStep (never re-acted inside settle)');
+    // 1b. a hold (did not act, no marker) re-arms the SAME op with its wait record; the failure count resets
+    const h = seed(J, 't7'); res('t7', { acted: false, outcome: 'held', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'x' }] });
+    const rh = await settleMerge(J, ctx, J.op(h));
+    assert.deepEqual([rh.state, rh.pid, rh.failures, rh.wait.kind, rh.wait.cause, rh.wait.count], ['intent', undefined, 0, 'held', 'ci_not_green', 1]);
     // 2. a child result that did not act, and no marker -> recorded as it says
     const b = seed(J, 't2'); res('t2', { acted: false, outcome: 'prevented', failures: [{ code: 'ci_failed', kind: 'hard' }] });
     assert.equal((await settleMerge(J, ctx, J.op(b))).result.outcome, 'prevented');
