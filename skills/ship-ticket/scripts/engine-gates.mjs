@@ -103,7 +103,7 @@ async function redGate(E, input, candidate) {
   // environment, plus the approved test-input overlay; never on the candidate tree, never with the checkout's dependencies.
   let tree = null;
   if (successionOn(E.S)) {
-    const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir) => baseTreeDeps(E, dir));
+    const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir, envPin) => baseTreeDeps(E, dir, envPin));
     if (!prep.ok) return prep;
     tree = prep.tree;
   }
@@ -111,10 +111,10 @@ async function redGate(E, input, candidate) {
   try {
     v = await gateRed({ state: E.S, node: node.id, command: { cmd: runner.cmd, args: runner.args ?? [] }, format: runner.format,
       specs: pin.specs, baselineCandidate: candidate, timeoutMs: clampTimeout(E.S.config.timeoutMs), resources: [...node.resources], ...(slot ? { slot } : {}),
-      ...(tree ? { parser: parserOf(E.S) } : {}) }, tree ? baseTreeDeps(E, tree.dir) : runnerDeps(E));
-  } finally { if (tree) removeRedTree(tree.dir); }
+      ...(tree ? { parser: parserOf(E.S) } : {}) }, tree ? baseTreeDeps(E, tree.dir, tree.pin) : runnerDeps(E));
+  } finally { if (tree) removeRedTree(tree.top); }
   E.S = v.state; // gateRed re-verified the binding (deps.verifyBinding) before committing any evidence
-  if (tree) forgetRedTree(E.S, tree.dir); // PR-4b: removed above; a failed removal stays recorded and the next entry retries it
+  if (tree) forgetRedTree(E.S, tree.top); // PR-4b: removed above; a failed removal stays recorded and the next entry retries it
   // PR-4b: the evidence names the parser that read it and the base tree it ran in (succession runs only)
   const where = tree ? { parser: parserOf(E.S), base_tree: { commit: tree.commit, dir: tree.dir, verified: tree.verified, overlay: tree.overlay, environment: tree.environment } } : {};
   if (v.ok && slot) { Object.assign(E.S.gates.red_addendum[slot.key], { command: runner.name, base_commit: baseCommit, ...where }); recordRenewal(E.S, 'red_addendum', slot.key, v.evidence.attempt_id); }
@@ -125,11 +125,12 @@ async function redGate(E, input, candidate) {
 
 /**
  * PR-4b: gateRed deps that run inside the base tree `dir` (cwd; the RED command and each setup step) with the scrubbed
- * environment (engine-succession.mjs redRunEnv: no GIT_*, NODE_PATH, NODE_OPTIONS, npm_config_* pointing at the candidate), and
+ * environment (engine-succession.mjs redRunEnv: no GIT_*, NODE_PATH, NODE_OPTIONS, npm_config_*; PATH without candidate or
+ * node_modules/.bin entries; HOME/XDG/TMPDIR pinned inside the export root), and
  * read spec digests there.
  */
-function baseTreeDeps(E, dir) {
-  const { ctx } = E, platform = ctx.platform ?? process.platform, env = redRunEnv(ctx.env ?? process.env);
+function baseTreeDeps(E, dir, envPin) {
+  const { ctx } = E, platform = ctx.platform ?? process.platform, env = redRunEnv(ctx.env ?? process.env, envPin);
   return io.gateRedDeps({ repoRoot: dir, dir: E.P.attempts, platform, env, alive: E.alive, spawnFn: ctx.spawn, ...(ctx.killGraceMs ? { killGraceMs: ctx.killGraceMs } : {}),
     commit: async (snap) => { E.S = snap; await E.commit(); }, toSpec: (cmd, args) => spawnSpec(cmd, args, platform, env),
     verifyBinding: () => E.verifyBinding(), deadlineClock: ctx.deadlineClock });

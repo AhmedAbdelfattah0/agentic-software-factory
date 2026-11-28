@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirSync, realpathSync, mkdtempSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -258,7 +258,8 @@ test('P4-7b a spec importing a file the implementation adds: Blocked without red
     else {
       ok(r, 'RED with the designed baseline harness');
       assert.deepEqual(stateOf(fx).gates.red.r.base_tree.overlay.map(x => [x.path, x.from]),
-        [['spec/red.test.mjs', 'spec/red.test.mjs'], ['src/new-client.mjs', 'spec/harness/new-client.baseline.mjs']]);
+        [['spec/harness/new-client.baseline.mjs', 'spec/harness/new-client.baseline.mjs'], ['spec/red.test.mjs', 'spec/red.test.mjs'], ['src/new-client.mjs', 'spec/harness/new-client.baseline.mjs']],
+        'every changed file of the RED node\'s own writes is overlaid (round 2), plus the designed harness at the client path');
     }
   }
 });
@@ -728,3 +729,97 @@ test('R1-6 (m1) the generation-authorized review binds the generation\'s candida
   refused(succeed(fx, { kind: 'correction', reason: 'out of scope', paths: ['other/x.txt'] }), 'succession_out_of_scope');
 });
 const realpathTmp = () => realpathSync(tmpdir());
+
+// ------------------------------------------------------------------ review round 2 regressions (REVIEW-PR4b-OPUS-R1-CONFIRM MAJOR-1R, m9-m11, m14; Codex PATH)
+
+const baseResident = (t, base, spec) => run(t, { base: { 'src/impl.mjs': IMPL_V1, ...base },
+  nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }],
+  behaviour: { r: { write: { 'spec/red.test.mjs': spec } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+const vacuousStaysOut = (fx, path) => {
+  const g = succeed(fx, { kind: 'correction', reason: 'test input fix', paths: [path] });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, ['r'], 'a change of the RED node\'s own test input invalidates its RED');
+  ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
+  refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
+  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'spec_not_failing');
+};
+
+test('R2-1 (MAJOR-1R, PROBE-D) a base-resident helper in the RED node\'s writes, never overlaid, corrected after the freeze: RED invalidated', { skip: SKIP }, (t) => {
+  const { fx } = baseResident(t, { 'spec/helpers/h.mjs': 'export const expected = () => 2;\n' }, HSPEC);
+  const S0 = shipped(fx);
+  assert.deepEqual(S0.gates.red.r.base_tree.overlay.map(x => x.path), ['spec/red.test.mjs'], 'the helper ran in its base version (not overlaid)');
+  writeFileSync(join(fx.repo, 'spec', 'helpers', 'h.mjs'), 'export const expected = (v) => v;\n');
+  vacuousStaysOut(fx, 'spec/helpers/h.mjs');
+});
+
+test('R2-2 (MAJOR-1R, PROBE-E) a base-resident fixture read with readFileSync (not imported), corrected after the freeze: RED invalidated', { skip: SKIP }, (t) => {
+  const FSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\nimport { value } from '../src/impl.mjs';\n"
+    + "test('fails on assertion', () => { const fx = JSON.parse(readFileSync(new URL('./fixtures/x.json', import.meta.url), 'utf8')); assert.equal(value(), fx.want ?? value()); });\n";
+  const { fx } = baseResident(t, { 'spec/fixtures/x.json': '{"want":2}\n' }, FSPEC);
+  shipped(fx);
+  writeFileSync(join(fx.repo, 'spec', 'fixtures', 'x.json'), '{}\n');
+  vacuousStaysOut(fx, 'spec/fixtures/x.json');
+});
+
+test('R2-3 (m10, PROBE-B) RED left without base_commit (a kill between gateRed\'s commit and the post-assign) is invalidated by a base generation and renews', { skip: SKIP }, (t) => {
+  const { fx, o } = run(t);
+  shipped(fx);
+  const f = durableFile(fx), S = JSON.parse(readFileSync(f, 'utf8'));
+  delete S.gates.red.r.base_commit; writeFileSync(f, JSON.stringify(S));
+  baseMoves(fx, o, { 'upstream/f1.txt': 'x\n' });
+  const g = succeed(fx, { kind: 'base', reason: 'rebase' });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, ['r']);
+  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED renews (no dispatched_before_red dead end)');
+});
+
+test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used by a bare setup command; HOME and TMPDIR are pinned inside the export root', { skip: SKIP }, (t) => {
+  const out = join(realpathSync(tmpdir()), `pr4b-r24-${process.pid}-${Date.now()}.json`);
+  t.after(() => { try { spawnSync('rm', ['-f', out]); } catch { /* none */ } });
+  const { fx } = run(t, { config: { ...PIN, succession: { version: 1 }, redEnvironment: { setup: [{ cmd: 'pr4b-tool', args: [] }] } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const bin = join(fx.repo, 'node_modules', '.bin'), sys = join(fx.root, 'sysbin'), mark = join(fx.root, 'candidate-tool-ran');
+  mkdirSync(bin, { recursive: true }); mkdirSync(sys, { recursive: true });
+  writeFileSync(join(bin, 'pr4b-tool'), `#!/bin/sh\necho candidate > ${mark}\n`); chmodSync(join(bin, 'pr4b-tool'), 0o755);
+  writeFileSync(join(sys, 'pr4b-tool'), `#!/bin/sh\nprintf '{"home":"%s","tmp":"%s","path":"%s"}' "$HOME" "$TMPDIR" "$PATH" > ${out}\n`); chmodSync(join(sys, 'pr4b-tool'), 0o755);
+  const inp = join(fx.root, 'red-in.json'); writeFileSync(inp, JSON.stringify({ node: 'r', command: 'unit' }));
+  const env = { ...fx.env, PATH: `${bin}:${sys}:${process.env.PATH}` };
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./run-engine.mjs', import.meta.url)), 'gate', 'red', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--input', inp], { encoding: 'utf8', env, timeout: 60000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(existsSync(mark), false, 'the candidate binary never ran');
+  const seen = JSON.parse(readFileSync(out, 'utf8'));
+  assert.ok(!seen.path.split(':').includes(bin), 'the candidate bin dir is not on the child PATH');
+  assert.match(seen.home, /ship-ticket-red-base-[0-9a-f-]+\/home$/);
+  assert.match(seen.tmp, /ship-ticket-red-base-[0-9a-f-]+\/tmp$/);
+  assert.ok(!existsSync(dirname(seen.home)), 'the whole export root is removed after RED');
+});
+
+test('R2-5 (m11, m14) the raw-blob export fails closed on case-fold collisions, a symlink ancestor and .GIT; it verifies the exec bit', async (t) => {
+  const { exportBaseTree } = await import('./engine-succession.mjs');
+  const T = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-exp-')));
+  t.after(() => spawnSync('rm', ['-rf', T]));
+  let n = 0;
+  const tree = (ents) => {
+    const repo = join(T, `r${++n}`); mkdirSync(repo); spawnSync('git', ['init', '-q'], { cwd: repo });
+    const blob = (s) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: s }).stdout.toString().trim();
+    const mk = (es) => { const top = [], subs = new Map();
+      for (const e of es) { const i = e.name.indexOf('/'); if (i < 0) top.push(e); else { const d = e.name.slice(0, i); if (!subs.has(d)) subs.set(d, []); subs.get(d).push({ ...e, name: e.name.slice(i + 1) }); } }
+      const lines = top.map(e => `${e.mode} blob ${blob(e.body)}\t${e.name}`);
+      for (const [d, x] of subs) lines.push(`040000 tree ${mk(x)}\t${d}`);
+      return spawnSync('git', ['mktree'], { cwd: repo, input: lines.join('\n') + '\n', encoding: 'utf8' }).stdout.trim(); };
+    const commit = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', 'commit-tree', mk(ents), '-m', 'x'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+    const dir = join(T, `out${n}`); mkdirSync(dir);
+    return () => exportBaseTree(repo, commit, dir);
+  };
+  const sink = join(T, 'sink'); mkdirSync(sink);
+  const refuses = (ents, re) => assert.throws(tree(ents), (e) => e.code === 'red_base_unsupported' && re.test(e.message), JSON.stringify(ents.map(e => e.name)));
+  refuses([{ mode: '120000', name: 'A', body: sink }, { mode: '100644', name: 'a/x.txt', body: 'escaped\n' }], /symlink|case folding/);
+  assert.deepEqual(readdirSync(sink), [], 'nothing was written through the symlink');
+  refuses([{ mode: '100644', name: '.GIT/config', body: '[core]\n' }], /refused tree path/);
+  refuses([{ mode: '100644', name: 'README', body: 'u\n' }, { mode: '100644', name: 'readme', body: 'l\n' }], /case folding/);
+  refuses([{ mode: '100644', name: 'A', body: 'f\n' }, { mode: '100644', name: 'a/x.txt', body: 'x\n' }], /case folding/);
+  const okTree = tree([{ mode: '100755', name: 'tools/run.sh', body: '#!/bin/sh\n' }, { mode: '100644', name: 'docs/in.txt', body: 'p\n' }]);
+  assert.equal(okTree(), 2);
+  assert.equal(statSync(join(T, `out${n}`, 'tools', 'run.sh')).mode & 0o111, 0o111, 'the exec bit is applied (and verified)');
+  assert.equal(statSync(join(T, `out${n}`, 'docs', 'in.txt')).mode & 0o111, 0);
+});

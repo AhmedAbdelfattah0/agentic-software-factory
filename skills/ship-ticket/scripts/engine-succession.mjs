@@ -179,6 +179,9 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
         + 'RED on the approved base would run against a helper it never approved; declare it in the RED node or Block']);
     }
   }
+  // every candidate-changed file inside the RED node's OWN writes (a test input whatever its kind: an imported helper, a fixture
+  // read with readFileSync, a data file) runs in its candidate version, so RED binds it (redChanges reads the overlay digests)
+  for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w)) && existsSync(join(root, p))) overlay.set(p, p);
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
     return no('red_overlay_implementation', [`${path} is overlaid (${from}) but a dependent of ${node} writes it: the overlay may not carry candidate implementation`]);
   return { ok: true, overlay: [...overlay.entries()].map(([path, from]) => ({ path, from })).sort((a, b) => (a.path < b.path ? -1 : 1)) };
@@ -201,7 +204,7 @@ function newRedTreeDir(E) {
     if (existsSync(join(a, 'node_modules'))) return no('red_base_unsafe', [`${join(a, 'node_modules')} is an ancestor of the OS temp dir: bare imports of RED would resolve there`]);
     if (a === posix.dirname(a)) break;
   }
-  return { ok: true, dir: mkdtempSync(join(tmp, 'ship-ticket-red-base-')) };
+  return { ok: true, dir: join(tmp, `ship-ticket-red-base-${randomUUID()}`) }; // unpredictable; created only after it is recorded
 }
 
 /** Remove a base tree directory. Never throws (a failure is recorded as a leftover the next entry removes). */
@@ -226,11 +229,25 @@ const ISOLATED = ['-c', `core.hooksPath=${devNull}`, '-c', `core.attributesFile=
  * candidate repository transforms a byte), then verify every written file against its blob id (`hash-object --no-filters`).
  * Gitlinks become empty directories. Throws red_base_unavailable / red_base_unverified.
  */
-function exportBaseTree(root, commit, dir) {
+export function exportBaseTree(root, commit, dir) {
   const env = exportEnv(), run = (args, opts = {}) => authGit(root, [...ISOLATED, ...args], { env, maxBuffer: 1024 * 1024 * 1024, ...opts });
   const ls = run(['ls-tree', '-r', '-z', '--full-tree', commit]);
   if (ls.status !== 0) throw coded('red_base_unavailable', `git ls-tree ${commit}: ${ls.stderr.trim()}`);
   const entries = ls.stdout.split('\0').filter(Boolean).map(l => { const m = l.match(/^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]+)$/); if (!m) throw coded('red_base_unavailable', `unparseable ls-tree entry ${JSON.stringify(l)}`); return { mode: m[1], type: m[2], oid: m[3], path: m[4] }; });
+  // fail closed where a checkout of a hostile tree would not be faithful on a case-insensitive file system: a path that names
+  // .git in any case, two paths (or a path and a parent directory) equal under case folding, or an entry below a symlink
+  const fold = (p) => p.normalize('NFC').toLowerCase(), seen = new Map(), links = new Set(entries.filter(e => e.mode === '120000').map(e => fold(e.path)));
+  for (const e of entries) {
+    const segs = e.path.split('/');
+    if (posix.isAbsolute(e.path) || segs.some(x => x === '..' || x === '.' || x === '' || fold(x) === '.git')) throw coded('red_base_unsupported', `refused tree path ${JSON.stringify(e.path)}`);
+    for (let i = 1; i <= segs.length; i++) {
+      const p = segs.slice(0, i).join('/'), f = fold(p);
+      if (i < segs.length && links.has(f)) throw coded('red_base_unsupported', `${JSON.stringify(e.path)} lies below the symlink ${JSON.stringify(p)}`);
+      const was = seen.get(f);
+      if (was !== undefined && was !== p) throw coded('red_base_unsupported', `${JSON.stringify(was)} and ${JSON.stringify(p)} collide under case folding`);
+      seen.set(f, p);
+    }
+  }
   const blobs = entries.filter(e => e.type === 'blob');
   const cat = spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'cat-file', '--batch'], { cwd: root, env, input: blobs.map(e => e.oid).join('\n') + '\n', maxBuffer: 1024 * 1024 * 1024 });
   if (cat.status !== 0) throw coded('red_base_unavailable', `git cat-file --batch: ${String(cat.stderr).trim()}`);
@@ -242,8 +259,8 @@ function exportBaseTree(root, commit, dir) {
     const size = Number(head[2]), bytes = out.subarray(nl + 1, nl + 1 + size);
     at = nl + 1 + size + 1;
     const abs = join(dir, e.path);
-    if (e.path.split('/').some(x => x === '..' || x === '.git') || posix.isAbsolute(e.path)) throw coded('red_base_unavailable', `refused tree path ${e.path}`);
     mkdirSync(posix.dirname(abs), { recursive: true });
+    for (let a = posix.dirname(abs); a !== dir; a = posix.dirname(a)) if (!lstatSync(a).isDirectory()) throw coded('red_base_unsupported', `${a} is not a directory of the export`);
     if (e.mode === '120000') symlinkSync(bytes.toString('utf8'), abs);
     else { writeFileSync(abs, bytes, { mode: e.mode === '100755' ? 0o755 : 0o644 }); files.push(e); }
   }
@@ -255,6 +272,8 @@ function exportBaseTree(root, commit, dir) {
     const bad = files.filter((e, i) => got[i] !== e.oid).map(e => e.path);
     if (h.status !== 0 || bad.length) throw coded('red_base_unverified', `the exported base tree does not match the base blobs: ${h.status !== 0 ? String(h.stderr).trim() : bad.slice(0, 5).join(', ')}`);
   }
+  const badMode = files.filter(e => ((lstatSync(join(dir, e.path)).mode & 0o111) !== 0) !== (e.mode === '100755')).map(e => e.path);
+  if (badMode.length) throw coded('red_base_unverified', `the exported mode does not match the base: ${badMode.slice(0, 5).join(', ')}`);
   for (const e of entries.filter(x => x.mode === '120000')) {
     const cat1 = authGit(root, [...ISOLATED, 'cat-file', 'blob', e.oid], { env });
     if (cat1.status !== 0 || readlinkSync(join(dir, e.path)) !== cat1.stdout) throw coded('red_base_unverified', `symlink ${e.path} does not match its base blob`);
@@ -268,7 +287,24 @@ function exportBaseTree(root, commit, dir) {
  * variables that would point Node or npm back at the candidate (NODE_PATH, NODE_OPTIONS, npm_config_*, INIT_CWD, PWD, OLDPWD).
  */
 const CANDIDATE_DIRECTED = /^(NODE_PATH|NODE_OPTIONS|NODE_REPL_EXTERNAL_MODULE|INIT_CWD|PWD|OLDPWD|npm_config_.*|npm_package_.*|npm_lifecycle_.*)$/i;
-export const redRunEnv = (env) => Object.fromEntries(Object.entries(hardenedGitEnv(env)).filter(([k]) => !CANDIDATE_DIRECTED.test(k)));
+/**
+ * `PATH` keeps only entries outside the repository and its git common dir that do not end in `node_modules/.bin` (a candidate
+ * bin dir on PATH, under npm run / npx / direnv, would otherwise resolve a bare setup or RED command to the candidate's binary);
+ * HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME and TMPDIR are pinned inside the recorded export root (`pin`), so no user or candidate
+ * rc file (.npmrc, .gitconfig) is read. `pin` = { repo, common, home, tmp }.
+ */
+export function redRunEnv(env, pin) {
+  const out = Object.fromEntries(Object.entries(hardenedGitEnv(env)).filter(([k]) => !CANDIDATE_DIRECTED.test(k)));
+  if (!pin) return out;
+  const under = (p, q) => p === q || p.startsWith(q + '/');
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  for (const k of Object.keys(out).filter(k => k.toUpperCase() === 'PATH')) out[k] = String(out[k]).split(':').filter(e => {
+    if (!e || !posix.isAbsolute(e)) return false; // a relative entry resolves against the cwd
+    const r = real(e);
+    return !under(r, pin.repo) && !under(r, pin.common) && !/(^|\/)node_modules\/\.bin\/?$/.test(r) && !/(^|\/)node_modules\/\.bin\/?$/.test(e);
+  }).join(':');
+  return { ...out, HOME: pin.home, XDG_CONFIG_HOME: join(pin.home, '.config'), XDG_CACHE_HOME: join(pin.home, '.cache'), TMPDIR: pin.tmp };
+}
 
 /** The declared environment's identity (what RED evidence binds): the digest of config.redEnvironment. */
 export const environmentDigest = (S) => digest(JSON.stringify(S.config.redEnvironment ?? null));
@@ -297,11 +333,14 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
   S.succession.red_trees = (S.succession.red_trees ?? []).filter(p => !removeRedTree(p)); // leftovers of an interrupted gate red
   const made = newRedTreeDir(E);
   if (!made.ok) { await E.commit(); return made; }
-  const dir = made.dir;
-  S.succession.red_trees.push(dir);
+  const top = made.dir, dir = join(top, 'tree');
+  S.succession.red_trees.push(top); // recorded BEFORE it exists: a kill never leaves an unrecorded export
   await E.commit();
-  const fail = async (r) => { if (removeRedTree(dir)) forgetRedTree(E.S, dir); await E.commit(); return r; };
+  const fail = async (r) => { if (removeRedTree(top)) forgetRedTree(E.S, top); await E.commit(); return r; };
+  const pin = { repo: realpathSync(root), common: realpathSync(io.commonGitDir(root)), home: join(top, 'home'), tmp: join(top, 'tmp') };
   try {
+    mkdirSync(top, { mode: 0o700 });
+    for (const d of [dir, pin.home, pin.tmp]) mkdirSync(d, { mode: 0o700 });
     exportBaseTree(root, commit, dir);
     const placed = [];
     for (const { path, from } of o.overlay) {
@@ -312,12 +351,12 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
     }
     const steps = [];
     for (const [i, s] of env.setup.entries()) {
-      const r = await setupStep(E, node, s, i, depsFor(dir));
+      const r = await setupStep(E, node, s, i, depsFor(dir, pin));
       if (r.refusal) return fail(r.refusal);
       steps.push(r.step);
     }
-    return { ok: true, tree: { dir, commit, verified: true, overlay: placed, environment: { digest: environmentDigest(S), steps } } };
-  } catch (e) { return fail(no(e.code ?? 'red_base_unavailable', [e.message])); }
+    return { ok: true, tree: { dir, top, pin, commit, verified: true, overlay: placed, environment: { digest: environmentDigest(S), steps } } };
+  } catch (e) { return fail(no(/^[a-z][a-z_]*$/.test(e.code ?? '') ? e.code : 'red_base_unavailable', [e.message])); } // an errno (EEXIST, ...) is never an engine code
 }
 
 async function setupStep(E, node, s, i, deps) {
@@ -434,6 +473,27 @@ function plan(E, kind) {
   const modeOnly = delta.every(d => d.change === 'mode');
   return { ok: true, g, kind: kind ?? (modeOnly ? 'mode' : 'correction'), modeOnly, old_base, new_base: old_base, old_candidate: M.candidate_id, new_candidate: c.candidate_id,
     paths: c.paths ?? [], entries: [], patch_digest: null, candidate_delta: delta, manifest: now };
+}
+
+/**
+ * THE predicate of RED invalidation by a generation `t` on the successor `N` (X = its command context), used by `succeed` for
+ * the invalidation and by the fingerprint re-record: a base generation invalidates every RED; any generation invalidates RED
+ * whose recorded inputs changed (engine-attempts.mjs redChanges: spec bytes, overlaid inputs, base) or that lacks its base
+ * binding (a kill between gateRed's commit and the post-assign), and RED of every node whose OWN writes (its test inputs, not
+ * a dependent's implementation writes) overlap the candidate delta: a base-resident helper or fixture it reads in its base
+ * version is a test input too. -> the invalidation cause, or null.
+ */
+function redInvalid(X, N, d, t) {
+  const ev = N.gates.red?.[d];
+  if (!ev) return null;
+  if (t.kind === 'base') return { changed: [], moved: true };
+  if (!ev.base_commit) return { changed: [], moved: true };
+  const impl = transitiveDependents(N, d).flatMap(k => N.nodes[k].writes ?? []);
+  const own = (N.nodes[d].writes ?? []).filter(w => !impl.some(i => overlap(i, w)));
+  const touched = t.candidate_delta.map(x => x.path).filter(p => own.some(w => overlap(p, w)) && !impl.some(i => overlap(p, i)));
+  const what = redChanges(X, ev);
+  if (!what && !touched.length) return null;
+  return { changed: [...new Set([...(what?.changed ?? []), ...touched])], moved: what?.moved ?? false };
 }
 
 /** Input validation that needs no state. */
@@ -560,7 +620,7 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   // ONE predicate (engine-attempts.mjs redChanges, the one a drive uses): spec bytes, the overlaid test inputs RED executed, and
   // the base; evaluated against the successor (its base)
   X.baseCommit = t.new_base;
-  const why = Object.fromEntries(redNodes.map(d => [d, redChanges(X, N.gates.red[d])]).filter(([, w]) => w));
+  const why = Object.fromEntries(redNodes.map(d => [d, redInvalid(X, N, d, t)]).filter(([, w]) => w));
   const invalidRed = Object.keys(why);
   for (const d of invalidRed) invalidateRed(X, d, why[d]);
   const addenda = t.kind === 'base' ? Object.keys(N.gates.red_addendum ?? {}) : [];
@@ -584,6 +644,7 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   // a done node's inputs or outputs stays post_freeze_drift, as on a run without succession
   const authorized = [...t.candidate_delta.map(d => d.path), ...t.entries.map(e => e.path)];
   for (const n of Object.values(N.nodes)) if (n.state === 'done' && n.fps) {
+    // consistent with redInvalid: a delta in a RED node's own writes invalidated its RED above, so re-recording it absorbs nothing
     const keys = Object.keys(n.fps).filter(k => authorized.some(p => overlap(p, k)));
     if (keys.length) n.fps = { ...n.fps, ...io.fingerprints(E.ctx.repoRoot, keys) };
   }
