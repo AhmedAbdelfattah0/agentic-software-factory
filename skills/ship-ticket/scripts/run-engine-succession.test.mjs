@@ -923,4 +923,20 @@ test('R3b-SYM (m16) a deleted test input re-added as a DANGLING symlink is prese
   const S = stateOf(fx);
   assert.ok(!S.gates.red.r && S.gates.red_invalid?.r, 'the recorded absence no longer holds: RED invalidated');
   assert.deepEqual(S.gates.red_invalid.r.changed, ['spec/fixtures/x.json']);
+  const again = fx.gate('red', { node: 'r', command: 'unit' });
+  assert.notEqual(again.out?.code, 'red_accepted', 'the symlink is never re-recorded as absent (no repeated renewal)');
+});
+
+test('R3b-FG (m16, Git-defined export) file-granular RED node writes: deleting the last fixture leaves no emptied directory in the export', { skip: SKIP }, (t) => {
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/fixtures/a.json': '{}\n' },
+    nodes: [{ id: 'r', writes: ['spec/red.test.mjs', 'spec/fixtures/a.json'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': DSPEC('./fixtures') } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  shipped(fx);
+  rmSync(join(fx.repo, 'spec', 'fixtures', 'a.json')); // a plain rm: the live worktree keeps spec/fixtures/ empty; git (and a fresh clone) has no such dir
+  const g = succeed(fx, { kind: 'correction', reason: 'drop fixture', paths: ['spec/fixtures/a.json'] });
+  ok(g);
+  assert.deepEqual(g.out.generation.invalidated.red, ['r']);
+  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'spec_not_failing');
+  ok(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)), { generation: 1 })));
+  refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
 });

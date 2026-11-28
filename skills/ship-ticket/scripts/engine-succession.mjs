@@ -183,7 +183,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   // read with readFileSync, a data file) runs in its candidate version, so RED binds it (redChanges reads the overlay digests)
   const absent = [];
   for (const p of changed) if (!overlay.has(p) && own.some(w => overlap(p, w)) && !impl.some(w => overlap(p, w))) {
-    if (existsSync(join(root, p))) overlay.set(p, p);
+    if ((() => { try { lstatSync(join(root, p)); return true; } catch { return false; } })()) overlay.set(p, p); // lstat: a dangling symlink is present (consistent with redChanges)
     else if (inBase(root, commit, p)) absent.push(p); // deleted by the candidate: deleted in the export too (applied, and bound)
   }
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))
@@ -353,13 +353,12 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
       writeFileSync(join(dir, path), bytes);
       placed.push({ path, from, digest: io.repoFileDigest(root, from) });
     }
-    const ownScope = (p) => (node.writes ?? []).some(w => p === w || p.startsWith(w + '/'));
     for (const path of o.absent ?? []) { // the candidate deleted this test input: RED runs without it; 'missing' binds the absence
       rmSync(join(dir, path), { recursive: true, force: true });
       placed.push({ path, from: path, absent: true, digest: io.repoFileDigest(root, path) });
-      // a directory the deletions leave EMPTY is gone in the candidate too (git tracks no empty directory): remove it, walking up
-      // to the first non-empty one; never above the export root, never outside the node's own writes
-      for (let d = posix.dirname(path); d !== '.' && ownScope(d); d = posix.dirname(d)) {
+      // RED exports follow git: a directory exists only while it holds a tracked file. A directory the deletions leave EMPTY is
+      // removed, walking up to the first non-empty one (never above the export root)
+      for (let d = posix.dirname(path); d !== '.'; d = posix.dirname(d)) {
         try { if (readdirSync(join(dir, d)).length) break; rmdirSync(join(dir, d)); } catch { break; }
       }
     }

@@ -407,9 +407,9 @@ node's resources and a persisted deadline, and a held lock is never overwritten.
 environment (no `GIT_*`, `NODE_PATH`, `NODE_OPTIONS`, `npm_config_*`, `INIT_CWD`; `PATH` without entries in the
 repository, its common dir or ending in `node_modules/.bin`; `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `TMPDIR` pinned
 inside the export root). Every candidate-changed or candidate-deleted file inside the RED node's own writes (an implementation path excluded, per
-path) is applied to the export, imported or not: a changed one is overlaid, a deleted one is removed (with every directory the deletions leave empty
-inside the node's writes) and recorded as absent, so anything re-appearing at that path (a dangling symlink included)
-invalidates RED. The
+path) is applied to the export, imported or not: a changed one is overlaid, a deleted one is removed (with every directory the deletions leave empty) and recorded as absent, so anything re-appearing at that path (a dangling symlink included)
+invalidates RED. RED exports follow git: a directory exists only while it holds a tracked file, so a spec must not depend
+on an empty directory; CI on a fresh clone is the arbiter. The
 export fails closed (`red_base_unsupported`) on a `.git` path in any case, a case-fold collision or an entry below a
 symlink, and verifies each file's bytes and exec bit. Fidelity limits: LFS files are their pointer blobs as stored; `eol`,
 `ident` and `working-tree-encoding` are not applied; gitlinks are empty directories; overlaid files are written without
