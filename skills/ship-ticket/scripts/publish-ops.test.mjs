@@ -318,7 +318,7 @@ test('Automatic Merge + publication: published, the merge is prevented (PR-6b); 
   const Jb = await settleAll(b.dir);
   assert.equal(Jb.ship_ready.T1.merge, 'awaiting_owner_merge');
   assert.equal(Jb.ship_ready.T1.publication, undefined);
-  assert.equal(Jb.binding.publication, 'none');
+  assert.ok(!Object.hasOwn(Jb.binding, 'publication'), 'without the key the binding is exactly the PR-5b binding');
   assert.equal(effects(b.dir).filter((e) => /^(git|gh):/.test(e.kind)).length, 0, 'no publication effect at all');
   assert.equal(remoteRef(b.bare, 'refs/heads/feat/T1'), null);
   // a publication change mid-wave is a plan change (refused)
