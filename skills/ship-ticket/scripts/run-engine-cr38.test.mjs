@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, secondOpinion, runStateEvents } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, retryReview, failReview, confirmReview, primaryReview, secondOpinion, runStateEvents } from './engine-test-fixture.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { gateRed, gateReview } from './gate.mjs';
 import { snapshot, fingerprint, repoFileDigest } from './engine-io.mjs';
@@ -50,7 +50,7 @@ test('4505924540 a proof that changed the work tree proves nothing: a RETRY revi
   assert.equal(lp.candidate_id, null, 'the proof is bound to no tree');
   assert.deepEqual(lp.dropped, ['candidate_mismatch']);
   fx.appendRunState(retry('rx-2', 'rx-1'));
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'the owner retries the review on the tree the proof left');
+  ok(fx.gate('review', retryReview('rx-2', fx.candidate())), 'the owner retries the review on the tree the proof left');
   refused(fx.gate('ship-ready', {}), 'candidate_mismatch');
   assert.equal(fx.readState().attempts.filter(a => a.kind === 'proof').length, 2, 'the proof ran again for the reviewed tree');
   assert.deepEqual(shipEvents(fx), [], 'SHIP_READY is never granted for a tree no proof tested');
@@ -130,7 +130,7 @@ test('4505924571 (load) the timeout contract holds when the proof takes 1.5 s, l
 function retryContinues(fx) {
   assert.ok(fx.cli('status').out.judgments.some(j => j.code === 'repair_failed'), 'status reports it too');
   fx.appendRunState(retry('rx-2', 'rx-1'));
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  ok(fx.gate('review', retryReview('rx-2', fx.candidate())));
   const s = fx.readState().repairs[0];
   assert.deepEqual([s.state, s.reason], ['cancelled', 'superseded by retry']);
   const d = fx.cli('drive');

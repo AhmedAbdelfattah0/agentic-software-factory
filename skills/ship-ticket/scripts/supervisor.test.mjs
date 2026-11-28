@@ -454,7 +454,7 @@ test('nothing ran is never final (D11): a lock_held drive is re-tried and comple
   assert.ok(t2.every((o) => o.result.outcome === 'nothing_ran' && o.result.cause === 'lock_held'), JSON.stringify(t2.map((o) => o.result)));
   assert.ok(J.ship_ready.T3, 'independent work continues');
   const t4 = Object.values(J.ops).filter((o) => o.ticket === 'T4' && o.op === 'drive');
-  assert.deepEqual(t4.map((o) => [o.gen, o.result?.cause]), [['s1', 'bad_input'], ['s1.r1', 'bad_input']], 'the same refusal twice at the same seq: no third identical run');
+  assert.deepEqual(t4.map((o) => [o.gen, o.result?.cause]), [['s1', 'exit 1'], ['s1.r1', 'exit 1']], 'the same refusal twice at the same seq: no third identical run');
   assert.equal(J.blocked.T4, undefined, 'proven no progress parks (recomputed every tick), never a permanent journal Block');
 });
 

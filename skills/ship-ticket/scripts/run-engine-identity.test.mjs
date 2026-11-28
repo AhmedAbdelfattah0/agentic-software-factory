@@ -18,7 +18,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, withOrigin, withGitShim, passReview, failReview, confirmReview, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
+import { POSIX, fixture, withOrigin, withGitShim, passReview, retryReview, failReview, confirmReview, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -223,7 +223,7 @@ test('[I7] R6 a remote force-pushed below the freeze (above the pin) is base_mov
   refused(fx.gate('ship-ready', {}), 'base_moved_remote');
   onlyAudit(fx, before, 'ship-ready after a rewind');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
-  ok(fx.gate('review', passReview('rx-2', cand)), 'a new original captures the remote head now');
+  ok(fx.gate('review', retryReview('rx-2', cand)), 'a new original captures the remote head now');
   assert.equal(fx.readState().freeze.base.sha, x1);
   ok(fx.gate('ship-ready', {}));
   assert.equal(fx.readState().ship_ready.base.sha, x1);
@@ -242,7 +242,7 @@ test('R6 the same rewind at the confirmation is base_moved_remote; after an owne
   refused(fx.gate('review', confirmReview('rx-1', c2)), 'base_moved_remote');
   refused(fx.gate('ship-ready', {}), 'base_moved_remote');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
-  ok(fx.gate('review', passReview('rx-2', c2)));
+  ok(fx.gate('review', retryReview('rx-2', c2)));
   ok(fx.gate('ship-ready', {}));
   assert.equal(fx.readState().ship_ready.base.sha, x1);
 });
@@ -447,7 +447,7 @@ test('[I17] P2 after SHIP_READY, a rewind and an owner RETRY of the same candida
   o.rewind(x1);
   refused(fx.gate('ship-ready', {}), 'base_moved_remote');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
-  ok(fx.gate('review', passReview('rx-2', cand)));
+  ok(fx.gate('review', retryReview('rx-2', cand)));
   ok(fx.gate('ship-ready', {}));
   const S = fx.readState();
   assert.equal(S.ship_ready.candidate_id, cand, 'the same candidate');

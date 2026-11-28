@@ -42,7 +42,7 @@ fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, tic
 if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
 // the engine refused before doing anything; like run-engine.mjs main (D11) it prints the refusal code on stdout too
-const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); process.stdout.write(JSON.stringify({ code })); process.exit(1); };
+const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); if (code.startsWith('lock_')) process.stdout.write(JSON.stringify({ code })); process.exit(1); };
 if (beh === 'lock') refuseCoded('lock_held');
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); refuseCoded('lock_held'); } }
 if (beh === 'bad_input') refuseCoded('bad_input'); // a deterministic refusal: the same cause every time

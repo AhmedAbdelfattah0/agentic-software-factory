@@ -18,8 +18,8 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
- *      Any command that fails with a coded error exits 1, writes `run-engine: <code>: <message>` to stderr and
- *        `{"code":"<code>"}` to stdout (D11: the supervisor reads it to tell a held lock from a repeated refusal).
+ *      Any command that fails with a coded error exits 1 and writes `run-engine: <code>: <message>` to stderr; for a held
+ *        run lock (`lock_held`, `lock_timeout`) also `{"code":"<code>"}` to stdout (D11: the supervisor reads it as a wait).
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
@@ -1087,8 +1087,9 @@ if (isEntrypoint(import.meta.url)) {
     if (r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true))) process.exitCode = 2;
   }).catch(e => {
     process.stderr.write(`run-engine: ${e.message}\n`);
-    // D11: the refusal code on stdout too, so a caller (the supervisor) tells a held run lock (wait) from a repeated refusal (no progress)
-    if (typeof e.code === 'string' && /^[a-z_]+$/.test(e.code)) process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
+    // D11: a held run lock is also printed on stdout, so a caller (the supervisor) tells that WAIT from a repeated refusal
+    // (no progress). Only the lock codes: every other failure's output is unchanged.
+    if (e.code === 'lock_held' || e.code === 'lock_timeout') process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
     process.exitCode = 1;
   });
 }

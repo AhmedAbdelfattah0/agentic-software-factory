@@ -23,7 +23,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fixture, passReview, failReview, confirmReview, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
+import { fixture, passReview, retryReview, failReview, confirmReview, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -406,8 +406,8 @@ test('[AC2] end to end: F1 passes; a repair deleting the test is refused at F4; 
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
   ok(fx.gate('reassess', {}));
   const runs = fx.evidenceAttempts().length;
-  const r = fx.gate('review', passReview('rx-2', fx.candidate()));
-  ok(r.out?.code === 'evidence_refreshed' ? fx.gate('review', passReview('rx-2', fx.candidate())) : r, 'the RETRY original passes');
+  const r = fx.gate('review', retryReview('rx-2', fx.candidate()));
+  ok(r.out?.code === 'evidence_refreshed' ? fx.gate('review', retryReview('rx-2', fx.candidate())) : r, 'the RETRY original passes');
   S = fx.readState();
   assert.equal(S.review_chain.at(-1).review_execution, 'rx-2');
   assert.ok(fx.evidenceAttempts().length <= runs + 1);
