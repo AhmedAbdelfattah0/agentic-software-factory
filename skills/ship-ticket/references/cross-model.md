@@ -50,7 +50,7 @@ transport instructions and relay `--help`. Use only read-only dispatch/result
 mechanics here, not the delegates' implement-and-land workflows.
 
 - **Codex:** PLAN needs `codex-delegate` and `codex --version`; REVIEW can use
-  the binary with a verified watchdog/cancellation route, or the existing relay.
+  the binary with a verified cancellation route, or the existing relay.
   Follow [codex-cli.md](codex-cli.md).
 - **Claude:** use `claude-delegate`'s read-only relay, `claude --version` and
   `claude auth status`. A missing relay makes that route unavailable. A check
@@ -113,8 +113,9 @@ temporary directory outside the repo. After process completion read `status`,
 read-only, effort and timeout flags. Never use a global latest-session resume.
 A successful exit alone is not a substantive review.
 
-Use each existing relay's watchdog with the per-call timeout (PLAN) or the
-remaining REVIEW budget; native
+Use each existing relay's watchdog with the per-call timeout (PLAN). A REVIEW
+second-opinion call has no time bound (its duration is telemetry only): the relay
+serves its cancellation route, never a budget; native
 timed polling is not equivalent to process cancellation. Preflight actual
 cancellation and completion reporting before promising a bounded review. Do not
 start a second timeout framework around a relay that already enforces it. Detect
@@ -423,11 +424,12 @@ Excess material findings set `overflow: true`.
 Route, in order:
 
 1. **Codex** in a fresh session, when available and within quota (preferred, on
-   any host): `second_opinion: codex`, identity `codex:<model>`, 10-minute
-   budget.
+   any host): `second_opinion: codex`, identity `codex:<model>`. Duration is
+   telemetry only: a slow leg keeps its ticket waiting.
 2. Otherwise a fresh **Fable** session (`second_opinion: fable`, identity as
-   recorded under "Dispatching Fable" below), on its own 10-minute budget, run after Codex is unavailable,
-   fails, times out or reports its usage limit. Record it accurately as a
+   recorded under "Dispatching Fable" below), run only after an actual Codex
+   failure: unavailable, failed, refused or its usage limit reported (a route
+   falls back only on an actual failure, never because a leg is slow). Record it accurately as a
    same-provider independent review, never as cross-provider or cross-model
    agreement. The gate accepts it because it differs from the Opus primary by
    `provider:model`; a builder recorded as `claude:provider-default` would make
@@ -437,7 +439,7 @@ Route, in order:
 
 **Dispatching Fable.** On a Claude host, start a new subagent with `model: fable`
 and no PLAN, BUILD or primary-review context: the same frozen scope packet,
-read-only, on its own 10-minute budget. Elsewhere use the `claude-delegate`
+read-only; its duration is telemetry only. Elsewhere use the `claude-delegate`
 read-only relay with the Fable model selected. Record the model id the carrier
 reports (`claude:fable-<version>`), or `claude:fable` when it reports none. The
 identity must differ from every builder identity, and the gate compares
@@ -454,10 +456,11 @@ a fallback that blocks. The one exception is engine-enforced: a risky unit's
 review with `config.unitReview` needs a provider other than the primary's (see
 [units.md](units.md)).
 
-If the primary finishes first, wait for the second opinion within its budget.
+If the primary finishes first, wait for the second opinion (its duration is telemetry only).
 Verify the cancellation route before launch; an advisory prompt is not a
-watchdog. If the Codex carrier cannot enforce its budget or be stopped, treat
-Codex as unavailable and run Fable.
+cancellation route. A carrier that cannot be stopped (no verified cancellation
+route) is a launch precondition failure, not a time rule: treat that route as
+unavailable and run the next one. Duration never makes a route unavailable.
 
 Reconcile under [review.md](review.md). Planning debate does **not** apply to code
 review: retain one repair batch and one targeted primary confirmation. PR-side

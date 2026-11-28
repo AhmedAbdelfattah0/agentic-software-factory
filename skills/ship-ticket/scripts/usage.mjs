@@ -40,6 +40,18 @@ function sumInto(target, key, value) {
   target[key] = (target[key] ?? 0) + value;
 }
 
+/**
+ * PR-5b: the RAW model names a provider's output says it served (no sanitizing, for provenance checks), or null when the
+ * output carries no model telemetry. claude: the `modelUsage` keys of its JSON result; other providers report none.
+ */
+export function reportedModelNames(provider, stdout) {
+  if (provider !== 'claude' || typeof stdout !== 'string' || stdout.length === 0) return null;
+  let parsed;
+  try { parsed = JSON.parse(stdout); } catch { return null; }
+  const mu = parsed?.modelUsage;
+  return mu && typeof mu === 'object' && !Array.isArray(mu) ? Object.keys(mu) : null;
+}
+
 /** Returns usage counters for one carrier run, or null when the output carries none. */
 export function extractUsage(provider, stdout) {
   if (typeof stdout !== 'string' || stdout.length === 0) return null;

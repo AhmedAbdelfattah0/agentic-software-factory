@@ -197,7 +197,8 @@ The YAML header above this body carries (plain text in this template; a debate_p
      review_profile_reasons: [<evidence-backed trigger>]
      risk_floor: <the `risk-floor.mjs check` record_line (planned paths), or `not declared` when the base has no `.ship-ticket/risk-paths.json` and the plan does not opt into test kinds>
      risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release; omitted when risk_floor is `not declared`>
-     review_timeouts: {primary: 12m, optional: 10m, confirmation: 6m}
+     review_timeouts: {primary: 12m, confirmation: 6m}
+     second_opinion_estimate: 10m   (optional ESTIMATE, recorded as telemetry only: no ceiling, no fallback; owner D10)
      owned_screens:                      one entry per screen:
        - impl: <path>
          reference: <path or null>
@@ -415,7 +416,10 @@ release, an applicable security row whose status is anything other than
 `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is
 a security exception: it blocks SHIP (**WAIT_FOR_USER**) unless the owner
 explicitly accepts it for this candidate, recorded as the `SECURITY_WAIVER`
-record [ship.md](ship.md) defines for 3b rows (`boundary: "plan-3b"`). Record
+record [ship.md](ship.md) defines for 3b rows (`boundary: "plan-3b"`). A row
+deferred to a later stage in an approved `stage-policy-v1` line on a
+`config.stagePolicy` run is an open obligation instead ([ship.md](ship.md)); a
+current-stage row is never deferred. Record
 only the external checks the change touches. This is orchestrator-enforced; no
 gate reads 3b yet.
 
