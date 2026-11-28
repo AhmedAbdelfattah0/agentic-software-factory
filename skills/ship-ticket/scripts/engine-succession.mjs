@@ -142,12 +142,22 @@ const inBase = (root, commit, p) => git(root, ['cat-file', '-e', `${commit}:${p}
  * implementation under test: the base version is used. Package imports are resolved by the declared environment only.
  */
 export function redOverlay(root, S, node, specs, commit, changedPaths) {
-  const n = S.nodes[node], changed = new Set(changedPaths);
+  // ONE canonical spelling per path, fixed where the path ENTERS the overlay (declared specs, redBaseline, import-resolved
+  // targets, the candidate change set): every later step (membership, implementation overlap, symlink check, copy source and
+  // destination, absence record, messages) reads only that spelling. An absolute or escaping path is refused, fail closed.
+  let invalid = null;
+  const canon = (p) => {
+    const c = typeof p === 'string' ? posix.normalize(p).replace(/^(\.\/)+/, '').replace(/\/+$/, '') : '';
+    if (!c || c === '.' || posix.isAbsolute(c) || c === '..' || c.startsWith('../')) { invalid ??= String(p); return null; }
+    return c;
+  };
+  const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
   const own = n.writes ?? [], impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []);
-  const harness = new Map((n.redBaseline ?? []).map(b => [b.path, b.harness]));
+  const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];
-  const add = (path, from) => { if (overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
-  for (const s of specs) add(s.file, s.file);
+  const add = (path, from) => { if (path === null || from === null || overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
+  for (const s of specs) add(canon(s.file), canon(s.file));
+  if (invalid !== null) return no('red_input_path_invalid', [`${JSON.stringify(invalid)} is not a repository-relative path (absolute or escaping): refused`]);
   while (queue.length) {
     const file = queue.shift();
     if (!SCANNED.test(file)) continue;
@@ -156,8 +166,8 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
     for (const m of text.matchAll(IMPORT_RE)) {
       const spec = m[1];
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue; // packages: the declared environment only (never the checkout's)
-      const target = posix.normalize(posix.join(posix.dirname([...overlay.entries()].find(([, f]) => f === file)?.[0] ?? file), spec));
-      if (target.startsWith('../')) return no('red_helper_dependency', [`${file} imports ${spec}, outside the repository`]);
+      const target = canon(posix.join(posix.dirname([...overlay.entries()].find(([, f]) => f === file)?.[0] ?? file), spec));
+      if (target === null) return no('red_helper_dependency', [`${file} imports ${spec}, outside the repository`]);
       const resolved = EXTENSIONS.map(x => target + x);
       const hitBase = resolved.find(p => inBase(root, commit, p));
       const hitCand = resolved.find(p => changed.has(p) || existsSync(join(root, p)));
@@ -191,8 +201,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   // a symlinked input is never dereferenced into the export (its target may be ignored): symlinked RED inputs are unsupported
   const linked = [...overlay.values()].filter(f => { try { return lstatSync(join(root, f)).isSymbolicLink(); } catch { return false; } });
   if (linked.length) return no('red_input_symlink', [`${linked.join(', ')} is a symbolic link: a RED input is copied by its own bytes, never through a link (unsupported, fail closed)`]);
-  const real = (f) => posix.normalize(f).replace(/^(\.\/)+/, ''); // judged by its real path (a redSpecs file may be written ./x)
-  const outside = [...overlay.values()].filter(f => !changed.has(real(f)) && !inBase(root, commit, real(f)));
+  const outside = [...overlay.values()].filter(f => !changed.has(f) && !inBase(root, commit, f));
   if (outside.length) return no('red_input_not_in_candidate', [`${outside.join(', ')} exists only in the work tree (ignored or not part of the candidate): `
     + 'a RED input must be tracked or untracked-not-ignored (it is absent from a fresh clone); add it to the candidate']);
   for (const [path, from] of overlay) if (impl.some(w => overlap(path, w)) && !harness.has(path))

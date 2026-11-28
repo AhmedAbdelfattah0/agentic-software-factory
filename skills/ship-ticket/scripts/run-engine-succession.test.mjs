@@ -989,3 +989,48 @@ test('RO-DOT a ./-prefixed redSpecs path is judged by its normalised path (accep
   assert.notEqual(red.out?.code, 'red_input_not_in_candidate', red.stdout);
   ok(red, 'RED');
 });
+
+// ------------------------------------------------------------------ one canonical overlay path (RCA-PR4B-REDOVERLAY-ROUND2: a different mechanism)
+
+for (const sp of ['README.md', './README.md', './/README.md'])
+  test(`RC-IMPL ${JSON.stringify(sp)}: a candidate-added file in a DEPENDENT's writes is refused red_overlay_implementation, whatever its spelling`, { skip: SKIP }, (t) => {
+    const { fx } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }, { file: sp, name: 'x' }] },
+      { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs', 'README.md'] }] });
+    ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+    writeFileSync(join(fx.repo, 'README.md'), 'candidate implementation\n');
+    const r = refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_overlay_implementation');
+    assert.match(r.out.reasons[0], /^README\.md is overlaid \(README\.md\)/, 'judged and named by the canonical path');
+  });
+
+test('RC-TABLE the same file in four spellings reaches every overlay consumer with one canonical path and identical outcomes', async (t) => {
+  const { redOverlay } = await import('./engine-succession.mjs');
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-canon-')));
+  t.after(() => spawnSync('rm', ['-rf', repo]));
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
+  git('init', '-q');
+  for (const [p, c] of Object.entries({ 'spec/base.mjs': 'b\n', 'spec/gone.mjs': 'g\n', 'lib/x.mjs': 'i\n' })) { mkdirSync(join(repo, dirname(p)), { recursive: true }); writeFileSync(join(repo, p), c); }
+  git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const commit = git('rev-parse', 'HEAD').stdout.trim();
+  writeFileSync(join(repo, 'spec', 'a.mjs'), 'a\n'); writeFileSync(join(repo, 'spec', 'ign.mjs'), 'i\n'); writeFileSync(join(repo, 'lib', 'x.mjs'), 'i2\n');
+  symlinkSync('base.mjs', join(repo, 'spec', 'l.mjs'));
+  spawnSync('rm', [join(repo, 'spec', 'gone.mjs')]);
+  const S = { nodes: { r: { id: 'r', writes: ['spec'], deps: [] }, impl: { id: 'impl', writes: ['lib'], deps: ['r'] } } };
+  const spell = (c) => [c, `./${c}`, `.//${c}`, c.replace('/', '//')];
+  const changed = (extra = []) => ['spec/a.mjs', 'spec/l.mjs', 'spec/gone.mjs', 'lib/x.mjs', ...extra];
+  const seen = (r) => JSON.stringify(r.ok ? { overlay: r.overlay, absent: r.absent } : { code: r.code, reasons: r.reasons });
+  for (const [what, c, chg, want] of [
+    ['copy destination', 'spec/a.mjs', ['spec/a.mjs'], (r) => r.ok && r.overlay.some(x => x.path === 'spec/a.mjs' && x.from === 'spec/a.mjs')],
+    ['membership', 'spec/ign.mjs', ['spec/a.mjs'], (r) => r.code === 'red_input_not_in_candidate' && /^spec\/ign\.mjs /.test(r.reasons[0])],
+    ['implementation overlap', 'lib/x.mjs', ['lib/x.mjs'], (r) => r.code === 'red_overlay_implementation' && /^lib\/x\.mjs /.test(r.reasons[0])],
+    ['symlink refusal', 'spec/l.mjs', ['spec/l.mjs'], (r) => r.code === 'red_input_symlink' && /^spec\/l\.mjs /.test(r.reasons[0])],
+  ]) {
+    const outs = spell(c).map(sp => redOverlay(repo, S, 'r', [{ file: sp, name: 'n' }], commit, chg));
+    assert.ok(want(outs[0]), `${what}: ${seen(outs[0])}`);
+    assert.deepEqual(outs.map(seen), outs.map(() => seen(outs[0])), `${what}: identical for ${spell(c).join(' | ')}`);
+  }
+  // the absence record, from the change set in any spelling
+  const abs = spell('spec/gone.mjs').map(sp => redOverlay(repo, S, 'r', [{ file: 'spec/a.mjs', name: 'n' }], commit, ['spec/a.mjs', sp]));
+  assert.deepEqual(abs.map(r => r.absent), abs.map(() => ['spec/gone.mjs']));
+  for (const bad of ['../x.mjs', '/etc/passwd', 'spec/../../x.mjs'])
+    assert.equal(redOverlay(repo, S, 'r', [{ file: bad, name: 'n' }], commit, changed()).code, 'red_input_path_invalid', bad);
+});
