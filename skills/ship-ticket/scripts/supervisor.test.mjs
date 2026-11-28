@@ -834,14 +834,22 @@ test('provenance is explicit equality: a dated variant or any other reported mod
   assert.ok((await settleAll(codex)).ship_ready.T1);
 });
 
-test('wave validation refuses an alias (non-full model id) in an approved route, naming the route, before any effect', { skip: SKIP }, async (t) => {
-  for (const model of ['fable', 'opus', 'sonnet', 'gpt']) {
-    const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE, { role: 'second_opinion', provider: 'claude', model }] });
-    const r = await tick(opts(dir), worldDeps(dir));
-    assert.equal(r.code, 2);
-    assert.equal(r.out.code, 'review_route_model_not_full_id', model);
-    assert.match(JSON.stringify(r.out.problems), new RegExp(`claude:${model}`));
-    assert.equal(effects(dir).length, 0);
+test('route model ids: real provider ids are accepted at validation (no shape guess); an alias is caught at run time by served-model equality', { skip: SKIP }, async (t) => {
+  for (const model of ['o3', 'codex-mini-latest', 'gpt-5']) {
+    const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ role: 'second_opinion', provider: 'codex', model }] });
+    assert.ok((await settleAll(dir)).ship_ready.T1, model);
+  }
+  // an alias that is a syntactically valid id passes validation; the provider reports the full id it resolved to -> mismatch
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: 'claude-fable-5' } } }], { routes: [{ role: 'second_opinion', provider: 'claude', model: 'fable' }] });
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1?.code, 'second_opinion_provenance_mismatch');
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
+});
+
+test('provenance: a reported model name the telemetry sanitizer would drop is a mismatch, not silently ignored', { skip: SKIP }, async (t) => {
+  for (const served of [['claude-fable-5', ''], ['claude-fable-5', 'bad name'], ['claude-fable-5', 'x'.repeat(200)]]) {
+    const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: served } } }], { routes: [FABLE_ROUTE] });
+    assert.equal((await settleAll(dir)).blocked.T1?.code, 'second_opinion_provenance_mismatch', JSON.stringify(served));
   }
 });
 
@@ -855,6 +863,18 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
     assert.equal(count(dir, (e) => e.ticket === k && e.kind === 'agent'), 0, `${k}: no review leg ran`);
   }
   assert.ok(J.ship_ready.T3);
+  // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
+  const S2 = readState(dir2, 'T1'); S2.builders = ['codex:provider-default']; writeState(dir2, 'T1', S2);
+  assert.ok((await settleAll(dir2)).ship_ready.T1, 'review proceeds');
+  assert.equal(count(dir2, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
+  // the same roster when the Codex fallback is about to launch: the routes are spent -> second_opinion_unavailable naming it
+  const dir3 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { claude: 'fail' } } }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
+  const S3 = readState(dir3, 'T1'); S3.builders = ['codex:provider-default']; writeState(dir3, 'T1', S3);
+  const J3 = await settleAll(dir3);
+  assert.equal(J3.blocked.T1?.code, 'second_opinion_unavailable');
+  assert.match(J3.blocked.T1.reason, /reviewer_independence_unmapped_builder/);
+  assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0, 'the ineligible fallback never launched');
 });
 
 test('a fallback second opinion the gate refuses Blocks the ticket second_opinion_unavailable (never a permanent gate_refused park)', { skip: SKIP }, async (t) => {

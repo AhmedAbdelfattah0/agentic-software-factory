@@ -213,11 +213,15 @@ What it enforces:
   Its second-opinion legs take the ordered `review_routes` of role
   `second_opinion` in the approved wave manifest (`{role, provider, model,
   budget_ms?}`; a provider id must have a verified carrier adapter), one
-  attempt per route on a 10-minute budget, and record `second_opinion:
-  <provider:model>` with `same_provider`; a launched or provider-reported model
-  that is not exactly the requested one is refused. Use full model ids: an alias
-  in a route is refused at wave validation. Map every builder tier in
-  `modelMap`: a builder on a reviewer provider's default model Blocks the review.
+  attempt per route on a 10-minute budget (not enforced while the sweep is inert:
+  `MEASUREMENT_QUALIFIED=false`), and record `second_opinion: <provider:model>`
+  with `same_provider`; a launched or provider-reported model that is not exactly
+  the requested one is refused. Use full model ids: an obviously malformed id is
+  refused at wave validation; an alias that is a valid id is caught at run time
+  by the served-model equality for a provider that reports its model (claude),
+  not for one that reports none (codex: adapter-level check only). Map every
+  builder tier in `modelMap`: a builder on the default model of a reviewer's
+  provider Blocks that review before the reviewer launches.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
   and is not a `writes_outside_ownership` violation.
