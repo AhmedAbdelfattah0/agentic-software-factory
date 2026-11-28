@@ -18,6 +18,8 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
+ *      Any command that fails with a coded error exits 1, writes `run-engine: <code>: <message>` to stderr and
+ *        `{"code":"<code>"}` to stdout (D11: the supervisor reads it to tell a held lock from a repeated refusal).
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
@@ -76,7 +78,21 @@ CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorizati
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MAX_RETRIES = 1;
+/**
+ * D11 (owner decision 2026-11-28): a retry is never refused by count (`retries` is telemetry). What a
+ * `failed->pending` refuses is a retry WITHOUT progress: the node failed again with the same reason on the
+ * same candidate (pinned exclusions) and the same prompt bytes as at its previous retry. That is the
+ * existing `no_progress` path: diagnose the cause (RCA) and change the approach before retrying.
+ */
+function retryBasis(E, n) {
+  // The candidate id when it is computable, else the work-tree snapshot (git status + content fingerprints) without the
+  // pinned exclusions: both are existing evidence identities; null (unknowable) never proves "the same".
+  const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions);
+  const snap = c.candidate_id ? null : io.snapshot(E.ctx.repoRoot, E.S.pinned_exclusions ?? []);
+  const prompt = n.promptFile ? io.readIfExists(n.promptFile) : null;
+  return { reason: n.reason ?? null, candidate: c.candidate_id ?? (snap ? sha(JSON.stringify(snap)) : null), prompt: prompt === null ? null : sha(prompt) };
+}
+const sameBasis = (a, b) => b.candidate !== null && a?.candidate === b.candidate && a.reason === b.reason && a.prompt === b.prompt;
 
 /**
  * The run's files (S1: lib/run-placement.mjs, the one placement resolver). An existing state decides its placement
@@ -663,8 +679,8 @@ export async function drive(ctx) {
 }
 
 /**
- * Restricted manual transition: only failed->pending (capped retry) and pending->cancelled, with a
- * reason. failed->pending clears the node's judgments and every spent one (engine-attempts.mjs
+ * Restricted manual transition: only failed->pending (a retry; refused only as `no_progress` when nothing
+ * changed since the node's previous retry, see retryBasis) and pending->cancelled, with a reason. failed->pending clears the node's judgments and every spent one (engine-attempts.mjs
  * clearSpent) and records them as `cleared_judgments` [{ code, node }] on the MARK event (the
  * reason is the recorded authorization). `resume` clears spent judgments the same way.
  */
@@ -679,9 +695,13 @@ export async function mark(ctx) {
     const n = S.nodes[ctx.node];
     const [from, to] = MARKS[ctx.transition];
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
-    let cleared = [];
+    let cleared = [], basis = null;
     if (ctx.transition === 'failed->pending') {
-      if ((n.retries ?? 0) >= MAX_RETRIES) throw coded('retry_cap', `node ${ctx.node} already used its retry`);
+      basis = retryBasis(E, n);
+      const prev = S.events.findLast(e => e.type === 'MARK' && e.node === ctx.node && e.retry_basis);
+      if (prev && sameBasis(prev.retry_basis, basis)) throw coded('no_progress', `node ${ctx.node} failed again with the same reason `
+        + `(${basis.reason}) on the same candidate and prompt as at its previous retry (MARK seq ${prev.seq}): diagnose the cause (RCA) `
+        + 'and change the approach (the work, the prompt or the plan) before retrying');
       n.retries = (n.retries ?? 0) + 1;
       cleared = S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node }));
       S.judgments = S.judgments.filter(j => j.node !== ctx.node);
@@ -691,7 +711,7 @@ export async function mark(ctx) {
     n.state = to;
     const ev = { run_id: S.run_id, event: 'MARK', event_id: 'mark-' + randomUUID(), node: ctx.node, transition: ctx.transition,
       reason: ctx.reason, ...(cleared.length ? { cleared_judgments: cleared } : {}), timestamp: new Date().toISOString() };
-    note(S, 'MARK', { node: ctx.node, event_id: ev.event_id, ...(cleared.length ? { cleared_judgments: cleared } : {}) });
+    note(S, 'MARK', { node: ctx.node, event_id: ev.event_id, ...(cleared.length ? { cleared_judgments: cleared } : {}), ...(basis ? { retry_basis: basis } : {}) });
     S.outbox.push(ev);
     await E.commit();
     await deliver(E);
@@ -1065,5 +1085,10 @@ if (isEntrypoint(import.meta.url)) {
   main(process.argv.slice(2)).then(r => {
     process.stdout.write(JSON.stringify(r, null, 2) + '\n');
     if (r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true))) process.exitCode = 2;
-  }).catch(e => { process.stderr.write(`run-engine: ${e.message}\n`); process.exitCode = 1; });
+  }).catch(e => {
+    process.stderr.write(`run-engine: ${e.message}\n`);
+    // D11: the refusal code on stdout too, so a caller (the supervisor) tells a held run lock (wait) from a repeated refusal (no progress)
+    if (typeof e.code === 'string' && /^[a-z_]+$/.test(e.code)) process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
+    process.exitCode = 1;
+  });
 }

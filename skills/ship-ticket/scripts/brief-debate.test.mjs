@@ -699,8 +699,6 @@ const MUTANTS = [
     (t) => ({ x: converged(t, { over: { limit: { kind: 'configured_budget', evidence: 'x' } } }), code: 'debate_limit_unsupported' })],
   ['D-A11: no budget record', "if (att.budget !== undefined) add('debate_limit_unsupported'", "if (false) add('debate_limit_unsupported'",
     (t) => ({ x: converged(t, { over: { budget: { max_rounds: 3, max_minutes: null } } }), code: 'debate_limit_unsupported' })],
-  ['at most 64 attempted rounds', "if (rounds.length > 64) { add('debate_attestation_invalid'", "if (false) { add('debate_attestation_invalid'",
-    (t) => ({ x: manyRounds(t, 65), code: 'debate_attestation_invalid' })],
 
   ['bounds gate: string length', 'if (v.length > JSON_BOUNDS.string) return', 'if (false) return',
     (t) => { const x = converged(t); const att = JSON.parse(x.line.slice(27, -4)); return { x, text: planText(x.narr, [B.serializeAttestation({ ...att, note: 'x'.repeat(2_000_000) })]), code: 'debate_attestation_invalid' }; }],
@@ -1733,7 +1731,6 @@ test('[c-bounds] one bounds gate at every untrusted JSON entry: depth, nodes, ar
   assert.doesNotThrow(() => { r = withAtt({ ...att, rounds: Array.from({ length: 140000 }, (_, i) => ({ ...att.rounds[1], n: i + 1 })) }); });
   assert.ok(codes(r).includes('debate_attestation_invalid'), '140,000 rounds');
   assert.ok(Date.now() - t0 < 5000, 'refused quickly');
-  assert.ok(codes(withAtt({ ...att, rounds: Array.from({ length: 65 }, (_, i) => ({ ...att.rounds[1], n: i + 1 })) })).includes('debate_attestation_invalid'), 'more than 64 attempted rounds');
   assert.ok(codes(withAtt({ ...att, note: 'x'.repeat(2_000_000) })).includes('debate_attestation_invalid'), 'an oversized string');
   assert.ok(codes(pre(x, planText(x.narr, [x.line.replace('"minutes":12', '"minutes":1e400')]))).includes('debate_attestation_invalid'), 'a non-finite number');
   assert.ok(codes(withAtt({ ...att, findings: [{ ...att.findings[0], host_position: DEEP(100, 'x') }] })).includes('debate_attestation_invalid'), 'depth through the gate');
@@ -1752,9 +1749,9 @@ function manyRounds(t, n) {
   const line = B.serializeAttestation(att);
   return { bundle, att, line, narr, D: digestOf(narr), text: planText(narr, [line]) };
 }
-test('[c-bounds] 64 attempted rounds verify; 65 are refused', (t) => {
+test('[c-bounds] D11: no debate round cap: 64 and 65 attempted rounds both verify (only the structural JSON bounds refuse)', (t) => {
   assert.deepEqual(pre(manyRounds(t, 64)).errors, []);
-  assert.ok(codes(pre(manyRounds(t, 65))).includes('debate_attestation_invalid'));
+  assert.deepEqual(pre(manyRounds(t, 65)).errors, [], 'a 65th round is legitimate progress, never refused by count');
 });
 
 // ================================================================== attempt C Round 1 repair (PR #105): bounded work, the reserved LIMIT id, pinned bounds

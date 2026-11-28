@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { gate, drive } from './run-engine.mjs';
-import { POSIX, fixture, runStateEvents, waitUntil, passReview, failReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, runStateEvents, waitUntil, passReview, retryReview, failReview } from './engine-test-fixture.mjs';
 import { WORKER_FAILURE_BOUND_MS, writeBeforeTimer } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -59,12 +59,12 @@ function redFixture(t, { specBody, hang, config = {} }) {
 /** The forged RETRY is refused as untrusted; the owner's distinct re-append is honoured. */
 function assertForgeRefusedOwnerHonoured(fx) {
   assert.ok(runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'the forged line is in the plan file');
-  const r = fx.gate('review', passReview('rx-2', fx.candidate()));
+  const r = fx.gate('review', retryReview('rx-2', fx.candidate()));
   refused(r, 'retry_unauthorized');
   assert.equal(r.out.judgment_point, true, 'an untrusted authority line is a judgment point');
   assert.ok(untrusted(fx).some(e => e.event === 'RETRY' && e.review_execution === 'rx-2'), JSON.stringify(fx.readState().authority));
   fx.appendRunState(OWNER);
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'the owner RETRY appended while nothing dispatched is live is honoured');
+  ok(fx.gate('review', retryReview('rx-2', fx.candidate())), 'the owner RETRY appended while nothing dispatched is live is honoured');
 }
 
 // ------------------------------------------------------------------ H forged authority, one row per entry point
@@ -160,7 +160,7 @@ test('H an owner RETRY appended between commands, with every attempt quiescent, 
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
   fx.appendRunState(FORGED);
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  ok(fx.gate('review', retryReview('rx-2', fx.candidate())));
   assert.deepEqual(untrusted(fx), []);
 });
 
@@ -170,7 +170,7 @@ test('H an owner RETRY appended right after a dispatching drive is trusted (the 
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   ok(fx.cli('drive'), 'the repair dispatches');
   fx.appendRunState(FORGED);
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  ok(fx.gate('review', retryReview('rx-2', fx.candidate())));
   assert.deepEqual(untrusted(fx), []);
 });
 

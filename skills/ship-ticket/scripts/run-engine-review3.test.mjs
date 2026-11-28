@@ -34,7 +34,7 @@ import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node
 import { join, dirname, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { init, drive, gate } from './run-engine.mjs';
-import { POSIX, fixture, codes, runStateEvents, waitUntil, passReview, failReview, confirmReview,
+import { POSIX, fixture, codes, runStateEvents, waitUntil, passReview, retryReview, failReview, confirmReview,
   primaryReview, secondOpinion } from './engine-test-fixture.mjs';
 import { WORKER_FAILURE_BOUND_MS, ROOMY_HOST, writeBeforeTimer, groupGone } from './test-wait.test-helper.mjs';
 
@@ -194,7 +194,7 @@ test('E an overflow FAIL opens no repair, reaches no confirmation or SHIP_READY;
   refused(fx.gate('ship-ready', {}), 'review_not_accepted');
   refused(fx.gate('review', passReview('rx-2', cand)), 'retry_unauthorized');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
-  ok(fx.gate('review', passReview('rx-2', cand)));
+  ok(fx.gate('review', retryReview('rx-2', cand)));
   assert.equal(fx.gate('ship-ready', {}).out.code, 'ship_ready');
 });
 

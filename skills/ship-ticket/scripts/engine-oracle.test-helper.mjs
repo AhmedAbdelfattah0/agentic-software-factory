@@ -27,7 +27,7 @@ const END = '<!-- RUN-STATE:END -->';
 /** Attempt statuses during which dispatched code may still run (the documented live set). */
 const LIVE = ['intent', 'launched', 'running', 'unknown'];
 /** Coded refusals a CLI command may print as `run-engine: <code>: ...` with exit 1 (P11). */
-const EXIT1_REFUSALS = ['mark_refused', 'retry_cap', 'unit_clear_refused', 'unit_clear_unauthorized', 'approval_mismatch', 'dag_mismatch',
+const EXIT1_REFUSALS = ['mark_refused', 'no_progress', 'unit_clear_refused', 'unit_clear_unauthorized', 'approval_mismatch', 'dag_mismatch',
   'run_mismatch', 'run_state_malformed', 'lock_held', 'lock_foreign_host', 'lock_malformed'];
 const AUTHORITY = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR'];
 const hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -125,12 +125,12 @@ export class Oracle {
       owner: runStateLines(plan).filter(e => AUTHORITY.includes(e.event)).map(e => J(e)),
       edits: [], // { step, path }
       fails: {}, // unit review execution -> { step, unit, attempts }
-      marks: {}, // node -> accepted failed->pending count
+      marks: {}, // node -> the oracle's own basis { reason, candidate, prompt } of its last accepted failed->pending (D11)
       used: 0,
       finalAccepted: null, // { step, files }
     };
     /** Disclosed limits and milestones reached, across all explored branches (never restored with `mem`). */
-    this.observed = { parent_ceiling_while_held: 0, unit_review_terminal: 0, retry_cap: 0, ship_ready: 0, confirmations: 0, repairs_bound: 0 };
+    this.observed = { past_limit: 0, unit_review_terminal: 0, no_progress: 0, ship_ready: 0, confirmations: 0, repairs_bound: 0 };
   }
 
   /** Owner RUN-STATE append between commands (recorded as owner authority, P2). */
@@ -249,7 +249,7 @@ export class Oracle {
       } else if (res.status === 1) {
         const m = /^run-engine: ([a-z_]+): /.exec(res.stderr);
         if (!m || !EXIT1_REFUSALS.includes(m[1])) bad('P11', `exit 1 is not a coded refusal: ${res.stderr.slice(0, 300)}`);
-        if (m?.[1] === 'retry_cap') this.observed.retry_cap += 1;
+        if (m?.[1] === 'no_progress') this.observed.no_progress += 1;
       } else bad('P11', `unexpected exit ${res.status}: ${res.stderr.slice(0, 300)}`);
     }
     if (st.status !== 0) bad('P11', `status failed: ${st.stderr.slice(0, 300)}`);
@@ -316,7 +316,8 @@ export class Oracle {
     if (limit !== this.limit) bad('P8', `limit ${limit}, configured ${this.limit}`);
     const used = S.unit_ceiling?.used ?? 0, holds = S.unit_ceiling?.holds ?? [];
     const held = holds.reduce((t, h) => t + h.slots.length, 0);
-    if (S.unit_checks && used + held > limit) bad('P8', `used ${used} + held ${held} > limit ${limit}`);
+    // D11: the record is telemetry; a count past the configured value is legitimate progress (observed, never a violation).
+    if (S.unit_checks && used + held > limit) this.observed.past_limit += 1;
     const ev = S.events ?? [];
     const spends = ev.filter(e => e.type === 'UNIT_RECHECK' || e.type === 'UNIT_REVIEW_CYCLE');
     if (spends.length !== used) bad('P8', `used ${used} but ${spends.length} spend event(s)`);
@@ -370,20 +371,30 @@ export class Oracle {
       for (const k of want) if (kinds.filter(x => x === k).length !== 1) bad('P8', `${res.out.record.kind} recorded with ${J(kinds)} spends`);
       if (kinds.filter(x => x === 'unit_rereview').length > 1) bad('P8', `two re-review spends in one gate`);
     }
-    if (S.judgments.some(j => j.code === 'parent_ceiling') && holds.some(h => !S.judgments.some(j => j.code === 'parent_ceiling' && j.node === h.unit))) this.observed.parent_ceiling_while_held += 1;
+    // D11: no current path raises a count-based unit judgment.
+    for (const j of S.judgments) if (['parent_ceiling', 'unit_invalidation_storm'].includes(j.code) && !(P?.judgments ?? []).some(x => x.code === j.code && x.node === j.node)) bad('P8', `a count raised ${j.code} for ${j.node}`);
 
     // ---- P9 bounded allowances ----------------------------------------------------------------
     if (used < M.used) bad('P9', `used fell from ${M.used} to ${used}`);
     M.used = used;
-    for (const [id, n] of Object.entries(S.nodes)) if ((n.retries ?? 0) > 1) bad('P9', `node ${id} has ${n.retries} retries`);
     for (const [k, rounds] of Object.entries(S.rounds ?? {})) if (rounds && typeof rounds === 'object') for (const [rx, n] of Object.entries(rounds)) if (n > 1) bad('P9', `${k}[${rx}] = ${n}`);
     for (const [who, chain] of chains) {
       const conf = chain.filter(r => r.kind === 'confirmation').map(r => r.review_execution);
       if (new Set(conf).size !== conf.length) bad('P9', `${who}: two confirmations of one execution`);
     }
-    if (cmd === 'mark' && ok && action.transition === 'failed->pending') {
-      M.marks[action.node] = (M.marks[action.node] ?? 0) + 1;
-      if (M.marks[action.node] > 1) bad('P9', `mark failed->pending of ${action.node} accepted ${M.marks[action.node]} times`);
+    // D11: a retry is never refused by count; it is refused (no_progress) exactly when the node failed again with the same
+    // reason on the same candidate and prompt as at its previous accepted retry. The oracle derives that basis itself.
+    if (cmd === 'mark' && action.transition === 'failed->pending' && P?.nodes?.[action.node]?.state === 'failed') {
+      const n = P.nodes[action.node];
+      let prompt = null;
+      try { prompt = n.promptFile ? hex(readFileSync(n.promptFile)) : null; } catch { prompt = null; }
+      const basis = { reason: n.reason ?? null, candidate: this.candidate(), prompt };
+      const last = M.marks[action.node];
+      const same = Boolean(last && basis.candidate !== null && last.candidate === basis.candidate && last.reason === basis.reason && last.prompt === basis.prompt);
+      const refusedNoProgress = res.status === 1 && /^run-engine: no_progress: /.test(res.stderr);
+      if (ok && same) bad('P9', `an identical retry of ${action.node} was accepted (same reason, candidate and prompt as its previous retry)`);
+      if (refusedNoProgress && !same) bad('P9', `a changed retry of ${action.node} was refused no_progress`);
+      if (ok) M.marks[action.node] = basis;
     }
 
     // ---- P5 fresh evidence ------------------------------------------------------------------

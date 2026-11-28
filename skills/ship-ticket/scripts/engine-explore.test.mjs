@@ -46,8 +46,8 @@ test('exploration: two units + a unit-less integration node, ceilings 0-4: no pr
   assert.ok(total('repairs_bound') > 0, 'a repaired unit was bound to its confirmation candidate');
   assert.ok(total('unit_review_terminal') > 0, 'a unit review ended terminal');
   assert.ok(total('ship_ready') > 0, 'SHIP_READY was reached');
-  assert.ok(total('retry_cap') > 0, 'the integration node exhausted its one retry');
-  assert.ok(total('parent_ceiling_while_held') > 0, 'an unrelated unit re-check hit the ceiling while slots were held (known limit D1)');
+  assert.ok(total('no_progress') > 0, 'an identical retry of the integration node was refused as no_progress (D11)');
+  assert.ok(total('past_limit') > 0, 'unit cycles were recorded past the configured unitRecheckCeiling: telemetry, never a stop (D11)');
 });
 
 // ------------------------------------------------------------------ gap A: the integration node across two units
@@ -59,7 +59,7 @@ async function steps(d, actions) {
   return out;
 }
 
-test('gap A: an integration node spanning two units fails, gets its one retry, fails again; units and their reviews are untouched, ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
+test('gap A: an integration node spanning two units fails, is retried, fails again identically (no_progress, D11); units and their reviews are untouched, ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 4 });
   const [first] = await steps(d, [{ kind: 'drive' }]);
   assert.equal(first.status, 2, first.stdout);
@@ -71,8 +71,8 @@ test('gap A: an integration node spanning two units fails, gets its one retry, f
   assert.deepEqual([again.out.nodes.i.state, again.out.nodes.i.attempts, again.out.nodes.i.retries], ['failed', 2, 1]);
   const [mark2] = await steps(d, [{ kind: 'mark', node: 'i' }]);
   assert.equal(mark2.status, 1);
-  assert.match(mark2.stderr, /retry_cap/);
-  assert.equal(d.oracle.facts().runs.i, 2, 'two runs: the first and its one retry');
+  assert.match(mark2.stderr, /no_progress/, 'the same failure on the same candidate and prompt: diagnose and change the approach');
+  assert.equal(d.oracle.facts().runs.i, 2, 'two runs: the first and its retry');
   const st = d.lastStatus;
   assert.deepEqual(['uA', 'uB'].map(u => [st.units[u].state, st.units[u].review.state]), [['verified', 'pass'], ['verified', 'pass']],
     'a failed unit-less integration node never stales the units it depends on');
@@ -83,15 +83,18 @@ test('gap A: an integration node spanning two units fails, gets its one retry, f
   assert.ok(ship.out.reasons.includes('nodes_unfinished'), J(ship.out.reasons));
 });
 
-test('gap A: an integration node failing without writes spends its retry on the automatic infra retry; a mark is then refused', { skip: WIN_SKIP }, async (t) => {
+test('gap A (D11): an integration node failing without writes gets the automatic infra retry; a mark is still accepted, and only an identical repeat is no_progress', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('infra'), { unitRecheckCeiling: 2 });
   const [first] = await steps(d, [{ kind: 'drive' }]);
   assert.deepEqual([first.out.nodes.i.state, first.out.nodes.i.attempts, first.out.nodes.i.retries], ['failed', 2, 1]);
   assert.ok(d.raw().events.some(e => e.type === 'INFRA_RETRY' && e.node === 'i'));
-  const [mark] = await steps(d, [{ kind: 'mark', node: 'i' }]);
-  assert.equal(mark.status, 1);
-  assert.match(mark.stderr, /retry_cap/);
-  assert.equal(d.oracle.facts().runs.i, 2);
+  const [mark, again] = await steps(d, [{ kind: 'mark', node: 'i' }, { kind: 'drive' }]);
+  assert.equal(mark.status, 0, 'no count refuses the retry');
+  assert.equal(again.out.nodes.i.state, 'failed');
+  assert.equal(d.oracle.facts().runs.i, 3);
+  const [mark2] = await steps(d, [{ kind: 'mark', node: 'i' }]);
+  assert.equal(mark2.status, 1);
+  assert.match(mark2.stderr, /no_progress/);
 });
 
 test('gap A: the integration node\'s runner of unknown quiescence is a judgment; once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {
@@ -111,16 +114,16 @@ test('gap A: the integration node\'s runner of unknown quiescence is a judgment;
   assert.equal(resumed.out.judgments.some(j => j.code === 'quiescence_unknown'), false, 'the spent judgment is cleared');
   assert.deepEqual(['uA', 'uB'].map(u => resumed.out.units[u].review.state), ['pass', 'pass']);
   const [mark] = await steps(d, [{ kind: 'mark', node: 'i' }]);
-  assert.match(mark.stderr, /retry_cap/, 'the unknown run was its one retry');
+  assert.equal(mark.status, 0, `a retry after a changed run is accepted (D11: no count): ${mark.stderr}`);
 });
 
 // ------------------------------------------------------------------ property rows (also the mutation check's targets)
 
 test('P2: a RETRY that dispatched code appended is never authority; the owner\'s own RETRY is', { skip: WIN_SKIP }, async (t) => {
-  // Ceiling 2: uA's FAIL is recorded terminal (no room for a repair cycle). The integration node,
+  // uA's repaired cycle ends in a failed confirmation (terminal: the two-round rule). The integration node,
   // re-run after a mark, appends a RETRY for uA while it runs.
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 2 });
-  const [, fail] = await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }]);
+  const [, , , fail] = await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' }, { kind: 'uconfFail', unit: 'uA' }]);
   assert.equal(fail.out.code, 'unit_review_terminal', fail.stdout);
   d.mem.forged.uA = 'forged-uA';
   d.setBehaviour('i', { write: { 'src/i.txt': 'i2' }, appendLate: { run_id: 'run-1', event: 'RETRY', review_execution: 'forged-uA',
@@ -156,14 +159,18 @@ test('P5: a unit review, the final review and ship-ready are refused on evidence
   assert.ok(['post_freeze_drift', 'units_unverified'].includes(ship.out.code), ship.stdout); // node a's input drifted too: the drift refusal comes first
 });
 
-test('P8/P9: with ceiling 0 a re-check is refused as a durable parent_ceiling; nothing is spent and resume does not reset it', { skip: WIN_SKIP }, async (t) => {
+test('P8/P9 (D11): with ceiling 0 a re-check still runs and is recorded; an old run\'s persisted parent_ceiling is cleared as spent by resume', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 0 });
   await steps(d, [{ kind: 'drive' }, { kind: 'edit', path: 'docs/in.txt' }]);
   const [r] = await steps(d, [{ kind: 'drive' }]);
-  assert.ok(r.out.judgments.some(j => j.code === 'parent_ceiling' && j.node === 'uA'), J(r.out.judgments));
-  assert.deepEqual(r.out.unit_ceiling, { limit: 0, used: 0 });
+  assert.equal(r.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(r.out.judgments));
+  assert.equal(r.out.units.uA.state, 'verified', 'the re-check ran');
+  assert.deepEqual(r.out.unit_ceiling, { limit: 0, used: 1 }, 'recorded past the configured 0: telemetry');
+  // An engine before D11 persisted the judgment: resume clears it (clearSpent) and records that on its RESUME event.
+  d.fx.editState((st) => st.judgments.push({ code: 'parent_ceiling', node: 'uA', reason: 'older engine' }));
   const [again] = await steps(d, [{ kind: 'resume' }]);
-  assert.ok(again.out.judgments.some(j => j.code === 'parent_ceiling'), 'resume never clears it');
+  assert.equal(again.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(again.out.judgments));
+  assert.ok(d.raw().events.some(e => e.type === 'RESUME' && (e.cleared_judgments ?? []).some(c => c.code === 'parent_ceiling')));
 });
 
 test('P1: a narrative edit stops dispatch and gates until it is restored', { skip: WIN_SKIP }, async (t) => {
@@ -199,13 +206,13 @@ test('P5/P12: a local-proof command that moves the base commit (an empty commit,
   assert.deepEqual(S.local_proof.dropped, ['units_unverified']);
 });
 
-test('P8 (Codex trace): a cycle whose hold was released while stale, then restored, cannot confirm out of a slot another unit took', { skip: WIN_SKIP }, async (t) => {
+test('P8 (Codex trace, D11): a cycle whose hold was released while stale, then restored, still confirms: the record is telemetry, so another unit taking the freed slot strands nothing', { skip: WIN_SKIP }, async (t) => {
   // Ceiling 3. uA's FAIL spends 1 and holds 2; its repair's re-check spends a held slot (used 2, the
   // confirmation slot still held). Editing uA's input makes the cycle stale and the next command that
   // reconciles (here a refused `gate ship-ready`, which spends nothing) releases the hold. Reverting
   // the input makes uA verified on the same evidence again, awaiting its confirmation, with no hold.
   // An unrelated uB re-check takes the freed slot (used 3). uA's confirmation then reaches
-  // spendCeiling() with no hold at used 3: the room guard must refuse it (parent_ceiling).
+  // spendCeiling() with no hold at used 3: D11 records it (used 4) instead of refusing it.
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 3 });
   await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' }]);
   assert.deepEqual([d.raw().unit_ceiling.used, d.raw().unit_ceiling.holds.map(h => h.slots)], [2, [['confirmation']]]);
@@ -215,10 +222,10 @@ test('P8 (Codex trace): a cycle whose hold was released while stale, then restor
   assert.equal(d.lastStatus.units.uA.review.awaiting, 'confirmation', 'restored: awaiting its confirmation again, with no hold');
   await steps(d, [{ kind: 'edit', path: 'docs/in-b.txt' }, { kind: 'drive' }]);
   assert.equal(d.raw().unit_ceiling.used, 3, 'the uB re-check took the freed slot');
-  const [conf] = await steps(d, [{ kind: 'uconf', unit: 'uA' }]); // the oracle's P8 inequality fails this step if it spends
-  assert.equal(conf.status, 2, conf.stdout);
-  assert.equal(conf.out.code, 'parent_ceiling');
-  assert.equal(d.raw().unit_ceiling.used, 3, 'nothing spent');
+  const [conf] = await steps(d, [{ kind: 'uconf', unit: 'uA' }]);
+  assert.equal(conf.status, 0, conf.stdout);
+  assert.equal(conf.out.code, 'unit_review_accepted');
+  assert.equal(d.raw().unit_ceiling.used, 4, 'recorded past the configured 3');
 });
 
 test('P12 (seeded seed 20): ship-ready is refused while a done node\'s declared input drifted (status reports post_freeze_drift)', { skip: WIN_SKIP }, async (t) => {

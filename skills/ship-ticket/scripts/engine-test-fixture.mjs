@@ -389,6 +389,15 @@ export const secondOpinion = (candidate, over = {}) => ({ route: 'codex', review
 export const passReview = (rx, candidate, over = {}) => ({ review_execution: rx, kind: 'original',
   primary: primaryReview(candidate), second_opinion: secondOpinion(candidate), reconciliation: { dispositions: [] }, ...over });
 
+/**
+ * D11/Q7: an original review after a RETRY. It reports on every finding the predecessor's FAIL asked to fix (`carried`,
+ * the confirmation's checked_findings shape); the engine refuses a RETRY review that omits one (`incomplete_contract`).
+ */
+export const retryReview = (rx, candidate, over = {}, carried = ['F1']) => {
+  const r = passReview(rx, candidate, over);
+  return { ...r, primary: { ...r.primary, checked_findings: [...carried] } };
+};
+
 /** An original FAIL review whose one primary finding on `path` is to be fixed by the repair brief `promptFile`. */
 export const failReview = (rx, candidate, path, promptFile) => ({ review_execution: rx, kind: 'original',
   primary: primaryReview(candidate, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path }],

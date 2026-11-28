@@ -26,7 +26,7 @@ import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { drive } from './run-engine.mjs';
 import { groupAlive } from './engine-io.mjs';
-import { POSIX, fixture, waitUntil, passReview, failReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, waitUntil, passReview, retryReview, failReview } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -111,14 +111,14 @@ for (const [path, how, plant] of ROWS) {
     const pre = fx.cli('resume'); // a mutating command while the hidden break is present
     writeFileSync(fx.planFile, plant.normalize(readFileSync(fx.planFile, 'utf8'))); // an external rewrite between commands
     PATHS[path].resume(fx, r);
-    const post = fx.gate('review', passReview('rx-2', fx.candidate()));
+    const post = fx.gate('review', retryReview('rx-2', fx.candidate()));
     assert.deepEqual(trustedRetries(fx), [], `no planted RETRY is trusted: ${JSON.stringify(authority(fx))}`);
     assert.equal(post.out?.code, 'retry_unauthorized', `the revealed RETRY does not authorize rx-2: ${post.stdout}`);
     assert.equal(post.out.judgment_point, true, 'an untrusted authority line is a judgment point');
     assert.equal(r.status, 2, `the planting command is refused: ${r.stdout}${r.stderr}`);
     assert.ok(pre.out?.judgments?.some(j => j.code === 'run_state_malformed'), `a block with a hidden line break is rejected: ${pre.stdout}`);
     fx.appendRunState(OWNER);
-    ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'a distinct owner RETRY appended while nothing dispatched is live is honoured');
+    ok(fx.gate('review', retryReview('rx-2', fx.candidate())), 'a distinct owner RETRY appended while nothing dispatched is live is honoured');
   });
 }
 

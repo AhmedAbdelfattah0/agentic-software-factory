@@ -86,15 +86,20 @@ export const RECONCILE_BOUND_MS = 120 * 1000;
 export { ADMISSION_HELD_EXIT };
 /**
  * Outcomes that mean NOTHING RAN (the command never took effect in the engine): re-tried under a derived generation
- * `<gen>.r<k>`, at most this many times each, then the ticket alone is Blocked naming the op. `held`: admission held it;
- * `nothing_ran`: the engine recorded nothing (its run lock was held, a usage/bad_input refusal, a wrapper failure, a kill).
+ * `<gen>.r<k>`. `held`: admission held it; `nothing_ran`: the engine recorded nothing (its run lock was held, a
+ * usage/bad_input refusal, a wrapper failure, a kill). D11 (owner decision 2026-11-28): no count ends the retries.
+ * A host hold and a held run lock (LOCK_CODES) are WAITS, re-tried every tick without limit. Any other nothing-ran
+ * cause that repeats IDENTICALLY (the same cause twice in a row at the same engine seq: the generation base) is
+ * proven no progress: the ticket parks `no_progress` (recomputed every tick, never journal-Blocked) until the engine
+ * state moves.
  */
-export const RETRY_LIMITS = Object.freeze({ held: 30, nothing_ran: 4 });
-const RETRYABLE = new Set(Object.keys(RETRY_LIMITS));
+const RETRYABLE = new Set(['held', 'nothing_ran']);
 /** How long a settle waits for a launcher's group to vanish after its envelope before counting a probe. */
 const QUIESCE_WAIT_MS = 3000;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const LOCK_CODES = new Set(['lock_held', 'lock_timeout']);
+/** A nothing-ran outcome that is a wait for a real resource (host admission, another holder of the run lock). */
+const isWait = (r) => r?.outcome === 'held' || (r?.outcome === 'nothing_ran' && LOCK_CODES.has(r.cause));
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 /** Two unsuccessful review rounds on a candidate line end the review/repair loop (§7.1 rule 2). */
 export const MAX_FAILED_ROUNDS = 2;
@@ -201,17 +206,20 @@ function opFiles(dir, id) {
 
 /**
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
- * deterministic). `spent` names the exhausted cause (RETRY_LIMITS) and `last` the last retried op.
+ * deterministic). `last` is the last retried op. `stuck` is true when the last two recorded outcomes are the same
+ * non-wait nothing-ran cause (proven no progress at this engine seq); waits never make it true.
  */
 function launchGen(J, repo, key, op, base) {
-  const counts = { held: 0, nothing_ran: 0 };
-  let last = null;
+  let last = null, before = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
-    const out = o?.result?.outcome;
-    if (!RETRYABLE.has(out)) return { gen, last, spent: Object.keys(counts).find((c) => counts[c] >= RETRY_LIMITS[c]) ?? null };
-    counts[out] += 1;
+    if (!RETRYABLE.has(o?.result?.outcome)) {
+      const r = last?.result, p = before?.result;
+      const stuck = Boolean(r && p && !isWait(r) && !isWait(p) && r.outcome === p.outcome && r.cause === p.cause);
+      return { gen, last, stuck };
+    }
+    before = last;
     last = o;
   }
 }
@@ -433,7 +441,8 @@ function repairBrief(t, rx, findings) {
  * Collect one review execution exactly once: the engine's review chain is probed first; otherwise `gate review` runs as an
  * ADMITTED, DETACHED engine launch op (pid/pgid/leader_start/deadline persisted before the release byte, never a spawnSync
  * under the journal lock) and the classifier reads the chain or a logged refusal. A nothing-ran outcome (run lock held,
- * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`, bounded, then the ticket alone is Blocked.
+ * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`; a held lock waits, and the same other cause twice
+ * in a row parks the ticket `no_progress` (D11: never a count-based Block).
  */
 async function collect(J, ctx, t, { prefix, kind, rx, input }) {
   const repo = ctx.repo(t);
@@ -441,7 +450,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, input }) {
   const g = launchGen(J, repo, t.key, prefix, rx);
   const prior = J.op(opId(repo, t.key, prefix, g.gen));
   if (prior?.state === 'recorded') return prior.result?.outcome === 'collected' ? { collected: prior.op_id } : { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
-  if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: gate review recorded nothing ${RETRY_LIMITS[g.spent]} times (${g.last.result?.cause ?? g.spent})`, { op_id: g.last.op_id }) };
+  if (!prior && g.stuck) return { parked: 'no_progress', op_id: g.last.op_id, cause: g.last.result?.cause ?? null }; // D11: same cause twice, same seq
   let full = input;
   if (kind === 'original' && input.primary?.outcome === 'FAIL') {
     const findings = fixFindings(input);
@@ -510,7 +519,7 @@ async function stepTicket(J, ctx, t) {
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
     const prior = J.op(opId(ctx.repo(t), t.key, op, gen));
-    if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${cmd} did not run (${g.spent}, last ${g.last.result?.cause ?? g.spent}) ${RETRY_LIMITS[g.spent]} times`, { op_id: g.last.op_id }) };
+    if (!prior && g.stuck) return { parked: 'no_progress', op_id: g.last.op_id, cause: g.last.result?.cause ?? null }; // D11: same cause twice, same seq
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null };
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }) };

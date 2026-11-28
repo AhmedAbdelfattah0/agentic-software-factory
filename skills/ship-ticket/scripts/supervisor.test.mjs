@@ -440,15 +440,31 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
 
 // ------------------------------------------------------------------------------------------------- PR-5 review round 1 repairs
 
-test('nothing ran is never final: a lock_held drive is re-tried (derived generation) and completes; a persistent one Blocks naming the op', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'lock_once' } }, { key: 'T2', behaviour: { drive: 'lock' } }, { key: 'T3' }]);
-  const J = await settleAll(dir);
+test('nothing ran is never final (D11): a lock_held drive is re-tried and completes; a held run lock is a wait, never a Block; an identical refusal parks no_progress', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'lock_once' } }, { key: 'T2', behaviour: { drive: 'lock' } }, { key: 'T3' },
+    { key: 'T4', behaviour: { drive: 'bad_input' } }]);
+  await settleAll(dir, {}, 12).catch(() => {}); // T2 keeps waiting on the lock, so the world never settles: that is the point
+  const J = journal(dir);
   assert.ok(J.ship_ready.T1, 'the collision is retried, not parked no_progress');
   assert.equal(J.ops['rtest:T1:drive:s1'].result.outcome, 'nothing_ran');
   assert.equal(J.ops['rtest:T1:drive:s1.r1'].result.outcome, 'ran');
-  assert.equal(J.blocked.T2.code, 'retries_exhausted');
-  assert.match(J.blocked.T2.op_id, /drive:s1\.r3$/);
-  assert.ok(J.ship_ready.T3);
+  const t2 = Object.values(J.ops).filter((o) => o.ticket === 'T2' && o.op === 'drive' && o.result);
+  assert.equal(J.blocked.T2, undefined, 'a held run lock never Blocks, whatever the count');
+  assert.ok(t2.length > 4, `T2 kept waiting past the former nothing_ran limit of 4: ${t2.length} attempts`);
+  assert.ok(t2.every((o) => o.result.outcome === 'nothing_ran' && o.result.cause === 'lock_held'), JSON.stringify(t2.map((o) => o.result)));
+  assert.ok(J.ship_ready.T3, 'independent work continues');
+  const t4 = Object.values(J.ops).filter((o) => o.ticket === 'T4' && o.op === 'drive');
+  assert.deepEqual(t4.map((o) => [o.gen, o.result?.cause]), [['s1', 'bad_input'], ['s1.r1', 'bad_input']], 'the same refusal twice at the same seq: no third identical run');
+  assert.equal(J.blocked.T4, undefined, 'proven no progress parks (recomputed every tick), never a permanent journal Block');
+});
+
+test('admission held (D11): more holds than the former limit of 30 never Block the ticket', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
+  await settleAll(dir, {}, 34).catch(() => {});
+  const J = journal(dir);
+  const held = Object.values(J.ops).filter((o) => o.op === 'drive' && o.result?.outcome === 'held');
+  assert.ok(held.length > 30, `${held.length} holds recorded`);
+  assert.equal(J.blocked.T1, undefined, 'host pressure is a wait, never a Block');
 });
 
 test('the reconciled input is restricted to the review gate fields; an actionable FAIL carries the supervisor-owned repair brief', { skip: SKIP }, async (t) => {

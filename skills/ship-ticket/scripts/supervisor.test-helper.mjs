@@ -41,8 +41,11 @@ fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, tic
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
 if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
-if (beh === 'lock') { process.stderr.write('run-engine: lock_held'); process.exit(1); } // the engine refused before doing anything
-if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stderr.write('run-engine: lock_held'); process.exit(1); } }
+// the engine refused before doing anything; like run-engine.mjs main (D11) it prints the refusal code on stdout too
+const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); process.stdout.write(JSON.stringify({ code })); process.exit(1); };
+if (beh === 'lock') refuseCoded('lock_held');
+if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); refuseCoded('lock_held'); } }
+if (beh === 'bad_input') refuseCoded('bad_input'); // a deterministic refusal: the same cause every time
 if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));

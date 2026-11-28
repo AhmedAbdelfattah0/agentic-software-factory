@@ -12,8 +12,8 @@
  * tree at every read (unitStates): any invalidation of the unit's evidence (inputs, contract,
  * dependency, base) makes it `stale`. An accepted FAIL opens one finding-bound repair (kind
  * 'unit-review', through engine-attempts.mjs's review-repair authorization) limited to the unit's
- * declared writes; then one targeted confirmation. Every re-review, repair and confirmation spends
- * the run-wide unit ceiling (engine-units.mjs spendCeiling). `E` is run-engine.mjs's command context.
+ * declared writes; then one targeted confirmation. Every re-review, repair and confirmation is
+ * recorded in the run-wide unit record (engine-units.mjs spendCeiling; D11: telemetry, never a refusal). `E` is run-engine.mjs's command context.
  */
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -23,12 +23,10 @@ import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { retryEvent } from './engine-authority.mjs';
-import { unitStates, spendCeiling, ceiling, dict, releaseHold, releaseSlot, ceilingHolds } from './engine-units.mjs';
+import { unitStates, spendCeiling, dict, releaseHold, releaseSlot, ceilingHolds } from './engine-units.mjs';
 
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
-/** Repair, its post-repair re-check and its confirmation: the unheld slots opening a unit repair needs (1 spent, 2 held). */
-const REPAIR_RESERVE = 3;
 
 /** Whether the run records unit reviews (the bound DAG set config.unitReview: true). */
 export const unitReviewOn = (S) => S.unit_reviews !== undefined;
@@ -141,8 +139,9 @@ export const unitExecution = (S, rx) => unitReviewOn(S) && Object.values(S.unit_
 
 /**
  * `gate unit-review`: validate and record one unit review step (an original review or the targeted
- * confirmation of its repair). Refusals record nothing and raise no durable judgment; a FAIL the
- * ceiling cannot carry is recorded as terminal.
+ * confirmation of its repair). Refusals record nothing and raise no durable judgment; an overflow FAIL,
+ * a FAIL after the REVIEW freeze or one with no finding to fix is recorded as terminal (one repair per
+ * unit review execution: the two-round rule).
  */
 export function unitReviewGate(E, input, candidate) {
   const { S } = E;
@@ -201,16 +200,9 @@ function original(E, input, u, rv, v, bind, candidate) {
   const brief = input.repair_prompt_file;
   if (opens && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) return no('repair_prompt_missing', ['an accepted unit FAIL opens a repair: repair_prompt_file must be the absolute path of its brief']);
   const rereview = R.chain.some(r => r.kind === 'original');
-  // Decide the spend before any mutation. A repair holds its whole cycle (repair spent now; its
-  // re-check and confirmation held for it). A FAIL the ceiling cannot carry is recorded, terminal.
-  const { limit, used, reserved = 0 } = ceiling(S), room = limit - used - reserved;
-  const reCost = rereview ? 1 : 0, affordReview = reCost <= room;
-  if (!affordReview && v.record.outcome === 'PASS') {
-    return no('parent_ceiling', [`unit ${u}'s re-review needs one of the run's unit allowance; ${used} spent and ${reserved} held of ${limit} `
-      + '(config.unitRecheckCeiling): the owner decides'], { judgment_point: true });
-  }
-  const opensNow = opens && affordReview && room - reCost >= REPAIR_RESERVE;
-  const ceilingRefused = (opens && !opensNow) || !affordReview;
+  // A repair records its whole cycle (repair recorded now; its re-check and confirmation held for it).
+  // D11: the run-wide record is telemetry, so an accepted FAIL with findings always opens its ONE repair.
+  const opensNow = opens;
   if (retry) {
     R.chain.push({ review_execution: rx, kind: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by });
     note(S, 'UNIT_REVIEW_RETRY', { unit: u, review_execution: rx, predecessor: retry.predecessor, authorized_by: retry.authorized_by });
@@ -218,18 +210,18 @@ function original(E, input, u, rv, v, bind, candidate) {
   for (const r of S.repairs) if (r.unit === u && r.state === 'pending') {
     r.state = 'cancelled'; r.reason = `superseded by unit review ${rx}`; releaseHold(S, r.review_execution, 'superseded');
   }
-  if (rereview && affordReview) spendCeiling(S, u, 'unit_rereview', retry ? { cause: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by }
+  if (rereview) spendCeiling(S, u, 'unit_rereview', retry ? { cause: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by }
     : { cause: 'stale', predecessor: rv.review_execution, from_evidence: rv.reviewed_evidence, to_evidence: bind.evidence_id,
       invalidations: (S.unit_checks[u].causes ?? []).filter(c => c.evidence === rv.reviewed_evidence).map(c => c.cause) });
   const ev = S.unit_checks[u].evidence;
   const record = { ...v.record, ...bind, second_opinion_identity: input.second_opinion?.reviewer_identity ?? null,
-    repair_opened: opensNow, ...(ceilingRefused ? { ceiling_refused: true } : {}), seq: S.seq,
+    repair_opened: opensNow, seq: S.seq,
     ...(opensNow ? { binding: structuredClone(ev.binding), trees: dirTrees(E.ctx.repoRoot, ev.binding.fps) } : {}) };
   R.chain.push(record);
   note(S, 'UNIT_REVIEWED', { unit: u, review_execution: rx, kind: 'original', outcome: record.outcome, evidence: bind.evidence_id });
   if (opensNow) {
     spendCeiling(S, u, 'unit_repair', { cause: 'fail', review_execution: rx, findings: [...v.record.fix_findings] },
-      { reserve: REPAIR_RESERVE, hold: { review_execution: rx, slots: ['recheck', 'confirmation'] } });
+      { hold: { review_execution: rx, slots: ['recheck', 'confirmation'] } });
     S.repairs.push({ id: `repair-${rx}`, kind: 'unit-review', unit: u, review_execution: rx, writes: [...write_set], promptFile: brief,
       state: 'pending', old_candidate: candidate, evidence_id: bind.evidence_id });
     note(S, 'UNIT_REPAIR_ENQUEUED', { unit: u, review_execution: rx });
@@ -237,8 +229,6 @@ function original(E, input, u, rv, v, bind, candidate) {
   if (record.outcome === 'FAIL' && !opensNow) {
     return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: [v.record.overflow ? 'overflow FAIL: no repair opens'
       : S.freeze ? 'a unit FAIL after the REVIEW freeze opens no repair'
-      : ceilingRefused ? `the run's unit allowance cannot carry this FAIL's cycle (${used} spent and ${reserved} held of ${limit}; a repair needs `
-        + `${REPAIR_RESERVE}${reCost ? ' after the re-review' : ''}): recorded, no repair opens`
       : 'FAIL with no finding to fix: no repair opens', 'continuing needs an owner RETRY linked to this execution'] };
   }
   return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record, ...(opensNow ? { repair: { id: `repair-${rx}`, write_set: [...write_set] } } : {}) };
@@ -251,10 +241,7 @@ function confirmation(E, input, u, rv, v, bind) {
       + `${rv.awaiting ? `, awaiting ${rv.awaiting}` : ''}${rv.terminal ? ', terminal' : ''})`]);
   }
   if (!v.ok) return { judgment_point: false, ...v };
-  const { limit, used } = ceiling(S);
-  if (!spendCeiling(S, u, 'unit_confirmation', { cause: 'repair', review_execution: rx }, { slot: 'confirmation' })) {
-    return no('parent_ceiling', [`unit ${u}'s confirmation has no held slot and the run's unheld allowance is spent (${used} of ${limit}): the owner decides`], { judgment_point: true });
-  }
+  spendCeiling(S, u, 'unit_confirmation', { cause: 'repair', review_execution: rx }, { slot: 'confirmation' });
   const record = { ...v.record, ...bind, seq: S.seq };
   R.chain.push(record);
   note(S, 'UNIT_REVIEWED', { unit: u, review_execution: rx, kind: 'confirmation', outcome: record.outcome, evidence: bind.evidence_id });

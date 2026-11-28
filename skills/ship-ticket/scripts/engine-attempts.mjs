@@ -262,13 +262,18 @@ async function settleRunner(E, a) {
   }
 }
 
+/** D11: count-based unit judgments an older engine persisted; no current path raises them, so they are always spent. */
+const COUNT_LIMIT_CODES = new Set(['parent_ceiling', 'unit_invalidation_storm']);
+
 /**
  * Remove and return ({ code, node }[]) the SPENT judgments of `S`: a quiescence_unknown whose every
- * attempt has since been retired (its group proven gone), so the hazard it reported is over. A
+ * attempt has since been retired (its group proven gone), so the hazard it reported is over, and an
+ * old run's count-based `parent_ceiling` / `unit_invalidation_storm` (D11: counts are telemetry). A
  * worker's node stays failed (only mark retries it); a runner's gate can simply run again.
  */
 export function clearSpent(S) {
   const spent = (j) => {
+    if (COUNT_LIMIT_CODES.has(j.code)) return true;
     const mine = S.attempts.filter(a => a.node === j.node);
     return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && a.quiesced === true);
   };

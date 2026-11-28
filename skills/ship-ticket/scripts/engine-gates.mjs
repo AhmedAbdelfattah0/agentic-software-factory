@@ -195,6 +195,14 @@ async function reviewGate(E, input, candidate) {
       + 'so it is not owner authority; once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused)`]);
+    // D11/Q7: per-defect history across attempts. The RETRY review reports on every finding the predecessor's FAIL asked to
+    // fix (the confirmation's existing `checked_findings` shape); a finding still present keeps its id in `findings`, so an
+    // unrelated new defect never hides an unresolved recurring one. Refused before anything is recorded.
+    const carried = originals.at(-1).outcome === 'FAIL' ? (originals.at(-1).fix_findings ?? []) : [];
+    const reported = Array.isArray(input.primary?.checked_findings) ? input.primary.checked_findings : [];
+    const missing = carried.filter(id => !reported.includes(id));
+    if (missing.length) return gateNo('incomplete_contract', [`a RETRY review must report on every finding carried forward from ${predecessor} `
+      + `in primary.checked_findings (a finding still present keeps its id in findings): ${missing.join(', ')}`]);
   }
   if (S.freeze && !retry && candidate !== S.freeze.candidate) {
     return gateNo('stale_candidate', [`the work tree is ${candidate}, frozen is ${S.freeze.candidate}: unexpected drift after the freeze`]);
@@ -211,6 +219,7 @@ async function reviewGate(E, input, candidate) {
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
     input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording });
   if (!v.ok) return { judgment_point: false, ...v };
+  if (retry && Array.isArray(input.primary?.checked_findings)) v.record.checked_findings = [...input.primary.checked_findings];
   if (unitReviewOn(S)) {
     const stale = finalReviewRefusal(S, input);
     if (stale) return stale;
