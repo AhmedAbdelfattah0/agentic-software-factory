@@ -355,11 +355,16 @@ attempt whose boot ended (proven gone by boot identity); its measurement is UNQU
 measures nothing. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
-it (accepted limitation; no inactivity ceiling or heartbeat exists). Perfect cleanup is not a release requirement: an
-attempt that COMPLETED with a valid result (a worker whose result record() would accept; a runner whose sealed frame was
-accepted) and whose group cannot be proven gone gets one best-effort retire, then a `leftover_process` note on the
-attempt, its locks released, and the result is recorded; a failed attempt or one without a valid result keeps
-`quiescence_unknown`. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
+it (accepted limitation; no inactivity ceiling or heartbeat exists). While it waits it keeps its locks and its host claim
+(a hung heavy command holds a heavy slot: other heavy work is `held_heavy`; a hung supervisor tick holds the journal
+lock); `status` lists `live_attempts` (pid, start time) and `leftover_processes` for diagnosis. Perfect cleanup is not a release requirement: an
+attempt that COMPLETED with a valid result (a worker: the launcher's own envelope for that attempt and a result record()
+would accept, ownership included; a RED runner: an accepted sealed frame; a proof, unit, early or evidence check: an
+accepted frame with exit 0; for every runner no binding drift) and whose group cannot be proven gone gets one
+best-effort retire, then a `leftover_process` note on the attempt, its locks released, and the result is recorded, but
+only when the group is attributable (the launching engine process settles it, or its identity is verified). A group of
+unknown identity (a dead leader with live members, a reused pid), a failed attempt or one without a valid result keeps
+`quiescence_unknown` and its locks. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -1021,9 +1026,11 @@ is no prune.
   provided. Declare `port:`/`db:` locks within a run and use distinct ports per run.
 - Gemini/Antigravity adapters are template-only (above).
 - **N7, Windows (not a supported engine target).** Process-group quiescence cannot be proven on
-  Windows, so every engine attempt ends in `quiescence_unknown` and its node `failed`: no node
-  reaches `done` and no Windows run completes through the engine. `mark failed->pending` cannot
-  change that. The Windows CI job runs the harness tests that do not need a node to reach
+  Windows (no pgid). Since D10, an attempt settled by the engine process that launched it and
+  COMPLETED with a valid result ends `done` with a `leftover_process` note (its tree is not
+  observable); every other attempt (no valid result, or settled by recovery: resume, a later
+  gate, the sweep) ends in `quiescence_unknown` and its node `failed`, which `mark failed->pending`
+  cannot change. The Windows CI job runs the harness tests that do not need a node to reach
   `done`; the ones that do are skipped with an N7 reason. The carrier's own dispatch and shim
   resolution are exercised there.
 - Worker worktree isolation and join are deferred: ownership checks plus content

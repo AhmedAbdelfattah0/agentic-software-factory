@@ -83,11 +83,11 @@ env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
   --cd "<target-repo>" --read-only --effort high
 ```
 
-Send the brief on stdin. D10 (owner, 2026-11-28): execution duration is passive telemetry, so the relay's per-call
-`--timeout` is never a planning or review ceiling: omit it where the installed relay allows, and where the relay requires
-one pass the largest value it accepts. A relay result with `status: timeout` is a carrier failure (one `--session` resume,
-as below), never a stop of the debate or the review. The relay belongs to the general skills repository; removing its own
-watchdog is a follow-up there.
+Send the brief on stdin. D10 (owner, 2026-11-28): execution duration is passive telemetry, so no relay call carries an
+execution timeout: run the relay WITHOUT `--timeout` (its unbounded route; the installed relays default to no timeout).
+A relay that cannot run without a timeout is not used for planning or review work: use another supported route. A
+timeout may only bound infrastructure (a handshake or connection). A relay result with `status: timeout` is a carrier
+failure (one `--session` resume, as below), never a stop of the debate or the review.
 For a reply, add `--session <sessionId>` with the same environment and flags.
 On Windows, construct a copied child environment in Node, delete those two keys,
 and spawn the same installed relay with argument arrays; do not mutate persistent
@@ -108,7 +108,7 @@ from the word “credits” alone. This auth behavior follows the
 Both relays accept this shape, using the discovered absolute skill path:
 
 ```text
-node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high [--timeout <the relay's largest accepted value, only if it requires one>]
+node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high
 ```
 
 Send the self-contained brief on stdin; keep relay outputs in their default
@@ -197,9 +197,9 @@ provider/consumer contract checks in [plan.md](plan.md) before dispatch.
 
 There is no default call or minute cap. The plan header records
 no budget field: a stop that is not convergence is `UNRESOLVED` (see the
-outcomes below; `LIMIT_REACHED` is reserved). Duration is telemetry only (D10): a relay call is never
-stopped for running long; where the relay itself still requires a `--timeout`, see the dispatch note above, and one
-`--session` resume is allowed after a relay `status: timeout`; a timeout alone is never a debate limit.
+outcomes below; `LIMIT_REACHED` is reserved). Duration is telemetry only (D10): a relay call runs
+without `--timeout` and is never stopped for running long (see the dispatch note above); one `--session` resume is
+allowed after a relay `status: timeout` (a carrier failure); a timeout alone is never a debate limit.
 
 The ledger tracks canonical outstanding findings in one shared ledger, derived from
 the counterpart's response objects. A renamed or split finding may carry an alias

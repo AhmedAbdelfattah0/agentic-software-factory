@@ -131,7 +131,7 @@ run; a new ID is not permission to retry or reset limits.
 Time the round with `run-log.mjs` as [observability.md](observability.md) lists: a
 `start`/`end` pair per primary reviewer, second opinion, repair, confirmation and
 `review_reconcile`, each at the real start and end, never backfilled. A missing estimate or
-revision is recorded `unknown` and never block the round or its repair. `summary` flags
+revision is recorded `unknown` and never blocks the round or its repair. `summary` flags
 `missing_review_intervals`; `eval.mjs` reports the round timeline and concurrency.
 
 Give every initial reviewer the same `candidate_id`, changed-path list, retrieval

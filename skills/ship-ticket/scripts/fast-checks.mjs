@@ -27,7 +27,7 @@
  * Anything but a clean exit 0 is a FAIL: non-zero exit, timeout, signal, spawn error, invalid or empty
  * declaration, an unreadable file set. The verdict JSON holds enums, names and numbers only, never scanner
  * output (a secrets scanner echoes the secret); a failing check's output tail goes to stderr for the builder.
- * Each check runs in its own process group, killed on timeout (Windows: `taskkill /T`, tree state not observable).
+ * Each check runs in its own process group, reaped after it exits (POSIX); D10: no check is killed for its duration.
  * A declared command must itself exit non-zero on a finding (eslint warnings and `--exit-code 0` scanners pass T0); on Windows
  * a `.cmd` shim needs its real executable; a very large file list can exceed the OS argument limit (fails closed).
  * Exit: 0 pass or not_declared, 1 fail/refused, 2 usage.

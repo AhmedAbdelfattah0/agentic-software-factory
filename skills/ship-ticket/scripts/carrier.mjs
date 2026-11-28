@@ -549,8 +549,9 @@ export async function dispatch(config, deps = {}) {
   const netChanged = before && afterState ? changedPaths(before, afterState).filter(p => !under(p, plan.ownership.othersOwned)).sort() : null;
   // D10: perfect process cleanup is not a success requirement: a completed valid result whose descendants survived the
   // reap is still a success, recorded with `leftover_process: true` (telemetry, not a failure or a warning).
+  // An unavailable ownership check (git could not snapshot) is NOT success: only the process-tree conjunct was relaxed.
   const succeeded = !spawnError && !cancelled && code === 0 && !message.is_error
-    && (violations === null || violations.length === 0);
+    && violations !== null && violations.length === 0;
   return {
     schema: 'ship-ticket-harness-dispatch-v2', provider: plan.provider, phase: plan.phase, node_id: plan.node_id,
     attempt_id: plan.attempt_id, role: plan.role,

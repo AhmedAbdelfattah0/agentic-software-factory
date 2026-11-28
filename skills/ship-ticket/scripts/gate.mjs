@@ -314,7 +314,8 @@ export async function gateRed(input, deps) {
   for (const r of resources) state.locks[r] = attempt.attempt_id;
   await deps.commit(snapshot());
   // The only way to 'exited': retire() proves the whole group gone (or that it was never released), or, D10, a completed
-  // run with an accepted frame (`valid`) whose group is not proven gone leaves with a leftover_process note (retireOrLeave).
+  // run with an accepted frame and no binding drift (`valid`; a RED run legitimately exits non-zero) whose group is not
+  // proven gone leaves with a leftover_process note (retireOrLeave).
   const finish = async (envelope, valid = false) => {
     if (!(await retireOrLeave(state, attempt, deps.isGroupAlive, 'exited', { owned: true }, valid))) return false;
     attempt.envelope = envelope;
@@ -341,8 +342,9 @@ export async function gateRed(input, deps) {
     await deps.commit(snapshot());
     return refuse(state, RUNNER_REFUSALS.has(err?.code) ? err.code : 'runner_failed', [`gate runner failed to launch or complete: ${err?.message ?? err}`], { judgment_point: true });
   }
-  const valid = runnerCompleted(run);
-  if ((run?.quiescent !== true && !valid) || !(await finish({ exitCode: run.exitCode ?? null, timedOut: Boolean(run.timedOut),
+  const frame = runnerCompleted(run);
+  const valid = frame && (async () => ((await deps.verifyBinding?.()) ?? []).length === 0);
+  if ((run?.quiescent !== true && !frame) || !(await finish({ exitCode: run.exitCode ?? null, timedOut: Boolean(run.timedOut),
     ...(run.truncated === true ? { truncated: true, stdout_bytes: run.stdout_bytes } : {}) }, valid))) return unquiet();
 
   // The runner ran repository code: the approval binding must still hold before any evidence is committed.

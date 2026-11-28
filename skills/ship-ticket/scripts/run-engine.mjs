@@ -327,8 +327,17 @@ function view(E, transient = []) {
     telemetry_degraded: structuredClone(S.telemetry_degraded),
     ...(units ? { units: withReviews(S, unitProjection(S, E.ctx.repoRoot, cache), units), unit_ceiling: ceiling(S) } : {}),
     ...(unitReviewOn(S) ? { unit_reviews_pending: pendingReviews(S, units) } : {}),
-    ...(truncatedOutputs(S).length ? { truncated_outputs: truncatedOutputs(S) } : {}) };
+    ...(truncatedOutputs(S).length ? { truncated_outputs: truncatedOutputs(S) } : {}),
+    // D10 diagnosis (existing attempt fields only, shown only when present): what still runs, and completed attempts whose
+    // process group was not proven gone. A slow attempt and a hung one cannot be told apart; this is for the human.
+    ...(liveAttempts(S).length ? { live_attempts: liveAttempts(S) } : {}),
+    ...(leftovers(S).length ? { leftover_processes: leftovers(S) } : {}) };
 }
+const liveAttempts = (S) => (S.attempts ?? []).filter(a => a && ['launched', 'running', 'unknown'].includes(a.status))
+  .map(a => ({ attempt_id: a.attempt_id, kind: a.kind, node: a.node, status: a.status, pid: a.pid ?? null, pgid: a.pgid ?? null,
+    leader_start: a.leader_start ?? null, started_at: a.started_at ?? null }));
+const leftovers = (S) => (S.attempts ?? []).filter(a => a?.leftover_process)
+  .map(a => ({ attempt_id: a.attempt_id, kind: a.kind, node: a.node, ...a.leftover_process }));
 
 /** Record a sink failure as telemetry degradation (never a command failure). */
 function degrade(S, sink, ev, e) {

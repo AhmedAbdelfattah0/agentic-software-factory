@@ -213,8 +213,10 @@ table, and an in-flight worker is not one of them.
   budget.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
-  carrier/process status, and keep REVIEW's recovery budget and
-  reviewer-independence rules. The builder never takes over a review.
+  carrier/process status and verify the old worker has stopped (cancellation:
+  never a second writer beside a live one; this is not a time rule), and keep
+  REVIEW's recovery budget and reviewer-independence rules. The builder never
+  takes over a review.
 - **Execution duration is passive telemetry** (owner decision D10). No planning,
   building, testing, reviewing, repair or second-opinion work is stopped, failed
   or replaced because it ran longer than estimated: estimates and actual

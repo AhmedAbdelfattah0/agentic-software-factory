@@ -52,11 +52,17 @@ supervisor's per-op bounds) and actual durations are recorded; nothing warns or 
 timeouts remain and bound no development work: lock acquisition, connection and handshake (the subscription check),
 short git/ps/sysctl reads, the 5 s post-exit result-pipe close and the sweep's bounded bookkeeping subprocess.
 
-Limits (accepted): a slow attempt and a hung one cannot be told apart, so a hung one keeps its locks and the run waits
-until the owner ends it; process existence alone is not health. Perfect cleanup is not required: a completed attempt
-with a valid result whose group cannot be proven gone is recorded with a `leftover_process` note and its locks released
-(one best-effort retire first, never a signal to an unverified group); a failed attempt or one without a valid result
-keeps `quiescence_unknown`. A run state holding such a note is refused by a pre-D10 engine (`legacy_state`).
+Limits (accepted by the owner): a slow attempt and a hung one cannot be told apart, and process existence alone is not
+health. A hung attempt keeps its resource locks and its host claim; a hung heavy command (a drive or gate) holds a
+heavy slot, so other tickets' heavy work is held (`held_heavy`, paced retries; `long_hold` is flagged to the owner after
+24 h) and a hung supervisor tick holds the journal lock, so later ticks do nothing. Independent work therefore waits
+until a human (or the supervisor's existing recovery, once the process is gone) intervenes; `status` (its
+`live_attempts`: pid, start time) and the supervisor journal show what is still running. Perfect cleanup is not
+required: a completed attempt with a valid result (the launcher's own envelope for that attempt, a clean ownership
+check; a check runner must exit 0 with no binding drift) whose group cannot be proven gone is recorded with a
+`leftover_process` note and its locks released, but only when the group is attributable (the launching engine process
+settles it, or its identity is verified); a group of unknown identity, a failed attempt or one without a valid result
+keeps `quiescence_unknown` and its locks. A run state holding such a note is refused by a pre-D10 engine (`legacy_state`).
 
 ## Platform notes
 

@@ -248,9 +248,10 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   consumer and teardown of a resource any re-run entry declares. A consumer that passed against an earlier setup
   execution is therefore re-run with the new one, never reused. Under security policy 2 every entry re-runs, and prove
   (and REVIEW) also refuse `control_unproven` while an effective, unwaived pair spec is not `pass` (skipped, missing or
-  truncated report), as ship-ready does. A runner that COMPLETED with an accepted result frame but whose process group cannot be proven
-  gone gets one best-effort retire and is then recorded with a `leftover_process` note, its lock released (D10); a runner
-  without a valid result whose group cannot be proven gone stays `unknown` (`quiescence_unknown`), as before.
+  truncated report), as ship-ready does. A runner that PASSED (an accepted result frame, exit 0, no binding drift) but whose process group
+  cannot be proven gone gets one best-effort retire and is then recorded with a `leftover_process` note, its lock released
+  (D10); a failing runner (a non-zero exit is a failed check) or one without a valid result whose group cannot be proven
+  gone stays `unknown` (`quiescence_unknown`), as before.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, the first regular file with the execute bit), that file is fingerprinted, and the engine
   runs that resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)

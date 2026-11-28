@@ -1558,7 +1558,7 @@ const RETIRED_VOCABULARY = [
   // D10 (owner, 2026-11-28): execution duration is passive telemetry; no deadline, watchdog or time ceiling stops work.
   [/\benforce(?:s)? its deadline and cancel\b|\bSet the watchdog to the remaining ceiling\b|\benforceable primary-review deadlines? missing\b|\bverified\s+deadline\/cancellation route\b|\bdeadline\/cancellation capability\b/gi,
     'D10: execution duration is passive telemetry; no review deadline, watchdog or cancellation route is required', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
-  [/\bkilled on timeout\b|\bclamped to 1 s\.\.1 h for both validation and the\s+timer\b|\bin-process timers\s+remain the only enforcer\b|\bPreflight reliable deadline\b|\bnever retried automatically\b/gi,
+  [/\bkilled on timeout\b|\bclamped to 1 s\.\.1 h for both validation and the\s+timer\b|\bin-process timers\s+remain the only enforcer\b|\bPreflight reliable deadline\b|\btimeout \(never retried automatically\)/gi,
     'D10: no worker, runner or check is ended by elapsed time; timeoutMs is a recorded estimate', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   [/\bestimated (?:parallel )?(?:savings|saved time)\b/gi, 'ship-ticket reports measured concurrent overlap with timing limitations, not causal time savings', ['ship-ticket']],
   [/\boptional Codex opinion\b/gi, 'ship-ticket selects its optional counterpart from the host identity', ['ship-ticket']],

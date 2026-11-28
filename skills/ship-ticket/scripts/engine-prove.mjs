@@ -73,7 +73,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs) {
     launch.release();
     result = await launch.done;
   } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
-  if (!(await retireRunner(E.S, a, E.alive, result))) {
+  if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) {
     a.status = 'unknown';
     const reason = `cannot prove early-check runner group ${a.pgid ?? a.pid} (${node}) has exited; no early check recorded`;
     if (!E.S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === node)) E.S.judgments.push(judgment('quiescence_unknown', node, reason));

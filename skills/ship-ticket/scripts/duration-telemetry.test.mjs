@@ -16,6 +16,11 @@ import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
 import { prepareDispatch, prepareAgentTask } from './carrier.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { retireOrLeave, retireRunner } from './engine-quiesce.mjs';
+import { completedValid } from './engine-attempts.mjs';
+import { waitUntil } from './engine-test-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..', '..');
@@ -90,6 +95,89 @@ test('D10 compat: a state written before D10 with timed_out attempts, late_envel
   assert.equal(fx.readState().attempts.find(a => a.attempt_id === 'att-old-timeout').status, 'timed_out', 'the recorded field is kept as telemetry');
 });
 
+// ---------------------------------------------------------------- review round 1: the leftover exception is narrow
+
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('D10 R1-A the leftover exception needs an ATTRIBUTABLE group: a recovery settle of a valid result whose group identity is unknown stays strict (no signal, locks kept)', { skip: WIN_SKIP }, async (t) => {
+  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-live.pid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(await waitUntil(() => pidAlive(live.pid), 5000));
+  // a reused-looking leader (another start time recorded): groupIdentity 'unknown', never signalled
+  const S = { durable: true, locks: { 'db:test': 'att-x' } };
+  const a = { attempt_id: 'att-x', pid: live.pid, pgid: live.pid, leader_start: 'Thu Jan  1 00:00:00 1970', status: 'launched' };
+  assert.equal(await retireOrLeave(S, a, () => true, 'exited', {}, true), false, 'a valid result alone never unlocks an unattributable group');
+  assert.deepEqual([a.status, a.leftover_process, S.locks['db:test']], ['unknown', undefined, 'att-x']);
+  assert.ok(pidAlive(live.pid), 'and it was not signalled');
+  // the launcher's own settle (owned) of a valid result whose group cannot be probed: the leftover note, locks released
+  const S2 = { durable: true, locks: { 'db:test': 'att-y' } };
+  const b = { attempt_id: 'att-y', pid: 999997, pgid: 999997, leader_start: null, status: 'launched' };
+  assert.equal(await retireOrLeave(S2, b, () => null, 'exited', { owned: true }, () => true), true);
+  assert.deepEqual([b.status, Boolean(b.leftover_process), S2.locks['db:test']], ['exited', true, undefined]);
+});
+
+test('D10 R1-A engine: a crashed driver, a valid worker whose leader is dead and whose member lives: resume keeps quiescence_unknown and the lock; the dependent never runs', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }, { id: 'b', deps: ['a'], writes: ['src/a.txt'], resources: ['db:test'] }] });
+  const pidFile = join(fx.root, 'sleeper.pid');
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' }, sleeper: pidFile }, b: { write: { 'src/a.txt': 'b1' } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const engineUrl = pathToFileURL(join(HERE, 'run-engine.mjs')).href;
+  const script = join(fx.root, 'crash-driver.mjs');
+  writeFileSync(script, `import { drive } from ${JSON.stringify(engineUrl)};
+const ctx = JSON.parse(process.argv[2]);
+await drive({ ...ctx, verifySubscription: () => true, handleSignals: false,
+  hooks: { boundary(name) { if (name === 'after-release') process.kill(process.pid, 'SIGKILL'); } } });
+`);
+  const c = spawnSync(process.execPath, [script, JSON.stringify({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1', dagFile: fx.dagFile })], { env: fx.env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(c.signal, 'SIGKILL', c.stderr);
+  assert.ok(await waitUntil(() => { try { return Number(readFileSync(pidFile, 'utf8')) > 0; } catch { return false; } }, 20000), 'the member started');
+  const sleeper = Number(readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(sleeper, 'SIGKILL'); } catch { /* gone */ } });
+  const att = () => fx.readState().attempts.find(x => x.node === 'a');
+  assert.ok(await waitUntil(() => { try { return Boolean(JSON.parse(readFileSync(att().envelope_file, 'utf8'))); } catch { return false; } }, 20000), 'the worker completed');
+  assert.ok(await waitUntil(() => !pidAlive(att().pgid) && pidAlive(sleeper), 20000) || pidAlive(sleeper), 'the leader is gone, the member lives');
+  const { resume, drive } = await import('./run-engine.mjs');
+  await resume(fx.ctx());
+  const S = fx.readState(), a = S.attempts.find(x => x.node === 'a');
+  assert.deepEqual([a.status, a.leftover_process], ['unknown', undefined], JSON.stringify(a));
+  assert.equal(S.locks['db:test'], a.attempt_id, 'the lock is kept');
+  assert.ok(S.judgments.some(j => j.code === 'quiescence_unknown'));
+  await drive(fx.ctx());
+  assert.equal(fx.runs('b').length, 0, 'no second writer beside the unproven group');
+});
+
+test('D10 R1-D status shows the leftover note of a completed attempt (diagnosis from existing fields)', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { drive } = await import('./run-engine.mjs');
+  await drive(fx.ctx({ groupAlive: () => null }));
+  const st = fx.cli('status');
+  ok(st);
+  const [l] = st.out.leftover_processes ?? [];
+  assert.equal(l?.node, 'a', st.stdout);
+  assert.equal(typeof l.pgid, 'number');
+  assert.equal(st.out.live_attempts, undefined, 'nothing is live');
+});
+
+test('D10 R1-A a planted envelope is not completed evidence: wrong schema, another attempt id or an unbound stdout never counts as a valid result', () => {
+  const a = { attempt_id: 'att-1', out_file: '/x/att-1.out', provider: 'claude' };
+  const env = { schema: 'ship-ticket-engine-envelope-v1', attempt_id: 'att-1', stdout_file: '/x/att-1.out', exit_code: 0, spawn_error: null };
+  for (const bad of [{ ...env, schema: undefined }, { ...env, attempt_id: 'att-2' }, { ...env, stdout_file: '/tmp/forged.out' }, { exit_code: 0, stdout_file: '/x/att-1.out' }])
+    assert.equal(completedValid({}, a, bad), false, JSON.stringify(bad));
+});
+
+test('D10 R1-B a proof/check runner that exits non-zero is a FAILED attempt (strict), and a passing one with binding drift is not valid either', async () => {
+  const mk = () => ({ S: { durable: true, locks: { r: 'att-p' } }, a: { attempt_id: 'att-p', pid: 999996, pgid: 999996, leader_start: null, status: 'running' } });
+  let { S, a } = mk();
+  assert.equal(await retireRunner(S, a, () => null, { exitCode: 1, quiescent: false }, async () => []), false, 'exit 1: strict');
+  assert.equal(S.locks.r, 'att-p');
+  ({ S, a } = mk());
+  assert.equal(await retireRunner(S, a, () => null, { exitCode: 0, quiescent: false }, async () => [{ code: 'approval_mismatch' }]), false, 'drifted binding: strict');
+  ({ S, a } = mk());
+  assert.equal(await retireRunner(S, a, () => null, { exitCode: 0, quiescent: false }, async () => []), true, 'a clean pass: the leftover note');
+  assert.ok(a.leftover_process);
+});
+
 // ---------------------------------------------------------------- (c) validation: timeoutMs is an optional estimate
 
 test('D10 (c) timeoutMs is optional: the carrier and the DAG accept a task, a dispatch and a config without it', (t) => {
@@ -144,6 +232,20 @@ test('D10 (d) every setTimeout site in the sources is a classified infrastructur
   assert.deepEqual(found, Object.fromEntries(Object.entries(TIMER_SITES).map(([f, [n]]) => [f, n])));
 });
 
+/** Every setInterval and timers/promises site, classified like TIMER_SITES (review round 1 NIT). */
+const INTERVAL_SITES = {
+  'brief.mjs': [1, 'debate-probe watcher of the relay child (diagnostic probe)'],
+  'engine-test-fixture.mjs': [2, 'test fixture'],
+  'host-claims.mjs': [1, 'load sampler of a running admitted command (observation only, unref\'d)'],
+  'launcher.mjs': [2, 'the resource sampler of the plain and the sealed launcher (observation, never a kill)'],
+  'lib/durable-io.mjs': [1, 'timers/promises sleep between lock and fsync retries'],
+};
+
+test('D10 (d) every setInterval and timers/promises site in the sources is classified; none ends work', () => {
+  const found = Object.fromEntries(SOURCES.map(f => [f, (src(f).match(/setInterval\(|timers\/promises/g) ?? []).length]).filter(([, n]) => n > 0));
+  assert.deepEqual(found, Object.fromEntries(Object.entries(INTERVAL_SITES).map(([f, [n]]) => [f, n])));
+});
+
 test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no elapsed-time kill, and do carry the telemetry and settle paths', () => {
   const attempts = src('engine-attempts.mjs');
   const run = body(attempts, 'async function runAttempt(');
@@ -152,7 +254,7 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.doesNotMatch(run, /setTimeout|killGroup|taskkill|timedOut/);
   const settle = body(attempts, 'export async function settle(');
   assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false \} = \{\}\)/, 'settle takes no timeout or deadline flag');
-  assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, completedValid\(E, a, env\)\)/);
+  assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, \(\) => completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
 
   const runner = body(src('engine-io.mjs'), 'export function gateRunner(');

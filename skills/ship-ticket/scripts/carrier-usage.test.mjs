@@ -410,6 +410,19 @@ setTimeout(() => process.exit(0), 3000);
   assert.equal(result.leftover_process, false);
 });
 
+test('D10: an exit-0 dispatch whose ownership check is UNAVAILABLE (git could not snapshot) is not a success', { skip: process.platform === 'win32' && 'POSIX index trick' }, async (t) => {
+  const fx = fixture(t);
+  const env = fakeCli(t, fx, `import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
+writeFileSync('src/built.txt', 'ok');
+rmSync('.git/index', { force: true }); mkdirSync('.git/index');
+process.stdout.write(${JSON.stringify(CLAUDE_OUT)});
+`);
+  const result = await dispatch(config(fx), { env, verifySubscription: () => true, handleSignals: false });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.ownership_check, 'unavailable');
+  assert.equal(result.succeeded, false, 'only the process-tree conjunct was relaxed; an unverifiable ownership check never passes');
+});
+
 test('integration: abort signal cancels a running node', async (t) => {
   const fx = fixture(t);
   const started = join(fx.root, 'child-started');

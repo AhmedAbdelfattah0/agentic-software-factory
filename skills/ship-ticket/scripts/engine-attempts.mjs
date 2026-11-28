@@ -21,6 +21,8 @@ import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
+/** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
+const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const itemOf = (S, a) => (a.kind === 'repair' ? S.repairs.find(r => r.id === a.node) : S.nodes[a.node]);
 const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.code === code && j.node === node)) S.judgments.push(judgment(code, node, reason)); };
@@ -203,12 +205,14 @@ const unquiet = (S, a, item) => {
 };
 
 /**
- * D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result: record()'s own success predicate (exit 0, no
- * spawn error, a provider result) AND its ownership check (a snapshot is available and every change is inside its write set
- * or a verified RUN-STATE append). Read-only (no event). Anything else keeps the strict quiescence_unknown path.
+ * D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result: the launcher's own envelope for THIS attempt
+ * (its schema, `attempt_id` equal to the attempt's, `stdout_file` bound to the attempt's `out_file`), record()'s success
+ * predicate (exit 0, no spawn error, a provider result) AND its ownership check (a snapshot is available and every change is
+ * inside its write set or a verified RUN-STATE append). Read-only (no event). Anything else keeps the strict path.
  */
-function completedValid(E, a, env) {
-  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+export function completedValid(E, a, env) {
+  if (!env || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return false;
+  if (env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
@@ -242,7 +246,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     env ??= io.readJson(a.envelope_file);
     if (!env && alive === true) return 'live';
   }
-  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, completedValid(E, a, env)))) return unquiet(S, a, item);
+  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
   // Released and ran, but left no envelope (a crash): its usage is unknown, never zero, so the
   // budget is flagged unenforceable instead of admitting a redispatch against an under-count.

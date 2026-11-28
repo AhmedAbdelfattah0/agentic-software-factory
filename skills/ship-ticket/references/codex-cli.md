@@ -29,8 +29,8 @@ run its implementation workflow. It needs both the relay and the binary.
 
 Send the brief on stdin, with `--cd <repo>` (the repository itself or a linked
 worktree of it, never a snapshot copy), `--read-only --effort high`. Execution duration is passive telemetry (D10): the
-relay's `--timeout` is never a planning ceiling; omit it where the relay allows,
-else pass the largest value it accepts ([cross-model.md](cross-model.md)).
+relay runs without `--timeout` (its unbounded route); a relay that cannot run
+without one is not used for development work ([cross-model.md](cross-model.md)).
 Set `--out-dir <bundle root>/r<n>` inside the session scratch directory, outside
 the repo, so every round's `brief.txt`, `result.json` and `events.jsonl` sit under
 one bundle root for `debate-check` and `debate-retain`. Read `status`, `exitCode`,
@@ -128,8 +128,7 @@ substitute with `carrier.degraded: true` and the frozen acknowledgement, else
 
 The binary plus a verified cancellation route suffices; absence of the
 PLAN relay alone does not disable REVIEW. Prefer the existing read-only relay
-when available (its `--timeout`, where required, as in
-[cross-model.md](cross-model.md): never a review ceiling). The second opinion has
+when available, without `--timeout` (as in [cross-model.md](cross-model.md)). The second opinion has
 no time bound (duration is telemetry only): a slow leg keeps its ticket waiting.
 Otherwise use `codex exec -s read-only -c model_reasoning_effort=high` with the scope
 packet on stdin. An instructed `codex review` is also valid:
