@@ -19,7 +19,7 @@ const REAL_FIXTURE = join(HERE, 'fixtures', 'ci-snapshot', 'ticket-b-abf4d7ea-ac
 const REPLICA = join(HERE, 'fixtures', 'ci-classify', 'synthetic-linked-abf4d7ea');
 const REPO = 'acme/widgets', ORIGIN = 'https://api.github.com', SHA = 'abf4d7ea' + 'ab'.repeat(16);
 const BILL = BILLING_ANNOTATION_ALLOWLIST[0];
-// v2 (PR-6b): the message ACTUALLY RETRIEVED read-only on 2026-11-28 (StoreCraft ci run 46037984363, check run 140638171120)
+// v2 (PR-6b): the message ACTUALLY RETRIEVED read-only on 2026-11-28 (a consumer repository's ci run 46037984363, check run 140638171120)
 const BILL_TEXT = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings";
 // v1's text: never retrieved (the same message cut after "increased."); v2 does not carry it
 const V1_TEXT = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
@@ -537,7 +537,8 @@ test('v2: the retrieved real capture (6 zero-step billing jobs, 4 skipped deploy
   assert.equal(r.billing_allowlist_version, 'github-actions-billing-annotation-v2');
   assert.equal(r.rows.filter((x) => x.verdict === 'billing').length, 6);
   assert.equal(r.rows.filter((x) => x.verdict === 'outside_r3').length, 4);
-  assert.ok(!readdirSync(RETRIEVED, { recursive: true }).some((f) => /storecraft|ahmed/i.test(String(f))));
+  for (const f of readdirSync(RETRIEVED, { recursive: true }).map(String).filter((f) => f.endsWith('.jsonl'))) // sanitized: no owner or product name, in names or contents
+    assert.ok(!/storecraft|ahmed/i.test(f + readFileSync(join(RETRIEVED, f), 'utf8')), f);
 });
 test('v2: the v1-only text is now unavailable (never retrieved); an arbitrary CI failure annotation is never billing', () => {
   const v1 = classifySnapshot(snap(six().map((x) => ({ ...x, ann: [V1_TEXT] }))));

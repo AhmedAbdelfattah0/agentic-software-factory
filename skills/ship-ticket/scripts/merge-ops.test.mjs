@@ -2,7 +2,7 @@
  * PR-6b acceptance (CONSOLIDATED §7.2, §8 P3 merge-strategy negatives, G5 no-reuse negative, G6; AC1-AC4). Fake providers
  * only: the fake `gh` of merge-ops.test-helper.mjs (in process, and as the `gh` executable first on PATH for the REAL detached
  * merge children under the REAL durable launcher), a real temporary git worktree, the real wave journal. No network.
- * NOT covered here: real GitHub, real StoreCraft, a real deployment coupling.
+ * NOT covered here: real GitHub, a real consumer repository, a real deployment coupling.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -103,6 +103,10 @@ test('CI: green only for a valid snapshot of the exact head with no_failure_obse
   assert.deepEqual(codes(ciFailures(snap, { classification: 'unavailable' }, HEAD)), ['ci_not_green']);
   assert.deepEqual(codes(ciFailures({ ...snap, head_sha: BASE }, { classification: 'no_failure_observed' }, HEAD)), ['ci_not_green'], 'another head');
   assert.deepEqual(codes(ciFailures({ ...snap, state: 'incomplete' }, { classification: 'no_failure_observed' }, HEAD)), ['ci_not_green']);
+  // a check that does not exist yet is not in the snapshot: in-progress runs and absent required checks hold
+  assert.deepEqual(codes(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { incomplete: ['901'] })), ['ci_runs_in_progress']);
+  assert.deepEqual(codes(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { names: ['test'], required: ['test', 'lint'] })), ['required_check_missing']);
+  assert.deepEqual(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { names: ['test', 'lint'], required: ['lint'] }), []);
 });
 
 test('migration merge order: a migrations ticket waits for its deps and every earlier migrations ticket', () => {
@@ -133,10 +137,13 @@ jobs:
       name: production
       url: https://example.invalid
 `;
-test('AC4: environments and every environment a workflow names are coupled (StoreCraft-shaped workflow_run deploy); unknowns are uncovered', () => {
+test('AC4: environments and every environment a workflow names are coupled (consumer-shaped workflow_run deploy); unknowns are uncovered', () => {
   const w = workflowCoupling(DEPLOY_YML);
   assert.deepEqual(w.environments, ['not-a-key', 'production', 'staging'], 'over-approximates (a block-scalar line raises too), never under');
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: ${{ inputs.env }}\n').unknown, ['environment_unresolved@3']);
+  // a workflow_dispatch input NAMED environment (a block mapping with no name: before the indentation returns) never throws
+  const dispatch = workflowCoupling('on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        options: [a, b]\njobs:\n  x:\n    runs-on: u\n');
+  assert.deepEqual([dispatch.environments, dispatch.unknown], [[], ['environment_unresolved@4']], 'unresolved, hence uncovered: fail safe');
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: { name: prod, url: x }\n').environments, ['prod']);
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: org/infra/.github/workflows/deploy.yml@v1\n').unknown, ['remote_reusable_workflow:org/infra/.github/workflows/deploy.yml@v1']);
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: ./.github/workflows/local.yml\n  b:\n    steps:\n      - uses: actions/checkout@v4\n').unknown, []);
@@ -186,7 +193,8 @@ function child(t, over = {}) {
     state_file: state, state_sha256: createHash('sha256').update(S).digest('hex'), candidate_id: X, merged: [], earlier_migrations: [], ...over.input };
   const git = over.git ?? ((cwd, args) => (args[0] === 'rev-parse' ? { status: 0, stdout: `${HEAD}\n` } : { status: 0, stdout: '' }));
   const inputFile = join(dir, 'in.json');
-  return { dir, worldFile, run: () => runMerge(input, inputFile, { gh: fakeGh(worldFile), git }), inputFile, input };
+  const candidate = over.candidate ?? (() => ({ candidate_id: X }));
+  return { dir, worldFile, run: () => runMerge(input, inputFile, { gh: fakeGh(worldFile), git, candidate }), inputFile, input };
 }
 
 test('child: every condition holds -> exactly one merge command with the exact argv, confirmed by reconcile', async (t) => {
@@ -217,6 +225,11 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['second opinion not a PASS', { state: { review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'FAIL' }] } }, 'second_opinion_pass_unproven', 'prevented'],
     ['migration order', { input: { classes: ['migrations'], ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: ['T0'] } } }, 'migration_order_pending', 'held'],
     ['no allowed merge method', { world: { repo_settings: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: true } } }, 'merge_method_unavailable', 'prevented'],
+    ['head commit is not the reviewed candidate (HEAD matches, tree clean)', { candidate: () => ({ candidate_id: 'another' }) }, 'candidate_not_head', 'prevented'],
+    ['one green check while another run of the head is still in progress', { world: { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] } }, 'ci_runs_in_progress', 'held'],
+    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
+    ['a required check (classic protection) is absent', { world: { branch: { name: 'main', protected: true, protection: { required_status_checks: { contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
+    ['a merge queue is required', { world: { rules: [{ type: 'merge_queue' }] } }, 'merge_queue_unsupported', 'prevented'],
   ];
   for (const [label, over, code, outcome] of cases) {
     const c = child(t, over);
@@ -271,7 +284,9 @@ async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world =
     const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
     g('init', '-q'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c');
     heads[x.key] = g('rev-parse', 'HEAD');
-    writeState(dir, x.key, greenState(x.state));
+    // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
+    const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
+    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState(x.state)).replaceAll(`"${X}"`, JSON.stringify(cand))));
     const w = greenWorld({ ...world, ...x.world });
     const set = (o) => JSON.parse(JSON.stringify(o).replaceAll(HEAD, heads[x.key]));
     writeFileSync(join(dir, `gh-${x.key}.json`), JSON.stringify(set(w)));

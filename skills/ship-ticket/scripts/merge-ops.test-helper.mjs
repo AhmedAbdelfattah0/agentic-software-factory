@@ -31,7 +31,7 @@ export function greenWorld(over = {}) {
     repo: REPO,
     pr: { number: 7, state: 'open', merged: false, draft: false, merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
-    check_runs: [check], runs: [{ id: 900, run_attempt: 1 }], jobs: { '900-1': [job] }, annotations: {},
+    check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false }, jobs: { '900-1': [job] }, annotations: {},
     environments: [], rules: [{ type: 'pull_request' }],
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
@@ -79,6 +79,7 @@ export function fakeGh(worldFile) {
     if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);
     if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
     if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
+    if (path.startsWith(`${R}/branches/`)) return ok(W.branch);
     m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
     if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
     m = /\/git\/blobs\/([0-9a-z]+)/.exec(path);

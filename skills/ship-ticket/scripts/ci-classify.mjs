@@ -57,7 +57,7 @@ export const SNAPSHOT_SCHEMA = SNAPSHOT_SCHEMA_ID;
 export const BILLING_MAX_SECONDS = 10;
 /**
  * BILLING ALLOWLIST v2 (PR-6b, CONSOLIDATED §7 B / G6): an EXACT table built from the annotation ACTUALLY RETRIEVED read-only
- * on 2026-11-28 (`gh api repos/<owner>/<repo>/check-runs/140638171120/annotations`, the StoreCraft `ci` run 46037984363
+ * on 2026-11-28 (`gh api repos/<owner>/<repo>/check-runs/140638171120/annotations`, a consumer repository's `ci` run 46037984363
  * `verify` job, head da7371c1; the same message on all 6 zero-step jobs of that head). The snapshot carries only the
  * annotation `message`, so the table is of messages, compared whole (no substring, no case folding, no trimming). The
  * retrieved annotation's other fields (path `.github`, start_line 1, end_line 1, annotation_level `failure`, title '') are

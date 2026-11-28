@@ -62,6 +62,7 @@ import { classifySnapshot } from './ci-classify.mjs';
 import { opId, MAX_PROBES } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { SENSITIVE_CLASSES } from './wave.mjs';
+import { baseCandidate } from './engine-base-read.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -186,11 +187,19 @@ export function prFailures(pr, cmp, input, S) {
   return f;
 }
 
-/** CI: green only for a valid snapshot of the exact head that classifies no_failure_observed. Billing is never green (AC2). */
-export function ciFailures(snapshot, classification, head) {
+/**
+ * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
+ * still in progress and every REQUIRED check (branch rules + classic protection) present among its check runs. Billing is never
+ * green (AC2). `ci` = { incomplete: [run ids], names: [check-run names], required: [contexts] } (optional for a pure call).
+ */
+export function ciFailures(snapshot, classification, head, ci = {}) {
   if (!isObj(snapshot) || snapshot.state !== 'snapshot_valid' || snapshot.head_sha !== head) return [pending('ci_not_green', `snapshot ${snapshot?.state ?? 'unread'}: ${(snapshot?.reasons ?? []).slice(0, 3).join(', ')}`)];
   const c = classification?.classification;
-  if (c === 'no_failure_observed') return [];
+  if (c === 'no_failure_observed') {
+    if ((ci.incomplete ?? []).length) return [pending('ci_runs_in_progress', ci.incomplete.join(', '))];
+    const missing = (ci.required ?? []).filter((r) => !(ci.names ?? []).includes(r));
+    return missing.length ? [pending('required_check_missing', missing.join(', '))] : [];
+  }
   if (c === 'failed_code' || c === 'ci_mixed_execution') return [hard('ci_failed', c)];
   if (c === 'billing_blocked') return [pending('ci_billing_blocked', 'AC2: no qualified CI equivalent counts; prevented until valid CI evidence exists')];
   return [pending('ci_not_green', c ?? 'unclassified')];
@@ -219,9 +228,13 @@ export function workflowCoupling(text) {
     const m = /^(\s*)(?:-\s+)?(["']?)environment\2\s*:(.*)$/.exec(lines[i]);
     if (m) {
       let value = clean(m[3]);
-      if (value === '') { // block mapping: its `name:` on a deeper line
-        const name = lines.slice(i + 1).find((l, j, a) => /^\s*\S/.test(l) && (l.match(/^\s*/)[0].length <= m[1].length ? (a.length = j, false) : /^\s*name\s*:/.test(l)));
-        value = name ? clean(name.replace(/^\s*name\s*:/, '')) : '';
+      if (value === '') { // block mapping: its `name:` on a deeper line, before the indentation returns to the key's
+        for (let j = i + 1; j < lines.length; j++) {
+          if (!/^\s*\S/.test(lines[j]) || /^\s*#/.test(lines[j])) continue;
+          if (lines[j].match(/^\s*/)[0].length <= m[1].length) break;
+          const n = /^\s*name\s*:(.*)$/.exec(lines[j]);
+          if (n) { value = clean(n[1]); break; }
+        }
       } else if (value.startsWith('{')) value = clean(/name\s*:\s*([^,}]+)/.exec(value)?.[1] ?? '');
       if (!value || value.includes('${{')) unknown.push(`environment_unresolved@${i + 1}`); else envs.add(value);
     }
@@ -345,7 +358,27 @@ export function captureCi(gh, repo, head, dir) {
     writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.value.flat().map((x) => JSON.stringify(x)).join('\n') + '\n');
   }
   const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
-  return { ok: true, snapshot, classification: classifySnapshot(snapshot) };
+  // a check run that does not exist yet (a job behind `needs:`, a late workflow) is not in the snapshot: hold while any run of the head is not completed
+  const incomplete = runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r.status !== 'completed').map((r) => String(r.id));
+  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, names: [...new Set(cr.value.flatMap((p) => p.check_runs ?? []).map((c) => c.name))] };
+}
+
+/**
+ * The required checks of the base branch: rulesets (`rules/branches`, type required_status_checks) plus classic protection
+ * (`branches/<ref>`: protection.required_status_checks contexts/checks); and whether a merge queue is required. -> { required,
+ * merge_queue } | { unreadable }. An empty set means none is declared (reported, not assumed green beyond the snapshot).
+ */
+export function requiredChecks(gh, repo, ref) {
+  if (typeof ref !== 'string' || !ref) return { unreadable: 'no base ref' };
+  const rules = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
+  if (!rules.ok) return { unreadable: `branch rules ${rules.reason}` };
+  const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
+  if (!branch.ok) return { unreadable: `branch ${branch.reason}` };
+  const list = rules.value.flat();
+  const fromRules = list.filter((r) => r?.type === 'required_status_checks').flatMap((r) => r.parameters?.required_status_checks ?? []).map((c) => c?.context);
+  const p = branch.value?.protection?.required_status_checks;
+  const fromClassic = [...(Array.isArray(p?.contexts) ? p.contexts : []), ...(Array.isArray(p?.checks) ? p.checks.map((c) => c?.context) : [])];
+  return { required: [...new Set([...fromRules, ...fromClassic].filter((c) => typeof c === 'string' && c))].sort(), merge_queue: list.some((r) => r?.type === 'merge_queue') };
 }
 
 /** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
@@ -387,12 +420,19 @@ export async function runMerge(input, inputFile, io = {}) {
   let S = null;
   try {
     const bytes = readFileSync(input.state_file);
-    if (sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
+    if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));
   failures.push(...migrationFailures(input));
-  failures.push(...worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []));
+  const tree = worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []);
+  failures.push(...tree);
+  if (S && !tree.length) { // HEAD is the head and the tree is clean: the engine's own candidate id of it must be the reviewed X
+    let c;
+    try { c = (io.candidate ?? ((wt, st) => baseCandidate(wt, st, st.pinned_exclusions ?? [])))(input.ticket.worktree, S); } catch (e) { c = { reason: e.message }; }
+    if (typeof c?.candidate_id !== 'string') failures.push(pending('candidate_unreadable', c?.reason ?? null));
+    else if (c.candidate_id !== input.candidate_id) failures.push(hard('candidate_not_head', `head commit candidate ${c.candidate_id}, reviewed ${input.candidate_id}`));
+  }
   const prR = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
   const pr = prR.ok ? prR.value : null;
   if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
@@ -402,8 +442,11 @@ export async function runMerge(input, inputFile, io = {}) {
   const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? ghJson(gh, `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
   failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
   if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
+  const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : { unreadable: 'no PR' };
+  if (req.unreadable) failures.push(pending('required_checks_unreadable', req.unreadable));
+  if (req.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
-  failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha) : [pending('ci_unreadable', ci.reason)]));
+  failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
   const B = S ? recordedBase(S) : null;
   if (pr && B) {
     const c = readCoupling(gh, input.repo, pr.base?.ref ?? B.ref, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
@@ -480,9 +523,13 @@ export async function mergeStep(J, ctx, t, S) {
 
 /** The child's input: pointers and the journal-derived facts; every condition is re-read by the child itself. */
 function childInput(ctx, J, t, S, pub, mode) {
-  const file = ctx.deps.stateFile(t);
-  let digest = null;
-  try { digest = sha256(readFileSync(file)); } catch { /* the child reports engine_state_unreadable */ }
+  let file = null, digest = null;
+  try {
+    file = ctx.deps.stateFile(t);
+    const bytes = readFileSync(file);
+    // bound to the state stepTicket read BEFORE nextStep: equal bytes now means the state did not move across that read
+    if (JSON.stringify(JSON.parse(bytes.toString('utf8'))) === JSON.stringify(S)) digest = sha256(bytes);
+  } catch { /* the child reports engine_state_unreadable / engine_state_moved: a hold, never a Block */ }
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const order = ctx.manifest.tickets.map((x) => x.key);
   const earlier = ctx.manifest.tickets.slice(0, order.indexOf(t.key)).filter((x) => (x.merge_class?.sensitive ?? []).includes('migrations')).map((x) => x.key);
