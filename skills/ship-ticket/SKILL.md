@@ -47,8 +47,9 @@ tool or delegated task returns. End the assistant turn only in one of these stat
 The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.
 
 Do not ask whether to continue work the approved plan already authorizes. A
-recoverable timeout or optional companion failure invokes its fallback and
-continues; reporting the degradation is not a pause.
+recoverable infrastructure or handshake timeout, or an optional companion
+failure, invokes its fallback and continues; duration alone is never a failure
+and never reroutes the second opinion. Reporting the degradation is not a pause.
 
 **The approved plan is scoped authorization.** It authorizes that ticket's (or
 that batch's) approved scope only, never later tickets and never permanently.
@@ -212,8 +213,9 @@ table, and an in-flight worker is not one of them.
   budget.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
-  carrier/process status. Then verify cancellation, and keep REVIEW's deadline,
-  recovery budget and reviewer-independence rules. The builder never takes over a
+  carrier/process status. Then verify cancellation, and keep REVIEW's recovery
+  budget and reviewer-independence rules (a second-opinion leg's duration is
+  telemetry only, never a deadline). The builder never takes over a
   review.
 - A reply of "still running" is valid only if a watcher or an active bounded
   wait covers that item.
@@ -267,8 +269,10 @@ Determine these during UNDERSTAND and record them in the plan:
   with the primary review;
 - the available concurrent worker width and whether the carrier safely supports
   simultaneous disjoint writes in the target worktree;
-- the primary, second-opinion and confirmation time ceilings and a verified
-  deadline/cancellation route, not merely a timed native wait.
+- the primary and confirmation time ceilings and a verified
+  deadline/cancellation route, not merely a timed native wait; the second
+  opinion has no time ceiling (its duration is telemetry only) and needs only a
+  verified cancellation route.
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually

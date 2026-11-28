@@ -462,14 +462,17 @@ not a charge. Use the harness `parallel_group` (run-ID prefixed) as the wave ID.
 Before each authorized REVIEW execution, allocate `review_execution=review-<opaque>`
 and attach it to its phase, reviewer, repair and confirmation events. The prefix
 prevents numeric metric coercion. Record candidate ID, host/counterpart, skill
-revision or content hash, configured primary/recovery/optional/confirmation
-ceilings and whether deadlines are enforced. A `RETRY` (the Factory's or the owner's, per the judgment-code table) keeps the
+revision or content hash, configured primary/recovery/confirmation ceilings, the
+second-opinion estimate (plan.md `second_opinion_estimate`: telemetry only, never
+a ceiling) and whether deadlines are enforced. A `RETRY` (the Factory's or the owner's, per the judgment-code table) keeps the
 workflow run ID but gets a new execution ID and predecessor; generating an ID
 never authorizes a retry. Legacy unlabelled events remain unknown execution scope.
 
 Use metrics `candidate_id`, `host_agent`, `counterpart_agent`, `skill_revision`,
 `primary_ceiling_ms`, `recovery_ceiling_ms`, `optional_ceiling_ms`,
-`confirmation_ceiling_ms`, `deadline_enforcement=enforced|advisory`, and
+`confirmation_ceiling_ms` (`optional_ceiling_ms` keeps its legacy name but records
+the second-opinion ESTIMATE as telemetry: no ceiling, no degradation from a slow
+second opinion), `deadline_enforcement=enforced|advisory`, and
 `previous_review_execution` on a retry. Put execution metadata on its REVIEW
 phase start; put the ID and current candidate on each activity. Confirmation
 binds the repaired candidate, not the initial candidate; never change identity
@@ -659,7 +662,9 @@ judging the redesign. The redesign is working when:
   authorized execution, with no contradictory observed/declared counters;
 - full-stack BUILD shows one group containing both `frontend_build` and
   `backend_build`, with non-zero overlap unless concurrency was declared degraded;
-- optional reviewer timeouts appear as degradations, not stalled workflows.
+- optional reviewer timeouts (an extra pass such as CodeRabbit) appear as
+  degradations, not stalled workflows; the mandatory second opinion has no
+  timeout (its duration is telemetry only; a slow leg keeps its ticket waiting).
 
 Investigate an old open phase with no open wait against transcript/carrier
 evidence before calling it a continuation defect. For the next full-stack trial,
