@@ -79,6 +79,8 @@ export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRe
  */
 export const PUBLISH_RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
 const WAITS = new Set(['parked', 'waiting']);
+/** At most this many reported delta paths feed a wait's wake key (the rest of a huge delta is covered by HEAD/ref/index only). */
+const DELTA_MAX = 200;
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const CANDIDATE = /^[0-9a-f]{64}$/;
 const REMOTE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -223,11 +225,12 @@ export function bindContent(s, { oid = null } = {}) {
   const h = headFacts(s.worktree, s.branch, s.exclusions);
   if (!h.ok) return { ok: false, outcome: 'not_applied', code: 'head_unreadable', reason: h.reason };
   if (oid !== null && h.head !== oid) return { ok: false, outcome: 'refused', code: 'publish_head_moved', reason: `HEAD is ${h.head}, not the adopted ${oid}` };
-  if (!h.on_branch) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'publish_branch_mismatch', reason: `HEAD is not refs/heads/${s.branch}` };
-  if (oid === null && h.head === s.merge_base) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet: the supervisor adopts it, never creates it (ship.md "One commit")' };
+  const facts = { delta: h.delta.slice(0, 200) }; // a parked wait's wake key watches these paths
+  if (!h.on_branch) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'publish_branch_mismatch', reason: `HEAD is not refs/heads/${s.branch}`, facts };
+  if (oid === null && h.head === s.merge_base) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet: the supervisor adopts it, never creates it (ship.md "One commit")', facts };
   if (h.parents.length !== 1 || h.parents[0] !== s.merge_base)
-    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded merge base ${s.merge_base}` };
-  if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}` };
+    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded merge base ${s.merge_base}`, facts };
+  if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
   let c;
   try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
   if (typeof c?.candidate_id !== 'string') return { ok: false, outcome: 'not_applied', code: 'candidate_unreadable', reason: String(c?.reason ?? 'unknown') };
@@ -238,29 +241,33 @@ export function bindContent(s, { oid = null } = {}) {
 // ---------------------------------------------------------------------------------------------------- supervisor side
 
 /**
- * The generation of publication op `op` at `base`: the base, or `<base>.r<k>` after k recorded retryable outcomes, persisted and
- * deterministic. Only `nothing_ran` is counted (PUBLISH_RETRY_LIMITS); waits (`parked`, `waiting`) are walked, never counted,
- * and returned in `waits` (oldest first) for the no-progress rule and the telemetry.
+ * The generation of publication op `op` at `base`: the base, or `<base>.r<k>` after k recorded `nothing_ran` outcomes (a new
+ * generation only after a genuine launch failure; a WAIT keeps its generation and re-runs the same op). `spent` when the last
+ * PUBLISH_RETRY_LIMITS.nothing_ran failures were CONSECUTIVE: a failure of an op that had waited first follows a successful
+ * launch, so it restarts the run at 1 (RCA round 2, m2).
  */
 function publishGen(J, repo, key, op, base) {
-  let ran = 0, last = null;
-  const waits = [];
+  let run = 0, last = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
-    const out = o?.result?.outcome;
-    if (out !== 'nothing_ran' && !WAITS.has(out)) return { gen, last, waits, spent: ran >= PUBLISH_RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
-    if (out === 'nothing_ran') ran += 1; else waits.push(o);
+    if (o?.result?.outcome !== 'nothing_ran') return { gen, last, spent: run >= PUBLISH_RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
+    run = o.wait ? 1 : run + 1;
     last = o;
   }
 }
 
+/** A publication op re-armed by a wait: at intent, no pid, a `wait` record (re-run under the SAME id). */
+const isWaiting = (o) => Boolean(o && o.state === 'intent' && !o.pid && o.wait);
+
 /**
- * The O(1) wake key of a ticket work tree: what a commit, amend, checkout or `git add` changes (HEAD, the branch ref, the index
- * size and mtime), read from the git directory with plain file reads (no git process). Used ONLY to end a no-progress park.
+ * The O(1)-ish wake key of a ticket work tree, from plain file reads (no git process): HEAD, the branch ref and the index size
+ * and mtime (a commit, amend, checkout or `git add`), plus the existence, size and mtime of each `paths` entry (the delta the
+ * commit check reported: removing or editing a stray file changes it). Used ONLY to end a no-progress park.
  */
-export function wakeKey(worktree) {
+export function wakeKey(worktree, paths = []) {
   const read = (f) => { try { return readFileSync(f, 'utf8').trim(); } catch { return null; } };
+  const stat = (f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return '-'; } };
   try {
     const dotgit = join(worktree, '.git');
     const text = read(dotgit);
@@ -270,11 +277,12 @@ export function wakeKey(worktree) {
     const head = read(join(gitdir, 'HEAD'));
     const ref = head?.startsWith('ref: ') ? head.slice(5) : null;
     const refVal = ref ? (read(join(cdir, ref)) ?? (read(join(cdir, 'packed-refs')) ?? '').split('\n').find((l) => l.endsWith(` ${ref}`)) ?? null) : null;
-    let idx = null;
-    try { const st = statSync(join(gitdir, 'index')); idx = `${st.size}:${st.mtimeMs}`; } catch { /* no index */ }
-    return createHash('sha256').update(JSON.stringify([head, refVal, idx])).digest('hex').slice(0, 16);
+    const files = paths.slice(0, DELTA_MAX).map((p) => `${p}=${stat(join(worktree, p))}`);
+    return createHash('sha256').update(JSON.stringify([head, refVal, stat(join(gitdir, 'index')), files])).digest('hex').slice(0, 16);
   } catch { return null; }
 }
+const waitKey = (cause, seq, worktree, delta) => { const w = wakeKey(worktree, delta); return w === null ? null : `${cause}|${seq}|${w}`; };
+const seqOfS = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
 
 /** Set the ticket-local Block in the journal document WITHOUT committing: the caller's next commit persists it together with the op outcome. */
 function blockIn(J, ticket, code, reason, extra = {}) {
@@ -293,47 +301,49 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
   const repo = ctx.repo(t), gen = `c${pre.candidate}`;
   const cur = (op) => { const g = publishGen(J, repo, t.key, op, gen); return { g, prior: J.op(opId(repo, t.key, op, g.gen)) }; };
-  const spent = async (g, op) => ({ blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${op} did not run ${PUBLISH_RETRY_LIMITS.nothing_ran} times (a genuine launch failure; last ${g.last.result?.cause ?? 'unknown'})`, { op_id: g.last.op_id }) });
-  const telemetry = (g) => (g.waits.length ? { waits: { count: g.waits.length, cause: g.waits.at(-1).result.code ?? null, since: g.waits[0].result.at ?? null, last: g.waits.at(-1).result.at ?? null } } : {});
+  const spent = async (g, op) => ({ blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${op} did not run ${PUBLISH_RETRY_LIMITS.nothing_ran} times in a row (a genuine launch failure; last ${g.last.result?.cause ?? 'unknown'})`, { op_id: g.last.op_id }) });
+  // passive telemetry of a wait, from the ONE record of the waiting op
+  const telemetry = (o) => (o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {});
   // the content binding every child re-checks: the engine's candidate inputs (pinned merge base, S.pinned_exclusions only)
   const bind = { worktree: t.worktree, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
-  const go = (op, g, spec, body, extra = {}) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}), ...extra } });
+  // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
+  const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
+  const step = async (op, g, prior, spec, body) => {
+    if (!prior && g.spent) return spent(g, op);
+    return { publishing: await go(op, g, spec, body), ...telemetry(prior) };
+  };
 
   // 1. commit: ADOPT-OR-PARK in a read-only child (HEAD on the branch, one parent = the merge base, clean, candidate == X)
   let { g, prior } = cur('commit');
-  if (!prior) {
-    if (g.spent) return spent(g, 'commit');
-    // the existing no-progress rule, never a count: the same parked cause twice at the same engine seq with the work tree's
-    // wake key unchanged -> PARKED no_progress (no new child, no journal write) until the engine state or the work tree moves
-    const wake = wakeKey(t.worktree), seq = Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0; // = the launch's seq_at
-    const [a, b] = g.waits.slice(-2);
-    if (a && b && [a, b].every((o) => o.result.outcome === 'parked' && o.result.code === b.result.code && o.seq_at === seq && o.wake === wake && wake !== null))
-      return { parked: 'no_progress', cause: b.result.code, ...telemetry(g) };
-    return { publishing: await go('commit', g, { op: 'commit', ...bind }, undefined, { wake }), ...telemetry(g) };
+  if (!prior || isWaiting(prior)) {
+    // the existing no-progress rule, never a count: the same parked cause on the last two checks with the engine seq and the
+    // work tree's wake key (HEAD, ref, index and the reported delta paths) unchanged since -> PARKED no_progress: no child, no
+    // journal write, until the engine state or the work tree moves
+    const w = prior?.wait;
+    if (w?.kind === 'parked') {
+      const key = waitKey(w.cause, seqOfS(S), t.worktree, w.delta ?? []);
+      if (key !== null && w.keys?.[0] === key && w.keys?.[1] === key) return { parked: 'no_progress', cause: w.cause, ...telemetry(prior) };
+    }
+    return step('commit', g, prior, { op: 'commit', ...bind });
   }
   if (prior.result?.outcome !== 'published') return { parked: 'commit_not_recorded', op_id: prior.op_id };
   const commit = prior.result.commit;
 
   // 2. push the exact OID (non-force); the child re-binds the content to X immediately before the act
   ({ g, prior } = cur('push'));
-  if (!prior) {
-    if (g.spent) return spent(g, 'push');
-    return { ...telemetry(g), publishing: await go('push', g, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq }) };
-  }
+  if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
   if (prior.result?.outcome !== 'published') return { parked: 'push_not_recorded', op_id: prior.op_id };
   const pushed = prior.result.oid;
 
   // 3. the PR (only after the push is recorded)
   ({ g, prior } = cur('pr'));
-  if (!prior) {
-    if (g.spent) return spent(g, 'pr');
-    const tm = telemetry(g);
+  if (!prior || isWaiting(prior)) {
     let title = t.key;
     try { title = publishTitle(readFileSync(join(t.worktree, t.plan), 'utf8'), t.key); } catch { /* the key alone */ }
-    return { publishing: await go('pr', g, { op: 'pr', worktree: t.worktree, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
-      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target)), ...tm };
+    return step('pr', g, prior, { op: 'pr', worktree: t.worktree, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target));
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   J.doc.ship_ready[t.key] = { at_seq: S.seq ?? null,
@@ -375,7 +385,8 @@ export async function settlePublish(J, ctx, o, sup) {
   if (o.mode === 'record') return o.state === 'intent' ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'interrupted before its record' } }) : o;
   if (o.state === 'ambiguous') return o.probe_of ? o : reprobe(J, ctx, o, sup);
   // never released: nothing ran. Recorded (not re-acted here), so the next tick re-checks every precondition before a retry.
-  if (o.state === 'intent' && !o.pid) return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } });
+  // a WAITING op (re-armed) is re-run by publishStep, which re-checks every precondition first
+  if (o.state === 'intent' && !o.pid) return o.wait ? o : J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } });
   const bounded = async (code, note) => {
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     return probeOnce(J, o, note, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`);
@@ -398,8 +409,16 @@ export async function settlePublish(J, ctx, o, sup) {
     blockIn(J, o.ticket, out.code ?? 'publish_refused', `${o.op_id}: ${out.reason ?? out.code}`, { op_id: o.op_id });
     return J.move(o.op_id, 'recorded', { result: { outcome: 'refused', code: out.code, reason: out.reason ?? null } }, 'after-publish-refused');
   }
-  // a WAIT (never counted, D11): `at` is passive telemetry of how long the ticket has waited
-  if (!marker && WAITS.has(out?.outcome)) return J.move(o.op_id, 'recorded', { result: { outcome: out.outcome, code: out.code ?? null, reason: out.reason ?? null, at: new Date().toISOString() } });
+  // a WAIT (never counted, D11): the SAME op is re-armed (one record per wait state, RCA round 2); count/since/last_at are passive
+  // telemetry; `keys` (cause | engine seq | wake key) of the last two checks drive the no-progress park of a commit wait
+  if (!marker && WAITS.has(out?.outcome)) {
+    const t = ctx.ticket(o.ticket);
+    const prev = o.wait ?? null, now = new Date().toISOString();
+    const delta = Array.isArray(out.facts?.delta) ? out.facts.delta.filter((p) => typeof p === 'string').slice(0, DELTA_MAX) : [];
+    const key = out.outcome === 'parked' && t ? waitKey(out.code ?? null, seqOfS(deps.readState(t)), t.worktree, delta) : null;
+    return J.rearm(o.op_id, { wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
+      since: prev?.since ?? now, last_at: now, delta, keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
+  }
   if (!marker && (!out || out.outcome === 'not_applied')) return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: out?.code ?? 'no_result', ...(out?.reason ? { reason: out.reason } : {}) } });
   return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
 }
@@ -546,7 +565,7 @@ function prChild(mode, s) {
 function commitChild(mode, s) {
   if (mode !== 'run' || !OID.test(s.merge_base ?? '')) return { outcome: 'not_applied', code: 'bad_spec' };
   const b = bindContent(s);
-  return b.ok ? { outcome: 'adopted', facts: b.facts } : { outcome: b.outcome, code: b.code, reason: b.reason };
+  return b.ok ? { outcome: 'adopted', facts: b.facts } : { outcome: b.outcome, code: b.code, reason: b.reason, ...(b.facts ? { facts: b.facts } : {}) };
 }
 
 export function child(mode, spec) {

@@ -662,7 +662,9 @@ async function recover(J, ctx, t, S) {
 async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
-  if (ops.some(live)) return { skipped: 'op_live', ops: ops.filter(live).map((o) => o.op_id) };
+  // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
+  const busy = (o) => live(o) && !(o.spec_kind === 'publish' && o.state === 'intent' && !o.pid && o.wait);
+  if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   const rounds = failedRounds(S);
   if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
