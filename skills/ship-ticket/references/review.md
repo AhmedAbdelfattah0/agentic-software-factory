@@ -173,8 +173,9 @@ profile.
 | `ELEVATED` | the same, with partitioned primary coverage when the diff is material and the security outcome required |
 
 Both reviews run concurrently when possible, otherwise one after the other. A
-missing or timed-out Codex route falls back to a fresh Fable session on the same
-candidate; if Fable is also unavailable, `WAIT_FOR_USER`. Record which route ran
+Codex route that actually failed (unavailable, failed, refused or out of quota;
+never merely slow, since a slow leg keeps its ticket waiting) falls back to a
+fresh Fable session on the same candidate; if Fable is also unavailable, `WAIT_FOR_USER`. Record which route ran
 (`second_opinion: codex | fable`, plus `coderabbit` when the optional extra pass
 ran) and record Fable as a same-provider independent review.
 

@@ -50,7 +50,7 @@ transport instructions and relay `--help`. Use only read-only dispatch/result
 mechanics here, not the delegates' implement-and-land workflows.
 
 - **Codex:** PLAN needs `codex-delegate` and `codex --version`; REVIEW can use
-  the binary with a verified watchdog/cancellation route, or the existing relay.
+  the binary with a verified cancellation route, or the existing relay.
   Follow [codex-cli.md](codex-cli.md).
 - **Claude:** use `claude-delegate`'s read-only relay, `claude --version` and
   `claude auth status`. A missing relay makes that route unavailable. A check
@@ -113,8 +113,9 @@ temporary directory outside the repo. After process completion read `status`,
 read-only, effort and timeout flags. Never use a global latest-session resume.
 A successful exit alone is not a substantive review.
 
-Use each existing relay's watchdog with the per-call timeout (PLAN) or the
-remaining REVIEW budget; native
+Use each existing relay's watchdog with the per-call timeout (PLAN). A REVIEW
+second-opinion call has no time bound (its duration is telemetry only): the relay
+serves its cancellation route, never a budget; native
 timed polling is not equivalent to process cancellation. Preflight actual
 cancellation and completion reporting before promising a bounded review. Do not
 start a second timeout framework around a relay that already enforces it. Detect

@@ -822,7 +822,7 @@ not list goes to the OWNER (fail closed).
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is retried by the supervisor, and only that ticket is Blocked (`retries_exhausted`) once the retries are spent. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
 **`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
