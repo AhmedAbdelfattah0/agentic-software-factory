@@ -1,0 +1,619 @@
+#!/usr/bin/env node
+/**
+ * PR-6a (S7b publication; CONSOLIDATED §7 P3, §7.2, §8 P3; TRACK-A "Reconciliation of uncertain operations"; DEBATE D-g): the
+ * PUBLICATION operations of the supervisor's wave journal. A SHIP_READY ticket of a wave whose owner-approved manifest says
+ * `publication: pull_request` gets, in order, three journal ops, each `intent -> direct-object probe -> conditional act ->
+ * record`, op id `repo:ticket:op:generation` with generation `c<candidate_id>` (plus `.r<k>` after a proven nothing-ran):
+ *
+ *   commit  ADOPT-OR-PARK, never create. The SHIP commit is the one commit of ship.md "One commit" (made after its pre-commit
+ *           confirmations, which the supervisor does not run). A READ-ONLY child adopts HEAD only when it is on the ticket
+ *           branch, has ONE parent equal to the recorded merge base, the work tree has no delta outside S.pinned_exclusions,
+ *           AND the engine's candidate id of that content (bindContent: baseCandidate) equals the reviewed X; a different
+ *           content is refused `publish_candidate_mismatch`. No commit yet / dirty -> `parked` (bounded waits): never a
+ *           blind recommit.
+ *   push    the exact commit OID to refs/heads/<branch> of the run's remote, after verifying the remote names the run's
+ *           pinned repository identity (S.base.identity) and the local branch still is that OID. A plain NON-force
+ *           `git push <remote> <oid>:refs/heads/<branch>` (owner rule SKILL.md "Never force-push without explicit owner
+ *           authority": no --force, no --force-with-lease, no `+` refspec). Probe = `git ls-remote <url> refs/heads/<branch>`
+ *           (the exact ref line): the OID -> adopted; an ancestor of the OID -> a plain fast-forward push; another OID ->
+ *           refused `push_requires_force`; absent -> act. Immediately before the act the child re-binds the content (HEAD ==
+ *           OID, clean, candidate == X). Argv adds --no-follow-tags --recurse-submodules=no.
+ *   pr      only after the push is recorded. Probe = `gh pr list --repo github.com/<o>/<r> --head <branch> --state all --json ...`;
+ *           adopt ONLY the one PR of the same repository (not cross-repository), head ref, base, state OPEN and (recorded
+ *           number or headRefOid == the pushed OID); several -> refused `pr_multiple_matches`; an OPEN same head/base PR
+ *           on another head OID -> refused `pr_conflict_open`; none -> `gh pr create` once. A post-create list miss is NOT
+ *           proof of non-creation: the op stays `ambiguous`.
+ *
+ * ACT / NOTHING-RAN / AMBIGUOUS. Every git/gh command runs in a DETACHED child (this file's CLI, launched by the supervisor's
+ * launch protocol: pid, pgid, leader_start and the deadline persisted before the release byte), never under the journal lock.
+ * The child FSYNCS an act marker (`<op>.act`) immediately before its one mutating command. Settlement reads the child's JSON
+ * result and the marker, never an exit code alone:
+ *   done | adopted              recorded (published)
+ *   refused                     recorded; the ticket alone is Blocked naming the code
+ *   not_applied, no marker      nothing ran (a probe failed before the act): re-decided by the next tick under `.r<k>`, bounded
+ *   waiting | parked, no marker  a WAIT (the remote/GitHub unavailable before the act; no adoptable SHIP commit yet): never
+ *                               counted or Blocked (owner D11); re-checked, the commit wait parks `no_progress` on a repeat
+ *   no result,   no marker      nothing ran (killed before the act)
+ *   ambiguous, or no result with the marker present   AMBIGUOUS: never replayed. Bounded READ-ONLY probe launches
+ *                               (`<op>.probe`, `<gen>.p<k>`, at most MAX_PROBES, one per tick); a direct-object match records it;
+ *                               otherwise the ticket alone is Blocked `ambiguous_unresolved` naming the op, which stays ambiguous.
+ *
+ * EXACT HEAD (round 1). The engine binds the review PASS and the ship-ready gate to the candidate id (a digest of the changed
+ * paths' content vs the pinned merge base). Under the journal lock the supervisor checks only engine state (owner_publish, X in
+ * the latest PASS, the freeze, the local proof and SHIP_READY) and the journal; the commit child and again the push child
+ * compute the candidate of the adopted commit's content with the engine's own helper and require X. The intents record the OID,
+ * X and the ship-ready seq. A review bound to the commit OID itself is not built (PR-6b/D-b).
+ * BLOCK ATOMICITY: a refused outcome, or a spent probe budget, is committed in the SAME journal write as its ticket-local Block.
+ *
+ * THREAT MODEL: accidental races and crashes among cooperating same-user processes; the journal and run files are same-user
+ * trusted. Candidate-generated text (the PR title from the plan heading) is an argv element (`--title=<t>`) and the body a file
+ * (`--body-file`): no shell anywhere. This module never merges, deploys or touches a tracker, and writes no authority event.
+ *
+ * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
+ */
+import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
+import { isEntrypoint } from './harness.mjs';
+import { authGit } from './engine-base.mjs';
+import { remoteIdentity, remoteUrl } from './remote-identity.mjs';
+import { strictGithub } from './github-identity.mjs';
+import { groupIdentity } from './engine-quiesce.mjs';
+import { baseCandidate } from './engine-base-read.mjs';
+import { opId, MAX_PROBES } from './supervisor-journal.mjs';
+
+export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
+export const PUBLISH_OPS = fileURLToPath(import.meta.url);
+/** The persisted bound of one publication child (the sweep enforces it like every launch op). */
+export const PUBLISH_BOUND_MS = 15 * 60 * 1000;
+export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,url';
+/**
+ * Bounded GENUINE launch failures (nothing ran: a child that never spawned, died before the act or left no result) per
+ * publication op before the ticket alone is Blocked `retries_exhausted`. Owner D11: a WAIT is never counted. `parked` (no
+ * adoptable SHIP commit yet) and `waiting` (the remote or GitHub unavailable before the act) are never Blocked by a count or a
+ * duration: they are re-checked, and the commit wait parks as `no_progress` when the same cause repeats with nothing changed.
+ * Their count and first time are passive telemetry (the recorded ops' `at`).
+ */
+export const PUBLISH_RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
+const WAITS = new Set(['parked', 'waiting']);
+/**
+ * At most this many reported delta paths feed a wait's wake key. Beyond them a change is seen only when it also moves HEAD, the
+ * branch ref or the index (a commit, checkout or `git add`); deleting or editing only a path past the first DELTA_MAX is not seen.
+ */
+const DELTA_MAX = 200;
+const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const CANDIDATE = /^[0-9a-f]{64}$/;
+const REMOTE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+const TITLE_MAX = 200;
+const QUIESCE_WAIT_MS = 3000;
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const eqi = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+
+// ---------------------------------------------------------------------------------------------------- pure
+
+/**
+ * The publication preconditions read from the engine state (in addition to `next` being owner_publish): the latest review
+ * record is an original or confirmation PASS on candidate X, and the freeze, the local proof and SHIP_READY all name X.
+ * -> { ok: true, candidate, ship_ready_seq } | { ok: false, reason }
+ */
+export function publishPreconditions(S, n) {
+  const no = (reason) => ({ ok: false, reason });
+  if (n?.code !== 'owner_publish') return no(`next is ${n?.code ?? n?.action ?? 'unknown'}, not owner_publish: SHIP_READY is not accepted for the current candidate`);
+  const X = S?.ship_ready?.candidate_id;
+  if (typeof X !== 'string' || !CANDIDATE.test(X)) return no('the engine state names no SHIP_READY candidate');
+  const last = (S.review_chain ?? []).at(-1);
+  if (!last || !['original', 'confirmation'].includes(last.kind) || last.outcome !== 'PASS') return no('the latest review record is not an original or confirmation PASS');
+  if (last.candidate_id !== X) return no(`the latest review PASS is of ${last.candidate_id ?? 'no candidate'}, SHIP_READY of ${X}`);
+  if (S.freeze?.candidate !== X) return no(`the freeze names ${S.freeze?.candidate ?? 'nothing'}, SHIP_READY ${X}`);
+  if (S.local_proof?.candidate_id !== X) return no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`);
+  const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
+  if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
+  return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
+}
+
+/**
+ * Where the ticket publishes: the run's pinned base (S.base: remote NAME, repository identity on github.com, base ref) and the
+ * merge base SHIP_READY recorded, plus the manifest branch. -> { ok: true, ... } | { ok: false, reason }
+ */
+export function publishTarget(S, t) {
+  const B = S?.base, no = (reason) => ({ ok: false, reason });
+  if (!isObj(B) || typeof B.identity !== 'string') return no('the run has no pinned repository identity (S.base.identity): publication needs a repository-identity-bound run');
+  const gh = strictGithub(`https://${B.identity}`);
+  if (!gh || gh.slug !== B.identity.toLowerCase()) return no(`S.base.identity ${JSON.stringify(B.identity)} is not a github.com repository`);
+  if (typeof B.remote !== 'string' || !REMOTE_NAME.test(B.remote)) return no(`S.base.remote ${JSON.stringify(B.remote)} is not a remote name`);
+  if (typeof B.ref !== 'string' || !BRANCH.test(B.ref)) return no('S.base.ref names no base branch');
+  const mb = S.ship_ready?.base?.merge_base ?? S.freeze?.base?.merge_base ?? B.merge_base;
+  if (typeof mb !== 'string' || !OID.test(mb)) return no('no merge base is recorded for SHIP_READY');
+  if (typeof t?.branch !== 'string' || !BRANCH.test(t.branch) || t.branch === B.ref) return no(`the ticket branch ${JSON.stringify(t?.branch)} is not a publishable branch`);
+  return { ok: true, remote: B.remote, identity: gh.slug, owner: gh.owner, repo: gh.repo, base: B.ref, merge_base: mb, branch: t.branch };
+}
+
+/** The exact line of `ref` in `git ls-remote` output -> { state: 'present', oid } | { state: 'absent' } | { state: 'invalid' }. */
+export function parseLsRemote(stdout, ref) {
+  let found = null;
+  for (const line of String(stdout ?? '').split('\n')) {
+    if (!line) continue;
+    const m = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\t(\S+)$/.exec(line);
+    if (!m) return { state: 'invalid' };
+    if (m[2] !== ref) continue; // ls-remote patterns match path-component tails: only the exact ref counts
+    if (found) return { state: 'invalid' };
+    found = m[1];
+  }
+  return found ? { state: 'present', oid: found } : { state: 'absent' };
+}
+
+/**
+ * Which listed PRs are THIS ticket's (pure; the gh list filter is never trusted): same repository (not cross-repository), head
+ * ref, base and state OPEN, and headRefOid == the pushed OID (and, when a PR number was recorded, that number too).
+ * -> { kind: 'one', pr } | { kind: 'many', prs } | { kind: 'conflict', prs } (an OPEN same head/base PR on another OID) | { kind: 'none' }
+ */
+export function matchPrs(prs, { owner, repo, head, base, oid, number = null }) {
+  if (!Array.isArray(prs)) return { kind: 'none' };
+  const same = prs.filter((p) => isObj(p) && p.headRefName === head && p.baseRefName === base && p.isCrossRepository === false
+    && eqi(p.headRepositoryOwner?.login, owner) && eqi(p.headRepository?.name, repo) && Number.isSafeInteger(p.number));
+  const open = same.filter((p) => p.state === 'OPEN');
+  // the expected head OID is ALWAYS required: a recorded PR number alone never reconciles (R3 MAJOR); with a number, both must hold
+  const mine = open.filter((p) => p.headRefOid === oid && (number === null || p.number === number));
+  if (mine.length > 1) return { kind: 'many', prs: mine.map((p) => p.number) };
+  if (mine.length === 1) return { kind: 'one', pr: { number: mine[0].number, url: typeof mine[0].url === 'string' ? mine[0].url : null } };
+  if (open.length) return { kind: 'conflict', prs: open.map((p) => p.number) };
+  return { kind: 'none' };
+}
+
+/** The PR/commit title from the plan's first `# ` heading: one line, control characters removed, at most TITLE_MAX. */
+export function publishTitle(planText, key) {
+  const h = /^# (.+)$/m.exec(String(planText ?? ''))?.[1] ?? '';
+  // eslint-disable-next-line no-control-regex
+  let title = h.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!title.includes(key)) title = title ? `${key}: ${title}` : key;
+  return title.slice(0, TITLE_MAX);
+}
+
+export function publishBody(t, pre, target) {
+  return [`Ticket ${t.key}, run ${t.run_id}.`, '',
+    `Candidate ${pre.candidate}: the latest review PASS, the local proof and SHIP_READY (engine seq ${pre.ship_ready_seq}) name it.`,
+    `Branch ${target.branch} into ${target.base} of ${target.identity}. Plan: ${t.plan}.`, '',
+    'Opened by the ship-ticket supervisor. The supervisor does not merge it.', ''].join('\n');
+}
+
+/** Paths of `git status --porcelain=v1 -z --untracked-files=all` output (renames give both paths). */
+export function statusPaths(stdout) {
+  const parts = String(stdout ?? '').split('\0');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    out.push(e.slice(3));
+    if (/[RC]/.test(e.slice(0, 2))) { if (parts[i + 1]) out.push(parts[i + 1]); i++; }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------- local reads (child only)
+
+/** An exclusion names an exact path or a directory (everything under it), as candidate-id.mjs reads `--exclude`. */
+const excludedBy = (exclusions) => (p) => exclusions.some((e) => p === e || p.startsWith(String(e).replace(/\/$/, '') + '/'));
+
+/**
+ * Bounded LOCAL git reads (no network, no effect), run ONLY in the detached publication child, never under the journal lock:
+ * HEAD, its tree and parents, the current branch and the work-tree delta outside the run's pinned exclusions.
+ * -> { ok: true, head, tree, parents, on_branch, delta } | { ok: false, reason }
+ */
+export function headFacts(worktree, branch, exclusions = []) {
+  const g = (args) => authGit(worktree, args, { timeout: 30000, env: CHILD_ENV() });
+  const head = g(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  if (head.status !== 0) return { ok: false, reason: 'HEAD does not resolve to a commit' };
+  const sym = g(['symbolic-ref', '-q', 'HEAD']);
+  const tree = g(['rev-parse', '--verify', '--quiet', 'HEAD^{tree}']);
+  const par = g(['rev-list', '--parents', '-n', '1', 'HEAD']);
+  const st = g(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (tree.status !== 0 || par.status !== 0 || st.status !== 0) return { ok: false, reason: 'git could not read the work tree' };
+  const skip = excludedBy(exclusions);
+  return { ok: true, head: head.stdout.trim(), tree: tree.stdout.trim(), parents: par.stdout.trim().split(/\s+/).slice(1),
+    on_branch: sym.status === 0 && sym.stdout.trim() === `refs/heads/${branch}`, delta: statusPaths(st.stdout).filter((p) => !skip(p)) };
+}
+
+/**
+ * The CONTENT binding (round 1, Codex MAJOR): with HEAD == `oid` on the branch and no work-tree delta outside the pinned
+ * exclusions, the work tree IS the commit's content on every candidate path, so the engine's own candidate id of it
+ * (engine-base-read baseCandidate: candidate-id.mjs from the run's pinned merge base with S.pinned_exclusions; the same helper
+ * PR-6b's merge check uses) is the commit's candidate. It must equal the reviewed X.
+ * -> { ok: true, facts } | { ok: false, outcome, code, reason }
+ */
+export function bindContent(s, { oid = null } = {}) {
+  const h = headFacts(s.worktree, s.branch, s.exclusions);
+  if (!h.ok) return { ok: false, outcome: 'not_applied', code: 'head_unreadable', reason: h.reason };
+  if (oid !== null && h.head !== oid) return { ok: false, outcome: 'refused', code: 'publish_head_moved', reason: `HEAD is ${h.head}, not the adopted ${oid}` };
+  const facts = { delta: h.delta.slice(0, 200) }; // a parked wait's wake key watches these paths
+  if (!h.on_branch) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'publish_branch_mismatch', reason: `HEAD is not refs/heads/${s.branch}`, facts };
+  if (oid === null && h.head === s.merge_base) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet: the supervisor adopts it, never creates it (ship.md "One commit")', facts };
+  if (h.parents.length !== 1 || h.parents[0] !== s.merge_base)
+    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded merge base ${s.merge_base}`, facts };
+  if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
+  let c;
+  try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
+  if (typeof c?.candidate_id !== 'string') return { ok: false, outcome: 'not_applied', code: 'candidate_unreadable', reason: String(c?.reason ?? 'unknown') };
+  if (c.candidate_id !== s.candidate) return { ok: false, outcome: 'refused', code: 'publish_candidate_mismatch', reason: `the commit ${h.head} has candidate ${c.candidate_id}, the reviewed candidate is ${s.candidate}: unreviewed content is never published` };
+  return { ok: true, facts: { commit: h.head, tree: h.tree, parent: h.parents[0], candidate: c.candidate_id } };
+}
+
+// ---------------------------------------------------------------------------------------------------- supervisor side
+
+/**
+ * The generation of publication op `op` at `base`. Every proven-no-effect retry (a wait, or a launch that left no result and no
+ * act marker) re-runs the SAME op (R3: one record per op), so the base generation is the op; `.r<k>` follows only a recorded
+ * `nothing_ran`, which is written together with its ticket-local Block (`spent`).
+ */
+function publishGen(J, repo, key, op, base) {
+  let last = null;
+  for (let k = 0; ; k++) {
+    const gen = k ? `${base}.r${k}` : base;
+    const o = J.op(opId(repo, key, op, gen));
+    if (o?.result?.outcome !== 'nothing_ran') return { gen, last, spent: last ? 'nothing_ran' : null };
+    last = o;
+  }
+}
+
+/** A publication op re-armed by a wait or a proven-no-effect launch failure: at intent, no pid (re-run under the SAME id). */
+const isWaiting = (o) => Boolean(o && o.state === 'intent' && !o.pid && (o.wait || o.failures));
+
+/**
+ * A publication launch that PROVABLY had no effect (no result and no act marker, never released, or never spawned): the SAME op is
+ * re-armed with its CONSECUTIVE failure count in the record (a later wait or success clears it). At PUBLISH_RETRY_LIMITS.nothing_ran
+ * consecutive failures the op is recorded `nothing_ran` and the ticket alone is Blocked `retries_exhausted`, in ONE journal write.
+ */
+export async function publishLaunchFailed(J, o, cause, reason = null) {
+  const failures = (o.failures ?? 0) + 1;
+  if (failures < PUBLISH_RETRY_LIMITS.nothing_ran) return J.rearm(o.op_id, { failures, last_failure: cause }, 'after-failure-record');
+  blockIn(J, o.ticket, 'retries_exhausted', `${o.op_id}: ${o.op} did not run ${failures} times in a row (a genuine launch failure; last ${cause})`, { op_id: o.op_id });
+  return J.move(o.op_id, 'recorded', { failures, result: { outcome: 'nothing_ran', cause, ...(reason ? { reason } : {}), failures } }, 'after-publish-refused');
+}
+
+/**
+ * The O(1)-ish wake key of a ticket work tree, from plain file reads (no git process): HEAD, the branch ref and the index size
+ * and mtime (a commit, amend, checkout or `git add`), plus the existence, size and mtime of each `paths` entry (the delta the
+ * commit check reported: removing or editing a stray file changes it). Used ONLY to end a no-progress park.
+ */
+export function wakeKey(worktree, paths = []) {
+  const read = (f) => { try { return readFileSync(f, 'utf8').trim(); } catch { return null; } };
+  const stat = (f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return '-'; } };
+  try {
+    const dotgit = join(worktree, '.git');
+    const text = read(dotgit);
+    const gitdir = text?.startsWith('gitdir: ') ? resolve(worktree, text.slice(8)) : dotgit;
+    const common = read(join(gitdir, 'commondir'));
+    const cdir = common ? resolve(gitdir, common) : gitdir;
+    const head = read(join(gitdir, 'HEAD'));
+    const ref = head?.startsWith('ref: ') ? head.slice(5) : null;
+    const refVal = ref ? (read(join(cdir, ref)) ?? (read(join(cdir, 'packed-refs')) ?? '').split('\n').find((l) => l.endsWith(` ${ref}`)) ?? null) : null;
+    const files = paths.slice(0, DELTA_MAX).map((p) => `${p}=${stat(join(worktree, p))}`);
+    return createHash('sha256').update(JSON.stringify([head, refVal, stat(join(gitdir, 'index')), files])).digest('hex').slice(0, 16);
+  } catch { return null; }
+}
+const waitKey = (cause, seq, worktree, delta) => { const w = wakeKey(worktree, delta); return w === null ? null : `${cause}|${seq}|${w}`; };
+const seqOfS = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
+
+/** Set the ticket-local Block in the journal document WITHOUT committing: the caller's next commit persists it together with the op outcome. */
+function blockIn(J, ticket, code, reason, extra = {}) {
+  if (!J.doc.blocked[ticket]) J.doc.blocked[ticket] = { code, reason, ...extra };
+}
+
+/**
+ * One publication step of a SHIP_READY ticket (called from the supervisor's owner_publish branch, under the journal lock). Under
+ * the lock it reads ONLY the journal and the engine state already read; every git/gh command (the commit check included) is a
+ * detached launch. At most one new op per call. `sup` = the supervisor's launch protocol { launch, opFiles }.
+ */
+export async function publishStep(J, ctx, t, S, n, sup) {
+  const pre = publishPreconditions(S, n);
+  if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
+  const target = publishTarget(S, t);
+  if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
+  const repo = ctx.repo(t), gen = `c${pre.candidate}`;
+  const cur = (op) => { const g = publishGen(J, repo, t.key, op, gen); return { g, prior: J.op(opId(repo, t.key, op, g.gen)) }; };
+  const spent = async (g, op) => ({ blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${op} did not run ${PUBLISH_RETRY_LIMITS.nothing_ran} times in a row (a genuine launch failure; last ${g.last.result?.cause ?? 'unknown'})`, { op_id: g.last.op_id }) });
+  // passive telemetry of a wait, from the ONE record of the waiting op
+  const telemetry = (o) => (o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {});
+  // the content binding every child re-checks: the engine's candidate inputs (pinned merge base, S.pinned_exclusions only)
+  const bind = { worktree: t.worktree, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
+    exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
+    candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
+  // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
+  const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
+  const step = async (op, g, prior, spec, body) => {
+    if (!prior && g.spent) return spent(g, op);
+    return { publishing: await go(op, g, spec, body), ...telemetry(prior) };
+  };
+
+  // 1. commit: ADOPT-OR-PARK in a read-only child (HEAD on the branch, one parent = the merge base, clean, candidate == X)
+  let { g, prior } = cur('commit');
+  if (!prior || isWaiting(prior)) {
+    // the existing no-progress rule, never a count: the same parked cause on the last two checks with the engine seq and the
+    // work tree's wake key (HEAD, ref, index and the reported delta paths) unchanged since -> PARKED no_progress: no child, no
+    // journal write, until the engine state or the work tree moves
+    const w = prior?.wait;
+    if (w?.kind === 'parked') {
+      const key = waitKey(w.cause, seqOfS(S), t.worktree, w.delta ?? []);
+      if (key !== null && w.keys?.[0] === key && w.keys?.[1] === key) return { parked: 'no_progress', cause: w.cause, ...telemetry(prior) };
+    }
+    return step('commit', g, prior, { op: 'commit', ...bind });
+  }
+  if (prior.result?.outcome !== 'published') return { parked: 'commit_not_recorded', op_id: prior.op_id };
+  const commit = prior.result.commit;
+
+  // 2. push the exact OID (non-force); the child re-binds the content to X immediately before the act
+  ({ g, prior } = cur('push'));
+  if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
+  if (prior.result?.outcome !== 'published') return { parked: 'push_not_recorded', op_id: prior.op_id };
+  const pushed = prior.result.oid;
+
+  // 3. the PR (only after the push is recorded)
+  ({ g, prior } = cur('pr'));
+  if (!prior || isWaiting(prior)) {
+    let title = t.key;
+    try { title = publishTitle(readFileSync(join(t.worktree, t.plan), 'utf8'), t.key); } catch { /* the key alone */ }
+    return step('pr', g, prior, { op: 'pr', worktree: t.worktree, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target));
+  }
+  if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
+  // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
+  return { published: { candidate: pre.candidate, commit, pushed: { remote: target.remote, ref: `refs/heads/${target.branch}`, oid: pushed },
+    pr: { repo: `${target.owner}/${target.repo}`, number: prior.result.number, url: prior.result.url ?? null, base: target.base } } };
+}
+
+function readOut(file) {
+  try {
+    const text = readFileSync(file, 'utf8').trim().split('\n').at(-1);
+    const v = JSON.parse(text);
+    return isObj(v) && v.schema === PUBLISH_SCHEMA && typeof v.outcome === 'string' ? v : null;
+  } catch { return null; }
+}
+function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
+
+/**
+ * One inconclusive probe of op `o`, and (when the budget is now spent) the ticket-local Block, in ONE journal commit: a crash
+ * can never persist a spent budget without its Block.
+ */
+async function probeOnce(J, o, note, code, reason) {
+  const x = J.doc.ops[o.op_id];
+  x.probes = (x.probes ?? 0) + 1;
+  x.last_probe = note;
+  if (x.probes >= MAX_PROBES) blockIn(J, o.ticket, code, reason, { op_id: o.op_id });
+  await J.commit('after-probe-record');
+  return x;
+}
+
+/**
+ * Settle one live publication op (every tick, before any new effect). The ONE classifier of publication results: the child's
+ * JSON result plus the act marker, never an exit code alone. A probe op only records what it saw; its ambiguous parent decides.
+ */
+export async function settlePublish(J, ctx, o, sup) {
+  const { deps } = ctx;
+  if (o.mode === 'record') return o.state === 'intent' ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'interrupted before its record' } }) : o;
+  if (o.state === 'ambiguous') return o.probe_of ? o : reprobe(J, ctx, o, sup);
+  // never released: nothing ran. Recorded (not re-acted here), so the next tick re-checks every precondition before a retry.
+  // a WAITING op (re-armed) is re-run by publishStep, which re-checks every precondition first
+  if (o.state === 'intent' && !o.pid) {
+    if (isWaiting(o)) return o;
+    // a probe op that never ran is one inconclusive probe of its ambiguous parent (bounded by the reconciliation contract)
+    return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released');
+  }
+  const bounded = async (code, note) => {
+    if ((o.probes ?? 0) >= MAX_PROBES) return o;
+    return probeOnce(J, o, note, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`);
+  };
+  const env = readJson(o.files.envelope);
+  if (env) {
+    for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
+    if (o.pgid && deps.isAlive(o.pgid) !== false) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
+  } else {
+    const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
+    if (id === 'verified') return o; // still running; the sweep enforces its bound
+    if (id !== 'gone') return bounded('identity_unknown', `group identity ${id}: neither verified running nor proven gone`);
+  }
+  const out = readOut(o.files.out);
+  const marker = existsSync(o.files.act);
+  if (o.probe_of) return J.move(o.op_id, 'recorded', { result: out ? { outcome: out.outcome, code: out.code ?? null, facts: out.facts ?? {} } : { outcome: 'lost' } });
+  if (out && ['done', 'adopted'].includes(out.outcome))
+    return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: out.outcome, ...(out.facts ?? {}) } }, o.op === 'commit' ? 'after-commit-record' : undefined);
+  if (out?.outcome === 'refused') { // the outcome and the ticket-local Block are ONE commit
+    blockIn(J, o.ticket, out.code ?? 'publish_refused', `${o.op_id}: ${out.reason ?? out.code}`, { op_id: o.op_id });
+    return J.move(o.op_id, 'recorded', { result: { outcome: 'refused', code: out.code, reason: out.reason ?? null } }, 'after-publish-refused');
+  }
+  // a WAIT (never counted, D11): the SAME op is re-armed (one record per wait state, RCA round 2); count/since/last_at are passive
+  // telemetry; `keys` (cause | engine seq | wake key) of the last two checks drive the no-progress park of a commit wait
+  if (!marker && WAITS.has(out?.outcome)) {
+    const t = ctx.ticket(o.ticket);
+    const prev = o.wait ?? null, now = new Date().toISOString();
+    const delta = Array.isArray(out.facts?.delta) ? out.facts.delta.filter((p) => typeof p === 'string').slice(0, DELTA_MAX) : [];
+    const key = out.outcome === 'parked' && t ? waitKey(out.code ?? null, seqOfS(deps.readState(t)), t.worktree, delta) : null;
+    return J.rearm(o.op_id, { failures: 0, wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
+      since: prev?.since ?? now, last_at: now, delta, keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
+  }
+  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null);
+  return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
+}
+
+/** One bounded, read-only re-probe of an ambiguous publication op per tick: a direct-object match records it, else Blocked. */
+async function reprobe(J, ctx, o, sup) {
+  if ((o.probes ?? 0) >= MAX_PROBES) return o; // spent: the ticket is Blocked; the op stays ambiguous for the owner
+  const t = ctx.ticket(o.ticket);
+  if (!t) return o;
+  const gen = `${o.gen}.p${(o.probes ?? 0) + 1}`;
+  const p = J.op(opId(ctx.repo(t), t.key, `${o.op}.probe`, gen));
+  if (!p) {
+    await sup.launch(J, ctx, t, { op: `${o.op}.probe`, gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'probe', spec: o.publish_spec, probe_of: o.op_id } });
+    return J.op(o.op_id);
+  }
+  if (p.state !== 'recorded') return o;
+  const r = p.result ?? {};
+  if (r.outcome === 'match') return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: 'probe', via: p.op_id, ...(r.facts ?? {}) } });
+  if (r.outcome === 'refused') { // spend the budget and Block in ONE commit; the op stays ambiguous
+    blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id });
+    return J.update(o.op_id, { probes: MAX_PROBES, last_probe: `${p.op_id}: refused ${r.code}` }, 'after-probe-record');
+  }
+  return probeOnce(J, o, `probe ${p.op_id}: ${r.outcome}`, 'ambiguous_unresolved', `op ${o.op_id} stayed ambiguous after ${MAX_PROBES} direct-object probes`);
+}
+
+/** The intent fields and files of a publication launch op (called by the supervisor's launch at intent). */
+export function publishIntent(files, publish) {
+  mkdirSync(dirname(files.spec), { recursive: true });
+  // the probe of an ambiguous op reads THAT op's marker and created-number files: its spec keeps them
+  const spec = publish.probe_of ? publish.spec : { ...publish.spec, act_file: files.act, created_file: files.created,
+    ...(publish.body !== undefined ? { body_file: files.body } : {}) };
+  if (publish.body !== undefined) writeFileSync(files.body, publish.body, { mode: 0o600 });
+  writeFileSync(files.spec, JSON.stringify(spec), { mode: 0o600 }); // the child's copy; the journal record below is the identity of record
+  // the FULL identity is in the intent record itself (repo, remote, ref, OID, base, title, candidate), committed before the act
+  return { spec_kind: 'publish', mode: publish.mode, publish_spec: spec, ...(publish.probe_of ? { probe_of: publish.probe_of } : {}), ...(publish.wake !== undefined ? { wake: publish.wake } : {}) };
+}
+
+/** The launch spec of a publication child (no host admission: git/gh are light ops). */
+export const publishCommand = (mode, specFile) => ({ file: process.execPath, args: [PUBLISH_OPS, mode, '--spec', specFile], shell: false });
+
+// ---------------------------------------------------------------------------------------------------- the child
+
+const CHILD_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' });
+
+/** Durable act marker: created exclusively and fsynced (file and directory) BEFORE the one mutating command. */
+function writeDurable(file, value) {
+  const fd = openSync(file, 'wx', 0o600);
+  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+  try { const d = openSync(dirname(file), 'r'); try { fsyncSync(d); } finally { closeSync(d); } } catch { /* directory fsync unsupported */ }
+}
+
+function gh(args, cwd, timeout = 120000) {
+  const r = spawnSync('gh', args, { cwd, env: CHILD_ENV(), encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: (r.stderr ?? '').slice(0, 2000), error: r.error?.code ?? null };
+}
+const git = (cwd, args, timeout = 60000) => authGit(cwd, args, { timeout, env: CHILD_ENV() });
+
+/** The remote is the run's repository (strict github.com parse of its one URL; a push URL of another repository is refused). */
+function checkRemote(s) {
+  if (!REMOTE_NAME.test(s.remote ?? '')) return { ok: false, code: 'publish_remote_unsupported', reason: `remote ${JSON.stringify(s.remote)} is not a remote name` };
+  const r = remoteIdentity(s.worktree, s.remote);
+  if (!r.ok) return { ok: false, code: 'publish_identity_mismatch', reason: r.reasons?.[0] ?? r.code };
+  const slug = strictGithub(r.identity?.url ?? '')?.slug;
+  if (slug !== s.identity) return { ok: false, code: 'publish_identity_mismatch', reason: `remote ${s.remote} names ${slug ?? 'no github.com repository'}, the run is bound to ${s.identity}` };
+  const u = remoteUrl(s.worktree, s.remote);
+  if (!u.ok) return { ok: false, code: 'publish_identity_mismatch', reason: u.reasons?.[0] ?? u.code };
+  return { ok: true, url: u.url };
+}
+
+function remoteRef(s, url) {
+  const ref = `refs/heads/${s.branch}`;
+  const r = git(s.worktree, ['ls-remote', '--', url, ref]);
+  if (r.status !== 0) return { state: 'unavailable' };
+  return parseLsRemote(r.stdout, ref);
+}
+
+function pushChild(mode, s) {
+  const rc = checkRemote(s);
+  if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
+  if (mode === 'probe') {
+    const p = remoteRef(s, rc.url);
+    return p.state === 'present' && p.oid === s.oid ? { outcome: 'match', facts: { oid: s.oid } } : { outcome: p.state === 'absent' ? 'absent' : 'inconclusive', facts: { remote: p } };
+  }
+  const local = git(s.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${s.branch}^{commit}`], 30000);
+  if (local.status !== 0 || local.stdout.trim() !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} is not ${s.oid}` };
+  // round 1: the content of the commit about to be pushed is re-bound to the reviewed candidate X right before the act
+  const b = bindContent(s, { oid: s.oid });
+  if (!b.ok) return { outcome: b.outcome, code: b.code, reason: b.reason };
+  const before = remoteRef(s, rc.url);
+  if (before.state === 'present' && before.oid === s.oid) return { outcome: 'adopted', facts: { oid: s.oid } };
+  if (before.state === 'present') {
+    // a remote branch at an ANCESTOR of the OID is a plain fast-forward (still no force); anything else is refused
+    const anc = git(s.worktree, ['merge-base', '--is-ancestor', before.oid, s.oid], 30000);
+    // every ancestor of the OID is a local object, so a remote OID missing locally is not an ancestor either
+    const known = anc.status === 0 || anc.status === 1 || git(s.worktree, ['cat-file', '-e', `${before.oid}^{commit}`], 30000).status === 0;
+    if (anc.status === 1 || !known) return { outcome: 'refused', code: 'push_requires_force', reason: `refs/heads/${s.branch} on ${s.identity} is ${before.oid}, not an ancestor of ${s.oid}: a non-force push cannot publish it, and force needs explicit owner authority` };
+    if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
+  } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
+  writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
+  const r = git(s.worktree, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', s.remote, `${s.oid}:refs/heads/${s.branch}`], 300000);
+  const after = remoteRef(s, rc.url);
+  if (after.state === 'present' && after.oid === s.oid) return { outcome: 'done', facts: { oid: s.oid } };
+  return { outcome: 'ambiguous', reason: `push exit ${r.status ?? r.signal ?? r.error?.code}; the remote ref reads ${after.state}${after.oid ? ` ${after.oid}` : ''}, not ${s.oid}`, facts: { remote: after } };
+}
+
+function listPrs(s) {
+  const r = gh(['pr', 'list', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--state', 'all', '--limit', '100', '--json', PR_FIELDS], s.worktree);
+  if (r.status !== 0) return { ok: false };
+  try { const v = JSON.parse(r.stdout); return Array.isArray(v) ? { ok: true, prs: v } : { ok: false }; } catch { return { ok: false }; }
+}
+
+function prChild(mode, s) {
+  const rc = checkRemote(s);
+  if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
+  const created = readJson(s.created_file);
+  const target = { owner: s.owner, repo: s.repo, head: s.branch, base: s.base, oid: s.oid, number: Number.isSafeInteger(created?.number) ? created.number : null };
+  // the PR of the recorded number on ANOTHER head OID exists for a moved head: reported, never recorded as published, never replayed
+  const movedPr = (prs) => {
+    if (target.number === null || !Array.isArray(prs)) return null;
+    const p = prs.find((x) => isObj(x) && x.number === target.number && x.headRefName === s.branch && x.baseRefName === s.base && x.isCrossRepository === false
+      && eqi(x.headRepositoryOwner?.login, s.owner) && eqi(x.headRepository?.name, s.repo));
+    return p && p.headRefOid !== s.oid ? { outcome: 'refused', code: 'publish_head_moved', reason: `PR #${p.number} exists for head ${p.headRefOid}, not the reviewed ${s.oid}: it is not this publication (the branch moved under the PR step)`, facts: { number: p.number, url: p.url ?? null, head: p.headRefOid } } : null;
+  };
+  const verdict = (m) => (m.kind === 'one' ? { outcome: mode === 'probe' ? 'match' : 'adopted', facts: { number: m.pr.number, url: m.pr.url } }
+    : m.kind === 'many' ? { outcome: 'refused', code: 'pr_multiple_matches', reason: `several OPEN PRs match ${s.branch} -> ${s.base}: ${m.prs.join(', ')}` }
+      : m.kind === 'conflict' ? { outcome: 'refused', code: 'pr_conflict_open', reason: `an OPEN PR ${m.prs.join(', ')} of ${s.branch} -> ${s.base} is on another head` } : null);
+  if (mode === 'probe') {
+    const l = listPrs(s);
+    if (!l.ok) return { outcome: 'inconclusive' };
+    return movedPr(l.prs) ?? verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
+  }
+  const p = remoteRef(s, rc.url);
+  if (p.state !== 'present' || p.oid !== s.oid) return p.state === 'present' ? { outcome: 'refused', code: 'pr_head_unpushed', reason: `refs/heads/${s.branch} is ${p.oid}, not the pushed ${s.oid}` }
+    : { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p.state}` };
+  const l = listPrs(s);
+  if (!l.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
+  const v = movedPr(l.prs) ?? verdict(matchPrs(l.prs, target));
+  if (v) return v;
+  // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW
+  const p2 = remoteRef(s, rc.url);
+  if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
+  if (p2.state !== 'present') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p2.state}` };
+  writeDurable(s.act_file, { op: 'pr', repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
+  const c = gh(['pr', 'create', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--base', s.base, `--title=${s.title}`, '--body-file', s.body_file], s.worktree);
+  const number = Number(/\/pull\/(\d+)\s*$/m.exec(c.stdout)?.[1] ?? NaN);
+  if (Number.isSafeInteger(number)) { try { writeDurable(s.created_file, { number }); } catch { /* the probe falls back to the head OID */ } }
+  const after = listPrs(s);
+  if (Number.isSafeInteger(number)) target.number = number;
+  // validate the CREATED PR's head: a PR created from a branch that moved meanwhile is reported, never recorded as this publication
+  const moved = after.ok ? movedPr(after.prs) : null;
+  if (moved) return moved;
+  const m = after.ok ? matchPrs(after.prs, target) : { kind: 'none' };
+  if (m.kind === 'one') return { outcome: 'done', facts: { number: m.pr.number, url: m.pr.url } };
+  return { outcome: 'ambiguous', reason: `pr create exit ${c.status ?? c.error}; the PR list ${after.ok ? `shows ${m.kind}` : 'was unavailable'}: a list miss is not proof of non-creation`,
+    facts: { created_number: Number.isSafeInteger(number) ? number : null } };
+}
+
+/** The commit check (read-only, no marker, no effect): adopt HEAD only when its content is the reviewed candidate X. */
+function commitChild(mode, s) {
+  if (mode !== 'run' || !OID.test(s.merge_base ?? '')) return { outcome: 'not_applied', code: 'bad_spec' };
+  const b = bindContent(s);
+  return b.ok ? { outcome: 'adopted', facts: b.facts } : { outcome: b.outcome, code: b.code, reason: b.reason, ...(b.facts ? { facts: b.facts } : {}) };
+}
+
+export function child(mode, spec) {
+  if (!['run', 'probe'].includes(mode) || !isObj(spec) || !['commit', 'push', 'pr'].includes(spec.op)) return { outcome: 'not_applied', code: 'bad_spec' };
+  if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
+  if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
+  return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);
+}
+
+if (isEntrypoint(import.meta.url)) {
+  const [mode, flag, file] = process.argv.slice(2);
+  let result;
+  try { result = flag === '--spec' ? child(mode, JSON.parse(readFileSync(file, 'utf8'))) : { outcome: 'not_applied', code: 'usage' }; }
+  catch (e) {
+    // an error after the act marker is ambiguous; before it, nothing ran
+    let acted = false;
+    try { acted = existsSync(JSON.parse(readFileSync(file, 'utf8')).act_file); } catch { /* no spec: nothing ran */ }
+    result = { outcome: mode === 'probe' ? 'inconclusive' : acted ? 'ambiguous' : 'not_applied', code: 'child_error', reason: String(e?.message ?? e).slice(0, 500) };
+  }
+  process.stdout.write(JSON.stringify({ schema: PUBLISH_SCHEMA, mode, ...result }) + '\n');
+}

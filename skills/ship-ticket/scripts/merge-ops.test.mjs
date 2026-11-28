@@ -51,15 +51,14 @@ test('AC1: only an explicit scope covers a ticket; `all` never covers a sensitiv
   assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
 });
 
-test('PR-6a seam: the merge is armed only by a recorded PR AND a recorded push of the same head', () => {
-  const op = (o, result) => ({ ticket: 'T1', op: o, state: 'recorded', result });
-  const pr = { outcome: 'created', repo: REPO, number: 7, head_sha: HEAD, base: 'main' };
-  assert.deepEqual(publicationOf({ ops: {} }, 'T1'), { ok: false, reason: 'pr_not_recorded' });
-  assert.deepEqual(publicationOf({ ops: { a: op('pr_create', pr) } }, 'T1'), { ok: false, reason: 'push_not_recorded_for_head' });
-  assert.deepEqual(publicationOf({ ops: { a: op('pr_create', pr), b: op('push', { outcome: 'pushed', head_sha: 'f'.repeat(40) }) } }, 'T1').reason, 'push_not_recorded_for_head');
-  assert.deepEqual(publicationOf({ ops: { a: op('pr_create', { ...pr, number: 0 }), b: op('push', { outcome: 'pushed', head_sha: HEAD }) } }, 'T1').reason, 'pr_record_malformed');
-  assert.deepEqual(publicationOf({ ops: { a: { ...op('pr_create', pr), state: 'ambiguous' }, b: op('push', { outcome: 'pushed', head_sha: HEAD }) } }, 'T1').reason, 'pr_not_recorded');
-  assert.deepEqual(publicationOf({ ops: { a: op('pr_create', pr), b: op('push', { outcome: 'pushed', head_sha: HEAD }) } }, 'T1'), { ok: true, repo: REPO, number: 7, head_sha: HEAD, base: 'main' });
+test('PR-6a seam: the merge target is PR-6a\'s publication record; its head is the pushed OID, which must be the adopted commit', () => {
+  const rec = (over = {}) => ({ candidate: X, commit: HEAD, pushed: { remote: 'origin', ref: 'refs/heads/feat/T1', oid: HEAD }, pr: { repo: REPO, number: 7, url: null, base: 'main' }, ...over });
+  assert.deepEqual(publicationOf(null), { ok: false, reason: 'pr_not_recorded' }, 'nothing published yet (or no publication authorized)');
+  assert.deepEqual(publicationOf(rec()), { ok: true, repo: REPO, number: 7, head_sha: HEAD, base: 'main' });
+  assert.equal(publicationOf(rec({ commit: 'f'.repeat(40) })).reason, 'push_not_recorded_for_head', 'the pushed OID is not the adopted (content-bound) commit');
+  assert.equal(publicationOf(rec({ pr: { ...rec().pr, number: 0 } })).reason, 'pr_record_malformed');
+  assert.equal(publicationOf(rec({ pr: { ...rec().pr, repo: 'no-slug' } })).reason, 'pr_record_malformed');
+  assert.equal(publicationOf(rec({ pushed: { oid: 'xyz' } })).reason, 'pr_record_malformed');
 });
 
 // ------------------------------------------------------------------------------------------------- conditions (pure)
@@ -270,15 +269,15 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 // ------------------------------------------------------------------------------------------------- the supervisor (real children)
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
-async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world = {} } = {}) {
+async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world = {}, publication = 'pull_request' } = {}) {
   const dir = tmp(t, 'mo-sup-');
-  makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy });
+  makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   if (strategy === 'automatic' && scope) manifest.merge_scope = scope;
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   const bin = installFakeGh(dir);
-  const heads = {};
+  const heads = {}, cands = {};
   for (const [i, x] of tickets.entries()) {
     const wt = manifest.tickets[i].worktree;
     const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -286,16 +285,21 @@ async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world =
     heads[x.key] = g('rev-parse', 'HEAD');
     // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
     const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
-    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState(x.state)).replaceAll(`"${X}"`, JSON.stringify(cand))));
+    // a repository-identity-bound run (PR-6a publishTarget): the pinned base names the remote, the github.com identity, the ref
+    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState({ base: { remote: 'origin', identity: `github.com/${REPO}`, ref: 'main', merge_base: MB }, ...x.state })).replaceAll(`"${X}"`, JSON.stringify(cand))));
+    cands[x.key] = cand;
     const w = greenWorld({ ...world, ...x.world });
     const set = (o) => JSON.parse(JSON.stringify(o).replaceAll(HEAD, heads[x.key]));
     writeFileSync(join(dir, `gh-${x.key}.json`), JSON.stringify(set(w)));
   }
-  // PR-6a's recorded publication (the assumed record shape) for each ticket that has one
-  await withJournal(journalPaths(join(dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
+  // PR-6a's recorded publication ops (publish-ops.mjs: commit, push, pr of the reviewed candidate, outcome published), so the
+  // real publishStep -> mergeStep path runs; a ticket without them is still publishing (its commit child parks) and never armed
+  if (publication) await withJournal(journalPaths(join(dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
     for (const x of tickets) if (x.published !== false) {
-      J.doc.ops[opId('rtest', x.key, 'push', 's1')] = { op_id: opId('rtest', x.key, 'push', 's1'), ticket: x.key, op: 'push', kind: 'launch', state: 'recorded', result: { outcome: 'pushed', head_sha: heads[x.key] } };
-      J.doc.ops[opId('rtest', x.key, 'pr_create', 's1')] = { op_id: opId('rtest', x.key, 'pr_create', 's1'), ticket: x.key, op: 'pr_create', kind: 'launch', state: 'recorded', result: { outcome: 'created', repo: REPO, number: 7, head_sha: heads[x.key], base: 'main' } };
+      const rec = (op, result) => { const id = opId('rtest', x.key, op, `c${cands[x.key]}`); J.doc.ops[id] = { op_id: id, ticket: x.key, op, gen: `c${cands[x.key]}`, kind: 'launch', spec_kind: 'publish', state: 'recorded', result: { outcome: 'published', ...result } }; };
+      rec('commit', { how: 'adopted', commit: heads[x.key] });
+      rec('push', { how: 'done', oid: heads[x.key] });
+      rec('pr', { how: 'done', number: 7, url: null });
     }
     await J.commit();
   });
@@ -332,13 +336,17 @@ test('supervisor, Automatic Merge: only the covered, all-green ticket merges; ea
 });
 
 test('supervisor, Owner Merge: the PR is validated and recorded awaiting_owner_merge; the Factory never merges', { skip: SKIP }, async (t) => {
-  const { dir } = await wave(t, [{ key: 'T1' }, { key: 'T2', published: false }], { strategy: 'owner' });
+  const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
   const J = await runWith(dir);
   assert.equal(J.ship_ready.T1.merge, 'awaiting_owner_merge');
   assert.deepEqual(J.ship_ready.T1.validation, { failures: [] }, 'validated green');
-  assert.equal(J.ship_ready.T2.merge, 'awaiting_owner_merge');
-  assert.match(J.ship_ready.T2.validation, /pr_not_recorded/);
+  assert.equal(J.ship_ready.T1.publication.pr.number, 7, 'the ship-ready record keeps PR-6a\'s publication');
   assert.deepEqual(perTicketMerges(dir), {});
+  const b = await wave(t, [{ key: 'T2', published: false }], { strategy: 'owner', publication: null }); // no publication authorized
+  const Jb = await runWith(b.dir, 2);
+  assert.equal(Jb.ship_ready.T2.merge, 'awaiting_owner_merge');
+  assert.match(Jb.ship_ready.T2.validation, /pr_not_recorded/);
+  assert.equal(Jb.ship_ready.T2.publication, undefined);
 });
 
 test('supervisor: lost response after the merge -> ambiguous -> a read-only probe reconciles it; never a second merge', { skip: SKIP }, async (t) => {

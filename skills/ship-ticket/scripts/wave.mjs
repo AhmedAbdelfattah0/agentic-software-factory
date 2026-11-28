@@ -18,6 +18,8 @@
  * `{ role, provider, model, budget_ms? }` (role/provider safe ids, model a model id, budget_ms 1000..3600000: an informational duration estimate, never a kill bound, owner D10). It is shape-only
  * here: which provider ids exist is the carrier's adapter lookup, and which roles a supervised wave needs is the supervisor's
  * check (supervisor.mjs loadWave: a `second_opinion` route is required). Bound to approval by the manifest digest like every key.
+ * PR-6a adds `publication` ('none' | 'pull_request', absent = none): whether the owner-approved wave authorizes the supervisor
+ * to push each SHIP_READY ticket's branch and open its PR (never merge). Absent keeps the PR-5 owner_publish handoff.
  * DIGEST = sha256 of the manifest FILE BYTES (LF only; CRLF refused). It holds no plan digest (that would be circular).
  * BINDING: each ticket plan's narrative (outside the RUN-STATE block) carries exactly one line `wave: <WAVE-ID> sha256:<digest>`;
  * the ticket's START already binds the narrative (brief.mjs planDigest/startCheck), so no new authority event or START field.
@@ -70,6 +72,13 @@ const MERGE_SCOPE_SCHEMA = { object: { tickets: 'string', migrations: 'boolean',
 const MERGE_CLASS_SCHEMA = { object: { profile: 'string', sensitive: { arrayOf: 'string' } }, optional: true };
 const ENV_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}$/;
 // ---- PR-6b end ----
+/**
+ * PR-6a (S7b publication, §7.2): the run-start publication authorization, digest-bound with the manifest and persisted in the
+ * supervisor's wave binding. Optional (absent = 'none'): every manifest approved before it keeps its bytes, digest and the
+ * owner_publish handoff. 'pull_request' authorizes push + PR creation for SHIP_READY tickets; it never authorizes a merge.
+ */
+export const PUBLICATIONS = Object.freeze(['none', 'pull_request']);
+export const DEFAULT_PUBLICATION = 'none';
 /** `width_reason` (optional): why the wave runs at its heavy_slots width; one line of at most 500 characters. */
 export const WIDTH_REASON_MAX = 500;
 export const DEP_MODES = Object.freeze(['ship_ready', 'merged']);
@@ -95,7 +104,7 @@ const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'str
 export const MANIFEST_SCHEMA = { object: {
   schema: { enum: [WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
   heavy_slots: 'posint', merge_strategy: '?string', merge_scope: MERGE_SCOPE_SCHEMA, width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
-  tickets: { arrayOf: TICKET_SCHEMA } } };
+  publication: '?string', tickets: { arrayOf: TICKET_SCHEMA } } };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const hasDots = (p) => p.split('/').some((s) => s === '' || s === '.' || s === '..');
@@ -131,6 +140,8 @@ function routeProblems(routes) {
 export const reviewRoutesOf = (m, role) => (Array.isArray(m?.review_routes) ? m.review_routes : []).filter((r) => r?.role === role);
 /** The manifest's merge strategy (absent = owner). */
 export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEGY;
+/** The manifest's publication authorization (absent = none). */
+export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
 const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length)));
 
 // ---- manifest ---------------------------------------------------------------------------------------------------
@@ -163,6 +174,7 @@ export function validateManifest(m) {
   if (!SAFE_WAVE_ID.test(m.wave_id)) add('wave_id_invalid', 'wave_id must be a safe id');
   if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode)) add('release_mode_unsupported', `release_mode ${JSON.stringify(m.release_mode)} is reserved; only ${RELEASE_MODES.join(', ')} is accepted in v1`);
   if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy)) add('wave_merge_strategy_invalid', `merge_strategy must be one of ${MERGE_STRATEGIES.join(', ')}`);
+  if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication)) add('wave_publication_invalid', `publication must be one of ${PUBLICATIONS.join(', ')}`);
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
   // PR-6b: an explicit scope exists only under automatic; every class is a stated yes/no (the closed schema requires each key)
   if (m.merge_scope !== undefined) {
@@ -206,7 +218,8 @@ export function validateManifest(m) {
 }
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
-  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_scope_invalid', 'wave_merge_class_invalid']);
+  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_scope_invalid', 'wave_merge_class_invalid',
+  'wave_publication_invalid']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {

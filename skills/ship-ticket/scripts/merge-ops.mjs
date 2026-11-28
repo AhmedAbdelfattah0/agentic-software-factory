@@ -24,7 +24,8 @@
  * Mandatory conditions (§7.2), each evaluated in the child, at act time, for the exact final head:
  *   AC1 scope       manifest scope covers the ticket's declared class (merge_class) plus the classes its engine risk labels
  *                   map to (RISK_LABEL_CLASSES; unknown = uncovered). Outside -> needs-owner-authority.
- *   publication     PR-6a recorded a push and a PR for the head (journal ops `push` and `pr_create`, see publicationOf).
+ *   publication     PR-6a's publication record of the reviewed candidate (its recorded commit, push and pr ops: the
+ *                   pushed OID is the adopted commit and the PR's head OID; see publicationOf).
  *   engine state    byte-identical to the state the tick read `owner_publish` from (so its accepted view still holds: every
  *                   phase accepted, REASSESS included = security findings resolved, no judgment, no blocker).
  *   exact head      worktree HEAD == recorded head == live PR head, worktree clean outside the pinned exclusions (so the
@@ -81,12 +82,6 @@ export const MERGE_CALL_TIMEOUT_MS = 120 * 1000;
 export const PENDING_LIMIT = 60;
 /** Engine risk labels (harness.mjs RISK_EVIDENCE keys) that imply an AC1 sensitive class. Exact table; any other label maps to none. */
 export const RISK_LABEL_CLASSES = Object.freeze({ payments: 'payments', migration: 'migrations', schema: 'migrations', tenancy: 'rls' });
-/**
- * PR-6a SEAM (assumed record shape; PR-6a is not merged): recorded journal ops of the ticket named `push` and `pr_create` whose
- * `result.outcome` is one of PUBLICATION.done. pr_create.result = { repo: 'owner/name', number, head_sha (40 hex), base };
- * push.result = { head_sha (40 hex), ... }. The merge is armed only when a PR record and a push record name the same head.
- */
-export const PUBLICATION = Object.freeze({ push: 'push', pr: 'pr_create', done: Object.freeze(['pushed', 'adopted', 'created']) });
 const SHA40 = /^[0-9a-f]{40}$/;
 const MERGE_SHA = /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/;
 const SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -119,16 +114,19 @@ export function coverage(manifest, t, S) {
 
 // ------------------------------------------------------------------------------------------------- PR-6a publication seam
 
-/** The recorded publication of ticket `key` in journal document `doc`: { ok, reason } | { ok, repo, number, head_sha, base }. */
-export function publicationOf(doc, key) {
-  const rec = (op) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === key && o.op === op && o.state === 'recorded' && PUBLICATION.done.includes(o.result?.outcome));
-  const prs = rec(PUBLICATION.pr);
-  if (!prs.length) return { ok: false, reason: 'pr_not_recorded' };
-  const pr = prs.at(-1).result;
-  if (!(typeof pr.repo === 'string' && SLUG.test(pr.repo) && Number.isSafeInteger(pr.number) && pr.number > 0 && SHA40.test(pr.head_sha ?? '') && typeof pr.base === 'string' && pr.base))
+/**
+ * The merge target from PR-6a's publication record (publish-ops.mjs publishStep `published`, built from its recorded commit,
+ * push and pr ops of the reviewed candidate): { candidate, commit, pushed: { remote, ref, oid }, pr: { repo, number, url, base } }.
+ * PR-6a adopted the PR only on headRefOid == the pushed OID, and pushed only the adopted commit whose content is candidate X;
+ * here the head is that OID and must equal the adopted commit. -> { ok, reason } | { ok, repo, number, head_sha, base }.
+ */
+export function publicationOf(rec) {
+  if (!isObj(rec)) return { ok: false, reason: 'pr_not_recorded' };
+  const pr = rec.pr, oid = rec.pushed?.oid;
+  if (!(isObj(pr) && typeof pr.repo === 'string' && SLUG.test(pr.repo) && Number.isSafeInteger(pr.number) && pr.number > 0 && typeof pr.base === 'string' && pr.base && SHA40.test(oid ?? '')))
     return { ok: false, reason: 'pr_record_malformed' };
-  if (!rec(PUBLICATION.push).some((o) => o.result.head_sha === pr.head_sha)) return { ok: false, reason: 'push_not_recorded_for_head' };
-  return { ok: true, repo: pr.repo, number: pr.number, head_sha: pr.head_sha, base: pr.base };
+  if (rec.commit !== oid) return { ok: false, reason: 'push_not_recorded_for_head' };
+  return { ok: true, repo: pr.repo, number: pr.number, head_sha: oid, base: pr.base };
 }
 
 // ------------------------------------------------------------------------------------------------- conditions (pure)
@@ -495,13 +493,13 @@ const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } ca
  * { manifest, launch, act } (supervisor.mjs). Terminal outcomes are written to J.doc.ship_ready; a held merge writes nothing,
  * so the ticket is stepped again next tick.
  */
-export async function mergeStep(J, ctx, t, S) {
-  const { deps } = ctx, key = t.key, repoKey = ctx.repo(t);
+export async function mergeStep(J, ctx, t, S, published = null) {
+  const key = t.key, repoKey = ctx.repo(t);
   const ops = Object.values(J.doc.ops).filter((o) => o.ticket === key && OPS.has(o.op));
-  const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...rec }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
+  const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...rec, ...(published ? { publication: published } : {}) }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
   if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha }); // never a second merge
-  const pub = (deps.publication ?? publicationOf)(J.doc, key);
+  const pub = publicationOf(published);
   const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], bound: MERGE_BOUND_MS, direct: true,
     input: childInput(ctx, J, t, S, pub, mode) });
   if (ctx.strategy !== 'automatic') { // Owner Merge: validate, record, never merge

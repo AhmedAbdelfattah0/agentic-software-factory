@@ -129,6 +129,23 @@ function journalApi(paths, doc, hooks) {
       await J.commit(point);
       return o;
     },
+    /**
+     * PR-6a (RCA D9/PR-6a round 2): RE-ARM launch op `id` for another run under the SAME id, back at intent with no pid. Allowed
+     * only from intent or acted, never from ambiguous or recorded: the caller has PROVEN its finished run had no effect (no act
+     * marker and a wait outcome), which is the same "nothing ran, so it may be acted again under the same id" rule as an
+     * unreleased intent. The launch identity of the finished run is cleared; `fields` (the wait record) are merged. Commits.
+     */
+    async rearm(id, fields = {}, point) {
+      const o = doc.ops[id];
+      if (!o) throw coded('op_unknown', id);
+      if (!['intent', 'acted'].includes(o.state)) throw coded('op_move_refused', `${id}: ${o.state} cannot be re-armed (an ambiguous op is never replayed)`);
+      assertNoAuthority(fields, `op ${id}`);
+      // the finished run's launch identity AND its probe budget: a probe count never carries over into the next run (R3 m2)
+      for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out', 'probes', 'last_probe']) delete o[k];
+      Object.assign(o, fields, { state: 'intent' });
+      await J.commit(point);
+      return o;
+    },
     /** One inconclusive probe of ambiguous op `id`: true when the probe budget is now spent (the caller Blocks the ticket). */
     async probe(id, note) {
       const o = doc.ops[id];
