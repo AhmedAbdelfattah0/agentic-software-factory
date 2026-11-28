@@ -47,8 +47,9 @@ tool or delegated task returns. End the assistant turn only in one of these stat
 The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.
 
 Do not ask whether to continue work the approved plan already authorizes. A
-recoverable timeout or optional companion failure invokes its fallback and
-continues; reporting the degradation is not a pause.
+recoverable infrastructure or handshake timeout, or an optional companion
+failure, invokes its fallback and continues; duration alone is never a failure
+and never reroutes the second opinion. Reporting the degradation is not a pause.
 
 **The approved plan is scoped authorization.** It authorizes that ticket's (or
 that batch's) approved scope only, never later tickets and never permanently.

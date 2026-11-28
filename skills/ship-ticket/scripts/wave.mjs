@@ -94,7 +94,7 @@ const safeWorktree = (p) => {
 };
 const safeBranch = (b) => typeof b === 'string' && BRANCH.test(b) && !b.includes('..') && !b.includes('//') && !b.endsWith('/') && !b.endsWith('.') && !b.endsWith('.lock');
 const safeReason = (r) => typeof r === 'string' && r.length > 0 && r.length <= WIDTH_REASON_MAX && !/[\r\n\0]/.test(r);
-/** PR-5b: a review route's per-attempt budget bounds (the carrier's agent-task timeout range). */
+/** PR-5b: the accepted range of a route's budget_ms, an informational duration ESTIMATE (telemetry only, never a timeout; owner D10). */
 export const ROUTE_BUDGET_MS = Object.freeze({ min: 1000, max: 3600000 });
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$/;
 /** Problems of an optional review route list: unsafe role/provider/model, a budget out of range, a duplicate route. */
