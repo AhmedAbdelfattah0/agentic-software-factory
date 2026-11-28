@@ -90,7 +90,7 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
-import { publishStep, settlePublish, publishIntent, publishCommand } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
@@ -286,7 +286,7 @@ async function act(J, ctx, o) {
   for (const x of [f.out, f.envelope, f.receipt]) rmSync(x, { force: true }); // an earlier unreleased attempt's files: nothing ran
   let spec, env, plan;
   try { ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o) : o.spec_kind === 'publish' ? { spec: deps.publishCommand(o.mode, f.spec), env: deps.env } : { spec: deps.admitted(o.argv), env: deps.env }); }
-  catch (e) { return J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
+  catch (e) { return o.spec_kind === 'publish' && !o.probe_of ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
@@ -295,7 +295,8 @@ async function act(J, ctx, o) {
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
-  if (!child.pid) return J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
+  if (!child.pid) return o.spec_kind === 'publish' && !o.probe_of ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
+    : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
   await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
@@ -663,7 +664,7 @@ async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(o.spec_kind === 'publish' && o.state === 'intent' && !o.pid && o.wait);
+  const busy = (o) => live(o) && !(o.spec_kind === 'publish' && o.state === 'intent' && !o.pid && (o.wait || o.failures));
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   const rounds = failedRounds(S);

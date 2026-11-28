@@ -79,7 +79,10 @@ export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRe
  */
 export const PUBLISH_RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
 const WAITS = new Set(['parked', 'waiting']);
-/** At most this many reported delta paths feed a wait's wake key (the rest of a huge delta is covered by HEAD/ref/index only). */
+/**
+ * At most this many reported delta paths feed a wait's wake key. Beyond them a change is seen only when it also moves HEAD, the
+ * branch ref or the index (a commit, checkout or `git add`); deleting or editing only a path past the first DELTA_MAX is not seen.
+ */
 const DELTA_MAX = 200;
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const CANDIDATE = /^[0-9a-f]{64}$/;
@@ -146,7 +149,7 @@ export function parseLsRemote(stdout, ref) {
 
 /**
  * Which listed PRs are THIS ticket's (pure; the gh list filter is never trusted): same repository (not cross-repository), head
- * ref, base and state OPEN, and the recorded number or headRefOid == the pushed OID.
+ * ref, base and state OPEN, and headRefOid == the pushed OID (and, when a PR number was recorded, that number too).
  * -> { kind: 'one', pr } | { kind: 'many', prs } | { kind: 'conflict', prs } (an OPEN same head/base PR on another OID) | { kind: 'none' }
  */
 export function matchPrs(prs, { owner, repo, head, base, oid, number = null }) {
@@ -154,7 +157,8 @@ export function matchPrs(prs, { owner, repo, head, base, oid, number = null }) {
   const same = prs.filter((p) => isObj(p) && p.headRefName === head && p.baseRefName === base && p.isCrossRepository === false
     && eqi(p.headRepositoryOwner?.login, owner) && eqi(p.headRepository?.name, repo) && Number.isSafeInteger(p.number));
   const open = same.filter((p) => p.state === 'OPEN');
-  const mine = open.filter((p) => (number !== null && p.number === number) || p.headRefOid === oid);
+  // the expected head OID is ALWAYS required: a recorded PR number alone never reconciles (R3 MAJOR); with a number, both must hold
+  const mine = open.filter((p) => p.headRefOid === oid && (number === null || p.number === number));
   if (mine.length > 1) return { kind: 'many', prs: mine.map((p) => p.number) };
   if (mine.length === 1) return { kind: 'one', pr: { number: mine[0].number, url: typeof mine[0].url === 'string' ? mine[0].url : null } };
   if (open.length) return { kind: 'conflict', prs: open.map((p) => p.number) };
@@ -241,24 +245,34 @@ export function bindContent(s, { oid = null } = {}) {
 // ---------------------------------------------------------------------------------------------------- supervisor side
 
 /**
- * The generation of publication op `op` at `base`: the base, or `<base>.r<k>` after k recorded `nothing_ran` outcomes (a new
- * generation only after a genuine launch failure; a WAIT keeps its generation and re-runs the same op). `spent` when the last
- * PUBLISH_RETRY_LIMITS.nothing_ran failures were CONSECUTIVE: a failure of an op that had waited first follows a successful
- * launch, so it restarts the run at 1 (RCA round 2, m2).
+ * The generation of publication op `op` at `base`. Every proven-no-effect retry (a wait, or a launch that left no result and no
+ * act marker) re-runs the SAME op (R3: one record per op), so the base generation is the op; `.r<k>` follows only a recorded
+ * `nothing_ran`, which is written together with its ticket-local Block (`spent`).
  */
 function publishGen(J, repo, key, op, base) {
-  let run = 0, last = null;
+  let last = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
-    if (o?.result?.outcome !== 'nothing_ran') return { gen, last, spent: run >= PUBLISH_RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
-    run = o.wait ? 1 : run + 1;
+    if (o?.result?.outcome !== 'nothing_ran') return { gen, last, spent: last ? 'nothing_ran' : null };
     last = o;
   }
 }
 
-/** A publication op re-armed by a wait: at intent, no pid, a `wait` record (re-run under the SAME id). */
-const isWaiting = (o) => Boolean(o && o.state === 'intent' && !o.pid && o.wait);
+/** A publication op re-armed by a wait or a proven-no-effect launch failure: at intent, no pid (re-run under the SAME id). */
+const isWaiting = (o) => Boolean(o && o.state === 'intent' && !o.pid && (o.wait || o.failures));
+
+/**
+ * A publication launch that PROVABLY had no effect (no result and no act marker, never released, or never spawned): the SAME op is
+ * re-armed with its CONSECUTIVE failure count in the record (a later wait or success clears it). At PUBLISH_RETRY_LIMITS.nothing_ran
+ * consecutive failures the op is recorded `nothing_ran` and the ticket alone is Blocked `retries_exhausted`, in ONE journal write.
+ */
+export async function publishLaunchFailed(J, o, cause, reason = null) {
+  const failures = (o.failures ?? 0) + 1;
+  if (failures < PUBLISH_RETRY_LIMITS.nothing_ran) return J.rearm(o.op_id, { failures, last_failure: cause }, 'after-failure-record');
+  blockIn(J, o.ticket, 'retries_exhausted', `${o.op_id}: ${o.op} did not run ${failures} times in a row (a genuine launch failure; last ${cause})`, { op_id: o.op_id });
+  return J.move(o.op_id, 'recorded', { failures, result: { outcome: 'nothing_ran', cause, ...(reason ? { reason } : {}), failures } }, 'after-publish-refused');
+}
 
 /**
  * The O(1)-ish wake key of a ticket work tree, from plain file reads (no git process): HEAD, the branch ref and the index size
@@ -386,7 +400,11 @@ export async function settlePublish(J, ctx, o, sup) {
   if (o.state === 'ambiguous') return o.probe_of ? o : reprobe(J, ctx, o, sup);
   // never released: nothing ran. Recorded (not re-acted here), so the next tick re-checks every precondition before a retry.
   // a WAITING op (re-armed) is re-run by publishStep, which re-checks every precondition first
-  if (o.state === 'intent' && !o.pid) return o.wait ? o : J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } });
+  if (o.state === 'intent' && !o.pid) {
+    if (isWaiting(o)) return o;
+    // a probe op that never ran is one inconclusive probe of its ambiguous parent (bounded by the reconciliation contract)
+    return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released');
+  }
   const bounded = async (code, note) => {
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     return probeOnce(J, o, note, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`);
@@ -416,10 +434,10 @@ export async function settlePublish(J, ctx, o, sup) {
     const prev = o.wait ?? null, now = new Date().toISOString();
     const delta = Array.isArray(out.facts?.delta) ? out.facts.delta.filter((p) => typeof p === 'string').slice(0, DELTA_MAX) : [];
     const key = out.outcome === 'parked' && t ? waitKey(out.code ?? null, seqOfS(deps.readState(t)), t.worktree, delta) : null;
-    return J.rearm(o.op_id, { wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
+    return J.rearm(o.op_id, { failures: 0, wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
       since: prev?.since ?? now, last_at: now, delta, keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
   }
-  if (!marker && (!out || out.outcome === 'not_applied')) return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: out?.code ?? 'no_result', ...(out?.reason ? { reason: out.reason } : {}) } });
+  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null);
   return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
 }
 
@@ -535,27 +553,42 @@ function prChild(mode, s) {
   if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
   const created = readJson(s.created_file);
   const target = { owner: s.owner, repo: s.repo, head: s.branch, base: s.base, oid: s.oid, number: Number.isSafeInteger(created?.number) ? created.number : null };
+  // the PR of the recorded number on ANOTHER head OID exists for a moved head: reported, never recorded as published, never replayed
+  const movedPr = (prs) => {
+    if (target.number === null || !Array.isArray(prs)) return null;
+    const p = prs.find((x) => isObj(x) && x.number === target.number && x.headRefName === s.branch && x.baseRefName === s.base && x.isCrossRepository === false
+      && eqi(x.headRepositoryOwner?.login, s.owner) && eqi(x.headRepository?.name, s.repo));
+    return p && p.headRefOid !== s.oid ? { outcome: 'refused', code: 'publish_head_moved', reason: `PR #${p.number} exists for head ${p.headRefOid}, not the reviewed ${s.oid}: it is not this publication (the branch moved under the PR step)`, facts: { number: p.number, url: p.url ?? null, head: p.headRefOid } } : null;
+  };
   const verdict = (m) => (m.kind === 'one' ? { outcome: mode === 'probe' ? 'match' : 'adopted', facts: { number: m.pr.number, url: m.pr.url } }
     : m.kind === 'many' ? { outcome: 'refused', code: 'pr_multiple_matches', reason: `several OPEN PRs match ${s.branch} -> ${s.base}: ${m.prs.join(', ')}` }
       : m.kind === 'conflict' ? { outcome: 'refused', code: 'pr_conflict_open', reason: `an OPEN PR ${m.prs.join(', ')} of ${s.branch} -> ${s.base} is on another head` } : null);
   if (mode === 'probe') {
     const l = listPrs(s);
     if (!l.ok) return { outcome: 'inconclusive' };
-    return verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
+    return movedPr(l.prs) ?? verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
   }
   const p = remoteRef(s, rc.url);
   if (p.state !== 'present' || p.oid !== s.oid) return p.state === 'present' ? { outcome: 'refused', code: 'pr_head_unpushed', reason: `refs/heads/${s.branch} is ${p.oid}, not the pushed ${s.oid}` }
     : { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p.state}` };
   const l = listPrs(s);
   if (!l.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
-  const v = verdict(matchPrs(l.prs, target));
+  const v = movedPr(l.prs) ?? verdict(matchPrs(l.prs, target));
   if (v) return v;
+  // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW
+  const p2 = remoteRef(s, rc.url);
+  if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
+  if (p2.state !== 'present') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p2.state}` };
   writeDurable(s.act_file, { op: 'pr', repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
   const c = gh(['pr', 'create', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--base', s.base, `--title=${s.title}`, '--body-file', s.body_file], s.worktree);
   const number = Number(/\/pull\/(\d+)\s*$/m.exec(c.stdout)?.[1] ?? NaN);
   if (Number.isSafeInteger(number)) { try { writeDurable(s.created_file, { number }); } catch { /* the probe falls back to the head OID */ } }
   const after = listPrs(s);
-  const m = after.ok ? matchPrs(after.prs, { ...target, number: Number.isSafeInteger(number) ? number : null }) : { kind: 'none' };
+  if (Number.isSafeInteger(number)) target.number = number;
+  // validate the CREATED PR's head: a PR created from a branch that moved meanwhile is reported, never recorded as this publication
+  const moved = after.ok ? movedPr(after.prs) : null;
+  if (moved) return moved;
+  const m = after.ok ? matchPrs(after.prs, target) : { kind: 'none' };
   if (m.kind === 'one') return { outcome: 'done', facts: { number: m.pr.number, url: m.pr.url } };
   return { outcome: 'ambiguous', reason: `pr create exit ${c.status ?? c.error}; the PR list ${after.ok ? `shows ${m.kind}` : 'was unavailable'}: a list miss is not proof of non-creation`,
     facts: { created_number: Number.isSafeInteger(number) ? number : null } };

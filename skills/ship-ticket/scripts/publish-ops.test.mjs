@@ -40,7 +40,8 @@ const fs = require('node:fs'), path = require('node:path'), { spawnSync } = requ
 const W = process.env.SUP_WORLD, a = process.argv.slice(2);
 const sub = a.find((x) => !x.startsWith('-'));
 const pub0 = W ? (JSON.parse(fs.readFileSync(path.join(W, 'world.json'), 'utf8')).pub || {}) : {};
-if (W && (sub === 'push' || sub === 'ls-remote') && (pub0.fail || {})[sub]) {
+const failFirst = W && (sub === 'push' || sub === 'ls-remote') && (pub0.fail_first || {})[sub] ? (() => { const f = path.join(W, 'fails-' + sub); const k = (fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0) + 1; fs.writeFileSync(f, String(k)); return k <= pub0.fail_first[sub]; })() : false;
+if (W && (sub === 'push' || sub === 'ls-remote') && ((pub0.fail || {})[sub] || failFirst)) {
   fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: 'git:' + sub, argv: a, status: 128, failed: true, pid: process.pid }) + '\\n');
   process.stderr.write('fatal: unable to access (fake outage)'); process.exit(128);
 }
@@ -75,8 +76,16 @@ const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(st)); fs.renam
 const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ ...e, pid: process.pid }) + '\\n');
 const [c1, c2] = a;
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create'); process.exit(2); }
+const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
+  const g = (args) => spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8' }).stdout.trim();
+  const cur = g(['rev-parse', 'refs/heads/' + head]);
+  const u = g(['commit-tree', cur + '^{tree}', '-p', cur, '-m', 'unreviewed']);
+  g(['update-ref', 'refs/heads/' + head, u, cur]);
+  fs.writeFileSync(path.join(W, 'moved'), u);
+};
 if (c2 === 'list') {
   log({ kind: 'gh:list', argv: a });
+  if (pub.move_on_list && !fs.existsSync(path.join(W, 'moved'))) moveHead(flag('head'));
   const out = st.prs.filter((p) => !(st.hidden[p.number] > 0));
   for (const k of Object.keys(st.hidden)) if (st.hidden[k] > 0) st.hidden[k] -= 1;
   save();
@@ -87,6 +96,7 @@ if (c2 === 'list') {
 }
 if (c2 === 'create') {
   log({ kind: 'gh:create', argv: a });
+  if (pub.move_on_create && !fs.existsSync(path.join(W, 'moved'))) moveHead(flag('head'));
   const [owner, name] = flag('repo').split('/').slice(-2), head = flag('head'), base = flag('base');
   if (pub.a9 && st.prs.some((p) => p.state === 'OPEN' && p.headRefName === head && p.baseRefName === base && !p.isCrossRepository)) { process.stderr.write('a pull request for branch already exists'); process.exit(1); }
   const ls = spawnSync(${JSON.stringify(realGit)}, ['ls-remote', path.join(W, 'remote.git'), 'refs/heads/' + head], { encoding: 'utf8' });
@@ -215,7 +225,9 @@ test('pure: ls-remote is read for the EXACT ref; PR adoption needs repo, head, b
     [{ state: 'MERGED' }, 'merged'], [{ isCrossRepository: true }, 'a fork'], [{ headRepositoryOwner: { login: 'evil' } }, 'another owner'], [{ headRepository: { name: 'w2' } }, 'another repo']])
     assert.equal(matchPrs([pr(o)], T).kind, 'none', why);
   assert.equal(matchPrs([pr({ headRefOid: other })], T).kind, 'conflict', 'an OPEN same head/base PR on another OID is never adopted');
-  assert.equal(matchPrs([pr({ headRefOid: other, number: 5 })], { ...T, number: 5 }).kind, 'one', 'the recorded number adopts');
+  assert.equal(matchPrs([pr({ headRefOid: other, number: 5 })], { ...T, number: 5 }).kind, 'conflict', 'a recorded number alone never adopts another head OID');
+  assert.equal(matchPrs([pr({ number: 5 })], { ...T, number: 5 }).kind, 'one', 'number AND head OID adopt');
+  assert.equal(matchPrs([pr({ number: 6 })], { ...T, number: 5 }).kind, 'conflict', 'the head OID under another number than the recorded one is not this PR');
   assert.deepEqual(matchPrs([pr(), pr({ number: 2 })], T), { kind: 'many', prs: [1, 2] });
   assert.deepEqual(statusPaths(' M a.txt\0?? b c.txt\0R  new.txt\0old.txt\0'), ['a.txt', 'b c.txt', 'new.txt', 'old.txt']);
   assert.equal(publishTitle('# T1 add $(rm -rf /)\u0007\n', 'T1'), 'T1 add $(rm -rf /)');
@@ -426,7 +438,7 @@ test('D11 unit: the wait path has no count or duration branch: a record of 1,000
   assert.deepEqual(journal(w.dir).blocked, {});
 });
 
-test('m2: nothing_ran counts only CONSECUTIVE launch failures: 1,000 waits with 4 scattered no-result children never Block; 4 in a row do', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('m2: launch failures count only CONSECUTIVELY in the ONE record: 1,000 waits with 4 scattered no-result children never Block; 4 in a row do', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = pubWorld(t);
   const scattered = new Set([100, 300, 600, 900]);
   let pushRuns = 0;
@@ -438,13 +450,30 @@ test('m2: nothing_ran counts only CONSECUTIVE launch failures: 1,000 waits with 
   for (let i = 0; i < 1010; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
   const J = journal(w.dir);
   assert.deepEqual(J.blocked, {}, 'scattered failures between waits are not consecutive');
-  assert.equal(Object.values(J.ops).filter((o) => o.op === 'push' && o.result?.outcome === 'nothing_ran').length, 4);
+  assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, 'every retry re-ran the same op');
   const v = pubWorld(t);
   const all = fakeDeps((s) => (s.op === 'commit' ? commitOk(v) : null));
   for (let i = 0; i < 12; i++) await tick(opts(v.dir), worldDeps(v.dir, all));
   const Jv = journal(v.dir);
   assert.equal(Jv.blocked.T1?.code, 'retries_exhausted', 'consecutive genuine launch failures keep the existing bound');
-  assert.equal(Object.values(Jv.ops).filter((o) => o.op === 'push').length, PUBLISH_RETRY_LIMITS.nothing_ran);
+  const pv = Object.values(Jv.ops).filter((o) => o.op === 'push');
+  assert.equal(pv.length, 1, 'one op, its failure count in the record');
+  assert.equal(pv[0].failures, PUBLISH_RETRY_LIMITS.nothing_ran);
+});
+
+test('M1b: alternating wait / no-result launch 100 times keeps ONE record: constant run-dir files and journal size, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const w = pubWorld(t);
+  let k = 0;
+  const over = fakeDeps((s) => (s.op === 'commit' ? commitOk(w) : (++k % 2 ? { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' } : null)));
+  const pushOp = () => Object.values(journal(w.dir)?.ops ?? {}).filter((o) => o.op === 'push');
+  while (k < 20) await tick(opts(w.dir), worldDeps(w.dir, over));
+  const size0 = statSync(journalFile(w.dir)).size, files0 = fileCount(join(w.dir, 'runs', 'T1'));
+  while (k < 220) await tick(opts(w.dir), worldDeps(w.dir, over));
+  assert.equal(pushOp().length, 1, 'waits and proven-no-effect launch failures re-run the same op');
+  assert.deepEqual(journal(w.dir).blocked, {});
+  assert.equal(fileCount(join(w.dir, 'runs', 'T1')), files0);
+  const grew = statSync(journalFile(w.dir)).size - size0;
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes over 100 wait/failure cycles`);
 });
 
 test('publication before exact-candidate review PASS + SHIP_READY is refused: publish_preconditions_unmet, zero push or PR', { skip: SKIP }, async (t) => {
@@ -541,7 +570,7 @@ test('a lost response after the push (the effect landed, the child died): ambigu
 
 // ------------------------------------------------------------------------------------------------- crash matrix
 
-const SUP_BOUNDARIES = ['after-tick-start', 'after-intent', 'after-commit-record', 'after-receipt', 'after-pid', 'after-release', 'after-acted'];
+const SUP_BOUNDARIES = ['after-tick-start', 'after-intent', 'after-commit-record', 'after-wait-record', 'after-receipt', 'after-pid', 'after-release', 'after-acted'];
 const CHILD_KILLS = [{ kill_after: { 'ls-remote': 1 } }, { kill_after: { 'ls-remote': 2 } }, { kill_after: { push: 1 } }, { kill_after: { 'ls-remote': 3 } }, { kill_after_list: 1 }, { kill_after_list: 2 }, { lost_create: true }, { lost_create: true, a9: true }];
 function verdict(w, J, label) {
   assert.ok(pushes(w.dir).length <= 1, `${label}: ${pushes(w.dir).length} push attempts`);
@@ -560,7 +589,8 @@ test('kill -9 at every hit of every boundary (supervisor and inside the publicat
   const landed = {}, ends = {};
   for (const b of SUP_BOUNDARIES) {
     for (let n = 1; ; n++) {
-      const w = pubWorld(t);
+      // a transient outage on the first push probe: the wave passes through a wait (after-wait-record) and recovers
+      const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 1 } } });
       let killed = false;
       for (let i = 0; i < 20 && !killed; i++) {
         await waitLive(w.dir);
@@ -752,4 +782,57 @@ test('Block atomicity: a kill right after a refused outcome or a spent probe bud
   const pr = Object.values(Jv.ops).find((o) => o.op === 'pr');
   assert.equal(pr.probes, MAX_PROBES);
   assert.equal(Jv.blocked.T1?.code, 'ambiguous_unresolved', 'a spent budget is never persisted without its Block');
+});
+
+test('a remote head moved to an UNREVIEWED commit during the PR step is never published: before create 0 creates, after create Blocked publish_head_moved', { skip: SKIP }, async (t) => {
+  const a = pubWorld(t, { pub: { move_on_list: true } });
+  const Ja = await settleAll(a.dir);
+  assert.equal(Ja.blocked.T1?.code, 'publish_head_moved', JSON.stringify(Ja.blocked));
+  assert.equal(count(a.dir, 'gh:create'), 0, 'the recheck right before create caught the move');
+  assert.equal(Ja.ship_ready.T1, undefined);
+  const b = pubWorld(t, { pub: { move_on_create: true } });
+  const Jb = await settleAll(b.dir);
+  assert.equal(Jb.blocked.T1?.code, 'publish_head_moved', JSON.stringify(Jb.blocked));
+  assert.match(Jb.blocked.T1.reason, /#100/, 'the PR that exists for the moved head is reported');
+  assert.equal(count(b.dir, 'gh:create'), 1, 'never replayed');
+  assert.equal(Jb.ship_ready.T1, undefined, 'publication never recorded for the reviewed candidate');
+  assert.equal(ghState(b.dir).prs[0].headRefOid, readFileSync(join(b.dir, 'moved'), 'utf8').trim());
+});
+
+test('wait then recover across crashes: a kill right after the wait is recorded, or after the next launch, gives one push and one PR', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const spec of ['after-wait-record:1 kill', 'after-wait-record:2 kill', 'after-release:3 kill', 'after-acted:3 kill']) {
+    const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 2 } } });
+    let killed = false;
+    for (let i = 0; i < 20 && !killed; i++) { await waitLive(w.dir); killed = child(w.dir, spec).signal === 'SIGKILL'; }
+    assert.ok(killed, `${spec} landed`);
+    const J = await settleAll(w.dir);
+    assert.equal(verdict(w, J, spec), 'published', spec);
+    assert.equal(pushes(w.dir).filter((e) => !e.failed).length, 1, spec);
+    assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, `${spec}: the same op`);
+  }
+});
+
+test('rearm clears the probe budget: three scattered non-quiescent settles during a long wait never Block the waiting ticket', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const w = pubWorld(t);
+  let runs = 0, alive = false, pending = false;
+  const noisy = new Set([5, 15, 25]); // these push runs' groups look alive for one whole settle (a bounded group_not_quiescent probe)
+  const over = { ...fakeDeps((s) => {
+    if (s.op === 'commit') return commitOk(w);
+    runs += 1;
+    pending = noisy.has(runs);
+    return { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' };
+  }), isAlive: () => alive };
+  let probed = 0;
+  for (let i = 0; i < 120 && runs < 35 && !Object.keys(journal(w.dir)?.blocked ?? {}).length; i++) {
+    alive = pending; pending = false;
+    await tick(opts(w.dir), worldDeps(w.dir, over));
+    const o = Object.values(journal(w.dir).ops).find((x) => x.op === 'push');
+    if (o?.probes) probed += 1;
+  }
+  assert.ok(probed >= 3, `the non-quiescent settles were probed (${probed})`);
+  const J = journal(w.dir);
+  assert.deepEqual(J.blocked, {}, 'probe counts never accumulate across waits');
+  const push = Object.values(J.ops).filter((o) => o.op === 'push');
+  assert.equal(push.length, 1);
+  assert.ok(!push[0].probes, 'the re-armed record carries no probe count');
 });

@@ -140,7 +140,8 @@ function journalApi(paths, doc, hooks) {
       if (!o) throw coded('op_unknown', id);
       if (!['intent', 'acted'].includes(o.state)) throw coded('op_move_refused', `${id}: ${o.state} cannot be re-armed (an ambiguous op is never replayed)`);
       assertNoAuthority(fields, `op ${id}`);
-      for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out']) delete o[k];
+      // the finished run's launch identity AND its probe budget: a probe count never carries over into the next run (R3 m2)
+      for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out', 'probes', 'last_probe']) delete o[k];
       Object.assign(o, fields, { state: 'intent' });
       await J.commit(point);
       return o;
