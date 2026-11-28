@@ -94,10 +94,10 @@ test('gap A: an integration node failing without writes spends its retry on the 
   assert.equal(d.oracle.facts().runs.i, 2);
 });
 
-test('gap A: the integration node\'s runner of unknown quiescence is a judgment; once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {
+test('gap A: the integration node\'s attempt of unknown quiescence WITHOUT a valid result is a judgment (D10: a valid one leaves a leftover_process note); once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 4 });
   await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'mark', node: 'i' }]);
-  d.setBehaviour('i', { write: { 'src/i.txt': 'i2' } });
+  d.setBehaviour('i', { exit: 1 }); // D10: no valid result, so the strict quiescence_unknown path applies
   // The same engine with a liveness probe that cannot tell (Windows-like) for this one command.
   const pre = d.oracle.facts();
   const out = await drive(d.fx.ctx({ groupAlive: () => null, verifySubscription: () => true }));

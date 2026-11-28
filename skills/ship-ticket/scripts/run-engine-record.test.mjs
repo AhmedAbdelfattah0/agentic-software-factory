@@ -683,7 +683,8 @@ test('[R4] terminal attempts (exited, crashed, abandoned) get ended_at from ctx.
   }
 
   // A group whose quiescence is unknowable stays `unknown` (live): never stamped. Once proven gone it is abandoned and stamped.
-  const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true } });
+  // D10: only an attempt WITHOUT a valid result stays `unknown` (a valid one leaves with a leftover_process note).
+  const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true }, behaviour: { a: { exit: 1 } } });
   const c = clock(), cap = capture();
   await init(fx.ctx({ now: c.now, fs: cap.fs }));
   await drive(fx.ctx({ now: c.now, fs: cap.fs, groupAlive: () => null }));

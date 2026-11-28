@@ -27,8 +27,8 @@
  * - Charge: no ticks. `charged_ms = max(charged_ms, (now_ns - start_ns) / 1e6)` at every observation on the start boot.
  *   Execution consumed while no enforcer runs is therefore charged in full at the next observation (never dropped, never
  *   capped: `min(now - last_tick, TICK_CAP)` is rejected); the max() keeps a recorded charge from ever decreasing.
- * - Sleep: on darwin the clock counts host sleep, so sleep is CHARGED as execution (the recorded duration is then an upper
- *   bound; D10: it decides nothing). On Linux sleep is not charged (the worker is suspended with the host).
+ * - Sleep: on darwin the clock counts host sleep, so sleep is CHARGED as execution (conservative: the recorded duration is
+ *   then an upper bound; D10: it decides nothing). On Linux sleep is not charged (the worker is suspended with the host).
  * - Reboot: a different boot id proves every process of the start boot gone (settled by identity, no signal). The
  *   interval from the last observation to the reboot cannot be measured: it is recorded EXPLICITLY in `unmeasured`
  *   ({ reason: 'boot_changed', after_ms }), never as zero; `charged_ms` keeps the last measured value as a lower bound.

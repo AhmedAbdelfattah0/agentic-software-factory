@@ -132,8 +132,19 @@ test('R2 a node is done only after its whole process group is gone (a background
   assert.ok(await waitUntil(() => processGone(pid), 1000), 'the descendant was killed before the node was recorded done');
 });
 
-test('R2 unknown quiescence after a clean exit is a judgment point and the node is not done', async (t) => {
+test('R2 (D10) unknown quiescence after a clean exit with a valid result: a leftover_process note, the node is done, no judgment', async (t) => {
   const fx = fixture(t);
+  await init(fx.ctx());
+  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  assert.equal(r.outcome, 'done', JSON.stringify(r));
+  assert.equal(r.nodes.a.state, 'done');
+  assert.deepEqual(codes(r), []);
+  const a = fx.readState().attempts[0];
+  assert.deepEqual([a.status, a.quiesced, Boolean(a.leftover_process)], ['exited', undefined, true]);
+});
+
+test('R2 unknown quiescence after an exit WITHOUT a valid result is a judgment point and the node is not done', async (t) => {
+  const fx = fixture(t, { behaviour: { a: { exit: 1 } } });
   await init(fx.ctx());
   const r = await drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'judgment');
@@ -415,8 +426,9 @@ test('R9 an accepted FAIL without a repair brief is refused and not recorded', a
 // ------------------------------------------------------------------ R10 ship-ready completeness and engine-run proof
 
 test('R10 ship-ready refuses unfinished nodes and unresolved judgments, and never takes local proof from the input', async (t) => {
+  // D10: a ends without a valid result (provider error), so its unprovable group stays a quiescence_unknown judgment
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }],
-    config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+    config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } }, behaviour: { a: { exit: 1 } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const cand = fx.candidate();
   ok(fx.gate('review', passReview('rx-1', cand)));
@@ -632,7 +644,7 @@ test('R17 every ship-ticket test file runs in the CI harness matrix', () => {
 // ------------------------------------------------------------------ also-fix items
 
 test('X mark failed->pending that clears quiescence_unknown records the authorization on its MARK event', async (t) => {
-  const fx = fixture(t);
+  const fx = fixture(t, { behaviour: { a: { exit: 1 } } }); // D10: only an attempt without a valid result stays unknown
   await init(fx.ctx());
   const judged = await drive(fx.ctx({ groupAlive: () => null }));
   assert.ok(codes(judged).includes('quiescence_unknown'));

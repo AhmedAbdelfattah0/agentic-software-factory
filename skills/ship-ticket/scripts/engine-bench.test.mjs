@@ -120,7 +120,7 @@ test('S5 failure and recovery: one retry on a provider error, a worker over its 
   assert.ok(s.worker_crash_with_writes.judgments.includes('crash_with_writes'));
   assert.equal(s.worker_crash_with_writes.writer_runs_after_second_drive, 1, 'never retried automatically');
   assert.equal(r.metrics.retries, 1, 'only the provider error was retried');
-  assert.equal(r.metrics.owner_interventions, 4, 'the two failed nodes and the crash with writes (two judgments) wait for the owner');
+  assert.equal(r.metrics.owner_interventions, 3, 'the failed provider-error node and the crash with writes (two judgments) wait for the owner; D10: the over-estimate worker completed');
 });
 
 test('S6 one undeclared file is an ownership violation and the whole run stops, dependents and independents alike', { skip: N7_SKIP }, async () => {

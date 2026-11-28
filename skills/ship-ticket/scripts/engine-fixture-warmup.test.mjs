@@ -46,6 +46,8 @@ const SHORT_TIMEOUT_ALLOWED = [
   ['run-engine.test.mjs', "const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 2 * HANG_TIMEOUT_MS } } });", 1, 'D10 AC4: the estimate the worker exceeds on purpose; nothing enforces it'],
   ['run-engine-repair.test.mjs', "const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 1500 } } });", 1, 'D10 X: the normalized estimate the worker exceeds; nothing enforces it'],
   ['carrier-usage.test.mjs', 'const result = await dispatch(config(fx, { timeoutMs: 1000 }), { env, verifySubscription: () => true, handleSignals: false });', 1, 'D10: the estimate the worker exceeds on purpose; nothing enforces it'],
+  ['duration-telemetry.test.mjs', "const fx = fixture(t, { config: { timeoutMs: ESTIMATE_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 2500 } } });", 1, 'D10: the estimate the worker exceeds on purpose; nothing enforces it'],
+  ['duration-telemetry.test.mjs', 'const fx = fixture(t, { commit: true, config: { timeoutMs: ESTIMATE_MS, testCommands: { slow } } });', 1, 'D10: the estimate the proof runner exceeds on purpose; nothing enforces it'],
   ['run-engine.test.mjs', "const base = { schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000 }, nodes: [{ id: 'a', promptFile: 'p.txt' }] };", 1, 'validated only, never driven'],
 ];
 

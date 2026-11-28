@@ -142,26 +142,28 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks
 
-test('F4 an early check whose runner ends in quiescence_unknown leaves no scanner output on disk, unbinds the earlier passing records and blocks', { skip: WIN_SKIP }, async (t) => {
+test('F4 (D10) an early check that completes but whose group is never proven gone leaves no scanner output on disk, replaces the earlier passing records, fails on its verdict with a leftover_process note', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } }, behaviour: { a: { write: { 'src/a.txt': 'clean\n' } } } });
   declare(fx, [{ name: 'secrets', kind: 'secrets', cmd: [NODE, 'tools/scan.mjs', '{files}'], files: true, timeout_ms: 30000 }], { 'tools/scan.mjs': ECHO_SCANNER });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('prove', {}), 'a clean tree proves');
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'token = SECRET-zzz999\n');
-  // The scanner runs and echoes the secret, but its group is never proven gone: quiescence_unknown.
+  // The scanner runs, echoes the secret and exits 1, but its group is never proven gone: D10 records its verdict with a
+  // leftover_process note (a completed, accepted frame), never a stall.
   const r = await inProc(fx, 'prove', {}, { groupAlive: () => true });
-  assert.equal(r.code, 'quiescence_unknown', J(r));
+  assert.equal(r.code, 'early_check_failed', J(r));
   // Positive control (Opus MINOR-C): the scanner really ran on the secret and echoed it on stdout and stderr in THIS run
   // (it leaves a marker outside the repository, never the secret itself), so "nowhere on disk" below is not vacuous.
   assert.equal(readFileSync(join(fx.root, 'scan-hit'), 'utf8'), 'echoed');
   const S = fx.readState();
-  assert.equal(S.early_checks.candidate_id, null, 'the earlier passing early checks are unbound');
-  assert.equal(S.local_proof.candidate_id, null, 'the earlier passing proof is unbound');
+  // D10: the generation completes (no stall): the early checks of THIS candidate are recorded as failed (the earlier pass is
+  // replaced), and the failed early check keeps REVIEW refused below.
+  assert.notEqual(S.early_checks.result, 'pass', J(S.early_checks));
   const kept = files(join(fx.repo, '.git', 'ai-skills'));
   assert.ok(kept.some(f => f.endsWith('.envelope.json')), 'the attempt files were examined');
   assert.deepEqual(kept.filter(f => /\.out(\.tmp)?$/.test(f) && S.attempts.some(a => a.node.startsWith('early-check:') && f.includes(a.attempt_id))), [], 'no .out or .out.tmp for an early check');
   assert.deepEqual(kept.filter(f => readFileSync(f).includes('SECRET-zzz999')), [], 'the echoed secret is nowhere on disk');
-  refused(fx.gate('prove', {}), 'prove_unquiet');
+  assert.ok(S.attempts.some(a => a.node.startsWith('early-check:') && a.status === 'exited' && a.leftover_process), 'the leftover is a note on the attempt');
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
 });
 
