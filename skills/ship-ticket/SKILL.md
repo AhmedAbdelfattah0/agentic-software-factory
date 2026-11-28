@@ -47,8 +47,9 @@ tool or delegated task returns. End the assistant turn only in one of these stat
 The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.
 
 Do not ask whether to continue work the approved plan already authorizes. A
-recoverable timeout or optional companion failure invokes its fallback and
-continues; reporting the degradation is not a pause.
+recoverable infrastructure or handshake timeout, or an optional companion
+failure, invokes its fallback and continues; duration alone is never a failure
+and never reroutes the second opinion. Reporting the degradation is not a pause.
 
 **The approved plan is scoped authorization.** It authorizes that ticket's (or
 that batch's) approved scope only, never later tickets and never permanently.
@@ -274,7 +275,8 @@ Determine these during UNDERSTAND and record them in the plan:
 - the available concurrent worker width and whether the carrier safely supports
   simultaneous disjoint writes in the target worktree;
 - the primary, second-opinion and confirmation duration estimates (recorded
-  only; no deadline or cancellation route is required).
+  only; no deadline is required); the second opinion needs only a verified
+  cancellation route (a launch precondition, not a time rule).
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually
@@ -791,7 +793,8 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   Design Contract expansion, or changed scope;
 - **security or assurance exceptions:** an explicit [NN] waiver, an applicable
   security check in plan section 3b whose status is anything other than
-  `verified` or `not applicable` at release, no safe local environment for
+  `verified` or `not applicable` at release (a future-stage row deferred as an
+  open obligation excepted, [references/ship.md](references/ship.md)), no safe local environment for
   required attacks, a fallback to the manual flow after plan
   approval on an ELEVATED or security-sensitive run, a degraded harness at SHIP on an ELEVATED or
   security-sensitive run ([references/ship.md](references/ship.md)), an

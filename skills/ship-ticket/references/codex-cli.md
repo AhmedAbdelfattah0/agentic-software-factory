@@ -126,9 +126,11 @@ substitute with `carrier.degraded: true` and the frozen acknowledgement, else
 
 ## REVIEW carrier
 
-The binary suffices; absence of the PLAN relay alone does not disable REVIEW.
-Prefer the existing read-only relay when available (its `--timeout`, where
-required, as in [cross-model.md](cross-model.md): never a review ceiling).
+The binary plus a verified cancellation route suffices; absence of the
+PLAN relay alone does not disable REVIEW. Prefer the existing read-only relay
+when available (its `--timeout`, where required, as in
+[cross-model.md](cross-model.md): never a review ceiling). The second opinion has
+no time bound (duration is telemetry only): a slow leg keeps its ticket waiting.
 Otherwise use `codex exec -s read-only -c model_reasoning_effort=high` with the scope
 packet on stdin. An instructed `codex review` is also valid:
 
@@ -136,10 +138,11 @@ packet on stdin. An instructed `codex review` is also valid:
 codex review -c model_reasoning_effort=high "<instructions including exact scope>"
 ```
 
-Bare binary commands need no external watchdog: a second opinion is never
-stopped for its duration (D10). Codex is unavailable only on an actual failure
-(missing, failed, refused or out of quota): then run the Fable fallback, and
-`WAIT_FOR_USER` if Fable cannot produce a result. The second opinion is never skipped; required primary
+For bare binary commands, verify an external cancellation route before launch;
+these commands have no relay timeout flag, and a native timed wait is not a
+cancellation route. Without a cancellation route (a launch precondition, not a
+time rule), treat Codex as unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
+produce a result. The second opinion is never skipped; required primary
 handling is in [review.md](review.md).
 Supply the exact merge-base-to-working-tree retrieval recipe,
 all untracked candidate files, candidate ID, ACs and exclusions. Start fresh,

@@ -93,7 +93,7 @@ test('drift, CI, budget and second-reviewer details', () => {
   has(sprint, 'routine rebasing and base synchronization are Factory-owned: rebase, re-run the affected gates and continue.');
   has(sprint, 'Only a material scope, security or contract conflict, or an overlap with work outside the batch (see brief.md), parks the ticket. Run the base-drift check after each merge.');
   has(sprint, 'the local gates exit 0, and every CI gate is green.');
-  has(sprint, 'Check the remaining budget in all three cap units (tickets, hours, second-reviewer runs) before starting more work. An exhausted second-reviewer budget counts as second reviewer unavailable and parks the ticket.');
+  has(sprint, 'Check the remaining budget in both cap units (tickets, second-reviewer runs) before starting more work; a cap decides only whether more work starts, never whether the second reviewer is available.');
   has(sprint, 'recorded as pass, fail or not run (not run before the preflight), the route (Codex or the Fable exception) and an integer expected-run count.');
   has(sprint, 'Permissions are the commands the phases run (git, gh, the package runner, tests and DB scripts, tracker comment or transition writes if used), recorded as yes or no plus that list.');
   has(sprint, 'every GUESS (numbered Qg1, Qg2 and so on, so each answer is recorded in the header)');
@@ -165,7 +165,7 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
   has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`). A dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
-  has(sprint, 'If the second reviewer becomes unavailable mid-run, preserve progress and park the affected tickets, never bypass review, and continue independent permitted work within the limits.');
+  has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
 });
 
 test('extended-run preflight and cold resume', () => {
