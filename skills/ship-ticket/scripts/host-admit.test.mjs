@@ -143,6 +143,21 @@ test('F11 (RED on frozen: the claiming `run` is absent there) two concurrent `ru
   assert.equal(marks.filter(f => existsSync(f)).length, 1, `exactly one heavy command started (codes ${x.code}, ${y.code})`);
   assert.deepEqual([x.code, y.code].sort((a, b) => a - b), [0, 75], 'one ran, one was held');
 });
+test('CPU-aware load: high load + measured idle CPU admits; high load + busy or unmeasured CPU holds held_load; pressure 4 / swap growth still hold with idle CPU', async () => {
+  const hi = (extra) => mk({ latest: { load1: 9, load5: 9, ...extra } }).snapshot;
+  const idle = await go(['--class', 'heavy'], { snapshot: hi({ cpu_busy_ppm: 400000 }) });
+  assert.equal(idle.code, 0); assert.equal(idle.line.reason, 'admitted'); assert.equal(idle.line.signals.cpu_measured, true); assert.equal(idle.line.signals.load_high, true);
+  for (const extra of [{ cpu_busy_ppm: 800000 }, {}, { cpu_busy_ppm: null }]) {
+    const r = await go(['--class', 'heavy'], { snapshot: hi(extra) });
+    assert.equal(r.code, 1, JSON.stringify(extra)); assert.equal(r.line.reason, 'held_load', JSON.stringify(extra));
+  }
+  const p4 = await go(['--class', 'heavy'], { snapshot: mk({ latest: { cpu_busy_ppm: 10000, pressure_level: 4 } }).snapshot });
+  assert.equal(p4.code, 1); assert.equal(p4.line.reason, 'held_pressure');
+  const sw = await go(['--class', 'heavy'], { snapshot: mk({ latest: { cpu_busy_ppm: 10000 }, swapGrowth: 50_000_000 }).snapshot });
+  assert.equal(sw.code, 1); assert.equal(sw.line.reason, 'held_swap');
+  const l15 = await go(['--class', 'heavy'], { snapshot: mk({ latest: { load15: 40 } }).snapshot });
+  assert.equal(l15.code, 0, 'load15 alone no longer holds'); assert.equal(l15.line.reason, 'admitted');
+});
 
 test('D11 (RCA-D11-ROUND4): run prints {code} on stdout for a PERMANENT refusal only (a caller reads it as coded, never as a wait)', async () => {
   for (const [platform, flags, code] of [['darwin', ['--class', 'heavy', '--weight', '9'], 'weight_exceeds_host_capacity'], ['win32', ['--class', 'heavy'], 'platform_unsupported']]) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 // STAB-410 PR-1 wording pins (F-1, F-2/F-13, F-3, F-4, F-10, F-11, F-14 and the admission anti-loop sentence).
@@ -105,4 +105,50 @@ test('F-4 resume: understand.md routes on the START event, not on the approval_s
 
 test('F-4 resume: a START with a digest mismatch routes to changed-plan re-approval via brief.mjs start-check', () => {
   assert.ok(doc('understand.md').includes('a START whose digest does not match the plan is a changed plan: route to the changed-plan re-approval bullet; the check is `brief.mjs start-check`'));
+});
+
+const EXCLUSION = "The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.";
+
+test('REVIEW carrier: approved carriers, exclusion, no shared broker, PID-set check and measured limits', () => {
+  const t = doc('codex-cli.md');
+  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and `codex review`.'));
+  assert.ok(t.includes(EXCLUSION));
+  assert.ok(t.includes('Never shut down a broker another job may use; the approved carriers have no shared broker, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
+  assert.ok(t.includes('a PID started during the run and alive after is a leak.'));
+  assert.ok(t.includes('its default-path executions were observed to leave'));
+  assert.ok(t.includes('relay success: 3 sequential, 3 concurrent and 2 real reviews, no process started during the run remained in the PID-set-checked runs;'));
+  assert.ok(t.includes('SIGKILL (no `result.json`): one trial each, no process started during the run alive 12 s later;'));
+  assert.ok(t.includes("bare `exec`/`review` and the supervisor's carrier-launched legs not live-tested, relying on the cancellation route this section already requires."));
+  assert.ok(!t.includes('Approved REVIEW carriers are the read-only relay, `carrier.mjs`'));
+});
+
+test('REVIEW carrier: the cross-model.md Codex bullet carries the pointer sentence', () => {
+  assert.ok(doc('cross-model.md').includes("Follow [codex-cli.md](codex-cli.md), which also names the approved REVIEW carriers (the Codex plugin's own forwarder is not one)."));
+});
+
+test('REVIEW carrier allowlist: only the one exclusion sentence may name the Codex forwarder or Companion path', () => {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const p = `${d}${e.name}`;
+      if (e.isDirectory()) walk(`${p}/`);
+      else if (e.name.endsWith('.md')) files.push(p);
+    }
+  };
+  walk(`${root}skills/`);
+  walk(`${root}docs/`);
+  for (const f of ['AGENTS.md', 'README.md']) files.push(`${root}${f}`);
+  const MENTION = /codex-rescue|codex:rescue|codex-companion|Companion path|Codex Companion/;
+  let allowed = 0;
+  for (const f of files) {
+    const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));
+    for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+      if (!MENTION.test(sentence)) continue;
+      if (f.endsWith('/references/codex-cli.md') && sentence === EXCLUSION) allowed += 1;
+      else assert.fail(`${f}: ${sentence}`);
+    }
+  }
+  assert.equal(allowed, 1);
 });
