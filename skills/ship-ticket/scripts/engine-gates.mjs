@@ -22,7 +22,7 @@ import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
 import { runnerDeps, unverified, truncation } from './engine-units.mjs';
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
-import { shipStage, retainedStagePolicy } from './stage-obligations.mjs';
+import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
 import { proveGate, proveRefusal, staleProofRefusal, proofInputs, sameInputs, proofExtras, entryTimeout } from './engine-prove.mjs'; // S5
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
@@ -877,7 +877,7 @@ async function reassessGate(E, input, candidate) {
   // Contract is a REAPPROVAL basis).
   const res = sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: input.surfaces ?? [] },
     // PR-3: a stage run's declared artifacts (exact .specs/ paths of the RETAINED approved line) are inside the Design Contract
-    changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
+    changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
     classifications: input.classifications ?? [], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })) });
   if (!res.ok) {
     if (res.code === 'classification_missing') return gateNo('reassess_unclassified', res.reasons, { unclassified: res.unclassified ?? [], signals: res.signals ?? [] });

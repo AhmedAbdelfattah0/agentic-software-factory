@@ -28,8 +28,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +43,7 @@ import { securityRefusal, reassessRefusal, coverageRefusal, securityRowsRefusal,
 import * as AUTH from './engine-authority.mjs';
 import { gateShipReady } from './gate.mjs';
 import * as SP from './security-plan.mjs';
+import { requiredArtifacts } from './stage-obligations.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -77,13 +78,13 @@ const UNIT = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SP
  * writes src/impl.txt. `coverage(pairs)` and `narrative(sel)` let a row bend the DAG or the plan.
  */
 function secFx(t, { surfaces = true, surfacePath, coverage = (c) => c, narrative, catalogDigest = CATALOG.digest, startAt, implWrites = {}, extraNodes = [],
-  testCommands = { unit: UNIT }, extraEvents = () => [], behaviour = {} } = {}) {
+  testCommands = { unit: UNIT }, extraEvents = () => [], behaviour = {}, riskLabels } = {}) {
   const sel = selection({ surfaces, surfacePath });
   const ids = sel.pairs.map(p => p.pair_id);
   const cov = coverage(sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SPEC_FILE, name: p.pair_id }] })));
   const fx = fixture(t, { commit: true, startAt, extraEvents,
     narrativeExtra: (narrative ? narrative(sel) : SP.renderSection3a(sel)) + '\n\n',
-    config: { width: 1, testCommands, securityPolicy: 2, catalogDigest, controlCoverage: cov },
+    config: { width: 1, testCommands, securityPolicy: 2, catalogDigest, controlCoverage: cov, ...(riskLabels ? { riskLabels } : {}) },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }, ...extraNodes],
     behaviour: { api: { write: { [SPEC_FILE]: specText(ids) } }, impl: { write: { 'src/impl.txt': 'done', ...implWrites } }, ...behaviour } });
   // The base holds everything the fixture wrote, so the candidate is exactly what the nodes change.
@@ -508,6 +509,62 @@ test('[S16] reassess: an unclassified signal refuses; its classification admits;
   assert.equal(d.status, 2);
   assert.ok(codes(d.out).includes('security_reapproval'), d.stdout);
   refused(fx.gate('review', secReview(fx, 'rx-1')), 'security_reapproval');
+});
+
+// ------------------------------------------------------------------ D5/D14: a ui run's own design-parity artifact is inside the Design Contract
+
+const PARITY = '.specs/design-parity/T-1.md';
+/** A built run (candidate carries `path`) up to the first reassess attempt; the file is written into the worktree after the impl node. */
+const parityRun = (t, path, riskLabels) => {
+  const fx = secFx(t, { riskLabels });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'api' })); ok(fx.cli('drive'));
+  mkdirSync(dirname(join(fx.repo, path)), { recursive: true });
+  writeFileSync(join(fx.repo, path), 'parity artifact');
+  return fx;
+};
+
+test('[D5] a ui run: its own design-parity artifact never raises out-of-plan-path; reassess is fresh and review is not refused for security', { skip: WIN_SKIP }, (t) => {
+  const fx = parityRun(t, PARITY, ['ui']);
+  const r = fx.gate('reassess', {});
+  ok(r, 'reassess');
+  assert.equal(r.out.code, 'reassessed', J(r.out));
+  assert.equal(fx.readState().security.reapproval, undefined, 'no REAPPROVAL latched');
+  const d = fx.cli('drive');
+  assert.ok(!codes(d.out).includes('security_reapproval'), d.stdout);
+  const rv = fx.gate('review', secReview(fx, 'rx-1'));
+  assert.notEqual(rv.out?.code, 'security_reapproval', J(rv.out));
+  assert.notEqual(rv.out?.code, 'reassess_stale', J(rv.out));
+});
+
+test('[D5] the same artifact in a run WITHOUT the ui label still raises out-of-plan-path and latches REAPPROVAL', { skip: WIN_SKIP }, (t) => {
+  const fx = parityRun(t, PARITY, undefined);
+  const re = refused(fx.gate('reassess', {}), 'security_reapproval');
+  assert.match(J(re.out), /out-of-plan-path/);
+  assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
+});
+
+for (const [name, path] of [
+  ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
+  ['a file below the artifact path as a directory', `${PARITY}/inner.md`],
+  ['a path differing only by the dot', '.specs/design-parity/T-1xmd'],
+  ['a sibling of the artifact (.json)', '.specs/design-parity/T-1.json'],
+  ['another .specs file (the plan file itself is a pinned exclusion, never a candidate path)', '.specs/reviews/T-1.md'],
+  ['an ordinary out-of-contract source file', 'docs/outside.md'],
+]) {
+  test(`[D5] a ui run: ${name} (${path}) is still out-of-plan-path (REAPPROVAL)`, { skip: WIN_SKIP }, (t) => {
+    const fx = parityRun(t, path, ['ui']);
+    const re = refused(fx.gate('reassess', {}), 'security_reapproval');
+    assert.match(J(re.out), /out-of-plan-path/, name);
+    assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
+  });
+}
+
+test('[D5] requiredArtifacts: ui => its exact artifact, otherwise none; accepts an array or a Set', () => {
+  assert.deepEqual(requiredArtifacts(['ui'], 'T-1'), [PARITY]);
+  assert.deepEqual(requiredArtifacts(new Set(['api', 'ui']), 'T-1'), [PARITY]);
+  assert.deepEqual(requiredArtifacts(['api'], 'T-1'), []);
+  assert.deepEqual(requiredArtifacts([], 'T-1'), []);
+  assert.deepEqual(requiredArtifacts(undefined, 'T-1'), []);
 });
 
 // ------------------------------------------------------------------ addenda

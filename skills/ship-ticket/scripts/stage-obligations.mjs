@@ -134,6 +134,12 @@ function visibleIndexes(raw) {
  */
 const executable = (cmd, root, env = process.env, platform = process.platform) => resolveExecutable(cmd, env, root, platform) !== null;
 
+/** The exact repo artifacts a run's risk labels require (a ui run: its own design-parity file, design-parity.md). The
+ *  engine counts them inside the Design Contract, so a required artifact never raises out-of-plan-path. labels: Set or array. */
+export function requiredArtifacts(labels, ticket) {
+  return new Set(labels ?? []).has('ui') ? [`.specs/design-parity/${ticket}.md`] : [];
+}
+
 /**
  * The plan-feasibility checks preflight AND init run for a flagged run (refusals thrown as coded errors):
  * - required_artifact_outside_contract: a repository-required artifact (today the design-parity artifact of a `ui` run)
@@ -158,7 +164,7 @@ const executable = (cmd, root, env = process.env, platform = process.platform) =
  */
 export function feasibility({ policy, config, nodes, ticket, repoRoot, riskLabels = [], sp = null, block = null, env }) {
   const labels = new Set([...(config.riskLabels ?? []), ...riskLabels, ...nodes.flatMap(n => n.risk ?? [])]);
-  const required = labels.has('ui') ? [`.specs/design-parity/${ticket}.md`] : [];
+  const required = requiredArtifacts(labels, ticket);
   const missing = required.filter(a => !policy.artifacts.includes(a));
   if (missing.length) throw coded('required_artifact_outside_contract', `the repository requires ${missing.join(', ')} (design-parity.md, a ui run) but the stage policy does not declare it in artifacts: the first reassess would see it outside the Design Contract (a sticky REAPPROVAL); declare it and re-approve`);
   const tc = config.testCommands ?? {};
