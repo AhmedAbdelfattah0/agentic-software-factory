@@ -64,10 +64,13 @@
  * Merge. The rules (`rules/branches/<ref>`) and the classic summary of `branches/<ref>` are RECORDED in a `protection` note on
  * every result from that read on (not on an invalid input or the already-merged shortcut, which return before it), and what
  * they enforce is RESPECTED: their required check names must be present on the head, and a required merge queue is
- * `merge_queue_unsupported`. A missing protection, a DEFINITE refusal of the rules endpoint (HTTP 404, or a 403 saying the
- * feature or resource is not available: ghJson `refused`; never a rate limit, abuse detection or SAML 403) or a malformed ENTRY (ignored and counted in the note) is "no extra required names, no queue, org required workflows not
- * checked": never a wait, never a park. Any OTHER rules failure (timeout, 5xx, 429, any other 403, a malformed body) is a provider wait
- * (`rules_unreadable`): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory control. The
+ * `merge_queue_unsupported`. A missing protection or a DEFINITE refusal of the rules endpoint (HTTP 404, or a 403 saying the
+ * feature or resource is not available: ghJson `refused`; never a rate limit, abuse detection or SAML 403) is "no extra
+ * required names, no queue, org required workflows not checked": never a wait, never a park. MALFORMED is not missing: a
+ * rule entry without a string type, a required_status_checks rule or classic summary without its documented lists, or a
+ * protection flag that is not a boolean is a provider wait (`rules_unreadable`), like any OTHER rules failure (timeout, 5xx,
+ * 429, any other 403, a malformed body): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory
+ * control, and a dropped required name would merge without it. A rule of an unrelated type is ignored. The
  * BRANCH read itself (the live base tip, a plain repository read) is required: unreadable -> a wait (`base_tip_unreadable`).
  * INTERNAL MERGE SERIALIZATION (RCA-PR6B-SIBLING-HOLD-ROUND2): serialized at the ACT, not at the launch. Right before its
  * marker, the merge child exclusively creates the act CLAIM of its repository + base branch (`<wave journal dir>/merge-claims`,
@@ -75,9 +78,13 @@
  * the journal; never a Block, park or count). The final live-base re-read runs UNDER the claim, so a ticket that lost the race
  * sees the moved tip: `prevented: base_moved` (revalidation by succession), never a merge onto it. A merely waiting sibling
  * (CI pending, mergeable_state blocked) never holds the claim, so it holds nobody. settleMerge releases a claim whose holder is
- * recorded, waiting (sent nothing) or gone from the journal; a live or AMBIGUOUS holder keeps it. OWNER ITEM: a Blocked
- * ticket whose merge stays ambiguous (it may have landed) holds every later same-repository, same-base ticket of the wave as a
- * wait until the owner resolves that merge. SCOPE: per wave; a second Factory wave merging onto the same base is not
+ * recorded, waiting (sent nothing) or gone from the journal; a live or AMBIGUOUS holder keeps it, and so does a holder
+ * Blocked `identity_unknown` (its child's group was never proven gone, so it may still send). The claim is published
+ * atomically (a fsynced temp file hard-linked to the claim name: never visible empty); an unparseable claim is kept (an
+ * unknown holder). OWNER ITEM: a Blocked ticket whose merge stays ambiguous (it may have landed), or whose merge op is Blocked
+ * `identity_unknown`, holds every later same-repository, same-base ticket of the wave as a wait
+ * (`sibling_merge_unsettled`) until the owner resolves that op. UNVERIFIED ON WINDOWS: the claim tests are POSIX-only
+ * (skipped on Windows CI); NTFS supports hard links, so the linkSync publication is atomic there by inference only. SCOPE: per wave; a second Factory wave merging onto the same base is not
  * serialized against this one and is part of the accepted EXTERNAL-writer residual below.
  * BASE FRESHNESS, the boundary: the Factory guarantees the exact head (`--match-head-commit`; live PR head == pushed ==
  * reviewed commit) and Factory-side base freshness: the live base tip against the recorded base (`base_moved`), the
@@ -103,7 +110,7 @@
  *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
  *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync, linkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -374,9 +381,10 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
 /**
  * One read-only `gh api` call -> { ok, value } | { ok: false, reason, refused }. `pages`: --paginate --slurp (an array of pages).
  * The reason keeps the `HTTP nnn` gh prints on stderr. `refused` is a DEFINITE "not available here": HTTP 404 (the resource or
- * feature is missing), or an HTTP 403 whose message says the feature or resource is not available (`Upgrade to GitHub Pro`,
- * `Resource not accessible`). Any other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout are NOT refused.
- * UNVERIFIED: the 403 wordings are GitHub's documented messages as recalled, not captured from the consumer repository.
+ * feature is missing), or an HTTP 403 whose message says the feature or resource is not available. Source: on the consumer
+ * repository, rulesets returned 403 "Upgrade to GitHub Pro" and branch protection 404 (OBSERVED, ASSESS-STORECRAFT-CICD-
+ * 2026-11-29 :98/:408). `Resource not accessible` is accepted as the same class at the coordinator's direction (UNVERIFIED
+ * there). Any other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout are NOT refused.
  */
 function ghJson(gh, path, { pages = false } = {}) {
   const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
@@ -512,12 +520,11 @@ export function captureCi(gh, repo, head, dir) {
 /**
  * The base branch read. Branch Protection is OPTIONAL (owner 2026-11-29): the live base `tip` comes from `branches/<ref>` (a
  * plain repository read on every plan; unreadable -> tip null, a wait at the caller, because base freshness cannot be checked).
- * The protection reads are BEST-EFFORT and RECORDED (`protection`): when readable they give the required check NAMES (rulesets
+ * The protection reads are RECORDED (`protection`): when readable they give the required check NAMES (rulesets
  * `required_status_checks` plus the classic summary contexts/checks of a protected branch) and whether a merge queue is
- * required; a malformed entry is ignored and counted in the note. A DEFINITE refusal of the rules endpoint (ghJson `refused`:
- * HTTP 404 or a feature-unavailable 403) means no rules: no extra names, no queue, never a wait. Any OTHER rules failure (timeout, 5xx, 429, another 403, a malformed
- * body) leaves `rules` null: the caller waits (`rules_unreadable`), because an undetected merge queue would enqueue the merge
- * (exit 0) and take it out of the Factory's control. -> { tip, required, merge_queue, rules (list, or null), protection }.
+ * required. A DEFINITE refusal of the rules endpoint (ghJson `refused`: HTTP 404 or a feature-unavailable 403) means no rules:
+ * no extra names, no queue, never a wait. Any OTHER rules failure, and a MALFORMED rule entry, classic summary or protection
+ * flag (named in the note), leaves `rules` null: the caller waits (`rules_unreadable`). -> { tip, required, merge_queue, rules (list, or null), protection }.
  */
 export function requiredChecks(gh, repo, ref) {
   if (typeof ref !== 'string' || !ref) return { tip: null, required: [], merge_queue: false, rules: null, protection: { branch: 'unreadable (no base ref)', rules: 'not read' } };
@@ -526,26 +533,28 @@ export function requiredChecks(gh, repo, ref) {
   const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
   const rulesR = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
   const raw = rulesR.ok ? (Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat() : null) : rulesR.refused ? [] : null;
-  const rules = raw ? raw.filter((r) => isObj(r) && typeof r.type === 'string') : null;
   const good = (c) => typeof c === 'string' && c !== '';
-  const ctx = (c) => (typeof c === 'string' ? c : c?.context);
-  // the names of a list, and how many of its entries are malformed (a list that is not an array counts as one)
-  const read = (xs) => (Array.isArray(xs) ? { names: xs.map(ctx).filter(good), bad: xs.filter((c) => !good(ctx(c))).length } : { names: [], bad: 1 });
-  const rsc = (rules ?? []).filter((r) => r.type === 'required_status_checks').map((r) => read(r.parameters?.required_status_checks));
+  // a documented list of required checks: an array whose every entry names a context (a string, or { context })
+  const names = (xs) => (Array.isArray(xs) && xs.every((c) => good(typeof c === 'string' ? c : c?.context)) ? xs.map((c) => (typeof c === 'string' ? c : c.context)) : null);
+  // MALFORMED is not missing (Codex round 2): an entry without a string type, or a required_status_checks rule without a
+  // documented list, makes the whole rules read unreadable (a wait). A rule of an unrelated type is simply ignored.
+  const ruleBad = raw ? raw.filter((r) => !(isObj(r) && typeof r.type === 'string') || (r.type === 'required_status_checks' && names(r.parameters?.required_status_checks) === null)).length : 0;
+  const rules = raw && !ruleBad ? raw : null;
   const summary = B?.protected === true && isObj(B.protection?.required_status_checks) ? B.protection.required_status_checks : null;
-  const classic = summary ? [read(summary.contexts), read(summary.checks)] : [];
-  const required = [...new Set([...rsc, ...classic].flatMap((x) => x.names))].sort();
+  const classic = summary ? [names(summary.contexts), names(summary.checks)] : null;
+  const classicBad = tip !== null && (typeof B.protected !== 'boolean' || (B.protected === true && !(classic && classic.every(Boolean))));
+  const required = [...new Set([...(rules ?? []).filter((r) => r.type === 'required_status_checks').flatMap((r) => names(r.parameters.required_status_checks)), ...(classic && !classicBad ? classic.flat() : [])])].sort();
   const merge_queue = (rules ?? []).some((r) => r.type === 'merge_queue');
-  const ruleBad = raw ? raw.length - rules.length + rsc.reduce((n, x) => n + x.bad, 0) : 0, classicBad = classic.reduce((n, x) => n + x.bad, 0);
   const protection = {
     branch: tip === null ? `unreadable (${branch.ok ? 'malformed' : branch.reason})`
-      : B.protected === true ? (!summary ? 'protected (required_status_checks not returned or malformed)' : classicBad ? `protected (${classicBad} malformed required entries ignored)` : 'protected')
-        : B.protected === false ? 'not protected' : 'protection flag not returned',
-    rules: rulesR.ok && raw ? (ruleBad ? `read (${ruleBad} malformed entries ignored)` : 'read')
-      : raw ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked`
-        : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason})`,
+      : typeof B.protected !== 'boolean' ? 'protection flag malformed'
+        : B.protected ? (classicBad ? 'protected (required_status_checks malformed)' : 'protected') : 'not protected',
+    rules: rules && rulesR.ok ? 'read'
+      : rules ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked`
+        : ruleBad ? `unreadable (malformed: ${ruleBad} entries)` : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason})`,
     required, merge_queue };
-  return { tip, required, merge_queue, rules, protection };
+  // a malformed classic summary of a readable branch is unreadable protection too: the caller's rules_unreadable wait
+  return { tip, required, merge_queue, rules: classicBad ? null : rules, protection };
 }
 
 /**
@@ -577,28 +586,42 @@ const decideOutcome = (failures) => (failures.some((f) => f.kind === 'authority'
 export const markerOf = (inputFile) => `${inputFile}.acting`;
 /** The act claim of one repository + base branch inside the wave's journal directory (per wave: see the header). */
 export const claimOf = (dir, repo, base) => join(dir, 'merge-claims', `${sha256(`${String(repo).toLowerCase()}|${base}`).slice(0, 32)}.claim`);
-/** Create the claim exclusively (content: the claiming op's input file and head); an existing claim of THIS op is kept. */
-function takeClaim(input, inputFile) {
+/**
+ * Take the claim exclusively AND atomically (Codex round 2): the content (the claiming op's input file and head) is written
+ * and fsynced to a unique temp file in the same directory, then published with linkSync (exclusive: EEXIST when held), so a
+ * claim name is never visible empty or partial. The temp is always unlinked. A filesystem without hard links (EPERM,
+ * ENOTSUP, ...) fails closed: a wait, never a non-atomic publish. An existing claim of THIS op is kept.
+ */
+export function takeClaim(input, inputFile) {
   if (typeof input.claim !== 'string' || !input.claim) return { ok: false, reason: 'no claim path in the input' };
-  mkdirSync(dirname(input.claim), { recursive: true });
-  try { const fd = openSync(input.claim, 'wx', 0o600); try { writeFileSync(fd, JSON.stringify({ input: inputFile, head: input.head_sha, ticket: input.ticket?.key ?? null })); fsyncSync(fd); } finally { closeSync(fd); } return { ok: true }; }
-  catch (e) {
-    if (e.code !== 'EEXIST') return { ok: false, reason: `claim ${e.code}` };
+  const tmp = `${input.claim}.${process.pid}.${createHash('sha256').update(`${inputFile}|${Math.random()}`).digest('hex').slice(0, 8)}.tmp`;
+  try {
+    mkdirSync(dirname(input.claim), { recursive: true });
+    const fd = openSync(tmp, 'wx', 0o600);
+    try { writeFileSync(fd, JSON.stringify({ input: inputFile, head: input.head_sha, ticket: input.ticket?.key ?? null })); fsyncSync(fd); } finally { closeSync(fd); }
+    linkSync(tmp, input.claim);
+    return { ok: true };
+  } catch (e) {
+    if (e.code !== 'EEXIST') return { ok: false, reason: `claim not taken (${e.code ?? e.message}): fail closed` };
     const c = readJson(input.claim);
-    return c?.input === inputFile ? { ok: true } : { ok: false, reason: `the merge act of ${c?.ticket ?? 'another op'} onto the same base is not settled (claim held)` };
-  }
+    return c?.input === inputFile ? { ok: true } : { ok: false, reason: `the merge act of ${c?.ticket ?? 'an unknown holder (claim unreadable)'} onto the same base is not settled (claim held)` };
+  } finally { rmSync(tmp, { force: true }); }
 }
 /**
  * Release every claim of this wave whose holder sent nothing or is settled: holder op recorded, waiting (re-armed, no pid,
- * no marker), or gone from the journal. A live holder (running) and an AMBIGUOUS one (a possibly-sent merge) keep it.
+ * no marker), or gone from the journal. A live holder (running) and an AMBIGUOUS one (a possibly-sent merge) keep it. A claim
+ * that cannot be parsed is NEVER deleted: it is held by an unknown, possibly live holder (claims are published atomically, so
+ * none exists but by corruption; no pre-atomic claim exists in the wild: Automatic Merge has had no real run). No timer, no
+ * TTL. Temp files (`*.tmp`, a crash between write and link) are not claims and are ignored.
  */
 function releaseClaims(J) {
   const dir = J.paths?.dir ? join(J.paths.dir, 'merge-claims') : null;
   let names = [];
   try { names = dir ? readdirSync(dir) : []; } catch { return; }
-  for (const n of names) {
+  for (const n of names.filter((x) => x.endsWith('.claim'))) {
     const c = readJson(join(dir, n));
-    const o = Object.values(J.doc.ops).find((x) => x.op === MERGE_OP && x.files?.input === c?.input);
+    if (!isObj(c) || typeof c.input !== 'string') continue; // unparseable: kept (an unknown holder), never guessed away
+    const o = Object.values(J.doc.ops).find((x) => x.op === MERGE_OP && x.files?.input === c.input);
     if (!o || o.state === 'recorded' || isWaiting(o)) rmSync(join(dir, n), { force: true });
   }
 }
@@ -649,7 +672,7 @@ export async function runMerge(input, inputFile, io = {}) {
   // protection or a definite refusal (404, feature-unavailable 403) is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
   const res = (o) => out({ ...o, protection: req?.protection ?? null });
-  if (req && req.rules === null) failures.push(pending('rules_unreadable', req.protection.rules)); // transient: a provider wait
+  if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S) : null;
   // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
