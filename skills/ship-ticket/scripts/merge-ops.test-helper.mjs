@@ -7,6 +7,7 @@
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
  *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
+ *          raw: { <path prefix>: body } (that body verbatim, as a 200),
  *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only),
  *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
  *          several worlds: read on every call, advanced by an applied merge),
@@ -87,6 +88,7 @@ export function fakeGh(worldFile) {
     }
     if (args[0] !== 'api') return fail(2, 'fake gh: unsupported');
     const path = args.at(-1), pages = args.includes('--slurp');
+    { const raw = Object.entries(W.raw ?? {}).find(([p]) => path.startsWith(p)); if (raw) return ok(raw[1]); } // a verbatim (possibly malformed) 200 body
     const f = Object.entries(W.fail ?? {}).find(([p]) => path.startsWith(p))?.[1];
     if (f === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
     if (f === 403) return fail(1, 'gh: Resource not accessible by integration (HTTP 403)'); // see also 403-upgrade/-abuse/-saml/-rate

@@ -564,19 +564,25 @@ export function requiredChecks(gh, repo, ref) {
  * is already the caller's `rules_unreadable` wait.
  */
 export function readCoupling(gh, repo, rules, trees, authorized) {
+  // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
+  const str = (v) => typeof v === 'string' && v !== '';
   const env = ghJson(gh, `repos/${repo}/environments?per_page=100`, { pages: true });
   if (!env.ok) return { unreadable: `environments ${env.reason}` };
+  if (!(Array.isArray(env.value) && env.value.every((p) => isObj(p) && Array.isArray(p.environments) && p.environments.every((x) => isObj(x) && str(x.name)))))
+    return { unreadable: 'environments malformed' };
   const workflowTexts = {};
   for (const sha of trees) {
     const tree = ghJson(gh, `repos/${repo}/git/trees/${sha}?recursive=1`);
-    if (!tree.ok || tree.value?.truncated !== false || !Array.isArray(tree.value?.tree)) return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
+    if (!tree.ok || !isObj(tree.value) || tree.value.truncated !== false || !Array.isArray(tree.value.tree) || !tree.value.tree.every((e) => isObj(e) && str(e.path) && str(e.type)))
+      return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
     for (const e of tree.value.tree.filter((e) => e.type === 'blob' && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(e.path))) {
+      if (!str(e.sha)) return { unreadable: `workflow ${e.path} has no blob sha` };
       const blob = ghJson(gh, `repos/${repo}/git/blobs/${e.sha}`);
-      if (!blob.ok || blob.value?.encoding !== 'base64') return { unreadable: `workflow ${e.path} ${blob.ok ? 'not base64' : blob.reason}` };
+      if (!blob.ok || !isObj(blob.value) || blob.value.encoding !== 'base64' || typeof blob.value.content !== 'string') return { unreadable: `workflow ${e.path} ${blob.ok ? 'malformed or not base64' : blob.reason}` };
       workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = Buffer.from(blob.value.content, 'base64').toString('utf8');
     }
   }
-  return deployCoupling({ environments: env.value.flatMap((p) => (p.environments ?? []).map((x) => x.name)), workflowTexts, rules: rules ?? [], authorized });
+  return deployCoupling({ environments: env.value.flatMap((p) => p.environments.map((x) => x.name)), workflowTexts, rules: rules ?? [], authorized });
 }
 
 // ------------------------------------------------------------------------------------------------- the child: run
@@ -614,7 +620,7 @@ export function takeClaim(input, inputFile) {
  * none exists but by corruption; no pre-atomic claim exists in the wild: Automatic Merge has had no real run). No timer, no
  * TTL. Temp files (`*.tmp`, a crash between write and link) are not claims and are ignored.
  */
-function releaseClaims(J) {
+export function releaseClaims(J) {
   const dir = J.paths?.dir ? join(J.paths.dir, 'merge-claims') : null;
   let names = [];
   try { names = dir ? readdirSync(dir) : []; } catch { return; }

@@ -342,6 +342,17 @@ test('deploy coupling stays fail-closed beside the best-effort rules read: envir
     const x = await run({ world: { fail } });
     assert.deepEqual([x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], ['held', ['deploy_coupling_unreadable'], 0], label);
   }
+  // MALFORMED provider bodies of every coupling read wait (never "no environments", never a throw); a well-formed empty list proceeds
+  const ENV = `repos/${REPO}/environments`, TREE = `repos/${REPO}/git/trees/`, BLOB = `repos/${REPO}/git/blobs/`;
+  const bodies = [[ENV, [{}]], [ENV, {}], [ENV, [null]], [ENV, [{ environments: 'x' }]], [ENV, [{ environments: [{}] }]], [ENV, [{ environments: [{ name: 5 }] }]],
+    [TREE, {}], [TREE, null], [TREE, { truncated: false, tree: [null] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: 5 }] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: '.github/workflows/ci.yml' }] }],
+    [BLOB, {}], [BLOB, null], [BLOB, { encoding: 'base64', content: 5 }], [BLOB, [1]]];
+  for (const [prefix, body] of bodies) {
+    const x = await run({ world: { raw: { [prefix]: body } } });
+    assert.deepEqual([x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], ['held', ['deploy_coupling_unreadable'], 0], `${prefix} ${JSON.stringify(body)}: ${JSON.stringify(x.r.failures)}`);
+  }
+  const empty = await run({ world: { raw: { [ENV]: [{ total_count: 0, environments: [] }] } } });
+  assert.equal(empty.r.outcome, 'merged', JSON.stringify(empty.r.failures));
   const wf = await run({ world: { rules: [{ type: 'workflows' }] } });
   assert.equal(wf.r.outcome, 'needs_owner_authority');
   assert.deepEqual(wf.r.failures.find((f) => f.code === 'deploy_coupling_not_covered')?.detail?.unknown, ['org_required_workflows']);
@@ -723,6 +734,38 @@ test('act claim is published ATOMICALLY: an unparseable (empty/partial) claim is
     for (const r of rs.filter((x) => !x.ok)) assert.match(r.reason, new RegExp(`of ${winner} onto`), JSON.stringify(r));
     assert.deepEqual(readdirSync(join(d, 'merge-claims')), ['x.claim'], 'no temp file left behind');
   }
+});
+
+test('act claim publication, behaviourally: between the temp write and the link the claim name does not exist, a settle there removes nothing, and a sibling that claims in that window wins; the late publisher waits, naming it', async (t) => {
+  const fs = (await import('node:fs')).default; // the mutable builtin object; syncBuiltinESMExports updates the ESM bindings
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { takeClaim, releaseClaims } = await import('./merge-ops.mjs');
+  const d = tmp(t, 'mo-claimseam-'), path = join(d, 'merge-claims', 'x.claim');
+  const orig = fs.linkSync;
+  const seen = [];
+  fs.linkSync = (from, to) => {
+    if (to === path && !seen.length) {
+      seen.push({ name_exists: existsSync(path), temp: JSON.parse(readFileSync(from, 'utf8')).ticket }); // the temp is complete, the name absent
+      // a settle in the window: nothing to release, nothing observable
+      releaseClaims({ paths: { dir: d }, doc: { ops: {} } });
+      seen.push({ after_settle: existsSync(path) });
+      seen.push({ sibling: takeClaim({ claim: path, head_sha: 'h2', ticket: { key: 'T2' } }, '/in/T2') }); // the sibling claims now
+    }
+    return orig(from, to);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.linkSync = orig; syncBuiltinESMExports(); });
+  const r = takeClaim({ claim: path, head_sha: 'h1', ticket: { key: 'T1' } }, '/in/T1');
+  assert.deepEqual(seen, [{ name_exists: false, temp: 'T1' }, { after_settle: false }, { sibling: { ok: true } }]);
+  assert.equal(r.ok, false, 'the late publisher loses: its link meets EEXIST');
+  assert.match(r.reason, /of T2 onto/);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).ticket, 'T2', 'the published claim is complete and is the winner\'s');
+  assert.deepEqual(readdirSync(join(d, 'merge-claims')), ['x.claim'], 'both temp files removed');
+  // a filesystem refusing hard links fails CLOSED (a wait), never a non-atomic publish
+  fs.linkSync = () => { const e = new Error('no links'); e.code = 'EPERM'; throw e; }; syncBuiltinESMExports();
+  const p2 = join(d, 'merge-claims', 'y.claim');
+  const r2 = takeClaim({ claim: p2, head_sha: 'h', ticket: { key: 'T3' } }, '/in/T3');
+  assert.deepEqual([r2.ok, /fail closed/.test(r2.reason), existsSync(p2)], [false, true, false]);
 });
 
 test('act claim: the holder crashes between its claim and its marker -> nothing was sent, the claim is released at the next settle, one merge in total (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
