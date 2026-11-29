@@ -79,7 +79,6 @@ CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorizati
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MAX_RETRIES = 1;
 
 /**
  * The run's files (S1: lib/run-placement.mjs, the one placement resolver). An existing state decides its placement
@@ -707,10 +706,10 @@ export async function drive(ctx) {
 }
 
 /**
- * Restricted manual transition: only failed->pending (capped retry) and pending->cancelled, with a
- * reason. failed->pending clears the node's judgments and every spent one (engine-attempts.mjs
- * clearSpent) and records them as `cleared_judgments` [{ code, node }] on the MARK event (the
- * reason is the recorded authorization). `resume` clears spent judgments the same way.
+ * Restricted manual transition: only failed->pending and pending->cancelled, with a reason. D11: no
+ * count refuses a failed->pending; `n.retries` counts the marks and infra retries (telemetry). failed->pending
+ * clears the node's judgments and every spent one (engine-attempts.mjs clearSpent) and records them as
+ * `cleared_judgments` [{ code, node }] on the MARK event (the reason is the recorded authorization). `resume` clears spent judgments the same way.
  */
 export async function mark(ctx) {
   const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !['node', 'transition', 'reason'].includes(k));
@@ -725,7 +724,6 @@ export async function mark(ctx) {
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
     let cleared = [];
     if (ctx.transition === 'failed->pending') {
-      if ((n.retries ?? 0) >= MAX_RETRIES) throw coded('retry_cap', `node ${ctx.node} already used its retry`);
       n.retries = (n.retries ?? 0) + 1;
       cleared = S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node }));
       S.judgments = S.judgments.filter(j => j.node !== ctx.node);

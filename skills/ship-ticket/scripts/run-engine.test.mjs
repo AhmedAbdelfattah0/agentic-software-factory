@@ -68,7 +68,7 @@
  *   mark(ctx & { node, transition: 'failed->pending'|'pending->cancelled', reason }) -> STATUS
  *     Any other transition, a missing reason, or any extra key (gate, writes, othersOwned,
  *     billing, rounds, ...) -> { code: 'mark_refused' }, state untouched. 'failed->pending'
- *     increments `retries`; when retries is already 1 -> { code: 'retry_cap' }.
+ *     increments `retries` (telemetry, D11: no count refuses it).
  *     Records event { run_id, event: 'MARK', event_id, node, transition, reason } in BOTH the
  *     engine event file (git-path ai-skills/ship-ticket/<ticket>.engine.jsonl; never the timing
  *     log <ticket>.jsonl, which run-log.mjs owns) and the plan's RUN-STATE block, after the state
@@ -288,7 +288,7 @@ test('AC1 mark allows only pending->cancelled and failed->pending, and nothing e
   await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
 });
 
-test('AC1 failed->pending counts as an attempt and is capped at one retry', { skip: N7_SKIP }, async (t) => {
+test('AC1 failed->pending counts as an attempt; the count is telemetry and never refuses a later mark (D11)', { skip: N7_SKIP }, async (t) => {
   // D10: no timer fails a worker any more; a provider error after writing is the never-auto-retried failure used here.
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
@@ -304,7 +304,11 @@ test('AC1 failed->pending counts as an attempt and is capped at one retry', { sk
   assertStarted();
   assert.equal(second.nodes.a.state, 'failed');
   assert.equal(fx.runs('a').length, 2);
-  await assert.rejects(async () => mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' })), { code: 'retry_cap' });
+  const again = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' }));
+  assert.deepEqual([again.nodes.a.state, again.nodes.a.retries], ['pending', 2], 'a second mark is accepted and counted');
+  await drive(fx.ctx({ hooks }));
+  assertStarted();
+  assert.equal(fx.runs('a').length, 3);
 });
 
 // ------------------------------------------------------------------ AC2 lock

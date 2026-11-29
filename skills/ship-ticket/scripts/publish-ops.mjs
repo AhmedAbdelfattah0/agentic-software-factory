@@ -30,20 +30,20 @@
  * result and the marker, never an exit code alone:
  *   done | adopted              recorded (published)
  *   refused                     recorded; the ticket alone is Blocked naming the code
- *   not_applied, no marker      nothing ran (a probe failed before the act): re-decided by the next tick under `.r<k>`, bounded
+ *   not_applied, no marker      nothing ran (a probe failed before the act): the SAME op is re-armed and re-run next tick (counted)
  *   waiting | parked, no marker  a WAIT (the remote/GitHub unavailable before the act; no adoptable SHIP commit yet): never
  *                               counted or Blocked (owner D11); re-checked, the commit wait parks `no_progress` on a repeat
  *   no result,   no marker      nothing ran (killed before the act)
- *   ambiguous, or no result with the marker present   AMBIGUOUS: never replayed. Bounded READ-ONLY probe launches
- *                               (`<op>.probe`, `<gen>.p<k>`, at most MAX_PROBES, one per tick); a direct-object match records it;
- *                               otherwise the ticket alone is Blocked `ambiguous_unresolved` naming the op, which stays ambiguous.
+ *   ambiguous, or no result with the marker present   AMBIGUOUS: never replayed. READ-ONLY probe launches (`<op>.probe`,
+ *                               `<gen>.p<k>`, one per tick, counted in `probes`: telemetry, D11); a direct-object match records it.
+ *                               A refused probe Blocks the ticket alone (the op stays ambiguous); a Blocked ticket is never probed.
  *
  * EXACT HEAD (round 1). The engine binds the review PASS and the ship-ready gate to the candidate id (a digest of the changed
  * paths' content vs the pinned merge base). Under the journal lock the supervisor checks only engine state (owner_publish, X in
  * the latest PASS, the freeze, the local proof and SHIP_READY) and the journal; the commit child and again the push child
  * compute the candidate of the adopted commit's content with the engine's own helper and require X. The intents record the OID,
  * X and the ship-ready seq. A review bound to the commit OID itself is not built (PR-6b/D-b).
- * BLOCK ATOMICITY: a refused outcome, or a spent probe budget, is committed in the SAME journal write as its ticket-local Block.
+ * BLOCK ATOMICITY: a refused outcome is committed in the SAME journal write as its ticket-local Block.
  *
  * THREAT MODEL: accidental races and crashes among cooperating same-user processes; the journal and run files are same-user
  * trusted. Candidate-generated text (the PR title from the plan heading) is an argv element (`--title=<t>`) and the body a file
@@ -63,7 +63,7 @@ import { remoteIdentity, remoteUrl } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { opId, MAX_PROBES } from './supervisor-journal.mjs';
+import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
@@ -72,13 +72,11 @@ export const PUBLISH_OPS = fileURLToPath(import.meta.url);
 export const PUBLISH_BOUND_MS = 15 * 60 * 1000;
 export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,url';
 /**
- * Bounded GENUINE launch failures (nothing ran: a child that never spawned, died before the act or left no result) per
- * publication op before the ticket alone is Blocked `retries_exhausted`. Owner D11: a WAIT is never counted. `parked` (no
- * adoptable SHIP commit yet) and `waiting` (the remote or GitHub unavailable before the act) are never Blocked by a count or a
- * duration: they are re-checked, and the commit wait parks as `no_progress` when the same cause repeats with nothing changed.
- * Their count and first time are passive telemetry (the recorded ops' `at`).
+ * Owner D11: no count Blocks a publication op. A GENUINE launch failure (nothing ran: a child that never spawned, died before
+ * the act or left no result) re-arms the SAME op, its consecutive count kept in `failures` (telemetry). `parked` (no adoptable
+ * SHIP commit yet) and `waiting` (the remote or GitHub unavailable before the act) are re-checked, and the commit wait parks as
+ * `no_progress` when the same cause repeats with nothing changed. Their count and first time are passive telemetry.
  */
-export const PUBLISH_RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
 const WAITS = new Set(['parked', 'waiting']);
 /**
  * At most this many reported delta paths feed a wait's wake key. Beyond them a change is seen only when it also moves HEAD, the
@@ -248,15 +246,12 @@ export function bindContent(s, { oid = null } = {}) {
 /**
  * The generation of publication op `op` at `base`. Every proven-no-effect retry (a wait, or a launch that left no result and no
  * act marker) re-runs the SAME op (R3: one record per op), so the base generation is the op; `.r<k>` follows only a recorded
- * `nothing_ran`, which is written together with its ticket-local Block (`spent`).
+ * `nothing_ran` (an older journal, where it was written together with a ticket-local Block).
  */
 function publishGen(J, repo, key, op, base) {
-  let last = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
-    const o = J.op(opId(repo, key, op, gen));
-    if (o?.result?.outcome !== 'nothing_ran') return { gen, last, spent: last ? 'nothing_ran' : null };
-    last = o;
+    if (J.op(opId(repo, key, op, gen))?.result?.outcome !== 'nothing_ran') return { gen };
   }
 }
 
@@ -265,14 +260,11 @@ const isWaiting = (o) => Boolean(o && o.state === 'intent' && !o.pid && (o.wait 
 
 /**
  * A publication launch that PROVABLY had no effect (no result and no act marker, never released, or never spawned): the SAME op is
- * re-armed with its CONSECUTIVE failure count in the record (a later wait or success clears it). At PUBLISH_RETRY_LIMITS.nothing_ran
- * consecutive failures the op is recorded `nothing_ran` and the ticket alone is Blocked `retries_exhausted`, in ONE journal write.
+ * re-armed with its CONSECUTIVE failure count in the record (a later wait or success clears it), and the next tick re-runs it
+ * (one launch per tick). D11: the count is telemetry and never Blocks; the same op id and the act marker prevent a replay.
  */
 export async function publishLaunchFailed(J, o, cause, reason = null) {
-  const failures = (o.failures ?? 0) + 1;
-  if (failures < PUBLISH_RETRY_LIMITS.nothing_ran) return J.rearm(o.op_id, { failures, last_failure: cause }, 'after-failure-record');
-  blockIn(J, o.ticket, 'retries_exhausted', `${o.op_id}: ${o.op} did not run ${failures} times in a row (a genuine launch failure; last ${cause})`, { op_id: o.op_id });
-  return J.move(o.op_id, 'recorded', { failures, result: { outcome: 'nothing_ran', cause, ...(reason ? { reason } : {}), failures } }, 'after-publish-refused');
+  return J.rearm(o.op_id, { failures: (o.failures ?? 0) + 1, last_failure: cause, ...(reason ? { last_failure_reason: reason } : {}) }, 'after-failure-record');
 }
 
 /**
@@ -316,19 +308,16 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
   const repo = ctx.repo(t), gen = `c${pre.candidate}`;
   const cur = (op) => { const g = publishGen(J, repo, t.key, op, gen); return { g, prior: J.op(opId(repo, t.key, op, g.gen)) }; };
-  const spent = async (g, op) => ({ blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${op} did not run ${PUBLISH_RETRY_LIMITS.nothing_ran} times in a row (a genuine launch failure; last ${g.last.result?.cause ?? 'unknown'})`, { op_id: g.last.op_id }) });
-  // passive telemetry of a wait, from the ONE record of the waiting op
-  const telemetry = (o) => (o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {});
+  // passive telemetry of a wait or of consecutive launch failures, from the ONE record of the waiting op
+  const telemetry = (o) => ({ ...(o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {}),
+    ...(o?.failures ? { launch_failures: { count: o.failures, last: o.last_failure ?? null } } : {}) });
   // the content binding every child re-checks: the engine's candidate inputs (pinned merge base, S.pinned_exclusions only)
   const bind = { worktree: t.worktree, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
   const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
-  const step = async (op, g, prior, spec, body) => {
-    if (!prior && g.spent) return spent(g, op);
-    return { publishing: await go(op, g, spec, body), ...telemetry(prior) };
-  };
+  const step = async (op, g, prior, spec, body) => ({ publishing: await go(op, g, spec, body), ...telemetry(prior) });
 
   // 1. commit: ADOPT-OR-PARK in a read-only child (HEAD on the branch, one parent = the merge base, clean, candidate == X)
   let { g, prior } = cur('commit');
@@ -375,15 +364,11 @@ function readOut(file) {
 }
 function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
 
-/**
- * One inconclusive probe of op `o`, and (when the budget is now spent) the ticket-local Block, in ONE journal commit: a crash
- * can never persist a spent budget without its Block.
- */
-async function probeOnce(J, o, note, code, reason) {
+/** One inconclusive probe of op `o`, counted (D11: telemetry, never a Block), in one journal commit. */
+async function probeOnce(J, o, note) {
   const x = J.doc.ops[o.op_id];
   x.probes = (x.probes ?? 0) + 1;
   x.last_probe = note;
-  if (x.probes >= MAX_PROBES) blockIn(J, o.ticket, code, reason, { op_id: o.op_id });
   await J.commit('after-probe-record');
   return x;
 }
@@ -400,21 +385,17 @@ export async function settlePublish(J, ctx, o, sup) {
   // a WAITING op (re-armed) is re-run by publishStep, which re-checks every precondition first
   if (o.state === 'intent' && !o.pid) {
     if (isWaiting(o)) return o;
-    // a probe op that never ran is one inconclusive probe of its ambiguous parent (bounded by the reconciliation contract)
+    // a probe op that never ran is one inconclusive probe of its ambiguous parent (its parent probes again next tick)
     return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released');
   }
-  const bounded = async (code, note) => {
-    if ((o.probes ?? 0) >= MAX_PROBES) return o;
-    return probeOnce(J, o, note, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`);
-  };
   const { env } = (deps.opResult ?? opResult)(o); // D10 (RCA-D10-ROUND2): the one owner of a launch op's result
   if (env) {
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
-    if (o.pgid && deps.isAlive(o.pgid) !== false) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
+    if (o.pgid && deps.isAlive(o.pgid) !== false) return probeOnce(J, o, 'envelope written but its process group is still alive'); // re-probed next tick
   } else {
     const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
     if (id === 'verified') return o; // still running; the sweep enforces its bound
-    if (id !== 'gone') return bounded('identity_unknown', `group identity ${id}: neither verified running nor proven gone`);
+    if (id !== 'gone') return probeOnce(J, o, `group identity ${id}: neither verified running nor proven gone`); // re-probed next tick
     // D10 (round 4): a group proven gone continues to the op's own record (`.out`) below, the same as the envelope path;
     // nothing is classified from the envelope here, so a leader reaped between the two reads loses nothing.
   }
@@ -441,9 +422,12 @@ export async function settlePublish(J, ctx, o, sup) {
   return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
 }
 
-/** One bounded, read-only re-probe of an ambiguous publication op per tick: a direct-object match records it, else Blocked. */
+/**
+ * One read-only re-probe of an ambiguous publication op per tick: a direct-object match records it; otherwise it is counted
+ * (D11: telemetry, never a Block) and probed again next tick. A Blocked ticket is never probed: its op stays ambiguous for the owner.
+ */
 async function reprobe(J, ctx, o, sup) {
-  if ((o.probes ?? 0) >= MAX_PROBES) return o; // spent: the ticket is Blocked; the op stays ambiguous for the owner
+  if (J.doc.blocked[o.ticket]) return o; // nothing executes for a Blocked ticket (G3), not even a read-only probe
   const t = ctx.ticket(o.ticket);
   if (!t) return o;
   const gen = `${o.gen}.p${(o.probes ?? 0) + 1}`;
@@ -455,11 +439,11 @@ async function reprobe(J, ctx, o, sup) {
   if (p.state !== 'recorded') return o;
   const r = p.result ?? {};
   if (r.outcome === 'match') return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: 'probe', via: p.op_id, ...(r.facts ?? {}) } });
-  if (r.outcome === 'refused') { // spend the budget and Block in ONE commit; the op stays ambiguous
+  if (r.outcome === 'refused') { // a refusal, not a count: the probe and the Block in ONE commit; the op stays ambiguous
     blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id });
-    return J.update(o.op_id, { probes: MAX_PROBES, last_probe: `${p.op_id}: refused ${r.code}` }, 'after-probe-record');
+    return probeOnce(J, o, `${p.op_id}: refused ${r.code}`);
   }
-  return probeOnce(J, o, `probe ${p.op_id}: ${r.outcome}`, 'ambiguous_unresolved', `op ${o.op_id} stayed ambiguous after ${MAX_PROBES} direct-object probes`);
+  return probeOnce(J, o, `probe ${p.op_id}: ${r.outcome}`);
 }
 
 /** The intent fields and files of a publication launch op (called by the supervisor's launch at intent). */

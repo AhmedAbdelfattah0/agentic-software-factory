@@ -56,6 +56,13 @@ async function settleAll(dir, over = {}, max = 40) {
   }
   throw new Error('world did not settle');
 }
+/** D11: `n` ticks (each after the work the last one started finished), for a world that never settles because nothing stops it by count. */
+async function tickN(dir, n, over = {}) {
+  let r;
+  for (let i = 0; i < n; i++) { await waitLive(dir); r = await tick(opts(dir), worldDeps(dir, over)); }
+  await waitLive(dir);
+  return { J: journal(dir), out: r?.out };
+}
 /** Wait until every acted/ambiguous launch op of the journal has written its envelope or its group is gone. */
 async function waitLive(dir) {
   const J = journal(dir);
@@ -90,7 +97,7 @@ test('journal: fixed op ids, intent before effect, ambiguous never replayed, bou
     await J.move(a.op_id, 'ambiguous');
     for (const to of ['intent', 'acted']) await assert.rejects(J.move(a.op_id, to), /op_move_refused/, `ambiguous -> ${to}`);
     for (let i = 1; i < MAX_PROBES; i++) assert.equal(await J.probe(a.op_id, 'x'), false);
-    assert.equal(await J.probe(a.op_id, 'x'), true, 'the probe budget is bounded');
+    assert.equal(await J.probe(a.op_id, 'x'), true, 'MAX_PROBES counted (only an unresolvable op Blocks on it)');
     await J.move(a.op_id, 'recorded', { result: { outcome: 'ran' } });
     await assert.rejects(J.move(a.op_id, 'ambiguous'), /op_move_refused/, 'recorded is terminal');
     await assert.rejects(withJournal(P, 'W-1', async () => {}), /journal_busy/, 'one lock: a second holder is refused, never waited for');
@@ -497,14 +504,17 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
 
 // ------------------------------------------------------------------------------------------------- PR-5 review round 1 repairs
 
-test('nothing ran is never final: a lock_held drive is re-tried (derived generation) and completes; a persistent one Blocks naming the op', { skip: SKIP }, async (t) => {
+test('nothing ran is never final: a lock_held drive is re-tried (derived generation) and completes; a persistent one is re-tried past the former limit, counted, never Blocked (D11)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'lock_once' } }, { key: 'T2', behaviour: { drive: 'lock' } }, { key: 'T3' }]);
-  const J = await settleAll(dir);
+  const { J, out } = await tickN(dir, 9);
   assert.ok(J.ship_ready.T1, 'the collision is retried, not parked no_progress');
   assert.equal(J.ops['rtest:T1:drive:s1'].result.outcome, 'nothing_ran');
   assert.equal(J.ops['rtest:T1:drive:s1.r1'].result.outcome, 'ran');
-  assert.equal(J.blocked.T2.code, 'retries_exhausted');
-  assert.match(J.blocked.T2.op_id, /drive:s1\.r3$/);
+  assert.equal(J.blocked.T2, undefined, 'a count never Blocks (the former limit was 4)');
+  const t2 = Object.values(J.ops).filter((o) => o.ticket === 'T2' && o.op === 'drive');
+  assert.ok(t2.length > 4 && t2.filter((o) => o.state === 'recorded').every((o) => o.result.outcome === 'nothing_ran'), JSON.stringify(t2.map((o) => [o.gen, o.result])));
+  assert.equal(new Set(t2.map((o) => o.gen)).size, t2.length, 'one op per generation: never a replay');
+  assert.ok(out.tickets.T2.nothing_ran?.count >= 4 && typeof out.tickets.T2.nothing_ran.last_cause === 'string', `the count is reported: ${JSON.stringify(out.tickets.T2)}`);
   assert.ok(J.ship_ready.T3);
 });
 
@@ -592,14 +602,18 @@ test('D10 R3: a review leg whose launcher is alive is never recorded from a plan
   assert.ok(leaderAlive());
 });
 
-test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {
+test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, re-probed and counted past MAX_PROBES, never Blocked or replayed (D11)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
-  const J = await settleAll(dir);
+  const { J } = await tickN(dir, 10);
   const d = J.ops['rtest:T1:drive:s1'];
   t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));
   assert.notEqual(d.state, 'recorded');
-  assert.equal(J.blocked.T1.code, 'group_not_quiescent');
+  assert.equal(J.blocked.T1, undefined, 'a probe count never Blocks a re-probe a later tick can resolve');
+  assert.ok(d.probes > MAX_PROBES, `counted as telemetry: ${d.probes}`);
+  assert.match(d.last_probe, /process group is still alive/);
+  assert.deepEqual(Object.values(J.ops).filter((o) => o.ticket === 'T1').map((o) => o.op_id), ['rtest:T1:drive:s1'], 'nothing else launched for T1 while its op is unsettled (never replayed)');
+  assert.equal(count(dir, (e) => e.kind === 'drive' && e.ticket === 'T1'), 1, 'the drive ran once');
   assert.ok(J.ship_ready.T2);
 });
 
@@ -877,13 +891,14 @@ test('a launch that never started (fork failure, throwing admission seam) is not
   assert.ok(J.ship_ready.T1 && J.ship_ready.T2, JSON.stringify(J.blocked));
 });
 
-test('an engine gate refusal that writes no engine event (worktree_mismatch, no_state, binding drift) is nothing_ran: retried, then Blocked naming the cause', { skip: SKIP }, async (t) => {
+test('an engine gate refusal that writes no engine event (worktree_mismatch, no_state, binding drift) is nothing_ran: retried once per tick, the cause reported, never Blocked by count (D11)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'ship_owed', behaviour: { 'gate ship-ready': 'refuse_noevent' } }, { key: 'T2' }]);
-  const J = await settleAll(dir);
+  const { J, out } = await tickN(dir, 7);
   const gates = Object.values(J.ops).filter((o) => o.ticket === 'T1' && o.op === 'gate.ship-ready');
-  assert.ok(gates.every((o) => o.result.outcome === 'nothing_ran' && o.result.cause === 'worktree_mismatch'), JSON.stringify(gates.map((o) => o.result)));
-  assert.equal(J.blocked.T1.code, 'retries_exhausted', 'never a permanent no_progress park');
-  assert.match(J.blocked.T1.reason, /worktree_mismatch/);
+  assert.ok(gates.length > 4, `past the former limit of 4: ${gates.length}`);
+  assert.ok(gates.filter((o) => o.state === 'recorded').every((o) => o.result.outcome === 'nothing_ran' && o.result.cause === 'worktree_mismatch'), JSON.stringify(gates.map((o) => o.result)));
+  assert.equal(J.blocked.T1, undefined, 'never Blocked by a count, never a permanent no_progress park');
+  assert.equal(out.tickets.T1.nothing_ran?.last_cause, 'worktree_mismatch', JSON.stringify(out.tickets.T1));
   assert.ok(J.ship_ready.T2);
 });
 

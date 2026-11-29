@@ -28,8 +28,8 @@
  *   at most once per command, and every re-check counts as an invalidation first; the
  *   candidate id is recorded. Any change makes it stale (UNIT_INVALIDATED with a cause) together
  *   with the units of its dependent closure only, and the checks are re-run (a fingerprint refresh
- *   is never renewed evidence). A unit whose verified evidence is invalidated more than 2 times in
- *   one run raises `unit_invalidation_storm` instead of re-running.
+ *   is never renewed evidence). D11: invalidations are counted (telemetry) and never stop a re-check;
+ *   no `unit_invalidation_storm` is raised (one an older engine persisted is still clearable).
  * Projection: `status.units` (only when the DAG has units) lists per unit its nodes, dependencies,
  *   acceptance ids, checks, current fingerprints and the evidence state verified|stale|failed|pending
  *   with its candidate id and invalidation causes. `gate review` and `gate ship-ready` refuse
@@ -37,12 +37,13 @@
  * ============================ CONTRACT ADDITIONS (Wave 2b-i) ==========================
  * Mutation: a check that changes the declared reads/writes of ANY node (unit-less upstream
  *   generators included) or moves the config.base commit fails its unit with that cause.
- * Ceiling: config.unitRecheckCeiling (0..100, needs a unit; default 4, never defaulted into the
- *   bound config) caps unit re-checks per run across all units: a check round of a unit that already
- *   completed one spends one (UNIT_RECHECK kind rerun|invalidation|cleared); the next one past the
- *   ceiling raises the durable judgment `parent_ceiling` instead. status.unit_ceiling = {limit, used}.
- * Clear: `run-engine.mjs clear-unit --unit <u>` clears a post-freeze unit_check_failed or a
- *   unit_invalidation_storm only with a trusted RUN-STATE UNIT_CLEAR {run_id, unit, predecessor:
+ * Allowance: config.unitRecheckCeiling (0..100, needs a unit; default 4, never defaulted into the
+ *   bound config) is the reported allowance of unit re-checks per run across all units: a check round
+ *   of a unit that already completed one is recorded (UNIT_RECHECK kind rerun|invalidation|cleared).
+ *   D11: telemetry only; a re-check past it runs and is recorded (no `parent_ceiling`).
+ *   status.unit_ceiling = {limit, used}.
+ * Clear: `run-engine.mjs clear-unit --unit <u>` clears a post-freeze unit_check_failed or a persisted
+ *   (older engine) unit_invalidation_storm only with a trusted RUN-STATE UNIT_CLEAR {run_id, unit, predecessor:
  *   <current evidence id>, authorized_by, reason} (an authority event, the RETRY model); otherwise
  *   unit_clear_unauthorized / unit_clear_refused (exit 1). It resets that unit's evidence and
  *   invalidation counter, records UNIT_CLEARED (state, RUN-STATE, status.units.<u>.clears) and never
@@ -312,9 +313,9 @@ test('evidence: a review repair is re-checked (a fingerprint refresh is never re
   assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
 });
 
-// ------------------------------------------------------------------ storm guard
+// ------------------------------------------------------------------ invalidation count (D11: telemetry)
 
-test('storm: a unit invalidated a third time raises unit_invalidation_storm instead of re-running', { skip: WIN_SKIP }, (t) => {
+test('storm (D11): a unit invalidated a third time is re-checked; the count is telemetry and raises no judgment', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { ok: PASS } },
     nodes: [node('n', { unit: 'u', reads: ['docs/in.txt'], checks: ['ok'] }), node('o', { unit: 'v', checks: ['ok'] })],
     behaviour: { n: { write: { 'src/n.txt': 'n' } }, o: { write: { 'src/o.txt': 'o' } } } });
@@ -323,11 +324,12 @@ test('storm: a unit invalidated a third time raises unit_invalidation_storm inst
   assert.equal(checkRuns(fx, 'u').length, 3);
   writeFileSync(`${fx.repo}/docs/in.txt`, 'v4');
   const r = fx.cli('drive');
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  const j = r.out.judgments.find(x => x.code === 'unit_invalidation_storm');
-  assert.ok(j && j.node === 'u' && /3 times/.test(j.reason), J(r.out.judgments));
-  assert.equal(checkRuns(fx, 'u').length, 3, 'no further check run');
-  assert.equal(fx.runs('n').length, 3, 'no further rebuild');
+  ok(r, 'the third invalidation is re-checked');
+  assert.deepEqual(r.out.judgments, [], J(r.out.judgments));
+  assert.equal(r.out.units.u.state, 'verified');
+  assert.equal(r.out.units.u.invalidations, 3, 'the count stays as telemetry');
+  assert.equal(checkRuns(fx, 'u').length, 4, 'one more check run');
+  assert.equal(fx.runs('n').length, 4, 'one more rebuild');
   assert.equal(checkRuns(fx, 'v').length, 1);
   assert.deepEqual(unitEvents(fx, 'UNIT_INVALIDATED').map(e => [e.unit, e.invalidations, e.cause.changed?.[0]]),
     [['u', 1, 'docs/in.txt'], ['u', 2, 'docs/in.txt'], ['u', 3, 'docs/in.txt']]);
@@ -488,7 +490,7 @@ test('2b: a check that edits the contract a unit-less upstream generator reads f
   assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
 });
 
-test('2b ceiling: k nodes in one unit cannot give k re-checks (marking each node in turn hits parent_ceiling)', { skip: WIN_SKIP }, (t) => {
+test('2b allowance (D11): marking each node of a unit in turn re-checks every time; spending past the allowance is recorded, never refused', { skip: WIN_SKIP }, (t) => {
   const FAIL = { cmd: process.execPath, args: ['-e', 'process.exit(1)'] };
   const fx = fixture(t, { commit: true, config: { unitRecheckCeiling: 1, testCommands: { bad: FAIL } },
     nodes: ['n1', 'n2', 'n3'].map(id => node(id, { unit: 'u', checks: ['bad'] })),
@@ -504,16 +506,20 @@ test('2b ceiling: k nodes in one unit cannot give k re-checks (marking each node
   ok(fx.cli('mark', { node: 'n2', transition: 'failed->pending', reason: 'retry 2' }));
   const third = fx.cli('drive');
   assert.equal(third.status, 2, third.stdout + third.stderr);
-  const j = third.out.judgments.find(x => x.code === 'parent_ceiling');
-  assert.ok(j && j.node === 'u' && /unitRecheckCeiling/.test(j.reason), J(third.out.judgments));
-  assert.equal(checkRuns(fx, 'u').length, 2, 'the second node\'s retry gets no fresh re-check');
-  assert.deepEqual(unitEvents(fx, 'UNIT_RECHECK').map(e => [e.unit, e.kind, e.used]), [['u', 'rerun', 1]]);
-  assert.equal(fx.cli('mark', { node: 'n3', transition: 'failed->pending', reason: 'retry 3' }).status, 1, 'n3 returned to done when n2 was marked: nothing to mark');
-  assert.equal(fx.cli('drive').status, 2, 'parent_ceiling is durable: no automatic retry');
-  assert.equal(checkRuns(fx, 'u').length, 2);
+  assert.equal(third.out.judgments.some(x => x.code === 'parent_ceiling'), false, J(third.out.judgments));
+  assert.ok(third.out.judgments.some(x => x.code === 'unit_check_failed' && x.node === 'u'), 'the real failure is what stops it');
+  assert.equal(checkRuns(fx, 'u').length, 3, 'the second node\'s retry gets its re-check past the allowance');
+  assert.deepEqual(third.out.unit_ceiling, { limit: 1, used: 2 }, 'recorded past the limit (telemetry)');
+  assert.deepEqual(unitEvents(fx, 'UNIT_RECHECK').map(e => [e.unit, e.kind, e.used]), [['u', 'rerun', 1], ['u', 'rerun', 2]]);
+  assert.equal(fx.cli('drive').status, 2, 'a failed check is never re-run on its own');
+  assert.equal(checkRuns(fx, 'u').length, 3);
+  ok(fx.cli('mark', { node: 'n3', transition: 'failed->pending', reason: 'retry 3' }), 'the re-run check failed the unit\'s nodes again: n3 is markable');
+  assert.equal(fx.cli('drive').status, 2);
+  assert.equal(checkRuns(fx, 'u').length, 4, 'k nodes give k re-checks: the count no longer decides');
+  assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 1, used: 3 });
 });
 
-test('2b ceiling: a second unit does not get a fresh allowance; the default is a run-wide constant', { skip: WIN_SKIP }, (t) => {
+test('2b allowance (D11): one run-wide allowance across units; a second unit past it is still re-checked', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitRecheckCeiling: 1, testCommands: { ok: PASS } },
     nodes: [node('a', { unit: 'u1', reads: ['docs/in.txt'], checks: ['ok'] }), node('b', { unit: 'u2', reads: ['docs/c2.txt'], checks: ['ok'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a' } }, b: { write: { 'src/b.txt': 'b' } } } });
@@ -526,30 +532,35 @@ test('2b ceiling: a second unit does not get a fresh allowance; the default is a
   assert.deepEqual(one.out.unit_ceiling, { limit: 1, used: 1 });
   writeFileSync(`${fx.repo}/docs/c2.txt`, 'c2 v2');
   const two = fx.cli('drive');
-  assert.equal(two.status, 2, two.stdout + two.stderr);
-  assert.ok(two.out.judgments.some(x => x.code === 'parent_ceiling' && x.node === 'u2'), J(two.out.judgments));
-  assert.deepEqual([checkRuns(fx, 'u1').length, checkRuns(fx, 'u2').length], [2, 1]);
-  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
+  ok(two);
+  assert.deepEqual(two.out.judgments, [], J(two.out.judgments));
+  assert.deepEqual(two.out.unit_ceiling, { limit: 1, used: 2 }, 'the run-wide count is shared and passes the limit');
+  assert.deepEqual([checkRuns(fx, 'u1').length, checkRuns(fx, 'u2').length], [2, 2]);
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())), 'every unit verified');
   invalid(dagOf([{ id: 'a', unit: 'u' }], { unitRecheckCeiling: -1 }), /unitRecheckCeiling must be an integer/);
   invalid(dagOf([{ id: 'a' }], { unitRecheckCeiling: 2 }), /needs a node with a unit/);
   assert.equal('unitRecheckCeiling' in validateEngineDag(dagOf([{ id: 'a', unit: 'u' }]), { ticket: 'T-1' }).config, false, 'never defaulted into the bound config');
 });
 
-/** A unit `u` whose contract docs/in.txt is edited until unit_invalidation_storm (2 re-checks spent). */
+/**
+ * A unit `u` whose contract docs/in.txt was edited three times (3 re-checks spent), carrying the durable
+ * unit_invalidation_storm an OLDER engine persisted at that point (D11: this engine never raises it; the
+ * clear path stays for such runs).
+ */
 function stormed(t, config = {}) {
   const fx = fixture(t, { commit: true, config: { testCommands: { ok: PASS }, ...config },
     nodes: [node('n', { unit: 'u', reads: ['docs/in.txt'], checks: ['ok'] })], behaviour: { n: { write: { 'src/n.txt': 'n' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  for (const v of ['v2', 'v3']) { writeFileSync(`${fx.repo}/docs/in.txt`, v); ok(fx.cli('drive'), v); }
-  writeFileSync(`${fx.repo}/docs/in.txt`, 'v4');
-  const r = fx.cli('drive');
+  for (const v of ['v2', 'v3', 'v4']) { writeFileSync(`${fx.repo}/docs/in.txt`, v); ok(fx.cli('drive'), v); }
+  fx.editState((st) => st.judgments.push({ code: 'unit_invalidation_storm', node: 'u', reason: 'persisted by an older engine' }));
+  const r = fx.cli('status');
   assert.ok(r.out.judgments.some(j => j.code === 'unit_invalidation_storm'), J(r.out.judgments));
   return { fx, predecessor: r.out.units.u.evidence.id };
 }
 const unitClear = (unit, predecessor, extra = {}) => ({ run_id: 'run-1', event: 'UNIT_CLEAR', unit, predecessor, authorized_by: 'owner',
   reason: 'contract churn understood; re-check once', ...extra });
 
-test('2b clear: a storm is cleared only by a trusted owner UNIT_CLEAR linked to its evidence; the next drive re-checks', { skip: WIN_SKIP }, (t) => {
+test('2b clear: a persisted storm is cleared only by a trusted owner UNIT_CLEAR linked to its evidence; the next drive re-checks', { skip: WIN_SKIP }, (t) => {
   const { fx, predecessor } = stormed(t);
   const none = fx.cli('clear-unit', { unit: 'u' });
   assert.equal(none.status, 1);
@@ -573,13 +584,13 @@ test('2b clear: a storm is cleared only by a trusted owner UNIT_CLEAR linked to 
   ok(d);
   assert.equal(d.out.outcome, 'done');
   assert.equal(d.out.units.u.state, 'verified');
-  assert.equal(checkRuns(fx, 'u').length, 4, 'one re-check after the clear');
-  assert.deepEqual(unitEvents(fx, 'UNIT_RECHECK').map(e => e.kind), ['invalidation', 'invalidation', 'cleared']);
-  assert.deepEqual(d.out.unit_ceiling, { limit: 4, used: 3 }, 'the re-check after a clear spends the parent ceiling');
+  assert.equal(checkRuns(fx, 'u').length, 5, 'one re-check after the clear');
+  assert.deepEqual(unitEvents(fx, 'UNIT_RECHECK').map(e => e.kind), ['invalidation', 'invalidation', 'invalidation', 'cleared']);
+  assert.deepEqual(d.out.unit_ceiling, { limit: 4, used: 4 }, 'the re-check after a clear is recorded against the allowance');
   assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_refused: unit u is not at a dead end/, 'a verified unit has nothing to clear');
 });
 
-test('2b clear: a post-freeze unit_check_failed is clearable, but the clear never lifts the parent ceiling', { skip: WIN_SKIP }, (t) => {
+test('2b clear: a post-freeze unit_check_failed is clearable; its re-check runs past the allowance (D11) and fails on its own result', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitRecheckCeiling: 1, testCommands: { good: holds('a.txt', 'a1') } },
     nodes: [node('a', { unit: 'api', checks: ['good'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
@@ -595,8 +606,10 @@ test('2b clear: a post-freeze unit_check_failed is clearable, but the clear neve
   assert.deepEqual(c.out.units.api.clears.map(x => x.cleared), [['unit_check_failed']]);
   const d = fx.cli('drive');
   assert.equal(d.status, 2, d.stdout + d.stderr);
-  assert.ok(d.out.judgments.some(j => j.code === 'parent_ceiling' && j.node === 'api'), J(d.out.judgments));
-  assert.equal(checkRuns(fx, 'api').length, 2, 'no re-check beyond the ceiling');
+  assert.equal(d.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(d.out.judgments));
+  assert.ok(d.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'), 'the repaired bytes still fail the check');
+  assert.equal(checkRuns(fx, 'api').length, 3, 'the re-check after the clear ran');
+  assert.deepEqual(d.out.unit_ceiling, { limit: 1, used: 2 });
   assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
 });
 

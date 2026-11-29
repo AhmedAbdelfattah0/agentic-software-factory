@@ -16,8 +16,7 @@
  *   binding_mismatch (plan/DAG digest), attempts_live (not quiescent), unit_unverified, stale_base,
  *   stale_evidence, chain_broken (an execution id of another chain), unit_review_current (a current
  *   PASS), unit_review_open (a FAIL cycle in progress), retry_unauthorized (terminal unit without an
- *   owner RETRY), repair_outside_unit (write set beyond the unit's declared writes), parent_ceiling
- *   (durable judgment), and every gateReview refusal (reviewer_is_builder, reviewers_not_distinct,
+ *   owner RETRY), repair_outside_unit (write set beyond the unit's declared writes), and every gateReview refusal (reviewer_is_builder, reviewers_not_distinct,
  *   missing_second_opinion: a unit is risky when a member node has a risk label or the ticket has
  *   config.riskLabels, and then its review and its confirmation need the second opinion).
  * States: status.units.<u>.review.state unreviewed|pass|fail|stale (fail: awaiting
@@ -32,12 +31,12 @@
  *   re-checks the unit and binds the new evidence as the confirmation's candidate. One repair and one
  *   confirmation per unit review execution. A failed confirmation, an overflow FAIL, a FAIL with
  *   nothing to fix and a FAIL after the freeze are terminal (owner RETRY only).
- * Ceiling: a re-review, a unit repair and a confirmation spend the run-wide
- *   config.unitRecheckCeiling, recorded in UNIT_REVIEW_CYCLE with kind
- *   unit_rereview|unit_repair|unit_confirmation and its trigger. Opening a repair needs 3 unheld
- *   slots: it spends 1 and holds its re-check and confirmation (status.unit_ceiling.reserved) that
- *   no other unit can take, released when the cycle ends or is cancelled. A FAIL the ceiling cannot
- *   carry is recorded terminal (repair_opened false, ceiling_refused); no durable judgment.
+ * Allowance (D11: telemetry): a re-review, a unit repair and a confirmation are recorded against the
+ *   run-wide config.unitRecheckCeiling in UNIT_REVIEW_CYCLE with kind
+ *   unit_rereview|unit_repair|unit_confirmation and its trigger; spending past it is never refused.
+ *   An opened repair records 1 and holds its re-check and confirmation (status.unit_ceiling.reserved),
+ *   released when the cycle ends, goes stale or is cancelled. The hold is cycle state: a confirmation
+ *   whose cycle hold was released is refused unit_review_open, and a fresh original review opens.
  * Repair REPAIR batch (2b-ii): a re-checked unit binds as the repaired candidate only when nothing
  *   but fingerprints inside the repair write set changed since the FAIL (else `unbound`, stale);
  *   binding is idempotent on every drive/resume/status/gate (crash recovery). A risky unit's second
@@ -279,9 +278,9 @@ test('repair: a pending unit repair whose evidence changed is cancelled, never d
   ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-2')), 'a fresh original review of the changed unit');
 });
 
-// ------------------------------------------------------------------ terminal, RETRY and the parent ceiling
+// ------------------------------------------------------------------ terminal, RETRY and the allowance (D11: telemetry)
 
-test('ceiling: a failed confirmation is terminal (no automatic retry); a FAIL the ceiling cannot carry is recorded terminal, and a later PASS does not satisfy the final gates', { skip: WIN_SKIP }, (t) => {
+test('allowance: a failed confirmation is terminal (no automatic retry); after an owner RETRY a FAIL past the allowance still opens its one repair (D11)', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
@@ -300,52 +299,56 @@ test('ceiling: a failed confirmation is terminal (no automatic retry); a FAIL th
   refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' })), 'retry_unauthorized');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'owner' });
   const again = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' }));
-  assert.equal(again.status, 2, again.stdout);
-  assert.deepEqual([again.out.ok, again.out.code, again.out.record.repair_opened, again.out.record.ceiling_refused], [true, 'unit_review_terminal', false, true]);
-  assert.match(again.out.reasons[0], /cannot carry this FAIL's cycle/);
+  ok(again);
+  assert.deepEqual([again.out.ok, again.out.code, again.out.record.repair_opened, 'ceiling_refused' in again.out.record], [true, 'unit_review_accepted', true, false]);
   const after = fx.cli('status').out;
-  assert.equal(after.judgments.some(j => j.code === 'parent_ceiling'), false, 'a ceiling refusal is not a durable judgment');
-  assert.deepEqual([after.units.api.review.review_execution, after.units.api.review.terminal], ['urx-2', true], 'the FAIL is recorded');
-  assert.deepEqual(after.unit_ceiling, { limit: 4, used: 4 }, 'the re-review was spent; no repair opened');
-  assert.equal(after.repairs.length, 1);
-  refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-3')), 'retry_unauthorized');
-  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-3', predecessor: 'urx-2', authorized_by: 'owner' });
-  refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-3')), 'parent_ceiling');
+  assert.equal(after.judgments.some(j => j.code === 'parent_ceiling'), false);
+  assert.deepEqual([after.units.api.review.review_execution, after.units.api.review.awaiting], ['urx-2', 'repair'], 'the FAIL opened its repair');
+  assert.deepEqual(after.unit_ceiling, { limit: 4, used: 5, reserved: 2 }, 'the re-review and the repair are recorded past the limit (telemetry)');
+  assert.equal(after.repairs.length, 2);
+  refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-3')), 'unit_review_open');
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'unit_reviews_missing');
   refused(fx.gate('ship-ready', {}), 'unit_reviews_missing');
   assert.equal(fx.runs('fix').length, 1);
 });
 
-test('ceiling: an opened repair holds its whole cycle; a second unit\'s FAIL is recorded terminal and cannot strand it; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, (t) => {
+test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL past the allowance opens its own repair (D11) and strands neither; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, unitRecheckCeiling: 3, testCommands: { ok: PASS } },
-    nodes: [node('a', { unit: 'u1' }), node('b', { unit: 'u2' })],
-    behaviour: { a: { write: { 'src/a.txt': 'a' } }, b: { write: { 'src/b.txt': 'b' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+    nodes: [node('a', { unit: 'u1' }), node('b', { unit: 'u2' }), node('c', { unit: 'u3' })],
+    behaviour: { a: { write: { 'src/a.txt': 'a' } }, b: { write: { 'src/b.txt': 'b' } }, c: { write: { 'src/c.txt': 'c' } },
+      fix: { write: { 'src/a.txt': 'fixed' } }, fixb: { write: { 'src/b.txt': 'b fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('unit-review', unitReview(fx, 'u1', 'urx-1', { fail: 'src/a.txt' })), 'the first repair takes 1 and holds 2 of 3');
   assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 1, reserved: 2 });
-  const second = fx.gate('unit-review', unitReview(fx, 'u2', 'urx-2', { fail: 'src/b.txt' }));
-  assert.equal(second.status, 2, second.stdout);
-  assert.deepEqual([second.out.code, second.out.record.repair_opened, second.out.record.ceiling_refused], ['unit_review_terminal', false, true]);
-  assert.deepEqual(second.out.record.write_set, ['src/b.txt']);
+  const second = fx.gate('unit-review', { ...unitReview(fx, 'u2', 'urx-2', { fail: 'src/b.txt' }), repair_prompt_file: fx.prompt('fixb') });
+  ok(second);
+  assert.deepEqual([second.out.code, second.out.record.repair_opened, second.out.record.write_set], ['unit_review_accepted', true, ['src/b.txt']]);
+  assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 2, reserved: 4 }, 'recorded and held past the limit (telemetry)');
+  // A FAIL with nothing to fix opens no repair (not a count): the carrier must not authorize it.
+  const third = fx.gate('unit-review', unitReview(fx, 'u3', 'urx-3', { fail: 'src/c.txt', input: { reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'defer' }] } } }));
+  assert.equal(third.status, 2, third.stdout);
+  assert.deepEqual([third.out.code, third.out.record.repair_opened], ['unit_review_terminal', false]);
   const approval = { ticket: 'T-1', run_id: 'run-1' };
   assert.equal(verifyReviewExecution(fx.repo, approval, 'urx-1'), 'engine');
-  assert.throws(() => verifyReviewExecution(fx.repo, approval, 'urx-2'), /no accepted FAIL/, 'a terminal FAIL authorizes no repair');
+  assert.equal(verifyReviewExecution(fx.repo, approval, 'urx-2'), 'engine');
+  assert.throws(() => verifyReviewExecution(fx.repo, approval, 'urx-3'), /no accepted FAIL/, 'a FAIL that opened no repair authorizes none');
   const inspect = (rx) => {
     const f = join(fx.root, `carrier-${rx}.json`);
-    writeFileSync(f, J({ phase: 'REPAIR', provider: 'claude', nodeId: `repair-${rx}`, workdir: fx.repo, ownership: { writes: [rx === 'urx-1' ? 'src/a.txt' : 'src/b.txt'] }, timeoutMs: 10000,
+    writeFileSync(f, J({ phase: 'REPAIR', provider: 'claude', nodeId: `repair-${rx}`, workdir: fx.repo, ownership: { writes: [rx === 'urx-1' ? 'src/a.txt' : 'src/c.txt'] }, timeoutMs: 10000,
       promptFile: fx.prompt('fix'), reviewExecution: rx, approval: { ticket: 'T-1', runId: 'run-1', approvedPlanDigest: fx.readState().plan_digest } }));
     return spawnSync(process.execPath, [CARRIER_CLI, 'inspect', f], { encoding: 'utf8', env: fx.env });
   };
   assert.equal(inspect('urx-1').status, 0, inspect('urx-1').stderr);
-  const bad = inspect('urx-2');
+  const bad = inspect('urx-3');
   assert.notEqual(bad.status, 0);
   assert.match(bad.stderr, /no accepted FAIL/);
   const d = fx.cli('drive');
-  assert.equal(fx.runs('fix').length, 1, 'the accepted repair still runs (no durable judgment blocks it)');
+  assert.deepEqual([fx.runs('fix').length, fx.runs('fixb').length], [1, 1], 'both accepted repairs run');
   assert.equal(d.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(d.out.judgments));
-  assert.deepEqual(d.out.unit_ceiling, { limit: 3, used: 2, reserved: 1 }, 'its re-check came out of its hold');
+  assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 4, reserved: 2 }, 'each re-check came out of its own hold');
   ok(fx.gate('unit-review', unitConfirm(fx, 'u1', 'urx-1')), 'its confirmation is never stranded');
-  assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 3 });
+  ok(fx.gate('unit-review', unitConfirm(fx, 'u2', 'urx-2')), 'nor is the second unit\'s');
+  assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 6 });
   refused(fx.gate('ship-ready', {}), 'unit_reviews_missing');
 });
 

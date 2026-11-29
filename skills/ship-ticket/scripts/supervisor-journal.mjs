@@ -14,8 +14,9 @@
  *              pid commit), so nothing ran and it may be acted again under the SAME id.
  *   acted      the effect happened (the release byte was sent, the gate ran).
  *   recorded   its outcome is recorded (`result`); terminal.
- *   ambiguous  the effect may or may not have happened. NEVER replayed: re-probed a bounded number of times (MAX_PROBES), then
- *              the ticket alone is Blocked naming the op.
+ *   ambiguous  the effect may or may not have happened. NEVER replayed: re-probed read-only, the probes counted (D11:
+ *              telemetry). Only an op no probe can resolve (a succession call; a launch with no envelope whose group is
+ *              gone) Blocks its ticket alone, naming the op, once MAX_PROBES probes were inconclusive.
  * Allowed moves: intent -> acted | ambiguous | recorded; acted -> recorded | ambiguous; ambiguous -> recorded. Nothing ever
  * returns to intent or acted from ambiguous, and nothing leaves recorded.
  *
@@ -30,7 +31,7 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 
 export const JOURNAL_SCHEMA = 'ship-ticket-wave-journal-v1';
 export const OP_STATES = Object.freeze(['intent', 'acted', 'recorded', 'ambiguous']);
-/** Inconclusive probes of an ambiguous op before its ticket is Blocked. */
+/** Inconclusive probes of an ambiguous op that NO probe can resolve (a succession call; a launch with no envelope, its group gone) before its ticket is Blocked. */
 export const MAX_PROBES = 3;
 const MOVES = { intent: ['acted', 'ambiguous', 'recorded'], acted: ['recorded', 'ambiguous'], ambiguous: ['recorded'], recorded: [] };
 const PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -140,13 +141,13 @@ function journalApi(paths, doc, hooks) {
       if (!o) throw coded('op_unknown', id);
       if (!['intent', 'acted'].includes(o.state)) throw coded('op_move_refused', `${id}: ${o.state} cannot be re-armed (an ambiguous op is never replayed)`);
       assertNoAuthority(fields, `op ${id}`);
-      // the finished run's launch identity AND its probe budget: a probe count never carries over into the next run (R3 m2)
+      // the finished run's launch identity AND its probe count: a probe count never carries over into the next run (R3 m2)
       for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out', 'probes', 'last_probe']) delete o[k];
       Object.assign(o, fields, { state: 'intent' });
       await J.commit(point);
       return o;
     },
-    /** One inconclusive probe of ambiguous op `id`: true when the probe budget is now spent (the caller Blocks the ticket). */
+    /** One inconclusive probe of ambiguous op `id`, counted; true once MAX_PROBES were counted (only an unresolvable op's caller Blocks on it). */
     async probe(id, note) {
       const o = doc.ops[id];
       o.probes = (o.probes ?? 0) + 1;

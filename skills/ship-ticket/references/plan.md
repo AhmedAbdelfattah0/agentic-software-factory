@@ -495,7 +495,7 @@ counts are reported as signals, never as triggers. Weigh, and write down:
 - **Expected size and risk.** Rough size, risk labels, and where review effort
   would concentrate.
 - **Overhead vs value.** Each unit adds checks, a unit review (two reviewers when
-  risky) and ceiling spend; split only where that buys smaller, independent
+  risky) and more re-checks; split only where that buys smaller, independent
   reviews.
 
 Then decide:
@@ -509,7 +509,7 @@ Then decide:
   `config.acceptanceIds`, `config.unitRecheckCeiling`, `config.unitReview`);
   they are fixed at approval and never re-decomposed at run time.
 
-When the plan chooses to split, read [units.md](units.md) before writing the DAG: it holds the `config.acceptanceIds` declaration, the `config.unitRecheckCeiling` sizing and the known over-review cost.
+When the plan chooses to split, read [units.md](units.md) before writing the DAG: it holds the `config.acceptanceIds` declaration, the `config.unitRecheckCeiling` expectation (a reported allowance, never a stop) and the known over-review cost.
 
 ### Full-stack: the frontend does not wait for the backend
 

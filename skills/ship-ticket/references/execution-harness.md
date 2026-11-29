@@ -472,7 +472,7 @@ inside `git update-ref`, `retained_ref_locked` names the stale `<ref>.lock`: onc
 `succeed` again; the ref is written with `core.fsync=reference`. A spec importing a candidate-changed helper outside the RED node's writes
 is refused (`red_helper_dependency`). Completed node outputs, attempts, the review chain, rounds and stage obligations are
 kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
-unit re-review that spend no `unitRecheckCeiling` slot and count no invalidation storm.
+unit re-review that are not counted against the `unitRecheckCeiling` allowance nor as invalidations.
 
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
@@ -891,8 +891,9 @@ unwritable log only degrades telemetry. A repair goes through the RED barrier (i
 inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
-(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress or a backstop of 6 corrective rounds per ticket stop it. Token usage
+(instructions, not engine checks): progress is judged per problem (a new failure never cancels an earlier one still
+unresolved), and two consecutive rounds without progress stop it; the round total is counted and reported, never a
+stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
 `prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
@@ -919,20 +920,33 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
 | `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `parent_ceiling`, `unit_check_failed`, `unit_invalidation_storm` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is re-tried the same way, at most one launch per tick, its count reported (`nothing_ran`, `failures`) and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
-**`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
+**`mark`** accepts only `failed->pending` (counted in the node's `retries`: telemetry, never refused by a count, D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
 evidence, change ownership, enable API billing or reset a counter; any other
 transition or extra key is `mark_refused`. `failed->pending` clears the node's judgments
 and every **spent** judgment: a `quiescence_unknown` whose every attempt has since been retired
 (its group proven gone), such as a RED or proof runner's. `resume` clears
 spent judgments the same way and records them on its RESUME event, so a spent runner judgment on
-a run with no failed node is not a dead end. The retry cap is unchanged.
+a run with no failed node is not a dead end. The engine's own automatic infra retry stays one per node within a command
+(and none once `retries` is non-zero): a provider-failed node then waits, visibly `failed`, for a `mark`.
+
+**Stops and how to continue (D11).** Counters (node `retries`, the unit allowance `status.unit_ceiling`, invalidations,
+nothing-ran and launch-failure counts, probe counts, review and recon rounds) are recorded and reported; none stops work.
+What remains: G1 an ambiguous effect is never replayed (it is re-probed read-only; only a succession call, which no probe
+can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
+from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
+automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
+holds 60 s doubling to 30 min); G5 two failed review rounds lead to the RCA, then a different path or a Block; G6 every
+stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
+agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
+failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
+journal Block is the owner's (a new wave journal).
 
 **Judgment points** (`status.judgments[].code`) stop the engine and go back to
 the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
