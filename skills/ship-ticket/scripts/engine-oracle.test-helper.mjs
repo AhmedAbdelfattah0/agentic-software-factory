@@ -27,7 +27,7 @@ const END = '<!-- RUN-STATE:END -->';
 /** Attempt statuses during which dispatched code may still run (the documented live set). */
 const LIVE = ['intent', 'launched', 'running', 'unknown'];
 /** Coded refusals a CLI command may print as `run-engine: <code>: ...` with exit 1 (P11). */
-const EXIT1_REFUSALS = ['mark_refused', 'retry_cap', 'unit_clear_refused', 'unit_clear_unauthorized', 'approval_mismatch', 'dag_mismatch',
+const EXIT1_REFUSALS = ['mark_refused', 'ownership_unavailable', 'unit_clear_refused', 'unit_clear_unauthorized', 'approval_mismatch', 'dag_mismatch',
   'run_mismatch', 'run_state_malformed', 'lock_held', 'lock_foreign_host', 'lock_malformed'];
 const AUTHORITY = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR'];
 const hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -130,7 +130,7 @@ export class Oracle {
       finalAccepted: null, // { step, files }
     };
     /** Disclosed limits and milestones reached, across all explored branches (never restored with `mem`). */
-    this.observed = { parent_ceiling_while_held: 0, unit_review_terminal: 0, retry_cap: 0, ship_ready: 0, confirmations: 0, repairs_bound: 0 };
+    this.observed = { unit_review_terminal: 0, retries_past_one: 0, ship_ready: 0, confirmations: 0, repairs_bound: 0 };
   }
 
   /** Owner RUN-STATE append between commands (recorded as owner authority, P2). */
@@ -240,7 +240,9 @@ export class Oracle {
           const liveNow = S.attempts.some(a => LIVE.includes(a.status));
           // A stale or pending unit is the next drive's check (Wave 2a minor: each unit is checked at most once per command).
           const unitsOpen = Object.values(res.out.units ?? {}).some(p => p.state !== 'verified');
-          if (!liveNow && !(res.out.unit_reviews_pending?.length || res.out.red_pending?.length || unitsOpen)) bad('P11', `drive waiting on nothing: ${J({ nodes: res.out.nodes, units: Object.fromEntries(Object.entries(res.out.units ?? {}).map(([u, p]) => [u, p.state])) })}`);
+          // D11: an attempt that changed nothing is requeued for the next drive (INFRA_RETRY in this command), never failed
+          const requeued = (S.events ?? []).some(e => e.type === 'INFRA_RETRY' && e.seq > (P?.seq ?? 0));
+          if (!liveNow && !requeued && !(res.out.unit_reviews_pending?.length || res.out.red_pending?.length || unitsOpen)) bad('P11', `drive waiting on nothing: ${J({ nodes: res.out.nodes, units: Object.fromEntries(Object.entries(res.out.units ?? {}).map(([u, p]) => [u, p.state])) })}`);
         }
         // A failed final-review repair is terminal for its execution: `done` would be a false completion (PR #38 4505924571).
         if (cmd === 'drive' && res.out?.outcome === 'done' && S.repairs.some(r => r.state === 'failed' && r.kind !== 'unit-review')) {
@@ -249,7 +251,6 @@ export class Oracle {
       } else if (res.status === 1) {
         const m = /^run-engine: ([a-z_]+): /.exec(res.stderr);
         if (!m || !EXIT1_REFUSALS.includes(m[1])) bad('P11', `exit 1 is not a coded refusal: ${res.stderr.slice(0, 300)}`);
-        if (m?.[1] === 'retry_cap') this.observed.retry_cap += 1;
       } else bad('P11', `unexpected exit ${res.status}: ${res.stderr.slice(0, 300)}`);
     }
     if (st.status !== 0) bad('P11', `status failed: ${st.stderr.slice(0, 300)}`);
@@ -311,12 +312,11 @@ export class Oracle {
       if (!running && !S.judgments.some(j => j.code === 'quiescence_unknown')) bad('P4', `attempt ${a.attempt_id} left ${a.status} after ${cmd}: its group is gone and no quiescence_unknown says why`);
     }
 
-    // ---- P8 ceiling conservation ------------------------------------------------------------
+    // ---- P8 allowance bookkeeping (D11: the allowance is telemetry; `used` may pass the limit, the records must agree)
     const limit = S.config.unitRecheckCeiling ?? 4;
     if (limit !== this.limit) bad('P8', `limit ${limit}, configured ${this.limit}`);
     const used = S.unit_ceiling?.used ?? 0, holds = S.unit_ceiling?.holds ?? [];
-    const held = holds.reduce((t, h) => t + h.slots.length, 0);
-    if (S.unit_checks && used + held > limit) bad('P8', `used ${used} + held ${held} > limit ${limit}`);
+    if (S.judgments.some(j => j.code === 'parent_ceiling' || j.code === 'unit_invalidation_storm')) bad('P8', 'D11: a count judgment was raised');
     const ev = S.events ?? [];
     const spends = ev.filter(e => e.type === 'UNIT_RECHECK' || e.type === 'UNIT_REVIEW_CYCLE');
     if (spends.length !== used) bad('P8', `used ${used} but ${spends.length} spend event(s)`);
@@ -361,7 +361,7 @@ export class Oracle {
     for (const e of newSpends) {
       if (e.type === 'UNIT_RECHECK' && cmd !== 'drive') bad('P8', `recheck spent by ${cmd}`);
       if (e.type === 'UNIT_REVIEW_CYCLE' && gateKind !== 'unit-review') bad('P8', `review cycle spent by ${cmd}`);
-      // A confirmation spends its cycle's held slot (Opus N3).
+      // A confirmation spends its cycle's held slot (Opus N3): a cycle whose hold was released has ended.
       if (e.type === 'UNIT_REVIEW_CYCLE' && e.kind === 'unit_confirmation' && e.reserved !== true) bad('P8', `unit_confirmation of ${e.unit} (seq ${e.seq}) spent without a held slot`);
     }
     if (gateKind === 'unit-review' && res.out?.record) {
@@ -370,20 +370,15 @@ export class Oracle {
       for (const k of want) if (kinds.filter(x => x === k).length !== 1) bad('P8', `${res.out.record.kind} recorded with ${J(kinds)} spends`);
       if (kinds.filter(x => x === 'unit_rereview').length > 1) bad('P8', `two re-review spends in one gate`);
     }
-    if (S.judgments.some(j => j.code === 'parent_ceiling') && holds.some(h => !S.judgments.some(j => j.code === 'parent_ceiling' && j.node === h.unit))) this.observed.parent_ceiling_while_held += 1;
 
-    // ---- P9 bounded allowances ----------------------------------------------------------------
+    // ---- P9 the two-round rule (D11: node retries are telemetry; one repair and one confirmation per execution stay) ----
     if (used < M.used) bad('P9', `used fell from ${M.used} to ${used}`);
     M.used = used;
-    for (const [id, n] of Object.entries(S.nodes)) if ((n.retries ?? 0) > 1) bad('P9', `node ${id} has ${n.retries} retries`);
+    if (Object.values(S.nodes).some(n => (n.retries ?? 0) > 1)) this.observed.retries_past_one += 1;
     for (const [k, rounds] of Object.entries(S.rounds ?? {})) if (rounds && typeof rounds === 'object') for (const [rx, n] of Object.entries(rounds)) if (n > 1) bad('P9', `${k}[${rx}] = ${n}`);
     for (const [who, chain] of chains) {
       const conf = chain.filter(r => r.kind === 'confirmation').map(r => r.review_execution);
       if (new Set(conf).size !== conf.length) bad('P9', `${who}: two confirmations of one execution`);
-    }
-    if (cmd === 'mark' && ok && action.transition === 'failed->pending') {
-      M.marks[action.node] = (M.marks[action.node] ?? 0) + 1;
-      if (M.marks[action.node] > 1) bad('P9', `mark failed->pending of ${action.node} accepted ${M.marks[action.node]} times`);
     }
 
     // ---- P5 fresh evidence ------------------------------------------------------------------

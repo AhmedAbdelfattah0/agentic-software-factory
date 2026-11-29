@@ -249,6 +249,10 @@ function confirmation(E, input, u, rv, v, bind) {
       + `${rv.awaiting ? `, awaiting ${rv.awaiting}` : ''}${rv.terminal ? ', terminal' : ''})`]);
   }
   if (!v.ok) return { judgment_point: false, ...v };
+  // The cycle's held confirmation is the evidence that its repair cycle is still open: a hold released because the cycle went
+  // stale (or was cancelled) ends that cycle even when the bytes are later restored. This is cycle state, not a count (D11).
+  if (!ceilingHolds(S).some(h => h.review_execution === rx && h.slots.includes('confirmation')))
+    return no('unit_review_open', [`unit ${u} review ${rx}: its repair cycle ended (its evidence went stale or it was cancelled); a fresh unit review is needed`]);
   spendCeiling(S, u, 'unit_confirmation', { cause: 'repair', review_execution: rx }, { slot: 'confirmation' }); // D11: telemetry
   const record = { ...v.record, ...bind, seq: S.seq };
   R.chain.push(record);

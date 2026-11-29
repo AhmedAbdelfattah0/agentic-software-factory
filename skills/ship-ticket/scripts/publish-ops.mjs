@@ -65,6 +65,8 @@ import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { opId, retryDue, backoffMs } from './supervisor-journal.mjs';
+/** The pacing clock (the supervisor's deps.now; the wall clock when a caller passes none). */
+const nowOf = (ctx) => (ctx?.deps?.now ?? Date.now)();
 import { opResult } from './engine-attempts.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
@@ -326,7 +328,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
   const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
   const step = async (op, g, prior, spec, body) => {
-    const paced = launchPaced(prior, ctx.deps.now());
+    const paced = launchPaced(prior, nowOf(ctx));
     if (paced) return { ...paced, ...telemetry(prior) };
     return { publishing: await go(op, g, spec, body), ...telemetry(prior) };
   };
@@ -399,10 +401,10 @@ export async function settlePublish(J, ctx, o, sup) {
   if (o.state === 'intent' && !o.pid) {
     if (isWaiting(o)) return o;
     // a probe op that never ran is one inconclusive probe of its ambiguous parent (bounded by the reconciliation contract)
-    return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released', null, deps.now());
+    return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released', null, nowOf(ctx));
   }
   // D11: a read-only identity re-probe, paced, never a count Block
-  const bounded = async (_code, note) => (retryDue(o.last_probe_at, o.probes ?? 0, deps.now()) ? probeOnce(J, o, note, deps.now()) : o);
+  const bounded = async (_code, note) => (retryDue(o.last_probe_at, o.probes ?? 0, nowOf(ctx)) ? probeOnce(J, o, note, nowOf(ctx)) : o);
   const { env } = (deps.opResult ?? opResult)(o); // D10 (RCA-D10-ROUND2): the one owner of a launch op's result
   if (env) {
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
@@ -433,7 +435,7 @@ export async function settlePublish(J, ctx, o, sup) {
     return J.rearm(o.op_id, { failures: 0, wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
       since: prev?.since ?? now, last_at: now, delta, keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
   }
-  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null, deps.now());
+  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null, nowOf(ctx));
   return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
 }
 
@@ -448,7 +450,7 @@ async function reprobe(J, ctx, o, sup) {
   const gen = `${o.gen}.p${(o.probes ?? 0) + 1}`;
   const p = J.op(opId(ctx.repo(t), t.key, `${o.op}.probe`, gen));
   if (!p) {
-    if (!retryDue(o.last_probe_at, o.probes ?? 0, ctx.deps.now())) return o;
+    if (!retryDue(o.last_probe_at, o.probes ?? 0, nowOf(ctx))) return o;
     await sup.launch(J, ctx, t, { op: `${o.op}.probe`, gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'probe', spec: o.publish_spec, probe_of: o.op_id } });
     return J.op(o.op_id);
   }
@@ -459,7 +461,7 @@ async function reprobe(J, ctx, o, sup) {
     blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id, probe_op: p.op_id, probe_code: r.code ?? null });
     return J.update(o.op_id, { probes: (o.probes ?? 0) + 1, last_probe: `${p.op_id}: refused ${r.code}` }, 'after-probe-record');
   }
-  return probeOnce(J, o, `probe ${p.op_id}: ${r.outcome}`, ctx.deps.now());
+  return probeOnce(J, o, `probe ${p.op_id}: ${r.outcome}`, nowOf(ctx));
 }
 
 /** The intent fields and files of a publication launch op (called by the supervisor's launch at intent). */

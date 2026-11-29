@@ -123,6 +123,8 @@ import { isEntrypoint } from './harness.mjs';
 import { readSnapshot } from './ci-snapshot.mjs';
 import { classifySnapshot } from './ci-classify.mjs';
 import { opId, retryDue } from './supervisor-journal.mjs';
+/** The pacing clock (the supervisor's deps.now; the wall clock when a caller passes none). */
+const nowOf = (ctx) => (ctx?.deps?.now ?? Date.now)();
 import { groupIdentity } from './engine-quiesce.mjs';
 import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -888,7 +890,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // an older journal's retries_exhausted record
   const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
   if (isWaiting(cur)) {
-    const paced = launchPaced(cur, ctx.deps.now()); // D11: consecutive launch failures pace the next run; they never Block
+    const paced = launchPaced(cur, nowOf(ctx)); // D11: consecutive launch failures pace the next run; they never Block
     if (paced) return { ...paced, ...telemetry };
     // the existing no-progress rule, for a journal-local cause only: the same cause on the last two runs with the engine seq and
     // the merged set unchanged -> PARKED no_progress (no child, no write) until either moves. Provider causes are never parked.
@@ -948,7 +950,7 @@ async function settleMergeOp(J, ctx, o) {
   if (o.state === 'intent' && !o.pid) {
     if (o.op !== MERGE_OP) return ctx.act(J, ctx, o); // a read-only child never released: nothing ran, act now
     // a merge op: a waiting one is re-run by mergeStep (fresh owner_publish, fresh input); a never-released one is a launch failure
-    return isWaiting(o) ? o : publishLaunchFailed(J, o, 'never_released', null, deps.now());
+    return isWaiting(o) ? o : publishLaunchFailed(J, o, 'never_released', null, nowOf(ctx));
   }
   if (o.state === 'ambiguous' && o.result_why === 'unconfirmed') return probeStep(J, ctx, o);
   const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
@@ -957,7 +959,7 @@ async function settleMergeOp(J, ctx, o) {
   const { env } = (deps.opResult ?? opResult)(o);
   if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone
     // D11: a read-only identity re-probe, paced, never a count Block
-    if (retryDue(o.last_probe_at, o.probes ?? 0, deps.now())) await J.probe(o.op_id, `group identity ${id}, no envelope`, deps.now());
+    if (retryDue(o.last_probe_at, o.probes ?? 0, nowOf(ctx))) await J.probe(o.op_id, `group identity ${id}, no envelope`, nowOf(ctx));
     return J.op(o.op_id);
   }
   const res = readJson(o.files.out);
@@ -978,7 +980,7 @@ async function settleMergeOp(J, ctx, o) {
     // (consecutive count); a hold is a WAIT: the same op is re-armed, one record per wait (D11), never counted
     const held = res?.schema === RESULT_SCHEMA && res.acted === false && res.outcome === 'held' ? res : null;
     const fail = !res || res.schema !== RESULT_SCHEMA ? 'no_result' : held && held.failures.find((f) => LAUNCH_FAILURES.has(f?.code))?.code;
-    if (fail) return publishLaunchFailed(J, o, fail, held ? (held.failures[0]?.detail ?? null) : null, deps.now());
+    if (fail) return publishLaunchFailed(J, o, fail, held ? (held.failures[0]?.detail ?? null) : null, nowOf(ctx));
     if (held) {
       const t = ctx.ticket(o.ticket);
       const prev = o.wait ?? null, now = new Date().toISOString();
@@ -1008,8 +1010,8 @@ async function probeStep(J, ctx, o) {
   if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
   if (!t) return o;
   // D11: the merge is never replayed; probing (read-only) continues, paced, while GitHub can still answer
-  if (!retryDue(probes.length ? o.last_probe_at : undefined, probes.length, ctx.deps.now())) return o;
-  o = await J.update(o.op_id, { last_probe_at: ctx.deps.now() });
+  if (!retryDue(probes.length ? o.last_probe_at : undefined, probes.length, nowOf(ctx))) return o;
+  o = await J.update(o.op_id, { last_probe_at: nowOf(ctx) });
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });

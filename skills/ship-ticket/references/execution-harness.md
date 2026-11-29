@@ -891,8 +891,9 @@ unwritable log only degrades telemetry. A repair goes through the RED barrier (i
 inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
-(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress or a backstop of 6 corrective rounds per ticket stop it. Token usage
+(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress
+(a defect that still fails is never progress), and two consecutive rounds without progress stop it; the round
+count itself stops nothing (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
 `prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
@@ -913,26 +914,54 @@ not list goes to the OWNER (fail closed).
 
 | Judgment code | Goes to | Why |
 |---|---|---|
-| `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
+| `crash_with_writes`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
+| `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable` | nobody (D11) | a cause of the host, not of the work: the next `drive`, `resume`, `mark` or the supervisor's sweep (`reconcile --deadlines true`) decides it again from the attempt's OWN records (its pre-attempt snapshot, its envelope) once the group is proven gone or git answers, so an out-of-ownership write is still `ownership_violation`; `mark` refuses to requeue a node whose ownership is still unknown |
 | `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
 | `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit` | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the candidate moved because of post-freeze drift or a moved base, or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
 | `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `parent_ceiling`, `unit_check_failed`, `unit_invalidation_storm` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)). `parent_ceiling` and `unit_invalidation_storm` are no longer raised (D11: the unit allowance and the invalidation count are telemetry); an older run's persisted one is cleared on the next drive |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced, and flags `long_hold` after 24 h. The same holds for every other wait (D11, below). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
-**`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
+**`mark`** accepts only `failed->pending` (counts as a retry in `retries`, telemetry, never capped: D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
 evidence, change ownership, enable API billing or reset a counter; any other
 transition or extra key is `mark_refused`. `failed->pending` clears the node's judgments
 and every **spent** judgment: a `quiescence_unknown` whose every attempt has since been retired
 (its group proven gone), such as a RED or proof runner's. `resume` clears
 spent judgments the same way and records them on its RESUME event, so a spent runner judgment on
-a run with no failed node is not a dead end. The retry cap is unchanged.
+a run with no failed node is not a dead end. Before it requeues, `mark` decides an attempt whose ownership git could not
+compute from that attempt's own snapshot, and refuses `ownership_unavailable` while it still cannot.
+
+**No counter-driven terminal exits (owner D11).** A terminal state is entered only with concrete evidence: a work
+failure (an attempt that wrote and failed, a failing check, a FAIL review), an ownership or assurance violation, a
+coded refusal, or the RCA's own record. A cause that is the launcher's, the provider's, the host's, a lock's or git's
+never is, and nothing counts it:
+- **Engine (`engine-attempts.mjs` `requeue`, the one owner).** An attempt that changed nothing (a provider error, no
+  output, a launcher that never started, a crash with no writes) returns its item to `pending` with an `INFRA_RETRY`
+  event; `retries` is telemetry. The item is not dispatched again in the same command, so a persistent cause costs one
+  attempt per drive. A failed attempt that wrote outside its write set is `ownership_violation` whatever its exit. A
+  unit check whose runner never started records no evidence and fails nothing.
+- **Supervisor (`paced`, the one pace).** Every recorded result says whether it was a wait (`wait: true`: a hold, nothing
+  ran, an agent's provider failure, a lost launcher, a drive that only re-queued infrastructure failures). The next
+  effect of that ticket runs at once after the first wait, then after `backoffMs(k)` (60 s doubling to 30 min) for the
+  k-th consecutive one, for every kind together (engine ops, review legs, the RCA, the succession call). Every Block is
+  decided before any launch, so a pace never delays a Block and nothing launches in the step that Blocks. A coded engine
+  refusal that is not a lock is `engine_refused`, with its code. A file-system error while settling is retried next tick.
+- **Ambiguous ops.** Never replayed (a safety rule). Re-probed read-only, paced, for as long as a probe can obtain
+  evidence; no probe count Blocks. A probe the provider REFUSES Blocks with its code; an interrupted succession call is
+  settled by the engine's own generation record.
+- **Publication and merge.** A genuine launch failure re-runs the SAME op, paced over its consecutive `failures`
+  (telemetry); `retries_exhausted` is no longer written.
+- **Kept, unchanged:** the two-failed-review-rounds rule (two FAILs on one candidate line, `failedRounds`, then the
+  mandatory RCA and a different evidence-backed path, never a third repair round of that line; a succession the RCA
+  records opens a new line, whose review the generation authorizes), one repair and one confirmation per review
+  execution, the second-opinion route order (one attempt per approved route; none usable is `second_opinion_unavailable`),
+  and every quality, security, evidence and ownership gate.
 
 **Judgment points** (`status.judgments[].code`) stop the engine and go back to
 the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,

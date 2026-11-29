@@ -46,8 +46,7 @@ test('exploration: two units + a unit-less integration node, ceilings 0-4: no pr
   assert.ok(total('repairs_bound') > 0, 'a repaired unit was bound to its confirmation candidate');
   assert.ok(total('unit_review_terminal') > 0, 'a unit review ended terminal');
   assert.ok(total('ship_ready') > 0, 'SHIP_READY was reached');
-  assert.ok(total('retry_cap') > 0, 'the integration node exhausted its one retry');
-  assert.ok(total('parent_ceiling_while_held') > 0, 'an unrelated unit re-check hit the ceiling while slots were held (known limit D1)');
+  assert.ok(total('retries_past_one') > 0, 'D11: a node was retried past the former one-retry cap');
 });
 
 // ------------------------------------------------------------------ gap A: the integration node across two units
@@ -59,7 +58,7 @@ async function steps(d, actions) {
   return out;
 }
 
-test('gap A: an integration node spanning two units fails, gets its one retry, fails again; units and their reviews are untouched, ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
+test('gap A: an integration node spanning two units fails, is marked, and its unchanged retry is requeued (D11); units and their reviews are untouched, ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 4 });
   const [first] = await steps(d, [{ kind: 'drive' }]);
   assert.equal(first.status, 2, first.stdout);
@@ -68,11 +67,9 @@ test('gap A: an integration node spanning two units fails, gets its one retry, f
   await steps(d, [{ kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }]);
   const [mark1, again] = await steps(d, [{ kind: 'mark', node: 'i' }, { kind: 'drive' }]);
   assert.equal(mark1.status, 0, mark1.stderr);
-  assert.deepEqual([again.out.nodes.i.state, again.out.nodes.i.attempts, again.out.nodes.i.retries], ['failed', 2, 1]);
-  const [mark2] = await steps(d, [{ kind: 'mark', node: 'i' }]);
-  assert.equal(mark2.status, 1);
-  assert.match(mark2.stderr, /retry_cap/);
-  assert.equal(d.oracle.facts().runs.i, 2, 'two runs: the first and its one retry');
+  // D11: the second attempt rewrote the same bytes (it changed nothing) and failed: requeued for the next drive, not failed
+  assert.deepEqual([again.out.nodes.i.state, again.out.nodes.i.attempts, again.out.nodes.i.retries], ['pending', 2, 2]);
+  assert.equal(d.oracle.facts().runs.i, 2, 'one attempt per drive');
   const st = d.lastStatus;
   assert.deepEqual(['uA', 'uB'].map(u => [st.units[u].state, st.units[u].review.state]), [['verified', 'pass'], ['verified', 'pass']],
     'a failed unit-less integration node never stales the units it depends on');
@@ -83,14 +80,15 @@ test('gap A: an integration node spanning two units fails, gets its one retry, f
   assert.ok(ship.out.reasons.includes('nodes_unfinished'), J(ship.out.reasons));
 });
 
-test('gap A: an integration node failing without writes spends its retry on the automatic infra retry; a mark is then refused', { skip: WIN_SKIP }, async (t) => {
+test('gap A (D11): an integration node failing without writes is requeued, one attempt per drive, never failed; there is nothing to mark', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('infra'), { unitRecheckCeiling: 2 });
-  const [first] = await steps(d, [{ kind: 'drive' }]);
-  assert.deepEqual([first.out.nodes.i.state, first.out.nodes.i.attempts, first.out.nodes.i.retries], ['failed', 2, 1]);
+  const [first, second] = await steps(d, [{ kind: 'drive' }, { kind: 'drive' }]);
+  assert.deepEqual([first.out.nodes.i.state, first.out.nodes.i.attempts, first.out.nodes.i.retries], ['pending', 1, 1]);
+  assert.deepEqual([second.out.nodes.i.state, second.out.nodes.i.attempts, second.out.nodes.i.retries], ['pending', 2, 2]);
   assert.ok(d.raw().events.some(e => e.type === 'INFRA_RETRY' && e.node === 'i'));
   const [mark] = await steps(d, [{ kind: 'mark', node: 'i' }]);
   assert.equal(mark.status, 1);
-  assert.match(mark.stderr, /retry_cap/);
+  assert.match(mark.stderr, /mark_refused/, 'a pending node is not failed');
   assert.equal(d.oracle.facts().runs.i, 2);
 });
 
@@ -111,16 +109,16 @@ test('gap A: the integration node\'s attempt of unknown quiescence WITHOUT a val
   assert.equal(resumed.out.judgments.some(j => j.code === 'quiescence_unknown'), false, 'the spent judgment is cleared');
   assert.deepEqual(['uA', 'uB'].map(u => resumed.out.units[u].review.state), ['pass', 'pass']);
   const [mark] = await steps(d, [{ kind: 'mark', node: 'i' }]);
-  assert.match(mark.stderr, /retry_cap/, 'the unknown run was its one retry');
+  assert.equal(mark.status, 0, `D11: no retry cap: ${mark.stderr}`);
 });
 
 // ------------------------------------------------------------------ property rows (also the mutation check's targets)
 
 test('P2: a RETRY that dispatched code appended is never authority; the owner\'s own RETRY is', { skip: WIN_SKIP }, async (t) => {
-  // Ceiling 2: uA's FAIL is recorded terminal (no room for a repair cycle). The integration node,
-  // re-run after a mark, appends a RETRY for uA while it runs.
+  // uA's FAIL opens its repair; its failed confirmation is terminal (D11: no allowance makes a FAIL terminal any more). The
+  // integration node, re-run after a mark, appends a RETRY for uA while it runs.
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 2 });
-  const [, fail] = await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }]);
+  const [, , , fail] = await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' }, { kind: 'uconfFail', unit: 'uA' }]);
   assert.equal(fail.out.code, 'unit_review_terminal', fail.stdout);
   d.mem.forged.uA = 'forged-uA';
   d.setBehaviour('i', { write: { 'src/i.txt': 'i2' }, appendLate: { run_id: 'run-1', event: 'RETRY', review_execution: 'forged-uA',
@@ -156,14 +154,13 @@ test('P5: a unit review, the final review and ship-ready are refused on evidence
   assert.ok(['post_freeze_drift', 'units_unverified'].includes(ship.out.code), ship.stdout); // node a's input drifted too: the drift refusal comes first
 });
 
-test('P8/P9: with ceiling 0 a re-check is refused as a durable parent_ceiling; nothing is spent and resume does not reset it', { skip: WIN_SKIP }, async (t) => {
+test('P8/P9 (D11): with ceiling 0 a re-check still runs and is recorded past the limit; no parent_ceiling', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 0 });
   await steps(d, [{ kind: 'drive' }, { kind: 'edit', path: 'docs/in.txt' }]);
   const [r] = await steps(d, [{ kind: 'drive' }]);
-  assert.ok(r.out.judgments.some(j => j.code === 'parent_ceiling' && j.node === 'uA'), J(r.out.judgments));
-  assert.deepEqual(r.out.unit_ceiling, { limit: 0, used: 0 });
-  const [again] = await steps(d, [{ kind: 'resume' }]);
-  assert.ok(again.out.judgments.some(j => j.code === 'parent_ceiling'), 'resume never clears it');
+  assert.equal(r.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(r.out.judgments));
+  assert.equal(r.out.unit_ceiling.limit, 0);
+  assert.ok(r.out.unit_ceiling.used >= 1, J(r.out.unit_ceiling));
 });
 
 test('P1: a narrative edit stops dispatch and gates until it is restored', { skip: WIN_SKIP }, async (t) => {
@@ -205,7 +202,7 @@ test('P8 (Codex trace): a cycle whose hold was released while stale, then restor
   // reconciles (here a refused `gate ship-ready`, which spends nothing) releases the hold. Reverting
   // the input makes uA verified on the same evidence again, awaiting its confirmation, with no hold.
   // An unrelated uB re-check takes the freed slot (used 3). uA's confirmation then reaches
-  // spendCeiling() with no hold at used 3: the room guard must refuse it (parent_ceiling).
+  // a confirmation whose cycle hold was released: refused because the cycle ended (cycle state, not the count; D11).
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 3 });
   await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' }]);
   assert.deepEqual([d.raw().unit_ceiling.used, d.raw().unit_ceiling.holds.map(h => h.slots)], [2, [['confirmation']]]);
@@ -215,9 +212,9 @@ test('P8 (Codex trace): a cycle whose hold was released while stale, then restor
   assert.equal(d.lastStatus.units.uA.review.awaiting, 'confirmation', 'restored: awaiting its confirmation again, with no hold');
   await steps(d, [{ kind: 'edit', path: 'docs/in-b.txt' }, { kind: 'drive' }]);
   assert.equal(d.raw().unit_ceiling.used, 3, 'the uB re-check took the freed slot');
-  const [conf] = await steps(d, [{ kind: 'uconf', unit: 'uA' }]); // the oracle's P8 inequality fails this step if it spends
+  const [conf] = await steps(d, [{ kind: 'uconf', unit: 'uA' }]); // the oracle's P6 and P8 checks fail this step if it is accepted
   assert.equal(conf.status, 2, conf.stdout);
-  assert.equal(conf.out.code, 'parent_ceiling');
+  assert.equal(conf.out.code, 'unit_review_open', 'D11: refused because its cycle ended (the hold was released), never by a count');
   assert.equal(d.raw().unit_ceiling.used, 3, 'nothing spent');
 });
 

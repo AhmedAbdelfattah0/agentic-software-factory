@@ -13,22 +13,17 @@ by name (`acceptance_uncovered` otherwise; Final review on unit evidence, below)
 refuses a DAG that sets it without them (`dag_invalid`), since coverage of no ids
 would pass vacuously.
 
-**Set `config.unitRecheckCeiling` for the unit count.** It is one run-wide
-allowance (default 4) shared by every unit re-check, unit re-review, unit repair
-and unit confirmation; the unit count never multiplies it. A unit repair cycle
-needs 3 unheld slots (the repair, its re-check, its confirmation), and a stale
-upstream unit costs each dependent a re-check and a re-review. Size it for the
-cycles you expect (roughly 3 per unit that may need a repair plus 2 per dependent
-of a churning contract) and record that reasoning in the plan. Disclosed limit
-(held slots): while one unit's open repair holds its two slots, another unit's
-re-check can exhaust the rest and raise a durable `parent_ceiling` that halts all
-dispatch, that repair included, until the owner decides. A higher ceiling for a
-multi-unit ticket is the mitigation; it is still a fixed, approved bound.
+**`config.unitRecheckCeiling` is passive telemetry (owner D11).** It is one run-wide
+number (default 4) against which every unit re-check, unit re-review, unit repair
+and unit confirmation is recorded (`UNIT_RECHECK`, `UNIT_REVIEW_CYCLE`,
+`status.unit_ceiling`); nothing is refused, held back or stopped when the count
+passes it, and `parent_ceiling` is no longer raised. A stale upstream unit costs
+each dependent a re-check and a re-review; the count shows that cost.
 
 **Known over-review cost.** A dependent unit binds its upstream unit's evidence,
 not the bytes of the contract they share. When the upstream unit is re-checked,
 every dependent's evidence and unit review go stale and are redone, even if the
-shared contract did not change. It is safe but costs ceiling and reviewer time;
+shared contract did not change. It is safe but costs re-checks and reviewer time;
 AIS-HARNESS-3 Wave 4 measures it before any finer binding is built
 (Engine rules, below).
 
@@ -52,8 +47,8 @@ also not through unit-less nodes.
   surviving or unknowable group is `quiescence_unknown` with nothing recorded; `resume` reconciles
   it like a RED runner). Each unit is checked at most once per engine command, and `--until` does
   not limit which units are checked (its scope includes every member of a unit an in-scope node
-  depends on, since that dependency counts as done only once its whole unit is verified). A runner that cannot start is retried once (`UNIT_CHECK_RETRY`); a failing
-  exit never is. The unit is `verified` only when every check exits 0 and the checks left the
+  depends on, since that dependency counts as done only once its whole unit is verified). A runner that cannot start records no evidence and fails nothing (`UNIT_CHECK_RETRY`; D11: the next engine command runs the check again); a failing
+  exit is a result and is never re-run by itself. The unit is `verified` only when every check exits 0 and the checks left the
   declared `reads` and `writes` of every node (unit-less upstream generators included) and the
   `config.base` commit unchanged; a check that changes any of them fails with that cause, so a
   dependent unit is never verified while a generator stays `done` on inputs its check rewrote.
@@ -66,8 +61,8 @@ also not through unit-less nodes.
   to `done` without re-running, and the checks run again. After the freeze the nodes stay `done`
   and `unit_check_failed` goes to the owner. `gate review` and `gate ship-ready` refuse
   `units_unverified` while any unit is not verified.
-- **Dead ends and the owner clearing path.** A post-freeze `unit_check_failed` and a
-  `unit_invalidation_storm` are cleared only by `run-engine.mjs clear-unit --unit <u>`, which
+- **Dead ends and the owner clearing path.** A post-freeze `unit_check_failed` (and an older run's persisted
+  `unit_invalidation_storm`, which a drive also clears) is cleared only by `run-engine.mjs clear-unit --unit <u>`, which
   requires a trusted RUN-STATE authority event `{"run_id", "event": "UNIT_CLEAR", "unit",
   "predecessor": <the unit's current evidence id, status.units.<u>.evidence.id>, "authorized_by",
   "reason"}`. It follows the RETRY authority model: honoured only when the engine first observed the
@@ -78,28 +73,15 @@ also not through unit-less nodes.
   the freeze a failed unit takes `mark failed->pending`). Refusals exit 1. The clear removes that
   unit's storm judgment, resets only that unit's evidence and invalidation counter (its causes stay)
   and records why: `UNIT_CLEARED` (engine event and RUN-STATE line, with `authorized_by` and
-  `reason`) and `status.units.<u>.clears`. The next drive re-checks the unit, and that re-check
-  spends the parent ceiling: a clear never lifts it.
-- **Parent-wide ceiling.** `config.unitRecheckCeiling` (integer 0..100, needs a unit; default 4,
+  `reason`) and `status.units.<u>.clears`. The next drive re-checks the unit (recorded `UNIT_RECHECK` kind `cleared`).
+- **Re-check count (telemetry).** `config.unitRecheckCeiling` (integer 0..100, needs a unit; default 4,
   applied at use and never written into the bound config, so it is covered by the DAG digest only
-  when set) caps unit re-checks per run across ALL units together: every check round of a unit that
-  already completed one in this run (after a failed result and a `mark`, an invalidation, or a
-  clear) spends one (`UNIT_RECHECK`, with its kind `rerun|invalidation|cleared`); a first check and
-  a `UNIT_CHECK_RETRY` infra retry spend none. Neither the unit count nor the node count scales it,
-  so marking each of k nodes of a unit in turn, or a second unit, gets no fresh allowance. Once it
-  is spent, the next re-check raises the durable judgment `parent_ceiling` instead (no automatic
-  retry; neither `mark`, `resume` nor `clear-unit` clears it: the owner decides, and continuing
-  means a re-`init` under a new owner-approved START). The ceiling is part of the bound DAG, so it
-  can only be raised for that new run (a changed DAG under the old run is `dag_mismatch`). `init`
-  refuses `state_exists` while the old ledger is there, and with engine state the carrier keeps
-  reading it as REPAIR authority, so the owner retires it first: confirm `status` shows nothing live
-  (no `intent|launched|running|unknown` attempt) and no worker of the run is still running, move
-  `<TICKET>.state.json` aside (kept as evidence, e.g. renamed with the old run id, outside
-  `ai-skills/ship-ticket/`), append the new START (and DAG_BOUND) with a new `run_id`, then `init`
-  with that run id. The storm guard is evaluated first.
-  `status.unit_ceiling` shows `{limit, used}`, plus `reserved` while an open unit repair holds slots.
-  With unit reviews, the same allowance is also spent by every unit re-review, unit repair and unit
-  confirmation (below), and held slots count as spent for every other unit's re-check.
+  when set) is recorded, never enforced (D11): every check round of a unit that already completed
+  one in this run (after a failed result and a `mark`, an invalidation, or a clear) is recorded
+  (`UNIT_RECHECK`, with its kind `rerun|invalidation|cleared` and the running count `used`); a first
+  check and a runner that never started record none. `status.unit_ceiling` shows `{limit, used}`,
+  plus `reserved` while an open unit repair records its held re-check and confirmation. With unit
+  reviews, every unit re-review, unit repair and unit confirmation is recorded the same way (below).
 - **Unit review (opt-in; AIS-HARNESS-3 Wave 2b-ii).** `config.unitReview: true` (boolean, needs a
   unit; never defaulted, so the DAG digest covers it only when set) makes each unit need its own
   independent review chain. The engine never dispatches a reviewer: the orchestrator relays it
@@ -114,7 +96,7 @@ also not through unit-less nodes.
   `unit_review_disabled`, `unknown_unit`, `binding_mismatch`, `attempts_live`, `unit_unverified`,
   `stale_base`, `stale_evidence`, `chain_broken` (an execution id of another chain),
   `unit_review_current`, `unit_review_open`, `retry_unauthorized`, `repair_outside_unit`,
-  `repair_prompt_missing`, `reviewers_same_provider`, `parent_ceiling` (not a durable judgment), and
+  `repair_prompt_missing`, `reviewers_same_provider`, and
   every `gateReview` refusal. A unit is risky when a member node carries a risk label or the ticket
   has `config.riskLabels`. Its review and its confirmation then need a second opinion
   (`missing_second_opinion`) from a provider other than the primary's (`reviewers_same_provider`;
@@ -138,13 +120,12 @@ also not through unit-less nodes.
   move instead marks the repair `unbound` (`UNIT_REPAIR_UNBOUND`) and the review stale. This
   bookkeeping is idempotent and runs on every `drive`, `resume`, `status` and gate, so a crash
   between a re-check and its binding is recovered. A failed confirmation, an overflow FAIL, a FAIL
-  with nothing to fix, a failed repair, a FAIL whose cycle the ceiling cannot carry
-  (`ceiling_refused`, recorded with `repair_opened: false`) and any FAIL after the freeze are
+  with nothing to fix, a failed repair and any FAIL after the freeze are
   terminal: only a trusted RUN-STATE `RETRY {review_execution, predecessor: <the unit's
   last execution>, authorized_by}` admits a new original. A re-review, a repair and a confirmation
-  spend the parent-wide ceiling. Opening a repair needs 3 unheld slots: it spends 1 and holds its
-  re-check and confirmation for the unit until the cycle ends or is cancelled
-  (`UNIT_CEILING_RELEASED`). The spends are recorded
+  are recorded against the run-wide count (D11: telemetry; an accepted FAIL with findings always
+  opens its one repair); an opened repair records its re-check and confirmation as held until the
+  cycle ends or is cancelled (`UNIT_CEILING_RELEASED`). The records are
   (`UNIT_REVIEW_CYCLE` with kind `unit_rereview|unit_repair|unit_confirmation` and its trigger:
   stale evidence and its invalidation causes, the owner RETRY, the fixed findings, the repair).
   `gate review` (original and confirmation) and `gate ship-ready` refuse `unit_reviews_missing`
@@ -170,7 +151,7 @@ also not through unit-less nodes.
   unit's evidence id, not the bytes of the contract it shares. When an upstream unit is re-checked
   (after its repair, a rebuild or an input change), every dependent unit's evidence and unit review
   go stale and are re-checked and re-reviewed, even when the shared contract bytes did not change.
-  This is safe (it never reuses stale evidence) but spends the parent-wide ceiling and reviewer
+  This is safe (it never reuses stale evidence) but costs re-checks and reviewer
   time. A finer binding to the shared contract's fingerprints is deferred until Wave 4 measures the
   cost.
 - **Evidence.** The stored check result is bound, as it stands after the checks ran, to the
@@ -184,9 +165,8 @@ also not through unit-less nodes.
   `stale`, together with the units of its dependent closure only (`UNIT_INVALIDATED`, with the
   cause: changed paths, base moved, nodes re-run or a dependency), and the checks run again; a
   fingerprint refresh after a repair is never renewed evidence. Every stale-to-re-check transition is
-  recorded as an invalidation first, also between checks inside one drive. Verified evidence invalidated more
-  than twice in one run raises `unit_invalidation_storm` (durable) instead of another re-run; the
-  owner decides (the decomposition or the contract churns); see the dead ends above.
+  recorded as an invalidation first, also between checks inside one drive. The invalidation count is
+  telemetry (D11): every invalidation is a change of bound bytes, i.e. work, and re-runs the checks.
 - **Projection.** `status.units` and the `eval` report's `units` list per unit `state`
   (`verified|stale|failed|pending`), `nodes`, `deps`, `acceptance`, `checks`, current
   `fingerprints`, `evidence` (`id`, `state`, `candidate_id`, `base_commit`, per-check results),
@@ -211,7 +191,7 @@ Round counters (card): a unit review execution: `rounds.unit_review_repairs[<rev
 
 `rebind` (card) is also refused with units (`rebind_units`: unit evidence is not re-bound).
 
-Judgment points (card): with units also `unit_check_failed`, `unit_invalidation_storm` and `parent_ceiling`, and with unit reviews `unit_review_terminal`. Gate refusals: its `units_unverified` and `unit_reviews_missing` refusals are not judgment points (`drive` runs the checks; the orchestrator relays the unit reviews).
+Judgment points (card): with units also `unit_check_failed`, and with unit reviews `unit_review_terminal` (D11: `unit_invalidation_storm` and `parent_ceiling` are no longer raised). Gate refusals: its `units_unverified` and `unit_reviews_missing` refusals are not judgment points (`drive` runs the checks; the orchestrator relays the unit reviews).
 
 `gate ship-ready` (card), with units:
 
@@ -293,18 +273,14 @@ records it.
   evidence (`kind: "confirmation"`). Each unit review execution gets one repair
   and one confirmation. The following are terminal for the unit
   (`unit_review_terminal`): a failed confirmation, an overflow FAIL, a FAIL with
-  nothing to fix, a failed repair, a FAIL the ceiling cannot carry, and any unit FAIL after the REVIEW freeze
+  nothing to fix, a failed repair, and any unit FAIL after the REVIEW freeze
   (after the freeze, only the final review's repair may change the candidate).
   Only an owner RUN-STATE `RETRY` linked to the unit's last execution continues,
   never an automatic retry.
-- **Ceiling.** A re-review, a repair and a confirmation each spend the run-wide
-  `config.unitRecheckCeiling`, the same allowance the unit re-checks spend.
-  Opening a repair needs three unheld slots: it spends one and holds two (its
-  re-check and its confirmation), which no other unit can take. The holds are
-  released when the cycle ends or is cancelled. A FAIL whose cycle the ceiling
-  cannot carry is still recorded, as terminal with no repair; a PASS re-review
-  the ceiling cannot carry is refused (`parent_ceiling`). Neither raises a
-  durable judgment, so already-accepted repairs still run. The owner decides.
+- **Count (telemetry, D11).** A re-review, a repair and a confirmation are each
+  recorded against the run-wide `config.unitRecheckCeiling`, like the unit
+  re-checks; an opened repair records its re-check and confirmation as held until
+  the cycle ends or is cancelled. Nothing is refused on the count.
 - **Final gate.** `gate review` (the original and the confirmation) and
   `gate ship-ready` refuse `unit_reviews_missing` until every unit has a current
   PASS. A final-review repair that changes a unit makes that unit's review stale:
@@ -326,7 +302,7 @@ A finding whose write set leaves the unit is `repair_outside_unit` at the unit
 gate: leave it to the final review, whose one repair batch may cross units (record
 it in the unit review dispositioned to the final review, not `fix`; see FAIL and
 repair above). Every
-repair still spends the run's ceilings; routing never adds a repair round.
+repair is recorded against the run's counts; routing never adds a repair round.
 
 ## Final review on unit evidence
 

@@ -36,16 +36,7 @@ export const MUTANTS = [
     from: 'const quiet = unreleased ? false : await quiesce(a.pgid, isAlive);', to: 'const quiet = false;' },
   { name: 'retry authorization: an untrusted (dispatched) RETRY authorizes a review', property: 'P2', file: 'engine-authority.mjs',
     from: "return { retry: trustedEvents(S, 'RETRY').find(match) ?? null,", to: "return { retry: [...trustedEvents(S, 'RETRY'), ...untrustedEvents(S, 'RETRY')].find(match) ?? null," },
-  { name: 'retry authorization: mark failed->pending ignores the one-retry cap', property: 'P9', file: 'run-engine.mjs',
-    from: 'if ((n.retries ?? 0) >= MAX_RETRIES) throw coded', to: 'if (false) throw coded' },
-  { name: 'ceiling: a unit re-check never hits parent_ceiling', property: 'P8', file: 'engine-units.mjs',
-    from: 'if (!held && used + heldOf(S) >= limit) {', to: 'if (false) {' },
-  // Not equivalent (Codex trace): a cycle released while stale and then restored confirms with no hold;
-  // engine-explore.test.mjs "P8 (Codex trace)" reaches spendCeiling() there at used == limit.
-  { name: 'ceiling: a unit review cycle spends without room', property: 'P8', file: 'engine-units.mjs',
-    from: 'if (!held && used + heldOf(S) + reserve > limit) return false;', to: '' },
-  { name: 'ceiling: a unit FAIL opens its repair whatever the room', property: 'P8', file: 'engine-unit-review.mjs',
-    from: 'const opensNow = opens && affordReview && room - reCost >= REPAIR_RESERVE;', to: 'const opensNow = opens;' },
+  // D11: the one-retry cap and the unit allowance refusals were removed (counters are telemetry); their mutants went with them.
   { name: 'drift: a done node whose declared paths changed is never stale nor post_freeze_drift', property: 'P12', file: 'run-engine.mjs',
     from: 'function drift(E, { mutate = true } = {}) {\n', to: 'function drift(E, { mutate = true } = {}) {\n  return [];\n' },
 ];
@@ -94,5 +85,5 @@ test('mutation: the property harness passes on the unpatched copy and fails on e
   }
   const survivors = mutants.filter(r => !caught(r)).map(r => `${r.m.name} (exit ${r.code}, violated ${r.violations.join(',') || 'none'})`);
   assert.deepEqual(survivors, [], 'every mutant is caught by an oracle verdict on its own property');
-  assert.ok(mutants.length >= 8, 'the freshness, quiescence, retry-authorization, ceiling and drift guards are all mutated');
+  assert.ok(mutants.length >= 4, 'the freshness, quiescence, retry-authorization and drift guards are all mutated (D11 removed the cap and ceiling guards)');
 });
