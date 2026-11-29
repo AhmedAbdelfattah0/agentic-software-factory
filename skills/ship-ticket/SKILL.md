@@ -365,7 +365,9 @@ PROVE and REVIEW have separate limits:
   proof chain first, fixes them in one consolidated batch, reruns the chain, and
   keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
-  (A, then B, then A again) is not progress. It stops and returns to the owner when
+  (A, then B, then A again) is not progress, and neither is a round in which a
+  defect of the previous round still fails, whatever new defects appear beside it
+  (a new failure never masks a recurring one). It stops and returns to the owner when
   two consecutive rounds show no progress, or the second-reviewer cap is spent,
   or the fix would change requirements, scope, security guarantees or an
   owner-reserved decision. Token usage never gates anything: `config.budget` is
