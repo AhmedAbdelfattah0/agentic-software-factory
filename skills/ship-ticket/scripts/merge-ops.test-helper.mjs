@@ -108,7 +108,8 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
-    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs, 'workflow_runs'));
+    // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)
+    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs.map((r) => ({ head_sha: W.pr.head.sha, conclusion: null, ...r })), 'workflow_runs'));
     let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
     if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));
     m = /\/check-runs\/(\d+)\/annotations/.exec(path);
@@ -125,7 +126,7 @@ export function fakeGh(worldFile) {
     m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
     if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
     m = /\/git\/blobs\/([0-9a-z]+)/.exec(path);
-    if (m) return W.blobs[m[1]] !== undefined ? ok({ encoding: 'base64', content: Buffer.from(W.blobs[m[1]]).toString('base64') }) : fail(1, 'HTTP 404');
+    if (m) return W.blobs[m[1]] !== undefined ? ok({ encoding: 'base64', content: Buffer.from(W.blobs[m[1]]).toString('base64'), size: Buffer.byteLength(W.blobs[m[1]]) }) : fail(1, 'HTTP 404');
     if (path === R) return ok(W.repo_settings);
     return fail(1, `fake gh: no route ${path}`);
   };

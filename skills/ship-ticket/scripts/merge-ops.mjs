@@ -403,7 +403,7 @@ function ghJson(gh, path, { pages = false } = {}) {
  * same safe integer and equal the collected items. Anything else is incomplete: `{ ok: false }`, never a partial list.
  */
 function ghList(gh, path, key = null, perPage = 100) {
-  const r = ghJson(gh, path, { pages: true });
+  const r = ghJson(gh, path, { pages: true }); // (called only by readValidated)
   if (!r.ok) return r;
   if (!Array.isArray(r.value) || !r.value.length) return { ok: false, reason: 'no pages' };
   const lists = r.value.map((p) => (key === null ? p : isObj(p) ? p[key] : null));
@@ -413,12 +413,62 @@ function ghList(gh, path, key = null, perPage = 100) {
   const totals = key === null ? [] : r.value.map((p) => p.total_count);
   if (totals.some((n) => n !== undefined) && !(totals.every((n) => Number.isSafeInteger(n) && n >= 0) && new Set(totals).size === 1 && totals[0] === items.length))
     return { ok: false, reason: `incomplete: ${items.length} items, total_count ${JSON.stringify([...new Set(totals)])}` };
-  return { ok: true, items };
+  return { ok: true, items, pages: r.value };
+}
+
+/*
+ * THE PROVIDER-READ REGISTRY (RCA-AMB-COUPLING-READS, round 2): every GitHub endpoint this module reads, with the DOCUMENTED
+ * fields it relies on (required unless the key ends in `?`), their types and enumerated values. Extra, undocumented keys are
+ * allowed (GitHub adds fields); a missing, mistyped or unknown-enum documented field makes the whole read UNREADABLE (each
+ * caller's existing wait), never a throw. `pages`: a paginated list (ghList completeness) whose items are `item`; `null` =
+ * pages that are arrays themselves. Every read goes through readValidated (a test scans this file for any other read).
+ */
+const V = {
+  str: (v) => typeof v === 'string', nstr: (v) => typeof v === 'string' && v !== '', int: (v) => Number.isSafeInteger(v) && v >= 0,
+  bool: (v) => typeof v === 'boolean', sha: (v) => typeof v === 'string' && SHA40.test(v), any: () => true,
+  nullable: (p) => (v) => v === null || p(v), oneOf: (...xs) => (v) => xs.includes(v), arr: (p) => (v) => Array.isArray(v) && v.every(p),
+  obj: (shape) => (v) => isObj(v) && Object.entries(shape).every(([k, p]) => (k.endsWith('?') ? !Object.hasOwn(v, k.slice(0, -1)) || p(v[k.slice(0, -1)]) : Object.hasOwn(v, k) && p(v[k]))),
+};
+const RSC_LIST = V.arr(V.obj({ context: V.nstr }));
+export const PROVIDER_READS = Object.freeze({
+  pull: { body: V.obj({ number: V.int, state: V.nstr, merged: V.bool, draft: V.bool, mergeable: V.nullable(V.bool), mergeable_state: V.nstr,
+    merge_commit_sha: V.nullable(V.str), head: V.obj({ sha: V.sha }), base: V.obj({ ref: V.nstr, sha: V.sha, repo: V.obj({ full_name: V.nstr }) }) }) },
+  compare: { body: V.obj({ merge_base_commit: V.obj({ sha: V.sha }) }) },
+  branch: { body: V.obj({ name: V.nstr, protected: V.bool, commit: V.obj({ sha: V.sha }), 'protection?': V.obj({}) }) },
+  // the classic summary of a PROTECTED branch (branch.protection.required_status_checks), validated by requiredChecks
+  branch_protection_summary: { within: 'branch', body: V.obj({ 'enforcement_level?': V.nstr, contexts: V.arr(V.nstr), checks: RSC_LIST }) },
+  rules: { pages: null, item: (r) => V.obj({ type: V.nstr })(r) && (r.type !== 'required_status_checks' || V.obj({ parameters: V.obj({ required_status_checks: RSC_LIST }) })(r)) },
+  status: { body: V.obj({ state: V.nstr, statuses: V.arr(V.obj({ context: V.nstr, state: V.oneOf('error', 'failure', 'pending', 'success') })) }) },
+  workflow_runs: { pages: 'workflow_runs', item: V.obj({ id: V.int, status: V.nstr, head_sha: V.sha, conclusion: V.nullable(V.nstr), 'run_attempt?': V.int,
+    'name?': V.str, 'event?': V.str, 'workflow_id?': V.int, 'created_at?': V.str }) },
+  check_runs: { pages: 'check_runs', item: V.obj({ id: V.int, name: V.nstr, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str), 'output?': V.obj({ 'annotations_count?': V.int }) }) },
+  jobs: { pages: 'jobs', item: V.obj({ id: V.int, run_id: V.int, status: V.nstr, conclusion: V.nullable(V.str) }) },
+  annotations: { pages: null, item: V.obj({}) },
+  environments: { pages: 'environments', item: V.obj({ name: V.nstr }) },
+  tree: { body: V.obj({ truncated: V.bool, tree: V.arr(V.obj({ path: V.nstr, type: V.oneOf('blob', 'tree', 'commit'), sha: V.nstr, 'size?': V.int })) }) },
+  blob: { body: V.obj({ encoding: V.oneOf('base64'), content: V.str, size: V.int }) },
+  repo: { body: V.obj({ allow_merge_commit: V.bool, allow_squash_merge: V.bool }) },
+});
+/** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
+function readValidated(gh, name, path) {
+  const S = PROVIDER_READS[name];
+  if (!S) return { ok: false, reason: `unregistered read ${name}` };
+  if (Object.hasOwn(S, 'pages')) {
+    const r = ghList(gh, path, S.pages);
+    if (!r.ok) return r;
+    const bad = r.items.filter((x) => { try { return !S.item(x); } catch { return true; } }).length;
+    return bad ? { ok: false, reason: `${name} malformed: ${bad} entries` } : r;
+  }
+  const r = ghJson(gh, path);
+  if (!r.ok) return r;
+  let good = false;
+  try { good = S.body(r.value); } catch { good = false; }
+  return good ? r : { ok: false, reason: 'malformed' };
 }
 /**
  * STRICT base64 decode of a git blob (RCA-AMB-COUPLING-READS): GitHub's line wraps removed, then only the base64 alphabet
- * with correct padding, a decode/re-encode round trip, and the byte length equal to `size` (the blob's, else the tree
- * entry's) when given. -> Buffer | null.
+ * with correct padding, a decode/re-encode round trip, and the byte length equal to BOTH the blob's `size` and the tree
+ * entry's `size` when given (contradictory evidence is unreadable). -> Buffer | null.
  */
 export function decodeBlob(value, size) {
   if (!isObj(value) || value.encoding !== 'base64' || typeof value.content !== 'string') return null;
@@ -426,13 +476,13 @@ export function decodeBlob(value, size) {
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(s)) return null;
   const buf = Buffer.from(s, 'base64');
   if (buf.toString('base64') !== s) return null;
-  const want = value.size ?? size;
-  if (want !== undefined && (!Number.isSafeInteger(want) || want !== buf.length)) return null;
+  // the blob's own size AND the tree entry's size (when given) must both equal the decoded length: neither overrides the other
+  for (const want of [value.size, size]) if (want !== undefined && (!Number.isSafeInteger(want) || want !== buf.length)) return null;
   return buf;
 }
 /** The subset of an Octokit client reconcileMerge uses, over `gh api`. */
 export const ghClient = (gh) => ({ rest: { pulls: { get: async ({ owner, repo, pull_number }) => {
-  const r = ghJson(gh, `repos/${owner}/${repo}/pulls/${pull_number}`);
+  const r = readValidated(gh, 'pull', `repos/${owner}/${repo}/pulls/${pull_number}`);
   if (!r.ok) throw new Error(`pulls.get: ${r.reason}`);
   return { data: r.value };
 } } } });
@@ -510,31 +560,31 @@ const RED_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'startup_failure'
 export function captureCi(gh, repo, head, dir) {
   rmSync(dir, { recursive: true, force: true }); // a re-run of the same op (a wait) reads only THIS capture, never a stale page
   const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
-  const cr = ghJson(gh, `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`, { pages: true });
+  const cr = readValidated(gh, 'check_runs', `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`);
   if (!cr.ok) return { ok: false, reason: `check-runs ${cr.reason}` };
   // workflow runs: complete (ghList) or unreadable, since they decide "a run still in progress" and red runs; check runs and
   // jobs are checked for completeness by ci-snapshot.mjs (pages_complete), whose valid snapshot alone gates CI
-  const runs = ghList(gh, `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`, 'workflow_runs');
+  const runs = readValidated(gh, 'workflow_runs', `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`);
   if (!runs.ok) return { ok: false, reason: `runs ${runs.reason}` };
   mkdirSync(join(dir, 'jobs'), { recursive: true });
   mkdirSync(join(dir, 'annotations'), { recursive: true });
-  writeFileSync(join(dir, 'check-runs.jsonl'), cr.value.map((p) => page(p, 'check_runs')).join('\n') + '\n');
+  writeFileSync(join(dir, 'check-runs.jsonl'), cr.pages.map((p) => page(p, 'check_runs')).join('\n') + '\n');
   for (const run of runs.items) {
     for (let a = 1; a <= (Number.isSafeInteger(run.run_attempt) ? run.run_attempt : 1); a++) {
-      const jobs = ghJson(gh, `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`, { pages: true });
+      const jobs = readValidated(gh, 'jobs', `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`);
       if (!jobs.ok) return { ok: false, reason: `jobs ${jobs.reason}` };
-      writeFileSync(join(dir, 'jobs', `run-${run.id}-${a}.jsonl`), jobs.value.map((p) => page(p, 'jobs')).join('\n') + '\n');
+      writeFileSync(join(dir, 'jobs', `run-${run.id}-${a}.jsonl`), jobs.pages.map((p) => page(p, 'jobs')).join('\n') + '\n');
     }
   }
-  for (const c of cr.value.flatMap((p) => p.check_runs ?? []).filter((c) => (c.output?.annotations_count ?? 0) > 0)) {
-    const ann = ghJson(gh, `repos/${repo}/check-runs/${c.id}/annotations?per_page=100`, { pages: true });
+  for (const c of cr.items.filter((c) => (c.output?.annotations_count ?? 0) > 0)) {
+    const ann = readValidated(gh, 'annotations', `repos/${repo}/check-runs/${c.id}/annotations?per_page=100`);
     if (!ann.ok) return { ok: false, reason: `annotations ${ann.reason}` };
-    writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.value.flat().map((x) => JSON.stringify(x)).join('\n') + '\n');
+    writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.items.map((x) => JSON.stringify(x)).join('\n') + '\n');
   }
   const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
   // a check run that does not exist yet (a job behind `needs:`, a late workflow) is not in the snapshot: hold while any run of the head is not completed
   const incomplete = runs.items.filter((r) => r.status !== 'completed').map((r) => String(r.id));
-  const all = cr.value.flatMap((p) => p.check_runs ?? []);
+  const all = cr.items;
   // the LATEST run of each check name (the highest id: a re-run supersedes the earlier attempt) that finished red
   const latest = new Map();
   for (const x of all) if (typeof x?.name === 'string' && (!latest.has(x.name) || Number(x.id) > Number(latest.get(x.name).id))) latest.set(x.name, x);
@@ -565,30 +615,20 @@ export function captureCi(gh, repo, head, dir) {
  */
 export function requiredChecks(gh, repo, ref) {
   if (typeof ref !== 'string' || !ref) return { tip: null, required: [], merge_queue: false, rules: null, protection: { branch: 'unreadable (no base ref)', rules: 'not read' } };
-  const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
+  const branch = readValidated(gh, 'branch', `repos/${repo}/branches/${encodeURIComponent(ref)}`);
   const B = branch.ok && isObj(branch.value) ? branch.value : null;
   const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
-  const rulesR = ghList(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`);
-  const raw = rulesR.ok ? rulesR.items : rulesR.refused ? [] : null;
-  const good = (c) => typeof c === 'string' && c !== '';
-  // a documented list of required checks: an array whose every entry names a context (a string, or { context })
-  const names = (xs) => (Array.isArray(xs) && xs.every((c) => good(typeof c === 'string' ? c : c?.context)) ? xs.map((c) => (typeof c === 'string' ? c : c.context)) : null);
-  // MALFORMED is not missing (Codex round 2): an entry without a string type, or a required_status_checks rule without a
-  // documented list, makes the whole rules read unreadable (a wait). A rule of an unrelated type is simply ignored.
-  const ruleBad = raw ? raw.filter((r) => !(isObj(r) && typeof r.type === 'string') || (r.type === 'required_status_checks' && names(r.parameters?.required_status_checks) === null)).length : 0;
-  const rules = raw && !ruleBad ? raw : null;
-  const summary = B?.protected === true && isObj(B.protection?.required_status_checks) ? B.protection.required_status_checks : null;
-  const classic = summary ? [names(summary.contexts), names(summary.checks)] : null;
-  const classicBad = tip !== null && (typeof B.protected !== 'boolean' || (B.protected === true && !(classic && classic.every(Boolean))));
-  const required = [...new Set([...(rules ?? []).filter((r) => r.type === 'required_status_checks').flatMap((r) => names(r.parameters.required_status_checks)), ...(classic && !classicBad ? classic.flat() : [])])].sort();
+  const rulesR = readValidated(gh, 'rules', `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`);
+  // the registry validates every rule entry (a malformed one makes the read unreadable); a definite refusal means no rules
+  const rules = rulesR.ok ? rulesR.items : rulesR.refused ? [] : null;
+  const summary = B?.protected === true ? B.protection?.required_status_checks : undefined;
+  const classicBad = B?.protected === true && !PROVIDER_READS.branch_protection_summary.body(summary);
+  const required = [...new Set([...(rules ?? []).filter((r) => r.type === 'required_status_checks').flatMap((r) => r.parameters.required_status_checks.map((c) => c.context)),
+    ...(B?.protected === true && !classicBad ? [...summary.contexts, ...summary.checks.map((c) => c.context)] : [])])].sort();
   const merge_queue = (rules ?? []).some((r) => r.type === 'merge_queue');
   const protection = {
-    branch: tip === null ? `unreadable (${branch.ok ? 'malformed' : branch.reason})`
-      : typeof B.protected !== 'boolean' ? 'protection flag malformed'
-        : B.protected ? (classicBad ? 'protected (required_status_checks malformed)' : 'protected') : 'not protected',
-    rules: rules && rulesR.ok ? 'read'
-      : rules ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked`
-        : ruleBad ? `unreadable (malformed: ${ruleBad} entries)` : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason})`,
+    branch: tip === null ? `unreadable (${branch.reason ?? 'malformed'})` : B.protected ? (classicBad ? 'protected (required_status_checks malformed)' : 'protected') : 'not protected',
+    rules: rules && rulesR.ok ? 'read' : rules ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked` : `unreadable (${rulesR.reason})`,
     required, merge_queue };
   // a malformed classic summary of a readable branch is unreadable protection too: the caller's rules_unreadable wait
   return { tip, required, merge_queue, rules: classicBad ? null : rules, protection };
@@ -603,17 +643,17 @@ export function requiredChecks(gh, repo, ref) {
 export function readCoupling(gh, repo, rules, trees, authorized) {
   // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
   const str = (v) => typeof v === 'string' && v !== '';
-  const env = ghList(gh, `repos/${repo}/environments?per_page=100`, 'environments');
+  const env = readValidated(gh, 'environments', `repos/${repo}/environments?per_page=100`);
   if (!env.ok) return { unreadable: `environments ${env.reason}` };
   if (!env.items.every((x) => isObj(x) && str(x.name))) return { unreadable: 'environments malformed' };
   const workflowTexts = {};
   for (const sha of trees) {
-    const tree = ghJson(gh, `repos/${repo}/git/trees/${sha}?recursive=1`);
+    const tree = readValidated(gh, 'tree', `repos/${repo}/git/trees/${sha}?recursive=1`);
     if (!tree.ok || !isObj(tree.value) || tree.value.truncated !== false || !Array.isArray(tree.value.tree) || !tree.value.tree.every((e) => isObj(e) && str(e.path) && str(e.type)))
       return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
     for (const e of tree.value.tree.filter((e) => e.type === 'blob' && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(e.path))) {
       if (!str(e.sha)) return { unreadable: `workflow ${e.path} has no blob sha` };
-      const blob = ghJson(gh, `repos/${repo}/git/blobs/${e.sha}`);
+      const blob = readValidated(gh, 'blob', `repos/${repo}/git/blobs/${e.sha}`);
       const bytes = blob.ok ? decodeBlob(blob.value, e.size) : null;
       if (!bytes) return { unreadable: `workflow ${e.path} ${blob.ok ? 'malformed, not strict base64 or of the wrong size' : blob.reason}` };
       workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = bytes.toString('utf8');
@@ -696,7 +736,7 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof c?.candidate_id !== 'string') failures.push(pending('candidate_unreadable', c?.reason ?? null));
     else if (c.candidate_id !== input.candidate_id) failures.push(hard('candidate_not_head', `head commit candidate ${c.candidate_id}, reviewed ${input.candidate_id}`));
   }
-  const prR = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const prR = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   const pr = prR.ok ? prR.value : null;
   if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
     const B0 = S ? recordedBase(S) : null;
@@ -708,7 +748,7 @@ export async function runMerge(input, inputFile, io = {}) {
     }
     return out({ acted: false, outcome: 'prevented', failures: [hard('pr_merged_other_head', pr.head?.sha ?? null)] });
   }
-  const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? ghJson(gh, `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
+  const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? readValidated(gh, 'compare', `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
   failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
   if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
   // Branch Protection is optional: its reads are recorded (protection note) and an enforced merge queue is respected; an absent
@@ -725,7 +765,7 @@ export async function runMerge(input, inputFile, io = {}) {
   }
   // GitHub's own merge preconditions (mergeable_state) before the marker; `unstable` reads the commit statuses (status API)
   if (pr?.state === 'open' && pr.merged !== true && pr.mergeable === true && pr.mergeable_state === 'unstable') {
-    const st = ghJson(gh, `repos/${input.repo}/commits/${input.head_sha}/status`);
+    const st = readValidated(gh, 'status', `repos/${input.repo}/commits/${input.head_sha}/status`);
     const list = st.ok && Array.isArray(st.value?.statuses) ? st.value.statuses : null;
     if (!list) failures.push(pending('ci_status_unreadable', st.reason ?? 'malformed'));
     else {
@@ -743,7 +783,7 @@ export async function runMerge(input, inputFile, io = {}) {
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
     else if (!c.covered) failures.push(authority('deploy_coupling_not_covered', { uncovered: c.uncovered, unknown: c.unknown, coupled: c.coupled }));
   }
-  const repoR = ghJson(gh, `repos/${input.repo}`);
+  const repoR = readValidated(gh, 'repo', `repos/${input.repo}`);
   const method = repoR.ok ? (repoR.value.allow_merge_commit === true ? 'merge' : repoR.value.allow_squash_merge === true ? 'squash' : null) : null;
   if (!repoR.ok) failures.push(pending('repo_settings_unreadable', repoR.reason));
   else if (!method) failures.push(hard('merge_method_unavailable', 'neither merge commits nor squash merges are allowed'));
@@ -758,7 +798,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const unclaim = (o) => { rmSync(input.claim, { force: true }); return res(o); };
   // the last live base re-read, UNDER the claim (a sibling that merged first is seen here): it narrows the window to the merge
   // call itself; it cannot close it (no expected-base parameter exists). An EXTERNAL writer inside that window is the accepted residual.
-  const last = ghJson(gh, `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
+  const last = readValidated(gh, 'branch', `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
   if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
   if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
@@ -767,7 +807,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const r = gh(mergeArgv({ number: input.number, repo: input.repo, method, head: input.head_sha }), MERGE_CALL_TIMEOUT_MS);
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, logger);
   if (sha) return res({ acted: true, outcome: 'merged', merge_commit_sha: sha, method, exit: r.status, failures: [] });
-  const after = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const after = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   const moved = after.ok && after.value.merged === false && (after.value.head?.sha !== input.head_sha || after.value.state === 'closed');
   // the provider REFUSED (non-zero exit) and the PR reads open, unmerged, on the same head: a confirmed no-effect (for example
   // Branch Protection, where present, requiring an up-to-date head after the base moved). Benign: the SAME op is re-armed as a wait.
@@ -782,7 +822,7 @@ export async function runProbe(input, io = {}) {
   const [owner, name] = String(input.repo).split('/');
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
   if (sha) return out({ outcome: 'merged', merge_commit_sha: sha });
-  const pr = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const pr = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   if (!pr.ok) return out({ outcome: 'unreadable', reason: pr.reason }); // a provider read error: a wait, never an indeterminate probe
   if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
   return out({ outcome: 'indeterminate' });

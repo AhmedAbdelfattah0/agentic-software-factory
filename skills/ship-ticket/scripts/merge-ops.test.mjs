@@ -296,7 +296,7 @@ test('owner 2026-11-29: Branch Protection is OPTIONAL: absent, non-strict or ref
   // a malformed rule entry is ignored, and the note says so
   const odd = await run({ world: { rules: [null, { type: 'required_status_checks', parameters: { required_status_checks: 'x' } }, { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 5 }, { context: 'lint' }] } }] } });
   // MALFORMED is not missing (Codex round 2): a 200 whose structure is not as documented is a provider anomaly -> a wait
-  assert.deepEqual([odd.r.outcome, codes(odd.r.failures), odd.r.protection.rules, mergeCalls(odd.c.worldFile).length], ['held', ['rules_unreadable'], 'unreadable (malformed: 3 entries)', 0]);
+  assert.deepEqual([odd.r.outcome, codes(odd.r.failures), odd.r.protection.rules, mergeCalls(odd.c.worldFile).length], ['held', ['rules_unreadable'], 'unreadable (rules malformed: 3 entries)', 0]);
   // a rule of an UNRELATED type, whatever its parameters, is normal: ignored
   const unrelated = await run({ world: { rules: [{ type: 'pull_request', parameters: 'anything' }, { type: 'deletion' }] } });
   assert.deepEqual([unrelated.r.outcome, unrelated.r.protection.rules], ['merged', 'read'], JSON.stringify(unrelated.r.failures));
@@ -333,6 +333,48 @@ test('owner 2026-11-29: Branch Protection is OPTIONAL: absent, non-strict or ref
   // a required merge queue still prevents (a queued merge is not a confirmed merge)
   const queue = await run({ world: { rules: [{ type: 'merge_queue' }] } });
   assert.deepEqual([queue.r.outcome, codes(queue.r.failures), queue.r.protection.merge_queue, mergeCalls(queue.c.worldFile).length], ['prevented', ['merge_queue_unsupported'], true, 0]);
+});
+
+test('provider-read REGISTRY: every endpoint merge-ops reads is registered and read through readValidated; documented fields, types and enums are enforced; extra keys allowed; a malformed body is a wait, never a throw', async (t) => {
+  const { PROVIDER_READS } = await import('./merge-ops.mjs');
+  const src = readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8');
+  // the ONE read path: `gh api` only in ghJson, ghJson only inside the registry readers, every reader call names a registered schema
+  assert.equal((src.match(/\bgh\(\['api'/g) ?? []).length, 1, 'gh api is called in one place (ghJson)');
+  assert.deepEqual((src.match(/(?<!function )\bghJson\(gh, /g) ?? []).length, 2, 'ghJson is called only by ghList and readValidated');
+  assert.deepEqual((src.match(/(?<!function )\bghList\(gh, /g) ?? []).length, 1, 'ghList is called only by readValidated');
+  const used = [...src.matchAll(/readValidated\(\w+, '([a-z_]+)'/g)].map((m) => m[1]);
+  assert.ok(used.length >= 14, `readValidated call sites: ${used.length}`);
+  for (const n of used) assert.ok(Object.hasOwn(PROVIDER_READS, n), `unregistered provider read: ${n}`);
+  for (const [n, e] of Object.entries(PROVIDER_READS)) assert.ok(used.includes(n) || (e.within && used.includes(e.within)), `registered but never read: ${n}`);
+  const run = async (over) => { const c = child(t, over); return { r: await c.run(), c }; };
+  const CR = `repos/${REPO}/commits/${HEAD}/check-runs`, RUNS = `repos/${REPO}/actions/runs?`, JOBS = `repos/${REPO}/actions/runs/900/attempts/1/jobs`;
+  const TREE = `repos/${REPO}/git/trees/`, BLOB = `repos/${REPO}/git/blobs/`, RULES = `repos/${REPO}/rules/branches/`;
+  const g = greenWorld(), check = g.check_runs[0], job = g.jobs['900-1'][0];
+  const wf = g.blobs.w1, b64 = Buffer.from(wf).toString('base64');
+  const cases = [
+    ['check-runs page without its list', { raw: { [CR]: [{ total_count: 1, check_runs: [check] }, { total_count: 1 }] } }, 'ci_unreadable'],
+    ['jobs page without its list', { raw: { [JOBS]: [{ total_count: 1, jobs: [job] }, { total_count: 1 }] } }, 'ci_unreadable'],
+    ['a null check-runs page', { raw: { [CR]: [null] } }, 'ci_unreadable'],
+    ['a null jobs page', { raw: { [JOBS]: [null] } }, 'ci_unreadable'],
+    ['a null workflow-run entry', { raw: { [RUNS]: [{ total_count: 1, workflow_runs: [null] }] } }, 'ci_unreadable'],
+    ['a check run without head_sha', { raw: { [CR]: [{ total_count: 1, check_runs: [{ ...check, head_sha: undefined }] }] } }, 'ci_unreadable'],
+    ['a tree entry of an unknown type', { raw: { [TREE]: { truncated: false, tree: [{ path: '.github/workflows/ci.yml', type: 'oops', sha: 'w1' }] } } }, 'deploy_coupling_unreadable'],
+    ['tree size 100 vs an empty blob of size 0', { raw: { [TREE]: { truncated: false, tree: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1', size: 100 }] }, [BLOB]: { encoding: 'base64', content: '', size: 0 } } }, 'deploy_coupling_unreadable'],
+    ['a null tree size', { raw: { [TREE]: { truncated: false, tree: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1', size: null }] } } }, 'deploy_coupling_unreadable'],
+    ['a blob without its size', { raw: { [BLOB]: { encoding: 'base64', content: b64 } } }, 'deploy_coupling_unreadable'],
+    ['a rule with an empty type', { raw: { [RULES]: [[{ type: '' }]] } }, 'rules_unreadable'],
+    ['a status of an unknown state', { pr: { ...g.pr, mergeable_state: 'unstable' }, raw: { [`repos/${REPO}/commits/${HEAD}/status`]: { state: 'failure', statuses: [{ context: 'x', state: 'weird' }] } } }, 'ci_status_unreadable'],
+    ['repository settings mistyped', { repo_settings: { allow_merge_commit: 'yes', allow_squash_merge: true } }, 'repo_settings_unreadable'],
+  ];
+  for (const [label, world, code] of cases) {
+    let x;
+    await assert.doesNotReject(async () => { x = await run({ world }); }, label);
+    assert.deepEqual([x.r.acted, x.r.outcome, codes(x.r.failures).includes(code), mergeCalls(x.c.worldFile).length], [false, 'held', true, 0], `${label}: ${JSON.stringify(x.r.failures)}`);
+  }
+  // EXTRA undocumented keys are allowed; a complete, well-formed read with matching sizes proceeds
+  const extra = await run({ world: { raw: { [TREE]: { truncated: false, sha: 'x', url: 'u', tree: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1', size: Buffer.byteLength(wf), mode: '100644' }] },
+    [BLOB]: { encoding: 'base64', content: b64, size: Buffer.byteLength(wf), node_id: 'n' } } } });
+  assert.equal(extra.r.outcome, 'merged', JSON.stringify(extra.r.failures));
 });
 
 test('deploy coupling stays fail-closed beside the best-effort rules read: environments, trees and blobs unreadable wait; a readable org required workflow rule parks', async (t) => {
@@ -400,22 +442,22 @@ test('malformed protection fields are a WAIT (rules_unreadable), never a merge w
   const ruleset = () => greenWorld();
   const classic = () => greenWorld({ rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [{ context: 'test' }] } } } });
   const strictIdx = (w) => w.rules.findIndex((r) => r.type === 'required_status_checks');
-  const RULES = /^unreadable \(malformed: 1 entries\)$/, CLASSIC = /^protected \(required_status_checks malformed\)$/;
+  const RULES = /^unreadable \(rules malformed: 1 entries\)$/, CLASSIC = /^protected \(required_status_checks malformed\)$/;
   const fields = [
     ['rule type', ruleset, (w) => `rules.${strictIdx(w)}.type`, 'rules', RULES],
     ['rule parameters', ruleset, (w) => `rules.${strictIdx(w)}.parameters`, 'rules', RULES],
     ['required_status_checks', ruleset, (w) => `rules.${strictIdx(w)}.parameters.required_status_checks`, 'rules', RULES],
     ['required check context', ruleset, (w) => `rules.${strictIdx(w)}.parameters.required_status_checks.0.context`, 'rules', RULES],
-    ['protected', classic, () => 'branch.protected', 'branch', /^protection flag malformed$/],
+    ['protected', classic, () => 'branch.protected', 'branch', /^unreadable \(malformed\)$/, 'base_tip_unreadable'], // the branch body itself is malformed
     ['protection.required_status_checks', classic, () => 'branch.protection.required_status_checks', 'branch', CLASSIC],
     ['summary contexts', classic, () => 'branch.protection.required_status_checks.contexts', 'branch', CLASSIC],
     ['summary checks', classic, () => 'branch.protection.required_status_checks.checks', 'branch', CLASSIC],
   ];
-  for (const [label, base, pathOf, field, note] of fields) for (const [how, v] of [['absent', undefined], ['null', null], ['wrong type', { wrong: 'type' }]]) {
+  for (const [label, base, pathOf, field, note, code = 'rules_unreadable'] of fields) for (const [how, v] of [['absent', undefined], ['null', null], ['wrong type', { wrong: 'type' }]]) {
     const w = clone(base()); setPath(w, pathOf(w), v);
     const c = child(t, { world: w });
     const r = await c.run();
-    assert.deepEqual([r.outcome, codes(r.failures), mergeCalls(c.worldFile).length], ['held', ['rules_unreadable'], 0], `${label} ${how}: ${JSON.stringify(r.failures)}`);
+    assert.deepEqual([r.outcome, codes(r.failures), mergeCalls(c.worldFile).length], ['held', [code], 0], `${label} ${how}: ${JSON.stringify(r.failures)}`);
     assert.match(r.protection[field], note, `${label} ${how}: ${JSON.stringify(r.protection)}`);
   }
   // the rules LIST itself malformed is no definite refusal: a wait, never a merge
