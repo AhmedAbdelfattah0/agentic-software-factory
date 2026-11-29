@@ -506,18 +506,10 @@ async function clockTicks(dir, n, { stop = () => false, step = 31 * 60 * 1000, o
 }
 const opsOfT = (J, key, op) => Object.values(J.ops).filter((o) => o.ticket === key && o.op === op).sort((x, y) => x.gen.localeCompare(y.gen, 'en', { numeric: true }));
 const DIFFERENT = { hypothesis: 'the run input is stale', evidence: ['the same refusal at one seq, ops s1 and s1.r1'], differs: 'rebind the run through a new generation instead of re-running the same command', path: 'succession' };
-/**
- * The existing succession executor, faked (PR-4b): the different path the RCA names is applied (a new generation moves the
- * engine state) and, in this world, the cause is gone afterwards (the behaviour of `sub` is cleared).
- */
-const succeedFixing = (dir, calls = []) => ({ succeed: async (tk, rec) => {
-  calls.push([tk.key, rec.differs]);
-  const w = JSON.parse(readFileSync(join(dir, 'world.json'), 'utf8'));
-  for (const k of Object.keys(w.behaviour[tk.key])) if (k !== 'rca') delete w.behaviour[tk.key][k];
-  writeFileSync(join(dir, 'world.json'), JSON.stringify(w));
-  const S = readState(dir, tk.key); S.seq += 1; S.events.push({ seq: S.seq, type: 'GENERATION', generation: 2 }); writeState(dir, tk.key, S);
-  return { generation: 2 };
-} });
+/** The real engine's refusal of `run-engine succeed` in these states (engine-succession.mjs), thrown by the default seam's shape. */
+const succeedRefusing = (code) => ({ succeed: async () => { throw Object.assign(new Error(`${code}: refused by the engine`), { code }); } });
+/** A succession that moves the engine seq but fixes nothing (only for the record-comparison test: no claim of a different approach). */
+const succeedMovingOnly = (dir) => ({ succeed: async (tk) => { const S = readState(dir, tk.key); S.seq += 1; S.events.push({ seq: S.seq, type: 'GENERATION' }); writeState(dir, tk.key, S); return { generation: S.seq }; } });
 
 test('nothing ran is never final (D11): a lock collision is retried at once and completes; a held run lock is a wait, never a Block; an identical refusal is diagnosed (RCA), and only an RCA with no different path Blocks, with evidence', { skip: SKIP, timeout: 300000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'lock_once' } }, { key: 'T2', behaviour: { drive: 'lock' } }, { key: 'T3' },
@@ -540,28 +532,73 @@ test('nothing ran is never final (D11): a lock collision is retried at once and 
   assert.ok(J.blocked.T4.rca && J.blocked.T4.op_id === 'rtest:T4:rca:drive.s1.r2', JSON.stringify(J.blocked.T4));
 });
 
-test('D11 (owner 2026-11-29): the same failure twice at one seq does NOT stop execution: the existing RCA names a different path, succession applies it, and progress continues to ship_ready (transient SIGKILL twice)', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'kill_twice', rca: DIFFERENT } }]);
-  const calls = [];
-  const J = await settleAll(dir, succeedFixing(dir, calls));
+test('D11 (RCA-D11-ROUND2): a TRANSIENT cause (the drive SIGKILLed twice, uncoded) is a paced wait with the REAL default seams: never diagnosed, never Blocked, and the ticket reaches ship_ready', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'kill_twice' } }]);
+  const { J } = await clockTicks(dir, 16, { stop: (j) => Boolean(j?.ship_ready?.T1) });
   const drives = opsOfT(J, 'T1', 'drive');
-  assert.deepEqual(drives.slice(0, 2).map((o) => [o.gen, o.result?.outcome]), [['s1', 'nothing_ran'], ['s1.r1', 'nothing_ran']], JSON.stringify(drives.map((o) => o.result)));
-  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 1, 'diagnosed once');
-  assert.deepEqual(calls, [['T1', DIFFERENT.differs]], 'the different recovery path ran through the existing succession');
-  assert.ok(drives.some((o) => o.gen.startsWith('s2') && o.result?.outcome === 'ran'), 'the next generation ran');
-  assert.ok(J.ship_ready.T1, 'progress continued; no Block, no owner step');
+  assert.deepEqual(drives.slice(0, 2).map((o) => [o.gen, o.result?.outcome, o.result?.coded ?? false]), [['s1', 'nothing_ran', false], ['s1.r1', 'nothing_ran', false]], JSON.stringify(drives.map((o) => o.result)));
+  assert.ok(drives.some((o) => o.result?.outcome === 'ran'), 'the third attempt ran once the cause cleared');
+  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 0, 'a transient cause is never diagnosed as no progress');
+  assert.ok(J.ship_ready.T1, 'progress continued with no succession and no owner step');
   assert.deepEqual(J.blocked, {});
 });
 
-test('D11 (Fable MAJOR-2): a REVIEW COLLECTION refused identically is diagnosed and recovers after its cause is fixed (rx is constant: only a repeat at the current seq is identical)', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { 'gate review': 'bad_input', rca: DIFFERENT } }]);
-  const calls = [];
-  const J = await settleAll(dir, succeedFixing(dir, calls));
-  const collects = opsOfT(J, 'T1', 'review');
-  assert.deepEqual(collects.slice(0, 2).map((o) => o.result?.cause), ['bad_input', 'bad_input'], JSON.stringify(collects.map((o) => o.result)));
-  assert.equal(calls.length, 1, 'the existing RCA and succession ran once');
-  assert.ok(readState(dir, 'T1').review_chain.some((r) => r.kind === 'original'), 'the collection ran after the fix');
+test('D11 (RCA-D11-ROUND2): a transient wait is PACED: a second uncoded failure waits before the next attempt (no attempt per tick)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'kill_twice' } }]);
+  const over = { now: () => 1e12 };
+  for (let i = 0; i < 6; i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); }
+  const r = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(r.out.tickets.T1?.held, 'transient', JSON.stringify(r.out.tickets.T1));
+  assert.ok(r.out.tickets.T1.retry_after_ms > 0);
+  assert.equal(opsOfT(journal(dir), 'T1', 'drive').length, 2, 'two attempts, then a paced wait');
+  assert.deepEqual(journal(dir).blocked, {});
+});
+
+test('D11 (RCA-D11-ROUND2): a CODED deterministic refusal repeated -> the RCA -> the REAL engine refuses the succession (pre review / off / nothing changed) -> Blocked WITH the refusal and the failure as evidence', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const code of ['succession_pre_review', 'succession_off', 'succession_nothing_changed']) {
+    const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', rca: DIFFERENT } }]);
+    const J = await settleAll(dir, succeedRefusing(code));
+    assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 1, code);
+    assert.equal(J.blocked.T1?.code, code, JSON.stringify(J.blocked));
+    assert.deepEqual(J.blocked.T1.failure, { op: 'drive', cause: 'bad_input', seq: 1, ops: ['rtest:T1:drive:s1', 'rtest:T1:drive:s1.r1'] }, 'the engine refusal is the evidence');
+    assert.deepEqual(J.blocked.T1.rca, DIFFERENT);
+  }
+  // the default seam (the real run-engine succeed): this world is no repository, so the real engine refuses too, with evidence
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', rca: DIFFERENT } }]);
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1?.code, 'not_a_repo');
+  assert.equal(J.blocked.T1.failure.cause, 'bad_input');
+});
+
+test('D11 (Opus round-1 MAJOR-2): an RCA op that did NOT run (the provider failed it) is re-launched, never rca_unreadable', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', fail_once_rca: true } }]);
+  const J = await settleAll(dir);
+  const rcas = opsOfT(J, 'T1', 'rca');
+  assert.deepEqual(rcas.map((o) => [o.gen, o.result?.outcome]), [['drive.s1.r2', 'failed'], ['drive.s1.r2.r1', 'ran']], JSON.stringify(rcas.map((o) => o.result)));
+  assert.equal(J.blocked.T1?.code, 'recovery_no_different_path', 'decided by the analysis that ran, never by the outage');
+});
+
+test('D11 (Opus round-1 MINOR-1): an RCA that repeats a path an earlier analysis of the same op already tried is no different path (records compared, no counter)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', rca: DIFFERENT } }]);
+  const J = await settleAll(dir, succeedMovingOnly(dir));
+  const rcas = opsOfT(J, 'T1', 'rca');
+  assert.equal(rcas.length, 2, JSON.stringify(rcas.map((o) => o.gen)));
+  assert.match(readFileSync(rcas[1].files.prompt, 'utf8'), /Earlier analyses of this op/, 'the second analysis sees the first');
+  assert.equal(J.blocked.T1?.code, 'recovery_no_different_path');
+  assert.equal(J.blocked.T1.earlier?.[0]?.differs, DIFFERENT.differs);
+});
+
+test('D11 (Fable MAJOR-2): a REVIEW COLLECTION with a transient cause recovers by itself; a coded one is diagnosed and Blocked with evidence (rx is constant: only a repeat at the current seq is identical)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { 'gate review': 'kill_twice' } }]);
+  const { J } = await clockTicks(dir, 20, { stop: (j) => Boolean(j?.ship_ready?.T1) });
+  assert.ok(readState(dir, 'T1').review_chain.some((r) => r.kind === 'original'), 'the collection ran once the cause cleared');
+  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 0);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { 'gate review': 'bad_input' } }]);
+  const J2 = await settleAll(dir2);
+  assert.deepEqual(opsOfT(J2, 'T1', 'review').map((o) => o.result?.cause), ['bad_input', 'bad_input']);
+  assert.equal(J2.blocked.T1?.code, 'recovery_no_different_path');
+  assert.equal(J2.blocked.T1.failure.op, 'review');
 });
 
 test('D11: the two-failed-REVIEW-rounds rule is unchanged: two FAILs -> the review RCA (keyed by the review execution), never a third review', { skip: SKIP }, async (t) => {
@@ -954,16 +991,15 @@ test('a launch that never started (fork failure, throwing admission seam) is not
   assert.ok(J.ship_ready.T1 && J.ship_ready.T2, JSON.stringify(J.blocked));
 });
 
-test('an engine gate refusal that writes no engine event (worktree_mismatch, no_state, binding drift) is nothing_ran: retried once, and the identical repeat triggers the existing diagnosis and a different path, never a park or a count Block', { skip: SKIP }, async (t) => {
+test('an engine gate refusal that writes no engine event (worktree_mismatch, no_state, binding drift) is a CODED nothing_ran: retried once, then the identical repeat is diagnosed (RCA) and, the real succession refusing, Blocked WITH the refusal as evidence: never a park, never a count Block', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'ship_owed', behaviour: { 'gate ship-ready': 'refuse_noevent', rca: DIFFERENT } }, { key: 'T2' }]);
-  const calls = [];
-  const J = await settleAll(dir, succeedFixing(dir, calls));
+  const J = await settleAll(dir, succeedRefusing('succession_pre_review'));
   const gates = opsOfT(J, 'T1', 'gate.ship-ready');
-  assert.deepEqual(gates.slice(0, 2).map((o) => [o.gen, o.result.outcome, o.result.cause]), [['s1', 'nothing_ran', 'worktree_mismatch'], ['s1.r1', 'nothing_ran', 'worktree_mismatch']]);
+  assert.deepEqual(gates.map((o) => [o.gen, o.result.outcome, o.result.cause, o.result.coded]), [['s1', 'nothing_ran', 'worktree_mismatch', true], ['s1.r1', 'nothing_ran', 'worktree_mismatch', true]]);
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 1, 'the repeat was diagnosed');
-  assert.deepEqual(calls, [['T1', DIFFERENT.differs]]);
-  assert.ok(J.ship_ready.T1, 'the different path progressed: never parked forever, never Blocked by a count');
-  assert.ok(J.ship_ready.T2);
+  assert.equal(J.blocked.T1?.code, 'succession_pre_review');
+  assert.equal(J.blocked.T1.failure.cause, 'worktree_mismatch', 'the engine refusal is recorded as the evidence');
+  assert.ok(J.ship_ready.T2, 'independent work continued');
 });
 
 test('tick and sweep start at decorrelated offsets (jitter), so their lock collisions do not repeat in lockstep', { skip: SKIP }, async (t) => {

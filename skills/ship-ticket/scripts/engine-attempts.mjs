@@ -334,6 +334,20 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
+  // D11 (a hot re-dispatch loop, also on main): the launcher's OWN worker that died without an envelope and wrote nothing
+  // takes the existing automatic infra retry (MAX_RETRIES), then fails with a transient reason (a `mark` is always accepted
+  // after it: run-engine.mjs TRANSIENT_REASON), so a drive never re-dispatches it forever without any wait. Recovery of an
+  // abandoned attempt (resume after a driver crash) keeps re-queuing it, once per recovery.
+  if (owned) {
+    if ((item.retries ?? 0) < MAX_RETRIES) {
+      item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
+      item.reason = 'automatic retry after a worker died without an envelope';
+      note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_envelope' });
+      return;
+    }
+    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; it wrote nothing';
+    return;
+  }
   a.status = 'abandoned'; item.state = 'pending';
 }
 

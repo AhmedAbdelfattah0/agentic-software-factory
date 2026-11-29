@@ -865,7 +865,8 @@ test('[R7] differential: the same scripted run with the switch off and on gives 
   assert.equal(on.fx.readState().review_chain[0].primary_outcome, 'FAIL', 'the on run did record the verdicts');
   assert.equal(on.raw.carrier, 'engine');
   assert.deepEqual(on.raw.outs.map(o => [o.name, o.status, o.out?.code ?? null]), [['init', 0, null], ['drive', 0, null], ['malformed', 2, 'incomplete_contract'],
-    ['usage', 1, null], ['not-json', 1, null], ['unknown-kind', 2, 'incomplete_contract'], ['pass-with-fix', 2, 'outcome_inconsistent'],
+    // D11: a coded CLI refusal is also printed on stdout as {"code"} (both switch settings alike: the differential holds)
+    ['usage', 1, 'bad_input'], ['not-json', 1, null], ['unknown-kind', 2, 'incomplete_contract'], ['pass-with-fix', 2, 'outcome_inconsistent'],
     ['stale', 2, 'stale_candidate'], ['ship-ready-early', 2, on.raw.outs[8].out.code], ['fail', 0, 'review_accepted'], ['drive-repair', 0, null],
     ['confirm-stale', 2, 'stale_candidate'], ['confirm', 0, 'review_accepted'], ['ship-ready', 0, 'ship_ready'], ['resume', 0, null], ['status', 0, null]]);
   // The audit fields were really recorded in the on run (the comparison above stripped them).

@@ -119,12 +119,14 @@ export { ADMISSION_HELD_EXIT };
  * Outcomes that mean NOTHING RAN (the command never took effect in the engine): re-tried under a derived generation
  * `<gen>.r<k>`. `held`: admission held it; `nothing_ran`: the engine recorded nothing (its run lock was held, a
  * usage/bad_input refusal, an eventless gate refusal, a wrapper or fork failure, a kill). D11 (owner decision 2026-11-28):
- * no count ends the retries and nothing parks or Blocks from a count. A host hold and a held run lock (LOCK_CODES) are
- * WAITS: re-tried without limit (a hold paced below, PR-5b), resumed automatically. Any other nothing-ran cause that repeats
- * IDENTICALLY (the same cause on the last two attempts at the same engine seq) triggers DIAGNOSIS, never a stop: the
- * existing recovery (`recover`: one routed RCA op, then the different, evidence-backed path it names through succession, a
- * new generation that moves the engine state), and only an RCA that finds no different path Blocks the ticket, with the
- * RCA record and the failure as evidence (owner clarification 2026-11-29).
+ * no count ends the retries and nothing parks or Blocks from a count. WAITS (re-tried without limit, resumed
+ * automatically, never diagnosed or Blocked): a host hold (paced, PR-5b), a held run lock (LOCK_CODES), and every cause the
+ * engine did NOT code (a signal or status exit, a missing envelope, a launch or fork failure: paced like a hold, the first
+ * retry at once; the supervisor mirror of the engine's TRANSIENT_REASON). Only a CODED engine refusal (`{code}` on stdout:
+ * deterministic) that repeats IDENTICALLY (the same code on the last two attempts at the same engine seq) is diagnosed: the
+ * existing recovery (`recover`: a routed RCA op, re-launched while it does not run, then the different, evidence-backed path
+ * it names through succession), and only an RCA with no different path, or a refused succession, Blocks the ticket, with
+ * the refusal code, the RCA record and the failure as evidence (owner clarification 2026-11-29; RCA-D11-ROUND2).
  */
 const RETRYABLE = new Set(['held', 'nothing_ran']);
 /** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
@@ -139,8 +141,12 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 /** D10: outcomes of a finished op that carry a valid result (an agent that exited 0, an engine command that recorded its own). */
 const VALID_OUTCOMES = new Set(['ran', 'collected', 'refused']);
 const LOCK_CODES = new Set(['lock_held', 'lock_timeout']);
-/** A nothing-ran outcome that is a wait for a real resource (host admission, another holder of the run lock). */
-const isWait = (r) => r?.outcome === 'held' || (r?.outcome === 'nothing_ran' && LOCK_CODES.has(r.cause));
+/**
+ * The kind of a wait: `held` (host admission), `lock` (another holder of the run lock), `transient` (a nothing-ran cause the
+ * engine did not code: it never ran its logic, so a repeat is no evidence), or null (a coded engine refusal, or no wait).
+ */
+const waitKind = (r) => (r?.outcome === 'held' ? 'held' : r?.outcome !== 'nothing_ran' ? null : LOCK_CODES.has(r.cause) ? 'lock' : r.coded === true ? null : 'transient');
+const isWait = (r) => waitKind(r) !== null;
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 /** Two unsuccessful review rounds on a candidate line end the review/repair loop (§7.1 rule 2). */
 export const MAX_FAILED_ROUNDS = 2;
@@ -307,9 +313,9 @@ function opFiles(dir, id) {
 
 /**
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
- * deterministic). `last` is the last retried op; `waits` the consecutive admission holds before `gen` (pacing). `stuck` is true when
- * the last two attempts are the same non-wait nothing-ran cause, both launched at the current engine seq `seq` (an
- * identical repeat with nothing moved): the caller then runs the existing diagnosis (`recover`), never a stop.
+ * deterministic). `last` is the last retried op; `waits` the consecutive waits of the last one's kind before `gen` (pacing).
+ * `stuck` is true when the last two attempts are the same CODED engine refusal, both launched at the current engine seq
+ * `seq` (an identical deterministic repeat with nothing moved): the caller then runs the existing diagnosis (`recover`).
  */
 function launchGen(J, repo, key, op, base, seq = null) {
   let waits = 0, firstWait = null, last = null, before = null;
@@ -325,7 +331,8 @@ function launchGen(J, repo, key, op, base, seq = null) {
         && (seq === null || (last.seq_at === seq && before.seq_at === seq)));
       return { gen, last, before, waits, firstWait, stuck };
     }
-    if (out === 'held') { waits += 1; firstWait ??= o; } else { waits = 0; firstWait = null; } // PR-5b: consecutive holds pace
+    const kind = waitKind(o.result);
+    if (kind && kind === waitKind(last?.result)) waits += 1; else { waits = kind ? 1 : 0; firstWait = kind ? o : null; } // pacing
     before = last;
     last = o;
   }
@@ -339,13 +346,16 @@ const repeatOf = (op, g, seq) => ({ key: `${op}.${g.gen}`, op, cause: g.last.res
  * clock (deps.now) paces only; an op id never depends on it.
  */
 function heldWait(ctx, g) {
-  const r = g.last?.result;
-  if (r?.outcome !== 'held') return null; // a held run lock is re-tried at the next tick (another holder ends soon; D11 R2)
+  const r = g.last?.result, kind = waitKind(r);
+  if (kind !== 'held' && kind !== 'transient') return null; // a held run lock is re-tried at the next tick (D11 K4)
   const now = ctx.deps.now(), at = r.at;
-  const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.waits - 1, 0), 20));
+  const k = kind === 'held' ? g.waits : g.waits - 1; // D11: a transient cause is retried once at once, then paced like a hold
+  if (k <= 0 || !Number.isFinite(at)) return null;
+  const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(k - 1, 20));
   const since = g.firstWait?.result?.at;
-  if (!Number.isFinite(at) || now >= at + wait) return null;
-  return { held: 'admission', attempts: g.waits, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
+  if (now >= at + wait) return null;
+  return { held: kind === 'held' ? 'admission' : 'transient', ...(kind === 'held' ? {} : { cause: r.cause ?? null }), attempts: g.waits,
+    retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
 }
 
 /**
@@ -440,13 +450,15 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
  */
 function classify(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', code: env.launch_error.code, reason: env.launch_error.reason }
-    : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason };
+    : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason, at: ctx.deps.now() };
   if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
-  const cause = isObj(out) && typeof out.code === 'string' ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
-  const none = { outcome: 'nothing_ran', cause };
+  const coded = isObj(out) && typeof out.code === 'string';
+  const cause = coded ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
+  // `coded`: the engine named a deterministic refusal (the only no-progress evidence); `at` paces the retry of a transient wait
+  const none = { outcome: 'nothing_ran', cause, ...(coded ? { coded: true } : {}), at: ctx.deps.now() };
   if (o.collect && inChain(S, o.collect)) return { outcome: 'collected' };
   if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now() }; // collect included (PR-5b)
   if (o.collect) {
@@ -723,15 +735,22 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
  */
 async function recover(J, ctx, t, S, repeat = null) {
   const rx = repeat ? repeat.key : (S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx';
-  const id = opId(ctx.repo(t), t.key, 'rca', rx);
+  // a repeat's RCA that did NOT run (a provider failure, a kill, a refused route) is re-launched under the next generation of
+  // the rca op (the same generation walk as every launch op); the two-review-rounds RCA keeps its single op (unchanged rule)
+  let gen = rx;
+  if (repeat) for (let k = 1; J.op(opId(ctx.repo(t), t.key, 'rca', gen))?.state === 'recorded' && J.op(opId(ctx.repo(t), t.key, 'rca', gen)).result?.outcome !== 'ran'; k++) gen = `${rx}.r${k}`;
+  const id = opId(ctx.repo(t), t.key, 'rca', gen);
   const o = J.op(id);
+  // the earlier analyses of the same op (other seqs): their different paths, so a repeated one is no different path
+  const earlier = repeat ? opsOf(J, t.key).filter((x) => x.op === 'rca' && x.op_id !== id && x.gen.startsWith(`${repeat.op}.`) && x.result?.outcome === 'ran')
+    .map((x) => agentJson(x)).filter(isObj).map((x) => ({ hypothesis: String(x.hypothesis ?? ''), differs: String(x.differs ?? ''), path: x.path })) : [];
   if (!o) {
     const findings = (S?.review_chain ?? []).filter((r) => r.outcome === 'FAIL').map((r) => ({ kind: r.kind, review_execution: r.review_execution, fix_findings: r.fix_findings ?? [], candidate_id: r.candidate_id ?? null }));
     const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`, repeat
-      ? `${repeat.op} recorded nothing twice with the same cause ${repeat.cause} at engine seq ${repeat.seq} (ops ${repeat.ops.join(', ')}): the supervisor never repeats it unchanged. Diagnose the cause and name a different recovery path.`
+      ? `${repeat.op} was refused twice by the engine with the same code ${repeat.cause} at engine seq ${repeat.seq} (ops ${repeat.ops.join(', ')}): the supervisor never repeats it unchanged. Diagnose the cause and name a different recovery path.${earlier.length ? ` Earlier analyses of this op and the paths they tried (a path repeated here is no different path): ${JSON.stringify(earlier)}.` : ''}`
       : `Two review rounds failed on ${rx}. Findings: ${JSON.stringify(findings)}.`,
       'Reply with ONLY JSON { "hypothesis": string, "evidence": [string], "differs": string (what the new path changes vs the failed approach and why the evidence supports it), "path": "succession" | "blocked" }.', ''].join('\n\n');
-    return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
+    return { rca: await launch(J, ctx, t, { op: 'rca', gen, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
       route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } }) };
   }
   if (live(o)) return { waiting: 'rca live' };
@@ -741,8 +760,10 @@ async function recover(J, ctx, t, S, repeat = null) {
   const wants = [rca.event, ...(Array.isArray(rca.authority) ? rca.authority : [])].filter((e) => AUTHORITY_EVENTS.includes(e));
   if (wants.length) return { blocked: await requestAuthority(J, t.key, wants[0], `RCA ${id} proposes an authority event`) };
   const record = { hypothesis: String(rca.hypothesis ?? ''), evidence: Array.isArray(rca.evidence) ? rca.evidence.map(String) : [], differs: String(rca.differs ?? ''), path: rca.path };
-  if (record.path !== 'succession' || !record.differs.trim() || !record.evidence.length)
-    return { blocked: await J.block(t.key, 'recovery_no_different_path', 'the RCA names no different, evidence-backed path', { op_id: id, rca: record, ...failure }) };
+  const repeated = earlier.some((x) => x.differs.trim() === record.differs.trim());
+  if (record.path !== 'succession' || !record.differs.trim() || !record.evidence.length || repeated)
+    return { blocked: await J.block(t.key, 'recovery_no_different_path', repeated ? 'the RCA repeats a path an earlier analysis already tried' : 'the RCA names no different, evidence-backed path',
+      { op_id: id, rca: record, ...failure, ...(repeated ? { earlier } : {}) }) };
   const sid = opId(ctx.repo(t), t.key, 'succeed', rx);
   const s = J.op(sid);
   if (s?.state === 'recorded') return { succeeded: s.result };
@@ -754,7 +775,7 @@ async function recover(J, ctx, t, S, repeat = null) {
     return { succeeded: J.op(sid).result };
   } catch (e) {
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
-    return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: id, rca: record }) };
+    return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: id, rca: record, ...failure }) };
   }
 }
 

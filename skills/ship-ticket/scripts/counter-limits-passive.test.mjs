@@ -129,6 +129,7 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
   assert.match(src('supervisor.mjs'), /if \(!prior && g\.stuck\) return recover\(J, ctx, t, S, repeatOf\(op, g, seqOf\(S\)\)\);/);
   assert.match(src('supervisor.mjs'), /if \(!prior && g\.stuck\) return recover\(J, ctx, t, ctx\.deps\.readState\(t\), repeatOf\(prefix, g, seq\)\);/);
   assert.doesNotMatch(src('supervisor.mjs'), /g\.stuck\) return \{ parked/, 'an identical repeat never parks');
-  // Waits are never counted: a host hold and a held run lock re-try without limit.
-  assert.match(src('supervisor.mjs'), /const isWait = \(r\) => r\?\.outcome === 'held' \|\| \(r\?\.outcome === 'nothing_ran' && LOCK_CODES\.has\(r\.cause\)\);/);
+  // Waits are never counted: a host hold, a held run lock and an UNCODED (transient) cause re-try without limit (RCA-D11-ROUND2).
+  assert.match(src('supervisor.mjs'), /const waitKind = \(r\) => \(r\?\.outcome === 'held' \? 'held' : r\?\.outcome !== 'nothing_ran' \? null : LOCK_CODES\.has\(r\.cause\) \? 'lock' : r\.coded === true \? null : 'transient'\);/);
+  assert.match(src('supervisor.mjs'), /const isWait = \(r\) => waitKind\(r\) !== null;/);
 });

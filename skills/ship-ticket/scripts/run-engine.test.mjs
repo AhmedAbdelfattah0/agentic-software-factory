@@ -332,6 +332,21 @@ test('AC1b (D11 reviews: Opus MINOR-2, Fable MAJOR-3) a provider failure is neve
   assert.equal(m3.nodes.a.retries, 3, 'accepted without any byte change');
 });
 
+test('AC1c (D11, a hot loop also on main) a worker that dies without an envelope and writes nothing takes the one automatic infra retry, then fails: the drive returns (never a re-dispatch spin), and a mark is always accepted', { skip: N7_SKIP, timeout: 60000 }, async (t) => {
+  const fx = fixture(t, { behaviour: { a: { killGroup: true } } });
+  await init(fx.ctx());
+  const first = await drive(fx.ctx());
+  assert.equal(first.nodes.a.state, 'failed');
+  assert.equal(fx.runs('a').length, 2, 'the first run and its one automatic infra retry');
+  const S = JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
+  assert.ok(S.events.some(e => e.type === 'INFRA_RETRY' && e.cause === 'no_envelope'));
+  assert.match(S.nodes.a.reason, /^worker died without an envelope/);
+  for (let i = 0; i < 2; i++) {
+    await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: `retry ${i}` }));
+    assert.equal((await drive(fx.ctx())).nodes.a.state, 'failed', 'each drive returns');
+  }
+});
+
 // ------------------------------------------------------------------ AC2 lock
 
 test('AC2 a second mutator is refused while the lock is held', async (t) => {

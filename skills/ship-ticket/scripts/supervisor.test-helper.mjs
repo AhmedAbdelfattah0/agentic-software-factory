@@ -124,6 +124,8 @@ process.stdin.on('end', () => {
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
     if (beh['fail_' + leg]) process.exit(3);
+    // D11: the provider fails this leg ONCE (an outage), then works
+    if (beh['fail_once_' + leg]) { const f = path.join(W, 'failed-once-' + key + '-' + leg); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.exit(3); } }
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
     if (sp === 'fail') process.exit(3);
     if (sp === 'usage_limit') { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\n'); return; }

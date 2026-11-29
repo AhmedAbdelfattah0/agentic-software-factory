@@ -1134,8 +1134,8 @@ if (isEntrypoint(import.meta.url)) {
   }).catch(e => {
     process.stderr.write(`run-engine: ${e.message}\n`);
     // D11: every CODED refusal is also printed on stdout, so a caller (the supervisor) tells an engine refusal (the only
-    // no-progress evidence when it repeats unchanged) from a transient failure (a signal, a launch error: a wait). An
-    // uncoded error prints nothing on stdout.
+    // no-progress evidence when it repeats unchanged) from a transient failure (a signal, a launch error: a wait; the
+    // supervisor's waitKind reads the presence of this code). An uncoded error prints nothing on stdout.
     if (typeof e.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(e.code)) process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
     process.exitCode = 1;
   });
