@@ -43,7 +43,7 @@
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
  *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
  *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe. The one exception
- *                   (owner 2026-11-29): a DEFINITE refusal (HTTP 403/404, not a rate limit) of the rules endpoint means no
+ *                   (owner 2026-11-29): a DEFINITE refusal (ghJson `refused`: HTTP 404 or a feature-unavailable 403) of the rules endpoint means no
  *                   ruleset, so no org required workflow rule to detect (recorded in the protection note), not a wait; any
  *                   other rules failure waits (`rules_unreadable`); environments, trees and workflow blobs stay fail-closed.
  * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held: a WAIT, never
@@ -64,15 +64,21 @@
  * Merge. The rules (`rules/branches/<ref>`) and the classic summary of `branches/<ref>` are RECORDED in a `protection` note on
  * every result from that read on (not on an invalid input or the already-merged shortcut, which return before it), and what
  * they enforce is RESPECTED: their required check names must be present on the head, and a required merge queue is
- * `merge_queue_unsupported`. A missing protection, a DEFINITE refusal of the rules endpoint (HTTP 403/404, not a rate limit)
- * or a malformed ENTRY (ignored and counted in the note) is "no extra required names, no queue, org required workflows not
- * checked": never a wait, never a park. Any OTHER rules failure (timeout, 5xx, 429, a malformed body) is a provider wait
+ * `merge_queue_unsupported`. A missing protection, a DEFINITE refusal of the rules endpoint (HTTP 404, or a 403 saying the
+ * feature or resource is not available: ghJson `refused`; never a rate limit, abuse detection or SAML 403) or a malformed ENTRY (ignored and counted in the note) is "no extra required names, no queue, org required workflows not
+ * checked": never a wait, never a park. Any OTHER rules failure (timeout, 5xx, 429, any other 403, a malformed body) is a provider wait
  * (`rules_unreadable`): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory control. The
  * BRANCH read itself (the live base tip, a plain repository read) is required: unreadable -> a wait (`base_tip_unreadable`).
- * INTERNAL MERGE SERIALIZATION: the Factory is never its own concurrent writer. mergeStep does not launch a ticket's merge while
- * another ticket's merge op onto the same repository and base branch is unsettled (running, acted not yet settled, or
- * ambiguous): a wait (`sibling_merge_unsettled`, journal-derived, never a Block). The next run re-reads the live base, so a
- * sibling that merged first makes it `base_moved` (revalidation by succession), never a merge onto the moved tip.
+ * INTERNAL MERGE SERIALIZATION (RCA-PR6B-SIBLING-HOLD-ROUND2): serialized at the ACT, not at the launch. Right before its
+ * marker, the merge child exclusively creates the act CLAIM of its repository + base branch (`<wave journal dir>/merge-claims`,
+ * claimOf). A claim held by another op -> nothing sent, no marker: the wait `sibling_merge_unsettled` (the op's wait cause in
+ * the journal; never a Block, park or count). The final live-base re-read runs UNDER the claim, so a ticket that lost the race
+ * sees the moved tip: `prevented: base_moved` (revalidation by succession), never a merge onto it. A merely waiting sibling
+ * (CI pending, mergeable_state blocked) never holds the claim, so it holds nobody. settleMerge releases a claim whose holder is
+ * recorded, waiting (sent nothing) or gone from the journal; a live or AMBIGUOUS holder keeps it. OWNER ITEM: a Blocked
+ * ticket whose merge stays ambiguous (it may have landed) holds every later same-repository, same-base ticket of the wave as a
+ * wait until the owner resolves that merge. SCOPE: per wave; a second Factory wave merging onto the same base is not
+ * serialized against this one and is part of the accepted EXTERNAL-writer residual below.
  * BASE FRESHNESS, the boundary: the Factory guarantees the exact head (`--match-head-commit`; live PR head == pushed ==
  * reviewed commit) and Factory-side base freshness: the live base tip against the recorded base (`base_moved`), the
  * `mergeable_state` gate (`behind` -> `base_moved`), a final live-base re-read before the marker, the already-merged shortcut
@@ -97,7 +103,7 @@
  *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
  *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -367,15 +373,17 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
 };
 /**
  * One read-only `gh api` call -> { ok, value } | { ok: false, reason, refused }. `pages`: --paginate --slurp (an array of pages).
- * The reason keeps the `HTTP nnn` gh prints on stderr; `refused` is a DEFINITE refusal: HTTP 403 or 404, not a rate limit
- * (GitHub also answers a secondary rate limit with 403, naming it), no timeout.
+ * The reason keeps the `HTTP nnn` gh prints on stderr. `refused` is a DEFINITE "not available here": HTTP 404 (the resource or
+ * feature is missing), or an HTTP 403 whose message says the feature or resource is not available (`Upgrade to GitHub Pro`,
+ * `Resource not accessible`). Any other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout are NOT refused.
+ * UNVERIFIED: the 403 wordings are GitHub's documented messages as recalled, not captured from the consumer repository.
  */
 function ghJson(gh, path, { pages = false } = {}) {
   const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
   if (r.status !== 0) {
     const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
     return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
-      refused: !r.timedOut && !limited && (http === '403' || http === '404') };
+      refused: !r.timedOut && !limited && (http === '404' || (http === '403' && /Upgrade to GitHub Pro|Resource not accessible/i.test(String(r.stderr ?? '')))) };
   }
   try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
 }
@@ -506,8 +514,8 @@ export function captureCi(gh, repo, head, dir) {
  * plain repository read on every plan; unreadable -> tip null, a wait at the caller, because base freshness cannot be checked).
  * The protection reads are BEST-EFFORT and RECORDED (`protection`): when readable they give the required check NAMES (rulesets
  * `required_status_checks` plus the classic summary contexts/checks of a protected branch) and whether a merge queue is
- * required; a malformed entry is ignored and counted in the note. A DEFINITE refusal of the rules endpoint (HTTP 403/404, not a
- * rate limit) means no rules: no extra names, no queue, never a wait. Any OTHER rules failure (timeout, 5xx, 429, a malformed
+ * required; a malformed entry is ignored and counted in the note. A DEFINITE refusal of the rules endpoint (ghJson `refused`:
+ * HTTP 404 or a feature-unavailable 403) means no rules: no extra names, no queue, never a wait. Any OTHER rules failure (timeout, 5xx, 429, another 403, a malformed
  * body) leaves `rules` null: the caller waits (`rules_unreadable`), because an undetected merge queue would enqueue the merge
  * (exit 0) and take it out of the Factory's control. -> { tip, required, merge_queue, rules (list, or null), protection }.
  */
@@ -542,7 +550,7 @@ export function requiredChecks(gh, repo, ref) {
 
 /**
  * Read the effective deploy configuration (AC4) and decide; a failed environments, tree or workflow read -> { unreadable }.
- * `rules` is requiredChecks' rule list: [] after a DEFINITE refusal of the rules endpoint (HTTP 403/404) means no org required
+ * `rules` is requiredChecks' rule list: [] after a DEFINITE refusal of the rules endpoint (ghJson `refused`) means no org required
  * workflow rule exists to detect (recorded in the protection note), never a wait (owner 2026-11-29); null (any other failure)
  * is already the caller's `rules_unreadable` wait.
  */
@@ -567,6 +575,33 @@ export function readCoupling(gh, repo, rules, trees, authorized) {
 const out = (o) => ({ schema: RESULT_SCHEMA, ...o });
 const decideOutcome = (failures) => (failures.some((f) => f.kind === 'authority') ? 'needs_owner_authority' : failures.some((f) => f.kind === 'hard') ? 'prevented' : failures.length ? 'held' : null);
 export const markerOf = (inputFile) => `${inputFile}.acting`;
+/** The act claim of one repository + base branch inside the wave's journal directory (per wave: see the header). */
+export const claimOf = (dir, repo, base) => join(dir, 'merge-claims', `${sha256(`${String(repo).toLowerCase()}|${base}`).slice(0, 32)}.claim`);
+/** Create the claim exclusively (content: the claiming op's input file and head); an existing claim of THIS op is kept. */
+function takeClaim(input, inputFile) {
+  if (typeof input.claim !== 'string' || !input.claim) return { ok: false, reason: 'no claim path in the input' };
+  mkdirSync(dirname(input.claim), { recursive: true });
+  try { const fd = openSync(input.claim, 'wx', 0o600); try { writeFileSync(fd, JSON.stringify({ input: inputFile, head: input.head_sha, ticket: input.ticket?.key ?? null })); fsyncSync(fd); } finally { closeSync(fd); } return { ok: true }; }
+  catch (e) {
+    if (e.code !== 'EEXIST') return { ok: false, reason: `claim ${e.code}` };
+    const c = readJson(input.claim);
+    return c?.input === inputFile ? { ok: true } : { ok: false, reason: `the merge act of ${c?.ticket ?? 'another op'} onto the same base is not settled (claim held)` };
+  }
+}
+/**
+ * Release every claim of this wave whose holder sent nothing or is settled: holder op recorded, waiting (re-armed, no pid,
+ * no marker), or gone from the journal. A live holder (running) and an AMBIGUOUS one (a possibly-sent merge) keep it.
+ */
+function releaseClaims(J) {
+  const dir = J.paths?.dir ? join(J.paths.dir, 'merge-claims') : null;
+  let names = [];
+  try { names = dir ? readdirSync(dir) : []; } catch { return; }
+  for (const n of names) {
+    const c = readJson(join(dir, n));
+    const o = Object.values(J.doc.ops).find((x) => x.op === MERGE_OP && x.files?.input === c?.input);
+    if (!o || o.state === 'recorded' || isWaiting(o)) rmSync(join(dir, n), { force: true });
+  }
+}
 function writeMarker(file) { const fd = openSync(file, 'wx', 0o600); try { writeFileSync(fd, 'acting\n'); fsyncSync(fd); } finally { closeSync(fd); } }
 
 /**
@@ -611,7 +646,7 @@ export async function runMerge(input, inputFile, io = {}) {
   failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
   if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
   // Branch Protection is optional: its reads are recorded (protection note) and an enforced merge queue is respected; an absent
-  // protection or a definite 403/404 is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
+  // protection or a definite refusal (404, feature-unavailable 403) is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
   const res = (o) => out({ ...o, protection: req?.protection ?? null });
   if (req && req.rules === null) failures.push(pending('rules_unreadable', req.protection.rules)); // transient: a provider wait
@@ -649,11 +684,16 @@ export async function runMerge(input, inputFile, io = {}) {
   if (input.mode === 'validate') return res({ acted: false, outcome: 'validated', failures });
   const verdict = decideOutcome(failures);
   if (verdict) return res({ acted: false, outcome: verdict, failures });
-  // a last live base re-read right before the marker: it narrows the window to the merge call itself; it cannot close it (no
-  // expected-base parameter exists). An external writer inside that window is the residual the owner accepts.
+  // INTERNAL MERGE SERIALIZATION: the act CLAIM of this repository + base (exclusive create, like the marker). Another op holds
+  // it -> nothing is sent, no marker: a wait. Released by settleMerge (releaseClaims), or here when this run sends nothing.
+  const claim = takeClaim(input, inputFile);
+  if (!claim.ok) return res({ acted: false, outcome: 'held', failures: [pending('sibling_merge_unsettled', claim.reason)] });
+  const unclaim = (o) => { rmSync(input.claim, { force: true }); return res(o); };
+  // the last live base re-read, UNDER the claim (a sibling that merged first is seen here): it narrows the window to the merge
+  // call itself; it cannot close it (no expected-base parameter exists). An EXTERNAL writer inside that window is the accepted residual.
   const last = ghJson(gh, `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
-  if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return res({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
-  if (B1 && last.value.commit.sha !== B1.sha) return res({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
+  if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
+  if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
   const [owner, name] = input.repo.split('/');
@@ -720,18 +760,6 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
   const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
-  // INTERNAL MERGE SERIALIZATION (owner): the Factory is never its own concurrent writer. While another ticket's merge op onto the
-  // same repository and base branch is unsettled, this ticket's merge is not launched: a WAIT (never a Block, park or count),
-  // derived from the journal every tick. The next run after the sibling settles re-reads the live base (base_moved if it merged).
-  const sib = siblingInFlight(J, key, pub);
-  if (sib) {
-    const reason = `merge op ${sib.op_id} of ${sib.ticket} onto the same base is not settled (${sib.state === 'ambiguous' ? 'ambiguous: it may have merged' : sib.pid ? 'its child is running or unsettled' : 'launched, not released'})`;
-    if (isWaiting(cur)) {
-      const now = new Date().toISOString();
-      await J.update(cur.op_id, { wait: { kind: 'held', cause: 'sibling_merge_unsettled', reason, count: (cur.wait?.count ?? 0) + 1, since: cur.wait?.since ?? now, last_at: now, keys: [cur.wait?.keys?.[1] ?? null, null] } });
-    }
-    return { held: 'sibling_merge_unsettled', sibling: sib.op_id, reason, ...telemetry };
-  }
   if (isWaiting(cur)) {
     // the existing no-progress rule, for a journal-local cause only: the same cause on the last two runs with the engine seq and
     // the merged set unchanged -> PARKED no_progress (no child, no write) until either moves. Provider causes are never parked.
@@ -743,23 +771,6 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   }
   // the first run of this head (or a legacy recorded non-terminal attempt): a new op
   return { merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') };
-}
-
-/**
- * Another ticket's merge op onto the same repository and base branch that is NOT settled: running or acted and not yet
- * settled, launched but not released, or ambiguous (it may have merged). A waiting op (re-armed, no pid: provably invoked
- * nothing) and a recorded one are settled. The base comes from the op's own input file; an input that cannot be read or names
- * no base counts as the same base (fail closed: a wait, never a concurrent merge).
- */
-function siblingInFlight(J, key, pub) {
-  for (const o of Object.values(J.doc.ops)) {
-    if (o.op !== MERGE_OP || o.ticket === key || o.state === 'recorded' || isWaiting(o)) continue;
-    const inp = readJson(o.files?.input);
-    if (typeof inp?.repo === 'string' && inp.repo.toLowerCase() !== pub.repo.toLowerCase()) continue;
-    if (typeof inp?.base === 'string' && inp.base !== pub.base) continue;
-    return o;
-  }
-  return null;
 }
 
 /** A merge op re-armed by a hold or a proven-no-effect launch failure: at intent, no pid (re-run under the SAME id, D11). */
@@ -790,7 +801,7 @@ function childInput(ctx, J, t, S, pub, mode) {
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
   return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
-    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, base: pub.base, number: pub.number, head_sha: pub.head_sha,
+    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, base: pub.base, claim: J.paths?.dir ? claimOf(J.paths.dir, pub.repo, pub.base) : null, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
 }
 
@@ -799,6 +810,11 @@ function childInput(ctx, J, t, S, pub, mode) {
  * the merge command is ambiguous until a probe confirms it, a bounded number of times, then the ticket alone is Blocked.
  */
 export async function settleMerge(J, ctx, o) {
+  const r = await settleMergeOp(J, ctx, o);
+  releaseClaims(J); // after every settle: a claim whose holder sent nothing or is settled goes (journal-derived, no timer)
+  return r;
+}
+async function settleMergeOp(J, ctx, o) {
   const { deps } = ctx;
   if (o.state === 'intent' && !o.pid) {
     if (o.op !== MERGE_OP) return ctx.act(J, ctx, o); // a read-only child never released: nothing ran, act now

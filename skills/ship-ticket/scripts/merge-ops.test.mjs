@@ -6,7 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync, mkdirSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
@@ -253,7 +253,7 @@ function child(t, over = {}) {
   const S = Buffer.from(JSON.stringify(greenState(over.state)));
   writeFileSync(state, S);
   const input = { schema: INPUT_SCHEMA, mode: 'automatic', ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: [] }, classes: [], scope: SCOPE, repo: REPO, number: 7, head_sha: HEAD,
-    state_file: state, state_sha256: createHash('sha256').update(S).digest('hex'), candidate_id: X, merged: [], earlier_migrations: [], ...over.input };
+    state_file: state, state_sha256: createHash('sha256').update(S).digest('hex'), candidate_id: X, merged: [], earlier_migrations: [], claim: join(dir, 'claims', 'c.claim'), ...over.input };
   const git = over.git ?? ((cwd, args) => (args[0] === 'rev-parse' ? { status: 0, stdout: `${HEAD}\n` } : { status: 0, stdout: '' }));
   const inputFile = join(dir, 'in.json');
   const candidate = over.candidate ?? (() => ({ candidate_id: X }));
@@ -297,14 +297,14 @@ test('owner 2026-11-29: Branch Protection is OPTIONAL: absent, non-strict or ref
   const odd = await run({ world: { rules: [null, { type: 'required_status_checks', parameters: { required_status_checks: 'x' } }, { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 5 }, { context: 'lint' }] } }] } });
   assert.deepEqual([odd.r.protection.rules, odd.r.protection.required], ['read (3 malformed entries ignored)', ['lint']]);
   // a DEFINITE refusal of the rules endpoint (HTTP 403 on a plan without rulesets, or 404) with a readable branch: proceeds
-  for (const code of [403, 404]) {
+  for (const code of [403, '403-upgrade', 404]) {
     const x = await run({ world: { fail: { [RULES]: code } } });
     assert.deepEqual([x.r.outcome, mergeCalls(x.c.worldFile).length], ['merged', 1], `${code}: ${JSON.stringify(x.r.failures)}`);
-    assert.match(x.r.protection.rules, new RegExp(`^not available \\(exit 1: HTTP ${code}\\): no rules, no merge queue, org required workflows not checked$`));
+    assert.match(x.r.protection.rules, new RegExp(`^not available \\(exit 1: HTTP ${String(code).slice(0, 3)}\\): no rules, no merge queue, org required workflows not checked$`));
     assert.deepEqual([x.r.protection.required, x.r.protection.merge_queue], [[], false]);
   }
   // any OTHER rules failure (rate limit 429, 5xx, timeout, a malformed body) is a WAIT: an undetected merge queue would enqueue
-  for (const [label, world] of [['429', { fail: { [RULES]: 429 } }], ['403 secondary rate limit', { fail: { [RULES]: '403-rate' } }], ['500', { fail: { [RULES]: true } }], ['timeout', { fail: { [RULES]: 'timeout' } }], ['malformed', { rules: { wrong: 'type' } }]]) {
+  for (const [label, world] of [['429', { fail: { [RULES]: 429 } }], ['403 secondary rate limit', { fail: { [RULES]: '403-rate' } }], ['403 abuse detection', { fail: { [RULES]: '403-abuse' } }], ['403 SAML', { fail: { [RULES]: '403-saml' } }], ['500', { fail: { [RULES]: true } }], ['timeout', { fail: { [RULES]: 'timeout' } }], ['malformed', { rules: { wrong: 'type' } }]]) {
     const x = await run({ world });
     assert.deepEqual([x.r.acted, x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], [false, 'held', ['rules_unreadable'], 0], `${label}: ${JSON.stringify(x.r.failures)}`);
     assert.match(x.r.protection.rules, /^unreadable \(/, label);
@@ -616,69 +616,93 @@ test('supervisor: lost response after the merge -> ambiguous -> a read-only prob
   assert.deepEqual(perTicketMerges(dir), { T1: 1 });
 });
 
-test('supervisor: the merge child dies after its marker -> ambiguous, bounded probes, then only that ticket is Blocked; never replayed; a same-base sibling WAITS (it may have merged)', { skip: SKIP }, async (t) => {
-  const { dir } = await wave(t, [{ key: 'T1', world: { merge: 'kill_parent' } }, { key: 'T2' }]);
-  const J = await runWith(dir, 16);
-  const m = Object.values(J.ops).find((o) => o.op === 'merge' && o.ticket === 'T1');
+/** A wave whose tickets marked `shared` read ONE base tip (an applied merge advances it, as on GitHub). */
+async function sharedWave(t, tickets) {
+  const w = await wave(t, tickets.map((x) => (x.shared ? { ...x, world: { ...x.world, shared_base: '@SHARED' } } : x)));
+  for (const x of tickets) if (x.shared) { const f = join(w.dir, `gh-${x.key}.json`); writeFileSync(f, readFileSync(f, 'utf8').replaceAll('"@SHARED"', JSON.stringify(join(w.dir, 'base-tip')))); }
+  return w;
+}
+const claimsLeft = (dir) => { try { return readdirSync(join(journalPaths(join(dir, 'journal'), WAVE_ID).dir, 'merge-claims')); } catch { return []; } };
+const opOf = (J, key) => Object.values(J.ops).find((o) => o.op === 'merge' && o.ticket === key);
+
+test('act claim: two (and three) same-base tickets green in the SAME tick: exactly one merge, every other one prevented base_moved; no claim residue, no Block', { skip: SKIP, timeout: 900000 }, async (t) => {
+  for (let i = 0; i < 20; i++) {
+    const { dir } = await sharedWave(t, [{ key: 'T1', shared: true }, { key: 'T2', shared: true }]);
+    const J = await runWith(dir, 8);
+    const outcomes = ['T1', 'T2'].map((k) => J.ship_ready[k]?.merge).sort();
+    assert.deepEqual(outcomes, ['merged', 'prevented'], `run ${i}: ${JSON.stringify(J.ship_ready)}`);
+    const loser = ['T1', 'T2'].find((k) => J.ship_ready[k].merge === 'prevented');
+    assert.ok(J.ship_ready[loser].failures.some((f) => f.code === 'base_moved'), `run ${i}: ${JSON.stringify(J.ship_ready[loser])}`);
+    assert.equal(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1, `run ${i}: one merge call`);
+    assert.deepEqual([J.blocked, claimsLeft(dir)], [{}, []], `run ${i}`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const { dir } = await sharedWave(t, [{ key: 'T1', shared: true }, { key: 'T2', shared: true }, { key: 'T3', shared: true }]);
+  const J = await runWith(dir, 10);
+  assert.deepEqual(['T1', 'T2', 'T3'].map((k) => J.ship_ready[k]?.merge).sort(), ['merged', 'prevented', 'prevented'], JSON.stringify(J.ship_ready));
+  assert.equal(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1);
+  assert.deepEqual(claimsLeft(dir), []);
+});
+
+test('act claim: a merely WAITING sibling (mergeable_state blocked, or CI in progress) holds NOBODY: the green ones merge; it later sends onto the moved base -> prevented base_moved', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const wait of [{ pr: { ...greenWorld().pr, mergeable_state: 'blocked' } }, { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] }]) {
+    const { dir } = await sharedWave(t, [{ key: 'T1', shared: true, world: wait }, { key: 'T2', shared: true }, { key: 'T3' }]);
+    const J = await runWith(dir, 8);
+    assert.deepEqual([J.ship_ready.T2?.merge, J.ship_ready.T3?.merge], ['merged', 'merged'], JSON.stringify(J.ship_ready));
+    // T1 never sent: it is still waiting, or its next run already saw the base T2 moved (prevented base_moved, revalidation)
+    assert.ok(J.ship_ready.T1 === undefined || J.ship_ready.T1.failures.some((x) => x.code === 'base_moved'), JSON.stringify(J.ship_ready.T1));
+    // the human clears T1's condition: it now acts and sees the base T2 moved -> prevented base_moved (revalidation), never a merge
+    const f = join(dir, 'gh-T1.json'), W = JSON.parse(readFileSync(f, 'utf8'));
+    W.pr.mergeable_state = 'clean'; W.runs = [{ id: 900, run_attempt: 1, status: 'completed' }]; writeFileSync(f, JSON.stringify(W));
+    const J2 = await runWith(dir, 6);
+    assert.equal(J2.ship_ready.T1?.merge, 'prevented', JSON.stringify(J2.ship_ready.T1));
+    assert.ok(J2.ship_ready.T1.failures.some((x) => x.code === 'base_moved'));
+    assert.deepEqual([perTicketMerges(dir), J2.blocked, claimsLeft(dir)], [{ T2: 1, T3: 1 }, {}, []]);
+  }
+});
+
+test('supervisor: the merge child dies after its marker -> ambiguous, bounded probes, then only that ticket is Blocked; never replayed; its claim holds a same-base sibling as a journal-visible WAIT; other base or repo unaffected', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const rel = { remote: 'origin', identity: `github.com/${REPO}`, ref: 'release', sha: BASE, merge_base: MB };
+  const OTHER = 'other-owner/other-repo';
+  const oth = { remote: 'origin', identity: `github.com/${OTHER}`, ref: 'main', sha: BASE, merge_base: MB };
+  const { dir } = await wave(t, [
+    { key: 'T1', world: { merge: 'kill_parent' } },
+    { key: 'T2', world: { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] } }, // same repo + base: CI first, then held
+    { key: 'T3', state: { base: rel, ship_ready: { ...greenState().ship_ready, base: rel } }, world: { pr: { ...greenWorld().pr, base: { ref: 'release', sha: BASE, repo: { full_name: REPO } } } } }, // other base
+    { key: 'T4', state: { base: oth, ship_ready: { ...greenState().ship_ready, base: oth } }, world: { repo: OTHER, pr: { ...greenWorld().pr, base: { ref: 'main', sha: BASE, repo: { full_name: OTHER } } } } }, // other repo, same base name
+  ]);
+  { const f4 = join(dir, 'gh-T4.json'); writeFileSync(f4, readFileSync(f4, 'utf8').replaceAll(REPO, OTHER)); } // its CI evidence names its own repository
+  await runWith(dir, 12); // T1 sends (claim, marker) and dies; T2 is still on its own CI
+  const f2 = join(dir, 'gh-T2.json'), W2 = JSON.parse(readFileSync(f2, 'utf8')); W2.runs = [{ id: 900, run_attempt: 1, status: 'completed' }]; writeFileSync(f2, JSON.stringify(W2));
+  const J = await runWith(dir, 6);
+  const m = opOf(J, 'T1');
   assert.equal(m.state, 'ambiguous');
   assert.equal(J.blocked.T1?.code, 'ambiguous_unresolved');
   assert.equal(J.blocked.T1.op_id, m.op_id, 'the Block names the op');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'merge.probe' && o.probe_of === m.op_id).length, 3);
-  // owner (internal merge serialization): T1's merge may have landed on the shared base, so T2 never merges past it; it waits,
-  // never Blocked, never recorded, the evidence naming T1's op
-  assert.deepEqual([J.ship_ready.T2, J.blocked.T2, Object.values(J.ops).some((o) => o.ticket === 'T2' && o.op === 'merge')], [undefined, undefined, false]);
-  const r = await tick(opts(dir), deps(dir, { env: { ...deps(dir).env, FAKE_GH_DIR: dir } }));
-  assert.deepEqual([r.out.tickets.T2.held, r.out.tickets.T2.sibling], ['sibling_merge_unsettled', m.op_id], JSON.stringify(r.out.tickets.T2));
-  assert.match(r.out.tickets.T2.reason, /ambiguous/);
-  assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'the ambiguous merge was attempted once and never replayed; no sibling merge');
+  // T1's merge may have landed: its claim is kept, so T2 never merges past it; T2 waits (never Blocked), visible in the journal
+  // (the last tick may have re-run the SAME op: intent between runs, acted while its child re-checks)
+  assert.deepEqual([J.ship_ready.T2, J.blocked.T2, ['intent', 'acted'].includes(opOf(J, 'T2')?.state), opOf(J, 'T2')?.wait?.cause], [undefined, undefined, true, 'sibling_merge_unsettled'], JSON.stringify(opOf(J, 'T2')));
+  assert.match(opOf(J, 'T2').wait.reason, /T1/);
+  assert.equal(claimsLeft(dir).length, 1, 'the ambiguous holder keeps its claim');
+  assert.deepEqual([J.ship_ready.T3?.merge, J.ship_ready.T4?.merge], ['merged', 'merged'], JSON.stringify([opOf(J, 'T4')?.wait ?? null, J.blocked.T4 ?? null]));
+  assert.deepEqual(perTicketMerges(dir), { T1: 1, T3: 1, T4: 1 }, 'the ambiguous merge was attempted once and never replayed; no same-base sibling merge');
 });
 
-test('owner: the Factory SERIALIZES its own sibling merges onto one base; tickets on different bases are not held', { skip: SKIP }, async (t) => {
-  // one base tip shared by both tickets' worlds: T1's merge advances it, as a real merge does
-  const shared = (dir) => join(dir, 'base-tip');
-  const { dir } = await wave(t, [{ key: 'T1', world: { shared_base: '@SHARED' } }, { key: 'T2', world: { shared_base: '@SHARED' } }]);
-  for (const k of ['T1', 'T2']) { const f = join(dir, `gh-${k}.json`); writeFileSync(f, readFileSync(f, 'utf8').replaceAll('"@SHARED"', JSON.stringify(shared(dir)))); }
-  const env = { ...deps(dir).env, FAKE_GH_DIR: dir };
-  const r1 = await tick(opts(dir), deps(dir, { env }));
-  assert.ok(r1.out.tickets.T1.merging, JSON.stringify(r1.out.tickets));
-  assert.equal(r1.out.tickets.T2.held, 'sibling_merge_unsettled', 'T2 does not launch while T1\'s merge op (launched this tick) is unsettled');
-  assert.ok(!Object.values(journal(dir).ops).some((o) => o.ticket === 'T2' && o.op === 'merge'));
-  const J = await runWith(dir, 12);
-  assert.equal(J.ship_ready.T1?.merge, 'merged');
-  // after T1 merged, T2's merge re-reads the live base: moved -> prevented base_moved (revalidation), never a merge on a moved tip
-  assert.equal(J.ship_ready.T2?.merge, 'prevented', JSON.stringify(J.ship_ready.T2));
-  assert.ok(J.ship_ready.T2.failures.some((f) => f.code === 'base_moved'), JSON.stringify(J.ship_ready.T2.failures));
-  assert.deepEqual([perTicketMerges(dir), J.blocked], [{ T1: 1 }, {}]);
-  // different base branches: both launch in the same tick
-  const rel = { remote: 'origin', identity: `github.com/${REPO}`, ref: 'release', sha: BASE, merge_base: MB };
-  const b = await wave(t, [{ key: 'T1' }, { key: 'T2', state: { base: rel, ship_ready: { ...greenState().ship_ready, base: rel } }, world: { pr: { ...greenWorld().pr, base: { ref: 'release', sha: BASE, repo: { full_name: REPO } } } } }]);
-  const rb = await tick(opts(b.dir), deps(b.dir, { env: { ...deps(b.dir).env, FAKE_GH_DIR: b.dir } }));
-  assert.ok(rb.out.tickets.T1.merging && rb.out.tickets.T2.merging, JSON.stringify(rb.out.tickets));
-  const Jb = await runWith(b.dir, 6);
-  assert.deepEqual([Jb.ship_ready.T1?.merge, Jb.ship_ready.T2?.merge], ['merged', 'merged']);
-});
-
-test('owner: the sibling hold is journal-derived (every tick re-reads it: a restart changes nothing), a WAIT that never Blocks, its evidence in the held op\'s wait record', { skip: SKIP, timeout: 120000 }, async (t) => {
-  const { dir } = await wave(t, [{ key: 'T1' }, { key: 'T2' }]);
-  const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
-  const quick = fakeMergeLauncher((input) => (input.ticket.key === 'T1' ? MIG : HELD));
-  const t2 = () => mergeOpsOf(dir).find((o) => o.ticket === 'T2');
-  // T1 parks no_progress (a journal-local cause, no child): T2 then runs and holds on its own CI, so it owns a waiting merge op
-  for (let i = 0; i < 12 && !t2()?.wait; i++) await tick(opts(dir), deps(dir, { startLauncher: quick, isAlive: () => false }));
-  assert.equal(t2()?.wait?.cause, 'ci_runs_in_progress', JSON.stringify(t2()));
-  // T1 wakes (its engine state moves) and its merge child keeps running (a real live group)
-  const slow = spawn('sleep', ['120'], { detached: true, stdio: 'ignore' });
-  t.after(() => { try { process.kill(-slow.pid, 'SIGKILL'); } catch { /* gone */ } });
-  const live = () => { const ee = new EventEmitter(); ee.pid = slow.pid; ee.unref = () => {}; ee.stdin = { on: () => {}, end: (_b, cb) => cb() }; return ee; };
-  const S = JSON.parse(readFileSync(join(dir, 'state', 'T1.json'), 'utf8')); S.seq += 1; writeFileSync(join(dir, 'state', 'T1.json'), JSON.stringify(S));
-  const launcher = (a) => (JSON.parse(readFileSync(a.spec.args.at(-1), 'utf8')).ticket.key === 'T1' ? live() : quick(a));
-  for (let i = 0; i < 6; i++) await tick(opts(dir), deps(dir, { startLauncher: launcher }));
-  const J = journal(dir);
-  const t1 = Object.values(J.ops).find((o) => o.ticket === 'T1' && o.op === 'merge');
-  assert.deepEqual([t1.pid, t1.state], [slow.pid, 'acted'], 'T1\'s merge child is still running');
-  assert.deepEqual([J.blocked, J.ship_ready.T2], [{}, undefined], 'never a Block, never recorded');
-  assert.deepEqual([t2().state, t2().pid, t2().wait.cause], ['intent', undefined, 'sibling_merge_unsettled'], JSON.stringify(t2()));
-  assert.ok(t2().wait.reason.includes(t1.op_id), t2().wait.reason);
+test('act claim: the holder crashes between its claim and its marker -> nothing was sent, the claim is released at the next settle, one merge in total', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await sharedWave(t, [{ key: 'T1', shared: true, world: { kill_at_branch_read: 2 } }, { key: 'T2', shared: true }]);
+  const J = await runWith(dir, 10);
+  assert.ok(!existsSync(`${opOf(J, 'T1').files.input}.acting`) || J.ship_ready.T1, 'T1 crashed before its marker');
+  assert.deepEqual(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1, JSON.stringify(perTicketMerges(dir)));
+  assert.ok(['T1', 'T2'].some((k) => J.ship_ready[k]?.merge === 'merged'), JSON.stringify(J.ship_ready));
+  assert.deepEqual([J.blocked, claimsLeft(dir)], [{}, []]);
+  // a claim whose holder op is not in the journal (a crash before its intent, another run) is released by the next settle too
+  const b = await wave(t, [{ key: 'T1' }]);
+  const { claimOf } = await import('./merge-ops.mjs');
+  const c = claimOf(journalPaths(join(b.dir, 'journal'), WAVE_ID).dir, REPO, 'main');
+  mkdirSync(dirname(c), { recursive: true }); writeFileSync(c, JSON.stringify({ input: '/gone/in.json', head: HEAD, ticket: 'T9' }));
+  const Jb = await runWith(b.dir, 8);
+  assert.deepEqual([Jb.ship_ready.T1?.merge, claimsLeft(b.dir), Jb.blocked], ['merged', [], {}], JSON.stringify(opOf(Jb, 'T1')));
 });
 
 // ------------------------------------------------------------------------------------------------- D11: a wait keeps its op

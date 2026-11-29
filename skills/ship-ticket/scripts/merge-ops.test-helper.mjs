@@ -7,6 +7,7 @@
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
  *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
+ *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only),
  *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
  *          several worlds: read on every call, advanced by an applied merge),
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
@@ -88,10 +89,13 @@ export function fakeGh(worldFile) {
     const path = args.at(-1), pages = args.includes('--slurp');
     const f = Object.entries(W.fail ?? {}).find(([p]) => path.startsWith(p))?.[1];
     if (f === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
-    if (f === 403) return fail(1, 'gh: Resource not accessible by integration (HTTP 403)');
+    if (f === 403) return fail(1, 'gh: Resource not accessible by integration (HTTP 403)'); // see also 403-upgrade/-abuse/-saml/-rate
     if (f === 404) return fail(1, 'gh: Not Found (HTTP 404)');
     if (f === 429) return fail(1, 'gh: API rate limit exceeded for installation (HTTP 429)');
     if (f === '403-rate') return fail(1, 'gh: You have exceeded a secondary rate limit (HTTP 403)');
+    if (f === '403-upgrade') return fail(1, 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)');
+    if (f === '403-abuse') return fail(1, 'gh: You have triggered an abuse detection mechanism. (HTTP 403)');
+    if (f === '403-saml') return fail(1, 'gh: Resource protected by organization SAML enforcement. (HTTP 403)');
     if (f) return fail();
     const R = `repos/${W.repo}`;
     const page = (list, key) => (pages ? [{ total_count: list.length, [key]: list }] : { total_count: list.length, [key]: list });
@@ -110,6 +114,9 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
     if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
     if (path.startsWith(`${R}/branches/`)) {
+      W.branch_reads = (W.branch_reads ?? 0) + 1; save();
+      // a crash of the merge child at its n-th branch read (the 2nd is the re-read under the act claim, before the marker)
+      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL');
       if (Array.isArray(W.branch_seq) && W.branch_seq.length) { W.branch.commit.sha = W.branch_seq.shift(); save(); }
       return ok(W.branch);
     }
