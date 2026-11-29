@@ -29,9 +29,9 @@ export function greenWorld(over = {}) {
     url: `${ORIGIN}/repos/${REPO}/check-runs/501`, app: { slug: 'github-actions' }, output: { annotations_count: 0 } };
   return {
     repo: REPO,
-    pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
+    pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, mergeable_state: 'clean', merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
-    check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false }, jobs: { '900-1': [job] }, annotations: {},
+    check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false, commit: { sha: BASE } }, status: { state: 'success', statuses: [] }, jobs: { '900-1': [job] }, annotations: {},
     environments: [], rules: [{ type: 'pull_request' }],
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
@@ -72,6 +72,7 @@ export function fakeGh(worldFile) {
     }
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
+    if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs, 'workflow_runs'));
     let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
     if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));

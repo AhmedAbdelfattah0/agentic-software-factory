@@ -9,15 +9,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
   runMerge, runProbe, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
-import { tick } from './supervisor.mjs';
+import { tick, sweep } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
-import { makeWorld, worldDeps, opts, journal, journalFile, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
 import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X } from './merge-ops.test-helper.mjs';
@@ -50,6 +50,61 @@ test('AC1: only an explicit scope covers a ticket; `all` never covers a sensitiv
   assert.equal(nodeStateOf({ merge: 'needs-owner-authority' }), 'waiting_owner');
   assert.equal(nodeStateOf({ merge: 'merged' }), 'merged');
   assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
+});
+
+test('R1 #1: the sensitive classes come from the engine\'s REAL label fields (config.riskLabels + every node\'s risk), not a made-up top-level field', async () => {
+  const { earlierMigrations } = await import('./merge-ops.mjs');
+  const m = { merge_strategy: 'automatic', merge_scope: SCOPE };
+  const S = { config: { riskLabels: ['payments'] }, nodes: { n1: { risk: [] }, n2: { risk: ['migration', 'tenancy'] } } }; // the engine state shape (run-engine.mjs)
+  assert.deepEqual(coverage(m, { merge_class: STD }, S).reasons, ['sensitive_class_not_covered:migrations', 'sensitive_class_not_covered:payments', 'sensitive_class_not_covered:rls']);
+  assert.deepEqual(coverage({ ...m, merge_scope: { ...SCOPE, tickets: 'STANDARD-only', payments: true } }, { merge_class: STD }, { config: { riskLabels: ['payments'] } }).reasons, ['profile_outside_scope'], 'a labelled ticket is not STANDARD-only');
+  // migration order: an earlier ticket that is a migration only through its engine labels is ordered ahead too (Opus MINOR 6)
+  const manifest = { tickets: [{ key: 'T0' }, { key: 'T1', merge_class: STD }, { key: 'T2', merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }] };
+  const states = { T0: { nodes: { a: { risk: ['schema'] } } }, T1: {}, T2: {} };
+  assert.deepEqual(earlierMigrations(manifest, 'T2', (k) => states[k]), ['T0']);
+});
+
+test('R1 #2: AC4 fails closed on YAML the line scan cannot read: flow mappings, inline reusable calls, anchors/aliases, multi-doc, deploy/workflow_call keys', () => {
+  const unk = (text) => workflowCoupling(text).unknown;
+  assert.ok(unk('jobs:\n  deploy: {runs-on: ubuntu-latest, environment: production, steps: [{run: x}]}\n').length, 'flow mapping (the environment inside it)');
+  assert.ok(unk('jobs:\n  d: { uses: org/repo/.github/workflows/deploy.yml@v1, secrets: inherit }\n').length, 'inline reusable-workflow call');
+  assert.ok(unk('defaults: &d\n  runs-on: x\njobs:\n  a:\n    <<: *d\n    steps:\n      - run: x\n').length, 'anchors and aliases');
+  assert.ok(unk('on: push\njobs: {}\n---\njobs:\n  a:\n    environment: prod\n').length, 'multi-document');
+  assert.ok(unk('on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:\n      - run: ./ship.sh\n').length, 'a deploy job without an environment (secrets-based deploy)');
+  assert.ok(unk('on:\n  workflow_call:\njobs:\n  a:\n    runs-on: x\n').length, 'a reusable workflow');
+  assert.ok(unk('jobs:\n  a:\n    runs-on: x\n    steps: [ { "environment": "prod" } ]\n').length, 'an environment key not at a line start');
+  const plain = workflowCoupling('name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo "${{ github.sha }}"\n');
+  assert.deepEqual(plain, { environments: [], unknown: [] }, 'a plain CI workflow stays readable (flow sequences of scalars, expressions)');
+  assert.equal(deployCoupling({ environments: [], workflowTexts: { 'x:.github/workflows/d.yml': 'jobs:\n  deploy: {environment: production}\n' }, rules: [], authorized: [] }).covered, false);
+  assert.match(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8'), /secrets[^\n]*without a GitHub environment[^\n]*invisible|invisible[^\n]*secrets[^\n]*without a GitHub environment/, 'the UNQUALIFIED header names the secrets-only deploy blind spot');
+});
+
+test('R1 #3/#7/#4/#8: live base tip, recorded base on an external merge, GitHub mergeable_state and commit statuses, startup_failure red, probe read errors', async (t) => {
+  const run = async (over) => { const c = child(t, over); const r = await c.run(); return { r, c, codes: codes(r.failures) }; };
+  // #3 the LIVE base branch tip moved (the PR record's base.sha lags): base_moved, prevented
+  let x = await run({ world: { branch: { name: 'main', protected: false, commit: { sha: 'f'.repeat(40) } } } });
+  assert.deepEqual([x.r.outcome, x.codes.includes('base_moved')], ['prevented', true], JSON.stringify(x.r.failures));
+  // #3 an external merge of the same head onto ANOTHER base is not this ticket's merge
+  x = await run({ world: { pr: { ...greenWorld().pr, merged: true, state: 'closed', merge_commit_sha: MERGED, base: { ref: 'release', sha: BASE, repo: { full_name: REPO } } } } });
+  assert.deepEqual([x.r.outcome, x.codes], ['prevented', ['pr_merged_other_base']]);
+  // #7 mergeable_state, before the marker
+  for (const [state, outcome, code] of [['blocked', 'held', 'mergeable_state:blocked'], ['unknown', 'held', 'mergeable_state:unknown'], ['behind', 'prevented', 'base_moved']]) {
+    x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: state } } });
+    assert.deepEqual([x.r.outcome, x.codes.includes(code), mergeCalls(x.c.worldFile).length, existsSync(`${x.c.inputFile}.acting`)], [outcome, true, 0, false], `${state}: ${JSON.stringify(x.codes)}`);
+  }
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'unstable' }, status: { state: 'failure', statuses: [{ context: 'legacy/ci', state: 'failure' }, { context: 'ok', state: 'success' }] } } });
+  assert.deepEqual([x.r.outcome, x.r.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'legacy/ci'], 'a red commit status (status API) is a red CI gate');
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'unstable' }, status: { state: 'pending', statuses: [{ context: 'legacy/ci', state: 'pending' }] } } });
+  assert.deepEqual([x.r.outcome, x.codes.includes('ci_status_pending')], ['held', true]);
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'has_hooks' } } });
+  assert.equal(x.r.outcome, 'merged', 'has_hooks proceeds');
+  // #4 a COMPLETED startup_failure whose job inputs are unknown (runner_name null): the snapshot is incomplete, the check is still red
+  const sf = greenWorld(); sf.check_runs[0].conclusion = 'startup_failure'; Object.assign(sf.jobs['900-1'][0], { conclusion: 'startup_failure', runner_name: null, steps: [] });
+  x = await run({ world: sf });
+  assert.deepEqual([x.r.outcome, x.r.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'test'], JSON.stringify(x.r.failures));
+  // #8 a probe whose PR read fails (rate limit / outage) is UNREADABLE, not one of the indeterminate probes
+  const p = await runProbe({ repo: REPO, number: 7, head_sha: HEAD }, { gh: fakeGh(((f) => { writeFileSync(f, JSON.stringify(greenWorld({ fail: { [`repos/${REPO}/pulls`]: true } }))); return f; })(join(tmp(t, 'mo-p-'), 'gh.json'))) });
+  assert.equal(p.outcome, 'unreadable');
 });
 
 test('PR-6a seam: the merge target is PR-6a\'s publication record; its head is the pushed OID, which must be the adopted commit', () => {
@@ -499,6 +554,44 @@ test('D11: a child error before the act marker (e.g. an unparsable provider page
   const m = mergeOpsOf(dir);
   assert.deepEqual(journal(dir).blocked, {});
   assert.deepEqual([m.length, m[0].wait?.cause, m[0].failures ?? 0], [1, 'merge_child_error', 0]);
+});
+
+test('R1 #5: a merge child has NO elapsed-time deadline: a slow, still-running capture is never killed by the sweep and never counted', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const slow = spawn('sleep', ['120'], { detached: true, stdio: 'ignore' }); // a real live group: the "child" is still capturing CI
+  t.after(() => { try { process.kill(-slow.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const launcher = () => { const ee = new EventEmitter(); ee.pid = slow.pid; ee.unref = () => {}; ee.stdin = { on: () => {}, end: (_b, cb) => cb() }; return ee; };
+  const over = { startLauncher: launcher };
+  await tick(opts(dir), deps(dir, over));
+  const op = () => mergeOpsOf(dir)[0];
+  assert.ok(op()?.pid, 'the merge child was launched');
+  assert.deepEqual([op().deadline ?? null, op().bound_ms ?? null], [null, null], 'no deadline record, no bound');
+  setClock(dir, 1000000000 + 10 * 3600 * 1e9); // ten hours later (injected clock; nothing sleeps)
+  await sweep(opts(dir), deps(dir, over));
+  assert.equal(groupAlive(slow.pid), true, 'the sweep never signals it');
+  for (let i = 0; i < 3; i++) await tick(opts(dir), deps(dir, over));
+  assert.deepEqual([op().state, op().failures ?? 0, mergeOpsOf(dir).length, journal(dir).blocked], ['acted', 0, 1, {}], 'still running: neither counted nor replaced');
+  assert.ok(!/MERGE_BOUND_MS/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')));
+});
+
+test('R1 #8: a probe that could not read GitHub (rate limit, outage) is re-armed as a wait; it never spends one of the MAX_PROBES', async (t) => {
+  const dir = tmp(t, 'mo-probe-');
+  const paths = journalPaths(dir, WAVE_ID);
+  const files = (n) => ({ out: join(dir, `${n}.out`), envelope: join(dir, `${n}.env`), input: join(dir, `${n}.in`) });
+  const { settleMerge } = await import('./merge-ops.mjs');
+  const acted = [];
+  const ctx = { deps: { isAlive: () => false, readState: () => greenState() }, ticket: (k) => ({ key: k, worktree: '/w', run_id: 'r' }),
+    act: async (J, c, o) => { acted.push(o.op_id); return o; }, launch: async () => { throw new Error('no new probe op while one waits'); } };
+  await withJournal(paths, WAVE_ID, async (J) => {
+    const pid = opId('r', 'T1', 'merge.probe', `h${HEAD}.a1.p1`);
+    J.doc.ops[pid] = { op_id: pid, ticket: 'T1', kind: 'launch', op: 'merge.probe', gen: `h${HEAD}.a1.p1`, probe_of: 'parent', files: files('p1'), pid: 999999, pgid: 999999, leader_start: 'x', state: 'acted' };
+    writeFileSync(files('p1').envelope, '{}');
+    writeFileSync(files('p1').out, JSON.stringify({ schema: 'ship-ticket-merge-result-v1', outcome: 'unreadable', reason: 'exit 1' }));
+    const r = await settleMerge(J, ctx, J.op(pid));
+    assert.deepEqual([r.state, r.pid, r.wait?.cause], ['intent', undefined, 'unreadable'], 'the SAME probe op waits');
+    await settleMerge(J, ctx, J.op(pid));
+    assert.deepEqual(acted, [pid], 'the waiting probe is re-run (same op), not recorded as an indeterminate probe');
+  });
 });
 
 test('D11: a migration-order hold (journal-local cause) parks no_progress when nothing changed; another ticket merging wakes it', { skip: SKIP, timeout: 120000 }, async (t) => {

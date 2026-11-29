@@ -55,6 +55,12 @@
  * whose branch-rules endpoint is refused (HTTP 403 on a private plan without rulesets support), requiredChecks and the deploy
  * coupling read are unreadable, so every Automatic Merge there HOLDS (a wait, re-checked every tick, never merged); treating
  * that refusal as "no rules" is an owner decision, not made here.
+ * UNQUALIFIED (AC4 blind spot): a push-triggered deploy that uses secrets without a GitHub environment is invisible to the
+ * coupling read unless its workflow shows a deploy-shaped key (deploy, deployment, workflow_call), which the scan treats as unknown.
+ * KNOWN RESIDUAL (TRACK-A, not closed): `gh pr merge` has no provider-side expected-BASE guard (`--match-head-commit` binds the
+ * head only). The live base tip is compared with the recorded base right before the marker, but a base advance between that
+ * read and the merge (for example another ticket's merge) is not refused by GitHub. Base renewal (a successor generation,
+ * PR-4b) is not merged, so a moved base is prevented, not revalidated.
  *
  * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
  * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;
@@ -86,8 +92,6 @@ const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v1';
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
 export const ORIGIN = 'https://api.github.com';
-/** The persisted bound of one merge/probe child (the sweep enforces it like every launch op). */
-export const MERGE_BOUND_MS = 30 * 60 * 1000;
 export const GH_READ_TIMEOUT_MS = 60 * 1000;
 export const MERGE_CALL_TIMEOUT_MS = 120 * 1000;
 /** Engine risk labels (harness.mjs RISK_EVIDENCE keys) that imply an AC1 sensitive class. Exact table; any other label maps to none. */
@@ -100,10 +104,20 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
 // ------------------------------------------------------------------------------------------------- AC1 scope (pure)
 
+/**
+ * The engine's risk labels of a run: the same union gate.mjs riskLabels reads (the recorded `risk_labels`, the ticket-level
+ * `config.riskLabels` and every node's `risk`), so a label on any one of them raises its class.
+ */
+export function riskLabelsOf(S) {
+  const arr = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+  const nodes = isObj(S?.nodes) ? Object.values(S.nodes) : Array.isArray(S?.nodes) ? S.nodes : [];
+  return [...new Set([...arr(S?.risk_labels), ...arr(S?.config?.riskLabels), ...nodes.flatMap((n) => arr(n?.risk))])].sort();
+}
+
 /** The ticket's sensitive classes: declared (manifest merge_class) plus mapped from the engine's risk labels. */
 export function ticketClasses(t, S) {
   const declared = isObj(t?.merge_class) ? t.merge_class : null;
-  const mapped = (Array.isArray(S?.risk_labels) ? S.risk_labels : []).map((l) => RISK_LABEL_CLASSES[l]).filter(Boolean);
+  const mapped = riskLabelsOf(S).map((l) => RISK_LABEL_CLASSES[l]).filter(Boolean);
   return { declared, classes: [...new Set([...(declared?.sensitive ?? []), ...mapped])].sort() };
 }
 
@@ -116,7 +130,7 @@ export function coverage(manifest, t, S) {
   const c = ticketClasses(t, S);
   if (!c.declared) reasons.push('merge_class_undeclared');
   if (scope && c.declared) {
-    if (scope.tickets !== 'all' && !(scope.tickets === 'STANDARD-only' && c.declared.profile === 'STANDARD' && !(S?.risk_labels ?? []).length)) reasons.push('profile_outside_scope');
+    if (scope.tickets !== 'all' && !(scope.tickets === 'STANDARD-only' && c.declared.profile === 'STANDARD' && !riskLabelsOf(S).length)) reasons.push('profile_outside_scope');
     for (const k of c.classes) if (!SENSITIVE_CLASSES.includes(k) || scope[k] !== true) reasons.push(`sensitive_class_not_covered:${k}`);
   }
   return { ok: reasons.length === 0, reasons, classes: c.classes };
@@ -187,6 +201,10 @@ export function prFailures(pr, cmp, input, S) {
   if (pr.merged !== true && pr.state === 'open') {
     if (pr.mergeable === false) f.push(hard('pr_not_mergeable', pr.mergeable_state ?? null));
     else if (pr.mergeable !== true) f.push(pending('mergeability_unknown', pr.mergeable_state ?? null));
+    else if (pr.mergeable_state === 'behind') f.push(hard('base_moved', 'mergeable_state behind: the base advanced'));
+    // clean/has_hooks proceed; unstable is read from the commit statuses (runMerge); anything else (blocked: a required review,
+    // CODEOWNERS, signatures; unknown; absent) is a WAIT before the marker, never a merge attempt GitHub would refuse
+    else if (!['clean', 'has_hooks', 'unstable'].includes(pr.mergeable_state)) f.push(pending(`mergeable_state:${pr.mergeable_state ?? 'unknown'}`));
   }
   if (pr.head?.sha !== input.head_sha) f.push(hard('head_moved', `PR head ${pr.head?.sha}, evaluated ${input.head_sha}`));
   const B = recordedBase(S);
@@ -206,20 +224,36 @@ export function prFailures(pr, cmp, input, S) {
  * green (AC2). `ci` = { incomplete: [run ids], names: [check-run names], required: [contexts] } (optional for a pure call).
  */
 export function ciFailures(snapshot, classification, head, ci = {}) {
-  if (!isObj(snapshot) || snapshot.state !== 'snapshot_valid' || snapshot.head_sha !== head) return [pending('ci_not_green', `snapshot ${snapshot?.state ?? 'unread'}: ${(snapshot?.reasons ?? []).slice(0, 3).join(', ')}`)];
-  const c = classification?.classification;
   // a run of the head still in progress (a late job, a re-run of a red check) always WAITS first: its outcome is not known yet
   if ((ci.incomplete ?? []).length) return [pending('ci_runs_in_progress', ci.incomplete.join(', '))];
+  const valid = isObj(snapshot) && snapshot.state === 'snapshot_valid' && snapshot.head_sha === head;
+  const c = valid ? classification?.classification : null;
+  if (c === 'billing_blocked') return [pending('ci_billing_blocked', 'AC2: no qualified CI equivalent counts; prevented until valid CI evidence exists')];
+  // a COMPLETED red check of this head is terminal whether or not the snapshot (job inputs, billing evidence) is complete
+  if ((ci.failed ?? []).length) return [hard('ci_failed', ci.failed.join(', '))];
+  if (!valid) return [pending('ci_not_green', `snapshot ${snapshot?.state ?? 'unread'}: ${(snapshot?.reasons ?? []).slice(0, 3).join(', ')}`)];
   if (c === 'no_failure_observed') {
     const missing = (ci.required ?? []).filter((r) => !(ci.names ?? []).includes(r));
     return missing.length ? [pending('required_check_missing', missing.join(', '))] : [];
   }
-  if (c === 'billing_blocked') return [pending('ci_billing_blocked', 'AC2: no qualified CI equivalent counts; prevented until valid CI evidence exists')];
   // owner Q2: a COMPLETED red check (the latest run of that check concluded failure/timed_out/startup_failure, every run of the
   // head completed) is a real condition, not a wait: prevented, naming the checks. Whatever the advisory class says.
   const red = ci.failed ?? [];
   if (red.length || c === 'failed_code' || c === 'ci_mixed_execution') return [hard('ci_failed', red.length ? red.join(', ') : c)];
   return [pending('ci_not_green', c ?? 'unclassified')];
+}
+
+/**
+ * The tickets before `key` in the manifest that are migrations tickets: declared, or raised by their own engine labels
+ * (`stateOf(key)`); an unreadable state counts as a migration (fail closed: the later ticket waits).
+ */
+export function earlierMigrations(manifest, key, stateOf) {
+  const order = manifest.tickets.map((x) => x.key);
+  return manifest.tickets.slice(0, Math.max(order.indexOf(key), 0)).filter((x) => {
+    let S;
+    try { S = stateOf(x.key); } catch { return true; }
+    return ticketClasses(x, S).classes.includes('migrations');
+  }).map((x) => x.key);
 }
 
 /** Migration merge order: a migrations ticket waits for its wave deps and every earlier migrations ticket. */
@@ -241,6 +275,22 @@ export function workflowCoupling(text) {
   const envs = new Set(), unknown = [];
   const lines = String(text).split(/\r?\n/);
   const clean = (v) => v.replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
+  // FAIL CLOSED on YAML a line scan cannot read with confidence (no YAML parser here): flow mappings, anchors and aliases and a
+  // second document are UNKNOWN; the deploy-shaped keys (deploy, deployment, workflow_call) and an `environment` or remote
+  // reusable `uses:` anywhere but at a line start are UNKNOWN too. Unknown -> coverage not verified -> never auto-merged.
+  const structural = (l) => l.replace(/\$\{\{.*?\}\}/g, 'X').replace(/"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'/g, 'X').replace(/(^|\s)#.*$/, '$1');
+  let seen = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = structural(lines[i]);
+    if (/^(---|\.\.\.)\s*$/.test(lines[i]) && seen) unknown.push(`multi_document@${i + 1}`);
+    if (/\S/.test(l)) seen = true;
+    if (l.includes('{')) unknown.push(`flow_mapping@${i + 1}`);
+    if (/(?:^\s*|:\s+|^\s*-\s+)[&*][A-Za-z0-9_-]/.test(l)) unknown.push(`anchor_or_alias@${i + 1}`);
+    for (const k of lines[i].replace(/(^|\s)#.*$/, '$1').matchAll(/(?:^|[\s{,[])["']?(deploy|deployment|workflow_call)["']?\s*:/g)) unknown.push(`deploy_key:${k[1]}@${i + 1}`);
+    if (/[^\s-][^#]*?[\s{,[]["']?environment["']?\s*:/.test(lines[i].replace(/(^|\s)#.*$/, '$1'))) unknown.push(`environment_not_line_start@${i + 1}`);
+    const inl = /[^\s-][^#]*?[\s{,[]uses\s*:\s*["']?([^\s,}"']+)/.exec(lines[i]);
+    if (inl && inl[1].includes('.github/workflows/') && !inl[1].startsWith('./')) unknown.push(`remote_reusable_workflow:${inl[1]}`);
+  }
   for (let i = 0; i < lines.length; i++) {
     const m = /^(\s*)(?:-\s+)?(["']?)environment\2\s*:(.*)$/.exec(lines[i]);
     if (m) {
@@ -384,7 +434,8 @@ export function captureCi(gh, repo, head, dir) {
   // the LATEST run of each check name (the highest id: a re-run supersedes the earlier attempt) that finished red
   const latest = new Map();
   for (const x of all) if (typeof x?.name === 'string' && (!latest.has(x.name) || Number(x.id) > Number(latest.get(x.name).id))) latest.set(x.name, x);
-  const failed = [...latest.values()].filter((x) => x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)).map((x) => x.name).sort();
+  // identity: a check run of THIS head only
+  const failed = [...latest.values()].filter((x) => x.head_sha === head && x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)).map((x) => x.name).sort();
   return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))] };
 }
 
@@ -403,7 +454,8 @@ export function requiredChecks(gh, repo, ref) {
   const fromRules = list.filter((r) => r?.type === 'required_status_checks').flatMap((r) => r.parameters?.required_status_checks ?? []).map((c) => c?.context);
   const p = branch.value?.protection?.required_status_checks;
   const fromClassic = [...(Array.isArray(p?.contexts) ? p.contexts : []), ...(Array.isArray(p?.checks) ? p.checks.map((c) => c?.context) : [])];
-  return { required: [...new Set([...fromRules, ...fromClassic].filter((c) => typeof c === 'string' && c))].sort(), merge_queue: list.some((r) => r?.type === 'merge_queue') };
+  return { required: [...new Set([...fromRules, ...fromClassic].filter((c) => typeof c === 'string' && c))].sort(), merge_queue: list.some((r) => r?.type === 'merge_queue'),
+    tip: SHA40.test(branch.value?.commit?.sha ?? '') ? branch.value.commit.sha : null };
 }
 
 /** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
@@ -461,7 +513,13 @@ export async function runMerge(input, inputFile, io = {}) {
   const prR = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
   const pr = prR.ok ? prR.value : null;
   if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
-    if (pr.head?.sha === input.head_sha && MERGE_SHA.test(pr.merge_commit_sha ?? '')) return out({ acted: false, outcome: 'merged_externally', merge_commit_sha: pr.merge_commit_sha, failures: [] });
+    const B0 = S ? recordedBase(S) : null;
+    if (pr.head?.sha === input.head_sha && MERGE_SHA.test(pr.merge_commit_sha ?? '')) {
+      // it counts (migration order, the ticket's merge) only onto the RECORDED base branch
+      if (!B0) return out({ acted: false, outcome: 'held', failures: failures.length ? failures : [pending('range_unbound')] });
+      if (pr.base?.ref !== B0.ref.replace(/^refs\/heads\//, '')) return out({ acted: false, outcome: 'prevented', failures: [hard('pr_merged_other_base', `${pr.base?.ref} vs ${B0.ref}`)] });
+      return out({ acted: false, outcome: 'merged_externally', merge_commit_sha: pr.merge_commit_sha, failures: [] });
+    }
     return out({ acted: false, outcome: 'prevented', failures: [hard('pr_merged_other_head', pr.head?.sha ?? null)] });
   }
   const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? ghJson(gh, `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
@@ -470,6 +528,24 @@ export async function runMerge(input, inputFile, io = {}) {
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : { unreadable: 'no PR' };
   if (req.unreadable) failures.push(pending('required_checks_unreadable', req.unreadable));
   if (req.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
+  const B1 = S ? recordedBase(S) : null;
+  // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
+  if (!req.unreadable && B1) {
+    if (req.tip === null) failures.push(pending('base_tip_unreadable'));
+    else if (req.tip !== B1.sha) failures.push(hard('base_moved', `live base tip ${req.tip}, recorded ${B1.sha}: a moved base needs revalidation (successor generation)`));
+  }
+  // GitHub's own merge preconditions (mergeable_state) before the marker; `unstable` reads the commit statuses (status API)
+  if (pr?.state === 'open' && pr.merged !== true && pr.mergeable === true && pr.mergeable_state === 'unstable') {
+    const st = ghJson(gh, `repos/${input.repo}/commits/${input.head_sha}/status`);
+    const list = st.ok && Array.isArray(st.value?.statuses) ? st.value.statuses : null;
+    if (!list) failures.push(pending('ci_status_unreadable', st.reason ?? 'malformed'));
+    else {
+      const red = list.filter((x) => ['failure', 'error'].includes(x?.state)).map((x) => String(x.context)).sort();
+      if (red.length) failures.push(hard('ci_failed', red.join(', ')));
+      else if (list.some((x) => x?.state === 'pending')) failures.push(pending('ci_status_pending', list.filter((x) => x?.state === 'pending').map((x) => String(x.context)).join(', ')));
+      else failures.push(pending('mergeable_state:unstable', 'GitHub reports a non-green check the reads did not name'));
+    }
+  }
   const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
   const B = S ? recordedBase(S) : null;
@@ -503,6 +579,7 @@ export async function runProbe(input, io = {}) {
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
   if (sha) return out({ outcome: 'merged', merge_commit_sha: sha });
   const pr = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  if (!pr.ok) return out({ outcome: 'unreadable', reason: pr.reason }); // a provider read error: a wait, never an indeterminate probe
   if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
   return out({ outcome: 'indeterminate' });
 }
@@ -527,9 +604,11 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
   if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha }); // never a second merge
   const pub = publicationOf(published);
-  const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], bound: MERGE_BOUND_MS, direct: true,
+  const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: childInput(ctx, J, t, S, pub, mode) });
-  if (ctx.strategy !== 'automatic') { // Owner Merge: validate, record, never merge
+  // no merge configuration in the manifest: exactly the pre-PR-6b handoff (no validate child, no validation field)
+  if (!Object.hasOwn(ctx.manifest ?? {}, 'merge_strategy')) return write({ merge: 'awaiting_owner_merge' });
+  if (ctx.strategy !== 'automatic') { // explicit Owner Merge: validate, record, never merge
     if (!pub.ok) return write({ merge: 'awaiting_owner_merge', validation: `not validated: ${pub.reason}` });
     const v = J.op(opId(repoKey, key, VALIDATE_OP, `h${pub.head_sha}.v`));
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
@@ -584,8 +663,7 @@ function childInput(ctx, J, t, S, pub, mode) {
     if (JSON.stringify(JSON.parse(bytes.toString('utf8'))) === JSON.stringify(S)) digest = sha256(bytes);
   } catch { /* the child reports engine_state_unreadable / engine_state_moved: a hold, never a Block */ }
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
-  const order = ctx.manifest.tickets.map((x) => x.key);
-  const earlier = ctx.manifest.tickets.slice(0, order.indexOf(t.key)).filter((x) => (x.merge_class?.sensitive ?? []).includes('migrations')).map((x) => x.key);
+  const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
   return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
     classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
@@ -604,7 +682,7 @@ export async function settleMerge(J, ctx, o) {
   }
   if (o.state === 'ambiguous' && o.result_why === 'unconfirmed') return probeStep(J, ctx, o);
   const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-  if (id === 'verified') return o; // still running; the sweep enforces its bound
+  if (id === 'verified') return o; // still running: no deadline (owner D10/D11), never killed or counted for elapsed time
   const env = readJson(o.files.envelope);
   if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
@@ -613,6 +691,9 @@ export async function settleMerge(J, ctx, o) {
   }
   const res = readJson(o.files.out);
   const acting = existsSync(markerOf(o.files.input));
+  // a probe that could not read GitHub is re-armed under the SAME op (a wait); it never spends one of the MAX_PROBES
+  if (o.op === PROBE_OP && res?.schema === RESULT_SCHEMA && res.outcome === 'unreadable')
+    return J.rearm(o.op_id, { wait: { kind: 'unreadable', cause: 'unreadable', reason: String(res.reason ?? ''), count: (o.wait?.count ?? 0) + 1, since: o.wait?.since ?? new Date().toISOString(), last_at: new Date().toISOString() } }, 'after-wait-record');
   if (o.op !== MERGE_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : { outcome: 'nothing_ran', acted: false } }); // read-only children
   if (!acting && o.state !== 'ambiguous') {
     // provably never invoked the merge (no marker): a child that left no result, or failed, is a launch failure of the SAME op
@@ -652,7 +733,7 @@ async function probeStep(J, ctx, o) {
     return o;
   }
   const merge = readJson(o.files.input) ?? {};
-  await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], bound: MERGE_BOUND_MS, direct: true,
+  await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });
   return J.op(o.op_id);
 }
