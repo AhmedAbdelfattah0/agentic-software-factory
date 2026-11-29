@@ -428,8 +428,8 @@ export const unitVertex = (n) => (n.unit !== undefined ? `u:${n.unit}` : `n:${n.
  * config.acceptanceIds, the approved plan's acceptance criteria). Once any node has `acceptance`,
  * every id of config.acceptanceIds must be mapped to at least one node. Units may not form a cycle
  * (also through unit-less nodes), or a unit's checks could wait on its own dependents.
- * `config.unitRecheckCeiling` (Wave 2b-i, needs a unit) is the run-wide unit re-check ceiling
- * (engine-units.mjs DEFAULT_UNIT_RECHECK_CEILING when absent; never defaulted into the config).
+ * `config.unitRecheckCeiling` (Wave 2b-i, needs a unit) is the run-wide unit re-check allowance, reported and never a
+ * stop (D11; engine-units.mjs DEFAULT_UNIT_RECHECK_CEILING when absent; never defaulted into the config).
  * `config.unitReview` (Wave 2b-ii, boolean, needs a unit; never defaulted, so the DAG digest covers
  * it only when set): `true` makes every unit need an accepted, current unit review chain
  * (engine-unit-review.mjs) before `gate review` and `gate ship-ready`.

@@ -363,7 +363,7 @@ PROVE and REVIEW have separate limits:
 - **Corrective iteration (PROVE and any gate failure).** The Factory owns routine
   correction inside the approved scope. It collects ALL failures from the full
   proof chain first, fixes them in one consolidated batch, reruns the chain, and
-  keeps correcting while each round makes progress. Progress means strictly FEWER
+keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
   two consecutive rounds show no progress, or the second-reviewer cap is spent,
@@ -372,8 +372,8 @@ PROVE and REVIEW have separate limits:
   an optional estimate recorded as passive telemetry, and usage over it (by any
   amount) never stops, warns, re-plans or returns to the owner
   ([references/execution-harness.md](references/execution-harness.md) "Token
-  telemetry"). A backstop ceiling of 6 corrective rounds per ticket is a safety net,
-  not a target. No signature
+  telemetry"). The total number of corrective rounds is counted and reported, never a
+  stop (D11: counters are telemetry). No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
 - REVIEW may apply at most one consolidated candidate repair batch followed by
@@ -449,8 +449,10 @@ Before leaving:
 - stack and repository conventions are detected;
 - the review profile and required primary route are known.
 
-Recon uses at most three dependency-driven waves. At the cap, an unresolved item
-becomes a plan risk, **WAIT_FOR_USER**, or **FAIL**; it does not create another wave.
+Recon runs in dependency-driven waves while a wave raises a question that would
+change the plan; the wave count is reported, never a cap (D11). A wave that only
+re-raises earlier unanswered questions is no progress: the item becomes a plan risk
+or **WAIT_FOR_USER**, never a **FAIL** by count.
 
 ## PLAN
 
@@ -641,7 +643,7 @@ The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule and the 6-round backstop)
+non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule; a security finding, drift, a moved base,
 units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
@@ -825,7 +827,7 @@ data inside the approved plan and retry under the corrective-iteration rule in
 round makes progress). Never bypass or waive a gate. STOP and return to the
 owner for an owner-reserved class (security, approval, ownership,
 a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
-is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (or the backstop ceiling of 6 corrective rounds is reached). The
+is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
 

@@ -14,7 +14,7 @@
  *   refuses the same malformed blocks (hidden break, unparsed brace line, markers).
  * N1: `mark failed->pending` and `resume` clear SPENT judgments: a quiescence_unknown whose every
  *   attempt has since been retired (group proven gone). They are recorded as cleared_judgments
- *   [{code,node}] on the MARK / RESUME event. The retry cap is unchanged.
+ *   [{code,node}] on the MARK / RESUME event. (D11: a mark is counted in `retries`, never refused by a count.)
  * N2: when a spec file or config.base changes after RED, a drive that needs that barrier drops the
  *   evidence (RED_INVALIDATED) and re-runs RED itself with the recorded runner and specs. The
  *   red_invalidated judgment names the re-run (attempt id and outcome). A refused re-run stays

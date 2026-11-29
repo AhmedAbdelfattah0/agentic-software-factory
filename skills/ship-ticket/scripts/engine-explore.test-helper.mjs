@@ -161,7 +161,9 @@ export class Driver {
     for (const u of this.units()) {
       const ev = S.unit_checks[u]?.evidence;
       const r = rev(u);
-      const reviewable = ev?.state === 'verified' && r.state !== 'pass' && !(r.state === 'fail' && !r.terminal);
+      // D11: a cycle awaiting its confirmation whose hold was released (stale, then restored) has ended: a fresh review opens
+      const ended = r.awaiting === 'confirmation' && !(S.unit_ceiling?.holds ?? []).some(h => h.unit === u && h.slots.includes('confirmation'));
+      const reviewable = ev?.state === 'verified' && r.state !== 'pass' && !(r.state === 'fail' && !r.terminal && !ended);
       // On stale evidence only the PASS probe (a refusal unless the freshness guard is broken).
       if (reviewsOn && reviewable) out.push(...(st.units[u].state === 'verified' ? [{ kind: 'ufail', unit: u }] : []), { kind: 'upass', unit: u });
       if (reviewsOn && r.awaiting === 'confirmation') out.push({ kind: 'uconf', unit: u }, { kind: 'uconfFail', unit: u });
@@ -399,7 +401,9 @@ export function twoUnitRoots(mode) {
     [{ kind: 'ufail', unit: A }, { kind: 'drive' }], // repaired, awaiting its confirmation (confirmation slot held)
     [{ kind: 'ufail', unit: A }, { kind: 'edit', path: 'docs/in-b.txt' }], // A holds slots; unrelated B is stale (its re-check is next)
     [{ kind: 'upass', unit: A }, { kind: 'upass', unit: B }], // both units reviewed: the final review is next
+    // D11: a unit FAIL now always opens its repair, so the frontier is wider; this prefix keeps SHIP_READY inside the budget
+    [{ kind: 'upass', unit: A }, { kind: 'upass', unit: B }, { kind: 'final' }], // the final review accepted: ship-ready is next
     [{ kind: 'edit', path: 'docs/in.txt' }, { kind: 'drive' }, { kind: 'revert', path: 'docs/in.txt' }, { kind: 'drive' }], // two invalidations of A
-    ...(mode === 'fail' || mode === 'infra' ? [[{ kind: 'mark', node: 'i' }, { kind: 'drive' }]] : []), // the integration node's one retry
+    ...(mode === 'fail' || mode === 'infra' ? [[{ kind: 'mark', node: 'i' }, { kind: 'drive' }]] : []), // the integration node's retry (D11: marks are uncapped)
   ];
 }

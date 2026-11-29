@@ -668,7 +668,7 @@ test('R1-2 (MAJOR-2) gate red killed during a setup step: re-entry refuses runne
   assert.equal(after.attempts.filter(a => a.setup === 0).length, 1);
 });
 
-test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothing later: an unrelated re-review pays the ceiling (parent_ceiling)', { skip: SKIP }, (t) => {
+test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothing later: an unrelated re-review is recorded against the allowance (D11: telemetry, past the limit)', { skip: SKIP }, (t) => {
   const { fx, o } = run(t, { config: { ...SUCCESSION, unitReview: true, unitRecheckCeiling: 1, acceptanceIds: ['AC1'] }, testCommands: { unit: TAP, ok: PASS },
     nodes: [{ id: 'r', unit: 'u-r', checks: ['ok'], acceptance: ['AC1'], writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
       { id: 'impl', deps: ['r'], unit: 'u-impl', checks: ['ok'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }] });
@@ -685,8 +685,11 @@ test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothin
   assert.equal(stateOf(fx).unit_checks['u-impl'].generation?.rereview ?? false, false, 'a first review consumes the re-review authorization');
   writeFileSync(join(fx.repo, 'docs', 'in.txt'), 'changed read, unrelated to the generation\n');
   for (let i = 0; i < 3 && units()['u-impl'].state !== 'verified'; i++) fx.cli('drive');
+  const before = stateOf(fx).unit_ceiling?.used ?? 0;
   const r = review('u-impl', 'urx-2');
-  assert.equal(r.out?.code, 'parent_ceiling', r.stdout);
+  ok(r, 'D11: the allowance never refuses a re-review');
+  assert.equal(stateOf(fx).unit_ceiling.used, before + 1, 'the unrelated re-review is counted (a generation-authorized one is not)');
+  assert.ok(stateOf(fx).events.some(e => e.type === 'UNIT_REVIEW_CYCLE' && e.kind === 'unit_rereview' && e.trigger?.cause === 'stale' && e.trigger?.predecessor === 'urx-1'));
   assert.ok(!stateOf(fx).events.some(e => e.type === 'UNIT_REVIEW_CYCLE' && e.trigger?.cause === 'generation' && e.trigger?.predecessor === 'urx-1'));
 });
 

@@ -19,8 +19,8 @@
  *                Before invoking it the child durably writes `<input>.acting`; without that marker the merge was never
  *                invoked, so an attempt without it provably did nothing.
  *   settleMerge  classifies a finished child from its own output and the marker; an unconfirmed merge is `ambiguous`,
- *                never replayed: up to MAX_PROBES read-only probe children (reconcileMerge), then the ticket alone is
- *                Blocked naming the op. A CLI exit or error alone never decides applied/not-applied.
+ *                never replayed: read-only probe children (reconcileMerge), one per tick, counted (D11: telemetry, never a
+ *                Block); a Blocked ticket is never probed. A CLI exit or error alone never decides applied/not-applied.
  *
  * Mandatory conditions (§7.2), each evaluated in the child, at act time, for the exact final head:
  *   AC1 scope       manifest scope covers the ticket's declared class (merge_class) plus the classes its engine risk labels
@@ -53,7 +53,7 @@
  * unavailable or rate-limited, a moved engine state: all re-checked every tick (nothing local can see them end). Only a
  * journal-local cause (migration order) parks `no_progress` when it repeats with the engine seq and the merged set unchanged.
  * Only a genuine launch failure (no result and no marker, never released, never spawned, an unusable input) counts, and only
- * CONSECUTIVELY: publish-ops publishLaunchFailed, 4 in a row record `nothing_ran` and Block the ticket alone.
+ * CONSECUTIVELY: publish-ops publishLaunchFailed re-arms the SAME op with the count (D11: telemetry, never a Block).
  *
  * UNQUALIFIED: Automatic Merge is off by default and has had no real run (fake gh and real local git only).
  * UNQUALIFIED (AC4 blind spot): a push-triggered deploy that uses secrets without a GitHub environment is invisible to the
@@ -122,7 +122,7 @@ import { fileURLToPath } from 'node:url';
 import { isEntrypoint } from './harness.mjs';
 import { readSnapshot } from './ci-snapshot.mjs';
 import { classifySnapshot } from './ci-classify.mjs';
-import { opId, MAX_PROBES } from './supervisor-journal.mjs';
+import { opId } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -934,7 +934,7 @@ function childInput(ctx, J, t, S, pub, mode) {
 
 /**
  * Settle one merge / probe / validate op (supervisor settle delegates here). Never replays: a release that may have reached
- * the merge command is ambiguous until a probe confirms it, a bounded number of times, then the ticket alone is Blocked.
+ * the merge command is ambiguous until a probe confirms it (probes counted, D11: never a Block by count).
  */
 export async function settleMerge(J, ctx, o) {
   const r = await settleMergeOp(J, ctx, o);
@@ -953,14 +953,13 @@ async function settleMergeOp(J, ctx, o) {
   if (id === 'verified') return o; // still running: no deadline (owner D10/D11), never killed or counted for elapsed time
   // D10 (RCA-D10-ROUND2): a merge op's result counts only through the one owner (this attempt's envelope, its launcher done)
   const { env } = (deps.opResult ?? opResult)(o);
-  if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone
-    if ((o.probes ?? 0) >= MAX_PROBES) return o;
-    if (await J.probe(o.op_id, `group identity ${id}, no envelope`)) await J.block(o.ticket, 'identity_unknown', `op ${o.op_id}: no envelope and the group is not proven gone`, { op_id: o.op_id });
+  if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone: re-read next tick, counted (D11: never a Block)
+    await J.probe(o.op_id, `group identity ${id}, no envelope`);
     return J.op(o.op_id);
   }
   const res = readJson(o.files.out);
   const acting = existsSync(markerOf(o.files.input));
-  // a probe that could not read GitHub is re-armed under the SAME op (a wait); it never spends one of the MAX_PROBES
+  // a probe that could not read GitHub is re-armed under the SAME op (a wait), never counted as a probe
   if (o.op === PROBE_OP && res?.schema === RESULT_SCHEMA && res.outcome === 'unreadable')
     return J.rearm(o.op_id, { wait: { kind: 'unreadable', cause: 'unreadable', reason: String(res.reason ?? ''), count: (o.wait?.count ?? 0) + 1, since: o.wait?.since ?? new Date().toISOString(), last_at: new Date().toISOString() } }, 'after-wait-record');
   if (o.op !== MERGE_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : { outcome: 'nothing_ran', acted: false } }); // read-only children
@@ -996,7 +995,7 @@ async function settleMergeOp(J, ctx, o) {
   return probeStep(J, ctx, o);
 }
 
-/** Bounded read-only probes of an ambiguous merge op (each one a detached probe child). */
+/** Read-only probes of an ambiguous merge op (each one a detached probe child), one per tick, counted (D11: telemetry). */
 async function probeStep(J, ctx, o) {
   const t = ctx.ticket(o.ticket);
   const probes = Object.values(J.doc.ops).filter((p) => p.op === PROBE_OP && p.probe_of === o.op_id);
@@ -1004,10 +1003,11 @@ async function probeStep(J, ctx, o) {
   const last = probes.at(-1)?.result;
   if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile' } });
   if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
-  if (probes.length >= MAX_PROBES || !t) {
-    if (!J.doc.blocked[o.ticket]) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome stayed indeterminate after ${probes.length} probes; never retried`, { op_id: o.op_id });
+  if (!t) { // the ticket left the manifest: no probe can be launched for it
+    await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome stayed indeterminate after ${probes.length} probes and the ticket is not in the manifest; never retried`, { op_id: o.op_id });
     return o;
   }
+  if (J.doc.blocked[o.ticket]) return o; // no new probe child for a Blocked ticket (G3); a recorded verdict was read above
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });

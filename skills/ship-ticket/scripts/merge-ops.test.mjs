@@ -770,7 +770,7 @@ test('act claim: a merely WAITING sibling (mergeable_state blocked, or CI in pro
   }
 });
 
-test('supervisor: the merge child dies after its marker -> ambiguous, bounded probes, then only that ticket is Blocked; never replayed; its claim holds a same-base sibling as a journal-visible WAIT; other base or repo unaffected (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('supervisor: the merge child dies after its marker -> ambiguous, read-only probes counted past MAX_PROBES (D11: no count Block); never replayed; its claim holds a same-base sibling as a journal-visible WAIT; other base or repo unaffected (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const rel = { remote: 'origin', identity: `github.com/${REPO}`, ref: 'release', sha: BASE, merge_base: MB };
   const OTHER = 'other-owner/other-repo';
   const oth = { remote: 'origin', identity: `github.com/${OTHER}`, ref: 'main', sha: BASE, merge_base: MB };
@@ -786,9 +786,9 @@ test('supervisor: the merge child dies after its marker -> ambiguous, bounded pr
   const J = await runWith(dir, 6);
   const m = opOf(J, 'T1');
   assert.equal(m.state, 'ambiguous');
-  assert.equal(J.blocked.T1?.code, 'ambiguous_unresolved');
-  assert.equal(J.blocked.T1.op_id, m.op_id, 'the Block names the op');
-  assert.equal(Object.values(J.ops).filter((o) => o.op === 'merge.probe' && o.probe_of === m.op_id).length, 3);
+  assert.equal(J.blocked.T1, undefined, 'a probe count never Blocks');
+  const probes = Object.values(J.ops).filter((o) => o.op === 'merge.probe' && o.probe_of === m.op_id);
+  assert.ok(probes.length > 3 && new Set(probes.map((o) => o.gen)).size === probes.length, `one new read-only probe op per settle, past the former 3: ${probes.length}`);
   // T1's merge may have landed: its claim is kept, so T2 never merges past it; T2 waits (never Blocked), visible in the journal
   // (the last tick may have re-run the SAME op: intent between runs, acted while its child re-checks)
   assert.deepEqual([J.ship_ready.T2, J.blocked.T2, ['intent', 'acted'].includes(opOf(J, 'T2')?.state), opOf(J, 'T2')?.wait?.cause], [undefined, undefined, true, 'sibling_merge_unsettled'], JSON.stringify(opOf(J, 'T2')));
@@ -959,19 +959,19 @@ test('D11 unit: the merge wait has no count or duration branch: 1,000,000 holds 
   assert.ok(!/PENDING_LIMIT/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')), 'no pending-attempt limit exists');
 });
 
-test('D11: only CONSECUTIVE launch failures count, in the one record: 3 no-result children between holds never Block; 4 in a row Block retries_exhausted', { skip: SKIP, timeout: 120000 }, async (t) => {
+test('D11: launch failures are counted CONSECUTIVELY in the one record and never Block: scattered ones between holds reset, 8 in a row re-arm the same op', { skip: SKIP, timeout: 120000 }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1' }]);
   let n = 0;
   const pattern = (input) => { n += 1; return n % 4 === 0 ? null : HELD; }; // every 4th run leaves no result (and no marker)
   for (let i = 0; i < 60; i++) await tick(opts(dir), deps(dir, fakeDeps(pattern)));
   assert.equal(mergeOpsOf(dir).length, 1);
   assert.deepEqual(journal(dir).blocked, {}, 'scattered launch failures never accumulate');
-  for (let i = 0; i < 8 && !journal(dir).blocked.T1; i++) await tick(opts(dir), deps(dir, fakeDeps(() => null)));
+  for (let i = 0; i < 8; i++) await tick(opts(dir), deps(dir, fakeDeps(() => null)));
   const J = journal(dir), m = mergeOpsOf(dir);
-  assert.equal(J.blocked.T1?.code, 'retries_exhausted');
-  assert.equal(m.length, 1, 'the same op, recorded nothing_ran with its Block');
-  assert.deepEqual([m[0].state, m[0].result.outcome, m[0].failures], ['recorded', 'nothing_ran', 4]);
-  assert.equal(J.blocked.T1.op_id, m[0].op_id);
+  assert.deepEqual(J.blocked, {}, 'a count never Blocks (the former limit was 4 in a row)');
+  assert.equal(m.length, 1, 'the same op, re-armed each time');
+  assert.ok(['intent', 'acted'].includes(m[0].state), m[0].state); // re-armed, then re-run by the next tick
+  assert.ok(m[0].failures > 4, `counted as telemetry: ${m[0].failures}`);
 });
 
 test('D11: a child error before the act marker (e.g. an unparsable provider page) is a WAIT, never counted toward the launch-failure Block', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -1001,7 +1001,7 @@ test('R1 #5: a merge child has NO elapsed-time deadline: a slow, still-running c
   assert.ok(!/MERGE_BOUND_MS/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')));
 });
 
-test('R1 #8: a probe that could not read GitHub (rate limit, outage) is re-armed as a wait; it never spends one of the MAX_PROBES', async (t) => {
+test('R1 #8: a probe that could not read GitHub (rate limit, outage) is re-armed as a wait; it never counts as a probe', async (t) => {
   const dir = tmp(t, 'mo-probe-');
   const paths = journalPaths(dir, WAVE_ID);
   const files = (n) => ({ out: join(dir, `${n}.out`), envelope: join(dir, `${n}.env`), input: join(dir, `${n}.in`) });
@@ -1095,25 +1095,36 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     const c = seed(J, 't3'); res('t3', { acted: false, outcome: 'prevented', failures: [] }); writeFileSync(`${files('t3').input}.acting`, 'x');
     assert.equal((await settleMerge(J, ctx, J.op(c))).state, 'ambiguous');
     assert.deepEqual(launched.map((l) => [l.op, l.record.probe_of]), [['merge.probe', c]]);
-    // 4. the marker and no result (the child died inside the merge command) -> ambiguous; probes bounded; then only T5 Blocked
+    // 4. the marker and no result (the child died inside the merge command) -> ambiguous; read-only probes past MAX_PROBES are
+    //    counted, never a Block (D11); the merge is never replayed; a Blocked ticket is never probed again (G3)
     const e = seed(J, 't5'); writeFileSync(`${files('t5').input}.acting`, 'x');
-    for (let i = 1; i <= 3; i++) {
+    for (let i = 1; i <= 5; i++) {
       await settleMerge(J, ctx, J.op(e));
       const p = Object.values(J.doc.ops).find((o) => o.probe_of === e && o.state !== 'recorded');
       assert.ok(p, `probe ${i} launched`);
       Object.assign(p, { state: 'recorded', result: { outcome: 'indeterminate' } });
     }
-    await settleMerge(J, ctx, J.op(e));
     assert.equal(J.op(e).state, 'ambiguous', 'never moved back, never replayed');
-    assert.equal(J.doc.blocked.T5.code, 'ambiguous_unresolved');
-    assert.equal(J.doc.blocked.T5.op_id, e);
-    assert.equal(Object.values(J.doc.ops).filter((o) => o.probe_of === e).length, 3, 'MAX_PROBES probes, no more');
+    assert.equal(J.doc.blocked.T5, undefined, 'a probe count is telemetry');
+    assert.equal(launched.filter((l) => l.op === 'merge' && l.gen === J.op(e).gen).length, 0, 'the merge itself is never launched again');
+    J.doc.blocked.T5 = { code: 'owner_hold', reason: 'another cause' };
+    const probesBefore = Object.values(J.doc.ops).filter((o) => o.probe_of === e).length;
+    await settleMerge(J, ctx, J.op(e));
+    assert.equal(Object.values(J.doc.ops).filter((o) => o.probe_of === e).length, probesBefore, 'a Blocked ticket is never probed');
+    assert.equal(probesBefore, 5);
     // 5. a probe that confirms the merge records it (reconcile), with no second merge
     const g = seed(J, 't6'); writeFileSync(`${files('t6').input}.acting`, 'x'); writeFileSync(files('t6').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
     await settleMerge(J, ctx, J.op(g));
     Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === g), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
     await settleMerge(J, ctx, J.op(g));
     assert.deepEqual([J.op(g).state, J.op(g).result.outcome, J.op(g).result.via], ['recorded', 'merged', 'reconcile']);
+    // 5b. a probe verdict already recorded is read and recorded even when the ticket was Blocked meanwhile (only a NEW probe is withheld)
+    const gb = seed(J, 't9'); writeFileSync(`${files('t9').input}.acting`, 'x'); writeFileSync(files('t9').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
+    await settleMerge(J, ctx, J.op(gb));
+    J.doc.blocked[J.op(gb).ticket] = { code: 'owner_hold', reason: 'another cause' };
+    Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === gb), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
+    await settleMerge(J, ctx, J.op(gb));
+    assert.deepEqual([J.op(gb).state, J.op(gb).result.outcome], ['recorded', 'merged'], 'the evidence of a merge is never dropped for a Blocked ticket');
     // 6. RCA base round 2: the provider refused the merge (confirmed open, unmerged, same head): benign, the SAME op waits;
     //    the marker is removed (nothing merged), no probe is launched, nothing is Blocked
     const before = launched.length;

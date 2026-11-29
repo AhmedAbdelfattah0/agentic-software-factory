@@ -214,10 +214,12 @@ is circular and invites unbounded traversal. So:
   consumed and exposed interfaces, plus the known callers those affect.** One hop,
   not the transitive graph. A dependency of a dependency is out of scope unless
   the plan actually calls it.
-- **Three waves, maximum.** Each must resolve a plan-changing question or end recon.
-- **At the cap, an unresolved question becomes output**, not another wave: a row
+- **No wave cap; the wave count is reported (D11).** Each wave must resolve a
+  plan-changing question or end recon.
+- **A wave that only re-raises earlier unanswered questions is no progress**, so
+  it ends recon: the unresolved question becomes output, not another wave: a row
   in *Risks & unknowns* with what you would do about it, or `WAIT_FOR_USER` if it
-  genuinely blocks the plan.
+  genuinely blocks the plan (never a FAIL by count).
 
 **Defer the detail of test knowledge, never the paths.** Recon establishes the
 repo's real commands and **the exact test and fixture files the plan will create
