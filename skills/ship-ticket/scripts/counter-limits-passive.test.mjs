@@ -40,7 +40,8 @@ const deadSpawn = () => {
   return child;
 };
 
-test('D11B-E1 a provider error that changed nothing is requeued on every drive, one attempt per drive, never failed by a count', { skip: SKIP }, async (t) => {
+// a requeued item re-dispatched inside the same drive would spin there: the timeout turns that busy loop into a failure
+test('D11B-E1 a provider error that changed nothing is requeued on every drive, one attempt per drive, never failed by a count', { skip: SKIP, timeout: 120000 }, async (t) => {
   const fx = fixture(t, { commit: true, behaviour: { a: { exit: 1 } } });
   await init(fx.ctx());
   for (let i = 1; i <= DRIVES; i++) {
