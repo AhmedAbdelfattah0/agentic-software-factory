@@ -115,8 +115,10 @@ test('REVIEW carrier: approved carriers, exclusion, no shared broker, PID-set ch
   assert.ok(t.includes(EXCLUSION));
   assert.ok(t.includes('Never shut down a broker another job may use; the approved carriers have no shared broker, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
   assert.ok(t.includes('a PID started during the run and alive after is a leak.'));
-  assert.ok(t.includes('one trial each, no process started during the checked runs remained;'));
-  assert.ok(t.includes("bare `exec`/`review` and the supervisor's carrier-launched legs were not live-tested and rely on the cancellation route this section already requires."));
+  assert.ok(t.includes('its default-path executions were observed to leave'));
+  assert.ok(t.includes('relay success: 3 sequential, 3 concurrent and 2 real reviews, no process started during the run remained in the PID-set-checked runs;'));
+  assert.ok(t.includes('SIGKILL (no `result.json`): one trial each, no process started during the run alive 12 s later;'));
+  assert.ok(t.includes("bare `exec`/`review` and the supervisor's carrier-launched legs not live-tested, relying on the cancellation route this section already requires."));
   assert.ok(!t.includes('Approved REVIEW carriers are the read-only relay, `carrier.mjs`'));
 });
 
