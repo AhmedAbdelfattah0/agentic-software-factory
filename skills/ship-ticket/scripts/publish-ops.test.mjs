@@ -187,7 +187,9 @@ function killWorld(dir) {
 async function waitLive(dir) {
   const J = journal(dir);
   if (!J) return;
-  for (const o of Object.values(J.ops)) if (o.kind === 'launch' && live(o) && o.pgid) await waitFor(() => existsSync(o.files.envelope) || !alive(o.pgid), `op ${o.op_id}`);
+  // a merge-ops child (PR-6b, e.g. the Owner Merge validate) is settled only once its group is gone (settleMerge has no
+  // quiescence wait), so wait for that too: otherwise one unchanged tick under load reads as "settled"
+  for (const o of Object.values(J.ops)) if (o.kind === 'launch' && live(o) && o.pgid) await waitFor(() => (o.spec_kind === 'publish' && existsSync(o.files.envelope)) || !alive(o.pgid), `op ${o.op_id}`);
 }
 async function settleAll(dir, over = {}, max = 40) {
   let last = '';
@@ -292,7 +294,10 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.equal(effects(w.dir).length, n, 'idempotent: later ticks add no effect and no probe');
   assert.ok(!effects(w.dir).some((e) => (e.argv ?? []).includes('merge')), 'nothing merges');
   // the journal carries the exact-head binding of every op
-  const ops = Object.values(J.ops);
+  // the DEFAULT strategy is Owner Merge (approved M1/M2: "prepares and validates"): one read-only validate child, never a merge
+  assert.deepEqual(Object.values(J.ops).filter((o) => o.op.startsWith('merge')).map((o) => o.op), ['merge.validate']);
+  assert.ok(P.validation !== undefined, 'the PR was validated (its result is recorded)');
+  const ops = Object.values(J.ops).filter((o) => o.spec_kind === 'publish');
   assert.deepEqual(ops.map((o) => o.op).sort(), ['commit', 'pr', 'push']);
   assert.ok(ops.every((o) => o.op_id.endsWith(`:c${w.X}`)), 'every op id is fixed by the candidate');
   // the FULL target identity is in the journal intent record itself (not only in a sidecar file)
@@ -326,10 +331,11 @@ test('the REAL pinned-base record (pinBaseRecord: remote NAME, lower-cased githu
   assert.deepEqual([T.ok, T.remote, T.identity, T.owner, T.repo, T.base, T.merge_base], [true, 'origin', IDENTITY, 'acme', 'widget', 'main', w.base]);
 });
 
-test('Automatic Merge + publication: published, the merge is prevented (PR-6b); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
+test('Automatic Merge + publication: published, then the PR-6b merge step (no merge_scope: needs-owner-authority, no merge op); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
   const a = pubWorld(t, { merge_strategy: 'automatic' });
   const Ja = await settleAll(a.dir);
-  assert.match(Ja.ship_ready.T1.merge, /^prevented: merge executor not implemented/);
+  assert.equal(Ja.ship_ready.T1.merge, 'needs-owner-authority');
+  assert.ok(!Object.values(Ja.ops).some((o) => o.op.startsWith('merge')), 'outside the AC1 scope nothing is launched');
   assert.equal(Ja.ship_ready.T1.publication.pr.number, 100);
   const b = pubWorld(t, { publication: null });
   const Jb = await settleAll(b.dir);

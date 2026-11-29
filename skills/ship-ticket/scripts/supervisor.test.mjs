@@ -136,13 +136,18 @@ test('a ticket runs to SHIP_READY with every effect exactly once; Owner Merge ne
   assert.equal(effects(dir).length, happyKinds.length, 'idempotent: later ticks add no effect');
 });
 
-test('Automatic Merge is persisted and enforced as never merged here (merge executor is PR-6b); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
+test('Automatic Merge without publication is refused up front (owner Q3: nothing would ever publish); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }], { merge_strategy: 'automatic' });
-  const J = await settleAll(dir);
-  assert.equal(J.binding.merge_strategy, 'automatic');
-  assert.match(J.ship_ready.T1.merge, /prevented: merge executor not implemented/);
-  assert.ok(!effects(dir).some((e) => /merge|push|pr/.test(e.kind)), 'no publication effect at all');
-  const changed = await tick(opts(dir), worldDeps(dir, { readManifest: () => ({ ok: true, manifest: { ...JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), merge_strategy: 'owner' }, digest: worldDeps(dir).verifyWave().digest }) }));
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([r.code, r.out.outcome, r.out.code], [2, 'refused', 'wave_automatic_merge_needs_publication']);
+  assert.equal(journal(dir), null, 'refused before any journal write');
+  assert.deepEqual(effects(dir), [], 'nothing ran');
+  // an Owner Merge wave (no merge config) is unchanged; switching it to automatic mid-run is a plan change
+  const o = world(t, [{ key: 'T1' }]);
+  const J = await settleAll(o);
+  assert.equal(J.binding.merge_strategy, 'owner');
+  const m = JSON.parse(readFileSync(join(o, 'manifest.json'), 'utf8'));
+  const changed = await tick(opts(o), worldDeps(o, { readManifest: () => ({ ok: true, manifest: { ...m, merge_strategy: 'automatic', publication: 'pull_request' }, digest: worldDeps(o).verifyWave().digest }) }));
   assert.equal(changed.code, 2);
   assert.equal(changed.out.code, 'wave_plan_changed');
 });

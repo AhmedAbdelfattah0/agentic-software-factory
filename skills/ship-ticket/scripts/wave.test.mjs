@@ -78,6 +78,27 @@ const S = {
     assert.equal(m.mergeStrategyOf(manifest()), 'owner');
     assert.equal(m.mergeStrategyOf(manifest(undefined, { merge_strategy: 'automatic' })), 'automatic');
   },
+  merge_scope_and_class(m) {
+    // PR-6b (AC1/AC4): the explicit Automatic Merge scope; every sensitive class an explicit boolean; only under automatic
+    const scope = { tickets: 'all', migrations: false, payments: false, rls: false, deployment_prerequisites: false, deploy_environments: [] };
+    const auto = (over = {}, tickets) => manifest(tickets, { merge_strategy: 'automatic', merge_scope: { ...scope, ...over } });
+    assert.deepEqual(codesOf(auto(), m), []);
+    assert.deepEqual(codesOf(auto({ tickets: 'STANDARD-only', payments: true, deploy_environments: ['staging', 'production-backup'] }), m), []);
+    assert.deepEqual(codesOf(manifest(undefined, { merge_scope: scope }), m), ['wave_merge_scope_invalid'], 'a scope without automatic');
+    assert.deepEqual(codesOf(manifest(undefined, { merge_strategy: 'owner', merge_scope: scope }), m), ['wave_merge_scope_invalid']);
+    for (const tickets of ['ALL', 'standard-only', '']) assert.deepEqual(codesOf(auto({ tickets }), m), ['wave_merge_scope_invalid'], tickets);
+    for (const deploy_environments of [['a', 'a'], [''], ['x\ny']]) assert.deepEqual(codesOf(auto({ deploy_environments }), m), ['wave_merge_scope_invalid'], JSON.stringify(deploy_environments));
+    const { rls, ...noRls } = scope; // a class with no stated yes/no is not a scope (the closed schema requires each key)
+    assert.deepEqual(codesOf(manifest(undefined, { merge_strategy: 'automatic', merge_scope: noRls }), m), ['wave_schema_invalid']);
+    assert.deepEqual(codesOf(auto({ rls: 'yes' }), m), ['wave_schema_invalid']);
+    assert.deepEqual(codesOf(auto({ extra: true }), m), ['wave_schema_invalid']);
+    const cls = (merge_class) => codesOf(auto({}, [tk('T1', { merge_class })]), m);
+    assert.deepEqual(cls({ profile: 'STANDARD', sensitive: [] }), []);
+    assert.deepEqual(cls({ profile: 'ELEVATED', sensitive: ['migrations', 'rls'] }), []);
+    for (const bad of [{ profile: 'HIGH', sensitive: [] }, { profile: 'STANDARD', sensitive: ['db'] }, { profile: 'STANDARD', sensitive: ['rls', 'rls'] }])
+      assert.deepEqual(cls(bad), ['wave_merge_class_invalid'], JSON.stringify(bad));
+    assert.deepEqual(cls({ profile: 'STANDARD' }), ['wave_schema_invalid']);
+  },
   review_routes_shape(m) {
     // PR-5b (S7 Option A): optional ordered review routes, generic { role, provider, model, budget_ms? }; absent keeps every
     // existing manifest (and its digest) valid. Which providers exist is the carrier's lookup (supervisor), not this module's.
@@ -399,6 +420,8 @@ const MUTANTS = [
   ['release-mode-automated-accepted', "export const RELEASE_MODES = Object.freeze(['manual']);", "export const RELEASE_MODES = Object.freeze(['manual', 'automated']);", ['release_mode_enum']],
   ['release-mode-never-checked', 'if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode))', 'if (false)', ['release_mode_enum']],
   ['merge-strategy-unchecked', "if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy))", 'if (false)', ['merge_strategy_and_width_reason']],
+  ['merge-scope-without-automatic', "if (m.merge_strategy !== 'automatic') add('wave_merge_scope_invalid'", "if (false) add('wave_merge_scope_invalid'", ['merge_scope_and_class']],
+  ['merge-class-classes-unchecked', '|| !t.merge_class.sensitive.every((c) => SENSITIVE_CLASSES.includes(c))', '', ['merge_scope_and_class']],
   ['publication-unchecked', "if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication))", 'if (false)', ['publication_authorization']],
   ['width-reason-unchecked', "if (m.width_reason !== undefined && !safeReason(m.width_reason))", 'if (false)', ['merge_strategy_and_width_reason']],
   ['review-routes-unchecked', 'for (const p of routeProblems(m.review_routes)) add(', 'for (const p of [] ?? routeProblems(m.review_routes)) add(', ['review_routes_shape']],

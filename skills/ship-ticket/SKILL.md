@@ -457,10 +457,7 @@ from UNDERSTAND.
 **Before planning, settle two things with the owner.** Read the repository's
 CLAUDE.md (or AGENTS.md) for the base branch (for example `main` or `qa`); if it
 is unclear, ASK the owner before planning, never guess. At the START of the
-ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE whether auto-merge is allowed after the reviews and CI
-are green: yes means merge after every gate has passed; no means prepare the PR
-and wait for the owner's "merge". Deploy is a separate decision and is never
-implied. Merge stays manual unless the owner opted in. For a sprint or an extended run, ask once, in the unified plan, with the scope `all` or `STANDARD-only`; migrations, payments, RLS and tickets with deploy preconditions always stay owner-merge, and deploy stays a separate decision ([references/sprint.md](references/sprint.md)).
+ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE for the merge strategy: Owner Merge (the default: prepare and validate the PR, then wait for the owner's "merge") or Automatic Merge with its explicit scope, including a separate yes or no for each sensitive class (migrations, payments, RLS, deployment prerequisites). The strategy holds for the whole run. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. A ticket outside the scope is `needs-owner-authority`, never a silent Owner Merge. Merge never authorizes deployment; deploy is a separate decision and is never implied.
 
 In an interactive session the orchestrator owns the Plan Mode lifecycle; follow
 the host-specific procedure in the plan reference. On Claude, `EnterPlanMode` and
@@ -943,7 +940,8 @@ class, not the cited line). The COMPLETE report carries no untracked
 ship threshold opened; if an in-scope residue is found after merge, ship the fix,
 then report it.
 
-The user merges the PR and runs any requested context compaction; this skill
-does neither. The one exception is merging, when the owner opted in to
-auto-merge at the start (see PLAN): then merge only after every review and CI
-gate is green. Deploy is never implied.
+Under Owner Merge the user merges the PR. The user always runs any requested
+context compaction. Under Automatic Merge, selected at the start (see PLAN), the
+Factory merges a covered PR only when every condition in
+[references/sprint.md](references/sprint.md) "Merge mode" holds for the exact
+final head. Deploy is never implied.

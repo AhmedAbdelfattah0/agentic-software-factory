@@ -225,5 +225,6 @@ completion timestamp
 ship outcome
 ```
 
-Then report COMPLETE with the PR URL. The user owns merging the PR and any context
-compaction request.
+Then report COMPLETE with the PR URL. Under Owner Merge the user owns merging the
+PR; under Automatic Merge see [SKILL.md](../SKILL.md) "COMPLETE". The user owns
+any context compaction request.
