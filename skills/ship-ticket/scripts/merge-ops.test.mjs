@@ -20,7 +20,7 @@ import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
-import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X } from './merge-ops.test-helper.mjs';
+import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X, STRICT_RULE } from './merge-ops.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const POSIX = process.platform !== 'win32';
@@ -73,6 +73,11 @@ test('R1 #2: AC4 fails closed on YAML the line scan cannot read: flow mappings, 
   assert.ok(unk('on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:\n      - run: ./ship.sh\n').length, 'a deploy job without an environment (secrets-based deploy)');
   assert.ok(unk('on:\n  workflow_call:\njobs:\n  a:\n    runs-on: x\n').length, 'a reusable workflow');
   assert.ok(unk('jobs:\n  a:\n    runs-on: x\n    steps: [ { "environment": "prod" } ]\n').length, 'an environment key not at a line start');
+  assert.ok(unk('jobs:\n  a:\n    ? environment\n    : production\n').length, 'a complex (?) key');
+  assert.ok(unk('jobs:\n  a:\n    "environ\\x6dent": production\n').length, 'an escaped double-quoted key');
+  assert.ok(unk('jobs:\n  a:\n    "us\\x65s": org/r/.github/workflows/d.yml@v1\n').length, 'an escaped uses key');
+  assert.ok(unk('jobs:\n  a:\n    environment: !!str prod\n').length, 'a YAML tag');
+  assert.ok(unk('%YAML 1.2\n---\njobs: x\n').length, 'a YAML directive');
   const plain = workflowCoupling('name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo "${{ github.sha }}"\n');
   assert.deepEqual(plain, { environments: [], unknown: [] }, 'a plain CI workflow stays readable (flow sequences of scalars, expressions)');
   assert.equal(deployCoupling({ environments: [], workflowTexts: { 'x:.github/workflows/d.yml': 'jobs:\n  deploy: {environment: production}\n' }, rules: [], authorized: [] }).covered, false);
@@ -281,6 +286,39 @@ test('CI (owner Q2): a COMPLETED red required check is prevented, naming the che
   assert.ok(!rg.failures.some((f) => f.code === 'ci_failed'), 'the latest run of the check is green: not red');
 });
 
+test('RCA base round 2: base freshness is PROVIDER-enforced (strict up-to-date protection) or nothing merges; a refusal after the marker is benign', async (t) => {
+  // Codex's race: the base advances AFTER every read, right at the merge call
+  const loose = child(t, { world: { rules: [{ type: 'pull_request' }], merge: 'base_moves_at_merge' } }); // no strict requirement
+  const rl = await loose.run();
+  assert.deepEqual([rl.acted, rl.outcome, mergeCalls(loose.worldFile).length], [false, 'needs_owner_authority', 0], JSON.stringify(rl.failures));
+  assert.ok(rl.failures.some((f) => f.code === 'base_update_not_enforced' && f.kind === 'authority'));
+  // classic protection: strict read from its own endpoint; an unprotected branch is not strict; an unreadable protection waits
+  const classic = child(t, { world: { rules: [], classic_rsc: { strict: true, contexts: ['test'] }, branch: { name: 'main', protected: true, commit: { sha: BASE } } } });
+  assert.equal((await classic.run()).outcome, 'merged');
+  const unprot = child(t, { world: { rules: [] } });
+  assert.ok(codes((await unprot.run()).failures).includes('base_update_not_enforced'));
+  const unread = child(t, { world: { rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE } } } }); // protected, endpoint refused
+  const ru = await unread.run();
+  assert.deepEqual([ru.outcome, codes(ru.failures).includes('required_checks_unreadable')], ['held', true], JSON.stringify(ru.failures));
+  const noChecks = child(t, { world: { rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [] } }] } });
+  assert.ok(codes((await noChecks.run()).failures).includes('base_update_not_enforced'), 'strict with no required check enforces nothing');
+  // strict world, same race: GitHub refuses (no effect); the child reports a provider refusal, not an unconfirmed merge
+  const strict = child(t, { world: { merge: 'base_moves_at_merge' } });
+  const rs = await strict.run();
+  assert.deepEqual([rs.acted, rs.outcome, mergeCalls(strict.worldFile).length], [true, 'provider_refused', 1], JSON.stringify(rs));
+});
+
+test('MAJOR-2: a completed head workflow RUN with a red conclusion and no check runs is red: alone prevented, beside a green workflow never merged', async (t) => {
+  const run = (over) => child(t, { world: over }).run();
+  const sfRun = { id: 950, name: 'ci', run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'startup_failure' };
+  const alone = await run({ check_runs: [], runs: [sfRun], jobs: {} });
+  assert.deepEqual([alone.outcome, alone.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'workflow:ci'], JSON.stringify(alone.failures));
+  const beside = await run({ runs: [{ id: 900, run_attempt: 1, status: 'completed', conclusion: 'success', head_sha: HEAD, name: 'ok' }, sfRun] });
+  assert.equal(beside.outcome, 'prevented', JSON.stringify(beside.failures));
+  const otherHead = await run({ runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { ...sfRun, head_sha: BASE }] });
+  assert.equal(otherHead.outcome, 'merged', 'a red run of another head is not this head');
+});
+
 test('child: every condition holds -> exactly one merge command with the exact argv, confirmed by reconcile', async (t) => {
   const c = child(t);
   const r = await c.run();
@@ -311,9 +349,9 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['no allowed merge method', { world: { repo_settings: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: true } } }, 'merge_method_unavailable', 'prevented'],
     ['head commit is not the reviewed candidate (HEAD matches, tree clean)', { candidate: () => ({ candidate_id: 'another' }) }, 'candidate_not_head', 'prevented'],
     ['one green check while another run of the head is still in progress', { world: { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] } }, 'ci_runs_in_progress', 'held'],
-    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
-    ['a required check (classic protection) is absent', { world: { branch: { name: 'main', protected: true, protection: { required_status_checks: { contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
-    ['a merge queue is required', { world: { rules: [{ type: 'merge_queue' }] } }, 'merge_queue_unsupported', 'prevented'],
+    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
+    ['a required check (classic protection) is absent', { world: { rules: [], classic_rsc: { strict: true, contexts: ['e2e'] }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
+    ['a merge queue is required', { world: { rules: [{ type: 'merge_queue' }, STRICT_RULE] } }, 'merge_queue_unsupported', 'prevented'],
   ];
   for (const [label, over, code, outcome] of cases) {
     const c = child(t, over);
@@ -430,7 +468,7 @@ test('supervisor, Owner Merge: the PR is validated and recorded awaiting_owner_m
   const b = await wave(t, [{ key: 'T2', published: false }], { strategy: 'owner', publication: null }); // no publication authorized
   const Jb = await runWith(b.dir, 2);
   assert.equal(Jb.ship_ready.T2.merge, 'awaiting_owner_merge');
-  assert.match(Jb.ship_ready.T2.validation, /pr_not_recorded/);
+  assert.equal(Jb.ship_ready.T2.validation, undefined, 'a wave without publication keeps the pre-PR-6b record exactly');
   assert.equal(Jb.ship_ready.T2.publication, undefined);
 });
 
@@ -687,5 +725,11 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === g), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
     await settleMerge(J, ctx, J.op(g));
     assert.deepEqual([J.op(g).state, J.op(g).result.outcome, J.op(g).result.via], ['recorded', 'merged', 'reconcile']);
+    // 6. RCA base round 2: the provider refused the merge (confirmed open, unmerged, same head): benign, the SAME op waits;
+    //    the marker is removed (nothing merged), no probe is launched, nothing is Blocked
+    const before = launched.length;
+    const k = seed(J, 't8'); writeFileSync(`${files('t8').input}.acting`, 'x'); res('t8', { acted: true, outcome: 'provider_refused', failures: [], refusal: 'Head branch is not up to date' });
+    const rk = await settleMerge(J, ctx, J.op(k));
+    assert.deepEqual([rk.state, rk.pid, rk.wait?.cause, existsSync(`${files('t8').input}.acting`), launched.length, J.doc.blocked.T8], ['intent', undefined, 'provider_refused', false, before, undefined]);
   });
 });

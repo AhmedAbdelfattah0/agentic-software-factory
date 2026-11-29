@@ -294,9 +294,9 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.equal(effects(w.dir).length, n, 'idempotent: later ticks add no effect and no probe');
   assert.ok(!effects(w.dir).some((e) => (e.argv ?? []).includes('merge')), 'nothing merges');
   // the journal carries the exact-head binding of every op
-  // no merge configuration in the manifest: exactly the pre-PR-6b handoff (no validate child, no validation field; R1 #6)
-  assert.deepEqual(Object.values(J.ops).filter((o) => o.op.startsWith('merge')).map((o) => o.op), []);
-  assert.equal(P.validation, undefined);
+  // the DEFAULT strategy is Owner Merge (approved M1/M2: "prepares and validates"): one read-only validate child, never a merge
+  assert.deepEqual(Object.values(J.ops).filter((o) => o.op.startsWith('merge')).map((o) => o.op), ['merge.validate']);
+  assert.ok(P.validation !== undefined, 'the PR was validated (its result is recorded)');
   const ops = Object.values(J.ops).filter((o) => o.spec_kind === 'publish');
   assert.deepEqual(ops.map((o) => o.op).sort(), ['commit', 'pr', 'push']);
   assert.ok(ops.every((o) => o.op_id.endsWith(`:c${w.X}`)), 'every op id is fixed by the candidate');
