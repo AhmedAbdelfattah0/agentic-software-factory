@@ -148,25 +148,16 @@ all untracked candidate files, candidate ID, ACs and exclusions. Start fresh,
 concurrently with the primary workflow. Result and fallback policy are shared
 with the Claude route in [cross-model.md](cross-model.md).
 
-Approved REVIEW carriers are the read-only relay, `carrier.mjs` (`codex exec
---json --ephemeral`), `codex exec -s read-only` and `codex review`: each starts
-its own process and keeps no shared broker. Verified live on 2026-11-29: relay
-and real read-only reviews, sequential and concurrent, left the process sets
-unchanged; relay SIGTERM wrote `aborted` and SIGKILL wrote no result, and in both
-no process started during the run was alive 12 s later (one trial each). Bare
-`exec`/`review` were not live-tested: their cancellation relies on the external
-cancellation route required above. The Codex plugin's Companion path
-(`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier. On
-plugin 1.0.6 / codex-cli 0.166.0 it was observed to start a detached broker and
-`codex app-server` per working directory, torn down only by the SessionEnd hook
-of the session in that directory, and to leave +1 broker, +1 app-server and 3 MCP
-children per execution (19 brokers, 13 for deleted worktrees, seen). Never shut
-down a broker another job may use; these carriers have none, so there is no
-start-versus-shutdown race and no timer or periodic cleanup. When the relay is
-the carrier, each leg is a fresh run with its own `--out-dir` (`result.json`
-carries status, thread id, codex version); for `exec`/`review` legs record thread
-id, codex version and effort from the run output. To verify one review, record
-the PIDs of `codex exec`, `app-server-broker`, `codex app-server` and the MCP
-gateways before and after: a PID started during the run and alive after is a leak
-(counts alone can mask replacement). Evidence: the 2026-11-29 lifecycle, real-review
-and relay-signal records in the assessment directory.
+Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and
+`codex review`. The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.
+On plugin 1.0.6 / codex-cli 0.166.0 (2026-11-29) its executions were observed to
+leave a broker, an app-server and MCP processes alive per working directory after
+the review ended, accumulating across worktrees; see the live evidence records.
+Never shut down a broker another job may use; the approved carriers have no shared
+broker, so there is no start-versus-shutdown race and no timer or periodic
+cleanup. When the relay is the carrier, each leg is a fresh run with its own
+`--out-dir` (`result.json`: status, thread id, codex version); `exec`/`review` legs
+record thread id, codex version and effort from the run output. To verify one
+review, record the PIDs of `codex exec`, the broker, `codex app-server` and the
+MCP gateways before and after: a PID started during the run and alive after is a
+leak. Live-tested: relay success (sequential, concurrent, real reviews), relay SIGTERM (`result.json` `aborted`) and SIGKILL (no `result.json`), one trial each, no process started during the checked runs remained; bare `exec`/`review` and the supervisor's carrier-launched legs were not live-tested and rely on the cancellation route this section already requires.

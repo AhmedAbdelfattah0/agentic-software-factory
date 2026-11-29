@@ -107,21 +107,24 @@ test('F-4 resume: a START with a digest mismatch routes to changed-plan re-appro
   assert.ok(doc('understand.md').includes('a START whose digest does not match the plan is a changed plan: route to the changed-plan re-approval bullet; the check is `brief.mjs start-check`'));
 });
 
-test('REVIEW carrier: approved one-shot carriers, the Companion path excluded, no shared broker shutdown', () => {
+const EXCLUSION = "The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.";
+
+test('REVIEW carrier: approved carriers, exclusion, no shared broker, PID-set check and measured limits', () => {
   const t = doc('codex-cli.md');
-  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `carrier.mjs` (`codex exec --json --ephemeral`), `codex exec -s read-only` and `codex review`: each starts its own process and keeps no shared broker.'));
-  assert.ok(t.includes('Bare `exec`/`review` were not live-tested: their cancellation relies on the external cancellation route required above.'));
-  assert.ok(t.includes("The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier."));
-  assert.ok(t.includes('Never shut down a broker another job may use; these carriers have none, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
-  assert.ok(t.includes('a PID started during the run and alive after is a leak (counts alone can mask replacement).'));
-  assert.ok(t.includes('When the relay is the carrier, each leg is a fresh run with its own `--out-dir`'));
+  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and `codex review`.'));
+  assert.ok(t.includes(EXCLUSION));
+  assert.ok(t.includes('Never shut down a broker another job may use; the approved carriers have no shared broker, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
+  assert.ok(t.includes('a PID started during the run and alive after is a leak.'));
+  assert.ok(t.includes('one trial each, no process started during the checked runs remained;'));
+  assert.ok(t.includes("bare `exec`/`review` and the supervisor's carrier-launched legs were not live-tested and rely on the cancellation route this section already requires."));
+  assert.ok(!t.includes('Approved REVIEW carriers are the read-only relay, `carrier.mjs`'));
 });
 
 test('REVIEW carrier: the cross-model.md Codex bullet carries the pointer sentence', () => {
-  assert.ok(doc('cross-model.md').includes("Follow [codex-cli.md](codex-cli.md), which also names the approved REVIEW carriers (the Codex plugin's Companion path is not one)."));
+  assert.ok(doc('cross-model.md').includes("Follow [codex-cli.md](codex-cli.md), which also names the approved REVIEW carriers (the Codex plugin's own forwarder is not one)."));
 });
 
-test('REVIEW carrier: every mention of the Codex forwarder or Companion in skills, docs, AGENTS.md and README.md is negated', () => {
+test('REVIEW carrier allowlist: only the one exclusion sentence may name the Codex forwarder or Companion path', () => {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
   const files = [];
   const walk = (d) => {
@@ -135,12 +138,15 @@ test('REVIEW carrier: every mention of the Codex forwarder or Companion in skill
   walk(`${root}skills/`);
   walk(`${root}docs/`);
   for (const f of ['AGENTS.md', 'README.md']) files.push(`${root}${f}`);
-  const MENTION = /codex-rescue|codex:rescue|codex-companion|\bCompanion path\b/;
-  const NEGATION = /\b(not|never)\b|\bno\b[^.]*\bcarrier/i;
+  const MENTION = /codex-rescue|codex:rescue|codex-companion|Companion path|Codex Companion/;
+  let allowed = 0;
   for (const f of files) {
     const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));
     for (const sentence of text.split(/(?<=[.!?])\s+/)) {
-      if (MENTION.test(sentence)) assert.match(sentence, NEGATION, `${f}: ${sentence}`);
+      if (!MENTION.test(sentence)) continue;
+      if (f.endsWith('/references/codex-cli.md') && sentence === EXCLUSION) allowed += 1;
+      else assert.fail(`${f}: ${sentence}`);
     }
   }
+  assert.equal(allowed, 1);
 });

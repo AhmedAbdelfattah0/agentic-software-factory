@@ -53,7 +53,7 @@ mechanics here, not the delegates' implement-and-land workflows.
   the binary with a verified cancellation route, or the existing relay (no
   watchdog is required: execution duration is telemetry only).
   Follow [codex-cli.md](codex-cli.md), which also names the approved REVIEW
-  carriers (the Codex plugin's Companion path is not one).
+  carriers (the Codex plugin's own forwarder is not one).
 - **Claude:** use `claude-delegate`'s read-only relay, `claude --version` and
   `claude auth status`. A missing relay makes that route unavailable. A check
   blocked by the host sandbox is not proof of logout; follow the host's normal
