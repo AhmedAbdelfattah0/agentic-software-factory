@@ -107,22 +107,40 @@ test('F-4 resume: a START with a digest mismatch routes to changed-plan re-appro
   assert.ok(doc('understand.md').includes('a START whose digest does not match the plan is a changed plan: route to the changed-plan re-approval bullet; the check is `brief.mjs start-check`'));
 });
 
-test('REVIEW carrier: Codex reviews use the one-shot relay/exec/review; the Companion broker path is not a review carrier', () => {
+test('REVIEW carrier: approved one-shot carriers, the Companion path excluded, no shared broker shutdown', () => {
   const t = doc('codex-cli.md');
-  assert.ok(t.includes('Approved REVIEW carriers are exactly the read-only relay, `codex exec -s read-only` and `codex review`.'));
-  assert.ok(t.includes('Each is one-shot: the process and everything it started end with the review, including on failure, cancellation or interruption.'));
-  assert.ok(t.includes("The Codex plugin's Companion path (a forwarder subagent, `codex-companion task`, its shared per-workspace broker and app-server) is not a REVIEW carrier"));
-  assert.ok(t.includes('Never shut down a broker another job may use.'));
-  assert.ok(t.includes('A review that needs Codex starts a fresh relay run per leg'));
-  assert.ok(flat(doc('cross-model.md')).includes('the Codex plugin\'s Companion path is not one'));
+  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `carrier.mjs` (`codex exec --json --ephemeral`), `codex exec -s read-only` and `codex review`: each starts its own process and keeps no shared broker.'));
+  assert.ok(t.includes('Bare `exec`/`review` were not live-tested: their cancellation relies on the external cancellation route required above.'));
+  assert.ok(t.includes("The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier."));
+  assert.ok(t.includes('Never shut down a broker another job may use; these carriers have none, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
+  assert.ok(t.includes('a PID started during the run and alive after is a leak (counts alone can mask replacement).'));
+  assert.ok(t.includes('When the relay is the carrier, each leg is a fresh run with its own `--out-dir`'));
 });
 
-test('REVIEW carrier: no skill reference tells an orchestrator to dispatch through the Codex forwarder or companion', () => {
-  const dir = fileURLToPath(new URL('../references/', import.meta.url));
-  for (const f of readdirSync(dir).filter((n) => n.endsWith('.md'))) {
-    const t = flat(read(`../references/${f}`));
-    // Only the single codex-cli.md rule may name the companion, and only to exclude it.
-    const stripped = f === 'codex-cli.md' ? t.replace(/The Codex plugin's Companion path .*?is not a REVIEW carrier/, '') : t;
-    assert.doesNotMatch(stripped, /codex:codex-rescue|codex-rescue|codex-companion/, f);
+test('REVIEW carrier: the cross-model.md Codex bullet carries the pointer sentence', () => {
+  assert.ok(doc('cross-model.md').includes("Follow [codex-cli.md](codex-cli.md), which also names the approved REVIEW carriers (the Codex plugin's Companion path is not one)."));
+});
+
+test('REVIEW carrier: every mention of the Codex forwarder or Companion in skills, docs, AGENTS.md and README.md is negated', () => {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const p = `${d}${e.name}`;
+      if (e.isDirectory()) walk(`${p}/`);
+      else if (e.name.endsWith('.md')) files.push(p);
+    }
+  };
+  walk(`${root}skills/`);
+  walk(`${root}docs/`);
+  for (const f of ['AGENTS.md', 'README.md']) files.push(`${root}${f}`);
+  const MENTION = /codex-rescue|codex:rescue|codex-companion|\bCompanion path\b/;
+  const NEGATION = /\b(not|never)\b|\bno\b[^.]*\bcarrier/i;
+  for (const f of files) {
+    const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));
+    for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+      if (MENTION.test(sentence)) assert.match(sentence, NEGATION, `${f}: ${sentence}`);
+    }
   }
 });
