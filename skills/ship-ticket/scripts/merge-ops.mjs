@@ -64,12 +64,18 @@
  * only), so no client re-read can make "fresh base evidence at the merge" true. It is PROVIDER-enforced instead, FOR A
  * MERGING TOKEN THAT CANNOT BYPASS IT: Automatic Merge acts only when the base branch's protection is READ and shown strict
  * ("require branches to be up to date", with at least one required check) AND enforced against the merging credential:
- * a ruleset `strict_required_status_checks_policy` whose ruleset reads `current_user_can_bypass: 'never'` with no bypass
- * actors, or classic `required_status_checks.strict` with `enforcement_level: 'everyone'`, `enforce_admins.enabled`, or a
- * non-admin token (`permissions.admin: false`). A bypassable or absent rule -> needs-owner-authority
+ * a ruleset `strict_required_status_checks_policy` whose ruleset reads `current_user_can_bypass: 'never'` (the per-token
+ * field; `bypass_actors`, returned only to ruleset writers, must be not returned or an empty array), or classic
+ * `required_status_checks.strict` with `enforce_admins.enabled` or a non-admin token (`permissions.admin: false`).
+ * Documented limit: a custom repository role with "bypass branch protections" is exempt by default (Enterprise), so
+ * `admin: false` does not prove "cannot bypass" for such a role. A bypassable or absent rule -> needs-owner-authority
  * (`base_update_not_enforced`, naming the bypass); unreadable (e.g. a 403 rules endpoint) -> a wait. Field names are from
- * the GitHub REST shapes as recalled (not re-verified against a primary source in this session); any other shape fails
- * closed. The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
+ * the GitHub REST shapes verified (by the Opus round-3 review) against: github/rest-api-description api.github.com.json;
+ * docs.github.com/en/rest/repos/rules; /en/rest/branches/branch-protection; /en/rest/branches/branches;
+ * about-protected-branches; about-rulesets; cli/cli pkg/cmd/pr/merge/merge.go. Every field is checked by
+ * TYPE and VALUE: a malformed structure is unreadable (a wait), a malformed enforcement field (`bypass_actors` not a real empty
+ * array, `current_user_can_bypass` not exactly 'never', `strict`/`enabled` not exactly true, `admin` not exactly false) is
+ * not enforcing (park); an absent, null or wrongly typed field is never the permissive value. The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
  * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
  * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
  * the provider message in its record. A timeout, transport or rate-limit error, or unknown message stays ambiguous.
@@ -488,47 +494,66 @@ export function requiredChecks(gh, repo, ref) {
   if (!rules.ok) return { unreadable: `branch rules ${rules.reason}` };
   const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
   if (!branch.ok) return { unreadable: `branch ${branch.reason}` };
+  // round 3: every protection field is validated by TYPE and VALUE. A malformed structure is unreadable (a wait); a malformed
+  // enforcement field is NOT enforcing (park). An absent, null or wrongly typed field is never read as the permissive value.
+  const bad = (what) => ({ unreadable: `${what} malformed` });
+  const ctxList = (xs, objs) => Array.isArray(xs) && xs.every((c) => (objs ? isObj(c) && typeof c.context === 'string' && c.context : typeof c === 'string' && c));
+  if (!Array.isArray(rules.value) || !rules.value.every(Array.isArray)) return bad('branch rules');
   const list = rules.value.flat();
-  const fromRules = list.filter((r) => r?.type === 'required_status_checks').flatMap((r) => r.parameters?.required_status_checks ?? []).map((c) => c?.context);
-  const p = branch.value?.protection?.required_status_checks;
-  const fromClassic = [...(Array.isArray(p?.contexts) ? p.contexts : []), ...(Array.isArray(p?.checks) ? p.checks.map((c) => c?.context) : [])];
-  // RCA base round 2: is "up to date before merging" PROVIDER-enforced? A ruleset with strict required checks, or classic
-  // protection whose required_status_checks is strict; either needs at least one required check to enforce anything
-  const named = (xs) => (Array.isArray(xs) ? xs : []).map((c) => (typeof c === 'string' ? c : c?.context)).filter((c) => typeof c === 'string' && c);
-  // ...and ENFORCED against the merging credential (the same `gh` token that merges): a bypass-capable actor would be accepted
-  // by GitHub on a moved base, so a bypassable strict rule is not the guarantee (round 2)
+  if (!list.every((r) => isObj(r) && typeof r.type === 'string')) return bad('branch rule');
+  const rsc = list.filter((r) => r.type === 'required_status_checks');
+  for (const r of rsc) {
+    const P = r.parameters;
+    if (!isObj(P) || !ctxList(P.required_status_checks, true) || typeof P.strict_required_status_checks_policy !== 'boolean') return bad('required_status_checks rule');
+  }
+  const fromRules = rsc.flatMap((r) => r.parameters.required_status_checks.map((c) => c.context));
+  const B = branch.value;
+  if (!isObj(B) || typeof B.protected !== 'boolean') return bad('branch protection flag');
+  let summary = null;
+  if (B.protected) {
+    summary = B.protection?.required_status_checks;
+    if (!isObj(summary) || typeof summary.enforcement_level !== 'string' || !summary.enforcement_level || !ctxList(summary.contexts, false) || !ctxList(summary.checks, true))
+      return bad('branch protection required_status_checks');
+  }
+  const fromClassic = summary ? [...summary.contexts, ...summary.checks.map((c) => c.context)] : [];
+  // RCA base round 2: "up to date before merging" PROVIDER-enforced (strict, with at least one required check) AND enforced
+  // against the merging credential (the same `gh` token that merges); a bypass-capable actor is accepted by GitHub on a moved base
   let strict = false, bypass = null;
-  for (const r of list.filter((x) => x?.type === 'required_status_checks' && x.parameters?.strict_required_status_checks_policy === true && named(x.parameters?.required_status_checks).length > 0)) {
-    if (!Number.isSafeInteger(r.ruleset_id)) return { unreadable: 'strict rule without a ruleset id' };
+  for (const r of rsc.filter((x) => x.parameters.strict_required_status_checks_policy === true && x.parameters.required_status_checks.length > 0)) {
+    if (!Number.isSafeInteger(r.ruleset_id)) return bad('strict rule ruleset_id');
     const rs = ghJson(gh, `repos/${repo}/rulesets/${r.ruleset_id}`);
     if (!rs.ok) return { unreadable: `ruleset ${r.ruleset_id} ${rs.reason}` };
-    const actors = Array.isArray(rs.value?.bypass_actors) ? rs.value.bypass_actors : [];
-    if (rs.value?.current_user_can_bypass === 'never' && actors.length === 0) { strict = true; break; }
-    bypass = `ruleset ${r.ruleset_id}: current_user_can_bypass ${JSON.stringify(rs.value?.current_user_can_bypass ?? null)}, ${actors.length} bypass actor(s)`;
+    const who = rs.value?.current_user_can_bypass, actors = rs.value?.bypass_actors;
+    // `current_user_can_bypass` is the per-token answer ('never' = this credential cannot bypass). `bypass_actors` is returned only
+    // to users with write access to the ruleset: NOT RETURNED (absent/null) is informational when the token is 'never'; a value
+    // of the wrong type, or a listed actor, is not enforcing (fail closed)
+    const actorsOk = actors === undefined || actors === null || (Array.isArray(actors) && actors.length === 0);
+    if (who === 'never' && actorsOk) { strict = true; break; }
+    bypass = `ruleset ${r.ruleset_id}: current_user_can_bypass ${JSON.stringify(who ?? null)}, bypass_actors ${Array.isArray(actors) ? `${actors.length} actor(s)` : actors === undefined || actors === null ? 'not returned' : `of the wrong type (${JSON.stringify(actors)})`}`;
   }
-  if (!strict && branch.value?.protected === true) {
-    const summary = branch.value?.protection?.required_status_checks;
-    // the branch summary says no required status checks are enforced: nothing to read further, not strict (MINOR-2)
-    if (summary?.enforcement_level === 'off' || (summary && !named(summary.contexts).length && !named(summary.checks).length && summary.enforcement_level !== undefined)) bypass ??= 'classic protection enforces no required status checks';
+  if (!strict && B.protected) {
+    // the branch summary says no required status checks are enforced: nothing further to read, not strict (MINOR-2)
+    if (summary.enforcement_level === 'off' || !fromClassic.length) bypass ??= 'classic protection enforces no required status checks';
     else {
       const c = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/required_status_checks`);
       if (!c.ok) return { unreadable: `classic required status checks not configured or not readable (${c.reason})` }; // a wait
-      if (c.value?.strict === true && [...named(c.value?.contexts), ...named(c.value?.checks)].length > 0) {
-        // admins are bound when the checks are enforced for everyone or enforce_admins is on; otherwise only a non-admin token is
+      if (!isObj(c.value) || !ctxList(c.value.contexts, false) || !ctxList(c.value.checks, true)) return bad('classic required_status_checks');
+      if (c.value.strict === true && c.value.contexts.length + c.value.checks.length > 0) {
+        // admins are bound only when enforce_admins is on (documented); otherwise only a non-admin token counts as bound
         const repoR = ghJson(gh, `repos/${repo}`);
         if (!repoR.ok) return { unreadable: `repository permissions ${repoR.reason}` };
-        if (summary?.enforcement_level === 'everyone' || repoR.value?.permissions?.admin === false) strict = true;
+        if (repoR.value?.permissions?.admin === false) strict = true;
         else {
           const ea = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/enforce_admins`);
           if (!ea.ok) return { unreadable: `enforce_admins ${ea.reason}` };
           if (ea.value?.enabled === true) strict = true;
-          else bypass ??= `classic strict checks, admins not enforced and the merging token is ${repoR.value?.permissions?.admin === true ? 'an admin' : 'of unknown admin permission'}`;
+          else bypass ??= `classic strict checks, admins not enforced (enforce_admins.enabled ${JSON.stringify(ea.value?.enabled ?? null)}) and the merging token's admin permission is ${JSON.stringify(repoR.value?.permissions?.admin ?? null)}`;
         }
-      } else bypass ??= 'classic required status checks are not strict';
+      } else bypass ??= `classic required status checks are not strict (strict ${JSON.stringify(c.value.strict ?? null)})`;
     }
   }
-  return { required: [...new Set([...fromRules, ...fromClassic].filter((c) => typeof c === 'string' && c))].sort(), merge_queue: list.some((r) => r?.type === 'merge_queue'),
-    tip: SHA40.test(branch.value?.commit?.sha ?? '') ? branch.value.commit.sha : null, strict, bypass };
+  return { required: [...new Set([...fromRules, ...fromClassic])].sort(), merge_queue: list.some((r) => r.type === 'merge_queue'),
+    tip: SHA40.test(B.commit?.sha ?? '') ? B.commit.sha : null, strict, bypass };
 }
 
 /** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
