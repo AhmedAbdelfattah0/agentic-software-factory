@@ -1207,3 +1207,21 @@ test('RD-M1c a force-added ignored file (tracked, in the index) is part of the S
   o.git('add', '-f', 'spec/helper.mjs');
   ok(fx.gate('red', { node: 'r', command: 'unit' }), 'tracked (force-added) although ignored: accepted');
 });
+
+for (const [tag, globallyIgnored] of [['IGN', true], ['NOTIGN', false]])
+  test(`RD-M1-GLOBAL-${tag} the ignore check sees exactly the Git configuration candidate-id sees (a user-global core.excludesFile)`, { skip: SKIP }, (t) => {
+    const { fx, o } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/lib/h.mjs': 'export const want = 2;\n' },
+      nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+      behaviour: { r: { write: { 'spec/red.test.mjs': LSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+    ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+    const home = join(fx.root, 'home'); mkdirSync(home);
+    writeFileSync(join(home, 'excludes'), globallyIgnored ? 'spec/lib/\n' : 'nothing-here\n');
+    writeFileSync(join(home, '.gitconfig'), `[core]\n\texcludesFile = ${join(home, 'excludes')}\n`);
+    o.git('rm', '-q', '--cached', 'spec/lib/h.mjs'); // de-tracked, left on disk; ignored (if at all) ONLY by the user-global excludes file
+    const inp = join(fx.root, 'red-g.json'); writeFileSync(inp, JSON.stringify({ node: 'r', command: 'unit' }));
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL('./run-engine.mjs', import.meta.url)), 'gate', 'red', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--input', inp],
+      { encoding: 'utf8', env: { ...fx.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config') }, timeout: 60000 });
+    const out = JSON.parse(r.stdout || '{}');
+    if (globallyIgnored) { assert.equal(out.code, 'red_input_not_in_candidate', r.stdout); assert.match(out.reasons[0], /ignored and untracked/); }
+    else assert.notEqual(out.code, 'red_input_not_in_candidate', r.stdout); // untracked, not ignored: the SHIP commit can contain it
+  });

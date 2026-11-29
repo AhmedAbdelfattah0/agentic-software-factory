@@ -172,12 +172,14 @@ export function candidateReader(root, commit, exclusions = []) {
   if (!Array.isArray(list)) throw coded('candidate_unavailable', `candidate-id --entries: ${String(r.stderr || r.error?.message || 'no listing').trim()}`);
   const listed = new Map(list.map(e => [canonPath(e.path) ?? e.path, e]));
   // what SHIP can commit: a listed file that is NOT in the index AND is ignored (git rm --cached + ignore, left on disk) is
-  // hashed by candidate-id but `git add` refuses it, so no commit holds it. One index and one check-ignore query per reader.
-  const idx = git(root, [...ISOLATED, 'ls-files', '-z'], { maxBuffer: 256 * 1024 * 1024 });
+  // hashed by candidate-id but `git add` refuses it, so no commit holds it. One index and one check-ignore query per reader,
+  // run in EXACTLY candidate-id's git environment (the hardened process env it inherits, user and system config included, no
+  // extra -c option), so the ignore rules the two read can never disagree (a user-global core.excludesFile included).
+  const idx = git(root, ['ls-files', '-z'], { maxBuffer: 256 * 1024 * 1024 });
   if (idx.status !== 0) throw coded('candidate_unavailable', `git ls-files: ${idx.stderr.trim()}`);
   const index = new Set(idx.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')));
   const outside = list.filter(e => e.kind === 'file' && !index.has(canonPath(e.path) ?? e.path)).map(e => e.path);
-  const ign = outside.length ? spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'check-ignore', '-z', '--stdin'], { cwd: root, env: exportEnv(), input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }) : null;
+  const ign = outside.length ? underHardenedGit(() => spawnSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], { input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })) : null;
   if (ign && ign.status !== 0 && ign.status !== 1) throw coded('candidate_unavailable', `git check-ignore: ${String(ign.stderr).trim()}`);
   const ignored = new Set((ign?.status === 0 ? ign.stdout.split('\0').filter(Boolean) : []).map(p => canonPath(p) ?? p));
   const read = (rel) => {
