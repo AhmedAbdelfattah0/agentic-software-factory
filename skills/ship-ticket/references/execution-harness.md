@@ -378,6 +378,62 @@ a new-route signal raised by a client call such as `this.api.get(` stays unclass
 recording an obligation does not enforce deployment. Section 3b status rules are unchanged; [ship.md](ship.md) names the open
 obligation as the route for a deferred future-stage row and keeps the waiver route for every other row.
 
+**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, opt-in, UNQUALIFIED;
+`scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
+`config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
+the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
+instead of a new run. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+--prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
+paths, all inside some node's writes (`succession_out_of_scope` otherwise); a mode-only change is kind `mode`; no record
+gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
+transition is first recorded `prepared` and the predecessor head is retained under a run-private ref with a create-only
+`git update-ref` (expected old value: none), so a crash leaves the old run, a prepared transition that the next `succeed`
+resumes, or the committed generation (old and new head OIDs and the ref in its `git` record). Every generation that
+follows a review requires ONE fresh full review (primary and second opinion) naming it (`generation: <g>` on `gate
+review`, no RETRY written, of exactly the candidate the generation recorded: a later change needs `succeed` again); there is no assessment and no review retention. It counts in the two-round rule: after two
+unsuccessful rounds a review-opening generation needs `rca { differs, evidence }` (`rca_required`). A base generation
+invalidates every RED (evidence without its base binding included); a correction or mode generation invalidates the RED
+whose recorded inputs changed (spec, overlaid inputs) and the RED of every node whose own writes (its test inputs, not a
+dependent's implementation writes) the delta touches; the proof is always renewed; ship-ready refuses
+`red_renewal_pending` and `review_generation_stale` until both are recorded for the new base. RED on a succession run runs
+in an export of the approved base: a fresh `mkdtemp` directory in the OS temp dir (refused, `red_base_unsafe`, when that dir
+is inside the repository or has an ancestor `node_modules`), written from raw blobs with no checkout, so no filter,
+attribute, hook or config of the candidate repository applies, and verified against the base blob ids before RED; its path
+is recorded in the run state and removed on every path (a crash leftover at the next `gate red`). Only the approved test
+inputs are overlaid. The declared `config.redEnvironment.setup` steps then run there, inside `gate red` (a heavy command),
+under the runner protocol: its pre-launch reconcile runs first (a live setup or RED group of the node, or a live holder of
+its resources, refuses `runner_alive` / `resource_locked` before anything is removed or launched), each step holds the
+node's resources and a persisted deadline, and a held lock is never overwritten. Setup and RED run with a scrubbed
+environment (no `GIT_*`, `NODE_PATH`, `NODE_OPTIONS`, `npm_config_*`, `INIT_CWD`; `PATH` without entries in the
+repository, its common dir or ending in `node_modules/.bin`; `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `TMPDIR` pinned
+inside the export root). Every candidate-changed or candidate-deleted file inside the RED node's own writes (an implementation path excluded, per
+path) is applied to the export, imported or not: a changed one is overlaid, a deleted one is removed (with every directory the deletions leave empty) and recorded as absent, so anything re-appearing at that path (a dangling symlink included)
+invalidates RED. RED exports follow git: a directory exists only while it holds a tracked file, so a spec must not depend
+on an empty directory; CI on a fresh clone is the arbiter. Every RED input the export copies (specs, imported helpers, own-write inputs) must
+be part of the Git-defined candidate (on the base, or tracked or untracked-not-ignored in the candidate); a file that exists
+only in the work tree (ignored, and not listed by candidate-id) makes the renewal refuse `red_input_not_in_candidate`.
+A listed file that is not in the index and is ignored (`git rm --cached`, an ignore entry, the file left on disk) is
+hashed by candidate-id but no SHIP commit can contain it (`git add` refuses an ignored path), so it refuses
+`red_input_not_in_candidate` too; a force-added (tracked) ignored file and an untracked not-ignored file stay accepted. Every overlay path has one canonical
+spelling (NFC, no `./`; absolute, escaping or NUL paths refuse `red_input_path_invalid`) and every input is read by one
+reader whose membership is candidate-id's own (`candidate-id.mjs --entries`, additive: the listed entries the identity
+hashes, so deletions, ignored files and the pinned exclusions are decided there): an unlisted path is refused
+(`red_input_not_in_candidate`), a listed symlink or a symlinked component refuses `red_input_symlink`, and the bytes are
+verified against the listed size and sha256 (`red_input_changed`); ship-ready revalidates the recorded overlay through the
+same reader. The
+export fails closed (`red_base_unsupported`) on a `.git` path in any case, a case-fold collision or an entry below a
+symlink, and verifies each file's bytes and exec bit. Fidelity limits: LFS files are their pointer blobs as stored; `eol`,
+`ident` and `working-tree-encoding` are not applied; gitlinks are empty directories; overlaid files are written without
+their candidate mode. No declared environment gives
+`red_baseline_missing` (Blocked), and the checkout's dependencies are never linked. The RED evidence records `parser: 2` and
+its `base_tree` (overlay inputs with digests: a later change of an overlaid helper invalidates RED like a spec change). A
+generation re-records only the fingerprints it authorizes (its recorded candidate and base deltas). If `succeed` is killed
+inside `git update-ref`, `retained_ref_locked` names the stale `<ref>.lock`: once no git process runs, remove it and run
+`succeed` again; the ref is written with `core.fsync=reference`. A spec importing a candidate-changed helper outside the RED node's writes
+is refused (`red_helper_dependency`). Completed node outputs, attempts, the review chain, rounds and stage obligations are
+kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
+unit re-review that spend no `unitRecheckCeiling` slot and count no invalidation storm.
+
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
@@ -398,7 +454,8 @@ are refused, never dropped.
   (ticket-level labels from the closed risk vocabulary plus `ui`; unioned with
   node `risk` for `gate ship-ready`), `acceptanceIds`, `unitRecheckCeiling` and `unitReview` (opt-in; [units.md](units.md)),
   `durableRun` (S1: absent or `{ version: 1 }` is the default durable run; `false` is the escape hatch to the legacy
-  per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations). Billing is
+  per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations),
+  `succession` and `redEnvironment` (PR-4b: opt-in; see Base and candidate succession). Billing is
   `subscription`: the engine CLI has no API-billing switch, so every dispatch of a DAG with
   `billing: "api"` is refused (`dispatch refused: api billing requires allowApiBilling`) by design;
   `allowApiBilling` exists only for a library caller the user authorized.
@@ -406,7 +463,8 @@ are refused, never dropped.
   `complexity`, `modelTier`, `estimatedMemoryMb`, `promptFile`,
   `phase` (`BUILD|PROVE|SHIP`; REPAIR is never a node: the engine dispatches repairs from review
   records only, so a REPAIR node is `dag_invalid`), `role` (`builder|repair|evidence`),
-  `evidence`, `redSpecs`, and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)).
+  `evidence`, `redSpecs`, and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
+  (PR-4b, succession runs only: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
 - `acceptance` and `config.acceptanceIds` are legal on a DAG without units; [units.md](units.md) applies only when a node has `unit`.
 
 `status` prints the compact `ship-ticket-engine-status-v1` view, including
@@ -487,6 +545,10 @@ Limits:
   (`early_checks_state_missing` otherwise). The offset is a ceiling on the core table: building the table refuses
   (`policy_table_ceiling`) a core row at or above 100, so a later doubling that grows the core past 99 rows must move the
   offset first.
+- PR-4b: every row of the merged table that is pinned and durable without repoIdentity (17-20 and their stage, early-checks
+  and host-claim twins) has a succession twin v + 400 (the same flags plus `succession`), derived outermost and recorded
+  last, so it composes with every other flag. An engine without PR-4b refuses such a run (`policy_version_unsupported`).
+  The flag, `config.succession` and `S.succession` must agree at every load (`succession_state_missing` otherwise).
 - The resolved semantics (`E.policy`) are consumed by the test-kind activation (`testKinds`) and by
   the check that a run's §3a block format matches `securityObligations`. Tests cover recording,
   preservation and enforcement, including commands that refuse when the recorded version's
@@ -526,7 +588,8 @@ written), and each is a judgment point:
 - `base_moved_remote`: the remote base no longer descends from the pinned commit (a force-push).
 - `base_moved_local` with `expected` (the pinned merge base) and `observed`: either the local base
   branch disagrees (reset it, or the owner decides, then retry), or the branch merged or rebased
-  onto another base mid-run. In that case, archive the run and start a new one, which pins again.
+  onto another base mid-run. In that case, archive the run and start a new one, which pins again
+  (on a `config.succession` run: record a successor generation instead, see Base and candidate succession).
   The pin is never moved silently.
 
 A remote that advanced with commits the branch lacks has no effect. `status` shows `base_advanced`

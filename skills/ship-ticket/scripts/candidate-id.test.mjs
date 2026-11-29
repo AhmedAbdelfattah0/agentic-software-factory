@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,4 +72,28 @@ test('tracked edits and deletions under an excluded dir are ignored with --exclu
   const excluded = run(dir, '--exclude', '.specs');
   assert.deepEqual(names(excluded), []);
   assert.equal(excluded.candidate_id, clean.candidate_id);
+});
+
+test('--entries is additive and read-only: the candidate_id and paths are identical with and without it; each entry is what the hash covered', { skip: process.platform === 'win32' ? 'platform_unsupported: the fixture creates a symlink (needs privileges on win32)' : false }, (t) => {
+  const dir = repo(t);
+  writeFileSync(join(dir, 'src.txt'), 'code');
+  writeFileSync(join(dir, 'a.txt'), 'a2');
+  mkdirSync(join(dir, 'ex')); writeFileSync(join(dir, 'ex', 'x.txt'), 'excluded');
+  symlinkSync('src.txt', join(dir, 'link'));
+  writeFileSync(join(dir, 'gone.txt'), 'g');
+  spawnSync('git', ['-C', dir, 'add', 'gone.txt'], { encoding: 'utf8' });
+  spawnSync('git', ['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'g'], { encoding: 'utf8' });
+  unlinkSync(join(dir, 'gone.txt'));
+  const plain = run(dir, '--exclude', 'ex'), withEntries = run(dir, '--exclude', 'ex', '--entries');
+  assert.equal(withEntries.candidate_id, plain.candidate_id);
+  assert.deepEqual(withEntries.paths, plain.paths);
+  assert.equal(plain.entries, undefined, 'without the flag the output is unchanged');
+  assert.ok(withEntries.entries.every((e) => !e.path.includes('\\')), 'entry paths use git\'s / spelling');
+  const sha = (s) => createHash('sha256').update(s).digest('hex');
+  assert.deepEqual(withEntries.entries, [
+    { path: 'a.txt', kind: 'file', mode: '100644', size: 2, sha256: sha('a2') },
+    { path: 'gone.txt', kind: 'deleted', mode: '0', size: 9, sha256: sha('tombstone') },
+    { path: 'link', kind: 'symlink', mode: '120000', size: 7, sha256: sha('src.txt') },
+    { path: 'src.txt', kind: 'file', mode: '100644', size: 4, sha256: sha('code') },
+  ]);
 });
