@@ -424,15 +424,16 @@ export async function settlePublish(J, ctx, o, sup) {
 
 /**
  * One read-only re-probe of an ambiguous publication op per tick: a direct-object match records it; otherwise it is counted
- * (D11: telemetry, never a Block) and probed again next tick. A Blocked ticket is never probed: its op stays ambiguous for the owner.
+ * (D11: telemetry, never a Block) and probed again next tick. A Blocked ticket gets no new probe (a recorded verdict is still read).
  */
 async function reprobe(J, ctx, o, sup) {
-  if (J.doc.blocked[o.ticket]) return o; // nothing executes for a Blocked ticket (G3), not even a read-only probe
   const t = ctx.ticket(o.ticket);
   if (!t) return o;
   const gen = `${o.gen}.p${(o.probes ?? 0) + 1}`;
   const p = J.op(opId(ctx.repo(t), t.key, `${o.op}.probe`, gen));
   if (!p) {
+    // nothing new executes for a Blocked ticket (G3), not even a read-only probe; an already-recorded verdict is still read below
+    if (J.doc.blocked[o.ticket]) return o;
     await sup.launch(J, ctx, t, { op: `${o.op}.probe`, gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'probe', spec: o.publish_spec, probe_of: o.op_id } });
     return J.op(o.op_id);
   }

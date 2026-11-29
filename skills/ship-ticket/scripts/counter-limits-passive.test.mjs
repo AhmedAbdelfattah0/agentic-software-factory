@@ -14,6 +14,8 @@
  *       count grows (the two-round rule's counter is separate from every demoted one; a positive anchor, green on ba182b3);
  *   C6  supervisor: a launch op whose group never quiesces is re-probed past MAX_PROBES, counted, never Blocked, and nothing
  *       is replayed or launched beside it for that ticket;
+ *   C6b supervisor: an ambiguous launch (killed after its pid record) re-probed past MAX_PROBES while its identity is
+ *       `unknown`, then proven gone, is Blocked `ambiguous_unresolved` (the Block is decided by the actual Block, not the count);
  *   C7  the removed enforcement stays removed (source guard on the production modules).
  * The publication and merge "never replayed after more than MAX_PROBES probes" cases live in publish-ops.test.mjs
  * ("delayed visibility") and merge-ops.test.mjs ("the merge child dies after its marker"), which own those worlds.
@@ -24,6 +26,7 @@ import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync, realpathS
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { tick, failedRounds } from './supervisor.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
@@ -192,6 +195,26 @@ test('C6: a drive whose process group never quiesces is re-probed past MAX_PROBE
   assert.ok(ops[0].probes > MAX_PROBES, `counted: ${ops[0].probes}`);
   assert.equal(J.blocked.T1, undefined, 'a re-probe a later tick can resolve is never Blocked by its count');
   assert.equal(effects(dir).filter(e => e.ticket === 'T1' && e.kind === 'drive').length, 1, 'the drive ran once');
+});
+
+test('C6b: an ambiguous launch counted past MAX_PROBES while its identity is unknown, then proven gone, is Blocked ambiguous_unresolved', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const HELPER = join(HERE, 'supervisor.test-helper.mjs');
+  const r = spawnSync(process.execPath, [HELPER, 'tick', dir, 'after-pid:1 kill'], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
+  assert.equal(r.signal, 'SIGKILL', `the tick died between the pid record and the release: ${r.status} ${r.stderr}`);
+  for (let i = 0; i < MAX_PROBES + 1; i++) await tick(opts(dir), worldDeps(dir, { isAlive: () => null })); // identity unknown
+  let op = Object.values(journal(dir).ops).find(o => o.ticket === 'T1' && o.op === 'drive');
+  assert.equal(op.state, 'ambiguous');
+  assert.ok(op.probes > MAX_PROBES, `counted while unknown: ${op.probes}`);
+  assert.equal(journal(dir).blocked.T1, undefined, 'while it may still resolve, never Blocked');
+  if (op.pgid) await waitFor(() => !groupAlive(op.pgid), 'the unreleased launcher exited');
+  for (let i = 0; i < 4; i++) await tick(opts(dir), worldDeps(dir)); // now proven gone: no probe can resolve it
+  const J1 = journal(dir);
+  op = J1.ops[op.op_id];
+  assert.equal(J1.blocked.T1?.code, 'ambiguous_unresolved', `G6: the owner's hand-off with the evidence: ${J(J1.blocked.T1 ?? null)}`);
+  assert.equal(J1.blocked.T1.op_id, op.op_id);
+  assert.equal(op.state, 'ambiguous', 'preserved, never replayed');
+  assert.equal(effects(dir).filter(e => e.ticket === 'T1' && e.kind === 'drive').length, 0, 'the unreleased drive never ran');
 });
 
 // ------------------------------------------------------------------ source guard

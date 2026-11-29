@@ -363,11 +363,9 @@ PROVE and REVIEW have separate limits:
 - **Corrective iteration (PROVE and any gate failure).** The Factory owns routine
   correction inside the approved scope. It collects ALL failures from the full
   proof chain first, fixes them in one consolidated batch, reruns the chain, and
-keeps correcting while each round makes progress. Progress is judged per problem:
-  a round makes progress when it resolves a failure of the previous round, and a new
-  failure never cancels an earlier one that is still unresolved (the same problem
-  failing in two consecutive rounds is no progress, whatever else changed); an
-  oscillation (A, then B, then A again) is not progress. It stops and returns to the owner when
+keeps correcting while each round makes progress. Progress means strictly FEWER
+  failures, or a failure set not seen in an earlier round; an oscillation
+  (A, then B, then A again) is not progress. It stops and returns to the owner when
   two consecutive rounds show no progress, or the second-reviewer cap is spent,
   or the fix would change requirements, scope, security guarantees or an
   owner-reserved decision. Token usage never gates anything: `config.budget` is
@@ -645,7 +643,7 @@ The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the per-problem progress rule; the round total is telemetry)
+non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule; a security finding, drift, a moved base,
 units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
@@ -829,7 +827,7 @@ data inside the approved plan and retry under the corrective-iteration rule in
 round makes progress). Never bypass or waive a gate. STOP and return to the
 owner for an owner-reserved class (security, approval, ownership,
 a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
-is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (judged per problem; a round count alone never stops it). The
+is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
 

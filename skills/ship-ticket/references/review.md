@@ -443,9 +443,8 @@ including a failed check: any confirmation that fails on the same defect class r
 another patch. There is no third repair cycle inside one review execution, and no second repair batch clears it. For
 a ticket run the Factory resumes on its own, by writing the assessment and then a `RETRY` (`authorized_by`
 `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
-makes progress, judged per problem: a round resolves a finding of the previous round, and a new finding never cancels
-an earlier one still unresolved (the same finding failing in two consecutive rounds is no progress; an oscillation is
-not progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
+makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
+progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
 total round count is reported, never a stop (D11). Owner approval is required when two consecutive rounds
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,

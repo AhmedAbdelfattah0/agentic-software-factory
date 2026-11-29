@@ -475,7 +475,7 @@ async function settle(J, ctx, o) {
   // hand-off, like a succession call).
   const reprobe = async (note) => { await J.probe(o.op_id, note); return J.op(o.op_id); };
   const bounded = async (code, note) => {
-    if ((o.probes ?? 0) >= MAX_PROBES) return o; // spent, ticket Blocked: only proven quiescence can still settle it
+    if (J.doc.blocked[o.ticket]) return o; // Blocked (the actual Block, not the count: probes counted while `unknown` must still Block once gone)
     if (await J.probe(o.op_id, note)) await J.block(o.ticket, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`, { op_id: o.op_id });
     return J.op(o.op_id);
   };

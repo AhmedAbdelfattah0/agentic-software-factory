@@ -461,7 +461,7 @@ second-opinion work is stopped because it ran longer than estimated, so no deadl
 preflighted; only infrastructure timeouts (locks, connection and handshake, short git/ps reads) remain. A slow reviewer
 and a hung one cannot be told apart; the round keeps waiting. A missing Codex second opinion falls back to Fable.
 
-In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (judged per problem: a new failure never cancels an earlier one still unresolved; the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
+In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
 one targeted confirmation. Read-only checks and compact append-only execution
 events spend neither limit. A Design Contract expansion always returns to human
 approval (re-entering Plan Mode and presenting the revised plan with `ExitPlanMode`,

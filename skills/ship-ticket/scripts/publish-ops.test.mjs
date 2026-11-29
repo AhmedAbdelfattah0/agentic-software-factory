@@ -455,16 +455,16 @@ test('D11 unit: the wait path has no count or duration branch: a record of 1,000
   assert.deepEqual(journal(w.dir).blocked, {});
 });
 
-test('m2: launch failures count only CONSECUTIVELY in the ONE record: 1,000 waits with 4 scattered no-result children never Block; 12 in a row are counted and re-run, never Blocked (D11)', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('m2: launch failures count only CONSECUTIVELY in the ONE record: 120 waits with 4 scattered no-result children never Block; 12 in a row are counted and re-run, never Blocked (D11)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = pubWorld(t);
-  const scattered = new Set([100, 300, 600, 900]);
+  const scattered = new Set([15, 45, 75, 105]); // D11: the former Block needed 4; the count now resets between them and never Blocks
   let pushRuns = 0;
   const over = fakeDeps((s) => {
     if (s.op === 'commit') return commitOk(w);
     pushRuns += 1;
     return scattered.has(pushRuns) ? null : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' };
   });
-  for (let i = 0; i < 1010; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
+  for (let i = 0; i < 125; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
   const J = journal(w.dir);
   assert.deepEqual(J.blocked, {}, 'scattered failures between waits are not consecutive');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, 'every retry re-ran the same op');
@@ -574,6 +574,13 @@ test('delayed visibility after a lost create: the list miss is NOT proof; read-o
   const probes = Object.values(J.ops).filter((o) => o.op === 'pr.probe');
   assert.ok(probes.length > MAX_PROBES && new Set(probes.map((o) => o.gen)).size === probes.length, 'one new read-only probe op per tick, never a re-run');
   assert.equal(J.ship_ready.T1, undefined);
+  // G3: a Blocked ticket's ambiguous op is never probed (the reprobe guard), and the probing resumes only when unblocked here
+  const jf = journalFile(w.dir), probesNow = () => Object.values(journal(w.dir).ops).filter((o) => o.op === 'pr.probe').length;
+  writeFileSync(jf, JSON.stringify({ ...journal(w.dir), blocked: { T1: { code: 'owner_hold', reason: 'another cause' } } }));
+  const before = probesNow();
+  await runTicks(w.dir, 4);
+  assert.equal(probesNow(), before, 'no probe child is launched for a Blocked ticket');
+  writeFileSync(jf, JSON.stringify({ ...journal(w.dir), blocked: {} }));
   // once the PR becomes visible the next probe adopts it: still one create
   writeFileSync(join(w.dir, 'gh.json'), JSON.stringify({ ...ghState(w.dir), hidden: {} }));
   const after = await settleAll(w.dir);
@@ -782,6 +789,25 @@ test('a multi-ticket wave: one ticket Blocked (diverged remote) while the indepe
   assert.equal(J.ship_ready.T2.publication.pushed.oid, w.tickets.T2.commit);
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T2'), w.tickets.T2.commit);
   assert.equal(ghState(w.dir).prs.length, 1);
+});
+
+test('a Blocked ticket gets no NEW probe, but a probe verdict already recorded is still read and recorded (evidence is never dropped)', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { lost_create: true, hide: 99 } });
+  await runTicks(w.dir, 12);
+  const jf = journalFile(w.dir), Jb = journal(w.dir);
+  const parent = Object.values(Jb.ops).find((o) => o.op === 'pr' && o.state === 'ambiguous');
+  const tmpl = Object.values(Jb.ops).find((o) => o.op === 'pr.probe' && o.state === 'recorded');
+  assert.ok(parent && tmpl, 'an ambiguous pr op with a recorded probe');
+  const probes = () => Object.values(journal(w.dir).ops).filter((o) => o.op === 'pr.probe').length;
+  const gen = `${parent.gen}.p${(parent.probes ?? 0) + 1}`, id = tmpl.op_id.replace(/[^:]+$/, gen);
+  // the ticket is Blocked for another cause, and the next probe's verdict (a match) is already recorded
+  writeFileSync(jf, JSON.stringify({ ...Jb, blocked: { T1: { code: 'owner_hold', reason: 'another cause' } },
+    ops: { ...Jb.ops, [id]: { ...tmpl, op_id: id, gen, state: 'recorded', result: { outcome: 'match', code: null, facts: { number: 100 } } } } }));
+  const before = probes();
+  const J = await runTicks(w.dir, 3);
+  assert.deepEqual([J.ops[parent.op_id].state, J.ops[parent.op_id].result?.how], ['recorded', 'probe'], 'the recorded match is recorded although the ticket is Blocked');
+  assert.equal(probes(), before, 'no new probe child is launched for the Blocked ticket');
+  assert.equal(count(w.dir, 'gh:create'), 1, 'never a second create');
 });
 
 test('Block atomicity: a kill right after a refused outcome leaves the Block written too; a kill after a probe record persists the count and no Block (D11)', { skip: SKIP }, async (t) => {

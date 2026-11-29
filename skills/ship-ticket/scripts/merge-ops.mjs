@@ -998,7 +998,6 @@ async function settleMergeOp(J, ctx, o) {
 /** Read-only probes of an ambiguous merge op (each one a detached probe child), one per tick, counted (D11: telemetry). */
 async function probeStep(J, ctx, o) {
   const t = ctx.ticket(o.ticket);
-  if (J.doc.blocked[o.ticket]) return o; // nothing executes for a Blocked ticket (G3), not even a read-only probe
   const probes = Object.values(J.doc.ops).filter((p) => p.op === PROBE_OP && p.probe_of === o.op_id);
   if (probes.some((p) => p.state !== 'recorded')) return o; // a probe is running; it settles on its own
   const last = probes.at(-1)?.result;
@@ -1008,6 +1007,7 @@ async function probeStep(J, ctx, o) {
     await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome stayed indeterminate after ${probes.length} probes and the ticket is not in the manifest; never retried`, { op_id: o.op_id });
     return o;
   }
+  if (J.doc.blocked[o.ticket]) return o; // no new probe child for a Blocked ticket (G3); a recorded verdict was read above
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });

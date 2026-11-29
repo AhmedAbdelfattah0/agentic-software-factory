@@ -891,8 +891,8 @@ unwritable log only degrades telemetry. A repair goes through the RED barrier (i
 inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
-(instructions, not engine checks): progress is judged per problem (a new failure never cancels an earlier one still
-unresolved), and two consecutive rounds without progress stop it; the round total is counted and reported, never a
+(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
+two consecutive rounds without progress stop it; the round total is counted and reported, never a
 stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
@@ -924,7 +924,7 @@ not list goes to the OWNER (fail closed).
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is re-tried the same way, at most one launch per tick, its count reported (`nothing_ran`, `failures`) and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
 **`mark`** accepts only `failed->pending` (counted in the node's `retries`: telemetry, never refused by a count, D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate

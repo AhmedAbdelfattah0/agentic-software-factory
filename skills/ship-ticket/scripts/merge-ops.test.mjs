@@ -1118,6 +1118,13 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === g), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
     await settleMerge(J, ctx, J.op(g));
     assert.deepEqual([J.op(g).state, J.op(g).result.outcome, J.op(g).result.via], ['recorded', 'merged', 'reconcile']);
+    // 5b. a probe verdict already recorded is read and recorded even when the ticket was Blocked meanwhile (only a NEW probe is withheld)
+    const gb = seed(J, 't9'); writeFileSync(`${files('t9').input}.acting`, 'x'); writeFileSync(files('t9').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
+    await settleMerge(J, ctx, J.op(gb));
+    J.doc.blocked[J.op(gb).ticket] = { code: 'owner_hold', reason: 'another cause' };
+    Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === gb), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
+    await settleMerge(J, ctx, J.op(gb));
+    assert.deepEqual([J.op(gb).state, J.op(gb).result.outcome], ['recorded', 'merged'], 'the evidence of a merge is never dropped for a Blocked ticket');
     // 6. RCA base round 2: the provider refused the merge (confirmed open, unmerged, same head): benign, the SAME op waits;
     //    the marker is removed (nothing merged), no probe is launched, nothing is Blocked
     const before = launched.length;

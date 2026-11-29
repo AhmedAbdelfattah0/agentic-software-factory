@@ -104,9 +104,9 @@ coverage before targeted confirmation.
 
 PROVE correction collects every failure from the full proof chain first, fixes them in
 one consolidated batch, rederives affected inventories and reruns affected commands,
-and continues while each round makes progress (judged per problem: a new failure
-never cancels an earlier one still unresolved). It returns to the owner after two
-consecutive rounds without progress; the round total is reported, and neither it nor
+and continues while each round makes progress (strictly fewer failures, or a failure
+set not seen before). It returns to the owner after two consecutive rounds without
+progress; the round total is reported, and neither it nor
 token usage ever stops it
 (`SKILL.md` "Bounded repair"). PROVE prepares
 screen classifications and pinned inputs; the complete screen comparison belongs
