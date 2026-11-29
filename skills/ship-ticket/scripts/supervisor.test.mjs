@@ -638,7 +638,7 @@ function realWave(t, config = {}, behaviour = undefined) {
     for (let i = 0; i < max; i++) {
       const r = await tick(o, deps);
       lastOut = r.out.tickets;
-      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => existsSync(x.files.envelope) || !alive(x.pgid), x.op_id);
+      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); // the launcher exited (reaped): its envelope counts
       if (until(J(), r)) return r;
     }
     throw new Error(`not reached: ${JSON.stringify({ gates: S().events.filter((e) => e.type === 'GATE'), chain: S().review_chain, blocked: J().blocked, last: lastOut, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result, x.last_probe]) })}`);
