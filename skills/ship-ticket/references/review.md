@@ -77,10 +77,9 @@ Finish these checks before announcing REVIEW or appending its start event:
   work are complete or carry a named degradation;
 - UI metadata and the parity artifact are complete when UI is in scope;
 - formatters, generators, comments and ticket-produced docs are already current;
-- one independent primary-reviewer route can enforce its deadline and cancel
-  unfinished work, including all partitions;
-- the review profile, time ceilings and the second-opinion route (Codex, else
-  Fable) are recorded and preflighted.
+- one independent primary-reviewer route is available, covering all partitions;
+- the review profile, duration estimates and the second-opinion route (Codex,
+  else Fable) are recorded and preflighted.
 
 An unavailable primary reviewer is `WAIT_FOR_USER` here. Do not enter REVIEW and
 invalidate otherwise usable work merely to discover that required capability is
@@ -92,13 +91,13 @@ cover the whole candidate including untracked files and record the scope it
 reviewed. Missing concurrency only serializes the two reviews; it never removes
 one.
 
-A native timed wait only limits polling; it does not stop a reviewer. Verify the
-carrier's actual deadline/cancellation mechanism before dispatch. Prefer a native
-route with reliable enforcement; otherwise use an existing read-only delegate
-relay with its watchdog and the complete coverage packet below. Do not build a
-second delegation framework. If neither route is available, use `WAIT_FOR_USER`
-for restored capability or an explicit advisory-only deadline exception. Record
-that exception; never silently claim an advisory ceiling was enforced.
+Execution duration is passive telemetry (owner decision D10): no review leg is
+stopped, failed or replaced because it ran longer than estimated, so no deadline
+or cancellation capability is preflighted and no advisory-deadline exception
+exists. Use a native route or an existing read-only delegate relay with the
+complete coverage packet below; do not build a second delegation framework. A
+slow reviewer and a hung one cannot be told apart: the round keeps waiting
+(accepted limitation).
 
 ## Bind reviewers to one candidate
 
@@ -123,7 +122,7 @@ log are excluded so recording a verdict cannot invalidate the verdict.
 
 Allocate one prefixed opaque `review_execution` ID before dispatch and bind all
 phase, reviewer, repair and confirmation events to it. Record the candidate,
-configured ceilings, enforcement capability, host/counterpart and skill
+recorded duration estimates, host/counterpart and skill
 revision/content hash as described in [observability.md](observability.md).
 Recovery and schema correction remain in this execution and its original budget.
 A `RETRY` gets a new ID with its predecessor under the same workflow
@@ -131,8 +130,8 @@ run; a new ID is not permission to retry or reset limits.
 
 Time the round with `run-log.mjs` as [observability.md](observability.md) lists: a
 `start`/`end` pair per primary reviewer, second opinion, repair, confirmation and
-`review_reconcile`, each at the real start and end, never backfilled. Missing ceilings or
-revision are recorded `unknown` and never block the round or its repair. `summary` flags
+`review_reconcile`, each at the real start and end, never backfilled. A missing estimate or
+revision is recorded `unknown` and never blocks the round or its repair. `summary` flags
 `missing_review_intervals`; `eval.mjs` reports the round timeline and concurrency.
 
 Give every initial reviewer the same `candidate_id`, changed-path list, retrieval
@@ -172,8 +171,9 @@ profile.
 | `ELEVATED` | the same, with partitioned primary coverage when the diff is material and the security outcome required |
 
 Both reviews run concurrently when possible, otherwise one after the other. A
-missing or timed-out Codex route falls back to a fresh Fable session on the same
-candidate; if Fable is also unavailable, `WAIT_FOR_USER`. Record which route ran
+Codex route that actually failed (unavailable, failed, refused or out of quota;
+never merely slow, since a slow leg keeps its ticket waiting) falls back to a
+fresh Fable session on the same candidate; if Fable is also unavailable, `WAIT_FOR_USER`. Record which route ran
 (`second_opinion: codex | fable`, plus `coderabbit` when the optional extra pass
 ran) and record Fable as a same-provider independent review.
 
@@ -225,16 +225,15 @@ Coverage is still applicability-driven. Combining the checks removes duplicate
 repository reads; it does not permit a family-level PASS without per-rule
 evidence.
 
-Default ceiling: 12 minutes for the whole primary workflow, including partition
-synthesis. If it expires and the carrier has a resumable
-session, allow one three-minute request for the already-completed, severity-ordered
-result. Do not restart the semantic read. Without a usable independent result,
-record `WAIT_FOR_USER` and the missing capability.
-
-Set the watchdog to the remaining ceiling before dispatch. Stop unfinished
-analysis at expiry and verify cancellation before recovery; a background worker
-must not continue a semantic read while its recovery call asks for results.
-Schema-only correction also spends the remaining budget, never a fresh allowance.
+Default estimate: 12 minutes for the whole primary workflow, including partition
+synthesis. It is recorded, never enforced: a primary that runs longer is not
+stopped or restarted. A primary that ends WITHOUT a usable result (a failure, not
+a slow run) and has a resumable session gets one request for the
+already-completed, severity-ordered result; do not restart the semantic read, and
+never let a recovery call run beside a still-running semantic read of the same
+reviewer. Without a usable independent result, record `WAIT_FOR_USER` and the
+missing capability. Schema-only correction is part of the same recovery, never a
+fresh allowance.
 
 The result is bounded to twelve actionable findings, blockers and majors first,
 with at most three minors. More than twelve blockers/majors returns
@@ -245,11 +244,11 @@ unbounded catalogue.
 
 On every ticket, start Codex in a fresh session, concurrently with the primary
 workflow when resources allow. It is a free-form second opinion, not another rule
-pass or approver. Codex has a 10-minute budget; the Fable fallback (used when
-Codex is unavailable, fails, times out or is out of quota) runs after it on its
-own 10-minute budget. It is mandatory: when the primary finishes first, wait for
-it within its budget. Follow [cross-model.md](cross-model.md) for carrier,
-cancellation and fallback; do not import the PLAN debate into REVIEW.
+pass or approver. A route falls back only on an actual failure: the Fable
+fallback runs after Codex only when Codex is unavailable, fails, is refused or is
+out of quota. Duration is telemetry only; a slow leg keeps its ticket waiting.
+It is mandatory: when the primary finishes first, wait for it. Follow [cross-model.md](cross-model.md) for carrier,
+cancellation (a launch precondition, never a time limit) and fallback; do not import the PLAN debate into REVIEW.
 
 ## Output contract
 
@@ -406,14 +405,14 @@ pair's spec file. The gate cannot infer a security or architecture finding on a 
 without such a label: supplying the second opinion there stays the orchestrator's
 duty. A confirmation records no dispute of a dropped
 pair, whatever its rows, findings or evidence say: only an original review does
-([security-risk.md](security-risk.md) section 13, L2). Default ceiling: 6 minutes. The confirmation returns `PASS` or `FAIL` with evidence. It may not
+([security-risk.md](security-risk.md) section 13, L2). Default estimate: 6 minutes (recorded, never enforced). The confirmation returns `PASS` or `FAIL` with evidence. It may not
 request another repair. A new actionable finding or failed check is the terminal
 result for this execution, not the start of another review cycle. A residual
 within the plan's recorded ship threshold is not actionable here: the confirmation
 names it in its `evidence`, and it ships with a recorded follow-up tracker item.
 
-Apply the same preflighted watchdog/cancellation route to confirmation. Its
-ceiling covers partitions and synthesis together, not six minutes per worker.
+Its estimate covers partitions and synthesis together, not six minutes per
+worker; like every duration it is telemetry only.
 
 When the affected closure spans independent frontend/backend partitions, their
 targeted checks may run concurrently; the seam coordinator still emits one
@@ -445,10 +444,10 @@ another patch. There is no third repair cycle inside one review execution, and n
 a ticket run the Factory resumes on its own, by writing the assessment and then a `RETRY` (`authorized_by`
 `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
 makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
-progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap and counts against the ticket's
-`config.budget` token ceiling, which is mandatory for any run that uses this path, a single ticket included. A
+progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
+([execution-harness.md](execution-harness.md) "Token telemetry"). A
 backstop ceiling of 6 corrective rounds per ticket applies. Owner approval is required when two consecutive rounds
-show no progress, when the budget or the second-reviewer cap is spent, when the fix would change requirements,
+show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
 review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, for an
 overflow FAIL (`review_terminal`), and for a `RETRY` that serves post-freeze drift or a moved base. For Factory-dev

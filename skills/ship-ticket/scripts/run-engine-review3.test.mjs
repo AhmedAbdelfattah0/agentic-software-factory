@@ -31,7 +31,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join, dirname, relative } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { init, drive, gate } from './run-engine.mjs';
 import { POSIX, fixture, codes, runStateEvents, waitUntil, passReview, retryReview, failReview, confirmReview,
@@ -88,8 +88,24 @@ test('A a provider-default builder matches every reviewer of its provider (prima
 
 // ------------------------------------------------------------------ B runner quiescence
 
-test('B a proof runner whose process group cannot be proven gone records no LOCAL_PROOF and leaves a judgment', { skip: WIN_SKIP }, async (t) => {
+test('B (D10) a proof runner that completed with a valid result but whose group cannot be proven gone: leftover_process note, proof recorded, no judgment', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: PROOF } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  const r = await gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const s = fx.readState();
+  const a = s.attempts.find(x => x.kind === 'proof');
+  assert.equal(a.status, 'exited');
+  assert.equal(a.quiesced, undefined, 'quiescence is never claimed');
+  assert.equal(a.leftover_process?.pgid, a.pgid, 'the leftover is recorded as a note on the attempt');
+  assert.ok(!s.judgments.some(j => j.code === 'quiescence_unknown'), JSON.stringify(s.judgments));
+  assert.ok(s.events.some(e => e.type === 'LOCAL_PROOF'), 'the completed result is accepted');
+});
+
+test('B a proof runner WITHOUT a valid result whose group cannot be proven gone keeps today\'s strictness: no LOCAL_PROOF, quiescence_unknown', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: 'definitely-not-a-real-binary-d10', args: [] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
@@ -101,12 +117,27 @@ test('B a proof runner whose process group cannot be proven gone records no LOCA
   assert.equal(s.local_proof ?? null, null, 'no local proof from a runner that may still be running');
   assert.ok(!s.events.some(e => e.type === 'LOCAL_PROOF'));
   assert.ok(s.judgments.some(j => j.code === 'quiescence_unknown'), JSON.stringify(s.judgments));
-  assert.notEqual(s.attempts.find(a => a.kind === 'proof').status, 'exited');
+  const a = s.attempts.find(x => x.kind === 'proof');
+  assert.notEqual(a.status, 'exited');
+  assert.equal(a.leftover_process, undefined);
   assert.deepEqual(shipReadyEvents(fx), []);
 });
 
-test('B a RED runner group that survives the kill is not exited: no evidence, its lock stays held', { skip: WIN_SKIP }, async (t) => {
+test('B (D10) a RED runner that completed with a valid frame but whose group survives: leftover_process note, RED accepted, its lock released', { skip: WIN_SKIP }, async (t) => {
   const fx = redFixture(t);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const r = await gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const s = fx.readState();
+  assert.ok(s.gates.red.r, 'RED evidence from the completed run');
+  const a = s.attempts.find(x => x.kind === 'gate-red');
+  assert.deepEqual([a.status, a.quiesced, Boolean(a.leftover_process)], ['exited', undefined, true]);
+  assert.equal(s.locks['db:test'], undefined, 'the resource lock is released');
+});
+
+test('B a RED runner WITHOUT a valid result whose group survives keeps today\'s strictness: no evidence, its lock stays held', { skip: WIN_SKIP }, async (t) => {
+  const fx = redFixture(t, { config: { testCommands: { unit: { ...TAP_RUNNER, cmd: 'definitely-not-a-real-binary-d10' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
   const r = await gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
@@ -260,15 +291,14 @@ test('F10 ship-ready refuses a live attempt left by a crashed engine and an open
   assert.ok(o.out.reasons.includes('repairs_open'), o.stdout);
 });
 
-test('F11 phase_tokens are enforced for a REPAIR dispatch with imported REPAIR-phase usage', { skip: WIN_SKIP }, async (t) => {
+test('F11 (D9) a REPAIR dispatch with imported REPAIR-phase usage over its phase estimate still dispatches', { skip: WIN_SKIP }, async (t) => {
   const fx = failed(t, { config: { budget: { phase_tokens: 50 } } });
   mkdirSync(dirname(fx.usageFile()), { recursive: true });
   writeFileSync(fx.usageFile(), JSON.stringify({ provider: 'claude', run_id: 'run-1', role: 'repair', source: 'session', phase: 'REPAIR',
     source_execution_id: 's:1', input_tokens: 60, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }) + '\n');
   const r = fx.cli('drive');
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.ok(r.out.judgments.some(j => j.code === 'budget_stop' && /REPAIR phase/.test(j.reason)), JSON.stringify(r.out.judgments));
-  assert.equal(fx.runs('fix').length, 0);
+  assert.ok(!r.out.judgments.some(j => /budget|token/.test(j.code)), JSON.stringify(r.out.judgments));
+  assert.equal(fx.runs('fix').length, 1, 'REPAIR at 120% of its estimate: the repair ran');
 });
 
 // ------------------------------------------------------------------ G worker appends, infra retry rounds, the allSettled barrier
@@ -283,13 +313,13 @@ test('G a worker cannot forge a RETRY: the append is a violation and gate review
   refused(fx.gate('review', passReview('rx-2', fx.candidate())), 'retry_unauthorized');
 });
 
-test('G a forged RETRY from a worker that then hangs (timed out) is still never honoured', { skip: WIN_SKIP }, async (t) => {
+test('G a forged RETRY from a worker that then runs past its estimate (D10: completes, never killed) is still never honoured', { skip: WIN_SKIP }, async (t) => {
   await forgedThenHangs(t, {});
 });
 
 // Regression: the forged append used to race the 1 s timer (armed at release); a worker that starts slowly was killed
 // before it appended. RED on the old shape (a CLI drive under the short budget), GREEN with the after-release handshake.
-test('G (load) a forged RETRY from a worker that starts slowly and then hangs is still never honoured', { skip: WIN_SKIP }, async (t) => {
+test('G (load) a forged RETRY from a worker that starts slowly and then runs past its estimate is still never honoured', { skip: WIN_SKIP }, async (t) => {
   await forgedThenHangs(t, { startDelayMs: 1500 });
 });
 
@@ -305,18 +335,22 @@ test('G a writeBeforeTimer handshake that never completes fails the drive and le
   assert.ok(fx.runs('fix').length > 0, 'the worker had started');
 });
 
-/** A repair worker that appends a forged RETRY and then hangs: its drive times out, the forged line is never honoured. */
+/**
+ * A repair worker that appends a forged RETRY and then runs 2.5x past its 1 s duration estimate (D10: it is never killed for
+ * that; it was a hang ended by the timer before): it completes, its forged line makes it an outside-the-findings write, and
+ * the forged line is never honoured.
+ */
 async function forgedThenHangs(t, slow) {
   const forged = { run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' };
   // Builder a and the gates run under the failure bound; only the drive whose one worker hangs gets the short budget,
   // and its timer is armed only once the worker's forged line is in the plan file (writeBeforeTimer).
-  const fx = failed(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { fix: { appendEvent: forged, hang: true, ...slow } } });
+  const fx = failed(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { fix: { appendEvent: forged, delayMs: 2500, ...slow } } });
   const forgedIn = () => runStateEvents(fx.planFile).some(e => e.event === 'RETRY');
   fx.setRunTimeout(1000);
   const r = await drive(fx.ctx({ hooks: writeBeforeTimer(t, forgedIn, 'the repair worker appended its forged RETRY') }));
   fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
   assert.equal(r.repairs[0].state, 'failed', JSON.stringify(r));
-  assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['timed_out'], 'killed by the timer, never retried');
+  assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['exited'], 'never killed for its duration, never retried');
   assert.ok(forgedIn(), 'the forged line is in the plan file');
   refused(fx.gate('review', passReview('rx-2', fx.candidate())), 'retry_unauthorized');
 }
@@ -351,13 +385,14 @@ test('G an automatic infra retry of a review repair re-dispatches within its rou
 // committed settle, never by a timer. A timed-out attempt fails the test by name instead of
 // surfacing as a bare "Missing expected rejection".
 test('G a throw inside the dispatch loop still waits for every running sibling before the lock is released', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { config: { budget: { ticket_tokens: 1e9 }, width: 2, timeoutMs: WORKER_FAILURE_BOUND_MS },
+  const fx = fixture(t, { config: { width: 2, timeoutMs: WORKER_FAILURE_BOUND_MS },
     nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'c', writes: ['src/c.txt'] }, { id: 'b', writes: ['src/b.txt'] }] });
   const flag = join(fx.root, 'release-a');
-  const usageDir = relative(fx.repo, fx.usageFile()) + '/x';
-  // c creates the usage path as a directory; a is released only once c's settle is COMMITTED (no
-  // timer), so the rescan after c throws EISDIR in budgetOk(b) while a is still running.
-  fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, c: { write: { 'src/c.txt': 'c1', [usageDir]: '' } }, b: { write: { 'src/b.txt': 'b1' } } });
+  // a is released only once c's settle is COMMITTED (no timer), so the rescan after c throws inside the dispatch loop
+  // (the live admission probe for b beside the running a, D9: formerly the token-budget read) while a is still running.
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, c: { write: { 'src/c.txt': 'c1' } }, b: { write: { 'src/b.txt': 'b1' } } });
+  const cSettled = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts.some(x => x.node === 'c' && x.status === 'exited');
+  const probe = { ...ROOMY_HOST, cpus: () => { if (cSettled()) throw Object.assign(new Error('injected probe fault'), { code: 'EISDIR' }); return ROOMY_HOST.cpus(); } };
   await init(fx.ctx());
   const hooks = { boundary: async (name) => {
     if (name !== 'dir-fsync' || existsSync(flag)) return;
@@ -365,7 +400,7 @@ test('G a throw inside the dispatch loop still waits for every running sibling b
   } };
   let thrown = null, result = null;
   // Admission pinned: a is released only by c's settle, so a and c must run at once (a live refusal would serialize them).
-  try { result = await drive(fx.ctx({ hooks, admissionProbe: ROOMY_HOST })); } catch (e) { thrown = e; }
+  try { result = await drive(fx.ctx({ hooks, admissionProbe: probe })); } catch (e) { thrown = e; }
   const timedOut = fx.readState().attempts.filter(x => x.status === 'timed_out').map(x => `${x.node} (${x.attempt_id})`);
   assert.deepEqual(timedOut, [], `attempt(s) exceeded the ${WORKER_FAILURE_BOUND_MS} ms failure bound (slow machine, or a release that never happened)`);
   assert.equal(thrown?.code, 'EISDIR', thrown ? String(thrown.stack ?? thrown) : `drive resolved without the expected EISDIR: ${JSON.stringify(result?.judgments ?? result)}`);

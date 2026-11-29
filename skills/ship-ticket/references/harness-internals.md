@@ -56,12 +56,14 @@ headless agent CLI that this harness relies on.
 - **Process control:** the prompt is read and every check passes before
   anything is spawned. An already-aborted signal never starts a worker. The worker
   leads its own process group. On POSIX, the group is terminated on **every**
-  exit path (normal exit, timeout, cancellation via SIGINT/SIGTERM or an
-  AbortSignal), so background descendants are reaped: SIGTERM, then SIGKILL after
-  5 s. Both steps are awaited, and the result reports `process_tree_terminated`
-  (a group that survives SIGKILL fails the node). Inherited pipes cannot hold
+  exit path (normal exit, cancellation via SIGINT/SIGTERM or an AbortSignal; D10:
+  there is no timeout path, elapsed time never ends a worker), so background
+  descendants are reaped: SIGTERM, then SIGKILL after 5 s. Both steps are
+  awaited, and the result reports `process_tree_terminated` (a group that
+  survives SIGKILL is recorded as `leftover_process: true`; success is decided by
+  the result). Inherited pipes cannot hold
   dispatch open. On
-  Windows, `taskkill /T /F` covers timeout and cancellation while the leader
+  Windows, `taskkill /T /F` covers cancellation while the leader
   lives. Descendants that outlive a normally exiting leader are not reachable
   there.
   The carrier captures up to 32 MiB of stdout; beyond that, usage is reported as unavailable.
@@ -95,7 +97,7 @@ reported that counter, so a total backed by fewer events than `events` is partia
   subagents; Codex relay usage is its own source. Importing an execution already
   present from any source is refused (the aggregate wins), except a later reading of the same
   execution from the same source with strictly larger counters (a session imported mid-stream and
-  again later): it replaces the earlier record (`replaced`), so the budget never keeps the lower count.
+  again later): it replaces the earlier record (`replaced`), so the token totals never keep the lower count.
 - Totals are partitioned by `cost_basis`; different bases are never summed
   (`totalsByBasis`).
 - Missing counters stay `null` and are never zero. `cache_hit_ratio` (cache reads
@@ -106,10 +108,10 @@ last revision per message id, and assigns `role` to the main file and `--subagen
 (default `unattributed`, never a guessed `reviewer`) to subagent files. `import-codex` records `usage_status: "unknown"` with null
 counters when the relay reports no usage; nothing is invented. `--phase`
 (`PLAN|BUILD|PROVE|REVIEW|REPAIR|SHIP`) tags every imported record with that phase; without it
-the record carries no phase: it is **phase unknown**, counted against the ticket budget only (never
-against a phase budget), summed in `status.budget.phase_unknown` (`{records, tokens}`, present when
+the record carries no phase: it is **phase unknown**, counted toward the ticket total only (never
+toward a phase), summed in `status.budget.phase_unknown` (`{records, tokens}`, present when
 any exists) and in the `eval` report's `tokens_by_phase` under `phase unknown`. Records that carry a
-phase keep their phase-budget semantics unchanged.
+phase keep their phase attribution unchanged. All of it is passive telemetry: token usage never gates anything.
 
 ## Run engine
 
@@ -152,7 +154,7 @@ group and blocks on a release byte; `{pid, pgid}` is committed; only then is the
 byte sent. If the engine dies first the launcher's stdin closes and the worker
 never runs. Worker attempts: once the provider exits, the completion envelope is written atomically (after its
 stdout closes, or after a 1 s drain when a descendant still holds stdout open, so a lingering
-descendant cannot hold the attempt until its timeout). RED and proof runner attempts use the sealed
+descendant cannot hold the attempt open). RED and proof runner attempts use the sealed
 launcher instead: its result (exit status, stdout, and on darwin an opt-in report channel) travels
 as one length-framed message on a pipe only the engine and the launcher hold, and `gateRunner`
 never reads the forensic `.out` or envelope files. In the runner's exit callback (POSIX) the
@@ -171,10 +173,11 @@ liveness unknown → `quiescence_unknown` judgment; group gone → retired `aban
 and the gate can simply run again. Quiescence means the whole group is gone (POSIX `kill(-pgid, 0)` returns
 `ESRCH`). One function, `engine-quiesce.mjs` `retire()`, is the only way any attempt
 (worker, RED runner or proof runner) reaches a terminal status or releases its locks, on
-every path (exit, timeout, crash, exception, reconcile): it kills and awaits the group, or
+every path (exit, crash, exception, reconcile): it kills and awaits the group, or
 accepts an attempt that never recorded a pid (never released); otherwise the attempt stays
 `unknown` with its locks, and reconcile reports it live (no dispatch, so a node marked
-`failed->pending` never runs beside it) until `retire()` proves its group gone. A group is
+`failed->pending` never runs beside it) until `retire()` proves its group gone. D10: an attempt that COMPLETED with a valid result
+leaves through `retireOrLeave()` instead: one best-effort `retire()`, then a `leftover_process` note and its locks released. A group is
 signalled only while its recorded leader is gone or still has the start time recorded at launch
 (`leader_start`); a leader pid that is alive with another start time was reused by an unrelated
 process, so it is never signalled and the attempt stays `unknown`.

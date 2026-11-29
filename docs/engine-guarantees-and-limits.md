@@ -27,7 +27,6 @@ orchestrator is the party that runs reviews; the engine never dispatches REVIEW.
 | `confirmation_spent`, `round_limit` | A second confirmation or second review repair was requested, or a `prove`-kind repair item exceeded the engine backstop (no production path enqueues one; routine PROVE correction follows the progress rule in the spine). |
 | `ownership_violation`, `repair_outside_findings` | A worker wrote outside its declared set. |
 | `post_freeze_drift` | The tree changed after the review freeze beyond covered drift. |
-| `budget_stop` | A configured token ceiling is spent. |
 | `ADMISSION_REFUSED` (logged) | The estimate-based admission held extra parallel work. |
 
 ## Ownership
@@ -43,6 +42,27 @@ crash suites cover deterministic faults and SIGKILL for accidental or buggy work
 The engine is POSIX. Locks are per run; there are no cross-run locks between two ship-ticket runs on
 one host.
 
+## Execution duration
+
+Execution duration is passive telemetry (owner decision D10). The engine, the carrier, the runners, the T0 checks, the
+sweep (`reconcile --deadlines`) and the supervisor never stop, fail or settle work because it ran longer than its
+estimate: there is no owner timer, runner timer, carrier timer, sweep kill or tick watchdog. Estimates (`timeoutMs`, the
+supervisor's per-op bounds) and actual durations are recorded; nothing warns or asks for approval. Infrastructure
+timeouts remain and bound no development work: lock acquisition, connection and handshake (the subscription check),
+short git/ps/sysctl reads, the 5 s post-exit result-pipe close and the sweep's bounded bookkeeping subprocess.
+
+Limits (accepted by the owner): a slow attempt and a hung one cannot be told apart, and process existence alone is not
+health. A hung attempt keeps its resource locks and its host claim; a hung heavy command (a drive or gate) holds a
+heavy slot, so other tickets' heavy work is held (`held_heavy`, paced retries; `long_hold` is flagged to the owner after
+24 h) and a hung supervisor tick holds the journal lock, so later ticks do nothing. Independent work therefore waits
+until a human (or the supervisor's existing recovery, once the process is gone) intervenes; `status` (its
+`live_attempts`: pid, start time) and the supervisor journal show what is still running. Perfect cleanup is not
+required: a completed attempt with a valid result (the launcher's own envelope for that attempt, a clean ownership
+check; a check runner must exit 0 with no binding drift) whose group cannot be proven gone is recorded with a
+`leftover_process` note and its locks released, but only when the group is attributable (the launching engine process
+settles it, or its identity is verified); a group of unknown identity, a failed attempt or one without a valid result
+keeps `quiescence_unknown` and its locks. A run state holding such a note is refused by a pre-D10 engine (`legacy_state`).
+
 ## Platform notes
 
 - CLI and harness suites run in CI on ubuntu, macOS and Windows (Node 22). Engine property and
@@ -54,9 +74,17 @@ one host.
 
 ## Opt-in features
 
-Risk floor (`.ship-ticket/risk-paths.json`), units, test kinds, token budgets, pinned base and
+Risk floor (`.ship-ticket/risk-paths.json`), units, test kinds, pinned base and
 repository identity apply only to runs and repositories that opt in. Each has its own test suite; none
 is exercised on a recorded real ticket.
+
+## Token telemetry
+
+Token usage never gates anything (owner decision D9, 2026-11-28). A DAG's optional `config.budget` is an
+estimate; the engine records it beside the actual usage and the difference (`status.budget`) for
+retrospective analysis. Usage over the estimate, by any amount, triggers no stop, warning, judgment, re-plan
+or owner step, and no hard token limit exists. Real provider quota or availability errors are handled as
+provider facts, not as token budgets.
 
 ## Review and reviewer identity
 

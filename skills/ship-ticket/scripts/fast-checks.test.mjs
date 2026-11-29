@@ -20,12 +20,12 @@ const git = (repo, ...args) => execFileSync('git', ['-C', repo, '-c', 'user.name
 const put = (repo, rel, text) => { mkdirSync(dirname(join(repo, rel)), { recursive: true }); writeFileSync(join(repo, rel), text); };
 
 // Fake scanner: argv = [record, mode, ...files]. Appends every received path to `record`; mode 'jwt' fails on a
-// JWT-shaped literal, 'echo' also prints the secret, 'sleep' hangs, 'ok' passes.
+// JWT-shaped literal, 'echo' also prints the secret, 'slow' passes after 1.6 s (D10: past its estimate), 'ok' passes.
 const SCANNER = `
 import { appendFileSync, readFileSync } from 'node:fs';
 const [record, mode, ...files] = process.argv.slice(2);
 for (const f of files) appendFileSync(record, f + '\\n');
-if (mode === 'sleep') setTimeout(() => {}, 60000);
+if (mode === 'slow') setTimeout(() => process.exit(0), 1600);
 else {
   let bad = false;
   if (mode === 'jwt' || mode === 'echo') for (const f of files) {
@@ -299,31 +299,30 @@ test('AC3 replica: a REAL checker catches D9 (JWT literal) and D15 (prefer-const
   assert.equal(r.status, 1, 'D9 in a renamed file'); assert.ok(r.stderr.includes('D9'), r.stderr);
 });
 
-test('a timeout is a FAIL, never a PASS (Neg)', (t) => {
-  const fx = fixture(t, (d) => [d('sleep', { timeout_ms: 400 })]);
+test('D10: a check 4x past its timeout_ms estimate is not killed: it completes, its exit decides, estimate and actual are recorded', (t) => {
+  const fx = fixture(t, (d) => [d('slow', { timeout_ms: 400 })]);
   put(fx.top, 'src/new.ts', 'x\n');
-  const started = Date.now();
   const r = fx.run();
-  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.status, 0, r.stderr);
   const out = json(r);
-  assert.equal(out.result, 'fail');
-  assert.equal(out.checks[0].timed_out, true);
-  assert.equal(out.checks[0].result, 'fail');
-  assert.ok(Date.now() - started < 20000, 'returned promptly');
+  assert.equal(out.result, 'pass');
+  const c = out.checks[0];
+  assert.deepEqual([c.result, c.timed_out, c.estimated_ms], ['pass', false, 400]);
+  assert.ok(c.duration_ms >= 1600, `the measured duration is recorded (${c.duration_ms} ms) and exceeds the estimate`);
 });
 
-test('Codex 3: on timeout the whole process tree is killed: a descendant heartbeat STOPS', async (t) => {
+test('Codex 3 (D10): after the check exits, the whole process tree is reaped: a descendant heartbeat STOPS', { skip: process.platform === 'win32' && 'win32: a tree is reaped only while its leader lives (taskkill /T); after the leader exits it is not observable (known limit N7)' }, async (t) => {
   const fx = fixture(t, (d, x) => {
     const spawner = join(x.tools, 'spawner.mjs');
     writeFileSync(spawner, `import { spawn } from 'node:child_process';
 const hb = process.argv[2];
 spawn(process.execPath, ['-e', "const fs=require('fs');setInterval(()=>fs.appendFileSync(" + JSON.stringify(hb) + ",'x'),100)"], { stdio: 'ignore' });
-setTimeout(()=>{},60000);`);
-    return [{ name: 'tree', kind: 'other', cmd: [process.execPath, spawner, join(x.tools, 'hb.txt')], timeout_ms: 1500 }];
+setTimeout(()=>process.exit(1),1500);`);
+    return [{ name: 'tree', kind: 'other', cmd: [process.execPath, spawner, join(x.tools, 'hb.txt')], timeout_ms: 100 }];
   });
   const r = fx.run();
   assert.equal(r.status, 1, r.stderr);
-  assert.equal(json(r).checks[0].timed_out, true);
+  assert.equal(json(r).checks[0].timed_out, false, 'never killed for its duration (15x its estimate)');
   const hb = join(fx.tools, 'hb.txt');
   assert.ok(existsSync(hb) && readFileSync(hb).length > 0, 'the descendant was alive and beating');
   await new Promise((res) => setTimeout(res, 400));

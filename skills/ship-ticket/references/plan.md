@@ -104,14 +104,16 @@ boundary: there is no per-wave approval and no per-ticket approval.
    in an approved `ExitPlanMode`.
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
    and file or resource conflicts between them, the proposed execution order,
-   merge mode, the cap, and the model routing for builders, primary reviewer,
+   the merge strategy (`owner` or `automatic`; for `automatic`, its explicit
+   scope with a yes or no for each sensitive class), the cap, and the model
+   routing for builders, primary reviewer,
    second opinion and orchestrator); a table of each ticket's narrative digest,
    attestation hash and DAG digest; each ticket's staged plan embedded verbatim,
    byte for byte; and the "After approval" statement: "For each ticket below,
    the Factory will copy its plan file, retain its debate bundle and record its
    START with these digests and run ids." The ExitPlanMode text quotes each
-   ticket's scope-contract block. Each ticket's own plan carries its
-   `config.budget` token ceiling (see the template).
+   ticket's scope-contract block. A ticket's own plan may carry its
+   optional `config.budget` token estimate (see the template).
 4. After the one approval the Factory, without asking again, reads the APPROVED
    unified file back from disk (not the scratchpad draft) and records its path
    and digest in the queue header. Per ticket it then does the following: create
@@ -197,7 +199,8 @@ The YAML header above this body carries (plain text in this template; a debate_p
      review_profile_reasons: [<evidence-backed trigger>]
      risk_floor: <the `risk-floor.mjs check` record_line (planned paths), or `not declared` when the base has no `.ship-ticket/risk-paths.json` and the plan does not opt into test kinds>
      risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release; omitted when risk_floor is `not declared`>
-     review_timeouts: {primary: 12m, optional: 10m, confirmation: 6m}
+     review_timeouts: {primary: 12m, confirmation: 6m}   (optional ESTIMATES, recorded as telemetry only: never a ceiling or a stop; owner D10)
+     second_opinion_estimate: 10m   (optional ESTIMATE, recorded as telemetry only: no ceiling, no fallback; owner D10)
      owned_screens:                      one entry per screen:
        - impl: <path>
          reference: <path or null>
@@ -263,7 +266,7 @@ unit · file ownership · expected size and risk · overhead vs value>. <If spli
 `config.acceptanceIds`, `config.unitRecheckCeiling` and its reasoning, and whether
 `config.unitReview` is on.>
 
-**Budget:** `config.budget` token ceiling: <the ceiling for this ticket>. Mandatory for any run that uses the Factory's correction or `RETRY` path, a single ticket included. Orchestrator edit rounds and gate re-runs count against it.
+**Token estimate (optional):** `config.budget`: `{ "ticket_tokens": <positive integer> }` (optionally `phase_tokens`), or leave `config.budget` out. A value the engine cannot read is recorded as no estimate. Token usage never gates anything: the estimate is passive telemetry recorded beside the actual usage and the difference for retrospective analysis, never a ceiling, and usage over it by any amount needs no re-plan, approval or new START ([execution-harness.md](execution-harness.md) "Token telemetry").
 
 ## 3. Risks & unknowns
 | Risk / unknown | Why it matters | What I'll do |

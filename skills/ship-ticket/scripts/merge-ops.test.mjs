@@ -1,0 +1,829 @@
+/**
+ * PR-6b acceptance (CONSOLIDATED §7.2, §8 P3 merge-strategy negatives, G5 no-reuse negative, G6; AC1-AC4). Fake providers
+ * only: the fake `gh` of merge-ops.test-helper.mjs (in process, and as the `gh` executable first on PATH for the REAL detached
+ * merge children under the REAL durable launcher), a real temporary git worktree, the real wave journal. No network.
+ * NOT covered here: real GitHub, a real consumer repository, a real deployment coupling.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import { spawnSync, spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
+  runMerge, runProbe, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
+import { tick, sweep } from './supervisor.mjs';
+import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
+import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
+import { waitFor } from './test-wait.test-helper.mjs';
+import { groupAlive } from './engine-io.mjs';
+import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X, STRICT_RULE } from './merge-ops.test-helper.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const POSIX = process.platform !== 'win32';
+const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
+const tmp = (t, p) => { const d = realpathSync(mkdtempSync(join(tmpdir(), p))); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+const codes = (fs) => fs.map((f) => f.code);
+const SCOPE = { tickets: 'all', migrations: false, payments: false, rls: false, deployment_prerequisites: false, deploy_environments: [] };
+const STD = { profile: 'STANDARD', sensitive: [] };
+
+// ------------------------------------------------------------------------------------------------- AC1 scope
+
+test('AC1: only an explicit scope covers a ticket; `all` never covers a sensitive class; risk labels raise; unknown = uncovered', () => {
+  const m = (scope, strategy = 'automatic') => ({ merge_strategy: strategy, ...(scope ? { merge_scope: scope } : {}) });
+  assert.deepEqual(coverage(m(SCOPE), { merge_class: STD }, {}), { ok: true, reasons: [], classes: [] });
+  assert.deepEqual(coverage(m(SCOPE, 'owner'), { merge_class: STD }, {}).reasons, ['strategy_not_automatic']);
+  assert.deepEqual(coverage(m(null), { merge_class: STD }, {}).reasons, ['merge_scope_unstated']);
+  assert.deepEqual(coverage(m(SCOPE), {}, {}).reasons, ['merge_class_undeclared']);
+  assert.deepEqual(coverage(m(SCOPE), { merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }, {}).reasons, ['sensitive_class_not_covered:migrations']);
+  assert.deepEqual(coverage(m({ ...SCOPE, migrations: true }), { merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }, {}).ok, true);
+  for (const [label, cls] of Object.entries(RISK_LABEL_CLASSES)) // an engine risk label the manifest did not declare still raises the class
+    assert.deepEqual(coverage(m(SCOPE), { merge_class: STD }, { risk_labels: [label] }).reasons, [`sensitive_class_not_covered:${cls}`], label);
+  assert.equal(coverage(m(SCOPE), { merge_class: STD }, { risk_labels: ['ui'] }).ok, true, 'a label with no class mapping raises none');
+  const so = { ...SCOPE, tickets: 'STANDARD-only' };
+  assert.equal(coverage(m(so), { merge_class: STD }, {}).ok, true);
+  assert.deepEqual(coverage(m(so), { merge_class: { profile: 'ELEVATED', sensitive: [] } }, {}).reasons, ['profile_outside_scope']);
+  assert.deepEqual(coverage(m(so), { merge_class: STD }, { risk_labels: ['ui'] }).reasons, ['profile_outside_scope'], 'any risk label is not STANDARD');
+  assert.equal(nodeStateOf({ merge: 'needs-owner-authority' }), 'waiting_owner');
+  assert.equal(nodeStateOf({ merge: 'merged' }), 'merged');
+  assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
+});
+
+test('R1 #1: the sensitive classes come from the engine\'s REAL label fields (config.riskLabels + every node\'s risk), not a made-up top-level field', async () => {
+  const { earlierMigrations } = await import('./merge-ops.mjs');
+  const m = { merge_strategy: 'automatic', merge_scope: SCOPE };
+  const S = { config: { riskLabels: ['payments'] }, nodes: { n1: { risk: [] }, n2: { risk: ['migration', 'tenancy'] } } }; // the engine state shape (run-engine.mjs)
+  assert.deepEqual(coverage(m, { merge_class: STD }, S).reasons, ['sensitive_class_not_covered:migrations', 'sensitive_class_not_covered:payments', 'sensitive_class_not_covered:rls']);
+  assert.deepEqual(coverage({ ...m, merge_scope: { ...SCOPE, tickets: 'STANDARD-only', payments: true } }, { merge_class: STD }, { config: { riskLabels: ['payments'] } }).reasons, ['profile_outside_scope'], 'a labelled ticket is not STANDARD-only');
+  // migration order: an earlier ticket that is a migration only through its engine labels is ordered ahead too (Opus MINOR 6)
+  const manifest = { tickets: [{ key: 'T0' }, { key: 'T1', merge_class: STD }, { key: 'T2', merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }] };
+  const states = { T0: { nodes: { a: { risk: ['schema'] } } }, T1: {}, T2: {} };
+  assert.deepEqual(earlierMigrations(manifest, 'T2', (k) => states[k]), ['T0']);
+});
+
+test('R1 #2: AC4 fails closed on YAML the line scan cannot read: flow mappings, inline reusable calls, anchors/aliases, multi-doc, deploy/workflow_call keys', () => {
+  const unk = (text) => workflowCoupling(text).unknown;
+  assert.ok(unk('jobs:\n  deploy: {runs-on: ubuntu-latest, environment: production, steps: [{run: x}]}\n').length, 'flow mapping (the environment inside it)');
+  assert.ok(unk('jobs:\n  d: { uses: org/repo/.github/workflows/deploy.yml@v1, secrets: inherit }\n').length, 'inline reusable-workflow call');
+  assert.ok(unk('defaults: &d\n  runs-on: x\njobs:\n  a:\n    <<: *d\n    steps:\n      - run: x\n').length, 'anchors and aliases');
+  assert.ok(unk('on: push\njobs: {}\n---\njobs:\n  a:\n    environment: prod\n').length, 'multi-document');
+  assert.ok(unk('on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:\n      - run: ./ship.sh\n').length, 'a deploy job without an environment (secrets-based deploy)');
+  assert.ok(unk('on:\n  workflow_call:\njobs:\n  a:\n    runs-on: x\n').length, 'a reusable workflow');
+  assert.ok(unk('jobs:\n  a:\n    runs-on: x\n    steps: [ { "environment": "prod" } ]\n').length, 'an environment key not at a line start');
+  assert.ok(unk('jobs:\n  a:\n    ? environment\n    : production\n').length, 'a complex (?) key');
+  assert.ok(unk('jobs:\n  a:\n    "environ\\x6dent": production\n').length, 'an escaped double-quoted key');
+  assert.ok(unk('jobs:\n  a:\n    "us\\x65s": org/r/.github/workflows/d.yml@v1\n').length, 'an escaped uses key');
+  assert.ok(unk('jobs:\n  a:\n    environment: !!str prod\n').length, 'a YAML tag');
+  assert.ok(unk('%YAML 1.2\n---\njobs: x\n').length, 'a YAML directive');
+  const plain = workflowCoupling('name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo "${{ github.sha }}"\n');
+  assert.deepEqual(plain, { environments: [], unknown: [] }, 'a plain CI workflow stays readable (flow sequences of scalars, expressions)');
+  assert.equal(deployCoupling({ environments: [], workflowTexts: { 'x:.github/workflows/d.yml': 'jobs:\n  deploy: {environment: production}\n' }, rules: [], authorized: [] }).covered, false);
+  assert.match(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8'), /secrets[^\n]*without a GitHub environment[^\n]*invisible|invisible[^\n]*secrets[^\n]*without a GitHub environment/, 'the UNQUALIFIED header names the secrets-only deploy blind spot');
+});
+
+test('R1 #3/#7/#4/#8: live base tip, recorded base on an external merge, GitHub mergeable_state and commit statuses, startup_failure red, probe read errors', async (t) => {
+  const run = async (over) => { const c = child(t, over); const r = await c.run(); return { r, c, codes: codes(r.failures) }; };
+  // #3 the LIVE base branch tip moved (the PR record's base.sha lags): base_moved, prevented
+  let x = await run({ world: { branch: { name: 'main', protected: false, commit: { sha: 'f'.repeat(40) } } } });
+  assert.deepEqual([x.r.outcome, x.codes.includes('base_moved')], ['prevented', true], JSON.stringify(x.r.failures));
+  // #3 an external merge of the same head onto ANOTHER base is not this ticket's merge
+  x = await run({ world: { pr: { ...greenWorld().pr, merged: true, state: 'closed', merge_commit_sha: MERGED, base: { ref: 'release', sha: BASE, repo: { full_name: REPO } } } } });
+  assert.deepEqual([x.r.outcome, x.codes], ['prevented', ['pr_merged_other_base']]);
+  // #7 mergeable_state, before the marker
+  for (const [state, outcome, code] of [['blocked', 'held', 'mergeable_state:blocked'], ['unknown', 'held', 'mergeable_state:unknown'], ['behind', 'prevented', 'base_moved']]) {
+    x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: state } } });
+    assert.deepEqual([x.r.outcome, x.codes.includes(code), mergeCalls(x.c.worldFile).length, existsSync(`${x.c.inputFile}.acting`)], [outcome, true, 0, false], `${state}: ${JSON.stringify(x.codes)}`);
+  }
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'unstable' }, status: { state: 'failure', statuses: [{ context: 'legacy/ci', state: 'failure' }, { context: 'ok', state: 'success' }] } } });
+  assert.deepEqual([x.r.outcome, x.r.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'legacy/ci'], 'a red commit status (status API) is a red CI gate');
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'unstable' }, status: { state: 'pending', statuses: [{ context: 'legacy/ci', state: 'pending' }] } } });
+  assert.deepEqual([x.r.outcome, x.codes.includes('ci_status_pending')], ['held', true]);
+  x = await run({ world: { pr: { ...greenWorld().pr, mergeable_state: 'has_hooks' } } });
+  assert.equal(x.r.outcome, 'merged', 'has_hooks proceeds');
+  // #4 a COMPLETED startup_failure whose job inputs are unknown (runner_name null): the snapshot is incomplete, the check is still red
+  const sf = greenWorld(); sf.check_runs[0].conclusion = 'startup_failure'; Object.assign(sf.jobs['900-1'][0], { conclusion: 'startup_failure', runner_name: null, steps: [] });
+  x = await run({ world: sf });
+  assert.deepEqual([x.r.outcome, x.r.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'test'], JSON.stringify(x.r.failures));
+  // #8 a probe whose PR read fails (rate limit / outage) is UNREADABLE, not one of the indeterminate probes
+  const p = await runProbe({ repo: REPO, number: 7, head_sha: HEAD }, { gh: fakeGh(((f) => { writeFileSync(f, JSON.stringify(greenWorld({ fail: { [`repos/${REPO}/pulls`]: true } }))); return f; })(join(tmp(t, 'mo-p-'), 'gh.json'))) });
+  assert.equal(p.outcome, 'unreadable');
+});
+
+test('PR-6a seam: the merge target is PR-6a\'s publication record; its head is the pushed OID, which must be the adopted commit', () => {
+  const rec = (over = {}) => ({ candidate: X, commit: HEAD, pushed: { remote: 'origin', ref: 'refs/heads/feat/T1', oid: HEAD }, pr: { repo: REPO, number: 7, url: null, base: 'main' }, ...over });
+  assert.deepEqual(publicationOf(null), { ok: false, reason: 'pr_not_recorded' }, 'nothing published yet (or no publication authorized)');
+  assert.deepEqual(publicationOf(rec()), { ok: true, repo: REPO, number: 7, head_sha: HEAD, base: 'main' });
+  assert.equal(publicationOf(rec({ commit: 'f'.repeat(40) })).reason, 'push_not_recorded_for_head', 'the pushed OID is not the adopted (content-bound) commit');
+  assert.equal(publicationOf(rec({ pr: { ...rec().pr, number: 0 } })).reason, 'pr_record_malformed');
+  assert.equal(publicationOf(rec({ pr: { ...rec().pr, repo: 'no-slug' } })).reason, 'pr_record_malformed');
+  assert.equal(publicationOf(rec({ pushed: { oid: 'xyz' } })).reason, 'pr_record_malformed');
+});
+
+// ------------------------------------------------------------------------------------------------- conditions (pure)
+
+test('engine conditions: exact-head review + second-opinion PASS, final gates on the head, range bound, current-stage obligations', () => {
+  assert.deepEqual(engineFailures(greenState(), X), []);
+  const f = (over, x = X) => codes(engineFailures(greenState(over), x));
+  assert.deepEqual(f({ review_chain: [{ kind: 'original', outcome: 'FAIL', candidate_id: X }] }), ['review_not_passed']);
+  assert.deepEqual(f({ freeze: { candidate: 'old' } }), ['review_not_exact_head']);
+  assert.deepEqual(f({}, 'moved'), ['review_not_exact_head', 'local_gates_not_on_final_head', 'ship_ready_not_on_final_head']);
+  // a primary PASS whose second opinion FAILed or was never recorded is not an independent second-opinion PASS (AC3)
+  assert.deepEqual(f({ review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'FAIL' }] }), ['second_opinion_pass_unproven']);
+  assert.deepEqual(f({ review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex' }] }), ['second_opinion_pass_unproven']);
+  assert.deepEqual(f({ review_chain: [{ kind: 'confirmation', outcome: 'PASS', candidate_id: X }] }), ['second_opinion_pass_unproven'], 'a confirmation without a second opinion');
+  assert.deepEqual(f({ local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } }), ['local_gates_not_green'], 'gate red');
+  assert.deepEqual(f({ local_proof: { candidate_id: X, commands: [] } }), ['local_gates_not_green']);
+  assert.deepEqual(f({ ship_ready: { candidate_id: X } }), ['range_unbound']);
+  const stage = (deferred_stage) => ({ stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage, status: 'open' }] } });
+  assert.deepEqual(f(stage('staging')), [], 'a future-stage obligation may stay open');
+  assert.deepEqual(f(stage('merge')), ['current_stage_obligation_open']);
+});
+
+test('G5 no-reuse negative: the same candidate content on a moved base or range never merges (gates bound to the final range)', () => {
+  const input = { number: 7, repo: REPO, head_sha: HEAD };
+  const pr = greenWorld().pr;
+  assert.deepEqual(prFailures(pr, { merge_base_commit: { sha: MB } }, input, greenState()), []);
+  assert.deepEqual(codes(prFailures(pr, { merge_base_commit: { sha: 'f'.repeat(40) } }, input, greenState())), ['range_moved'], 'rebased: same content, another merge-base');
+  assert.deepEqual(codes(prFailures({ ...pr, base: { ...pr.base, sha: 'f'.repeat(40) } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['base_moved']);
+  assert.deepEqual(codes(prFailures({ ...pr, head: { sha: 'f'.repeat(40) } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['head_moved']);
+  assert.deepEqual(codes(prFailures({ ...pr, draft: true }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_draft']);
+  // D11: GitHub still computing mergeability is a WAIT before the act (never a merge attempt that ends ambiguous); conflicts are hard
+  for (const mergeable of [null, undefined]) assert.deepEqual(prFailures({ ...pr, mergeable }, { merge_base_commit: { sha: MB } }, input, greenState()).map((f) => [f.code, f.kind]), [['mergeability_unknown', 'pending']]);
+  assert.deepEqual(codes(prFailures({ ...pr, mergeable: false }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_not_mergeable']);
+  assert.deepEqual(codes(prFailures({ ...pr, state: 'closed' }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_not_open']);
+  assert.deepEqual(codes(prFailures({ ...pr, base: { ...pr.base, ref: 'release' } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['base_ref_mismatch']);
+  assert.deepEqual(codes(prFailures(pr, null, input, greenState())), ['merge_base_unreadable']);
+});
+
+test('CI: green only for a valid snapshot of the exact head with no_failure_observed; billing is never green (AC2 inactive)', () => {
+  const snap = { state: 'snapshot_valid', head_sha: HEAD, reasons: [] };
+  assert.deepEqual(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD), []);
+  assert.deepEqual(ciFailures(snap, { classification: 'billing_blocked' }, HEAD).map((f) => [f.code, f.kind]), [['ci_billing_blocked', 'pending']]);
+  assert.deepEqual(ciFailures(snap, { classification: 'failed_code' }, HEAD).map((f) => [f.code, f.kind]), [['ci_failed', 'hard']]);
+  assert.deepEqual(codes(ciFailures(snap, { classification: 'unavailable' }, HEAD)), ['ci_not_green']);
+  assert.deepEqual(codes(ciFailures({ ...snap, head_sha: BASE }, { classification: 'no_failure_observed' }, HEAD)), ['ci_not_green'], 'another head');
+  assert.deepEqual(codes(ciFailures({ ...snap, state: 'incomplete' }, { classification: 'no_failure_observed' }, HEAD)), ['ci_not_green']);
+  // a check that does not exist yet is not in the snapshot: in-progress runs and absent required checks hold
+  assert.deepEqual(codes(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { incomplete: ['901'] })), ['ci_runs_in_progress']);
+  assert.deepEqual(codes(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { names: ['test'], required: ['test', 'lint'] })), ['required_check_missing']);
+  assert.deepEqual(ciFailures(snap, { classification: 'no_failure_observed' }, HEAD, { names: ['test', 'lint'], required: ['lint'] }), []);
+});
+
+test('migration merge order: a migrations ticket waits for its deps and every earlier migrations ticket', () => {
+  const inp = (merged, classes = ['migrations']) => ({ classes, merged, ticket: { deps: ['T0'] }, earlier_migrations: ['T1'] });
+  assert.deepEqual(migrationFailures(inp([], [])), []);
+  assert.deepEqual(codes(migrationFailures(inp(['T0']))), ['migration_order_pending']);
+  assert.deepEqual(migrationFailures(inp(['T0', 'T1'])), []);
+});
+
+// ------------------------------------------------------------------------------------------------- AC4 deploy coupling
+
+const DEPLOY_YML = `name: deploy
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    environment: staging   # deploys on every green ci of main
+    steps:
+      - run: |
+          environment: not-a-key
+  production:
+    environment:
+      name: production
+      url: https://example.invalid
+`;
+test('AC4: environments and every environment a workflow names are coupled (consumer-shaped workflow_run deploy); unknowns are uncovered', () => {
+  const w = workflowCoupling(DEPLOY_YML);
+  assert.deepEqual(w.environments, ['not-a-key', 'production', 'staging'], 'over-approximates (a block-scalar line raises too), never under');
+  assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: ${{ inputs.env }}\n').unknown, ['environment_unresolved@3']);
+  // a workflow_dispatch input NAMED environment (a block mapping with no name: before the indentation returns) never throws
+  const dispatch = workflowCoupling('on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        options: [a, b]\njobs:\n  x:\n    runs-on: u\n');
+  assert.deepEqual([dispatch.environments, dispatch.unknown], [[], ['environment_unresolved@4']], 'unresolved, hence uncovered: fail safe');
+  assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: { name: prod, url: x }\n').environments, ['prod']);
+  assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: org/infra/.github/workflows/deploy.yml@v1\n').unknown, ['remote_reusable_workflow:org/infra/.github/workflows/deploy.yml@v1']);
+  assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: ./.github/workflows/local.yml\n  b:\n    steps:\n      - uses: actions/checkout@v4\n').unknown, []);
+  const d = (over) => deployCoupling({ environments: [], workflowTexts: {}, rules: [], authorized: [], ...over });
+  assert.equal(d({}).covered, true);
+  assert.deepEqual(d({ workflowTexts: { 'deploy.yml': DEPLOY_YML } }).uncovered, ['not-a-key', 'production', 'staging']);
+  assert.equal(d({ workflowTexts: { 'deploy.yml': DEPLOY_YML }, authorized: ['staging', 'production', 'not-a-key'] }).covered, true);
+  assert.deepEqual(d({ environments: ['github-pages'] }).uncovered, ['github-pages'], 'an environment with no workflow (a Git-integration CD) is coupled');
+  assert.deepEqual(d({ rules: [{ type: 'workflows' }] }).unknown, ['org_required_workflows']);
+});
+
+// ------------------------------------------------------------------------------------------------- the merge command + reconcile
+
+test('the merge command: explicit PR, repo, method and exact head; no queue/auto, admin or force flag exists in the sources', () => {
+  assert.deepEqual(mergeArgv({ number: 7, repo: REPO, method: 'merge', head: HEAD }), ['pr', 'merge', '7', '--repo', REPO, '--merge', '--match-head-commit', HEAD]);
+  assert.deepEqual(mergeArgv({ number: 7, repo: REPO, method: 'squash', head: HEAD }).at(5), '--squash');
+  for (const bad of [{ method: 'rebase' }, { head: 'abc' }, { number: 0 }, { repo: 'x' }]) assert.throws(() => mergeArgv({ number: 7, repo: REPO, method: 'merge', head: HEAD, ...bad }));
+  const src = ['merge-ops.mjs', 'supervisor.mjs'].map((f) => readFileSync(join(HERE, f), 'utf8')).join('\n');
+  for (const flag of ['--' + 'auto', '--' + 'admin', '--' + 'force', '-' + 'f ']) assert.ok(!src.includes(flag), `never produced: ${flag}`);
+  assert.equal((src.match(/'pr', 'merge'/g) ?? []).length, 1, 'one merge command site');
+});
+
+test('reconcileMerge (gh-aw, adapted): confirms only merged + evaluated head + a valid merge sha; anything else is indeterminate', async () => {
+  const warn = [];
+  const logger = { warning: (m) => warn.push(m) };
+  const client = (data, err) => ({ rest: { pulls: { get: async () => { if (err) throw err; return { data }; } } } });
+  assert.equal(await reconcileMerge(client({ merged: true, head: { sha: HEAD }, merge_commit_sha: MERGED }), 'o', 'r', 7, HEAD, logger), MERGED);
+  assert.equal(await reconcileMerge(client({ merged: true, head: { sha: BASE }, merge_commit_sha: MERGED }), 'o', 'r', 7, HEAD, logger), null);
+  assert.equal(await reconcileMerge(client({ merged: true, head: { sha: HEAD }, merge_commit_sha: 'xyz' }), 'o', 'r', 7, HEAD, logger), null);
+  assert.equal(await reconcileMerge(client({ merged: false, head: { sha: HEAD } }), 'o', 'r', 7, HEAD, logger), null);
+  assert.equal(await reconcileMerge(client(null, new Error('500')), 'o', 'r', 7, HEAD, logger), null);
+  assert.equal(warn.length, 4);
+  assert.match(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8'), /github\/gh-aw d524e73976c150b58866318a480c51c70c927b9e[\s\S]*MIT License, Copyright GitHub, Inc\./);
+});
+
+// ------------------------------------------------------------------------------------------------- the child (in process)
+
+/** A green child world: engine state file, fake git, fake gh world file. `over` = { world, state, input, git }. */
+function child(t, over = {}) {
+  const dir = tmp(t, 'mo-');
+  const worldFile = join(dir, 'gh.json');
+  writeFileSync(worldFile, JSON.stringify(greenWorld(over.world)));
+  const state = join(dir, 'state.json');
+  const S = Buffer.from(JSON.stringify(greenState(over.state)));
+  writeFileSync(state, S);
+  const input = { schema: INPUT_SCHEMA, mode: 'automatic', ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: [] }, classes: [], scope: SCOPE, repo: REPO, number: 7, head_sha: HEAD,
+    state_file: state, state_sha256: createHash('sha256').update(S).digest('hex'), candidate_id: X, merged: [], earlier_migrations: [], ...over.input };
+  const git = over.git ?? ((cwd, args) => (args[0] === 'rev-parse' ? { status: 0, stdout: `${HEAD}\n` } : { status: 0, stdout: '' }));
+  const inputFile = join(dir, 'in.json');
+  const candidate = over.candidate ?? (() => ({ candidate_id: X }));
+  return { dir, worldFile, run: () => runMerge(input, inputFile, { gh: fakeGh(worldFile), git, candidate }), inputFile, input };
+}
+
+test('CI (owner Q2): a COMPLETED red required check is prevented, naming the check; pending/in-progress CI waits; a re-run in progress waits, then green merges', async (t) => {
+  // pure: a finished red check is hard whatever the advisory classification; a run still in progress always waits first
+  const snap = { state: 'snapshot_valid', head_sha: HEAD };
+  for (const c of ['failed_code', 'ci_mixed_execution', 'unavailable'])
+    assert.deepEqual(ciFailures(snap, { classification: c }, HEAD, { failed: ['ext-ci', 'test'] }).map((f) => [f.code, f.kind, f.detail]), [['ci_failed', 'hard', 'ext-ci, test']], c);
+  assert.deepEqual(ciFailures(snap, { classification: 'failed_code' }, HEAD, { failed: ['test'], incomplete: ['901'] }).map((f) => [f.code, f.kind]), [['ci_runs_in_progress', 'pending']], 'a re-run in progress waits');
+  assert.deepEqual(ciFailures(snap, { classification: 'billing_blocked' }, HEAD, { failed: ['test'] }).map((f) => [f.code, f.kind]), [['ci_billing_blocked', 'pending']], 'billing (job not started) stays the AC2 wait');
+  assert.deepEqual(ciFailures(snap, { classification: 'unavailable' }, HEAD, { failed: [] }).map((f) => [f.code, f.kind]), [['ci_not_green', 'pending']], 'skipped/neutral/cancelled, nothing red: a wait');
+  // the child: an external CI check finished red (the advisory classifier says `unavailable`) -> prevented, named, no merge
+  const ext = (status) => (w) => { w.check_runs.push({ ...w.check_runs[0], id: 777, url: w.check_runs[0].url.replace('/501', '/777'), name: 'ext-ci', app: { slug: 'other-ci' }, conclusion: 'failure', output: { annotations_count: 0 } });
+    if (status) w.runs.push({ id: 901, run_attempt: 1, status }); return w; };
+  const red = child(t, { world: ext(null)(greenWorld()) });
+  const r = await red.run();
+  assert.deepEqual([r.acted, r.outcome], [false, 'prevented'], JSON.stringify(r.failures));
+  assert.ok(r.failures.some((f) => f.code === 'ci_failed' && f.kind === 'hard' && /ext-ci/.test(f.detail)), JSON.stringify(r.failures));
+  assert.deepEqual(mergeCalls(red.worldFile), []);
+  // the same red check while another run of the head is still in progress (a re-run): a wait, not prevented
+  const rerun = child(t, { world: ext('in_progress')(greenWorld()) });
+  const rr = await rerun.run();
+  assert.deepEqual([rr.acted, rr.outcome], [false, 'held'], JSON.stringify(rr.failures));
+  // the re-run superseded the red attempt with a green one (a later check run of the same name): merged on that later run
+  const green = child(t, { world: ((w) => { ext(null)(w); w.check_runs.push({ ...w.check_runs.at(-1), id: 778, url: w.check_runs[0].url.replace('/501', '/778'), conclusion: 'success' }); return w; })(greenWorld()) });
+  const rg = await green.run();
+  assert.ok(!rg.failures.some((f) => f.code === 'ci_failed'), 'the latest run of the check is green: not red');
+});
+
+test('RCA base round 2: base freshness is PROVIDER-enforced (strict up-to-date protection) or nothing merges; a refusal after the marker is benign', async (t) => {
+  // Codex's race: the base advances AFTER every read, right at the merge call
+  const loose = child(t, { world: { rules: [{ type: 'pull_request' }], merge: 'base_moves_at_merge' } }); // no strict requirement
+  const rl = await loose.run();
+  assert.deepEqual([rl.acted, rl.outcome, mergeCalls(loose.worldFile).length], [false, 'needs_owner_authority', 0], JSON.stringify(rl.failures));
+  assert.ok(rl.failures.some((f) => f.code === 'base_update_not_enforced' && f.kind === 'authority'));
+  // classic protection: strict read from its own endpoint; an unprotected branch is not strict; an unreadable protection waits
+  const classic = child(t, { world: { rules: [], classic_rsc: { strict: true, contexts: ['test'], checks: [] }, enforce_admins: { enabled: true }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [] } } } } });
+  assert.equal((await classic.run()).outcome, 'merged');
+  const unprot = child(t, { world: { rules: [] } });
+  assert.ok(codes((await unprot.run()).failures).includes('base_update_not_enforced'));
+  const unread = child(t, { world: { rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE } } } }); // protected, endpoint refused
+  const ru = await unread.run();
+  assert.deepEqual([ru.outcome, codes(ru.failures).includes('required_checks_unreadable')], ['held', true], JSON.stringify(ru.failures));
+  const noChecks = child(t, { world: { rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [] } }] } });
+  assert.ok(codes((await noChecks.run()).failures).includes('base_update_not_enforced'), 'strict with no required check enforces nothing');
+  // strict world, same race: GitHub refuses (no effect); the child reports a provider refusal, not an unconfirmed merge
+  const strict = child(t, { world: { merge: 'base_moves_at_merge' } });
+  const rs = await strict.run();
+  assert.deepEqual([rs.acted, rs.outcome, mergeCalls(strict.worldFile).length], [true, 'provider_refused', 1], JSON.stringify(rs));
+});
+
+test('round 2: strict counts only when the MERGING credential cannot bypass it; only a DEFINITE allow-listed refusal is benign', async (t) => {
+  const run = async (world) => { const c = child(t, { world }); return { r: await c.run(), c }; };
+  const bypassable = (x) => x.r.outcome === 'needs_owner_authority' && x.r.failures.some((f) => f.code === 'base_update_not_enforced');
+  // rulesets: the strict rule's ruleset must read current_user_can_bypass === 'never'
+  for (const who of ['always', 'pull_requests_only', 'exempt']) assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: who } } })), who);
+  assert.equal((await run({ rulesets: {} })).r.outcome, 'held', 'the ruleset is unreadable: a wait');
+  // classic: strict + enforce_admins, or an actor without admin; an admin with admins not enforced can bypass
+  const classic = (over) => ({ rules: [], classic_rsc: { strict: true, contexts: ['test'], checks: [] }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [] } } }, ...over });
+  assert.ok(bypassable(await run(classic({ enforce_admins: { enabled: false }, repo_settings: { allow_merge_commit: true, permissions: { admin: true } } }))), 'admin bypass');
+  assert.equal((await run(classic({ enforce_admins: { enabled: false }, repo_settings: { allow_merge_commit: true, permissions: { admin: false } } }))).r.outcome, 'merged', 'a non-admin cannot bypass');
+  assert.equal((await run(classic({ enforce_admins: { enabled: true } }))).r.outcome, 'merged');
+  // after the marker: a timeout (status null) or an unlisted error is NOT a refusal: it stays unconfirmed (ambiguous -> probes)
+  for (const merge of ['timeout', 'refuse_unlisted']) {
+    const x = await run({ merge });
+    assert.deepEqual([x.r.acted, x.r.outcome], [true, 'unconfirmed'], merge);
+  }
+  const listed = await run({ merge: 'refuse_static' });
+  assert.deepEqual([listed.r.outcome, listed.r.refusal], ['provider_refused', 'GraphQL: Pull Request is not mergeable (mergePullRequest)'], 'an allow-listed GitHub refusal, its message kept');
+  // MINOR-2: a protected branch whose summary says required checks are off: no required status checks -> park (not wait)
+  assert.ok(bypassable(await run({ rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'off', contexts: [], checks: [] } } } })), 'checks off');
+  // Opus round 3: `enforcement_level: 'everyone'` is not a documented value; it never stands in for enforce_admins
+  assert.notEqual((await run(classic({ branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'everyone', contexts: ['test'], checks: [] } } }, repo_settings: { allow_merge_commit: true, permissions: { admin: true } }, enforce_admins: { enabled: false } }))).r.outcome, 'merged', 'enforcement_level everyone does not bind an admin token');
+  assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: 'never', bypass_actors: [{ actor_type: 'RepositoryRole', actor_id: 5 }] } } })), 'bypass actors listed');
+});
+
+test('round 3: every protection field is checked by TYPE and VALUE; absent, null or wrongly typed never merges (the one designed case: bypass_actors not returned with current_user_can_bypass never)', async (t) => {
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const setPath = (obj, path, v) => { const ks = path.split('.'); let o = obj; for (const k of ks.slice(0, -1)) o = o[k]; if (v === undefined) delete o[ks.at(-1)]; else o[ks.at(-1)] = v; return obj; };
+  const ruleset = () => greenWorld({ bypass: 1 }); // the default world: a strict ruleset rule, ruleset 1 never bypassable
+  const classic = () => greenWorld({ rules: [], classic_rsc: { strict: true, contexts: ['test'], checks: [{ context: 'test' }] }, enforce_admins: { enabled: true },
+    branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [{ context: 'test' }] } } },
+    repo_settings: { allow_merge_commit: true, allow_squash_merge: true, permissions: { admin: true } } });
+  // both baselines merge, so each failure below is the mutated field alone
+  for (const [label, w] of [['ruleset', ruleset()], ['classic', classic()]]) assert.equal((await child(t, { world: w }).run()).outcome, 'merged', `${label} baseline`);
+  const strictIdx = (w) => w.rules.findIndex((r) => r.type === 'required_status_checks');
+  const fields = [
+    ['rule type', ruleset, (w) => `rules.${strictIdx(w)}.type`],
+    ['rule parameters', ruleset, (w) => `rules.${strictIdx(w)}.parameters`],
+    ['strict policy', ruleset, (w) => `rules.${strictIdx(w)}.parameters.strict_required_status_checks_policy`],
+    ['required_status_checks', ruleset, (w) => `rules.${strictIdx(w)}.parameters.required_status_checks`],
+    ['required check context', ruleset, (w) => `rules.${strictIdx(w)}.parameters.required_status_checks.0.context`],
+    ['ruleset_id', ruleset, (w) => `rules.${strictIdx(w)}.ruleset_id`],
+    ['current_user_can_bypass', ruleset, () => 'rulesets.1.current_user_can_bypass'],
+    ['ruleset enforcement', ruleset, () => 'rulesets.1.enforcement'],
+    ['protected', classic, () => 'branch.protected'],
+    ['protection.required_status_checks', classic, () => 'branch.protection.required_status_checks'],
+    ['enforcement_level', classic, () => 'branch.protection.required_status_checks.enforcement_level'],
+    ['summary contexts', classic, () => 'branch.protection.required_status_checks.contexts'],
+    ['summary checks', classic, () => 'branch.protection.required_status_checks.checks'],
+    ['classic strict', classic, () => 'classic_rsc.strict'],
+    ['classic contexts', classic, () => 'classic_rsc.contexts'],
+    ['classic checks', classic, () => 'classic_rsc.checks'],
+    ['enforce_admins.enabled (admin token)', classic, () => 'enforce_admins.enabled'],
+  ];
+  for (const [label, base, pathOf] of fields) for (const [how, v] of [['absent', undefined], ['null', null], ['wrong type', { wrong: 'type' }]]) {
+    const w = clone(base()); setPath(w, pathOf(w), v);
+    const c = child(t, { world: w });
+    const r = await c.run();
+    assert.notEqual(r.outcome, 'merged', `${label} ${how}: ${JSON.stringify(r.failures)}`);
+    assert.deepEqual(mergeCalls(c.worldFile), [], `${label} ${how}: no merge command`);
+  }
+  // bypass_actors (returned only to ruleset writers): not returned + 'never' is enforcing; not returned + another answer parks;
+  // a wrong type or a listed actor parks
+  const rs = (actors, who = 'never') => { const w = ruleset(); w.rulesets[1] = { id: 1, enforcement: 'active', current_user_can_bypass: who, ...(actors === undefined ? {} : { bypass_actors: actors }) }; return w; };
+  for (const a of [undefined, null, []]) assert.equal((await child(t, { world: rs(a) }).run()).outcome, 'merged', `bypass_actors ${JSON.stringify(a)} + never`);
+  for (const [a, who] of [[undefined, 'always'], [null, 'pull_requests_only'], [undefined, null], [undefined, 5], [{ wrong: 'type' }, 'never'], ['x', 'never'], [[{ actor_id: 1 }], 'never']]) {
+    const r = await child(t, { world: rs(a, who) }).run();
+    assert.ok(r.outcome === 'needs_owner_authority' && codes(r.failures).includes('base_update_not_enforced'), `bypass_actors ${JSON.stringify(a)} + ${who}: ${JSON.stringify(r.failures)}`);
+  }
+  // a ruleset that is not ACTIVE (evaluate mode, disabled, or another value) enforces nothing (Fable MINOR-1)
+  for (const e of ['evaluate', 'disabled', 'ACTIVE']) {
+    const w = ruleset(); w.rulesets[1].enforcement = e;
+    const r = await child(t, { world: w }).run();
+    assert.ok(r.outcome === 'needs_owner_authority' && codes(r.failures).includes('base_update_not_enforced'), `enforcement ${e}: ${JSON.stringify(r.failures)}`);
+  }
+  // permissions.admin: with admins NOT enforced, only a real boolean false lets a token count as unable to bypass
+  for (const v of [undefined, null, 'false', 0]) {
+    const w = classic(); w.enforce_admins = { enabled: false }; setPath(w, 'repo_settings.permissions.admin', v);
+    assert.notEqual((await child(t, { world: w }).run()).outcome, 'merged', `permissions.admin ${JSON.stringify(v)}`);
+  }
+});
+
+test('round 2: the latest run per workflow decides (an older red run superseded by a green one does not prevent)', async (t) => {
+  const red = { id: 800, name: 'ci', workflow_id: 5, event: 'pull_request', run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'failure' };
+  const green = { ...red, id: 900, conclusion: 'success' };
+  const r = await child(t, { world: { runs: [red, green] } }).run();
+  assert.equal(r.outcome, 'merged', JSON.stringify(r.failures));
+  const r2 = await child(t, { world: { runs: [{ ...green, id: 800 }, { ...red, id: 900 }] } }).run();
+  assert.equal(r2.outcome, 'prevented', 'a newer red is never hidden by an older green');
+});
+
+test('MAJOR-2: a completed head workflow RUN with a red conclusion and no check runs is red: alone prevented, beside a green workflow never merged', async (t) => {
+  const run = (over) => child(t, { world: over }).run();
+  const sfRun = { id: 950, name: 'ci', run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'startup_failure' };
+  const alone = await run({ check_runs: [], runs: [sfRun], jobs: {} });
+  assert.deepEqual([alone.outcome, alone.failures.find((f) => f.code === 'ci_failed')?.detail], ['prevented', 'workflow:ci'], JSON.stringify(alone.failures));
+  const beside = await run({ runs: [{ id: 900, run_attempt: 1, status: 'completed', conclusion: 'success', head_sha: HEAD, name: 'ok' }, sfRun] });
+  assert.equal(beside.outcome, 'prevented', JSON.stringify(beside.failures));
+  const otherHead = await run({ runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { ...sfRun, head_sha: BASE }] });
+  assert.equal(otherHead.outcome, 'merged', 'a red run of another head is not this head');
+});
+
+test('child: every condition holds -> exactly one merge command with the exact argv, confirmed by reconcile', async (t) => {
+  const c = child(t);
+  const r = await c.run();
+  assert.deepEqual([r.acted, r.outcome, r.merge_commit_sha, r.method], [true, 'merged', MERGED, 'merge'], JSON.stringify(r.failures));
+  assert.deepEqual(mergeCalls(c.worldFile), [['pr', 'merge', '7', '--repo', REPO, '--merge', '--match-head-commit', HEAD]]);
+  assert.ok(existsSync(`${c.inputFile}.acting`), 'the durable marker precedes the merge command');
+  assert.ok(calls(c.worldFile).every((a) => a[0] === 'api' ? true : a[1] === 'merge'), 'every other call is a read-only api read');
+});
+
+test('child: each mandatory condition failed in turn -> not merged, the condition named, no merge command', async (t) => {
+  const BILLING = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings";
+  const billing = (w) => { w.check_runs[0].conclusion = 'failure'; w.check_runs[0].output.annotations_count = 1; w.check_runs[0].completed_at = w.check_runs[0].started_at;
+    Object.assign(w.jobs['900-1'][0], { conclusion: 'failure', steps: [], runner_name: '', completed_at: w.jobs['900-1'][0].started_at }); w.annotations['501'] = [{ message: BILLING }]; return w; };
+  const cases = [
+    ['security/review: last review FAIL', { state: { review_chain: [{ kind: 'original', outcome: 'FAIL', candidate_id: X }] } }, 'review_not_passed', 'prevented'],
+    ['stale review after a base move', { world: { pr: { ...greenWorld().pr, base: { ref: 'main', sha: 'f'.repeat(40), repo: { full_name: REPO } } } } }, 'base_moved', 'prevented'],
+    ['gate red', { state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, 'local_gates_not_green', 'prevented'],
+    ['CI red', { world: (() => { const w = greenWorld(); w.check_runs[0].conclusion = 'failure'; w.jobs['900-1'][0].conclusion = 'failure'; w.jobs['900-1'][0].steps[0].conclusion = 'failure'; return w; })() }, 'ci_failed', 'prevented'],
+    ['CI neither green nor a qualified equivalent (billing)', { world: billing(greenWorld()) }, 'ci_billing_blocked', 'held'],
+    ['stale evidence (engine state moved)', { input: { state_sha256: '0'.repeat(64) } }, 'engine_state_moved', 'held'],
+    ['open current-stage obligation', { state: { stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage: 'merge', status: 'open' }] } } }, 'current_stage_obligation_open', 'prevented'],
+    ['deploy coupling not covered', { world: { environments: ['staging'] } }, 'deploy_coupling_not_covered', 'needs_owner_authority'],
+    ['deploy coupling unreadable (fail closed)', { world: { fail: { [`repos/${REPO}/environments`]: true } } }, 'deploy_coupling_unreadable', 'held'],
+    ['worktree head is not the PR head', { git: (cwd, args) => ({ status: 0, stdout: args[0] === 'rev-parse' ? 'f'.repeat(40) : '' }) }, 'worktree_head_mismatch', 'prevented'],
+    ['worktree dirty outside the exclusions', { git: (cwd, args) => ({ status: 0, stdout: args[0] === 'rev-parse' ? HEAD : ' M src/a.js\0?? .specs/x.md\0' }) }, 'worktree_not_clean', 'prevented'],
+    ['second opinion not a PASS', { state: { review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'FAIL' }] } }, 'second_opinion_pass_unproven', 'prevented'],
+    ['migration order', { input: { classes: ['migrations'], ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: ['T0'] } } }, 'migration_order_pending', 'held'],
+    ['no allowed merge method', { world: { repo_settings: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: true } } }, 'merge_method_unavailable', 'prevented'],
+    ['head commit is not the reviewed candidate (HEAD matches, tree clean)', { candidate: () => ({ candidate_id: 'another' }) }, 'candidate_not_head', 'prevented'],
+    ['one green check while another run of the head is still in progress', { world: { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] } }, 'ci_runs_in_progress', 'held'],
+    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', ruleset_id: 1, parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
+    ['a required check (classic protection) is absent', { world: { rules: [], classic_rsc: { strict: true, contexts: ['e2e'], checks: [] }, enforce_admins: { enabled: true }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
+    ['a merge queue is required', { world: { rules: [{ type: 'merge_queue' }, STRICT_RULE] } }, 'merge_queue_unsupported', 'prevented'],
+  ];
+  for (const [label, over, code, outcome] of cases) {
+    const c = child(t, over);
+    const r = await c.run();
+    assert.equal(r.acted, false, label);
+    assert.ok(codes(r.failures).includes(code), `${label}: ${JSON.stringify(codes(r.failures))}`);
+    assert.equal(r.outcome, outcome, label);
+    assert.deepEqual(mergeCalls(c.worldFile), [], `${label}: no merge command`);
+    assert.ok(!existsSync(`${c.inputFile}.acting`), `${label}: no marker`);
+  }
+});
+
+test('child: lost response -> reconcile confirms (no second merge); queue/ack without a merge and an unconfirmed result are never success', async (t) => {
+  const lost = child(t, { world: { merge: 'lost' } }); // the merge applied, the CLI failed and the next read failed once
+  const r1 = await lost.run();
+  assert.deepEqual([r1.acted, r1.outcome], [true, 'unconfirmed'], 'the CLI error and a failed read never prove not-applied');
+  assert.equal(mergeCalls(lost.worldFile).length, 1);
+  const p = await runProbe({ repo: REPO, number: 7, head_sha: HEAD }, { gh: fakeGh(lost.worldFile) });
+  assert.deepEqual([p.outcome, p.merge_commit_sha], ['merged', MERGED], 'a later read-only probe confirms it');
+  assert.equal(mergeCalls(lost.worldFile).length, 1, 'never a second merge');
+  const q = child(t, { world: { merge: 'queue' } });
+  const r2 = await q.run();
+  assert.deepEqual([r2.acted, r2.outcome], [true, 'unconfirmed'], 'exit 0 before a real merge is not success');
+  assert.equal((await runProbe({ repo: REPO, number: 7, head_sha: HEAD }, { gh: fakeGh(q.worldFile) })).outcome, 'indeterminate');
+  const moved = child(t, { world: { merge: 'refuse_moved' } }); // the head moved between evaluation and act: --match-head-commit refuses
+  const r3 = await moved.run();
+  assert.deepEqual([r3.acted, r3.outcome, codes(r3.failures)], [true, 'head_moved', ['head_moved']], 'prevented, not an error loop');
+  const done = child(t, { world: { pr: { ...greenWorld().pr, merged: true, state: 'closed', merge_commit_sha: MERGED } } });
+  const r4 = await done.run();
+  assert.deepEqual([r4.acted, r4.outcome], [false, 'merged_externally'], 'an already merged PR is recorded, never merged again');
+  assert.deepEqual(mergeCalls(done.worldFile), []);
+  const v = child(t, { input: { mode: 'validate' } });
+  const r5 = await v.run();
+  assert.deepEqual([r5.acted, r5.outcome, r5.failures], [false, 'validated', []], 'Owner Merge validates, never merges');
+  assert.deepEqual(mergeCalls(v.worldFile), []);
+});
+
+// ------------------------------------------------------------------------------------------------- the supervisor (real children)
+
+/** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
+async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world = {}, publication = 'pull_request' } = {}) {
+  const dir = tmp(t, 'mo-sup-');
+  makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined });
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  if (strategy === 'automatic' && scope) manifest.merge_scope = scope;
+  for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+  const bin = installFakeGh(dir);
+  const heads = {}, cands = {};
+  for (const [i, x] of tickets.entries()) {
+    const wt = manifest.tickets[i].worktree;
+    const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+    g('init', '-q'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c');
+    heads[x.key] = g('rev-parse', 'HEAD');
+    // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
+    const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
+    // a repository-identity-bound run (PR-6a publishTarget): the pinned base names the remote, the github.com identity, the ref
+    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState({ base: { remote: 'origin', identity: `github.com/${REPO}`, ref: 'main', merge_base: MB }, ...x.state })).replaceAll(`"${X}"`, JSON.stringify(cand))));
+    cands[x.key] = cand;
+    const w = greenWorld({ ...world, ...x.world });
+    const set = (o) => JSON.parse(JSON.stringify(o).replaceAll(HEAD, heads[x.key]));
+    writeFileSync(join(dir, `gh-${x.key}.json`), JSON.stringify(set(w)));
+  }
+  // PR-6a's recorded publication ops (publish-ops.mjs: commit, push, pr of the reviewed candidate, outcome published), so the
+  // real publishStep -> mergeStep path runs; a ticket without them is still publishing (its commit child parks) and never armed
+  if (publication) await withJournal(journalPaths(join(dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
+    for (const x of tickets) if (x.published !== false) {
+      const rec = (op, result) => { const id = opId('rtest', x.key, op, `c${cands[x.key]}`); J.doc.ops[id] = { op_id: id, ticket: x.key, op, gen: `c${cands[x.key]}`, kind: 'launch', spec_kind: 'publish', state: 'recorded', result: { outcome: 'published', ...result } }; };
+      rec('commit', { how: 'adopted', commit: heads[x.key] });
+      rec('push', { how: 'done', oid: heads[x.key] });
+      rec('pr', { how: 'done', number: 7, url: null });
+    }
+    await J.commit();
+  });
+  return { dir, heads };
+}
+/** One fake-gh world per ticket: the child reads FAKE_GH from its env, so each ticket's env points at its own world. */
+const deps = (dir, over = {}) => worldDeps(dir, { readManifest: () => ({ ok: true, manifest: JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), digest: worldDeps(dir).verifyWave().digest, problems: [] }),
+  stateFile: (t) => join(dir, 'state', `${t.key}.json`),
+  env: { ...process.env, SUP_WORLD: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}` }, ...over });
+
+test('supervisor, Automatic Merge: only the covered, all-green ticket merges; each other ticket is prevented or parked alone; no publication -> not armed', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [
+    { key: 'T1' },                                                        // covered and green -> merged
+    { key: 'T2', merge_class: { profile: 'STANDARD', sensitive: ['payments'] } }, // outside the scope -> needs-owner-authority
+    { key: 'T3', world: { environments: ['staging'] } },                 // deploy coupling not covered -> needs-owner-authority
+    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // gate red -> prevented
+    { key: 'T5', published: false },                                     // PR-6a has not recorded push + PR -> never armed
+  ]);
+  const J = await runWith(dir);
+  assert.equal(J.ship_ready.T1?.merge, 'merged', JSON.stringify(J.ship_ready));
+  assert.equal(J.ship_ready.T1.merge_commit_sha, MERGED);
+  assert.equal(J.ship_ready.T2.merge, 'needs-owner-authority');
+  assert.deepEqual(J.ship_ready.T2.reasons, ['sensitive_class_not_covered:payments']);
+  assert.equal(J.ship_ready.T3.merge, 'needs-owner-authority');
+  assert.equal(J.ship_ready.T4.merge, 'prevented');
+  assert.ok(J.ship_ready.T4.failures.some((f) => f.code === 'local_gates_not_green'));
+  assert.equal(J.ship_ready.T5, undefined, 'a held ticket is not ship-ready-recorded: it is stepped again every tick');
+  assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T5' && o.op.startsWith('merge')), 'no merge op without the publication');
+  assert.equal(J.binding.merge_strategy, 'automatic', 'the run is never switched to Owner Merge');
+  assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'exactly one merge command, for T1 only');
+  assert.deepEqual(J.blocked, {});
+  await runWith(dir, 3);
+  assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
+});
+
+test('supervisor, Owner Merge: the PR is validated and recorded awaiting_owner_merge; the Factory never merges', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
+  const J = await runWith(dir);
+  assert.equal(J.ship_ready.T1.merge, 'awaiting_owner_merge');
+  assert.deepEqual(J.ship_ready.T1.validation, { failures: [] }, 'validated green');
+  assert.equal(J.ship_ready.T1.publication.pr.number, 7, 'the ship-ready record keeps PR-6a\'s publication');
+  assert.deepEqual(perTicketMerges(dir), {});
+  const b = await wave(t, [{ key: 'T2', published: false }], { strategy: 'owner', publication: null }); // no publication authorized
+  const Jb = await runWith(b.dir, 2);
+  assert.equal(Jb.ship_ready.T2.merge, 'awaiting_owner_merge');
+  assert.equal(Jb.ship_ready.T2.validation, undefined, 'a wave without publication keeps the pre-PR-6b record exactly');
+  assert.equal(Jb.ship_ready.T2.publication, undefined);
+});
+
+test('supervisor: lost response after the merge -> ambiguous -> a read-only probe reconciles it; never a second merge', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', world: { merge: 'lost' } }]);
+  const J = await runWith(dir);
+  const m = Object.values(J.ops).find((o) => o.op === 'merge');
+  assert.equal(m.state, 'recorded');
+  assert.deepEqual([m.result.outcome, m.result.via], ['merged', 'reconcile']);
+  assert.equal(J.ship_ready.T1.merge, 'merged');
+  assert.equal(Object.values(J.ops).filter((o) => o.op === 'merge.probe').length, 1);
+  assert.deepEqual(perTicketMerges(dir), { T1: 1 });
+});
+
+test('supervisor: the merge child dies after its marker -> ambiguous, bounded probes, then only that ticket is Blocked; never replayed', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', world: { merge: 'kill_parent' } }, { key: 'T2' }]);
+  const J = await runWith(dir, 16);
+  const m = Object.values(J.ops).find((o) => o.op === 'merge' && o.ticket === 'T1');
+  assert.equal(m.state, 'ambiguous');
+  assert.equal(J.blocked.T1?.code, 'ambiguous_unresolved');
+  assert.equal(J.blocked.T1.op_id, m.op_id, 'the Block names the op');
+  assert.equal(Object.values(J.ops).filter((o) => o.op === 'merge.probe' && o.probe_of === m.op_id).length, 3);
+  assert.equal(J.ship_ready.T2.merge, 'merged', 'the other ticket continues');
+  assert.deepEqual(perTicketMerges(dir), { T1: 1, T2: 1 }, 'the ambiguous merge was attempted once and never replayed');
+});
+
+// ------------------------------------------------------------------------------------------------- D11: a wait keeps its op
+
+/**
+ * An in-process launcher (deps.startLauncher) for long wait runs: it "runs" the merge child by writing the result `decide(input)`
+ * chooses (null = a child that left no result) and its envelope, with no process. Everything else (supervisor, journal,
+ * publishStep -> mergeStep, settleMerge) is the real code. The same seam as publish-ops.test.mjs fakeLauncher.
+ */
+function fakeMergeLauncher(decide) {
+  return ({ spec, files }) => {
+    const ee = new EventEmitter();
+    ee.pid = 999992; // no such process
+    ee.unref = () => {};
+    ee.stdin = { on: () => {}, end: (_b, cb) => {
+      const input = JSON.parse(readFileSync(spec.args[spec.args.indexOf('--input') + 1], 'utf8'));
+      const r = decide(input);
+      writeFileSync(files.outFile, r ? JSON.stringify({ schema: 'ship-ticket-merge-result-v1', ...r }) + '\n' : '');
+      // the real launcher's envelope shape (D10: the one owner, workerResult, accepts only this attempt's envelope)
+      writeFileSync(files.envelopeFile, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: files.attemptId, exit_code: r ? 0 : null,
+        signal: r ? null : 'SIGKILL', spawn_error: null, stdout_file: files.outFile, ended_at: new Date().toISOString() }));
+      cb();
+    } };
+    return ee;
+  };
+}
+const HELD = { acted: false, outcome: 'held', failures: [{ code: 'ci_runs_in_progress', kind: 'pending', detail: 'ci' }] };
+const fakeDeps = (decide) => ({ startLauncher: fakeMergeLauncher(decide), isAlive: () => false });
+const mergeOpsOf = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge');
+const fileCount = (d) => readdirSync(d).length;
+
+test('D11: 150 consecutive CI-pending holds keep ONE merge op: constant run-dir files and journal size (hold 20 vs 150); never prevented; fresh input per run', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const seen = [];
+  const over = fakeDeps((input) => { seen.push(input.state_sha256); return HELD; });
+  const count = () => mergeOpsOf(dir)[0]?.wait?.count ?? 0;
+  for (let i = 0; i < 400 && count() < 20; i++) await tick(opts(dir), deps(dir, over));
+  assert.equal(count(), 20, `20 holds recorded on the one op (${mergeOpsOf(dir).length} merge ops)`);
+  const size20 = statSync(journalFile(dir)).size, files20 = fileCount(join(dir, 'runs', 'T1'));
+  // the engine state moves (same view): the next run's input carries the fresh digest, never the stale one of the intent
+  const S = JSON.parse(readFileSync(join(dir, 'state', 'T1.json'), 'utf8'));
+  writeFileSync(join(dir, 'state', 'T1.json'), JSON.stringify(S, null, 1));
+  for (let i = 0; i < 400 && count() < 150; i++) await tick(opts(dir), deps(dir, over));
+  assert.equal(mergeOpsOf(dir).length, 1, 'one merge op for all 150 holds');
+  assert.equal(count(), 150);
+  assert.equal(journal(dir).ship_ready.T1, undefined, 'a hold is never a prevented (or any terminal) record');
+  assert.deepEqual(journal(dir).blocked, {});
+  assert.equal(fileCount(join(dir, 'runs', 'T1')), files20, 'no run-dir file per hold');
+  const grew = statSync(journalFile(dir)).size - size20;
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes from hold 20 to hold 150 (only the count digits may grow)`);
+  const sha = createHash('sha256').update(readFileSync(join(dir, 'state', 'T1.json'))).digest('hex');
+  assert.equal(seen.at(-1), sha, 'the re-run input is rewritten with the current engine-state digest');
+  // CI goes green: the SAME op acts and merges
+  const done = fakeDeps(() => ({ acted: true, outcome: 'merged', merge_commit_sha: MERGED, failures: [] }));
+  for (let i = 0; i < 4 && !journal(dir).ship_ready.T1; i++) await tick(opts(dir), deps(dir, done));
+  assert.equal(journal(dir).ship_ready.T1?.merge, 'merged');
+  assert.equal(mergeOpsOf(dir).length, 1);
+});
+
+test('D11 unit: the merge wait has no count or duration branch: 1,000,000 holds since 400 days ago still re-run the SAME op; never prevented', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const over = fakeDeps(() => HELD);
+  for (let i = 0; i < 10 && !mergeOpsOf(dir)[0]?.wait; i++) await tick(opts(dir), deps(dir, over));
+  const J = journal(dir), o = J.ops[mergeOpsOf(dir)[0].op_id];
+  assert.ok(o.wait, 'the hold is recorded on the op as a wait');
+  const since = new Date(Date.now() - 400 * 86400000).toISOString();
+  Object.assign(o.wait, { count: 1000000, since });
+  writeFileSync(journalFile(dir), JSON.stringify(J));
+  const r = await tick(opts(dir), deps(dir, over));
+  assert.deepEqual(r.out.blocked, {});
+  assert.equal(r.out.tickets.T1.merging?.op_id, o.op_id, 'the next tick re-runs the same op');
+  assert.deepEqual([r.out.tickets.T1.waits.count, r.out.tickets.T1.waits.since], [1000001, since], 'the injected run settled as one more hold: passive telemetry');
+  await tick(opts(dir), deps(dir, over));
+  const after = journal(dir).ops[o.op_id];
+  assert.deepEqual([after.wait.count, after.wait.since, mergeOpsOf(dir).length], [1000002, since, 1]);
+  assert.equal(journal(dir).ship_ready.T1, undefined);
+  assert.ok(!/PENDING_LIMIT/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')), 'no pending-attempt limit exists');
+});
+
+test('D11: only CONSECUTIVE launch failures count, in the one record: 3 no-result children between holds never Block; 4 in a row Block retries_exhausted', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  let n = 0;
+  const pattern = (input) => { n += 1; return n % 4 === 0 ? null : HELD; }; // every 4th run leaves no result (and no marker)
+  for (let i = 0; i < 60; i++) await tick(opts(dir), deps(dir, fakeDeps(pattern)));
+  assert.equal(mergeOpsOf(dir).length, 1);
+  assert.deepEqual(journal(dir).blocked, {}, 'scattered launch failures never accumulate');
+  for (let i = 0; i < 8 && !journal(dir).blocked.T1; i++) await tick(opts(dir), deps(dir, fakeDeps(() => null)));
+  const J = journal(dir), m = mergeOpsOf(dir);
+  assert.equal(J.blocked.T1?.code, 'retries_exhausted');
+  assert.equal(m.length, 1, 'the same op, recorded nothing_ran with its Block');
+  assert.deepEqual([m[0].state, m[0].result.outcome, m[0].failures], ['recorded', 'nothing_ran', 4]);
+  assert.equal(J.blocked.T1.op_id, m[0].op_id);
+});
+
+test('D11: a child error before the act marker (e.g. an unparsable provider page) is a WAIT, never counted toward the launch-failure Block', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const ERR = { acted: false, outcome: 'held', failures: [{ code: 'merge_child_error', kind: 'pending', detail: 'Unexpected token' }] };
+  for (let i = 0; i < 12; i++) await tick(opts(dir), deps(dir, fakeDeps(() => ERR)));
+  const m = mergeOpsOf(dir);
+  assert.deepEqual(journal(dir).blocked, {});
+  assert.deepEqual([m.length, m[0].wait?.cause, m[0].failures ?? 0], [1, 'merge_child_error', 0]);
+});
+
+test('R1 #5: a merge child has NO elapsed-time deadline: a slow, still-running capture is never killed by the sweep and never counted', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const slow = spawn('sleep', ['120'], { detached: true, stdio: 'ignore' }); // a real live group: the "child" is still capturing CI
+  t.after(() => { try { process.kill(-slow.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const launcher = () => { const ee = new EventEmitter(); ee.pid = slow.pid; ee.unref = () => {}; ee.stdin = { on: () => {}, end: (_b, cb) => cb() }; return ee; };
+  const over = { startLauncher: launcher };
+  await tick(opts(dir), deps(dir, over));
+  const op = () => mergeOpsOf(dir)[0];
+  assert.ok(op()?.pid, 'the merge child was launched');
+  assert.deepEqual([op().deadline ?? null, op().bound_ms ?? null], [null, null], 'no deadline record, no bound');
+  setClock(dir, 1000000000 + 10 * 3600 * 1e9); // ten hours later (injected clock; nothing sleeps)
+  await sweep(opts(dir), deps(dir, over));
+  assert.equal(groupAlive(slow.pid), true, 'the sweep never signals it');
+  for (let i = 0; i < 3; i++) await tick(opts(dir), deps(dir, over));
+  assert.deepEqual([op().state, op().failures ?? 0, mergeOpsOf(dir).length, journal(dir).blocked], ['acted', 0, 1, {}], 'still running: neither counted nor replaced');
+  assert.ok(!/MERGE_BOUND_MS/.test(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8')));
+});
+
+test('R1 #8: a probe that could not read GitHub (rate limit, outage) is re-armed as a wait; it never spends one of the MAX_PROBES', async (t) => {
+  const dir = tmp(t, 'mo-probe-');
+  const paths = journalPaths(dir, WAVE_ID);
+  const files = (n) => ({ out: join(dir, `${n}.out`), envelope: join(dir, `${n}.env`), input: join(dir, `${n}.in`) });
+  const { settleMerge } = await import('./merge-ops.mjs');
+  const acted = [];
+  const ctx = { deps: { isAlive: () => false, readState: () => greenState() }, ticket: (k) => ({ key: k, worktree: '/w', run_id: 'r' }),
+    act: async (J, c, o) => { acted.push(o.op_id); return o; }, launch: async () => { throw new Error('no new probe op while one waits'); } };
+  await withJournal(paths, WAVE_ID, async (J) => {
+    const pid = opId('r', 'T1', 'merge.probe', `h${HEAD}.a1.p1`);
+    J.doc.ops[pid] = { op_id: pid, ticket: 'T1', kind: 'launch', op: 'merge.probe', gen: `h${HEAD}.a1.p1`, probe_of: 'parent', files: files('p1'), pid: 999999, pgid: 999999, leader_start: 'x', state: 'acted' };
+    writeFileSync(files('p1').envelope, '{}');
+    writeFileSync(files('p1').out, JSON.stringify({ schema: 'ship-ticket-merge-result-v1', outcome: 'unreadable', reason: 'exit 1' }));
+    const r = await settleMerge(J, ctx, J.op(pid));
+    assert.deepEqual([r.state, r.pid, r.wait?.cause], ['intent', undefined, 'unreadable'], 'the SAME probe op waits');
+    await settleMerge(J, ctx, J.op(pid));
+    assert.deepEqual(acted, [pid], 'the waiting probe is re-run (same op), not recorded as an indeterminate probe');
+  });
+});
+
+test('D11: a migration-order hold (journal-local cause) parks no_progress when nothing changed; another ticket merging wakes it', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  let runs = 0;
+  const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
+  const over = fakeDeps(() => { runs += 1; return MIG; });
+  for (let i = 0; i < 8; i++) await tick(opts(dir), deps(dir, over));
+  assert.ok(runs <= 3, `the same journal-local cause twice with nothing changed parks (${runs} runs)`);
+  const r = await tick(opts(dir), deps(dir, over));
+  assert.equal(r.out.tickets.T1.parked, 'no_progress');
+  const J = journal(dir); J.ship_ready.T0 = { merge: 'merged' }; writeFileSync(journalFile(dir), JSON.stringify(J));
+  const before = runs;
+  await tick(opts(dir), deps(dir, over));
+  assert.equal(runs, before + 1, 'a merge recorded in the journal ends the park');
+});
+
+test('supervisor: a mid-run change of the merge scope is refused as a plan change', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', published: false }]);
+  await runWith(dir, 1);
+  const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  const r = await tick(opts(dir), deps(dir, { readManifest: () => ({ ok: true, manifest: { ...m, merge_scope: { ...SCOPE, payments: true } }, digest: 'sha256:' + '9'.repeat(64), problems: [] }),
+    verifyWave: () => ({ ok: true, digest: 'sha256:' + '9'.repeat(64) }) }));
+  assert.equal(r.code, 2);
+  assert.equal(r.out.code, 'wave_plan_changed');
+});
+
+// The per-ticket gh world: a merge child runs in its ticket's worktree, so the fake gh (FAKE_GH_DIR) picks gh-<worktree name>.json.
+function perTicketMerges(dir) {
+  const out = {};
+  for (const k of ['T1', 'T2', 'T3', 'T4', 'T5']) { const n = mergeCalls(join(dir, `gh-${k}.json`)).length; if (n) out[k] = n; }
+  return out;
+}
+async function runWith(dir, n = 12) {
+  for (let i = 0; i < n; i++) {
+    const J = journal(dir);
+    for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`);
+    await tick(opts(dir), deps(dir, { env: { ...deps(dir).env, FAKE_GH_DIR: dir } }));
+  }
+  const J = journal(dir);
+  for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`);
+  return journal(dir);
+}
+
+// ------------------------------------------------------------------------------------------------- settle: every crash window
+
+test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invoked merge is ambiguous, probes are bounded, then a ticket Block', async (t) => {
+  const dir = tmp(t, 'mo-settle-');
+  const paths = journalPaths(dir, WAVE_ID);
+  const files = (n) => ({ out: join(dir, `${n}.out`), envelope: join(dir, `${n}.env`), input: join(dir, `${n}.in`) });
+  const launched = [];
+  const ctx = { deps: { isAlive: () => false, readState: () => greenState() }, ticket: (k) => ({ key: k, worktree: '/w', run_id: 'r' }),
+    act: async () => { throw new Error('a released op is never re-acted'); },
+    launch: async (J, c, tk, a) => { launched.push(a); const id = opId('r', tk.key, a.op, a.gen); await J.intent({ op_id: id, ticket: tk.key, kind: 'launch', op: a.op, gen: a.gen, files: files(a.gen), ...a.record }); return { op_id: id }; } };
+  const { settleMerge } = await import('./merge-ops.mjs');
+  const res = (n, v) => writeFileSync(files(n).out, JSON.stringify({ schema: 'ship-ticket-merge-result-v1', ...v }));
+  const seed = (J, n, over) => { const id = opId('r', n.toUpperCase(), 'merge', `h${HEAD}.a1`); J.doc.ops[id] = { op_id: id, ticket: n.toUpperCase(), kind: 'launch', op: 'merge', gen: `h${HEAD}.a1`, files: files(n), pid: 999999, pgid: 999999, leader_start: 'x', state: 'acted', probes: 0, ...over }; return id; };
+  writeFileSync(files('t5').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
+  await withJournal(paths, WAVE_ID, async (J) => {
+    // 1. killed between the pid record and the release byte: unreleased, no marker, no result -> nothing ran: a launch failure
+    //    of the SAME op (D11: re-armed at intent with no pid, the consecutive failure count in its one record)
+    const a = seed(J, 't1', { state: 'intent' });
+    const ra = await settleMerge(J, ctx, J.op(a));
+    assert.deepEqual([ra.state, ra.pid, ra.failures, ra.result], ['intent', undefined, 1, undefined]);
+    assert.equal(await settleMerge(J, ctx, J.op(a)), J.op(a), 'a re-armed op is left for mergeStep (never re-acted inside settle)');
+    // 1b. a hold (did not act, no marker) re-arms the SAME op with its wait record; the failure count resets
+    const h = seed(J, 't7'); res('t7', { acted: false, outcome: 'held', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'x' }] });
+    const rh = await settleMerge(J, ctx, J.op(h));
+    assert.deepEqual([rh.state, rh.pid, rh.failures, rh.wait.kind, rh.wait.cause, rh.wait.count], ['intent', undefined, 0, 'held', 'ci_not_green', 1]);
+    // 2. a child result that did not act, and no marker -> recorded as it says
+    const b = seed(J, 't2'); res('t2', { acted: false, outcome: 'prevented', failures: [{ code: 'ci_failed', kind: 'hard' }] });
+    assert.equal((await settleMerge(J, ctx, J.op(b))).result.outcome, 'prevented');
+    // 3. "did not act" but the marker exists -> never trusted: ambiguous, one probe child launched
+    const c = seed(J, 't3'); res('t3', { acted: false, outcome: 'prevented', failures: [] }); writeFileSync(`${files('t3').input}.acting`, 'x');
+    assert.equal((await settleMerge(J, ctx, J.op(c))).state, 'ambiguous');
+    assert.deepEqual(launched.map((l) => [l.op, l.record.probe_of]), [['merge.probe', c]]);
+    // 4. the marker and no result (the child died inside the merge command) -> ambiguous; probes bounded; then only T5 Blocked
+    const e = seed(J, 't5'); writeFileSync(`${files('t5').input}.acting`, 'x');
+    for (let i = 1; i <= 3; i++) {
+      await settleMerge(J, ctx, J.op(e));
+      const p = Object.values(J.doc.ops).find((o) => o.probe_of === e && o.state !== 'recorded');
+      assert.ok(p, `probe ${i} launched`);
+      Object.assign(p, { state: 'recorded', result: { outcome: 'indeterminate' } });
+    }
+    await settleMerge(J, ctx, J.op(e));
+    assert.equal(J.op(e).state, 'ambiguous', 'never moved back, never replayed');
+    assert.equal(J.doc.blocked.T5.code, 'ambiguous_unresolved');
+    assert.equal(J.doc.blocked.T5.op_id, e);
+    assert.equal(Object.values(J.doc.ops).filter((o) => o.probe_of === e).length, 3, 'MAX_PROBES probes, no more');
+    // 5. a probe that confirms the merge records it (reconcile), with no second merge
+    const g = seed(J, 't6'); writeFileSync(`${files('t6').input}.acting`, 'x'); writeFileSync(files('t6').input, JSON.stringify({ repo: REPO, number: 7, head_sha: HEAD }));
+    await settleMerge(J, ctx, J.op(g));
+    Object.assign(Object.values(J.doc.ops).find((o) => o.probe_of === g), { state: 'recorded', result: { outcome: 'merged', merge_commit_sha: MERGED } });
+    await settleMerge(J, ctx, J.op(g));
+    assert.deepEqual([J.op(g).state, J.op(g).result.outcome, J.op(g).result.via], ['recorded', 'merged', 'reconcile']);
+    // 6. RCA base round 2: the provider refused the merge (confirmed open, unmerged, same head): benign, the SAME op waits;
+    //    the marker is removed (nothing merged), no probe is launched, nothing is Blocked
+    const before = launched.length;
+    const k = seed(J, 't8'); writeFileSync(`${files('t8').input}.acting`, 'x'); res('t8', { acted: true, outcome: 'provider_refused', failures: [], refusal: 'Head branch is not up to date' });
+    const rk = await settleMerge(J, ctx, J.op(k));
+    assert.match(rk.wait.reason, /Head branch is not up to date/, 'the provider message is in the wait record for the owner');
+    assert.deepEqual([rk.state, rk.pid, rk.wait?.cause, existsSync(`${files('t8').input}.acting`), launched.length, J.doc.blocked.T8], ['intent', undefined, 'provider_refused', false, before, undefined]);
+  });
+});

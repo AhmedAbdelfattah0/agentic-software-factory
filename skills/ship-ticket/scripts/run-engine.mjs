@@ -12,7 +12,7 @@
  * and run-engine-repair.test.mjs.
  *
  * CLI: run-engine.mjs init|status|drive|resume|mark|clear-unit|rebind|archive --repo <dir> --ticket <key> --run-id <id>
- *      run-engine.mjs reconcile --deadlines true ... (S1: the persisted-deadline sweep of a durable run; reconcileDeadlines)
+ *      run-engine.mjs reconcile --deadlines true ... (S1: the recovery sweep of a durable run; D10: never stops work by elapsed time; reconcileDeadlines)
  *        [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>] [--unit <unit>]
  *      run-engine.mjs archive ... [--retire true]; run-engine.mjs adopt ... --from <archive dir> (S-13a, engine-adopt.mjs)
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
@@ -36,6 +36,7 @@ import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
+import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
@@ -47,7 +48,9 @@ import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from
 import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState } from './engine-adopt.mjs';
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn } from './engine-dag.mjs';
-import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion } from './engine-policy.mjs';
+import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
+import { successionOn, isObj } from './engine-dag.mjs';
+import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
@@ -73,7 +76,7 @@ function worktreeTop(repoRoot) {
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 const CTX_KEYS = new Set(['repoRoot', 'ticket', 'runId', 'dagFile', 'env', 'verifySubscription', 'handleSignals', 'spawn',
   'pid', 'host', 'processInfo', 'groupAlive', 'platform', 'fs', 'hooks', 'allowApiBilling', 'until', 'admissionProbe', 'policy', 'catalogFile', 'now']);
-CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the deadline sweep (never set by the CLI)
+CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the sweep's duration record (never set by the CLI)
 CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorization of the locked snapshot (hostClaimAuthorizer)
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
@@ -178,6 +181,8 @@ function open(ctx, prefer) {
     load() {
       if (!existsSync(P.state)) throw coded('no_state', `no engine state for ${ctx.ticket}; run init`);
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
+      // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
+      if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
       E.policy = runPolicy(E.S, ctx.policy);
       // S-01b2 P5r: the version 2 flag, S.test_kinds and config.testKinds come together or not at all (rev 5 section 6 row 8)
@@ -215,6 +220,10 @@ function open(ctx, prefer) {
       // PR-2: the hostClaimRequired flag of the run's version and config.hostClaimRequired come together or not at all
       if ((E.policy.semantics.hostClaimRequired === true) !== hostClaimRequiredOn(E.S))
         throw coded('host_claims_state_missing', `policy_version ${E.S.policy_version} and config.hostClaimRequired disagree: a partial host-claim run is never resumed`);
+      // PR-4b: the succession flag of the run's version, config.succession and S.succession come together or not at all
+      if (new Set([E.policy.semantics.succession === true, successionOn(E.S), isObj(E.S.succession) && Number.isInteger(E.S.succession.g) && Array.isArray(E.S.succession.generations)]).size !== 1
+        || (Object.hasOwn(E.S, 'succession') && !successionOn(E.S)))
+        throw coded('succession_state_missing', `policy_version ${E.S.policy_version}, config.succession and the succession state disagree: a partial succession run is never resumed`);
       for (const [k, v] of Object.entries({ builders: [], telemetry_degraded: [], locks: {}, repairs: [], outbox: [] })) E.S[k] ??= v;
       E.S.rounds ??= { prove_repair_batches: 0, review_repairs: {} };
       // commit() never persists an unretired attempt, so one on disk predates the `quiesced` field.
@@ -337,14 +346,23 @@ function view(E, transient = []) {
     judgments: [...S.judgments, ...transient.filter(j => !(j.code === 'security_reapproval' && S.security?.reapproval)), ...failed, ...failedRepairs,
       ...redInvalidJudgments(S), ...(units ? unitJudgments(S, units) : []), ...(unitReviewOn(S) ? unitReviewJudgments(S, units) : []), ...securityJudgments(S)],
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
-    budget: budget && { ticket: budget.ticket, phase: budget.phase, flags: budget.flags,
+    budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
       ...(budget.phase_unknown.records ? { phase_unknown: budget.phase_unknown } : {}) },
     authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)),
     telemetry_degraded: structuredClone(S.telemetry_degraded),
     ...(units ? { units: withReviews(S, unitProjection(S, E.ctx.repoRoot, cache), units), unit_ceiling: ceiling(S) } : {}),
     ...(unitReviewOn(S) ? { unit_reviews_pending: pendingReviews(S, units) } : {}),
-    ...(truncatedOutputs(S).length ? { truncated_outputs: truncatedOutputs(S) } : {}) };
+    ...(truncatedOutputs(S).length ? { truncated_outputs: truncatedOutputs(S) } : {}),
+    // D10 diagnosis (existing attempt fields only, shown only when present): what still runs, and completed attempts whose
+    // process group was not proven gone. A slow attempt and a hung one cannot be told apart; this is for the human.
+    ...(liveAttempts(S).length ? { live_attempts: liveAttempts(S) } : {}),
+    ...(leftovers(S).length ? { leftover_processes: leftovers(S) } : {}) };
 }
+const liveAttempts = (S) => (S.attempts ?? []).filter(a => a && ['launched', 'running', 'unknown'].includes(a.status))
+  .map(a => ({ attempt_id: a.attempt_id, kind: a.kind, node: a.node, status: a.status, pid: a.pid ?? null, pgid: a.pgid ?? null,
+    leader_start: a.leader_start ?? null, started_at: a.started_at ?? null }));
+const leftovers = (S) => (S.attempts ?? []).filter(a => a?.leftover_process)
+  .map(a => ({ attempt_id: a.attempt_id, kind: a.kind, node: a.node, ...a.leftover_process }));
 
 /** Record a sink failure as telemetry degradation (never a command failure). */
 function degrade(S, sink, ev, e) {
@@ -485,9 +503,9 @@ export async function preflight(ctx) {
  */
 function newRunPolicy(ctx, active = false, obligations = false, pinned = false, identity = false, durable = false, early = false, twins = {}) {
   // Merge of PR-2 and PR-3: the two later twin flags are NAMED options, never positional booleans, so they cannot be swapped.
-  if (twins === null || typeof twins !== 'object' || Object.keys(twins).some(k => k !== 'stage' && k !== 'hostClaims'))
-    throw coded('bad_context', 'newRunPolicy: the stage and host-claim twins are named options { stage, hostClaims }');
-  const { stage = false, hostClaims = false } = twins;
+  if (twins === null || typeof twins !== 'object' || Object.keys(twins).some(k => !['stage', 'hostClaims', 'succession'].includes(k)))
+    throw coded('bad_context', 'newRunPolicy: the stage, host-claim and succession twins are named options { stage, hostClaims, succession }');
+  const { stage = false, hostClaims = false, succession = false } = twins;
   const engine = ctx.policy ?? { current: ENGINE_POLICY_VERSION, semantics: POLICY_SEMANTICS };
   // F12a: a format-3 security block pins version 3 (4 with test kinds); an engine whose semantics lack it refuses here.
   const version = obligations ? recordedVersion({ testKinds: active, obligations }) : active ? TEST_KINDS_POLICY_VERSION : engine.current;
@@ -507,7 +525,10 @@ function newRunPolicy(ctx, active = false, obligations = false, pinned = false, 
   // PR-2: config.hostClaimRequired records the host-claim twin (engine-policy.mjs HOST_CLAIM_OFFSET), AFTER stage and early checks
   const claimed = hostClaims ? hostClaimVersion(final, engine.semantics) : final;
   if (claimed === null) throw coded('policy_version_unsupported', `no host-claim policy version for policy_version ${final}`);
-  return { policy_version: runPolicy({ policy_version: claimed }, engine).version,
+  // PR-4b: config.succession records the succession twin (engine-policy.mjs SUCCESSION_OFFSET), LAST (the outermost offset)
+  const succeeded = succession ? successionVersion(claimed, engine.semantics) : claimed;
+  if (succeeded === null) throw coded('policy_version_unsupported', `no succession policy version for policy_version ${claimed} (config.succession needs a pinned, durable run without repoIdentity)`);
+  return { policy_version: runPolicy({ policy_version: succeeded }, engine).version,
     skill_commit: skillCommit(dirname(fileURLToPath(import.meta.url))) };
 }
 
@@ -597,8 +618,9 @@ async function initLocked(ctx, placement) {
       ...(dag.config.unitReview === true ? { unit_reviews: Object.fromEntries([...new Set(dag.nodes.map(n => n.unit).filter(u => u !== undefined))]
         .map(u => [u, { chain: [] }])) } : {}),
       ...newRunPolicy(ctx, testKinds !== null, obligations, pin !== null, repoIdentityOn(dag), E.P.placement === 'durable', earlyChecksOn(dag),
-        { stage: stage !== null, hostClaims: hostClaimRequiredOn(dag) }), ...(testKinds ? { test_kinds: testKinds } : {}),
-      ...(E.P.placement === 'durable' ? { durable: { version: 1, worktree: worktreeTop(ctx.repoRoot) } } : {}), ...(stage ? { stage: initialStage(stage.policy) } : {}) };
+        { stage: stage !== null, hostClaims: hostClaimRequiredOn(dag), succession: successionOn(dag) }), ...(testKinds ? { test_kinds: testKinds } : {}),
+      ...(E.P.placement === 'durable' ? { durable: { version: 1, worktree: worktreeTop(ctx.repoRoot) } } : {}), ...(stage ? { stage: initialStage(stage.policy) } : {}),
+      ...(successionOn(dag) ? { succession: { g: 0, generations: [], head: headOid(ctx.repoRoot) } } : {}) }; // PR-4b
     if (pin) {
       note(E.S, 'BASE_PINNED', { ...pin.base });
       E.S.base = { ...pin.base, pinned_at_seq: E.S.seq };
@@ -613,6 +635,27 @@ async function initLocked(ctx, placement) {
   }, { load: false, prefer: placement });
 }
 
+/**
+ * PR-4b (S3-min, P4): record a successor generation in-run (engine-succession.mjs; config.succession runs only). `input` is
+ * the record { kind: base|correction|mode, reason, paths?, rca? }. `mode` 'plan' returns the transition the work tree asks for
+ * (nothing written); 'prepare' records the transition and retains the current HEAD before a rebase. A refusal is a
+ * gate-shaped result (exit 2) and installs no generation. `ctx.beforeSuccessionCommit` (in-process tests only, never the
+ * CLI) runs on the built successor just before its commit.
+ */
+export async function succeed(ctx) {
+  const { input, mode, beforeSuccessionCommit, ...rest } = ctx;
+  try {
+    return await locked(rest, async (E) => {
+      const out = await succeedGeneration(E, input ?? null, { mode: mode ?? 'commit', beforeCommit: beforeSuccessionCommit });
+      if (out.ok && out.code === 'generation_recorded') await deliver(E);
+      return { gate: 'succession', ...out, ...(out.ok && out.code === 'generation_recorded' ? { status: view(E) } : {}) };
+    });
+  } catch (e) {
+    if (!GATE_REFUSALS.has(e.code) && !['base_delta_unavailable', 'not_a_repo'].includes(e.code)) throw e;
+    return { gate: 'succession', ...gateNo(e.code, [e.message], { judgment_point: e.code !== 'lock_held' }) };
+  }
+}
+
 /** Read-only STATUS (freeze drift is reported, nothing is written). */
 export async function status(ctx) {
   const E = open(ctx);
@@ -622,6 +665,7 @@ export async function status(ctx) {
   if (testKindsOn(E)) out.test_kinds = await testKindsStatus(E);
   if (E.S.base) out.base = baseStatus(E); // S-12: advisory only (never a judgment), and only for a pinned run
   if (E.S.stage) out.stage = { merge_stage: E.S.stage.merge_stage, obligations: E.S.stage.obligations }; // PR-3: open obligations survive every resume
+  if (E.S.succession) out.succession = { g: E.S.succession.g, phase: transitionPhase(E.S), ...(E.S.succession.transition ? { transition: E.S.succession.transition } : {}) }; // PR-4b
   return out;
 }
 
@@ -855,27 +899,22 @@ export async function archive(ctx) {
 }
 
 /**
- * S1 (P1): the deadline sweep, `reconcile --deadlines true`: an enforcer that is NOT the launcher of the attempts it
- * checks. Invoked in-session (no scheduler is installed). It runs under the run's lock: a driving process holds that lock
- * for its whole command, so while one is alive (even hung) the sweep waits for the lock and that driver's in-process timers
- * are the only bound. Durable runs only (`deadlines_unsupported` otherwise: a legacy attempt has no persisted deadline). It
- * may run from another worktree than the run's (its own may be gone); it then never observes that caller's plan and never
- * records ownership or fingerprints against the caller's tree (an expired attempt is settled by the timeout branch only).
+ * S1 (P1), D10: the sweep, `reconcile --deadlines true` (the flag name is kept for its callers): a recovery pass by a process
+ * that is NOT the launcher of the attempts it checks. Invoked in-session or by the supervisor's sweep job. It runs under the
+ * run's lock: while a driving process holds that lock (even a hung one) the sweep waits for the lock. Durable runs only
+ * (`deadlines_unsupported` otherwise: a legacy attempt has no persisted record). It may run from another worktree than the
+ * run's (its own may be gone); it then never observes that caller's plan and never records ownership or fingerprints
+ * against the caller's tree.
  *
- * The D5 measurement is UNQUALIFIED (lib/deadline.mjs MEASUREMENT_QUALIFIED false), and resolveSweepClock is the gate: the
- * CLI binds no clock, so the sweep measures nothing and signals nothing; each released LIVE attempt with a persisted
- * deadline records `deadline.last_sweep { measured: false, reason: 'measurement_unqualified', identity }`. With a clock
- * (only an in-process testClock() until G0 passes):
- * - expired while the group is 'verified' (engine-quiesce.mjs groupIdentity: leader alive with exactly the recorded
- *   `leader_start`): `deadline.over_while_alive` is recorded, the group is killed, and the attempt is settled through
- *   settle(..., { timedOut, deadlineWins }): `timed_out`, an envelope written after the deadline kept as `late_envelope`.
- * - expired with identity 'unknown' (null or mismatched leader_start, a failed probe, a dead leader with live members): NO
- *   signal; status `unknown`, a quiescence_unknown judgment, every lock kept (capacity stays charged).
- * - group 'gone': a timeout only when an over-limit charge was recorded while it was verified alive (L1); otherwise the
- *   charge cannot tell when it ended, nothing is invented: the attempt is left to `resume` (action none).
- * - another boot id: proven gone by boot identity (no probe, no signal), settled through settle(..., { bootEnded }) in the
- *   owning worktree (an envelope from before the reboot is recorded normally); the unmeasured interval is recorded.
- * `deadline.timed_out` is written only when the attempt really ends `timed_out`.
+ * D10 (owner, 2026-11-28): execution duration is passive telemetry. The sweep NEVER signals, fails or marks an attempt
+ * because of elapsed time, however far past its recorded estimate (`deadline.limit_ms`) it is: a slow attempt and a hung
+ * one cannot be told apart, and both keep running (accepted limitation). What it still does:
+ * - telemetry: with a clock (resolveSweepClock: only an in-process testClock() while MEASUREMENT_QUALIFIED is false) the
+ *   persisted record is observed, so `deadline.charged_ms` is the measured duration so far; without one each released LIVE
+ *   attempt records `deadline.last_sweep { measured: false, reason: 'measurement_unqualified', identity }`.
+ * - recovery: another boot id proves the attempt's group gone by boot identity (no probe, no signal); it is settled
+ *   through settle(..., { bootEnded }) in the owning worktree (an envelope from before the reboot is recorded normally),
+ *   and the unmeasured interval is recorded.
  * Returns { ticket, run_id, measurement, swept: [{ attempt_id, kind, identity, action, charged_ms?, status }] }.
  */
 export async function reconcileDeadlines(ctx) {
@@ -885,10 +924,6 @@ export async function reconcileDeadlines(ctx) {
     if (E.S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${E.S.run_id}, not ${ctx.runId}`);
     const measurement = clock === null ? 'unqualified' : MEASUREMENT_QUALIFIED ? 'qualified' : 'test_clock';
     const swept = [];
-    const unknown = (a, reason) => {
-      a.status = 'unknown';
-      if (!E.S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === a.node)) E.S.judgments.push(judgment('quiescence_unknown', a.node, reason));
-    };
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
       if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
@@ -899,7 +934,7 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, action: 'none', reason: 'measurement_unqualified', status: a.status });
         continue;
       }
-      const m = observe(a.deadline, clock);
+      const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
       row.charged_ms = m.charged_ms;
       if (m.boot_ended) {
         if (runner(a) || E.foreign) {
@@ -910,19 +945,7 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, identity: 'gone_by_boot', action: 'settled', status: a.status });
         continue;
       }
-      if (identity === 'verified' && m.measured && m.expired) a.deadline.over_while_alive = { charged_ms: m.charged_ms };
-      const overAlive = a.deadline.over_while_alive !== undefined;
-      if (!m.measured || !m.expired || (identity === 'gone' && !overAlive)) { swept.push({ ...row, action: 'none', status: a.status }); continue; }
-      if (identity === 'unknown') {
-        unknown(a, `deadline of ${a.attempt_id} expired (${m.charged_ms}/${a.deadline.limit_ms} ms) but its process group ${a.pgid ?? a.pid} has no verified identity: not signalled, its capacity stays charged`);
-        swept.push({ ...row, action: 'no_signal', status: a.status });
-        continue;
-      }
-      if (identity === 'verified') await io.killGroup(a.pgid, E.alive);
-      if (runner(a)) { if (!(await retire(E.S, a, E.alive, 'timed_out'))) unknown(a, `cannot prove ${a.kind} runner group ${a.pgid} has exited after its deadline`); }
-      else await settle(E, a, { timedOut: true, deadlineWins: true });
-      if (a.status === 'timed_out') a.deadline.timed_out = { charged_ms: m.charged_ms, signalled: identity === 'verified' };
-      swept.push({ ...row, action: identity === 'verified' ? 'killed' : 'settled', status: a.status });
+      swept.push({ ...row, action: 'none', status: a.status });
     }
     if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
     return { ticket: ctx.ticket, run_id: ctx.runId, measurement, swept };
@@ -958,7 +981,7 @@ export async function adopt(ctx) {
   }, { waitMs: ADOPT_LOCK_WAIT_MS });
 }
 
-const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required']);
+const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required', 'succession_state_missing']);
 
 /** W3-record GATE line bounds: reasons keeps its first AUDIT_REASONS_MAX strings, each cut to AUDIT_TEXT_MAX characters. */
 export const AUDIT_REASONS_MAX = 20;
@@ -993,9 +1016,14 @@ export function gateAuditFields(kind, input, v) {
 
 /** Record one gate decision: lock, re-verify the binding, compute the candidate, decide, commit state + GATE event, deliver. */
 export async function gate(ctx) {
-  const input = gateInput(ctx.gate, ctx.input);
+  // PR-4b: `generation` (gate review) exists only on a config.succession run. Every other run refuses it with the frozen
+  // message, byte for byte: gateInput of the unchanged GATE_FIELDS throws it (the field is unknown there).
+  const generation = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'generation');
+  const input = generation ? (() => { const { generation: g, ...rest } = ctx.input; try { return { ...gateInput(ctx.gate, rest), generation: g }; } catch { return gateInput(ctx.gate, ctx.input); } })()
+    : gateInput(ctx.gate, ctx.input);
   try {
     return await locked(ctx, async (E) => {
+      if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
       const unbound = verifyBinding(E);
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
@@ -1049,6 +1077,16 @@ async function main(argv) {
   for (let i = 0; i < rest.length; i += 2) {
     if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined || Object.hasOwn(flags, rest[i].slice(2))) throw new Error('bad or repeated flag: ' + rest[i]);
     flags[rest[i].slice(2)] = rest[i + 1];
+  }
+  if (cmd === 'succeed') { // PR-4b: its own flags, so every other command's usage is unchanged
+    const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'run-id', 'input', 'plan', 'prepare'].includes(k));
+    const modes = ['input', 'plan', 'prepare'].filter(k => flags[k] !== undefined);
+    if (extra.length || !flags.repo || !flags.ticket || !flags['run-id'] || modes.length > 1 || (flags.plan !== undefined && flags.plan !== 'true') || (flags.prepare !== undefined && flags.prepare !== 'true'))
+      throw new Error('Usage: run-engine.mjs succeed --repo <dir> --ticket <key> --run-id <id> [--input <record.json> | --plan true | --prepare true]');
+    let input;
+    if (flags.input) try { input = JSON.parse(readFileSync(flags.input, 'utf8')); } catch (e) { throw new Error(`succeed input ${flags.input}: ${e.message}`); }
+    return succeed({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], ...(input !== undefined ? { input } : {}),
+      ...(flags.plan ? { mode: 'plan' } : flags.prepare ? { mode: 'prepare' } : {}) });
   }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));

@@ -97,10 +97,10 @@ test('gap A (D11): an integration node failing without writes gets the automatic
   assert.match(mark2.stderr, /no_progress/);
 });
 
-test('gap A: the integration node\'s runner of unknown quiescence is a judgment; once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {
+test('gap A: the integration node\'s attempt of unknown quiescence WITHOUT a valid result is a judgment (D10: a valid one leaves a leftover_process note); once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 4 });
   await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'mark', node: 'i' }]);
-  d.setBehaviour('i', { write: { 'src/i.txt': 'i2' } });
+  d.setBehaviour('i', { exit: 1 }); // D10: no valid result, so the strict quiescence_unknown path applies
   // The same engine with a liveness probe that cannot tell (Windows-like) for this one command.
   const pre = d.oracle.facts();
   const out = await drive(d.fx.ctx({ groupAlive: () => null, verifySubscription: () => true }));
@@ -255,13 +255,11 @@ test('P12 (PR #38 4505924540): a proof command that changes the tree every run n
 });
 
 test('P11 (PR #38 4505924571): a failed final-review repair is a judgment, never drive outcome done', { skip: WIN_SKIP }, async (t) => {
-  // Builders, unit checks and the proof run under the failure bound; only the drive whose one worker hangs gets 1 s.
+  // D10: no timer fails a worker any more; the repair worker crashes after writing (never retried automatically).
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 4, timeoutMs: WORKER_FAILURE_BOUND_MS });
   await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'finalFail' }]);
-  d.setBehaviour('ffix', { hang: true }); // the repair worker times out without writing: a timeout is never retried
-  d.fx.setRunTimeout(1000);
+  d.setBehaviour('ffix', { write: { 'src/ffix-partial.txt': 'x' }, killGroup: true });
   const [last] = await steps(d, [{ kind: 'drive' }]); // the oracle's P11 check fails a drive reporting done here
-  d.fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
   assert.equal(last.out.repairs[0].state, 'failed', last.stdout);
   assert.equal(last.status, 2, last.stdout);
   assert.equal(last.out.outcome, 'judgment');

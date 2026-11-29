@@ -8,6 +8,7 @@ import { posix, isAbsolute } from 'node:path';
 import { validateNodes, schedule, RISK_EVIDENCE, CONTROL_ID, HOST_POLICY } from './harness.mjs';
 import { exactExclusions } from './gate.mjs';
 import { BEGIN, END } from './run-state.mjs';
+import { successionEligible } from './engine-policy.mjs';
 export { BEGIN, END, runStateEvents } from './run-state.mjs';
 /** Digest in the skill's canonical `sha256:<hex>` form (the form real START events carry). */
 export const sha = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
@@ -17,8 +18,13 @@ export const normDigest = (d) => (typeof d === 'string' ? d.replace(/^sha256-/, 
 export const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 /** A judgment point for STATUS.judgments. */
 export const judgment = (code, node, reason) => ({ code, ...(node ? { node } : {}), reason });
-/** The timeout the carrier validates (1 s .. 1 h); the engine's timers use the same clamped value. */
-export const clampTimeout = (ms) => Math.min(3600000, Math.max(1000, ms));
+/**
+ * D10: the recorded duration ESTIMATE of an attempt (config.timeoutMs, or an early-check entry's own timeoutMs), never a
+ * limit: no timer, sweep or gate reads it to stop work. The 1 s .. 1 h normalization of the former timer clamp is kept only
+ * so that proof command digests and the recorded `deadline.limit_ms`/`timeout_ms` of existing runs stay byte-identical;
+ * null when no estimate is configured.
+ */
+export const estimateMs = (ms) => (Number.isInteger(ms) && ms > 0 ? Math.min(3600000, Math.max(1000, ms)) : null);
 export const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const strings = (v) => Array.isArray(v) && v.every(x => typeof x === 'string');
 /** Plan roots a worker may never own (carrier.mjs PLAN_ROOTS). */
@@ -44,6 +50,7 @@ const CONFIG_FIELDS = ['provider', 'modelMap', 'permissionMode', 'billing', 'wid
   'candidateExclusions', 'testCommands', 'base', 'riskLabels', 'acceptanceIds', 'unitRecheckCeiling', 'unitReview',
   'securityPolicy', 'catalogDigest', 'controlCoverage', 'auditRecord', 'testKinds', 'pinnedBase', 'repoIdentity', 'durableRun', 'earlyChecks', 'stagePolicy',
   'hostClaimRequired'];
+CONFIG_FIELDS.push('succession', 'redEnvironment'); // PR-4b (S3-min, P4): opt-in in-run succession and its declared RED environment
 
 /**
  * S-12 (ASTF-6): `config.pinnedBase` ({ remote: <remote name> }, opt-in, never defaulted, bound by the DAG digest) pins the
@@ -180,7 +187,7 @@ function validateSecurity(nodes, c, bad) {
  * S5 (P5a): `config.earlyChecks` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) enables the pre-review
  * `gate prove` (engine-prove.mjs): the repository's declared working-tree early checks and the bounded proof, both before REVIEW.
  * Only with it may a testCommands entry carry the per-entry fields below; a DAG without it is validated and run as before.
- *   timeoutMs  the entry's own deadline (1 s .. 1 h; default config.timeoutMs)
+ *   timeoutMs  the entry's own duration estimate (1 s .. 1 h; default config.timeoutMs): telemetry only, never a limit (D10)
  *   resource, role ('setup' | 'consumer' | 'teardown'), after [entry names]: the D8 setup/consumer/teardown contract.
  * The run order is the declaration order (bound by the DAG digest): the engine never reorders entries. `after` may name only an
  * EARLIER entry, and for each declared resource every consumer must declare (directly or through `after`) every setup of it, and
@@ -215,6 +222,38 @@ function validateHostClaimRequired(c, nodeCount, bad) {
   const w = driveWeight(c, nodeCount);
   if (w > HOST_POLICY.heavy_slots_healthy) bad(`width_exceeds_host_capacity: config.hostClaimRequired: the drive weight min(config.width ${c.width}, nodes ${nodeCount}) = ${w} exceeds the host maximum of ${HOST_POLICY.heavy_slots_healthy} heavy slots, so it could never be admitted; lower config.width`);
 }
+/**
+ * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) records
+ * in-run successor generations (engine-succession.mjs) instead of the archive/new-run route. It is allowed exactly where the
+ * policy table has a succession twin (engine-policy.mjs successionEligible, the ONE predicate): config.pinnedBase, the durable
+ * placement (never config.durableRun false), no config.repoIdentity. `config.redEnvironment` ({ setup: [{ cmd, args? }] },
+ * only with succession) declares how the base worktree is prepared before RED renews there (D-RED); an empty setup is an
+ * explicit "nothing to install". A node's `redBaseline` [{ path, harness }] (only with succession, on a RED-bearing node) names a
+ * designed baseline harness for a file the candidate adds.
+ */
+export const successionOn = (S) => S?.config?.succession !== undefined;
+const successionAllowed = (c) => successionEligible({ pinnedBase: c.pinnedBase !== undefined, durableRun: c.durableRun !== false, repoIdentity: c.repoIdentity !== undefined });
+function validateSuccession(nodes, c, bad) {
+  if (c.succession !== undefined) {
+    if (!(isObj(c.succession) && Object.keys(c.succession).join() === 'version' && c.succession.version === 1)) bad('config.succession must be exactly { version: 1 }');
+    if (!successionAllowed(c)) bad('config.succession needs config.pinnedBase, a durable run (not config.durableRun false) and no config.repoIdentity: a supervised run never reads the HEAD fallback');
+  }
+  if (c.redEnvironment !== undefined) {
+    if (c.succession === undefined) bad('config.redEnvironment needs config.succession');
+    const step = (x) => isObj(x) && Object.keys(x).every(k => ['cmd', 'args'].includes(k)) && typeof x.cmd === 'string' && x.cmd.length > 0
+      && (x.args === undefined || strings(x.args));
+    if (!(isObj(c.redEnvironment) && Object.keys(c.redEnvironment).join() === 'setup' && Array.isArray(c.redEnvironment.setup) && c.redEnvironment.setup.every(step)))
+      bad('config.redEnvironment must be exactly { setup: [{ cmd, args? }] } (an empty setup declares that the base worktree needs nothing installed)');
+  }
+  for (const n of nodes) {
+    if (n.redBaseline === undefined) continue;
+    if (c.succession === undefined) bad(`node ${n.id}: redBaseline needs config.succession`);
+    if (!Array.isArray(n.redBaseline) || !n.redBaseline.every(b => isObj(b) && Object.keys(b).sort().join() === 'harness,path' && normalRel(b.path) && normalRel(b.harness) && b.path !== b.harness)
+      || new Set(n.redBaseline.map(b => b.path)).size !== n.redBaseline.length)
+      bad(`node ${n.id}: redBaseline must be [{ path, harness }] of distinct normalized repository paths`);
+    if (!(n.redSpecs ?? []).length) bad(`node ${n.id}: redBaseline belongs to a RED-bearing node (redSpecs)`);
+  }
+}
 function validateEarlyChecks(c, bad) {
   if (c.earlyChecks === undefined) return;
   if (!(isObj(c.earlyChecks) && Object.keys(c.earlyChecks).join() === 'version' && c.earlyChecks.version === 1)) bad('config.earlyChecks must be exactly { version: 1 }');
@@ -222,7 +261,7 @@ function validateEarlyChecks(c, bad) {
   for (const [i, name] of names.entries()) {
     const e = cmds[name];
     if (e.timeoutMs !== undefined && !(Number.isInteger(e.timeoutMs) && e.timeoutMs >= 1000 && e.timeoutMs <= 3600000))
-      bad(`config.testCommands.${name}.timeoutMs must be an integer in [1000, 3600000] (the entry's own deadline)`);
+      bad(`config.testCommands.${name}.timeoutMs must be an integer in [1000, 3600000] (the entry's own duration estimate, never a limit)`);
     if ((e.role === undefined) !== (e.resource === undefined)) bad(`config.testCommands.${name}: resource and role are declared together`);
     if (e.role !== undefined && !ENTRY_ROLES.includes(e.role)) bad(`config.testCommands.${name}.role must be ${ENTRY_ROLES.join('|')}`);
     if (e.resource !== undefined && !(typeof e.resource === 'string' && SAFE_NAME.test(e.resource))) bad(`config.testCommands.${name}.resource must be a safe name`);
@@ -243,6 +282,7 @@ function validateEarlyChecks(c, bad) {
 }
 const NODE_FIELDS = ['id', 'deps', 'reads', 'writes', 'othersOwned', 'resources', 'risk', 'complexity', 'modelTier',
   'estimatedMemoryMb', 'promptFile', 'phase', 'role', 'evidence', 'redSpecs', 'unit', 'acceptance', 'checks'];
+NODE_FIELDS.push('redBaseline'); // PR-4b (P4): a designed baseline harness for a file the candidate adds, only with config.succession
 // REPAIR is never a DAG node: the engine dispatches repairs from review records only (it would fail 'dispatch refused').
 const NODE_PHASES = ['BUILD', 'PROVE', 'SHIP'];
 const PINNED_PLAN = /^\.specs\/plans\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
@@ -263,7 +303,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
   if (typeof c.provider !== 'string') bad('config.provider required');
   if (!['subscription', 'api', undefined].includes(c.billing)) bad('config.billing must be subscription or api');
   if (!Number.isInteger(c.width ?? 1) || (c.width ?? 1) < 1 || (c.width ?? 1) > 32) bad('config.width must be 1..32');
-  if (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1) bad('config.timeoutMs must be a positive integer');
+  // D10: config.timeoutMs is an optional duration estimate (telemetry), never a limit; a present value is a positive integer.
+  if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1)) bad('config.timeoutMs must be a positive integer');
   const ex = c.candidateExclusions;
   const pinned = ticket ? [`.specs/plans/${ticket}.md`, 'session-log.md'] : null;
   if (ex !== undefined && !(strings(ex) && (ticket ? exactExclusions(ex, ticket)
@@ -287,7 +328,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   }
   if (c.testKinds !== undefined && !(isObj(c.testKinds) && Object.keys(c.testKinds).join() === 'policy' && c.testKinds.policy === 1)) bad('config.testKinds must be exactly { policy: 1 }');
   // S1 (P1): every new run is a durable run (lib/run-placement.mjs: state, log, usage, attempts and lock in the git common
-  // dir; a persisted deadline per launched attempt). `false` is the documented escape hatch to the legacy per-worktree
+  // dir; a persisted duration record per launched attempt, D10: telemetry only). `false` is the documented escape hatch to the legacy per-worktree
   // placement; `{ version: 1 }` states the default explicitly. An engine without S1 refuses the field (unknown config).
   if (c.durableRun !== undefined && c.durableRun !== false && !(isObj(c.durableRun) && Object.keys(c.durableRun).join() === 'version' && c.durableRun.version === 1))
     bad('config.durableRun must be false (the legacy per-worktree placement) or exactly { version: 1 }');
@@ -329,6 +370,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   validateUnits(nodes, c, bad);
   validateSecurity(nodes, c, bad);
   validateHostClaimRequired(c, nodes.length, bad);
+  validateSuccession(nodes, c, bad);
   if (c.auditRecord !== undefined && typeof c.auditRecord !== 'boolean') bad('config.auditRecord must be a boolean');
   if (c.pinnedBase !== undefined && !(isObj(c.pinnedBase) && Object.keys(c.pinnedBase).join() === 'remote' && typeof c.pinnedBase.remote === 'string'
     && SAFE_REMOTE.test(c.pinnedBase.remote))) bad('config.pinnedBase must be exactly { remote: <remote name> }');

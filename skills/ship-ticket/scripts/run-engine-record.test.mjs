@@ -658,9 +658,9 @@ test('[R4] unit-review GATE lines carry the unit; a binding-drift refusal adds n
   assert.equal(readFileSync(log, 'utf8'), logBefore, 'no engine log row either');
 });
 
-test('[R4] terminal attempts (exited, timed_out, crashed, abandoned) get ended_at from ctx.now; a live (unknown) attempt never does', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
-  // Only the hanging worker gets the short budget (it never exits, so it can only time out); the others get the failure bound.
-  const kinds = [['exited', { write: { 'src/a.txt': 'a1' } }, WORKER_FAILURE_BOUND_MS], ['timed_out', { hang: true }, 1000],
+test('[R4] terminal attempts (exited, crashed, abandoned) get ended_at from ctx.now; a live (unknown) attempt never does', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
+  // D10: no attempt ends `timed_out` any more (no timer); an old state's `timed_out` attempt keeps its recorded status.
+  const kinds = [['exited', { write: { 'src/a.txt': 'a1' } }, WORKER_FAILURE_BOUND_MS],
     ['crashed', { write: { 'src/a.txt': 'partial' }, killGroup: true }, WORKER_FAILURE_BOUND_MS]];
   for (const mode of [true, 'absent']) {
     for (const [want, behaviour, timeoutMs] of kinds) {
@@ -683,7 +683,8 @@ test('[R4] terminal attempts (exited, timed_out, crashed, abandoned) get ended_a
   }
 
   // A group whose quiescence is unknowable stays `unknown` (live): never stamped. Once proven gone it is abandoned and stamped.
-  const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true } });
+  // D10: only an attempt WITHOUT a valid result stays `unknown` (a valid one leaves with a leftover_process note).
+  const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true }, behaviour: { a: { exit: 1 } } });
   const c = clock(), cap = capture();
   await init(fx.ctx({ now: c.now, fs: cap.fs }));
   await drive(fx.ctx({ now: c.now, fs: cap.fs, groupAlive: () => null }));

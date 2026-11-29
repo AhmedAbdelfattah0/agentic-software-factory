@@ -44,6 +44,11 @@ export { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawn
 
 const PROVIDERS = new Set(['claude', 'codex', 'gemini', 'antigravity']);
 const VERIFIED = new Set(['claude', 'codex']);
+/**
+ * PR-5b: the adapter lookup by provider id for a routed agent task with an explicit model (a supervisor review route): only a
+ * VERIFIED adapter takes a model (resolveRoute), so only those ids are supported. Callers name no provider themselves.
+ */
+export const supportsAgentProvider = (provider) => VERIFIED.has(provider);
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$/;
 const SAFE_ARG = /^[A-Za-z0-9_.,:=@%+\/\[\]-]{1,256}$/;
@@ -262,7 +267,7 @@ export function prepareAgentTask(config) {
   if (typeof config.nodeId !== 'string' || !SAFE_ID.test(config.nodeId)) fail('safe nodeId required');
   if (typeof config.workdir !== 'string' || !isAbsolute(config.workdir) || !existsSync(config.workdir) || !statSync(config.workdir).isDirectory())
     fail('absolute existing workdir required');
-  if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 1000 || config.timeoutMs > 3600000) fail('timeoutMs must be 1000..3600000');
+  if (!validEstimate(config.timeoutMs)) fail('timeoutMs, when given, is a duration estimate: a positive integer (never a limit)');
   const billing = config.billing ?? 'subscription';
   if (!['subscription', 'api'].includes(billing)) fail('billing must be subscription or api');
   if (billing === 'api' && config.allowApiBilling !== true) fail('api billing requires allowApiBilling: true');
@@ -273,7 +278,7 @@ export function prepareAgentTask(config) {
   const { tier, model, modelResolution, verified } = resolveRoute(phase, config);
   const { executable, args } = adapterArgs(config, model, billing, { permissionMode: 'dontAsk', sandbox: 'read-only', readOnlyTools: true });
   return { provider: config.provider, phase, node_id: config.nodeId, executable, args, workdir: realpathSync(resolve(config.workdir)),
-    timeoutMs: config.timeoutMs, billing, model_tier: tier, model: model ?? 'provider-default', model_resolution: modelResolution,
+    timeoutMs: config.timeoutMs ?? null, billing, model_tier: tier, model: model ?? 'provider-default', model_resolution: modelResolution,
     model_applied: model !== null, adapter: verified ? 'verified' : 'trusted-template', promptFile: resolve(config.promptFile) };
 }
 
@@ -314,8 +319,7 @@ export function prepareDispatch(config) {
   // Neither this worker nor a declared concurrent worker may own the plan roots (no forged START, no exempted change).
   if ([...writes, ...othersOwned].some(p => { const l = p.toLowerCase(); return PLAN_ROOTS.some(r => l === r || l.startsWith(r + '/')); }))
     fail('workers may not own the plan artifact roots (.specs/.spec)');
-  if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 1000 || config.timeoutMs > 3600000)
-    fail('timeoutMs must be 1000..3600000');
+  if (!validEstimate(config.timeoutMs)) fail('timeoutMs, when given, is a duration estimate: a positive integer (never a limit)');
   const billing = config.billing ?? 'subscription';
   if (!['subscription', 'api'].includes(billing)) fail('billing must be subscription or api');
   if (billing === 'api' && config.allowApiBilling !== true) fail('api billing requires allowApiBilling: true');
@@ -328,7 +332,7 @@ export function prepareDispatch(config) {
   return {
     provider: config.provider, phase: config.phase, node_id: config.nodeId, executable, args, workdir, repoRoot,
     attempt_id: config.attemptId ?? 'att-' + randomUUID(), role: config.role ?? DEFAULT_ROLE[config.phase],
-    timeoutMs: config.timeoutMs, billing, model_tier: tier, model: model ?? 'provider-default',
+    timeoutMs: config.timeoutMs ?? null, billing, model_tier: tier, model: model ?? 'provider-default',
     model_resolution: modelResolution, model_applied: model !== null,
     adapter: verified ? 'verified' : 'trusted-template', unverified_auth_acknowledged: !verified && billing === 'subscription',
     ownership: { writes, othersOwned }, promptFile: resolve(config.promptFile),
@@ -338,6 +342,8 @@ export function prepareDispatch(config) {
 }
 
 const delay = (ms) => new Promise(r => setTimeout(r, ms));
+/** D10: `timeoutMs` is an optional duration estimate (telemetry only): absent, or a positive integer. Nothing enforces it. */
+const validEstimate = (ms) => ms === undefined || (Number.isInteger(ms) && ms > 0);
 
 function groupAlive(pid) {
   try { process.kill(-pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
@@ -468,8 +474,8 @@ export async function dispatch(config, deps = {}) {
     cwd: plan.workdir, env, shell: false, windowsHide: true,
     detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
   });
-  let stdout = '', stdoutBytes = 0, stderrBytes = 0, truncated = false, timedOut = false, cancelled = false;
-  let timer = null;
+  let stdout = '', stdoutBytes = 0, stderrBytes = 0, truncated = false, cancelled = false;
+  const timedOut = false; // D10: no timer; the worker runs until it ends by itself, however far past its estimate
   const onCancel = () => { if (!cancelled) { cancelled = true; terminateTree(child); } };
   const signals = deps.handleSignals === false ? [] : ['SIGINT', 'SIGTERM'];
   let code = null, signal = null, spawnError = null, treeTerminated = null, hookError = null;
@@ -486,7 +492,6 @@ export async function dispatch(config, deps = {}) {
     });
     child.stderr.on('data', chunk => { stderrBytes += chunk.length; });
     child.stdin.on('error', () => { /* child may exit before reading */ });
-    timer = setTimeout(() => { timedOut = true; terminateTree(child); }, plan.timeoutMs);
     deps.signal?.addEventListener('abort', onCancel, { once: true });
     if (deps.signal?.aborted) onCancel();
     for (const s of signals) process.on(s, onCancel);
@@ -495,13 +500,12 @@ export async function dispatch(config, deps = {}) {
       try { await deps.onSpawn({ attempt_id: plan.attempt_id, pid: child.pid, pgid: process.platform === 'win32' ? null : child.pid }); }
       catch (e) { hookError = e; }
     }
-    if (hookError || cancelled || timedOut) child.stdin.end(); // no release byte: the worker never starts
+    if (hookError || cancelled) child.stdin.end(); // no release byte: the worker never starts
     else child.stdin.end(Buffer.concat([RELEASE_BYTE, prompt]));
     [code, signal, spawnError] = await exited;
     // The leader is gone; descendants may still hold the pipes or keep running.
     await Promise.race([closed, delay(2000)]);
   } finally {
-    clearTimeout(timer);
     treeTerminated = await terminateTree(child); // reap background descendants on every path, awaited
     child.stdout?.destroy();
     child.stderr?.destroy();
@@ -543,8 +547,11 @@ export async function dispatch(config, deps = {}) {
   const orchestratorPaths = orchestratorPathsChanged(before, afterState, exemptTicket);
   // Net change observed by the carrier itself (not the worker's word), minus concurrent siblings' paths.
   const netChanged = before && afterState ? changedPaths(before, afterState).filter(p => !under(p, plan.ownership.othersOwned)).sort() : null;
-  const succeeded = !spawnError && !timedOut && !cancelled && code === 0 && !message.is_error
-    && (violations === null || violations.length === 0) && treeTerminated !== false;
+  // D10: perfect process cleanup is not a success requirement: a completed valid result whose descendants survived the
+  // reap is still a success, recorded with `leftover_process: true` (telemetry, not a failure or a warning).
+  // An unavailable ownership check (git could not snapshot) is NOT success: only the process-tree conjunct was relaxed.
+  const succeeded = !spawnError && !cancelled && code === 0 && !message.is_error
+    && violations !== null && violations.length === 0;
   return {
     schema: 'ship-ticket-harness-dispatch-v2', provider: plan.provider, phase: plan.phase, node_id: plan.node_id,
     attempt_id: plan.attempt_id, role: plan.role,
@@ -554,6 +561,7 @@ export async function dispatch(config, deps = {}) {
     started_at: new Date(started).toISOString(), ended_at: new Date(ended).toISOString(), duration_ms: ended - started,
     exit_code: code, signal: signal ?? null, spawn_error: spawnError?.code ?? null, timed_out: timedOut, cancelled,
     succeeded, provider_reported_error: message.is_error, process_tree_terminated: treeTerminated,
+    leftover_process: treeTerminated === false, estimated_ms: plan.timeoutMs,
     stdout_bytes: stdoutBytes, stderr_bytes: stderrBytes, output_truncated: truncated,
     usage, result_written: resultWritten, telemetry_degraded: telemetryDegraded,
     report_status: report.status, report_failure: report.status === 'structured' ? null : report.failure,

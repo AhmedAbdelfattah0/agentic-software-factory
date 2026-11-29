@@ -77,7 +77,7 @@ test('R2 a re-run setup re-runs every consumer of its resource, so both consumer
   const R = holder.root, log = join(R, 'proof.log'), dbf = join(R, 'db.txt'), seen = join(R, 'seen.log'), release = join(R, 'release');
   const step = (name, body) => ({ cmd: NODE, args: ['-e', `const fs=require('fs');fs.appendFileSync(${J(log)}, ${J(name + '\n')});${body}`] });
   const consumer = (name, hang) => step(name, `const tok=fs.readFileSync(${J(dbf)},'utf8');fs.appendFileSync(${J(seen)}, ${J(name)}+':'+tok+'\\n');`
-    + (hang ? `fs.existsSync(${J(release)}) || setInterval(() => {}, 1000)` : ''));
+    + (hang ? `process.exit(fs.existsSync(${J(release)}) ? 0 : 1)` : '')); // D10: fails until released (no timer exists)
   const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: {
     seed: { ...step('seed', `fs.writeFileSync(${J(dbf)}, String(Math.random()))`), resource: 'db', role: 'setup' },
     c1: { ...consumer('c1', false), resource: 'db', role: 'consumer', after: ['seed'] },
@@ -85,7 +85,7 @@ test('R2 a re-run setup re-runs every consumer of its resource, so both consumer
     lint: step('lint', '') } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  refused(fx.gate('prove', {}), 'proof_entry_timeout');
+  refused(fx.gate('prove', {}), 'proof_failed');
   writeFileSync(release, '');
   ok(fx.gate('prove', {}));
   assert.deepEqual(readFileSync(log, 'utf8').split('\n').filter(Boolean), ['seed', 'c1', 'c2', 'lint', 'seed', 'c1', 'c2'], 'the setup re-ran with BOTH consumers; lint was reused');
@@ -142,7 +142,7 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks
 
-test('F4 an early check whose runner ends in quiescence_unknown leaves no scanner output on disk, unbinds the earlier passing records and blocks', { skip: WIN_SKIP }, async (t) => {
+test('F4 an early check whose runner FAILS (exit 1, review round 1: strict under D10) and whose group is never proven gone ends in quiescence_unknown, leaves no scanner output on disk, unbinds the earlier passing records and blocks', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } }, behaviour: { a: { write: { 'src/a.txt': 'clean\n' } } } });
   declare(fx, [{ name: 'secrets', kind: 'secrets', cmd: [NODE, 'tools/scan.mjs', '{files}'], files: true, timeout_ms: 30000 }], { 'tools/scan.mjs': ECHO_SCANNER });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
@@ -178,30 +178,20 @@ function unkillable() {
   return child;
 }
 
-test('K5 a timed-out runner whose kill fails is reported a survivor in bounded time; the attempt stays unknown and blocks later work', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: { hang: { cmd: NODE, args: ['-e', ''], timeoutMs: 1000 } } } });
-  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  const started = Date.now();
-  const r = await inProc(fx, 'prove', {}, { spawn: () => unkillable(), groupAlive: () => true, killGraceMs: 200 });
-  const took = Date.now() - started;
-  assert.equal(r.code, 'quiescence_unknown', J(r));
-  assert.ok(took < 30000, `returned in bounded time (${took} ms), the lock released`);
-  const S = fx.readState();
-  const a = S.attempts.find(x => x.node === 'hang');
-  assert.equal(a.status, 'unknown', 'the live attempt record is preserved as unknown');
-  assert.ok(S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === 'hang'));
-  refused(fx.gate('prove', {}), 'prove_unquiet');
-});
+// D10 (owner, 2026-11-28): the runner deadline kill and its survivor grace no longer exist (no runner is ended by elapsed
+// time), so the former K5/K6 survivor-after-deadline tests have no behaviour left to test; duration-telemetry.test.mjs
+// proves a runner far past its estimate is never killed.
 
 // ------------------------------------------------------------------ T6 T0 timeout domain
 
-test('T6 a T0 timeout_ms below 1 s is kept as declared (300 ms), not lengthened to 1 s', { skip: WIN_SKIP }, async (t) => {
+test('T6 (D10) a T0 timeout_ms below 1 s is kept as declared (300 ms) as the recorded estimate; a check 4x past it is never killed', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
-  declare(fx, [{ name: 'slow', kind: 'other', cmd: [NODE, '-e', 'setInterval(() => {}, 1000)'], timeout_ms: 300 }]);
+  declare(fx, [{ name: 'slow', kind: 'other', cmd: [NODE, '-e', 'setTimeout(() => {}, 1200)'], timeout_ms: 300 }]);
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  refused(fx.gate('prove', {}), 'early_check_failed');
+  const p = fx.gate('prove', {});
+  assert.notEqual(p.out.code, 'early_check_failed', p.stdout);
   const c = fx.readState().early_checks.checks[0];
-  assert.deepEqual([c.timeout_ms, c.timed_out], [300, true]);
+  assert.deepEqual([c.timeout_ms, c.timed_out, c.result], [300, false, 'pass']);
 });
 
 // ------------------------------------------------------------------ M1 drift during prove

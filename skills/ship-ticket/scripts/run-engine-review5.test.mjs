@@ -135,7 +135,8 @@ test('B1 a worker-inserted brace line that is not JSON is an ownership violation
 async function unknownWorker(t) {
   const fx = fixture(t, { commit: true });
   const pidFile = join(fx.root, 'sleeper.pid');
-  fx.behave({ a: { write: { 'src/a.txt': 'a1' }, sleeper: pidFile } });
+  // D10: without a valid result (exit 1), so the unprovable group stays `unknown` (a valid one leaves a leftover_process note)
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' }, sleeper: pidFile, exit: 1 } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   await drive(fx.ctx({ groupAlive: () => null }));
   const old = fx.readState().attempts.find(a => a.node === 'a');

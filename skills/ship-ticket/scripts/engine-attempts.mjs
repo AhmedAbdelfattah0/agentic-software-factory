@@ -2,32 +2,34 @@
  * Attempts of the durable run engine (run-engine.mjs): the launch handshake through the carrier's
  * launcher, whole-group quiescence before an attempt is recorded, reconciliation of attempts left
  * by a crashed engine or gate (workers, RED runners and proof runners alike), the RED dispatch
- * barrier, budget admission, durable resource locks, builder identities and finding-bound REPAIR
+ * barrier, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { schedule, admit } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, LIVE, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, clampTimeout } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
+import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
+/** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
+const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const itemOf = (S, a) => (a.kind === 'repair' ? S.repairs.find(r => r.id === a.node) : S.nodes[a.node]);
 const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.code === code && j.node === node)) S.judgments.push(judgment(code, node, reason)); };
 const transientOnce = (list, code, node, reason) => { if (!list.some(j => j.code === code && j.node === node)) list.push(judgment(code, node, reason)); };
 
-// ---- usage and budgets ------------------------------------------------------------------------
+// ---- usage telemetry ---------------------------------------------------------------------------
 
 /** Whether `r` passes usage.mjs record validation (provider, run_id, counters, source fields). */
 function validUsage(r) {
@@ -37,8 +39,8 @@ function validUsage(r) {
 /**
  * Engine usage plus the imported file (`<ticket>.usage.jsonl`: usage.mjs import-session/import-codex
  * --out), deduplicated by source_execution_id (the engine's aggregate wins). An import line that is
- * malformed or not a valid usage record counts as unknown usage, so the budget is flagged
- * unenforceable rather than silently under-counted or crashing the command.
+ * malformed or not a valid usage record counts as unknown usage (telemetry `usage_unknown`) rather than
+ * silently under-counted or crashing the command.
  */
 export function usageRecords(E) {
   const { S, P } = E;
@@ -53,29 +55,47 @@ export function usageRecords(E) {
   return addUsageRecords(S.usage, imported).records;
 }
 
-/** Budget verdict for `phase` (or the ticket only); null when the DAG sets no budget. */
+/**
+ * Passive token telemetry (estimate, actual, delta) for `phase` (or the ticket only); null when the DAG sets no estimate.
+ * D9: read by `status` for reporting only; no dispatch, admission, retry or recovery decision reads it.
+ */
 export function budgetVerdict(E, phase) {
   const budget = E.S.config.budget;
   if (!budget) return null;
-  return evaluateBudget(usageRecords(E), budget, phase ? { phase } : {});
-}
-
-/** Budget admission immediately before a node or repair dispatch, with its phase. */
-function budgetOk(E, transient, phase) {
-  const v = budgetVerdict(E, phase);
-  if (!v || v.dispatch_allowed) return true;
-  const which = v.phase?.state === 'stop_dispatch' ? `${phase} phase budget reached (${v.phase.used}/${v.phase.limit})` : `ticket budget reached (${v.ticket.used}/${v.ticket.limit})`;
-  transientOnce(transient, 'budget_stop', null, which);
-  return false;
+  // Fail-soft (D9): an estimate the engine cannot read is no estimate, and an unreadable usage file is unknown usage;
+  // telemetry never fails a command.
+  const estimate = (v) => (Number.isSafeInteger(v) && v > 0 ? v : undefined);
+  const est = typeof budget === 'object' ? { ticket_tokens: estimate(budget.ticket_tokens), phase_tokens: estimate(budget.phase_tokens) } : {};
+  let records;
+  try { records = usageRecords(E); } catch {
+    records = [...E.S.usage, { provider: E.S.config.provider, run_id: E.S.run_id, source: 'import-unreadable', source_execution_id: 'unreadable:usage' }];
+  }
+  try { return evaluateBudget(records, est, phase ? { phase } : {}); } catch {
+    return { schema: 'ship-ticket-budget-v2', metric: 'processed_tokens', used: null, ticket: { estimate: est.ticket_tokens ?? null, used: null, delta: null },
+      phase: null, usage_unknown: true, in_flight_tokens: null, phase_unknown: { records: 0, tokens: 0 } };
+  }
 }
 
 // ---- RED barrier ------------------------------------------------------------------------------
 
 /** What changed since RED evidence `ev` was accepted ({ changed, moved }), or null when it still binds. */
-export function redChanges(E, ev) {
+export function redChanges(E, ev, readers) {
   const { S, ctx } = E;
   E.baseCommit ??= baseCommit(ctx.repoRoot, S);
-  const changed = Object.entries(ev.spec_digests ?? {}).filter(([f, digest]) => io.repoFileDigest(ctx.repoRoot, f) !== digest).map(([f]) => f);
+  // PR-4b: a succession RED binds its inputs in candidate-id's representation (base_tree.overlay), never by raw work-tree bytes
+  // (a CRLF checkout of an LF blob is unchanged); frozen evidence has no base_tree and keeps the raw spec-digest compare
+  const recorded = new Set((ev.base_tree?.overlay ?? []).map(x => x.from));
+  const changed = Object.entries(ev.spec_digests ?? {}).filter(([f]) => !ev.base_tree || !recorded.has(canonPath(f) ?? f))
+    .filter(([f, digest]) => io.repoFileDigest(ctx.repoRoot, f) !== digest).map(([f]) => f);
+  // PR-4b: on a succession run the overlaid test inputs RED executed in the base tree (base_tree.overlay: helpers, designed
+  // baseline harnesses) bind it too; frozen evidence carries no base_tree, so every other run reads spec digests only, as before
+  // read through the ONE reader that recorded them (engine-succession.mjs candidateReader): an absence holds only while Git
+  // lists nothing at the path; a symlink there, or anything outside the Git-defined candidate, differs from the record
+  if (ev.base_tree?.overlay?.length) {
+    const key = ev.base_tree.commit, R = readers?.get(key) ?? candidateReader(ctx.repoRoot, key, S.pinned_exclusions ?? []);
+    readers?.set(key, R); // `readers` (optional): one candidate listing shared by one freshness pass
+    for (const x of ev.base_tree.overlay) if (!changed.includes(x.from) && R.digestOf(x.from) !== x.digest) changed.push(x.from);
+  }
   const moved = ev.base_commit !== undefined && ev.base_commit !== E.baseCommit;
   return changed.length || moved ? { changed, moved } : null;
 }
@@ -196,6 +216,7 @@ function completeRepair(E, repair, a, paths) {
   note(S, 'REPAIR_RECORDED', { review_execution: repair.review_execution, new_candidate: c.candidate_id });
   S.freeze = { candidate: c.candidate_id, seq: S.seq, ...(S.freeze?.base ? { base: S.freeze.base } : {}) }; // S-28a: the base of record is kept
   S.frozen_candidate = c.candidate_id;
+  recordRepaired(E, c.candidate_id, c.paths ?? []); // PR-4b: a succession run records the repaired candidate's manifest (no-op otherwise)
 }
 
 const unquiet = (S, a, item) => {
@@ -203,41 +224,105 @@ const unquiet = (S, a, item) => {
   pushJudgment(S, 'quiescence_unknown', a.node, `cannot prove process group ${a.pgid ?? a.pid} has exited; nothing recorded`);
 };
 
+/** Upper bound on a launcher envelope (a few hundred bytes in practice): a larger or non-regular file is not one. */
+const ENVELOPE_CAP = 64 * 1024;
+/**
+ * Filesystem timestamp granularity tolerated by the freshness check (FAT 2 s, HFS+ 1 s; APFS and ext4 are finer). Safe:
+ * the attempt id binding already excludes another attempt's envelope; freshness only adds a replay bound. A wall-clock step
+ * backwards larger than this still fails closed (NO RESULT, the strict path): a known limit.
+ */
+const MTIME_SLACK_MS = 2000;
+
+/**
+ * D10 (RCA-D10-ROUND2): THE one way `settle` obtains a worker's result from disk. Returns `{ raw, env }`: `raw` whether any
+ * file sits at the attempt's envelope path, `env` the validated result or null (NO RESULT). Valid means: a regular file of at
+ * most ENVELOPE_CAP bytes (lstat: never a symlink) holding the launcher's envelope for THIS attempt (`schema`, `attempt_id`
+ * equal to the attempt's, `stdout_file` bound to the attempt's `out_file`), not older than the attempt's launch record
+ * (`ended_at` and the file's mtime at or after `started_at`), AND the launcher itself is done: this engine process awaited
+ * its exit (`owned`), the boot ended, or its leader pid is gone or proven reused (another start time). While the launcher
+ * leader is alive, an on-disk envelope is not a completion signal.
+ */
+export function workerResult(a, { owned = false, bootEnded = false } = {}) {
+  let st;
+  try { st = lstatSync(a.envelope_file); } catch { return { raw: false, env: null }; }
+  const none = { raw: true, env: null };
+  if (!st.isFile() || st.size > ENVELOPE_CAP) return none;
+  let env;
+  try { env = JSON.parse(readFileSync(a.envelope_file, 'utf8')); } catch { return none; }
+  if (!env || typeof env !== 'object' || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return none;
+  const since = Date.parse(a.started_at ?? ''), ended = Date.parse(env.ended_at ?? '');
+  if (!Number.isFinite(since) || !Number.isFinite(ended) || ended + MTIME_SLACK_MS < since || st.mtimeMs + MTIME_SLACK_MS < since) return none;
+  if (!owned && !bootEnded && a.pid) {
+    const now = processInfo(a.pid);
+    if (now.alive && !differentStart(now, a.leader_start ?? null)) return none; // the launcher is still running
+  }
+  return { raw: true, env };
+}
+
+/**
+ * D10 (RCA-D10-ROUND2, round 3): the supervisor's and the publish ops' launch op `o` (supervisor-journal.mjs) read through
+ * the SAME owner: its attempt id, its envelope and `.out` paths, its launcher pid and start time, and its receipt (written
+ * just before the spawn) as the start of the attempt. No receipt: no result. An op's attempt id (`<op>.a<n>`) does not
+ * change across its re-acts, so it does not exclude a previous run of the same op: what does is act() deleting the
+ * envelope, `.out` and receipt before it writes the new receipt, and an op being re-acted only after its earlier leader
+ * is proven gone. (A same-user process restoring an old envelope after that cleanup could be accepted within the 2 s
+ * timestamp tolerance: a documented limit.)
+ */
+export function opResult(o) {
+  let started = null;
+  try { started = new Date(statSync(o.files.receipt).mtimeMs).toISOString(); } catch { /* no receipt: NO RESULT below */ }
+  return workerResult({ attempt_id: o.attempt_id, envelope_file: o.files.envelope, out_file: o.files.out, started_at: started,
+    pid: o.pid, leader_start: o.leader_start ?? null });
+}
+
+/**
+ * D10: whether the VALIDATED worker result `env` (workerResult) is a successful completion: record()'s success predicate
+ * (exit 0, no spawn error, a provider result) AND its ownership check (a snapshot is available and every change is inside
+ * its write set or a verified RUN-STATE append). Read-only (no event).
+ */
+export function completedValid(E, a, env) {
+  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  const now = io.snapshot(E.ctx.repoRoot);
+  if (!now || !a.pre_snapshot) return false;
+  const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
+  return changed.every(p => under(p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+}
+
 /**
  * Settle an attempt with no in-process owner, or one whose launcher just exited. Envelope present
  * or group gone: retire() kills and awaits any surviving group member first (whole-group
  * quiescence); only then is it recorded. A live group without an envelope -> 'live' (never a
- * duplicate writer); unknown quiescence -> judgment, locks kept; quiescent with no relevant writes
- * (or never released) -> re-queued.
+ * duplicate writer, however long it runs: elapsed time never settles an attempt, D10); unknown
+ * quiescence -> judgment, locks kept, EXCEPT a completed valid result (D10: retireOrLeave records
+ * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
+ * writes (or never released) -> re-queued.
  */
-export async function settle(E, a, { timedOut = false, wait = 0, owned = false, deadlineWins = false, bootEnded = false } = {}) {
+export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
   const { S } = E;
   const item = itemOf(S, a);
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
-  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the deadline sweep).
+  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the sweep).
   const how = { owned, bootEnded };
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
-  let env = io.readJson(a.envelope_file);
-  if (!env && a.status === 'intent') { // never released: no pid was recorded
+  // D10 (RCA-D10-ROUND2): every consumer below takes the worker's result ONLY from workerResult().
+  let { raw, env } = workerResult(a, how);
+  if (!raw && a.status === 'intent') { // never released: no pid was recorded
     if (await retire(S, a, E.alive, 'abandoned', how)) item.state = 'pending'; else unquiet(S, a, item);
     return;
   }
   if (!env) {
     let alive = E.alive(a.pgid);
-    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = io.readJson(a.envelope_file); }
-    env ??= io.readJson(a.envelope_file);
-    if (!env && alive === true && !timedOut) return 'live';
+    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
+    if (!env) ({ raw, env } = workerResult(a, how));
+    if (!env && alive === true) return 'live'; // a live group, or a launcher still running beside an on-disk envelope: never signalled
+    if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
-  if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
-  // S1 (Codex 4): a deadline the sweep proved expired while the group was alive wins over an envelope written after it:
-  // the envelope is kept as evidence (late_envelope), never recorded as the attempt's result.
-  if (env && deadlineWins) { a.late_envelope = { file: a.envelope_file, exit_code: env.exit_code ?? null }; env = null; }
+  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
-  // Released and ran, but left no envelope (timeout, crash): its usage is unknown, never zero, so the
-  // budget is flagged unenforceable instead of admitting a redispatch against an under-count.
+  // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
+  // (passive telemetry: it gates nothing).
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
     source: 'engine', source_execution_id: a.attempt_id });
-  if (timedOut) { a.status = 'timed_out'; item.state = 'failed'; item.reason = 'timeout (never retried automatically)'; return; }
   const changed = changes(E, a);
   if (changed === null) {
     a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
@@ -275,7 +360,8 @@ export function clearSpent(S) {
   const spent = (j) => {
     if (COUNT_LIMIT_CODES.has(j.code)) return true;
     const mine = S.attempts.filter(a => a.node === j.node);
-    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && a.quiesced === true);
+    // D10: an attempt that left with a leftover_process note (completed, valid) is not a live hazard either
+    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined));
   };
   const cleared = S.judgments.filter(spent).map(j => ({ code: j.code, node: j.node }));
   S.judgments = S.judgments.filter(j => !spent(j));
@@ -306,12 +392,12 @@ export async function reconcile(E, wait) {
 async function runAttempt(E, job) {
   const { ctx, S, P } = E;
   const { item } = job, cfg = S.config, platform = ctx.platform ?? process.platform;
-  const timeoutMs = clampTimeout(cfg.timeoutMs);
+  const estimate = estimateMs(cfg.timeoutMs); // D10: the recorded duration estimate, never a limit
   item.state = 'running';
   let plan;
   try {
     plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-      ownership: { writes: job.writes, othersOwned: job.othersOwned }, timeoutMs, billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+      ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
       promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
       complexity: job.complexity ?? item.complexity ?? 'medium', modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
   } catch (e) { item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; }
@@ -346,20 +432,14 @@ async function runAttempt(E, job) {
     await io.boundary(ctx.hooks, 'after-spawn', { attempt_id: id });
     if (!child.pid) { await exited; await settleSpawnFailure(E, a, item); return true; }
     a.pid = child.pid; a.pgid = platform === 'win32' ? null : child.pid; a.leader_start = leaderStart(a.pgid); a.status = 'launched';
-    armAttempt(S, a, timeoutMs, ctx.deadlineClock); // S1: persisted with the pid, before the release byte
+    armAttempt(S, a, estimate, ctx.deadlineClock); // S1: persisted with the pid, before the release byte (D10: telemetry record)
     await E.commit();
     await io.boundary(ctx.hooks, 'after-pid', { attempt_id: id, pid: a.pid, pgid: a.pgid });
     await new Promise(r => child.stdin.end(io.RELEASE, r));
     await io.boundary(ctx.hooks, 'after-release', { attempt_id: id });
-    let timedOut = false, killing = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killing = platform === 'win32' ? spawnSync('taskkill', ['/pid', String(a.pid), '/T', '/F'], { stdio: 'ignore', timeout: 30000 }) : io.killGroup(a.pgid, E.alive);
-    }, timeoutMs);
+    // D10: no timer. The attempt runs until it ends by itself, however far past its estimate; elapsed time never kills it.
     await exited;
-    clearTimeout(timer);
-    await killing;
-    await settle(E, a, { timedOut, wait: 2000, owned: true });
+    await settle(E, a, { wait: 2000, owned: true });
     await E.commit();
     return true;
   } finally { E.live.delete(id); }
@@ -392,7 +472,7 @@ function fits(E, n, running) {
 
 /**
  * Continuous dispatch of ready nodes (deps done, a dependency of another unit verified, valid RED
- * for RED-bearing deps, budget admitted) until nothing more can start. While `hold()` (unit checks
+ * for RED-bearing deps) until nothing more can start. While `hold()` (unit checks
  * are ready) no new node starts; once nothing runs, `onIdle` (the unit checks) runs, and when it
  * reports progress dispatch continues, so checks are never starved by continuous dispatch. Every launched
  * attempt is awaited (allSettled) before this returns or rethrows, so the caller's lock is never
@@ -402,22 +482,21 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   const { S } = E;
   const limit = scope(S, E.ctx.until);
   const running = new Map();
-  let failure = null, stop = false;
+  let failure = null;
   try {
     for (;;) {
-      if (!failure && !stop && !S.judgments.length && !hold?.()) {
+      if (!failure && !S.judgments.length && !hold?.()) {
         const states = stateMemo(E);
         const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id)
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
-          if (!budgetOk(E, transient, n.phase)) { stop = true; break; }
           if (!fits(E, n, running.keys())) continue;
           running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: n.writes, othersOwned: n.othersOwned,
             allowed: n.writes, promptFile: n.promptFile, resources: n.resources })
             .catch(e => { failure ??= e; }).finally(() => running.delete(n.id)));
         }
       }
-      if (!running.size) { if (!failure && !stop && onIdle && await onIdle()) continue; break; }
+      if (!running.size) { if (!failure && onIdle && await onIdle()) continue; break; }
       await Promise.race(running.values());
     }
   } finally { await Promise.allSettled(running.values()); }
@@ -464,7 +543,7 @@ function startsFromFreeze(E, r, transient) {
   return false;
 }
 
-/** Authorized repairs, each through the RED barrier and budget admission; counters move only on a real dispatch. */
+/** Authorized repairs, each through the RED barrier; counters move only on a real dispatch. */
 export async function runRepairs(E, transient) {
   const { S } = E;
   let batchOpen = false;
@@ -475,7 +554,6 @@ export async function runRepairs(E, transient) {
     if (!repairRedReady(E, r, transient)) continue;
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
     if (r.kind === 'unit-review' && !unitRepairCurrent(E, r)) continue;
-    if (!budgetOk(E, transient, auth.phase)) break;
     const onLaunch = () => {
       if (r.kind === 'review' || r.kind === 'unit-review') {
         const rounds = repairRounds(S, r);

@@ -23,7 +23,7 @@ import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { retryEvent } from './engine-authority.mjs';
-import { unitStates, spendCeiling, dict, releaseHold, releaseSlot, ceilingHolds } from './engine-units.mjs';
+import { unitStates, spendCeiling, ceiling, dict, releaseHold, releaseSlot, ceilingHolds } from './engine-units.mjs';
 
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
@@ -200,6 +200,9 @@ function original(E, input, u, rv, v, bind, candidate) {
   const brief = input.repair_prompt_file;
   if (opens && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) return no('repair_prompt_missing', ['an accepted unit FAIL opens a repair: repair_prompt_file must be the absolute path of its brief']);
   const rereview = R.chain.some(r => r.kind === 'original');
+  // PR-4b: the one unit re-review a successor generation authorized (its evidence was rebound) is noted apart from the record
+  const gen = S.unit_checks[u].generation;
+  const byGeneration = rereview && gen?.rereview === true && rv.reviewed_evidence === gen.evidence; // the review of the evidence the generation invalidated
   // A repair records its whole cycle (repair recorded now; its re-check and confirmation held for it).
   // D11: the run-wide record is telemetry, so an accepted FAIL with findings always opens its ONE repair.
   const opensNow = opens;
@@ -210,7 +213,11 @@ function original(E, input, u, rv, v, bind, candidate) {
   for (const r of S.repairs) if (r.unit === u && r.state === 'pending') {
     r.state = 'cancelled'; r.reason = `superseded by unit review ${rx}`; releaseHold(S, r.review_execution, 'superseded');
   }
-  if (rereview) spendCeiling(S, u, 'unit_rereview', retry ? { cause: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by }
+  if (gen?.rereview) gen.rereview = false; // consumed by this unit's next original, whatever it is (a first review included)
+  if (byGeneration) {
+    note(S, 'UNIT_REVIEW_CYCLE', { unit: u, kind: 'unit_rereview', trigger: { cause: 'generation', generation: S.unit_checks[u].generation.g, predecessor: rv.review_execution },
+      used: S.unit_ceiling?.used ?? 0, limit: ceiling(S).limit });
+  } else if (rereview) spendCeiling(S, u, 'unit_rereview', retry ? { cause: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by }
     : { cause: 'stale', predecessor: rv.review_execution, from_evidence: rv.reviewed_evidence, to_evidence: bind.evidence_id,
       invalidations: (S.unit_checks[u].causes ?? []).filter(c => c.evidence === rv.reviewed_evidence).map(c => c.cause) });
   const ev = S.unit_checks[u].evidence;

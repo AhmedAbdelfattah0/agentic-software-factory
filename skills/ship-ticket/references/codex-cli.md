@@ -28,8 +28,9 @@ name, not via a sibling-relative path. Read its transport instructions; do not
 run its implementation workflow. It needs both the relay and the binary.
 
 Send the brief on stdin, with `--cd <repo>` (the repository itself or a linked
-worktree of it, never a snapshot copy), `--read-only --effort high` and an
-explicit per-call `--timeout` (initial 10 minutes, delta 5 minutes, configurable).
+worktree of it, never a snapshot copy), `--read-only --effort high`. Execution duration is passive telemetry (D10): the
+relay runs without `--timeout` (its unbounded route); a relay that cannot run
+without one is not used for development work ([cross-model.md](cross-model.md)).
 Set `--out-dir <bundle root>/r<n>` inside the session scratch directory, outside
 the repo, so every round's `brief.txt`, `result.json` and `events.jsonl` sit under
 one bundle root for `debate-check` and `debate-retain`. Read `status`, `exitCode`,
@@ -125,9 +126,10 @@ substitute with `carrier.degraded: true` and the frozen acknowledgement, else
 
 ## REVIEW carrier
 
-The binary plus a verified watchdog/cancellation route suffices; absence of the
+The binary plus a verified cancellation route suffices; absence of the
 PLAN relay alone does not disable REVIEW. Prefer the existing read-only relay
-when available, with its explicit `--timeout` set to the remaining budget.
+when available, without `--timeout` (as in [cross-model.md](cross-model.md)). The second opinion has
+no time bound (duration is telemetry only): a slow leg keeps its ticket waiting.
 Otherwise use `codex exec -s read-only -c model_reasoning_effort=high` with the scope
 packet on stdin. An instructed `codex review` is also valid:
 
@@ -135,10 +137,10 @@ packet on stdin. An instructed `codex review` is also valid:
 codex review -c model_reasoning_effort=high "<instructions including exact scope>"
 ```
 
-For bare binary commands, use the host's verified external watchdog within the
-second-opinion budget; these commands have no relay timeout flag. A native timed wait
-is not such a watchdog. Without enforcement/cancellation, treat Codex as
-unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
+For bare binary commands, verify an external cancellation route before launch;
+these commands have no relay timeout flag, and a native timed wait is not a
+cancellation route. Without a cancellation route (a launch precondition, not a
+time rule), treat Codex as unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
 produce a result. The second opinion is never skipped; required primary
 handling is in [review.md](review.md).
 Supply the exact merge-base-to-working-tree retrieval recipe,

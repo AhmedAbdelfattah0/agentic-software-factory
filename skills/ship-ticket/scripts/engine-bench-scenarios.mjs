@@ -35,7 +35,7 @@ export const LIMITS = 'fake provider: mechanism and orchestration overhead only'
 export const WINDOWS_SKIP = 'known Windows quiescence limit N7: bench nodes never reach done on Windows';
 const CRASH_DRIVER = fileURLToPath(new URL('./engine-crash-driver.test-helper.mjs', import.meta.url));
 const SPEC_NAME = 'fails on assertion';
-const SHORT_TIMEOUT_MS = 2000; // above the carrier's 1000 ms floor, short enough for the hang case
+const SHORT_ESTIMATE_MS = 1000; // D10: a duration estimate the over-estimate worker exceeds (never a limit)
 const ROOM_MS = 30000;          // a worker that waits on a handshake must outlive a slow machine
 
 const sum = (xs) => xs.reduce((n, x) => n + x, 0);
@@ -188,8 +188,9 @@ async function s5(meter) {
   const providerError = one(); providerError.fx.behave({ a: { exit: 1 } });
   providerError.init(); const pe = providerError.cli('drive');
 
-  const timeout = one({ timeoutMs: SHORT_TIMEOUT_MS }); timeout.fx.behave({ a: { hang: true } });
-  timeout.init(); const to = timeout.cli('drive');
+  // D10: a worker 3x over its duration estimate is not killed: it completes and its result is accepted, once.
+  const overEstimate = one({ timeoutMs: SHORT_ESTIMATE_MS }); overEstimate.fx.behave({ a: { ...writeOf('a'), delayMs: 3 * SHORT_ESTIMATE_MS } });
+  overEstimate.init(); const oe = overEstimate.cli('drive');
 
   // Engine crash mid-drive: the drive process dies right after releasing the worker; the worker keeps running.
   const crash = one({ timeoutMs: ROOM_MS }); const finish = crash.flag('finish');
@@ -219,16 +220,15 @@ async function s5(meter) {
 
   const shows = {
     provider_error: { node: pe.out?.nodes?.a, writer_runs: providerError.fx.runs('a').length, judgments: codes(pe.out), reason: reasonOf(pe.out, 'node_failed') },
-    // Facts come from the engine's own state, not from the provider's log: the provider may not have started before the timer fired.
-    timeout: { node: to.out?.nodes?.a, node_attempts_recorded: timeout.fx.readState().attempts.filter(a => a.kind === 'node' && a.node === 'a').length,
-      judgments: codes(to.out), reason: reasonOf(to.out, 'node_failed') },
+    over_estimate: { node: oe.out?.nodes?.a, node_attempts_recorded: overEstimate.fx.readState().attempts.filter(a => a.kind === 'node' && a.node === 'a').length,
+      judgments: codes(oe.out), writer_runs: overEstimate.fx.runs('a').length },
     engine_crash: { killed_by: signal, state_after_resume_while_live: live.out?.nodes?.a?.state ?? null, state_after_worker_ended: recovered.out?.nodes?.a?.state ?? null,
       final_outcome: finished.out?.outcome ?? null, writer_runs: crash.fx.runs('a').length },
     worker_crash_with_writes: { outcome: wc.out?.outcome ?? null, judgments: codes(wc.out), writer_runs_after_second_drive: workerCrash.fx.runs('a').length,
       second_drive_judgments: codes(wcAgain.out) },
   };
   const ok = shows.provider_error.node?.state === 'failed' && shows.provider_error.node.retries === 1 && shows.provider_error.node.attempts === 2 && shows.provider_error.writer_runs === 2
-    && shows.timeout.node?.state === 'failed' && shows.timeout.node.retries === 0 && shows.timeout.node_attempts_recorded === 1
+    && shows.over_estimate.node?.state === 'done' && shows.over_estimate.node_attempts_recorded === 1 && shows.over_estimate.writer_runs === 1
     && signal === 'SIGKILL' && shows.engine_crash.state_after_resume_while_live === 'running' && shows.engine_crash.state_after_worker_ended === 'done'
     && shows.engine_crash.final_outcome === 'done' && shows.engine_crash.writer_runs === 1
     && shows.worker_crash_with_writes.outcome === 'judgment' && shows.worker_crash_with_writes.judgments.includes('crash_with_writes') && shows.worker_crash_with_writes.writer_runs_after_second_drive === 1;

@@ -47,8 +47,9 @@ tool or delegated task returns. End the assistant turn only in one of these stat
 The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.
 
 Do not ask whether to continue work the approved plan already authorizes. A
-recoverable timeout or optional companion failure invokes its fallback and
-continues; reporting the degradation is not a pause.
+recoverable infrastructure or handshake timeout, or an optional companion
+failure, invokes its fallback and continues; duration alone is never a failure
+and never reroutes the second opinion. Reporting the degradation is not a pause.
 
 **The approved plan is scoped authorization.** It authorizes that ticket's (or
 that batch's) approved scope only, never later tickets and never permanently.
@@ -212,9 +213,17 @@ table, and an in-flight worker is not one of them.
   budget.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
-  carrier/process status. Then verify cancellation, and keep REVIEW's deadline,
-  recovery budget and reviewer-independence rules. The builder never takes over a
-  review.
+  carrier/process status and verify the old worker has stopped (cancellation:
+  never a second writer beside a live one; this is not a time rule), and keep
+  REVIEW's recovery budget and reviewer-independence rules. The builder never
+  takes over a review.
+- **Execution duration is passive telemetry** (owner decision D10). No planning,
+  building, testing, reviewing, repair or second-opinion work is stopped, failed
+  or replaced because it ran longer than estimated: estimates and actual
+  durations are recorded, never enforced, and need no warning or approval. Only
+  infrastructure timeouts stay (lock acquisition, connection and handshake
+  failures, short git/ps reads). A slow attempt and a hung one cannot be told
+  apart; a hung one keeps waiting until the owner ends it (accepted limitation).
 - A reply of "still running" is valid only if a watcher or an active bounded
   wait covers that item.
 
@@ -267,8 +276,9 @@ Determine these during UNDERSTAND and record them in the plan:
   with the primary review;
 - the available concurrent worker width and whether the carrier safely supports
   simultaneous disjoint writes in the target worktree;
-- the primary, second-opinion and confirmation time ceilings and a verified
-  deadline/cancellation route, not merely a timed native wait.
+- the primary, second-opinion and confirmation duration estimates (recorded
+  only; no deadline is required); the second opinion needs only a verified
+  cancellation route (a launch precondition, not a time rule).
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually
@@ -306,9 +316,8 @@ unless the run is bound with the opt-in test-kinds policy, where the engine reas
 (`engine-gates.mjs`); otherwise you run it and record the line.
 Text/keyword matching was evaluated and dropped; a measured corpus experiment is deferred.
 
-If the independent primary route or enforceable deadline is absent, follow the
-capability/explicit-exception procedure in the review reference before REVIEW
-begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
+If the independent primary route is absent, follow the capability procedure in
+the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
 **WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
 serializes the two reviews. Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.
 
@@ -357,18 +366,13 @@ PROVE and REVIEW have separate limits:
   keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress, or the approved budget is spent (the
-  ticket's `config.budget` token ceiling, mandatory for any run that uses this
-  path, a single ticket included; orchestrator edit rounds and gate re-runs count
-  against it; and the second-reviewer cap), or the fix would change requirements,
-  scope, security guarantees or an owner-reserved decision. Before EACH correction
-  round (an orchestrator direct edit or a gate re-run included) the orchestrator
-  imports the usage so far with the existing usage tooling and checks the
-  `config.budget` headroom; no headroom, or usage that is unknown or cannot be
-  imported, stops to the owner. `config.budget` is set in the plan template's
-  Budget line before approval, for every plan; a plan without one has no
-  Factory-owned correction and the ticket returns to the owner at the first
-  failure. A backstop ceiling of 6 corrective rounds per ticket is a safety net,
+  two consecutive rounds show no progress, or the second-reviewer cap is spent,
+  or the fix would change requirements, scope, security guarantees or an
+  owner-reserved decision. Token usage never gates anything: `config.budget` is
+  an optional estimate recorded as passive telemetry, and usage over it (by any
+  amount) never stops, warns, re-plans or returns to the owner
+  ([references/execution-harness.md](references/execution-harness.md) "Token
+  telemetry"). A backstop ceiling of 6 corrective rounds per ticket is a safety net,
   not a target. No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
@@ -458,10 +462,7 @@ from UNDERSTAND.
 **Before planning, settle two things with the owner.** Read the repository's
 CLAUDE.md (or AGENTS.md) for the base branch (for example `main` or `qa`); if it
 is unclear, ASK the owner before planning, never guess. At the START of the
-ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE whether auto-merge is allowed after the reviews and CI
-are green: yes means merge after every gate has passed; no means prepare the PR
-and wait for the owner's "merge". Deploy is a separate decision and is never
-implied. Merge stays manual unless the owner opted in. For a sprint or an extended run, ask once, in the unified plan, with the scope `all` or `STANDARD-only`; migrations, payments, RLS and tickets with deploy preconditions always stay owner-merge, and deploy stays a separate decision ([references/sprint.md](references/sprint.md)).
+ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE for the merge strategy: Owner Merge (the default: prepare and validate the PR, then wait for the owner's "merge") or Automatic Merge with its explicit scope, including a separate yes or no for each sensitive class (migrations, payments, RLS, deployment prerequisites). The strategy holds for the whole run. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. A ticket outside the scope is `needs-owner-authority`, never a silent Owner Merge. Merge never authorizes deployment; deploy is a separate decision and is never implied.
 
 In an interactive session the orchestrator owns the Plan Mode lifecycle; follow
 the host-specific procedure in the plan reference. On Claude, `EnterPlanMode` and
@@ -558,8 +559,8 @@ Read the plan and Design Contract from disk before writing.
   every newly ready conflict-free node without waiting for unrelated siblings.
   When Node is available, derive waves with the harness `schedule` (run ID as
   `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
-  writers through `carrier.mjs run` so approval, billing, timeout and ownership
-  are enforced; import its usage on the activity's end event with `--metrics-from`.
+  writers through `carrier.mjs run` so approval, billing and ownership are
+  enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.
   Copy each scheduled node's `risk` and `complexity` into its dispatch JSON, and
   its `model` (if any) as `modelTier`, the carrier's model-tier input: the
   carrier routes the tier only from those fields, so omitting them turns a
@@ -662,8 +663,8 @@ when triggered and frozen runtime evidence when trust boundaries are triggered.
 It does not repeat deterministic commands or attacks unless a repair invalidates
 their inputs.
 
-**Token budget comes first.** Concurrency is capped by cost, not only by
-dependencies:
+**Models and concurrency.** Token usage never gates anything: concurrency is
+governed by host resource admission, ownership and dependencies, never by token cost:
 
 - **Model.** Set `model` on every subagent call:
   - `haiku` for lookups, survey sweeps, status checks and screenshot capture;
@@ -671,8 +672,8 @@ dependencies:
   - `opus` for the one primary review (code review and the UI-parity grade
     together) and for designing money, auth or security logic. A Sonnet primary
     reviewer missed design and validation defects that a later Opus pass caught
-    (product tickets TICKET-F and TICKET-G, 2026-11-05); one strong review costs less than a
-    cheap one plus a fix ticket on merged code;
+    (product tickets TICKET-F and TICKET-G, 2026-11-05), so the primary review is
+    always strong;
   - `fable` for the fresh second-opinion session when Codex is unavailable
     ([references/cross-model.md](references/cross-model.md)).
 
@@ -686,16 +687,16 @@ dependencies:
   risk classification alone never skips it. `SKIPPED` needs an explicit owner
   exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
-- **Owner budget.** A human request to save tokens overrides this skill's
-  parallelism and redundancy defaults.
+- **Owner instructions.** An explicit human instruction on parallelism or
+  redundancy overrides this skill's defaults.
 - **Fresh orchestrator per ticket or wave.** Start each ticket or wave in a
   fresh session and hand over through the plan file and its RUN-STATE, which
   hold the state. A wave the human hands over together runs in one session,
   in parallel or stacked as the work allows; never refuse or split a requested
   wave citing this rule. Compact between tickets of a wave when the context
   has grown. What to avoid is unrelated work (other waves, skill changes,
-  deploys, long side discussions) in the same orchestrator session: cache
-  reads of the growing context dominate cost.
+  deploys, long side discussions) in the same orchestrator session: the plan
+  file and RUN-STATE, not a long mixed context, carry the hand-over.
 - **Orchestrator tier.** Mechanical orchestration (dispatching, logging, gates,
   git, tracker) runs on the economy or balanced tier (for example Sonnet as the
   session model). Planning, review and reconciliation run as `strong` (Opus)
@@ -724,7 +725,7 @@ dependencies:
   machinery; (d) record RED evidence per spec (`redSpecs` and `redEvidence` in
   the dispatch).
 
-**Keep review cheap.** These rules apply to every ticket, and to multi-ticket
+**Keep review focused.** These rules apply to every ticket, and to multi-ticket
 waves especially:
 
 - **One reviewer.** When REVIEW does not partition a material full-stack diff,
@@ -788,8 +789,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   security check in plan section 3b whose status is anything other than
   `verified` or `not applicable` at release (a future-stage row deferred as an
   open obligation excepted, [references/ship.md](references/ship.md)), no safe local environment for
-  required attacks, enforceable primary-review deadlines missing without an
-  explicit advisory-only exception, a fallback to the manual flow after plan
+  required attacks, a fallback to the manual flow after plan
   approval on an ELEVATED or security-sensitive run, a degraded harness at SHIP on an ELEVATED or
   security-sensitive run ([references/ship.md](references/ship.md)), an
   `ADD_CONTROLS` reassessment awaiting the owner's `SECURITY_ADDENDUM`, or a
@@ -823,7 +823,7 @@ whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (security, approval, ownership, spent budget,
+owner for an owner-reserved class (security, approval, ownership,
 a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (or the backstop ceiling of 6 corrective rounds is reached). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
@@ -836,7 +836,7 @@ with SHIP's manual confirmations in the SHIP_READY event and the PR body.
 
 Use **FAIL** for:
 
-- two consecutive correction rounds show no progress, or the approved budget is spent;
+- two consecutive correction rounds show no progress, or the second-reviewer cap is spent;
 - REVIEW confirmation fails or requests another candidate change and the
   corrective-iteration rule does not allow a Factory `RETRY` (a residual
   within the plan's recorded ship threshold is a follow-up, not a failure);
@@ -944,7 +944,8 @@ class, not the cited line). The COMPLETE report carries no untracked
 ship threshold opened; if an in-scope residue is found after merge, ship the fix,
 then report it.
 
-The user merges the PR and runs any requested context compaction; this skill
-does neither. The one exception is merging, when the owner opted in to
-auto-merge at the start (see PLAN): then merge only after every review and CI
-gate is green. Deploy is never implied.
+Under Owner Merge the user merges the PR. The user always runs any requested
+context compaction. Under Automatic Merge, selected at the start (see PLAN), the
+Factory merges a covered PR only when every condition in
+[references/sprint.md](references/sprint.md) "Merge mode" holds for the exact
+final head. Deploy is never implied.

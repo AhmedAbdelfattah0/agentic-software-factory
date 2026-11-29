@@ -203,7 +203,7 @@ Read-only; each prints `unknown` where its source lacks data, never 0, and none 
   never added; subscription estimates are not charges). `unknown` for an incomplete run or one
   with no reported cost. `cross_run` keeps the per-basis averages.
 - `tokens_by_phase`: processed tokens per usage phase; records without a phase (imports without
-  `--phase`) are the `phase unknown` bucket, counted against the ticket budget only.
+  `--phase`) are the `phase unknown` bucket, counted toward the ticket total only.
 - `attempt_timing`: per engine attempt `wall_ms`, `api_ms` (provider-reported API time, from the engine
   state's usage record with the attempt id, or a `--usage` record) and `other_ms = wall - api_ms`. Worker
   attempts of claude carry `api_ms`; review executions do not (session and codex imports carry none), so
@@ -462,14 +462,18 @@ not a charge. Use the harness `parallel_group` (run-ID prefixed) as the wave ID.
 Before each authorized REVIEW execution, allocate `review_execution=review-<opaque>`
 and attach it to its phase, reviewer, repair and confirmation events. The prefix
 prevents numeric metric coercion. Record candidate ID, host/counterpart, skill
-revision or content hash, configured primary/recovery/optional/confirmation
-ceilings and whether deadlines are enforced. A `RETRY` (the Factory's or the owner's, per the judgment-code table) keeps the
+revision or content hash, and the primary/recovery/confirmation duration
+estimates and the second-opinion estimate (plan.md `second_opinion_estimate`)
+(D10: execution duration is passive telemetry; nothing enforces them). A `RETRY` (the Factory's or the owner's, per the judgment-code table) keeps the
 workflow run ID but gets a new execution ID and predecessor; generating an ID
 never authorizes a retry. Legacy unlabelled events remain unknown execution scope.
 
 Use metrics `candidate_id`, `host_agent`, `counterpart_agent`, `skill_revision`,
 `primary_ceiling_ms`, `recovery_ceiling_ms`, `optional_ceiling_ms`,
-`confirmation_ceiling_ms`, `deadline_enforcement=enforced|advisory`, and
+`confirmation_ceiling_ms` (the names are kept for log readers; the values are
+estimates; `optional_ceiling_ms` records the second-opinion ESTIMATE: no
+ceiling, no degradation from a slow second opinion), `deadline_enforcement=advisory`
+(D10: never `enforced`), and
 `previous_review_execution` on a retry. Put execution metadata on its REVIEW
 phase start; put the ID and current candidate on each activity. Confirmation
 binds the repaired candidate, not the initial candidate; never change identity
@@ -647,10 +651,10 @@ record cannot establish whether a reviewer ran too long or was collected late.
 One real ticket is a smoke test. Use three to five representative tickets before
 judging the redesign. The redesign is working when:
 
-- the primary workflow stays within its 12-minute ceiling plus at most three
-  minutes for result recovery; confirmation has its separate six-minute ceiling.
-  The full REVIEW phase also includes reconciliation, repair and legitimate waits,
-  so its wall time is not the primary reviewer's deadline;
+- the primary workflow's recorded duration is reported against its 12-minute
+  estimate and confirmation against its six-minute estimate (telemetry, never a
+  stop). The full REVIEW phase also includes reconciliation, repair and
+  legitimate waits;
 - REVIEW-to-BUILD time falls materially from the old workflow and does not grow
   across repeated review cycles;
 - every completed run has zero open intervals;
@@ -659,11 +663,13 @@ judging the redesign. The redesign is working when:
   authorized execution, with no contradictory observed/declared counters;
 - full-stack BUILD shows one group containing both `frontend_build` and
   `backend_build`, with non-zero overlap unless concurrency was declared degraded;
-- optional reviewer timeouts appear as degradations, not stalled workflows.
+- optional reviewer timeouts (an extra pass such as CodeRabbit) appear as
+  degradations, not stalled workflows; the mandatory second opinion has no
+  timeout (its duration is telemetry only; a slow leg keeps its ticket waiting).
 
 Investigate an old open phase with no open wait against transcript/carrier
 evidence before calling it a continuation defect. For the next full-stack trial,
-check provenance, enforced deadlines, complete counters and real timing sources
+check provenance, recorded duration estimates, complete counters and real timing sources
 first; do not rerun shipped tickets merely to fill missing telemetry.
 
 ## Legacy-path telemetry notes (ASTF-42 S-04a1)

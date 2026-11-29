@@ -14,9 +14,13 @@ import { fileURLToPath } from 'node:url';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
+import * as SUP from './supervisor.mjs';
+import * as SUP_ATT from './engine-attempts.mjs';
+import { prepareAgentTask } from './carrier.mjs';
+import { startLauncher as realStartLauncher } from './engine-io.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
-import { fixture, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
+import { fixture, primaryReview, secondOpinion, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { acquireLock } from './lib/durable-io.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -58,10 +62,12 @@ async function waitLive(dir) {
   if (!J) return;
   for (const o of Object.values(J.ops)) {
     if (o.kind !== 'launch' || o.state === 'recorded' || !o.pgid) continue;
-    await waitFor(() => existsSync(o.files.envelope) || !alive(o.pgid), `op ${o.op_id}`);
+    await waitFor(() => (existsSync(o.files.envelope) && !leaderAlive(o.pid)) || !alive(o.pgid), `op ${o.op_id}`);
   }
 }
 const live = (o) => o.state !== 'recorded';
+/** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const child = (dir, cmd, spec) => spawnSync(process.execPath, [HELPER, cmd, dir, ...(spec ? [spec] : [])], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
 const happyKinds = ['drive', 'agent:primary:original', 'agent:second:original', 'agent:reconcile:original', 'gate review', 'gate ship-ready'];
@@ -133,13 +139,18 @@ test('a ticket runs to SHIP_READY with every effect exactly once; Owner Merge ne
   assert.equal(effects(dir).length, happyKinds.length, 'idempotent: later ticks add no effect');
 });
 
-test('Automatic Merge is persisted and enforced as never merged here (merge executor is PR-6b); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
+test('Automatic Merge without publication is refused up front (owner Q3: nothing would ever publish); a strategy change is refused as a plan change', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }], { merge_strategy: 'automatic' });
-  const J = await settleAll(dir);
-  assert.equal(J.binding.merge_strategy, 'automatic');
-  assert.match(J.ship_ready.T1.merge, /prevented: merge executor not implemented/);
-  assert.ok(!effects(dir).some((e) => /merge|push|pr/.test(e.kind)), 'no publication effect at all');
-  const changed = await tick(opts(dir), worldDeps(dir, { readManifest: () => ({ ok: true, manifest: { ...JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), merge_strategy: 'owner' }, digest: worldDeps(dir).verifyWave().digest }) }));
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([r.code, r.out.outcome, r.out.code], [2, 'refused', 'wave_automatic_merge_needs_publication']);
+  assert.equal(journal(dir), null, 'refused before any journal write');
+  assert.deepEqual(effects(dir), [], 'nothing ran');
+  // an Owner Merge wave (no merge config) is unchanged; switching it to automatic mid-run is a plan change
+  const o = world(t, [{ key: 'T1' }]);
+  const J = await settleAll(o);
+  assert.equal(J.binding.merge_strategy, 'owner');
+  const m = JSON.parse(readFileSync(join(o, 'manifest.json'), 'utf8'));
+  const changed = await tick(opts(o), worldDeps(o, { readManifest: () => ({ ok: true, manifest: { ...m, merge_strategy: 'automatic', publication: 'pull_request' }, digest: worldDeps(o).verifyWave().digest }) }));
   assert.equal(changed.code, 2);
   assert.equal(changed.out.code, 'wave_plan_changed');
 });
@@ -151,7 +162,7 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
   // original: primary, second, reconcile; confirmation: primary, second (no reconciliation); then one RCA
   assert.deepEqual(agents.map((a) => a.leg).sort(), ['primary', 'primary', 'rca', 'reconcile', 'second', 'second']);
   for (const a of agents) {
-    if (a.leg === 'second') assert.deepEqual([a.provider, a.args.slice(-2)], ['codex', ['codex-strong-x', '-']], 'second opinion: its own route, modelMap.strong');
+    if (a.leg === 'second') assert.deepEqual([a.provider, a.args.slice(-2)], ['codex', ['codex-strong-5', '-']], 'second opinion: its own route, modelMap.strong');
     else { assert.equal(a.provider, 'claude'); assert.deepEqual(a.args.slice(-2), ['--model', 'claude-strong-x'], `${a.leg}: modelMap.strong of the approved config`); }
     assert.ok(a.args.includes('dontAsk') || a.args.includes('read-only'), 'read-only agent task');
   }
@@ -162,16 +173,6 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
   const J = await settleAll(dir2);
   assert.equal(count(dir2, (e) => e.kind === 'agent'), 0, 'every route is resolved before any leg is launched');
   assert.equal(J.blocked.T1.code, 'review_route_refused');
-  // the default second-opinion route is the approved modelMap's `review_second` tier key; unresolved -> a clear refusal
-  const dir3 = world(t, [{ key: 'T1', phase: 'review_owed' }]);
-  const J3 = await settleAll(dir3, { secondOpinionRoute: undefined });
-  assert.equal(J3.blocked.T1.code, 'second_opinion_route_unresolved');
-  assert.match(J3.blocked.T1.reason, /modelMap\.review_second/);
-  const dir4 = world(t, [{ key: 'T1', phase: 'review_owed' }]);
-  const S4 = readState(dir4, 'T1'); S4.config.modelMap.review_second = 'claude-second-x'; writeState(dir4, 'T1', S4);
-  assert.ok((await settleAll(dir4, { secondOpinionRoute: undefined })).ship_ready.T1);
-  const second = effects(dir4).find((e) => e.kind === 'agent' && e.leg === 'second');
-  assert.deepEqual(second.args.slice(-2), ['--model', 'claude-second-x'], 'second opinion = modelMap.review_second');
   assert.match(J.blocked.T1.reason, /strong tier requires modelMap.strong/);
 });
 
@@ -185,7 +186,7 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
   const base = world(t, FULL());
   const B = await settleAll(base);
   const baseline = tally(base);
-  assert.equal(B.blocked.T1.code, 'succession_unavailable');
+  assert.equal(B.blocked.T1.code, 'not_a_repo', 'PR-4b: the real succeed adapter runs the engine; this fake world has no engine run, so the engine refuses');
   assert.ok(B.ship_ready.T2);
   const kinds = new Set(Object.values(B.ops).map((o) => o.op));
   for (const k of ['drive', 'review.primary', 'review.second', 'review.reconcile', 'review', 'confirmation.primary', 'confirmation.second', 'confirmation', 'rca', 'succeed', 'gate.ship-ready'])
@@ -207,7 +208,7 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
       const got = tally(dir);
       for (const [k, c] of Object.entries(got)) assert.ok(c <= (baseline[k] ?? 0), `${b}:${n}: ${k} ran ${c} times, ${baseline[k] ?? 0} without a crash`);
       for (const key of ['T1', 'T2']) {
-        const same = key === 'T2' ? Boolean(J.ship_ready.T2) : J.blocked.T1?.code === 'succession_unavailable';
+        const same = key === 'T2' ? Boolean(J.ship_ready.T2) : J.blocked.T1?.code === 'not_a_repo';
         if (same) continue;
         assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
         assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
@@ -227,7 +228,12 @@ test('a review in flight at session loss is collected exactly once from its rece
   const J0 = journal(dir);
   const legs = Object.values(J0.ops).filter((o) => /review\.(primary|second)/.test(o.op_id));
   assert.equal(legs.length, 2);
-  for (const o of legs) { assert.equal(o.state, 'acted'); assert.ok(o.pgid && o.leader_start && o.deadline, 'pgid, leader_start and the deadline were persisted before release'); }
+  for (const o of legs) {
+    assert.equal(o.state, 'acted');
+    assert.ok(o.pgid && o.leader_start, 'pgid and leader_start were persisted before release');
+    // the primary leg keeps its bound; a second-opinion leg has none (owner D10: duration is passive telemetry)
+    if (o.op === 'review.primary') assert.ok(o.deadline, 'the deadline was persisted before release'); else assert.equal(o.deadline, null);
+  }
   assert.ok(legs.every((o) => alive(o.pgid)), 'the legs outlive the tick that launched them');
   const mid = await tick(opts(dir), worldDeps(dir));
   assert.equal(mid.out.tickets.T1?.skipped, 'op_live', 'no new effect while the review is live');
@@ -287,14 +293,14 @@ test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an 
   assert.ok(!JSON.stringify(J).match(/"event":"(START|DAG_BOUND|RETRY|UNIT_CLEAR|SECURITY_ADDENDUM|SECURITY_WAIVER|TEST_KIND_WAIVER)"/), 'no authority event in the journal');
 });
 
-test('two failed rounds -> RCA -> a different evidence-backed path (succession, PR-4b refused -> Blocked); no third review (§14.4 #9)', { skip: SKIP }, async (t) => {
+test('two failed rounds -> RCA -> a different evidence-backed path (succession; an engine refusal -> Blocked); no third review (§14.4 #9)', { skip: SKIP }, async (t) => {
   const different = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture instead of patching the parser', path: 'succession' };
   const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: different } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   assert.equal(failedRounds(readState(dir, 'T1')), 2);
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent' && e.leg === 'primary'), 2, 'original + confirmation: no third review');
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent' && e.leg === 'rca'), 1, 'one RCA');
-  assert.equal(J.blocked.T1.code, 'succession_unavailable');
+  assert.equal(J.blocked.T1.code, 'not_a_repo', 'the default adapter ran run-engine succeed, which refused (no engine run in this world)');
   assert.deepEqual(J.blocked.T1.rca, different, 'the RCA record (what differs and why) is attached');
   assert.ok(J.ship_ready.T2, 'independent ticket continued, no owner interruption');
   // with a succession executor (PR-4b) the different path proceeds; a same-approach RCA is Blocked instead
@@ -307,6 +313,34 @@ test('two failed rounds -> RCA -> a different evidence-backed path (succession, 
   assert.equal((await settleAll(dir3)).blocked.T1.code, 'recovery_no_different_path');
 });
 
+test('PR-4b seam smoke (fake providers): after two failed rounds the RCA path calls the REAL run-engine succeed; the engine records one generation carrying the RCA', { skip: SKIP }, async (t) => {
+  // a real succession run: reviewed, then an in-scope correction in the work tree (what the RCA's different path changed)
+  const fx = fixture(t, { config: { width: 1, base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] },
+    testCommands: { unit: { cmd: process.execPath, args: ['-e', ''] } } }, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
+  withOrigin(fx).feature();
+  for (const [cmd, flags] of [['init', { dag: fx.dagFile }], ['drive', {}]]) { const r = fx.cli(cmd, flags); assert.equal(r.status, 0, r.stdout + r.stderr); }
+  const rv = fx.gate('review', passReview('rx1', fx.candidate()));
+  assert.equal(rv.status, 0, rv.stdout + rv.stderr);
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'a2: the different path');
+  // the supervisor's world: the same ticket key and run id, its worktree the real engine repository
+  const rca = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture instead of patching the parser', path: 'succession' };
+  const fail = (kind) => ({ review_execution: 'rx1', kind, outcome: 'FAIL', fix_findings: ['f1'] });
+  const dir = world(t, [{ key: 'T-1', phase: 'terminal', chain: [fail('original'), { review_execution: 'rx1', kind: 'repair' }, fail('confirmation')], behaviour: { rca } }]);
+  const M = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  Object.assign(M.tickets[0], { worktree: fx.repo, run_id: 'run-1' });
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(M));
+  const J = await settleAll(dir);
+  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
+  const op = Object.values(J.ops).find((o) => o.op === 'succeed');
+  assert.deepEqual([op.state, op.result.outcome, op.result.detail], ['recorded', 'succeeded', { generation: 1, kind: 'correction' }]);
+  const S = JSON.parse(readFileSync(join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'state.json'), 'utf8'));
+  assert.equal(S.succession.g, 1);
+  const gen = S.succession.generations[0];
+  assert.deepEqual([gen.kind, gen.review_required, gen.rca], ['correction', true, { differs: rca.differs, evidence: rca.evidence }]);
+  assert.deepEqual(gen.delta.candidate.map((d) => [d.path, d.change]), [['src/a.txt', 'content']]);
+  assert.equal(count(dir, (e) => e.leg === 'rca'), 1, 'one RCA');
+});
+
 test('never drive or repair while a review op of that ticket is live', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
   await tick(opts(dir), worldDeps(dir));
@@ -317,28 +351,27 @@ test('never drive or repair while a review op of that ticket is live', { skip: S
 
 // ------------------------------------------------------------------------------------------------- deadlines, sweep, non-overlap
 
-test('a hung drive is killed at its persisted bound by the sweep; the next tick records it timed out and does not re-run it', { skip: SKIP }, async (t) => {
+test('D10: a drive 100x past its recorded duration estimate is never killed by the sweep; the sweep reports measured vs estimated duration only', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await tick(opts(dir), worldDeps(dir));
   const op = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
   await waitFor(() => count(dir, (e) => e.kind === 'drive') === 1, 'drive started');
+  t.after(() => { try { process.kill(-op.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(alive(op.pgid));
-  const within = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(within.out.ops[op.op_id], 'within_bound');
-  setClock(dir, 1000000000 + (DRIVE_BOUND_MS + 1) * 1e6);
-  const s = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s.out.ops[op.op_id], 'killed');
-  assert.equal(s.out.settlement, 'recorded');
-  assert.equal(alive(op.pgid), false);
+  assert.equal(op.deadline.limit_ms, DRIVE_BOUND_MS, 'the estimate is recorded on the op');
+  for (const factor of [10, 100]) {
+    setClock(dir, 1000000000 + factor * DRIVE_BOUND_MS * 1e6);
+    const s = await sweep(opts(dir), worldDeps(dir));
+    assert.deepEqual(s.out.ops[op.op_id], { charged_ms: factor * DRIVE_BOUND_MS, estimate_ms: DRIVE_BOUND_MS }, JSON.stringify(s.out));
+    assert.equal(s.out.settlement, undefined, 'nothing is settled by the sweep');
+    assert.ok(alive(op.pgid), `still running at ${factor}x its estimate: elapsed time never kills it`);
+  }
   const t2 = await tick(opts(dir), worldDeps(dir));
-  const J = journal(dir);
-  // the killed drive recorded nothing in the engine: nothing ran, so it is re-tried under a derived generation (bounded)
-  assert.equal(J.ops[op.op_id].result.outcome, 'nothing_ran');
-  assert.ok(J.ops[op.op_id].result.timed_out, 'the bound that killed it is kept');
-  assert.equal(t2.out.tickets.T1.launched.op_id, `${op.op_id}.r1`);
+  assert.equal(journal(dir).ops[op.op_id].state, 'acted', 'still the same live op: never re-run, never Blocked');
+  assert.equal(t2.out.tickets.T1?.launched, undefined, 'no second drive while the first runs');
 });
 
-test('the sweep runs and enforces while a tick hangs holding the journal lock; it kills the tick at its bound; ticks never overlap', { skip: SKIP }, async (t) => {
+test('D10: the sweep never kills a tick that hangs holding the journal lock, however far past its estimate; ticks never overlap', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]);
   const hung = spawn(process.execPath, [HELPER, 'tick', dir, 'after-tick-start:1 hang'], { env: { ...process.env, SUP_WORLD: dir }, stdio: 'ignore' });
   t.after(() => { try { hung.kill('SIGKILL'); } catch { /* gone */ } });
@@ -346,15 +379,17 @@ test('the sweep runs and enforces while a tick hangs holding the journal lock; i
   const busy = await tick(opts(dir), worldDeps(dir));
   assert.equal(busy.out.outcome, 'busy', 'a second tick while one runs does nothing');
   assert.equal(effects(dir).length, 0);
-  const s1 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s1.out.tick, 'within_bound');
-  assert.deepEqual(Object.keys(s1.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
-  setClock(dir, 1000000000 + (TICK_BOUND_MS + 1) * 1e6);
-  const s2 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s2.out.tick, 'killed');
+  setClock(dir, 1000000000 + 100 * TICK_BOUND_MS * 1e6);
+  const s = await sweep(opts(dir), worldDeps(dir));
+  assert.deepEqual(s.out.tick, { charged_ms: 100 * TICK_BOUND_MS, estimate_ms: TICK_BOUND_MS });
+  assert.deepEqual(Object.keys(s.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(hung.exitCode, null, 'the hung tick is not killed');
+  assert.equal(hung.signalCode, null);
+  hung.kill('SIGKILL'); // the owner ends it (the accepted slow-vs-hung limitation); then the wave resumes
   await waitFor(() => hung.exitCode !== null || hung.signalCode !== null, 'hung tick gone');
   setClock(dir, 1000000000);
-  const J = await settleAll(dir); // the dead tick's lock is recovered (dead pid); the wave resumes from persisted state
+  const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1);
 });
 
@@ -367,12 +402,34 @@ test('production sweep: the D5 measurement is unqualified, so nothing is measure
   await assert.rejects(sweep(opts(dir), worldDeps(dir, { sweepClock: { bootId: 'x', nowNs: () => 0n } })), /deadline_clock_refused/);
 });
 
-test('admission held: nothing ran, re-tried under a derived generation (not a duplicate effect, not no-progress)', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
-  await settleAll(dir, {}, 4).catch(() => {});
-  const ops = Object.values(journal(dir).ops).filter((o) => o.op === 'drive');
-  assert.ok(ops.length >= 2 && ops.every((o) => o.result?.outcome === 'held' || o.state !== 'recorded'), JSON.stringify(ops.map((o) => [o.gen, o.result])));
-  assert.deepEqual(ops.map((o) => o.gen).slice(0, 2), ['s1', 's1.r1']);
+test('admission held: nothing ran, re-tried under a derived generation (not a duplicate effect, not no-progress); a hold never Blocks', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }, { key: 'T2', phase: 'review_owed', behaviour: { 'gate review': 'held' } }, { key: 'T3' }]);
+  let now = 1e12;
+  const over = { now: () => now };
+  // far more holds than any count limit: every attempt is paced, none is final, no ticket is Blocked
+  // each tick 31 minutes later (above the longest pacing wait): a hold is settled on one tick and re-attempted on the next
+  for (let i = 0; i < 70; i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); now += 31 * 60 * 1000; }
+  const J = journal(dir);
+  const drives = Object.values(J.ops).filter((o) => o.ticket === 'T1' && o.op === 'drive');
+  assert.deepEqual(drives.map((o) => o.gen).slice(0, 2), ['s1', 's1.r1']);
+  assert.ok(drives.length > 31 && drives.every((o) => o.result?.outcome === 'held' || o.state !== 'recorded'), JSON.stringify(drives.map((o) => [o.gen, o.result])));
+  // a held `gate review` (collect) is `held`, never counted as nothing-ran
+  const collects = Object.values(J.ops).filter((o) => o.ticket === 'T2' && o.op === 'review');
+  assert.ok(collects.length > 4, `${collects.length} collect attempts`);
+  assert.ok(collects.every((o) => o.result?.outcome === 'held' || o.state !== 'recorded'), JSON.stringify(collects.map((o) => o.result)));
+  assert.deepEqual(J.blocked, {}, 'an admission hold is never a Block');
+  assert.ok(J.ship_ready.T3, 'independent work continued');
+  // pacing bounds the journal: once a hold is settled, ticks at the same instant add no attempt (and never Block)
+  for (let i = 0; i < 2; i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); }
+  const n = Object.keys(journal(dir).ops).length;
+  for (let i = 0; i < 3; i++) {
+    const r = await tick(opts(dir), worldDeps(dir, over));
+    assert.equal(r.out.tickets.T1?.held, 'admission', JSON.stringify(r.out.tickets.T1));
+    assert.equal(r.out.tickets.T1.long_hold, true, 'a day-long hold is flagged for the owner, still not Blocked');
+    assert.ok(r.out.tickets.T1.retry_after_ms > 0 && r.out.tickets.T1.retry_after_ms <= SUP.HOLD_RETRY_MAX_MS);
+  }
+  assert.equal(Object.keys(journal(dir).ops).length, n, 'one paced attempt per wait, not one per tick');
+  assert.deepEqual(journal(dir).blocked, {});
 });
 
 // ------------------------------------------------------------------------------------------------- launchd templates
@@ -409,15 +466,15 @@ test('install/uninstall: print by default; --write touches only two LaunchAgents
 // ------------------------------------------------------------------------------------------------- the real defaults
 
 test('real engine smoke: real next/readRun, state, readTicket, run dir and repo id; the drive output closes the --last loop to REVIEW', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+  const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
-  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1,
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'main', deps: [], dep_mode: 'ship_ready', resources: [] }] };
   const D = 'sha256:' + '1'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), // PR-2 seam re-pointed: the engine itself, no host-admit
-    env: fx.env, verifySubscription: () => true, secondOpinionRoute: () => ({ provider: 'codex', modelMap: { strong: 'codex-strong-x' } }),
+    env: fx.env, verifySubscription: () => true,
     agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
@@ -427,15 +484,15 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   const drive = Object.values(J().ops).find((x) => x.op === 'drive');
   assert.ok(drive, `the real next named drive: ${JSON.stringify(t1.out.tickets)}`);
   assert.equal(drive.gen, `s${seq0}`, 'the op id generation is the real engine seq');
-  await waitFor(() => existsSync(drive.files.envelope), 'the real drive finished');
+  await waitFor(() => existsSync(drive.files.envelope) && !leaderAlive(drive.pid), 'the real drive finished (its launcher exited)');
   const t2 = await tick(o, deps);
   assert.equal(J().ops[drive.op_id].result.outcome, 'ran');
   assert.ok(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq > seq0, 'the real drive moved the engine seq');
   assert.deepEqual(t2.out.tickets['T-1'].dispatched?.map((x) => x.op_id.split(':')[2]), ['review.primary', 'review.second'],
     `the drive output was accepted as --last and the next step is the review: ${JSON.stringify(t2.out.tickets)}`);
-  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => existsSync(leg.files.envelope), leg.op_id);
+  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
   await tick(o, deps);
-  assert.equal(J().blocked['T-1'].code, 'review_leg_unreadable', 'the stand-in reviewers wrote nothing: Blocked, never a gate call');
+  assert.equal(J().blocked['T-1'].code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
 });
 
 // ------------------------------------------------------------------------------------------------- PR-5 review round 1 repairs
@@ -460,7 +517,9 @@ test('nothing ran is never final (D11): a lock_held drive is re-tried and comple
 
 test('admission held (D11): more holds than the former limit of 30 never Block the ticket', { skip: SKIP, timeout: 300000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
-  await settleAll(dir, {}, 34).catch(() => {});
+  let now = 1e12;
+  const over = { now: () => now }; // each tick 31 minutes later, above the longest PR-5b pacing wait: one attempt per tick
+  for (let i = 0; i < 64; i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); now += 31 * 60 * 1000; } // a hold settles on one tick, re-attempts on the next
   const J = journal(dir);
   const held = Object.values(J.ops).filter((o) => o.op === 'drive' && o.result?.outcome === 'held');
   assert.ok(held.length > 30, `${held.length} holds recorded`);
@@ -490,10 +549,72 @@ test('a ticket whose plan binding fails later is parked alone; a wave never STAR
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind !== 'drive'), 0, 'the unbound ticket took no new step');
 });
 
-test('an envelope alone is not terminal: a launch whose group still has a live member stays unsettled, then Blocks (bounded)', { skip: SKIP }, async (t) => {
+test('D10: a finished launch with a valid result whose group still has a live member is recorded with a leftover_process note, never Blocked', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger' } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(existsSync(d.files.envelope));
+  assert.equal(d.state, 'recorded');
+  assert.equal(d.result.outcome, 'ran');
+  assert.deepEqual(d.result.leftover_process, { pgid: d.pgid }, 'a telemetry note, not a judgment');
+  assert.equal(J.blocked.T1, undefined, 'never Blocked for cleanup');
+  assert.ok(J.ship_ready.T2);
+});
+
+test('D10 R3 (RCA-D10-ROUND2 at the second reader): an envelope planted while a drive\'s launcher is alive is no result: the op stays in progress, nothing signalled', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  const leaderAlive = () => { try { process.kill(d.pid, 0); return true; } catch { return false; } };
+  assert.ok(leaderAlive(), 'the launcher runs');
+  for (const planted of [{ exit_code: 0 }, { schema: 'ship-ticket-engine-envelope-v1', attempt_id: d.attempt_id, exit_code: 0, stdout_file: d.files.out, ended_at: new Date().toISOString() }]) {
+    writeFileSync(d.files.out, JSON.stringify({ schema: 'ship-ticket-engine-status-v1', outcome: 'forged' }));
+    writeFileSync(d.files.envelope, JSON.stringify(planted));
+    await tick(opts(dir), worldDeps(dir));
+    const o = journal(dir).ops[d.op_id];
+    assert.notEqual(o.state, 'recorded', `${JSON.stringify(planted)}: never recorded while the launcher runs`);
+    assert.equal(o.result, undefined);
+    assert.equal(journal(dir).blocked.T1, undefined, 'never Blocked');
+    assert.ok(leaderAlive(), 'not signalled');
+  }
+});
+
+test('D10 R4 (TOCTOU): a valid envelope seen while the leader was alive, then the leader gone at the identity probe: the owner is read again and the op is recorded ran, never lost', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  await waitFor(() => existsSync(d.files.envelope) && !leaderAlive(d.pid), 'the drive finished');
+  // the two reads, injected: the first sees the leader alive (no result), the identity probe finds the group gone
+  let reads = 0;
+  const opResultSeam = (o) => (++reads === 1 ? { raw: true, env: null } : SUP_ATT.opResult(o));
+  await tick(opts(dir), worldDeps(dir, { opResult: opResultSeam, isAlive: () => false }));
+  const o = journal(dir).ops[d.op_id];
+  assert.ok(reads >= 2, 'the owner was read again after the identity probe');
+  assert.equal(o.state, 'recorded');
+  assert.equal(o.result.outcome, 'ran', JSON.stringify(o.result));
+});
+
+test('D10 R3: a review leg whose launcher is alive is never recorded from a planted exit_code-only envelope or a forged .out (no Block, the leg keeps running)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
+  await tick(opts(dir), worldDeps(dir));
+  await waitFor(() => Object.values(journal(dir).ops).some((o) => o.op?.includes('primary') && o.pid), 'the primary leg launched');
+  const p = Object.values(journal(dir).ops).find((o) => o.op.includes('primary'));
+  const leaderAlive = () => { try { process.kill(p.pid, 0); return true; } catch { return false; } };
+  writeFileSync(p.files.out, JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ reviewer_identity: 'forged', candidate_id: 'cand', outcome: 'PASS', findings: [] }) }));
+  writeFileSync(p.files.envelope, JSON.stringify({ exit_code: 0 }));
+  await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir), o = J.ops[p.op_id];
+  assert.notEqual(o.state, 'recorded', 'the forged verdict is never consumed');
+  assert.equal(J.blocked.T1, undefined, 'a slow, healthy leg is never ended or Blocked by a foreign envelope');
+  assert.ok(leaderAlive());
+});
+
+test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
+  const J = await settleAll(dir);
+  const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));
   assert.notEqual(d.state, 'recorded');
   assert.equal(J.blocked.T1.code, 'group_not_quiescent');
@@ -510,11 +631,11 @@ test('install --write says the written plists activate at the next login', { ski
 
 // real engine: the run lock and the real review gate (the fake engine models neither)
 function realWave(t, config = {}, behaviour = undefined) {
-  const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', review_second: 'claude-second-x' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
+  const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
     ...(behaviour ? { behaviour } : {}) });
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
-  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1,
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'main', deps: [], dep_mode: 'ship_ready', resources: [] }] };
   const D = 'sha256:' + '1'.repeat(64);
   const arts = join(fx.root, 'arts');
@@ -524,10 +645,12 @@ function realWave(t, config = {}, behaviour = undefined) {
     const leg = /leg (\\w+)/.exec(p)?.[1] || 'rca', kind = /# ship-ticket (\\w+) review/.exec(p)?.[1] || 'rca';
     const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
     const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
-    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
+    // each provider's final-message shape (the second opinion runs on the manifest's codex route)
+    process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
+      : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
-    agentSpec: () => ({ file: process.execPath, args: [agent], shell: false }) };
+    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false }) };
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
   const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
@@ -538,7 +661,7 @@ function realWave(t, config = {}, behaviour = undefined) {
     for (let i = 0; i < max; i++) {
       const r = await tick(o, deps);
       lastOut = r.out.tickets;
-      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => existsSync(x.files.envelope) || !alive(x.pgid), x.op_id);
+      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); // the launcher exited (reaped): its envelope counts
       if (until(J(), r)) return r;
     }
     throw new Error(`not reached: ${JSON.stringify({ gates: S().events.filter((e) => e.type === 'GATE'), chain: S().review_chain, blocked: J().blocked, last: lastOut, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result, x.last_probe]) })}`);
@@ -568,7 +691,9 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   const s1 = secondOpinion(c1);
   w.art('primary-original', p1);
   w.art('second-original', s1);
-  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: p1, second_opinion: s1, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } });
+  // the supervisor stamps the second opinion's route and identity from what it launched: the reconciler echoes the stamped artifact
+  const s1Stamped = { ...s1, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' };
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: p1, second_opinion: s1Stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'review.reconcile'));
   const held = await lockOf(w.fx); // the collect launches while the run lock is held
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'review' && x.state === 'recorded'));
@@ -589,4 +714,305 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'rca'));
   assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL']]);
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 2, 'no third review');
+});
+
+// ------------------------------------------------------------------------------------------------- PR-5b: second-opinion routes (S7 Option A)
+
+const routesOf = (dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).review_routes;
+const secondLegs = (dir, key = 'T1') => effects(dir).filter((e) => e.kind === 'agent' && e.leg === 'second' && e.ticket === key);
+
+test('second opinion: the first manifest route runs (Codex), stamped from the launch, recorded cross-provider; it has no time bound (D10)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]);
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  const so = J.ops['rtest:T1:review.second:rx-1'];
+  assert.equal(so.bound_ms, null, 'duration is passive telemetry: no kill bound');
+  assert.equal(so.deadline, null);
+  assert.deepEqual(so.requested, { provider: 'codex', model: 'codex-strong-5' });
+  assert.deepEqual(so.launched, { provider: 'codex', model: 'codex-strong-5' }, 'what the carrier adapter actually built');
+  const c = J.ops['rtest:T1:review:rx-1'];
+  assert.equal(c.second_opinion, 'codex:codex-strong-5');
+  assert.equal(c.same_provider, false);
+  const input = JSON.parse(readFileSync(c.files.input, 'utf8'));
+  assert.equal(input.second_opinion.reviewer_identity, 'codex:codex-strong-5', 'identity stamped from the launch, not self-reported');
+  assert.equal(input.second_opinion.route, 'codex:codex-strong-5');
+  assert.equal(secondLegs(dir).length, 1);
+  // a budget_ms in the route is informational only: still no bound
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ ...CODEX_ROUTE, budget_ms: 120000 }] });
+  assert.equal((await settleAll(dir2)).ops['rtest:T1:review.second:rx-1'].bound_ms, null);
+});
+
+test('second opinion: Codex unavailable (nonexistent binary; a usage-limit reply) -> exactly ONE attempt on the next route (Fable), recorded same-provider', { skip: SKIP }, async (t) => {
+  const routes = [CODEX_ROUTE, FABLE_ROUTE];
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes });
+  const base = worldDeps(dir);
+  const noCodex = { agentSpec: (plan, env) => (plan.provider === 'codex' ? { file: join(dir, 'no-such-codex-binary'), args: plan.args, shell: false } : base.agentSpec(plan, env)) };
+  const J = await settleAll(dir, noCodex);
+  const codex = J.ops['rtest:T1:review.second:rx-1'];
+  assert.equal(codex.result.outcome, 'failed');
+  assert.match(String(codex.result.spawn_error), /ENOENT/, 'the launcher reports the missing provider binary (a spawn error, launcher exit 127)');
+  const fable = J.ops['rtest:T1:review.second-2:rx-1'];
+  assert.equal(fable.result.outcome, 'ran');
+  assert.deepEqual(fable.launched, { provider: 'claude', model: 'claude-fable-5' });
+  assert.deepEqual(secondLegs(dir).map((e) => [e.provider, e.args.slice(-2)]), [['claude', ['--model', 'claude-fable-5']]], 'one fallback attempt');
+  const c = J.ops['rtest:T1:review:rx-1'];
+  assert.equal(c.second_opinion, 'claude:claude-fable-5');
+  assert.equal(c.same_provider, true, 'recorded as a same-provider independent review, never as cross-provider agreement');
+  assert.ok(J.ship_ready.T1);
+  // a usage-limit reply (no agent message) is unusable too: one fallback attempt
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'usage_limit' } } }], { routes });
+  const J2 = await settleAll(dir2);
+  assert.deepEqual(secondLegs(dir2).map((e) => e.provider), ['codex', 'claude']);
+  assert.equal(J2.ops['rtest:T1:review:rx-1'].same_provider, true);
+  assert.ok(J2.ship_ready.T1);
+  // a provider whose subscription authentication is not verified (quota/auth) is refused before launch: one fallback attempt
+  const dir4 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes });
+  const J4 = await settleAll(dir4, { verifySubscription: (p) => p !== 'codex' });
+  assert.equal(J4.ops['rtest:T1:review.second:rx-1'].result.code, 'subscription_unverified');
+  assert.deepEqual(secondLegs(dir4).map((e) => e.provider), ['claude']);
+  assert.ok(J4.ship_ready.T1);
+  // the confirmation round takes the same route order
+  const dir3 = world(t, [{ key: 'T1', phase: 'confirmation_owed', behaviour: { second_provider: { codex: 'fail' } } }], { routes });
+  const J3 = await settleAll(dir3);
+  assert.deepEqual(secondLegs(dir3).map((e) => [e.review_kind, e.provider]), [['confirmation', 'codex'], ['confirmation', 'claude']]);
+  assert.equal(J3.ops['rtest:T1:confirmation:rx-1'].same_provider, true);
+});
+
+test('second opinion: both routes unusable -> ONLY that ticket is Blocked second_opinion_unavailable (no gate call, no loop); independent tickets continue', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail', claude: 'fail' } } }, { key: 'T2' }, { key: 'T3', deps: ['T1'] }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1.code, 'second_opinion_unavailable');
+  assert.deepEqual(J.blocked.T1.attempts.map((a) => [a.op_id, a.outcome]), [['rtest:T1:review.second:rx-1', 'failed'], ['rtest:T1:review.second-2:rx-1', 'failed']]);
+  assert.equal(secondLegs(dir).length, 2, 'one attempt per route');
+  assert.equal(count(dir, (e) => e.kind === 'gate review' && e.ticket === 'T1'), 0);
+  assert.ok(J.ship_ready.T2, 'the independent ticket continued');
+  assert.equal(count(dir, (e) => e.ticket === 'T3'), 0, 'only the dependent holds');
+  const n = effects(dir).length;
+  await ticks(dir, 3);
+  assert.equal(effects(dir).length, n, 'no loop: nothing more is attempted');
+});
+
+test('second opinion provenance: a launched model that differs from the requested route is refused (never a pass, never a fallback)', { skip: SKIP }, async (t) => {
+  // (a) the carrier adapter built another model than the approved route names
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  const drift = { prepareAgent: (cfg) => { const p = prepareAgentTask(cfg); return cfg.provider === 'codex' && cfg.workdir.endsWith('/T1') ? { ...p, model: 'codex-other', args: [...p.args.slice(0, -2), 'codex-other', '-'] } : p; } };
+  const J = await settleAll(dir, drift);
+  assert.equal(J.blocked.T1.code, 'second_opinion_provenance_mismatch', JSON.stringify(J.blocked.T1));
+  assert.equal(secondLegs(dir).length, 0, 'nothing was launched on the drifted route');
+  assert.equal(J.ops['rtest:T1:review.second-2:rx-1'], undefined, 'a mismatch is a refusal, not a reason to try the next route');
+  assert.equal(count(dir, (e) => e.kind === 'gate review' && e.ticket === 'T1'), 0);
+  assert.ok(J.ship_ready.T2);
+  // (b) the provider reports it served another model than the one requested
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: 'claude-other-model' } } }], { routes: [FABLE_ROUTE] });
+  const J2 = await settleAll(dir2);
+  assert.equal(J2.blocked.T1.code, 'second_opinion_provenance_mismatch', JSON.stringify(J2.blocked.T1));
+  assert.match(J2.blocked.T1.reason, /claude-other-model/);
+  assert.equal(count(dir2, (e) => e.kind === 'gate review'), 0);
+  // the reported model matching the request passes
+  const dir3 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: 'claude-fable-5' } } }], { routes: [FABLE_ROUTE] });
+  assert.ok((await settleAll(dir3)).ship_ready.T1);
+});
+
+test('wave validation: an unknown provider or a missing second_opinion route is refused before any effect', { skip: SKIP }, async (t) => {
+  const cases = [
+    [[{ role: 'second_opinion', provider: 'nosuch', model: 'm-1' }], 'review_route_provider_unknown'],
+    [[{ role: 'second_opinion', provider: 'gemini', model: 'm-1' }], 'review_route_provider_unknown'], // a carrier provider without a verified adapter
+    [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], 'second_opinion_route_missing'],
+    [null, 'second_opinion_route_missing'],
+  ];
+  for (const [routes, code] of cases) {
+    const dir = world(t, [{ key: 'T1' }], { routes });
+    const r = await tick(opts(dir), worldDeps(dir));
+    assert.equal(r.code, 2, JSON.stringify(routes));
+    assert.equal(r.out.code, code, JSON.stringify(r.out));
+    assert.equal(effects(dir).length, 0);
+    assert.equal((await sweep(opts(dir), worldDeps(dir))).code, 0, 'the sweep never stops enforcing on a route problem');
+  }
+  // other roles are optional and ignored (no effect on routing)
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ role: 'primary', provider: 'codex', model: 'codex-primary-5' }, CODEX_ROUTE] });
+  assert.ok((await settleAll(dir)).ship_ready.T1);
+});
+
+test('a changed route list after approval is a plan change (wave_plan_changed), by the digest and by the persisted binding', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }], { routes: [CODEX_ROUTE] });
+  assert.equal((await tick(opts(dir), worldDeps(dir))).code, 0);
+  const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, review_routes: [CODEX_ROUTE, FABLE_ROUTE] }));
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.equal(r.code, 2);
+  assert.equal(r.out.code, 'wave_plan_changed');
+  // the same digest with another route list (the binding is persisted with the wave): refused too
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(m));
+  const D = worldDeps(dir).verifyWave().digest;
+  const r2 = await tick(opts(dir), worldDeps(dir, { readManifest: () => ({ ok: true, manifest: { ...m, review_routes: [FABLE_ROUTE] }, digest: D, problems: [] }) }));
+  assert.equal(r2.out.code, 'wave_plan_changed');
+  assert.deepEqual(routesOf(dir), [CODEX_ROUTE]);
+});
+
+test('the unreleased legacy same-provider route is gone: no reference to it anywhere in the skill', () => {
+  const needles = ['review' + '_second', 'secondOpinion' + 'Route', 'second_opinion_route' + '_unresolved'];
+  const root = join(HERE, '..');
+  const hits = [];
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) {
+    const f = join(d, e.name);
+    if (e.isDirectory()) { if (e.name !== 'node_modules') walk(f); } else if (/\.(mjs|cjs|js|md|json)$/.test(e.name)) { const s = readFileSync(f, 'utf8'); for (const n of needles) if (s.includes(n)) hits.push(`${f}: ${n}`); }
+  } };
+  walk(root);
+  assert.deepEqual(hits, []);
+  assert.ok(readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').includes('reviewRoutesOf'), 'the walk saw the supervisor source');
+});
+
+test('D10: a slow second-opinion leg is never killed for time and never triggers a fallback; its ticket alone waits', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'hang' } } }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  await tick(opts(dir), worldDeps(dir));
+  const codex = journal(dir).ops['rtest:T1:review.second:rx-1'];
+  await waitFor(() => secondLegs(dir).length === 1, 'codex leg started');
+  setClock(dir, 1000000000 + 48 * 3600 * 1e9); // two days later on the test clock
+  const s = await sweep(opts(dir), worldDeps(dir));
+  assert.equal(s.out.ops[codex.op_id], undefined, 'no deadline: the sweep never measures or signals it');
+  assert.ok(alive(codex.pgid), 'the slow leg is still running');
+  for (let i = 0; i < 3; i++) await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir);
+  assert.equal(J.ops['rtest:T1:review.second-2:rx-1'], undefined, 'no fallback because a leg is slow');
+  assert.equal(J.blocked.T1, undefined);
+  assert.equal(J.ship_ready.T1, undefined, 'never accepted while waiting');
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
+});
+
+test('a launch that never started (fork failure, throwing admission seam) is nothing_ran: retried, never a final no_progress', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }, { key: 'T2' }]);
+  const base = worldDeps(dir);
+  let forks = 0, seams = 0;
+  const over = {
+    startLauncher: (o) => (o.files.outFile.includes('T1__drive') && forks++ === 0 ? { pid: undefined, on() {}, stdin: null } : realStartLauncher(o)),
+    admitted: (argv) => { if (argv.includes('T2') && argv.includes('drive') && seams++ === 0) throw Object.assign(new Error('EAGAIN'), { code: 'EAGAIN' }); return base.admitted(argv); },
+  };
+  const J = await settleAll(dir, over);
+  assert.equal(J.ops['rtest:T1:drive:s1'].result.outcome, 'nothing_ran');
+  assert.equal(J.ops['rtest:T1:drive:s1'].result.cause, 'spawn_failed');
+  assert.equal(J.ops['rtest:T2:drive:s1'].result.outcome, 'nothing_ran');
+  assert.equal(J.ops['rtest:T2:drive:s1'].result.cause, 'EAGAIN');
+  assert.ok(J.ship_ready.T1 && J.ship_ready.T2, JSON.stringify(J.blocked));
+});
+
+test('an engine gate refusal that writes no engine event (worktree_mismatch, no_state, binding drift) is nothing_ran: retried, and the same cause twice parks no_progress naming it (D11: never a count Block)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'ship_owed', behaviour: { 'gate ship-ready': 'refuse_noevent' } }, { key: 'T2' }]);
+  const J = await settleAll(dir);
+  const gates = Object.values(J.ops).filter((o) => o.ticket === 'T1' && o.op === 'gate.ship-ready');
+  assert.ok(gates.every((o) => o.result.outcome === 'nothing_ran' && o.result.cause === 'worktree_mismatch'), JSON.stringify(gates.map((o) => o.result)));
+  assert.equal(gates.length, 2, 'the same refusal twice at the same seq: no third identical run');
+  assert.equal(J.blocked.T1, undefined, 'proven no progress parks (recomputed every tick), never a count-based journal Block');
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.equal(r.out.tickets.T1.parked, 'no_progress');
+  assert.equal(r.out.tickets.T1.cause, 'worktree_mismatch', 'the park names the cause');
+  assert.ok(J.ship_ready.T2);
+});
+
+test('tick and sweep start at decorrelated offsets (jitter), so their lock collisions do not repeat in lockstep', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'owner_stop' }]);
+  const waits = { tick: [], sweep: [] };
+  for (const job of ['tick', 'sweep']) for (const rnd of [0, 0.999]) {
+    const r = await SUP.main([job, '--wave', join(dir, 'manifest.json'), '--state-dir', join(dir, 'journal')], { ...worldDeps(dir), random: () => rnd, sleep: async (ms) => { waits[job].push(ms); } });
+    assert.equal(r.code, 0);
+  }
+  const { tick: T, sweep: W } = SUP.START_JITTER_MS;
+  assert.deepEqual(waits.tick.map((x) => x >= T.base && x < T.base + T.spread), [true, true]);
+  assert.deepEqual(waits.sweep.map((x) => x >= W.base && x < W.base + W.spread), [true, true]);
+  assert.notEqual(waits.tick[0], waits.tick[1], 'the offset is random, not fixed');
+  assert.ok(T.base + T.spread <= W.base && W.base + W.spread <= SUP.INTERVALS.sweep * 1000, 'the sweep starts between ticks, never at a tick start');
+});
+
+test('D10: the sweep never kills an admitted engine command past its estimate; an owner stop of its launcher group still reaches it THROUGH the real host-admit (signals forwarded)', { skip: SKIP, timeout: 200000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
+  const store = join(dir, 'host-store');
+  const viaHostAdmit = { admitted: (argv) => ({ file: process.execPath, args: [SUP.HOST_ADMIT, 'run', '--class', 'light', '--', process.execPath, join(dir, 'fake-engine.cjs'), ...argv.slice(1)], shell: false }),
+    env: { ...worldDeps(dir).env, AI_SKILLS_HOST_RESOURCES_DIR: store } };
+  await tick(opts(dir), worldDeps(dir, viaHostAdmit));
+  await waitFor(() => count(dir, (e) => e.kind === 'drive') === 1, 'the engine command started under host-admit');
+  const enginePid = effects(dir).find((e) => e.kind === 'drive').pid;
+  const op = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  assert.notEqual(enginePid, op.pid, 'the engine command is not the launcher the journal knows');
+  setClock(dir, 1000000000 + (SUP.DRIVE_BOUND_MS + 1) * 1e6);
+  const s = await sweep(opts(dir), worldDeps(dir, viaHostAdmit));
+  assert.deepEqual(s.out.ops[op.op_id], { charged_ms: SUP.DRIVE_BOUND_MS + 1, estimate_ms: SUP.DRIVE_BOUND_MS }, 'telemetry only');
+  const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
+  assert.equal(gone(enginePid), false, 'past its estimate the engine command keeps running');
+  process.kill(-op.pgid, 'SIGTERM'); // the owner ends it (the accepted slow-vs-hung limitation)
+  await waitFor(() => gone(enginePid), 'the engine command host-admit started is gone', { ms: 15000 });
+});
+
+// ------------------------------------------------------------------------------------------------- PR-5b review round 1 repairs
+
+test('provenance is explicit equality: a dated variant or any other reported model is refused; only the exact id passes', { skip: SKIP }, async (t) => {
+  for (const served of ['claude-fable-5-20261101', 'claude-fable-5-other', ['claude-sonnet-4-6', 'claude-fable-5'], ['claude-fable-5', 'claude-opus-4-6']]) {
+    const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: served } } }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
+    const J = await settleAll(dir);
+    assert.equal(J.blocked.T1?.code, 'second_opinion_provenance_mismatch', JSON.stringify(served));
+    assert.equal(J.ops['rtest:T1:review.second-2:rx-1'], undefined, 'never a fallback');
+    assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
+  }
+  const ok = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: ['claude-fable-5'] } } }], { routes: [FABLE_ROUTE] });
+  assert.ok((await settleAll(ok)).ship_ready.T1, 'the exact requested id passes');
+  const codex = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE] }); // codex reports no model: adapter-level only
+  assert.ok((await settleAll(codex)).ship_ready.T1);
+});
+
+test('route model ids: real provider ids are accepted at validation (no shape guess); an alias is caught at run time by served-model equality', { skip: SKIP }, async (t) => {
+  for (const model of ['o3', 'codex-mini-latest', 'gpt-5']) {
+    const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ role: 'second_opinion', provider: 'codex', model }] });
+    assert.ok((await settleAll(dir)).ship_ready.T1, model);
+  }
+  // an alias that is a syntactically valid id passes validation; the provider reports the full id it resolved to -> mismatch
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: 'claude-fable-5' } } }], { routes: [{ role: 'second_opinion', provider: 'claude', model: 'fable' }] });
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1?.code, 'second_opinion_provenance_mismatch');
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
+});
+
+test('provenance: a reported model name the telemetry sanitizer would drop is a mismatch, not silently ignored', { skip: SKIP }, async (t) => {
+  for (const served of [['claude-fable-5', ''], ['claude-fable-5', 'bad name'], ['claude-fable-5', 'x'.repeat(200)]]) {
+    const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: served } } }], { routes: [FABLE_ROUTE] });
+    assert.equal((await settleAll(dir)).blocked.T1?.code, 'second_opinion_provenance_mismatch', JSON.stringify(served));
+  }
+});
+
+test('an unmapped builder tier (provider-default) of a reviewer provider Blocks the ticket before any review leg, naming the fix', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2', phase: 'review_owed' }, { key: 'T3' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  for (const [k, b] of [['T1', 'claude:provider-default'], ['T2', 'codex:provider-default']]) { const S = readState(dir, k); S.builders = [b]; writeState(dir, k, S); }
+  const J = await settleAll(dir);
+  for (const k of ['T1', 'T2']) {
+    assert.equal(J.blocked[k]?.code, 'reviewer_independence_unmapped_builder', k);
+    assert.match(J.blocked[k].reason, /modelMap/);
+    assert.equal(count(dir, (e) => e.ticket === k && e.kind === 'agent'), 0, `${k}: no review leg ran`);
+  }
+  assert.ok(J.ship_ready.T3);
+  // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
+  const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
+  const S2 = readState(dir2, 'T1'); S2.builders = ['codex:provider-default']; writeState(dir2, 'T1', S2);
+  assert.ok((await settleAll(dir2)).ship_ready.T1, 'review proceeds');
+  assert.equal(count(dir2, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
+  // the same roster when the Codex fallback is about to launch: the routes are spent -> second_opinion_unavailable naming it
+  const dir3 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { claude: 'fail' } } }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
+  const S3 = readState(dir3, 'T1'); S3.builders = ['codex:provider-default']; writeState(dir3, 'T1', S3);
+  const J3 = await settleAll(dir3);
+  assert.equal(J3.blocked.T1?.code, 'second_opinion_unavailable');
+  assert.match(J3.blocked.T1.reason, /reviewer_independence_unmapped_builder/);
+  assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0, 'the ineligible fallback never launched');
+});
+
+test('a fallback second opinion the gate refuses Blocks the ticket second_opinion_unavailable (never a permanent gate_refused park)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail' }, 'gate review': 'refuse_claude_second' } }, { key: 'T2' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1?.code, 'second_opinion_unavailable', JSON.stringify(J.blocked.T1));
+  assert.match(J.blocked.T1.reason, /reviewer_is_builder/);
+  assert.ok(J.ship_ready.T2);
+});
+
+test('uninstall works for a manifest with no or invalid routes', { skip: SKIP }, (t) => {
+  const dir = world(t, [{ key: 'T1' }], { routes: null });
+  const o = { manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal'), home: join(dir, 'h') };
+  assert.equal(installPlan(o, worldDeps(dir)).code, 2, 'install still refuses');
+  const r = installPlan({ ...o, remove: true, write: true }, worldDeps(dir));
+  assert.equal(r.code, 0);
+  assert.equal(r.out.outcome, 'removed');
 });

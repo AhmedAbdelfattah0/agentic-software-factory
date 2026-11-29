@@ -169,12 +169,13 @@ test('E3c [D8] the declared setup-first order runs as declared and gives the set
   assert.deepEqual(fx2.readState().local_proof.commands.map(c => [c.name, c.result]), [['reset', 'pass'], ['read', 'pass']]);
 });
 
-// ------------------------------------------------------------------ E4: per-entry deadline; only the hung entry re-runs
+// ------------------------------------------------------------------ E4: per-entry estimate (D10: telemetry); only the failed entry re-runs
 
-test('E4 a hung entry is killed at its own deadline and named; the next prove re-runs only it (and its declared setup)', { skip: WIN_SKIP }, async (t) => {
+test('E4 (D10) an entry past its own duration estimate is never killed; a failed entry is named and the next prove re-runs only it (and its declared setup)', { skip: WIN_SKIP }, async (t) => {
   const holder = fixture(t, { commit: true, config: { ...EARLY, testCommands: {} } });
   const release = join(holder.root, 'release');
-  const hang = `require('fs').existsSync(${J(release)}) || setInterval(() => {}, 1000)`;
+  // D10: runs 2 s, past its 1.5 s estimate, then fails until released (no timer ends it)
+  const hang = `setTimeout(() => process.exit(require('fs').existsSync(${J(release)}) ? 0 : 1), 2000)`;
   const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: {
     lint: entry(holder.root, 'lint'),
     seed: entry(holder.root, 'seed', '', { resource: 'db', role: 'setup' }),
@@ -182,15 +183,12 @@ test('E4 a hung entry is killed at its own deadline and named; the next prove re
     unit: entry(holder.root, 'unit') } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  const started = Date.now();
   const p = fx.gate('prove', {});
-  const took = Date.now() - started;
-  refused(p, 'proof_entry_timeout');
-  assert.match(p.out.reasons.join(' '), /slow/, 'the timed-out entry is named');
-  assert.ok(took < 45000, `killed at its own 1.5 s deadline, not the run-wide 120 s (${took} ms)`);
+  refused(p, 'proof_failed');
+  assert.match(p.out.reasons.join(' '), /proof entry slow failed/, 'the failed entry is named');
   const lp = fx.readState().local_proof;
   const row = (n) => lp.commands.find(c => c.name === n);
-  assert.deepEqual([row('slow').timed_out, row('slow').timeout_ms, row('slow').result], [true, 1500, 'fail']);
+  assert.deepEqual([row('slow').timed_out, row('slow').timeout_ms, row('slow').result], [false, 1500, 'fail'], 'never timed out; the estimate is recorded');
   assert.deepEqual(['lint', 'seed', 'unit'].map(n => row(n).result), ['pass', 'pass', 'pass'], 'the other entries ran to completion');
   assert.deepEqual(proofLog(holder), ['lint', 'seed', 'slow', 'unit']);
   writeFileSync(release, '');
@@ -199,6 +197,8 @@ test('E4 a hung entry is killed at its own deadline and named; the next prove re
   const again = fx.readState().local_proof;
   assert.deepEqual(again.commands.map(c => [c.name, c.result, c.reused === true]),
     [['lint', 'pass', true], ['seed', 'pass', false], ['slow', 'pass', false], ['unit', 'pass', true]]);
+  const slow = fx.readState().attempts.filter(a => a.node === 'slow' && a.kind === 'proof').at(-1);
+  assert.equal(slow.deadline?.limit_ms ?? 1500, 1500);
 });
 
 // ------------------------------------------------------------------ E5: no proof reuse when an input changed

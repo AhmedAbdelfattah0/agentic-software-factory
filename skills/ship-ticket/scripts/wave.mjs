@@ -14,6 +14,12 @@
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
  * PR-5 adds two optional keys: `merge_strategy` ('owner' | 'automatic', absent = owner) and `width_reason` (one line).
+ * PR-5b (S7 Option A) adds the optional `review_routes`: an ORDERED, owner-configured list of generic review routes
+ * `{ role, provider, model, budget_ms? }` (role/provider safe ids, model a model id, budget_ms 1000..3600000: an informational duration estimate, never a kill bound, owner D10). It is shape-only
+ * here: which provider ids exist is the carrier's adapter lookup, and which roles a supervised wave needs is the supervisor's
+ * check (supervisor.mjs loadWave: a `second_opinion` route is required). Bound to approval by the manifest digest like every key.
+ * PR-6a adds `publication` ('none' | 'pull_request', absent = none): whether the owner-approved wave authorizes the supervisor
+ * to push each SHIP_READY ticket's branch and open its PR (never merge). Absent keeps the PR-5 owner_publish handoff.
  * DIGEST = sha256 of the manifest FILE BYTES (LF only; CRLF refused). It holds no plan digest (that would be circular).
  * BINDING: each ticket plan's narrative (outside the RUN-STATE block) carries exactly one line `wave: <WAVE-ID> sha256:<digest>`;
  * the ticket's START already binds the narrative (brief.mjs planDigest/startCheck), so no new authority event or START field.
@@ -44,11 +50,35 @@ export const RELEASE_MODES = Object.freeze(['manual']); // the ONLY accepted val
 export const DEFAULT_RELEASE_MODE = 'manual';
 /**
  * PR-5 (S7a, §7.2/C3): the run-start merge strategy, persisted with the manifest digest and enforced by the supervisor for the
- * whole wave. Optional (absent = 'owner'), so every manifest approved before it keeps its bytes and digest. `automatic` is
- * accepted and persisted, but no merge executor exists yet (PR-6b): the supervisor never merges under either value.
+ * whole wave. Optional (absent = 'owner'), so every manifest approved before it keeps its bytes and digest. Under `owner` the
+ * supervisor never merges; under `automatic` only the PR-6b merge executor (merge-ops.mjs) merges, and only a ticket inside
+ * the explicit AC1 scope below with every §7.2 condition holding.
  */
 export const MERGE_STRATEGIES = Object.freeze(['owner', 'automatic']);
 export const DEFAULT_MERGE_STRATEGY = 'owner';
+// ---- PR-6b (AC1/AC4) begin: the explicit Automatic Merge scope, digest-bound like every manifest field ----
+/** The four AC1 sensitive classes; `merge_scope` must name each with an explicit yes or no. */
+export const SENSITIVE_CLASSES = Object.freeze(['migrations', 'payments', 'rls', 'deployment_prerequisites']);
+export const MERGE_SCOPE_TICKETS = Object.freeze(['all', 'STANDARD-only']);
+export const MERGE_PROFILES = Object.freeze(['STANDARD', 'ELEVATED']);
+/**
+ * `merge_scope` (only with merge_strategy `automatic`; absent there = nothing is covered): { tickets: all|STANDARD-only, one
+ * boolean per SENSITIVE_CLASSES key, deploy_environments: [GitHub environment names the run's approved authority covers when
+ * a merge deploys to them (AC4); empty = none] }. Per ticket `merge_class` (optional; absent = undeclared = not covered under
+ * automatic): { profile: STANDARD|ELEVATED, sensitive: [SENSITIVE_CLASSES members] }.
+ */
+const MERGE_SCOPE_SCHEMA = { object: { tickets: 'string', migrations: 'boolean', payments: 'boolean', rls: 'boolean', deployment_prerequisites: 'boolean',
+  deploy_environments: { arrayOf: 'string' } }, optional: true };
+const MERGE_CLASS_SCHEMA = { object: { profile: 'string', sensitive: { arrayOf: 'string' } }, optional: true };
+const ENV_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}$/;
+// ---- PR-6b end ----
+/**
+ * PR-6a (S7b publication, §7.2): the run-start publication authorization, digest-bound with the manifest and persisted in the
+ * supervisor's wave binding. Optional (absent = 'none'): every manifest approved before it keeps its bytes, digest and the
+ * owner_publish handoff. 'pull_request' authorizes push + PR creation for SHIP_READY tickets; it never authorizes a merge.
+ */
+export const PUBLICATIONS = Object.freeze(['none', 'pull_request']);
+export const DEFAULT_PUBLICATION = 'none';
 /** `width_reason` (optional): why the wave runs at its heavy_slots width; one line of at most 500 characters. */
 export const WIDTH_REASON_MAX = 500;
 export const DEP_MODES = Object.freeze(['ship_ready', 'merged']);
@@ -69,10 +99,12 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
   dep_mode: { enum: DEP_MODES }, resources: { arrayOf: 'string' },
-  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean' } };
+  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA } };
+const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
   schema: { enum: [WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
-  heavy_slots: 'posint', merge_strategy: '?string', width_reason: '?string', tickets: { arrayOf: TICKET_SCHEMA } } };
+  heavy_slots: 'posint', merge_strategy: '?string', merge_scope: MERGE_SCOPE_SCHEMA, width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
+  publication: '?string', tickets: { arrayOf: TICKET_SCHEMA } } };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const hasDots = (p) => p.split('/').some((s) => s === '' || s === '.' || s === '..');
@@ -88,8 +120,28 @@ const safeWorktree = (p) => {
 };
 const safeBranch = (b) => typeof b === 'string' && BRANCH.test(b) && !b.includes('..') && !b.includes('//') && !b.endsWith('/') && !b.endsWith('.') && !b.endsWith('.lock');
 const safeReason = (r) => typeof r === 'string' && r.length > 0 && r.length <= WIDTH_REASON_MAX && !/[\r\n\0]/.test(r);
+/** PR-5b: the accepted range of a route's budget_ms, an informational duration ESTIMATE (telemetry only, never a timeout; owner D10). */
+export const ROUTE_BUDGET_MS = Object.freeze({ min: 1000, max: 3600000 });
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$/;
+/** Problems of an optional review route list: unsafe role/provider/model, a budget out of range, a duplicate route. */
+function routeProblems(routes) {
+  if (routes === undefined) return [];
+  const out = [], seen = new Set();
+  routes.forEach((r, i) => {
+    if (!SAFE_ID.test(r.role) || !SAFE_ID.test(r.provider) || !MODEL.test(r.model)) out.push(`review_routes[${i}]: role and provider must be safe ids and model a model id`);
+    if (r.budget_ms !== undefined && (r.budget_ms < ROUTE_BUDGET_MS.min || r.budget_ms > ROUTE_BUDGET_MS.max)) out.push(`review_routes[${i}]: budget_ms must be ${ROUTE_BUDGET_MS.min}..${ROUTE_BUDGET_MS.max}`);
+    const k = JSON.stringify([r.role, r.provider, r.model]);
+    if (seen.has(k)) out.push(`review_routes[${i}]: route ${r.role} ${r.provider}:${r.model} is listed twice`);
+    seen.add(k);
+  });
+  return out;
+}
+/** The manifest's review routes of `role`, in their approved order (other roles ignored; absent = none). */
+export const reviewRoutesOf = (m, role) => (Array.isArray(m?.review_routes) ? m.review_routes : []).filter((r) => r?.role === role);
 /** The manifest's merge strategy (absent = owner). */
 export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEGY;
+/** The manifest's publication authorization (absent = none). */
+export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
 const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length)));
 
 // ---- manifest ---------------------------------------------------------------------------------------------------
@@ -122,7 +174,16 @@ export function validateManifest(m) {
   if (!SAFE_WAVE_ID.test(m.wave_id)) add('wave_id_invalid', 'wave_id must be a safe id');
   if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode)) add('release_mode_unsupported', `release_mode ${JSON.stringify(m.release_mode)} is reserved; only ${RELEASE_MODES.join(', ')} is accepted in v1`);
   if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy)) add('wave_merge_strategy_invalid', `merge_strategy must be one of ${MERGE_STRATEGIES.join(', ')}`);
+  if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication)) add('wave_publication_invalid', `publication must be one of ${PUBLICATIONS.join(', ')}`);
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
+  // PR-6b: an explicit scope exists only under automatic; every class is a stated yes/no (the closed schema requires each key)
+  if (m.merge_scope !== undefined) {
+    if (m.merge_strategy !== 'automatic') add('wave_merge_scope_invalid', 'merge_scope is the Automatic Merge scope: it needs merge_strategy automatic');
+    if (!MERGE_SCOPE_TICKETS.includes(m.merge_scope.tickets)) add('wave_merge_scope_invalid', `merge_scope.tickets must be one of ${MERGE_SCOPE_TICKETS.join(', ')}`);
+    const envs = m.merge_scope.deploy_environments;
+    if (!envs.every((e) => ENV_NAME.test(e)) || new Set(envs).size !== envs.length) add('wave_merge_scope_invalid', 'merge_scope.deploy_environments must be distinct environment names');
+  }
+  for (const p of routeProblems(m.review_routes)) add('wave_review_routes_invalid', p);
   if (m.heavy_slots > HEAVY_SLOTS_MAX) add('wave_heavy_slots_invalid', `heavy_slots must be 1..${HEAVY_SLOTS_MAX}`);
   if (m.tickets.length === 0) add('wave_empty', 'a wave needs at least one ticket');
   const keys = new Set(), dupKeys = new Set();
@@ -137,6 +198,8 @@ export function validateManifest(m) {
     if (!safeWorktree(t.worktree)) add('wave_path_unsafe', `worktree ${JSON.stringify(t.worktree)} must be an absolute POSIX or drive path with no empty, . or .. segment`, tk);
     if (!safeBranch(t.branch)) add('wave_branch_invalid', `branch ${JSON.stringify(t.branch)} is not a safe branch name`, tk);
     for (const o of t.owns ?? []) if (!safeRelPath(o)) add('wave_path_unsafe', `owns ${JSON.stringify(o)} must be a safe repo-relative path`, tk);
+    if (t.merge_class !== undefined && (!MERGE_PROFILES.includes(t.merge_class.profile) || !t.merge_class.sensitive.every((c) => SENSITIVE_CLASSES.includes(c))
+      || new Set(t.merge_class.sensitive).size !== t.merge_class.sensitive.length)) add('wave_merge_class_invalid', `merge_class needs profile ${MERGE_PROFILES.join('|')} and distinct sensitive classes of ${SENSITIVE_CLASSES.join(', ')}`, tk);
     for (const r of t.resources) if (!safeResource(r)) add('wave_resource_invalid', `resource ${JSON.stringify(r)} must be <prefix>:<name> with a prefix of ${RESOURCE_PREFIXES.join(' ')}`, tk);
     if (new Set(t.deps).size !== t.deps.length) add('wave_dep_duplicate', 'a dependency is listed twice', tk);
     for (const d of t.deps) {
@@ -155,7 +218,8 @@ export function validateManifest(m) {
 }
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
-  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid']);
+  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_scope_invalid', 'wave_merge_class_invalid',
+  'wave_publication_invalid']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {

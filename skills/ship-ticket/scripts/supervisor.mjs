@@ -5,28 +5,35 @@
  * carrier's routing (carrier.mjs prepareAgentTask: the same tier -> modelMap code as every writer), the engine's durable
  * launcher (engine-io.mjs startLauncher: own process group, release handshake, atomic completion envelope), the engine's
  * process identity (engine-quiesce.mjs), the persisted deadline record (lib/deadline.mjs) and its durable I/O
- * (supervisor-journal.mjs on lib/durable-io.mjs). It adds no scheduler, no new store beyond the one wave journal, and no
- * merge: Automatic Merge is persisted and enforced as "never merged here" until the merge executor (PR-6b) exists.
+ * (supervisor-journal.mjs on lib/durable-io.mjs). It adds no scheduler and no new store beyond the one wave journal. The merge
+ * (PR-6b) is merge-ops.mjs: never under Owner Merge; under Automatic Merge only inside the explicit AC1 scope with every
+ * §7.2 condition re-read at act time, as a launch op of this same protocol (a detached child, never under the journal lock).
  *
  * CLI (exit 0 done, 2 refused, 1 usage):
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
- *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   deadline enforcement, never under the journal lock
+ *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
  *   supervisor.mjs install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]
  *     prints the two LaunchAgent plists (tick, sweep) and their paths; only `--write true` writes (or removes) them, and only
  *     under ~/Library/LaunchAgents. It never runs launchctl: bootstrapping is an owner action (H3).
  *
  * TICK (one-shot; launchd StartInterval, no KeepAlive): take the journal lock (busy -> exit, no overlap), record its own
- * identity and bound, bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
+ * identity and duration record (D10: telemetry, never a bound), bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
  * dependents hold and independent tickets continue): readRun + nextStep and at most one effect:
  *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-admission adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
+ *                                              (second opinion: the approved manifest routes, see SECOND OPINION below)
  *   dispatch review confirmation            -> primary + second-opinion legs, then the collect op (no reconciliation)
- *   stop owner_publish                      -> recorded ship-ready; merge per the persisted strategy (never merged here)
+ *   stop owner_publish                      -> PR-6a: when the manifest authorizes `publication: pull_request`, first the
+ *                                              publication ops of publish-ops.mjs (adopt the SHIP commit, push it, open the
+ *                                              PR), each a journal op with its own classifier; then (PR-6b) merge-ops.mjs
+ *                                              mergeStep per the persisted strategy (Owner Merge: validate and record
+ *                                              awaiting_owner_merge; Automatic Merge: scope, the recorded publication, merge op)
  *   stop after two failed review rounds     -> an RCA op (routed agent task) -> a different evidence-backed path ->
- *                                              `succeed` (PR-4b: not merged, refused -> ticket Blocked), else ticket Blocked
+ *                                              `succeed` (PR-4b: run-engine succeed --plan, then the record with the RCA;
+ *                                              a refusal -> ticket Blocked), else ticket Blocked
  *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
  *   every other engine stop                 -> PARKED (recomputed every tick from the engine; never journal-Blocked)
  * Journal-Blocked (permanent for this wave) is reserved for the supervisor's own dead ends: an exhausted ambiguous op, a
@@ -40,63 +47,95 @@
  * byte -> acted. So an op at intent without a pid was never released (re-acted under the same id); with a pid it is
  * ambiguous (never replayed; the envelope or the group identity settles it, else bounded re-probe -> Blocked).
  *
- * SWEEP (a separate launchd job, so a hung tick cannot stop enforcement): `run-engine reconcile --deadlines true` per
- * durable run (bounded subprocess), then the journal's own ops and the running tick: lock-free read, persisted deadline
- * observed with the clock resolveSweepClock allows, only an identity-VERIFIED expired group is signalled (killGroup), and
- * the timeout is recorded only if the journal lock is free (else the next tick settles it from the group identity).
- * UNQUALIFIED: lib/deadline MEASUREMENT_QUALIFIED is false (G0 not passed), so in production resolveSweepClock gives no
- * clock and the sweep measures and signals nothing (reported `unmeasured`); tests inject a testClock().
+ * SWEEP (a separate launchd job): `run-engine reconcile --deadlines true` per durable run (a bounded bookkeeping subprocess:
+ * the engine's recovery pass), then a lock-free read of the journal's own ops and the running tick, whose persisted duration
+ * record is observed with the clock resolveSweepClock allows (D10, owner 2026-11-28: execution duration is passive
+ * telemetry; the sweep never signals or ends an op or a tick because of elapsed time, however far past its estimate; a slow
+ * op and a hung one cannot be told apart and both keep running: accepted limitation). In production resolveSweepClock gives
+ * no clock (MEASUREMENT_QUALIFIED false) and the sweep reports each op `unmeasured`; tests inject a testClock().
+ *
+ * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
+ * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
+ * wave binding, so a changed list is `wave_plan_changed`). A provider id is resolved only through the carrier's adapter lookup
+ * (supportsAgentProvider; an unknown id or no second_opinion route refuses the wave). ONE attempt per route, in order; the
+ * next route only after the previous one ACTUALLY failed (non-zero exit, refusal, launch failure, provider unavailable, usage
+ * limit, no artifact). Owner D10: duration is passive telemetry, so a second-opinion leg has NO deadline: a slow leg keeps
+ * its ticket waiting (ticket-local, never skipped, never accepted); a route's budget_ms is informational only. None usable
+ * -> that ticket alone is Blocked
+ * `second_opinion_unavailable`. Provenance: the requested route is stamped at intent; what the carrier adapter built (provider,
+ * model, argv) and, when the provider reports it, the model it served must match it, else `second_opinion_provenance_mismatch`
+ * (a refusal, never a pass and never a fallback). The artifact's route and reviewer_identity are stamped `<provider>:<model>`
+ * from the launch; the collect op records `second_opinion: <provider:model>` and `same_provider` (vs the primary's provider).
  *
  * PR-2 SEAM: real host admission is `host-admit.mjs run -- <cmd>` (merged with PR-2: claim, derived weight, stdout passed
  * through, a hold exits ADMISSION_HELD_EXIT 75; a permanent refusal exits 2 and reads as nothing_ran). Every heavy command goes
  * through `admittedCommand` only, so it is re-pointed in one place; exit ADMISSION_HELD_EXIT is read as "held, nothing ran".
+ * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
+ * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
-import { prepareAgentTask, childEnv, verifySubscription, spawnSpec } from './carrier.mjs';
+import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
+import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
-import { groupIdentity, killGroup, leaderStart, processInfo, sameStart } from './engine-quiesce.mjs';
+import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
+import { opResult } from './engine-attempts.mjs';
+// ---- PR-6b merge (begin) ----
+import { mergeStep, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+// ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
 export const RUN_ENGINE = join(HERE, 'run-engine.mjs');
 export const HOST_ADMIT = join(HERE, 'host-admit.mjs');
-/** The tick's own bound (also its in-process watchdog); the sweep kills a tick past it (identity-verified). */
+/**
+ * D10: recorded duration ESTIMATES (persisted in each op's and the tick's `deadline` record, field names unchanged), never a
+ * limit: no timer, sweep or settle ends anything when one is exceeded.
+ */
 export const TICK_BOUND_MS = 15 * 60 * 1000;
-/** F3: a persisted bound on each supervisor-launched `drive` (supplementary liveness watchdog, not the attempt deadlines). */
 export const DRIVE_BOUND_MS = 4 * 60 * 60 * 1000;
 export const GATE_BOUND_MS = 2 * 60 * 60 * 1000;
 export const AGENT_BOUND_MS = 45 * 60 * 1000;
+const PROVENANCE_MISMATCH = 'second_opinion_provenance_mismatch';
 export const RECONCILE_BOUND_MS = 120 * 1000;
 /** PR-2 seam: the exit status by which `host-admit run` reports "held, the command did not run" (host-admit.mjs owns it). */
 export { ADMISSION_HELD_EXIT };
 /**
  * Outcomes that mean NOTHING RAN (the command never took effect in the engine): re-tried under a derived generation
  * `<gen>.r<k>`. `held`: admission held it; `nothing_ran`: the engine recorded nothing (its run lock was held, a
- * usage/bad_input refusal, a wrapper failure, a kill). D11 (owner decision 2026-11-28): no count ends the retries.
- * A host hold and a held run lock (LOCK_CODES) are WAITS, re-tried every tick without limit. Any other nothing-ran
- * cause that repeats IDENTICALLY (the same cause twice in a row at the same engine seq: the generation base) is
- * proven no progress: the ticket parks `no_progress` (recomputed every tick, never journal-Blocked) until the engine
- * state moves.
+ * usage/bad_input refusal, an eventless gate refusal, a wrapper or fork failure, a kill). D11 (owner decision 2026-11-28):
+ * no count ends the retries. A host hold and a held run lock (LOCK_CODES) are WAITS, re-tried without limit (an admission
+ * hold is paced below, PR-5b; never a Block). Any other nothing-ran cause that repeats IDENTICALLY (the same cause twice in
+ * a row at the same engine seq: the generation base) is proven no progress: the ticket parks `no_progress` (recomputed
+ * every tick, never journal-Blocked) until the engine state moves.
  */
 const RETRYABLE = new Set(['held', 'nothing_ran']);
+/** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
+export const HOLD_RETRY_BASE_MS = 60 * 1000;
+export const HOLD_RETRY_MAX_MS = 30 * 60 * 1000;
+export const HOLD_LONG_MS = 24 * 60 * 60 * 1000;
+/** PR-5b: tick and sweep start at decorrelated offsets (launchd starts both at load), so lock collisions do not repeat in lockstep. */
+export const START_JITTER_MS = Object.freeze({ tick: Object.freeze({ base: 0, spread: 15000 }), sweep: Object.freeze({ base: 20000, spread: 20000 }) });
 /** How long a settle waits for a launcher's group to vanish after its envelope before counting a probe. */
 const QUIESCE_WAIT_MS = 3000;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+/** D10: outcomes of a finished op that carry a valid result (an agent that exited 0, an engine command that recorded its own). */
+const VALID_OUTCOMES = new Set(['ran', 'collected', 'refused']);
 const LOCK_CODES = new Set(['lock_held', 'lock_timeout']);
 /** A nothing-ran outcome that is a wait for a real resource (host admission, another holder of the run lock). */
 const isWait = (r) => r?.outcome === 'held' || (r?.outcome === 'nothing_ran' && LOCK_CODES.has(r.cause));
@@ -131,8 +170,35 @@ export async function requestAuthority(J, key, event, why) {
   return { refused: true, needs: event };
 }
 
-/** PR-4b seam: `run-engine succeed` (successor generation) is not merged, so every succession is refused here. */
-export const succeedUnavailable = async () => { throw coded('succession_unavailable', 'run-engine succeed (PR-4b) is not merged: the recovery path cannot execute yet'); };
+/** The bound of each `run-engine succeed` call (it reads git and the remote, runs nothing heavy: never a launch op). */
+export const SUCCEED_BOUND_MS = 120 * 1000;
+/**
+ * PR-4b seam: the recovery path's successor generation, through the engine's own CLI (`run-engine succeed`; the engine is the
+ * one lifecycle owner of the transition). `--plan true` names the transition the work tree asks for (kind, changed paths);
+ * the record then carries the RCA { differs, evidence } (§7.1: what the different path changes, and the evidence). Any refusal
+ * (nothing changed, out of scope, an engine without succession, a run without config.succession) throws its engine code, so
+ * recover() Blocks the ticket alone. -> { generation, kind } on success.
+ */
+export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
+  const call = (extra) => {
+    const r = run(process.execPath, [...argv, ...extra], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+    let out = null;
+    try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+    if (r.status === 0 && out?.ok === true) return out;
+    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}`));
+  };
+  const plan = call(['--plan', 'true']).transition;
+  const record = { kind: plan.kind, reason: `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`, ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
+    rca: { differs: rca.differs, evidence: rca.evidence } };
+  const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
+  try {
+    const file = join(dir, 'record.json');
+    writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const out = call(['--input', file]);
+    return { generation: out.generation.g, kind: out.generation.kind };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
 
 const defaultDeps = () => ({
   verifyWave, readTicket,
@@ -146,21 +212,29 @@ const defaultDeps = () => ({
   verifySubscription,
   startLauncher,
   isAlive: (pgid) => groupAlive(pgid),
+  opResult, // D10: the one owner of a launch op's result (engine-attempts.mjs); a seam only for the TOCTOU test
   armClock: undefined, // the real clock (arming only); tests pass a testClock()
   sweepClock: undefined, // resolveSweepClock: no clock while MEASUREMENT_QUALIFIED is false
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
-  succeed: succeedUnavailable,
-  // The second opinion routes through the approved DAG's modelMap like every task: its tier key `review_second`.
-  secondOpinionRoute: (t, S) => (typeof S?.config?.modelMap?.review_second === 'string'
-    ? { provider: S.config.provider, modelMap: { strong: S.config.modelMap.review_second }, billing: S.config.billing } : null),
+  succeed: (t, rca) => succeedViaEngine(t, rca),
+  prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
+  now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
+  publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
+  // ---- PR-6b merge (begin): the engine state file the merge child re-hashes (the tick read owner_publish from these bytes) ----
+  stateFile: (t) => enginePaths(t.worktree, t.key)?.state ?? null,
+  // ---- PR-6b merge (end) ----
 });
 
 /** Injected deps over the defaults; an injected `undefined` keeps the default. */
 const withDefaults = (d) => { const out = defaultDeps(); for (const [k, v] of Object.entries(d ?? {})) if (v !== undefined) out[k] = v; return out; };
 
-/** The sweep's bounded `reconcile --deadlines` only (never under the journal lock; every other engine command is a launch op). */
+/**
+ * The sweep's bounded `reconcile --deadlines` only (never under the journal lock; every other engine command is a launch op).
+ * Its timeout is an infrastructure bound on the sweep's own bookkeeping command (it runs and waits on no development work;
+ * a killed reconcile loses nothing and the next sweep repeats it), not an execution ceiling (D10).
+ */
 function runEngine(argv, timeout) {
   const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
   let json = null;
@@ -175,7 +249,7 @@ function runEngine(argv, timeout) {
  * e.g. a finished ticket's worktree removed) is `partial`: those tickets are listed in `unbound` and parked, the others
  * continue. The caller accepts a partial wave only after a fully verified first tick bound the same digest.
  */
-function loadWave(manifestPath, deps) {
+function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   const v = deps.verifyWave(manifestPath);
   const partial = !v.ok && v.code === 'wave_unapproved' && typeof v.digest === 'string' && !(v.unlisted ?? []).length && isObj(v.tickets);
   if (!v.ok && !partial) return { ok: false, code: v.code ?? 'wave_unverified', problems: v.problems ?? [] };
@@ -183,7 +257,29 @@ function loadWave(manifestPath, deps) {
   if (!p.ok) return { ok: false, code: p.problems[0]?.code ?? 'wave_manifest_unreadable', problems: p.problems };
   if (p.digest !== v.digest) return { ok: false, code: 'wave_manifest_moved', problems: [] };
   const unbound = partial ? Object.fromEntries(Object.entries(v.tickets).filter(([, x]) => !x?.ok).map(([k, x]) => [k, x?.reason ?? 'unbound'])) : {};
-  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest) };
+  // the sweep skips the route check: deadline enforcement of live ops never stops on a route configuration problem
+  const routes = checkRoutes ? reviewRoutesCheck(p.manifest) : { ok: true, all: [], second: [] };
+  if (!routes.ok) return { ok: false, code: routes.code, problems: [{ code: routes.code, detail: routes.detail }] };
+  // owner Q3 (PR-6b): Automatic Merge merges only what PR-6a published, so without `publication: pull_request` nothing could
+  // ever merge: a configuration error refused up front (the sweep skips it, like the route check), never a wait
+  if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
+    return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
+  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
+    publication: publicationOf(p.manifest) };
+}
+
+/**
+ * PR-5b: a supervised wave's review routes (the manifest object itself is checked: wave.mjs validates the shape when it parses
+ * the file). Every provider id must have a verified carrier adapter; a `second_opinion` route is required. Other roles are
+ * optional and not routed by this release.
+ */
+function reviewRoutesCheck(m) {
+  const all = Array.isArray(m?.review_routes) ? m.review_routes : [];
+  const unknown = all.find((r) => !isObj(r) || !supportsAgentProvider(r.provider));
+  if (unknown) return { ok: false, code: 'review_route_provider_unknown', detail: `review route provider ${JSON.stringify(unknown?.provider)} has no verified carrier adapter` };
+  const second = reviewRoutesOf(m, 'second_opinion');
+  if (!second.length) return { ok: false, code: 'second_opinion_route_missing', detail: 'the approved wave manifest names no second_opinion review route: the mandatory second opinion has no route' };
+  return { ok: true, all, second: second.map((r) => ({ provider: r.provider, model: r.model })) };
 }
 
 const live = (o) => o.state !== 'recorded';
@@ -196,12 +292,15 @@ const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution
 // ---------------------------------------------------------------------------------------------------- launch ops
 
 function readJsonFile(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
+/** A drive output whose judgments are all obsolete token codes (D9 usage.mjs withoutObsoleteTokenJudgments). */
+const tokenOnly = (file) => { const d = readJsonFile(file); return isObj(d) && d.outcome === 'judgment' && Array.isArray(d.judgments) && d.judgments.length > 0 && withoutObsoleteTokenJudgments(d.judgments).length === 0; };
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
 /** The op's files in its ticket's run directory (deterministic from the op id). */
 function opFiles(dir, id) {
   const base = join(dir, id.replace(/:/g, '__'));
-  return { prompt: `${base}.prompt`, out: `${base}.out`, envelope: `${base}.envelope.json`, receipt: `${base}.receipt`, input: `${base}.input.json`, brief: `${base}.repair-brief.md` };
+  return { prompt: `${base}.prompt`, out: `${base}.out`, envelope: `${base}.envelope.json`, receipt: `${base}.receipt`, input: `${base}.input.json`, brief: `${base}.repair-brief.md`,
+    spec: `${base}.publish.json`, act: `${base}.act`, created: `${base}.created`, body: `${base}.body.md` };
 }
 
 /**
@@ -210,18 +309,35 @@ function opFiles(dir, id) {
  * non-wait nothing-ran cause (proven no progress at this engine seq); waits never make it true.
  */
 function launchGen(J, repo, key, op, base) {
-  let last = null, before = null;
+  let held = 0, firstHeld = null, last = null, before = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
-    if (!RETRYABLE.has(o?.result?.outcome)) {
+    const out = o?.result?.outcome;
+    // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
+    if (out === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { before = last; last = o; continue; }
+    if (!RETRYABLE.has(out)) {
       const r = last?.result, p = before?.result;
-      const stuck = Boolean(r && p && !isWait(r) && !isWait(p) && r.outcome === p.outcome && r.cause === p.cause);
-      return { gen, last, stuck };
+      const stuck = Boolean(r && p && r.outcome === 'nothing_ran' && !isWait(r) && !isWait(p) && r.outcome === p.outcome && r.cause === p.cause);
+      return { gen, last, held, firstHeld, stuck };
     }
+    if (out === 'held') { held += 1; firstHeld ??= o; } else { held = 0; firstHeld = null; }
     before = last;
     last = o;
   }
+}
+
+/**
+ * PR-5b: after a hold the next attempt waits (paced, never a Block). Returns the wait to report, or null to launch now. The
+ * clock (deps.now) paces only; an op id never depends on it.
+ */
+function heldWait(ctx, g) {
+  if (g.last?.result?.outcome !== 'held') return null;
+  const now = ctx.deps.now(), at = g.last.result.at;
+  const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
+  const since = g.firstHeld?.result?.at;
+  if (!Number.isFinite(at) || now >= at + wait) return null;
+  return { held: 'admission', attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
 }
 
 /**
@@ -233,9 +349,14 @@ async function act(J, ctx, o) {
   const f = o.files;
   mkdirSync(dirname(f.out), { recursive: true });
   for (const x of [f.out, f.envelope, f.receipt]) rmSync(x, { force: true }); // an earlier unreleased attempt's files: nothing ran
-  let spec, env;
-  try { ({ spec, env } = o.spec_kind === 'agent' ? agentLaunch(ctx, o) : { spec: deps.admitted(o.argv), env: deps.env }); }
-  catch (e) { return J.move(o.op_id, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'refused', reason: e.message } }); }
+  let spec, env, plan;
+  try {
+    ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o)
+      : o.spec_kind === 'publish' ? { spec: deps.publishCommand(o.mode, f.spec), env: deps.env }
+        : o.spec_kind === 'direct' ? { spec: { file: o.argv[0], args: o.argv.slice(1), shell: false }, env: deps.env } // PR-6b: a merge-ops child (not admitted: not heavy)
+          : { spec: deps.admitted(o.argv), env: deps.env });
+  }
+  catch (e) { return sameOpRetry(o) ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
@@ -244,10 +365,12 @@ async function act(J, ctx, o) {
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
-  if (!child.pid) return J.move(o.op_id, 'recorded', { result: { outcome: 'spawn_failed' } });
+  if (!child.pid) return sameOpRetry(o) ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
+    : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
   await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
-    deadline: armRecord(o.bound_ms, deps.armClock ?? undefined) }, 'after-pid');
+    // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
+    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid');
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
   child.unref();
@@ -256,15 +379,26 @@ async function act(J, ctx, o) {
 
 /** The routed, read-only agent task of a review leg or an RCA: prepareAgentTask (tier -> modelMap), billing env, subscription check. */
 function agentLaunch(ctx, o) {
-  const plan = prepareAgentTask({ ...o.route, nodeId: o.node_id, workdir: o.cwd, timeoutMs: Math.min(o.bound_ms, 3600000), promptFile: o.files.prompt });
+  const plan = agentPlan(ctx, { route: o.route, requested: o.requested, nodeId: o.node_id, workdir: o.cwd, promptFile: o.files.prompt }); // D10: no time limit
   const env = childEnv(plan.provider, plan.billing, ctx.deps.env);
   if (plan.billing === 'subscription' && ctx.deps.verifySubscription(plan.provider, env) === false)
     throw coded('subscription_unverified', `subscription authentication not verified for ${plan.provider}`);
   return { spec: ctx.deps.agentSpec(plan, env), env, plan };
 }
 
+/**
+ * The carrier's plan of an agent task. With `requested` (a second-opinion route) the plan must launch exactly that route: the
+ * adapter's provider and model, and the model in the argv it built; otherwise PROVENANCE_MISMATCH (refused, nothing launched).
+ */
+function agentPlan(ctx, { route, requested, ...task }) {
+  const plan = ctx.deps.prepareAgent({ ...route, ...task });
+  if (requested && (plan.provider !== requested.provider || plan.model !== requested.model || plan.model_applied !== true || !plan.args.includes(requested.model)))
+    throw coded(PROVENANCE_MISMATCH, `route ${requested.provider}:${requested.model} requested, the carrier adapter built ${plan.provider}:${plan.model}`);
+  return plan;
+}
+
 /** Intent (or the existing record) for a launch op, then act on it when it is at intent with no pid. */
-async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, input, collect }) {
+async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requested, nodeId, input, collect, record, publish, direct }) {
   const id = opId(ctx.repo(t), t.key, op, gen);
   let o = J.op(id);
   if (o && o.state !== 'intent') return { op_id: id, state: o.state, existing: true };
@@ -274,8 +408,9 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, 
     if (prompt !== undefined) writeFileSync(files.prompt, prompt, { mode: 0o600 });
     if (input !== undefined) writeFileSync(files.input, JSON.stringify(input), { mode: 0o600 });
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'launch', op, gen, cwd: t.worktree, bound_ms: bound, files,
-      seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}),
-      ...(route ? { spec_kind: 'agent', route, node_id: nodeId } : { spec_kind: 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
+      seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}), ...(record ?? {}),
+      ...(publish ? publishIntent(files, publish)
+        : route ? { spec_kind: 'agent', route, node_id: nodeId, ...(requested ? { requested } : {}) } : { spec_kind: direct ? 'direct' : 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
   }
   if (o.pid) return { op_id: id, state: o.state };
   o = await act(J, ctx, o);
@@ -287,33 +422,43 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, nodeId, 
  * from the ENGINE'S OWN RECORD, never from the exit code alone:
  *   collect (gate review)  `collected` when the review chain holds this execution; `refused` only when the engine logged a
  *                          review GATE refusal after the launch; otherwise `nothing_ran`.
- *   drive / gate red|reassess|ship-ready  `held` on the admission exit; `ran` when the engine printed its own output (a drive
- *                          status, or a gate decision that is not a lock refusal) or its event seq moved; otherwise
- *                          `nothing_ran` (its run lock was held, a usage/bad_input refusal, a wrapper failure, a kill).
+ *   drive                  `held` on the admission exit; `ran` when the engine printed its status or its event seq moved;
+ *   gate red|reassess|ship-ready  `held` on the admission exit; `ran` only when the engine RECORDED the decision (a GATE event
+ *                          of that gate after the launch: run-engine gate() notes every decision it makes; a refusal it returns
+ *                          without an event, e.g. worktree_mismatch, no_state, lock_*, binding drift, took no effect);
+ *   otherwise `nothing_ran` (its run lock was held, a usage/bad_input refusal, a wrapper failure, a kill).
+ * A launch that never started (`env.launch_error`: the spec threw, the fork failed) is `nothing_ran` for an engine command and
+ * a coded `refused` for an agent task (a review leg's route was refused: its caller decides, e.g. the next second-opinion route).
  */
 function classify(ctx, o, env) {
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', exit_code: env.exit_code, out: o.files.out };
+  if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', code: env.launch_error.code, reason: env.launch_error.reason }
+    : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
   const cause = isObj(out) && typeof out.code === 'string' ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
+  if (o.collect && inChain(S, o.collect)) return { outcome: 'collected' };
+  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now() }; // collect included (PR-5b)
   if (o.collect) {
-    if (inChain(S, o.collect)) return { outcome: 'collected' };
     const refusal = (S?.events ?? []).find((e) => e.type === 'GATE' && e.gate === 'review' && e.ok === false && e.seq > (o.seq_at ?? 0)
       && (e.review_execution === undefined || e.review_execution === o.collect.rx));
     if (refusal) return { outcome: 'refused', code: refusal.code ?? null, seq: refusal.seq };
     return { outcome: 'nothing_ran', cause };
   }
-  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held' };
-  const own = isObj(out) && (o.op === 'drive' ? out.schema === STATUS_SCHEMA && typeof out.outcome === 'string'
-    : typeof out.gate === 'string' && typeof out.ok === 'boolean' && !LOCK_CODES.has(out.code));
-  if (own || seqOf(S) !== (o.seq_at ?? seqOf(S))) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
+  const moved = seqOf(S) !== (o.seq_at ?? seqOf(S));
+  const gate = o.op.startsWith('gate.') ? o.op.slice('gate.'.length) : null;
+  const ran = gate === null ? moved || (isObj(out) && out.schema === STATUS_SCHEMA && typeof out.outcome === 'string')
+    : Array.isArray(S?.events) ? S.events.some((e) => e.type === 'GATE' && e.gate === gate && e.seq > (o.seq_at ?? 0)) : moved;
+  if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
   return { outcome: 'nothing_ran', cause };
 }
 
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o) {
   const { deps } = ctx;
+  if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
+  if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
@@ -328,7 +473,13 @@ async function settle(J, ctx, o) {
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
-  const env = readJsonFile(o.files.envelope);
+  // D10 (RCA-D10-ROUND2): the op's result comes ONLY from the one owner: this attempt's launcher envelope, once the launcher
+  // is done; a planted or foreign envelope, or one beside a running launcher, is no result (the op stays in progress).
+  let { env } = deps.opResult(o);
+  // D10 (round 4, TOCTOU): a valid envelope seen while the leader was alive is no result; when the identity probe then
+  // finds the leader gone, read the one owner AGAIN (as the engine's own settle does) before classifying a lost op.
+  const id = env ? null : groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
+  if (id === 'gone') ({ env } = deps.opResult(o));
   const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
   const bounded = async (code, note) => {
     if (spent) return o;
@@ -339,11 +490,16 @@ async function settle(J, ctx, o) {
     // recorded only once whole-group quiescence is proven: a descendant still in the group keeps it unsettled (bounded)
     // the launcher exits right after its envelope: give the group a short bounded moment before counting a probe
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
-    if (o.pgid && deps.isAlive(o.pgid) !== false) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
-    return J.move(o.op_id, 'recorded', { result: classify(ctx, o, env) });
+    const result = classify(ctx, o, env);
+    if (o.pgid && deps.isAlive(o.pgid) !== false) {
+      // D10: a completed op with a valid result is never stalled on cleanup: recorded with a leftover_process note
+      // (telemetry, not a Block or a warning); nothing is signalled. Without a valid result the bounded probes stay.
+      if (!VALID_OUTCOMES.has(result.outcome)) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
+      return J.move(o.op_id, 'recorded', { result: { ...result, leftover_process: { pgid: o.pgid } } });
+    }
+    return J.move(o.op_id, 'recorded', { result });
   }
-  const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-  if (id === 'verified') return o; // still running; the sweep enforces its bound
+  if (id === 'verified') return o; // still running, however long (D10: elapsed time never ends it)
   if (o.state === 'acted' && id === 'gone') {
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -378,34 +534,110 @@ function agentJson(o) {
   try { return JSON.parse(msg.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch { return null; }
 }
 
-/** Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). */
+/**
+ * The RAW model names a finished agent op's provider reports it served (usage.mjs reportedModelNames, unsanitized), or null
+ * when the output carries no such telemetry (then only the adapter-level check applies). A name the telemetry sanitizer
+ * would drop (empty, whitespace, over-length) stays in the list, so it fails the every-model equality (round 2).
+ */
+function reportedModels(o) {
+  const text = readText(o.files.out);
+  if (text === null) return null;
+  try { const names = reportedModelNames(o.route.provider, text); return Array.isArray(names) && names.length ? names : null; } catch { return null; }
+}
+/**
+ * Explicit canonical equality (review round 1): a served model is the requested full id, or one listed for it in
+ * SERVED_EQUIVALENTS. The table is EMPTY: no provider dated variant is accepted until it is listed here, deliberately.
+ */
+export const SERVED_EQUIVALENTS = Object.freeze({});
+const servedAs = (served, requested) => served === requested || (SERVED_EQUIVALENTS[requested] ?? []).includes(served);
+
+
+/**
+ * PR-5b: one recorded second-opinion attempt. `usable` with the launch-stamped artifact; `mismatch` when what launched (or what
+ * the provider reports it served) is not the requested route; otherwise unusable with the reason (the next route is tried).
+ */
+function secondVerdict(o) {
+  const r = o.result ?? {};
+  if (r.code === PROVENANCE_MISMATCH) return { mismatch: r.reason ?? r.code };
+  if (r.outcome !== 'ran') return { why: r.code ?? r.outcome ?? 'unknown' };
+  const L = o.launched;
+  if (!isObj(L) || L.provider !== o.requested?.provider || L.model !== o.requested?.model) return { mismatch: `launched ${JSON.stringify(L ?? null)} is not the requested route ${JSON.stringify(o.requested ?? null)}` };
+  const served = reportedModels(o);
+  if (served && !served.every((m) => servedAs(m, L.model))) return { mismatch: `route ${L.provider}:${L.model} requested, the provider reports it served ${served.join(', ')}` };
+  const art = agentJson(o);
+  if (!isObj(art)) return { why: 'no JSON artifact (unavailable, usage limit or unreadable)' };
+  const id = `${L.provider}:${L.model}`;
+  return { usable: true, artifact: { ...art, route: id, reviewer_identity: id } };
+}
+
+/**
+ * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
+ * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header).
+ */
 async function review(J, ctx, t, S, { kind, rx, facts }) {
   const repo = ctx.repo(t), prefix = kind === 'original' ? 'review' : 'confirmation';
   const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
-  const secondRoute = ctx.deps.secondOpinionRoute(t, S);
-  if (!secondRoute) return { blocked: await J.block(t.key, 'second_opinion_route_unresolved', 'the approved DAG config has no modelMap.review_second: the second-opinion review has no resolved model') };
+  const soRoutes = ctx.secondRoutes ?? [];
+  const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
+  const soRoute = (r) => ({ provider: r.provider, modelMap: { strong: r.model }, billing: S?.config?.billing });
+  const requestedOf = (r) => ({ provider: r.provider, model: r.model });
   const leg = (name) => J.op(opId(repo, t.key, `${prefix}.${name}`, rx));
-  const routes = { primary: primaryRoute, second: secondRoute, reconcile: primaryRoute };
-  // every leg's route is resolved (tier -> modelMap, the carrier's own refusals) before any leg is launched
-  for (const name of kind === 'original' ? LEGS : LEGS.slice(0, 2)) {
-    try { prepareAgentTask({ ...routes[name], nodeId: `${prefix}-${name}`, workdir: t.worktree, timeoutMs: 1000, promptFile: fileURLToPath(import.meta.url) }); }
-    catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `${name}: ${e.message}`) }; }
+  // every leg's route is resolved (tier -> modelMap, the carrier's own refusals, second-opinion provenance) before any leg is launched
+  const checks = [['primary', primaryRoute, null], ...(kind === 'original' ? [['reconcile', primaryRoute, null]] : []),
+    ...soRoutes.map((r, i) => [soName(i), soRoute(r), requestedOf(r)])];
+  let primaryPlan = null;
+  for (const [name, route, requested] of checks) {
+    let plan;
+    try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
+    catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
+    if (name === 'primary') primaryPlan = plan;
+    else if (requested && plan.provider === primaryPlan.provider && plan.model === primaryPlan.model)
+      return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `${name}: route ${plan.provider}:${plan.model} is the primary reviewer's own route`) };
   }
+  if (!soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route') };
+  // a builder on a reviewer provider's unresolved default model makes every reviewer of that provider non-independent
+  // (gate.mjs builderOf). Checked only for the reviewers ACTUALLY about to launch: the primary and the first route here,
+  // a fallback route only when it is about to launch (round 2: an unused route never Blocks).
+  const defaultBuilt = (pv) => (facts.excluded_reviewers ?? []).includes(`${pv}:provider-default`);
+  const unmappedWhy = (who, pv) => `${who} runs on ${pv}, and a builder ran on ${pv}:provider-default: no ${pv} reviewer can be shown independent; map every builder tier in the DAG modelMap`;
+  if (!leg('primary') && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
+  if (!leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
   const started = [];
-  for (const name of ['primary', 'second']) {
-    if (!leg(name)) started.push(await launch(J, ctx, t, { op: `${prefix}.${name}`, gen: rx, bound: AGENT_BOUND_MS, route: routes[name], nodeId: `${prefix}-${name}`,
-      prompt: reviewPrompt(t, name, kind, rx, facts) }));
+  if (!leg('primary')) started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-primary`,
+    prompt: reviewPrompt(t, 'primary', kind, rx, facts) }));
+  // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable
+  let so = null;
+  const attempts = [];
+  for (let i = 0; i < soRoutes.length && so === null; i++) {
+    const o = leg(soName(i));
+    if (!o) {
+      if (defaultBuilt(soRoutes[i].provider)) { // an ineligible fallback: the approved routes are spent
+        attempts.push({ op_id: null, outcome: 'ineligible', why: `reviewer_independence_unmapped_builder: ${unmappedWhy(`route ${soRoutes[i].provider}:${soRoutes[i].model}`, soRoutes[i].provider)}` });
+        continue;
+      }
+      started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: rx, bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
+        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts) }));
+      so = 'started';
+    } else if (live(o)) so = 'live';
+    else {
+      const v = secondVerdict(o);
+      if (v.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${o.op_id}: ${v.mismatch}`, { op_id: o.op_id }) };
+      if (v.usable) so = { op: o, artifact: v.artifact };
+      else attempts.push({ op_id: o.op_id, outcome: o.result?.outcome ?? null, why: v.why });
+    }
   }
+  if (so === null) return { blocked: await J.block(t.key, 'second_opinion_unavailable', `no approved second-opinion route produced a usable review (${attempts.map((a) => `${a.op_id}: ${a.why}`).join('; ')})`, { attempts }) };
   if (started.length) return { dispatched: started };
-  const [p, s] = [leg('primary'), leg('second')];
-  if (live(p) || live(s)) return { waiting: 'review legs live' };
-  const failedLeg = [p, s].find((o) => o.result?.outcome !== 'ran');
-  if (failedLeg) return { blocked: await J.block(t.key, 'review_leg_failed', `${failedLeg.op_id} ended ${failedLeg.result?.outcome}`, { op_id: failedLeg.op_id }) };
-  const artifacts = { primary: agentJson(p), second_opinion: agentJson(s) };
-  if (!isObj(artifacts.primary) || !isObj(artifacts.second_opinion)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: (!isObj(artifacts.primary) ? p : s).op_id }) };
-  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts } }); // gate.mjs confirm(): no reconciliation
+  const p = leg('primary');
+  if (live(p) || so === 'live') return { waiting: 'review legs live' };
+  if (p.result?.outcome !== 'ran') return { blocked: await J.block(t.key, 'review_leg_failed', `${p.op_id} ended ${p.result?.outcome}`, { op_id: p.op_id }) };
+  const artifacts = { primary: agentJson(p), second_opinion: so.artifact };
+  if (!isObj(artifacts.primary)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
+  // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
+  const provenance = { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
+  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation
   const r = leg('reconcile');
-  if (!r) return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: rx, bound: AGENT_BOUND_MS, route: routes.reconcile, nodeId: `${prefix}-reconcile`,
+  if (!r) return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-reconcile`,
     prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts) })] };
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
@@ -415,7 +647,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
   // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
   const fields = Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file'));
-  return collect(J, ctx, t, { prefix, kind, rx, input: fields });
+  return collect(J, ctx, t, { prefix, kind, rx, input: fields, provenance });
 }
 
 /** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */
@@ -444,13 +676,21 @@ function repairBrief(t, rx, findings) {
  * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`; a held lock waits, and the same other cause twice
  * in a row parks the ticket `no_progress` (D11: never a count-based Block).
  */
-async function collect(J, ctx, t, { prefix, kind, rx, input }) {
+async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const repo = ctx.repo(t);
   if (inChain(ctx.deps.readState(t), { rx, kind })) return { collected: 'in_chain' };
   const g = launchGen(J, repo, t.key, prefix, rx);
   const prior = J.op(opId(repo, t.key, prefix, g.gen));
-  if (prior?.state === 'recorded') return prior.result?.outcome === 'collected' ? { collected: prior.op_id } : { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
+  if (prior?.state === 'recorded') {
+    if (prior.result?.outcome === 'collected') return { collected: prior.op_id };
+    // a FALLBACK second opinion the real gate refused: the approved routes are spent, so the ticket alone is Blocked (never parked forever)
+    if (prior.second_opinion_op && !prior.second_opinion_op.endsWith(`:${prefix}.second:${rx}`))
+      return { blocked: await J.block(t.key, 'second_opinion_unavailable', `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}`, { op_id: prior.op_id, gate_code: prior.result?.code ?? null }) };
+    return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
+  }
   if (!prior && g.stuck) return { parked: 'no_progress', op_id: g.last.op_id, cause: g.last.result?.cause ?? null }; // D11: same cause twice, same seq
+  const wait = prior ? null : heldWait(ctx, g);
+  if (wait) return wait;
   let full = input;
   if (kind === 'original' && input.primary?.outcome === 'FAIL') {
     const findings = fixFindings(input);
@@ -461,7 +701,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, input }) {
       full = { ...input, repair_prompt_file: brief };
     }
   }
-  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind } }) };
+  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind }, record: provenance }) };
 }
 
 // ---------------------------------------------------------------------------------------------------- recovery (§7.1)
@@ -506,7 +746,9 @@ async function recover(J, ctx, t, S) {
 async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
-  if (ops.some(live)) return { skipped: 'op_live', ops: ops.filter(live).map((o) => o.op_id) };
+  // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
+  const busy = (o) => live(o) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
+  if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   const rounds = failedRounds(S);
   if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
@@ -522,6 +764,8 @@ async function stepTicket(J, ctx, t) {
     if (!prior && g.stuck) return { parked: 'no_progress', op_id: g.last.op_id, cause: g.last.result?.cause ?? null }; // D11: same cause twice, same seq
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null };
+    const wait = prior ? null : heldWait(ctx, g);
+    if (wait) return wait;
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }) };
   };
   if (n.action === 'run') {
@@ -536,17 +780,27 @@ async function stepTicket(J, ctx, t) {
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
+  // ---- PR-6a publication, then PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented" ----
   if (n.code === 'owner_publish') {
-    J.doc.ship_ready[t.key] = { at_seq: seqOf(S), merge: ctx.strategy === 'owner' ? 'awaiting_owner_merge' : 'prevented: merge executor not implemented (PR-6b); awaiting owner merge' };
-    await J.commit();
-    return { ship_ready: J.doc.ship_ready[t.key] };
+    // nextStep is fresh this tick; publishStep reads only the journal until its ops are recorded, then hands over its record
+    if (ctx.publication !== 'pull_request') return mergeStep(J, ctx, t, S, null);
+    const p = await publishStep(J, ctx, t, S, n, SUP); // PR-6a: push + PR (never a merge)
+    return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
+  // ---- PR-6a / PR-6b (end) ----
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
 }
 const genSeq = (g) => Number(/^s(\d+)/.exec(String(g))?.[1] ?? -1);
+/**
+ * Ops whose proven-no-effect retries re-run the SAME op (PR-6a rearm; owner D11): a publication op (not its probes) and the
+ * merge op (PR-6b; not its probes or the read-only validate). Their launch failures count consecutively (publishLaunchFailed).
+ */
+const sameOpRetry = (o) => (o.spec_kind === 'publish' && !o.probe_of) || (o.spec_kind === 'direct' && o.op === MERGE_OP);
+/** The launch protocol handed to the publication ops (publish-ops.mjs), so they reuse it instead of a second one. */
+const SUP = Object.freeze({ launch, opFiles });
 
 // ---------------------------------------------------------------------------------------------------- tick
 
@@ -559,7 +813,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
-  const ctx = { deps, strategy: w.merge_strategy, ticket: (k) => byKey.get(k) ?? null,
+  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
+    manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -569,10 +824,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'a wave starts only fully bound' } };
       }
-      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy };
-      else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy) {
+      // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
+      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
+      else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
+        || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes) || (J.doc.binding.publication ?? 'none') !== w.publication) {
         J.doc.tick = null; await J.commit();
-        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (or its merge strategy) changed since this wave started: a plan change is the owner\'s' } };
+        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, settled: [], tickets: {} };
@@ -583,14 +840,19 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const nodes = w.manifest.tickets.map((t) => {
         let state;
         if (J.doc.blocked[t.key]) state = 'failed';
-        else if (J.doc.ship_ready[t.key]) state = 'ship_ready';
+        else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else { try { state = deps.readTicket(t).state; } catch { state = 'corrupt'; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0, owns: t.owns ?? [] };
       });
       const { decisions, ready } = evaluateReadiness(nodes);
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
-      for (const key of admissionOrder(nodes, ready)) {
+      // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE, so readiness counts
+      // it as done for its dependents) is still stepped for publication when the wave authorizes it, until the journal records
+      // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
+      const publishable = ctx.publication === 'pull_request'
+        ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
+      for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
       }
@@ -608,10 +870,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
 
 // ---------------------------------------------------------------------------------------------------- sweep
 
-/** One sweep: engine reconcile per run, then the journal's own deadlines (lock-free read; signals only verified groups). */
+/** One sweep: engine reconcile per run, then the journal's own duration records (lock-free read; D10: telemetry, never a signal). */
 export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const deps = withDefaults(depsIn);
-  const w = loadWave(manifestPath, deps);
+  const w = loadWave(manifestPath, deps, { routes: false });
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   const doc = readJournal(paths, w.manifest.wave_id);
@@ -622,34 +884,15 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
     out.reconcile[t.key] = r.timed_out ? 'timed_out' : r.status;
   }
   const clock = resolveSweepClock(deps.sweepClock);
-  if (!clock) out.measurement = 'unqualified: MEASUREMENT_QUALIFIED is false (G0), nothing measured or signalled';
-  const killed = [];
+  if (!clock) out.measurement = 'unqualified: MEASUREMENT_QUALIFIED is false (G0), nothing measured';
+  // D10: duration telemetry only. Each live op (and the running tick) is reported with its measured duration against its
+  // recorded estimate; nothing is signalled, killed or settled because of elapsed time.
+  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null }; };
   for (const o of Object.values(doc.ops)) {
     if (!live(o) || !o.pgid || !o.deadline) continue;
-    if (!clock) { out.ops[o.op_id] = 'unmeasured'; continue; }
-    const seen = observe(structuredClone(o.deadline), clock);
-    if (seen.boot_ended || !seen.expired) { out.ops[o.op_id] = seen.boot_ended ? 'boot_ended' : 'within_bound'; continue; }
-    const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-    if (id !== 'verified') { out.ops[o.op_id] = `expired_${id}`; continue; }
-    const after = await killGroup(o.pgid, deps.isAlive);
-    out.ops[o.op_id] = after === false ? 'killed' : 'kill_unproven';
-    if (after === false) killed.push({ id: o.op_id, charged_ms: seen.charged_ms });
+    out.ops[o.op_id] = clock ? seenOf(o.deadline) : 'unmeasured';
   }
-  if (doc.tick && clock) {
-    const seen = observe(structuredClone(doc.tick.deadline), clock);
-    const now = processInfo(doc.tick.pid);
-    if (seen.expired && now.alive && doc.tick.start_identity && sameStart(now, doc.tick.start_identity)) {
-      try { process.kill(doc.tick.pid, 'SIGKILL'); out.tick = 'killed'; } catch { out.tick = 'kill_failed'; }
-    } else out.tick = seen.expired ? 'expired_unverified' : 'within_bound';
-  }
-  if (killed.length) {
-    try {
-      await withJournal(paths, w.manifest.wave_id, async (J) => {
-        for (const k of killed) if (J.op(k.id) && live(J.op(k.id))) await J.update(k.id, { timed_out: { charged_ms: k.charged_ms } });
-      });
-      out.settlement = 'recorded';
-    } catch (e) { out.settlement = e.code === 'journal_busy' ? 'deferred_to_tick' : `failed: ${e.message}`; }
-  }
+  if (doc.tick?.deadline) out.tick = clock ? seenOf(doc.tick.deadline) : 'unmeasured';
   return { code: 0, out };
 }
 
@@ -705,7 +948,7 @@ export function plistXml({ waveId, job, manifestPath, stateDir, home, workdir })
 
 /** install/uninstall: print by default; `write` writes or removes ONLY the two label files under <home>/Library/LaunchAgents. Never runs launchctl. */
 export function installPlan({ manifestPath, stateDir, home = homedir(), remove = false, write = false }, deps = {}) {
-  const w = loadWave(manifestPath, withDefaults(deps));
+  const w = loadWave(manifestPath, withDefaults(deps), { routes: !remove }); // uninstall never needs valid routes
   if (!w.ok) return { code: 2, out: { outcome: 'refused', code: w.code } };
   const dir = join(home, 'Library', 'LaunchAgents');
   const jobs = ['tick', 'sweep'].map((job) => ({ job, label: label(w.manifest.wave_id, job), path: join(dir, `${label(w.manifest.wave_id, job)}.plist`),
@@ -737,10 +980,11 @@ export async function main(argv, deps = {}) {
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
-  if (cmd === 'tick') {
-    setTimeout(() => process.exit(70), TICK_BOUND_MS).unref(); // the tick's own in-process bound
-    return tick({ manifestPath, stateDir }, deps);
+  if (cmd === 'tick' || cmd === 'sweep') { // decorrelated start (START_JITTER_MS): launchd fires both jobs together at load
+    const J = START_JITTER_MS[cmd];
+    await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
+  if (cmd === 'tick') return tick({ manifestPath, stateDir }, deps); // D10: no in-process time bound
   if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);
 }

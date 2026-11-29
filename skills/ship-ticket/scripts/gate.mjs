@@ -7,7 +7,7 @@
  * is the comment block at the top of gate.test.mjs.
  */
 import { requiredEvidence, controlKind } from './harness.mjs';
-import { retire, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, runnerCompleted, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { RUNNER_REFUSALS } from './engine-io.mjs';
 
@@ -260,6 +260,36 @@ export function specResults(specs, runs, opts) {
 const refuse = (state, code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, degraded: false, reasons, state, ...extra });
 
 /**
+ * The runner protocol's pre-launch reconcile for RED of `node` holding `resources` (the ONE owner; gateRed and the PR-4b base
+ * tree setup call it before they launch anything): a live gate-red attempt of the node -> runner_alive; a live holder of a
+ * resource -> resource_locked; an unknowable group -> quiescence_unknown; a proven-gone one is retired (its locks released);
+ * a lock still held afterwards -> resource_locked. Mutates `state` (retire) and returns a refusal, or null to launch.
+ */
+export async function reconcileRedRunners(state, { node, resources = [], isGroupAlive, platform }) {
+  for (const a of state.attempts) {
+    if (a.envelope || a.status === 'exited' || a.status === 'abandoned') continue;
+    const relevant = (a.kind === 'gate-red' && a.node === node) || (a.resources ?? []).some((r) => resources.includes(r));
+    if (!relevant) continue;
+    const alive = a.pgid === undefined ? false : isGroupAlive(a.pgid);
+    if (alive === null) {
+      return refuse(state, 'quiescence_unknown', [`cannot tell whether process group ${a.pgid} of ${a.attempt_id} has exited (${platform})`], { judgment_point: true });
+    }
+    if (alive) {
+      if (a.kind === 'gate-red' && a.node === node) return refuse(state, 'runner_alive', [`runner ${a.attempt_id} (pgid ${a.pgid}) is still running`]);
+      return refuse(state, 'resource_locked', [`${a.attempt_id} is live and holds ${(a.resources ?? []).filter((r) => resources.includes(r)).join(', ')}`]);
+    }
+    // A worker keeps its status for the engine's own reconcile; only its locks are reclaimed.
+    if (!(await retire(state, a, isGroupAlive, a.kind === 'gate-red' ? 'abandoned' : null))) {
+      return refuse(state, 'quiescence_unknown', [`cannot prove process group ${a.pgid} of ${a.attempt_id} has exited`], { judgment_point: true });
+    }
+  }
+  const held = resources.filter((r) => state.locks[r] !== undefined);
+  if (held.length) return refuse(state, 'resource_locked', held.map((r) => `${r} is held by ${state.locks[r]}`));
+
+  return null;
+}
+
+/**
  * Run the RED command under the durable attempt protocol and accept RED only
  * when every named spec fails with an assertion. See gate.test.mjs for `deps`.
  * Attempts left at `intent` (no pgid) were never released by their launcher, so
@@ -287,35 +317,20 @@ export async function gateRed(input, deps) {
     return refuse(state, 'dispatched_before_red', [`${early.node} was dispatched at seq ${early.seq} before RED was accepted`], { judgment_point: true });
   }
 
-  // Reconcile earlier attempts with no envelope on their process group.
-  for (const a of state.attempts) {
-    if (a.envelope || a.status === 'exited' || a.status === 'abandoned') continue;
-    const relevant = (a.kind === 'gate-red' && a.node === node) || (a.resources ?? []).some((r) => resources.includes(r));
-    if (!relevant) continue;
-    const alive = a.pgid === undefined ? false : deps.isGroupAlive(a.pgid);
-    if (alive === null) {
-      return refuse(state, 'quiescence_unknown', [`cannot tell whether process group ${a.pgid} of ${a.attempt_id} has exited (${deps.platform})`], { judgment_point: true });
-    }
-    if (alive) {
-      if (a.kind === 'gate-red' && a.node === node) return refuse(state, 'runner_alive', [`runner ${a.attempt_id} (pgid ${a.pgid}) is still running`]);
-      return refuse(state, 'resource_locked', [`${a.attempt_id} is live and holds ${(a.resources ?? []).filter((r) => resources.includes(r)).join(', ')}`]);
-    }
-    // A worker keeps its status for the engine's own reconcile; only its locks are reclaimed.
-    if (!(await retire(state, a, deps.isGroupAlive, a.kind === 'gate-red' ? 'abandoned' : null))) {
-      return refuse(state, 'quiescence_unknown', [`cannot prove process group ${a.pgid} of ${a.attempt_id} has exited`], { judgment_point: true });
-    }
-  }
-  const held = resources.filter((r) => state.locks[r] !== undefined);
-  if (held.length) return refuse(state, 'resource_locked', held.map((r) => `${r} is held by ${state.locks[r]}`));
+  // Reconcile earlier attempts with no envelope on their process group (one owner: reconcileRedRunners).
+  const busy = await reconcileRedRunners(state, { node, resources, isGroupAlive: deps.isGroupAlive, platform: deps.platform });
+  if (busy) return busy;
 
   // Durable attempt protocol: intent -> spawn -> pid/pgid -> release -> envelope.
   const attempt = { attempt_id: deps.newAttemptId(), kind: 'gate-red', node, status: 'intent', resources: [...resources] };
   state.attempts.push(attempt);
   for (const r of resources) state.locks[r] = attempt.attempt_id;
   await deps.commit(snapshot());
-  // The only way to 'exited': retire() proves the whole group gone (or that it was never released).
-  const finish = async (envelope) => {
-    if (!(await retire(state, attempt, deps.isGroupAlive, 'exited', { owned: true }))) return false;
+  // The only way to 'exited': retire() proves the whole group gone (or that it was never released), or, D10, a completed
+  // run with an accepted frame and no binding drift (`valid`; a RED run legitimately exits non-zero) whose group is not
+  // proven gone leaves with a leftover_process note (retireOrLeave).
+  const finish = async (envelope, valid = false) => {
+    if (!(await retireOrLeave(state, attempt, deps.isGroupAlive, 'exited', { owned: true }, valid))) return false;
     attempt.envelope = envelope;
     return true;
   };
@@ -329,9 +344,9 @@ export async function gateRed(input, deps) {
   for (const s of specs) spec_digests[s.file] ??= await deps.digestFile(s.file);
   let run;
   try {
-    const launch = await deps.spawnRunner({ attempt_id: attempt.attempt_id, command, timeoutMs, resources: [...resources] });
+    const launch = await deps.spawnRunner({ attempt_id: attempt.attempt_id, command, resources: [...resources] }); // D10: no time limit
     attempt.pid = launch.pid; attempt.pgid = launch.pgid; attempt.leader_start = leaderStart(launch.pgid); attempt.status = 'running';
-    armAttempt(state, attempt, timeoutMs, deps.deadlineClock); // S1: durable run (S.durable) only
+    armAttempt(state, attempt, timeoutMs, deps.deadlineClock); // S1: durable run (S.durable) only; D10: `timeoutMs` is the recorded estimate
     await deps.commit(snapshot());
     launch.release();
     run = await launch.done;
@@ -340,8 +355,10 @@ export async function gateRed(input, deps) {
     await deps.commit(snapshot());
     return refuse(state, RUNNER_REFUSALS.has(err?.code) ? err.code : 'runner_failed', [`gate runner failed to launch or complete: ${err?.message ?? err}`], { judgment_point: true });
   }
-  if (run?.quiescent !== true || !(await finish({ exitCode: run.exitCode ?? null, timedOut: Boolean(run.timedOut),
-    ...(run.truncated === true ? { truncated: true, stdout_bytes: run.stdout_bytes } : {}) }))) return unquiet();
+  const frame = runnerCompleted(run);
+  const valid = frame && (async () => ((await deps.verifyBinding?.()) ?? []).length === 0);
+  if ((run?.quiescent !== true && !frame) || !(await finish({ exitCode: run.exitCode ?? null, timedOut: Boolean(run.timedOut),
+    ...(run.truncated === true ? { truncated: true, stdout_bytes: run.stdout_bytes } : {}) }, valid))) return unquiet();
 
   // The runner ran repository code: the approval binding must still hold before any evidence is committed.
   const drift = (await deps.verifyBinding?.()) ?? [];

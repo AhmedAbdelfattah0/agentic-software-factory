@@ -144,3 +144,21 @@ async function captureFrozen(scriptsDir, injectLogs) {
   } finally { for (const repo of repos) rmSync(repo, { recursive: true, force: true }); }
   return result;
 }
+
+/**
+ * D9 (round 1): the token-share `split_session` prescription was removed from eval.mjs (the share itself stays a recorded
+ * figure). Applied to a structuredClone of the base golden: drops every captured split_session suggestion and its fired count;
+ * returns how many suggestions it dropped, so a caller can assert the transform is not vacuous.
+ */
+export function withoutSplitSession(expected) {
+  let dropped = 0;
+  const walk = (x) => {
+    if (Array.isArray(x)) return x.forEach(walk);
+    if (!x || typeof x !== 'object') return;
+    if (Array.isArray(x.suggestions)) { const n = x.suggestions.length; x.suggestions = x.suggestions.filter((s) => s.rule !== 'split_session'); dropped += n - x.suggestions.length; }
+    if (x.suggestions_fired && Object.hasOwn(x.suggestions_fired, 'split_session')) delete x.suggestions_fired.split_session;
+    Object.values(x).forEach(walk);
+  };
+  walk(expected);
+  return dropped;
+}

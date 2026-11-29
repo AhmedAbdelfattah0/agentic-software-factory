@@ -27,7 +27,7 @@
  * Anything but a clean exit 0 is a FAIL: non-zero exit, timeout, signal, spawn error, invalid or empty
  * declaration, an unreadable file set. The verdict JSON holds enums, names and numbers only, never scanner
  * output (a secrets scanner echoes the secret); a failing check's output tail goes to stderr for the builder.
- * Each check runs in its own process group, killed on timeout (Windows: `taskkill /T`, tree state not observable).
+ * Each check runs in its own process group, reaped after it exits (POSIX); D10: no check is killed for its duration.
  * A declared command must itself exit non-zero on a finding (eslint warnings and `--exit-code 0` scanners pass T0); on Windows
  * a `.cmd` shim needs its real executable; a very large file list can exceed the OS argument limit (fails closed).
  * Exit: 0 pass or not_declared, 1 fail/refused, 2 usage.
@@ -209,9 +209,12 @@ export function checkInvocation(cwd, check, prep) {
   return { cmd: check.cmd[0], args, files };
 }
 
-/** Run one declared check in its own process group. Output goes to a temp FILE; the group is killed on timeout and after exit. */
+/**
+ * Run one declared check in its own process group. Output goes to a temp FILE; the group is reaped after exit. D10: no time
+ * limit: `timeout_ms` is the recorded duration estimate (`estimated_ms`) beside the measured `duration_ms`, never a kill.
+ */
 function runOne(cwd, check, prep) {
-  const base = { name: check.name, kind: check.kind, result: 'fail', exit: null, timed_out: false, duration_ms: 0, files: 0 };
+  const base = { name: check.name, kind: check.kind, result: 'fail', exit: null, timed_out: false, duration_ms: 0, estimated_ms: check.timeout_ms, files: 0 };
   const inv = checkInvocation(cwd, check, prep);
   base.files = inv.files;
   if (inv.skip === 'skipped') return Promise.resolve({ ...base, result: 'skipped' });
@@ -227,8 +230,7 @@ function runOne(cwd, check, prep) {
     const finish = (extra) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (child && (process.platform !== 'win32' || extra.timed_out)) { if (killTree(child)) degraded = true; }
+      if (child && process.platform !== 'win32') { if (killTree(child)) degraded = true; }
       const out = { ...base, duration_ms: Date.now() - started, ...extra };
       if (degraded) out.kill_degraded = true;
       if (out.result === 'fail') { try { out.output_tail = tail(fd); } catch { /* no tail */ } }
@@ -236,9 +238,7 @@ function runOne(cwd, check, prep) {
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold the file briefly */ }
       done(out);
     };
-    let timer;
     try { child = spawn(check.cmd[0], args, { cwd, env: cleanEnv(), stdio: ['ignore', fd, fd], detached: process.platform !== 'win32', windowsHide: true }); } catch { return finish({}); }
-    timer = setTimeout(() => finish({ timed_out: true }), check.timeout_ms);
     child.on('error', () => finish({}));
     child.on('exit', (code, signal) => finish({ exit: code, result: code === 0 && !signal ? 'pass' : 'fail' }));
   });

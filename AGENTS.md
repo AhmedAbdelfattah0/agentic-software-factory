@@ -453,15 +453,15 @@ Damaged logs remain readable with integrity warnings but reject unsafe appends;
 never silently repair them or diagnose continuation from corrupt telemetry.
 
 Each authorized REVIEW has a prefixed `review_execution` ID, candidate and skill
-provenance, configured ceilings and enforcement metadata. An explicitly authorized
+provenance and recorded duration estimates. An explicitly authorized
 retry gets a new ID linked to its predecessor within the same workflow run; IDs
 do not grant authorization. Limits are per execution, not per ticket history.
-Native timed waits do not cancel reviewers. Preflight reliable deadline and
-cancellation support, or use an existing read-only relay watchdog with the full
-primary coverage packet. Without either, request an explicit advisory-only
-exception rather than silently weakening enforcement. A missing Codex second opinion falls back to Fable.
+Execution duration is passive telemetry (owner decision D10): no planning, building, testing, review, repair or
+second-opinion work is stopped because it ran longer than estimated, so no deadline or cancellation support is
+preflighted; only infrastructure timeouts (locks, connection and handshake, short git/ps reads) remain. A slow reviewer
+and a hung one cannot be told apart; the round keeps waiting. A missing Codex second opinion falls back to Fable.
 
-In PROVE (with a backstop of 6 corrective rounds per ticket), the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress; it returns to the owner only after two rounds with no progress, when the approved budget is spent, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
+In PROVE (with a backstop of 6 corrective rounds per ticket), the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress; it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
 one targeted confirmation. Read-only checks and compact append-only execution
 events spend neither limit. A Design Contract expansion always returns to human
 approval (re-entering Plan Mode and presenting the revised plan with `ExitPlanMode`,
@@ -502,7 +502,7 @@ agreement, and outstanding positions go to the one human approval, never
 manufactured consensus or an endless loop.
 
 Codex PLAN uses `codex-delegate` plus the binary; Codex REVIEW can use the binary
-with a verified watchdog/cancellation route, or the existing relay. Claude uses
+or the existing relay. Claude uses
 `claude-delegate`'s read-only relay for both. Discover delegates
 by name and check CLI versions. A missing Codex falls back to Fable in both PLAN
 and REVIEW; only when Fable cannot run either does the run pause, unless the user

@@ -103,7 +103,15 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
     [/\bREPAIR_RESERVE\b|\bceilingRefused\b|ceiling_refused: true/, 'the unit allowance refusal of a repair'],
     [/rounds\.length > 64/, 'the debate round cap'],
   ];
-  for (const f of SOURCES) for (const [re, what] of REMOVED) assert.doesNotMatch(src(f), re, `${f} reintroduces ${what}`);
+  // PR-6a's publication ops keep the one count the owner kept: CONSECUTIVE genuine launch failures (a real infrastructure
+  // failure, nothing ran); a wait there is never counted. Every other source carries no count Block at all.
+  const GENUINE_LAUNCH_FAILURES = new Set(['publish-ops.mjs']);
+  for (const f of SOURCES) for (const [re, what] of REMOVED) {
+    if (GENUINE_LAUNCH_FAILURES.has(f) && what.startsWith('the supervisor')) continue;
+    assert.doesNotMatch(src(f), re, `${f} reintroduces ${what}`);
+  }
+  assert.match(src('publish-ops.mjs'), /did not run \$\{failures\} times in a row \(a genuine launch failure/);
+  assert.match(src('publish-ops.mjs'), /Owner D11: a WAIT is never counted/);
   // Kept assurance (owner clarification 2026-11-28): one repair and one confirmation per review execution, a new original
   // review only through a RETRY, two failed review rounds => the mandatory RCA, never a third review.
   assert.match(src('engine-attempts.mjs'), /MAX_REVIEW_REPAIRS = 1/);

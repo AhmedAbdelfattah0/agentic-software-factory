@@ -560,14 +560,14 @@ test('AC4 unknown process-group quiescence (Windows) is a judgment point', { ski
   assert.notEqual(s.nodes.a.state, 'pending', 'never re-queued without proven quiescence');
 });
 
-test('AC4 a timeout alone never triggers an automatic retry', async (t) => {
-  const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { hang: true } } });
+test('AC4 (D10) a worker running past its duration estimate is never killed, failed or retried: it completes once', { skip: N7_SKIP }, async (t) => {
+  const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 2 * HANG_TIMEOUT_MS } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
   await init(fx.ctx());
   const r = await drive(fx.ctx({ hooks }));
   assertStarted();
-  assert.equal(r.nodes.a.state, 'failed');
-  assert.equal(r.nodes.a.retries, 0);
+  assert.equal(r.nodes.a.state, 'done');
+  assert.equal(r.nodes.a.retries ?? 0, 0);
   assert.equal(fx.runs('a').length, 1);
 });
 

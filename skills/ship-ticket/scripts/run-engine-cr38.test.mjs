@@ -74,18 +74,21 @@ function reviewedFail(t, fix, slow = {}) {
   return fx;
 }
 
-/** Timeout contract: the hanging repair is killed by the timer, failed at once (never retried automatically): repair_failed, status 2. */
-function hangingRepairTimesOut(fx) {
-  fx.setRunTimeout(1000); // only this drive: its one worker (the repair) hangs and can only end by the timer
+/**
+ * D10 (was the timeout contract): a repair that runs 2.5x past its 1 s duration estimate is never killed: it completes, its
+ * result is accepted once (one attempt, exited, done), and no judgment is raised.
+ */
+function slowRepairCompletes(fx) {
+  fx.setRunTimeout(1000); // the estimate only: nothing enforces it
   const r = fx.cli('drive');
   fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
-  assert.equal(r.out.repairs[0].state, 'failed', r.stdout);
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.equal(r.out.outcome, 'judgment');
-  assert.ok(r.out.judgments.some(j => j.code === 'repair_failed' && j.node === 'repair-rx-1' && /timeout/.test(j.reason)), JSON.stringify(r.out.judgments));
+  assert.equal(r.out.repairs[0].state, 'done', r.stdout + r.stderr);
+  assert.deepEqual(r.out.judgments, [], r.stdout);
   const repairs = fx.readState().attempts.filter(a => a.kind === 'repair');
-  assert.deepEqual(repairs.map(a => a.status), ['timed_out'], 'one attempt, timed out, no automatic retry');
+  assert.deepEqual(repairs.map(a => a.status), ['exited'], 'one attempt, completed, never repeated');
+  assert.equal(repairs[0].deadline?.limit_ms, 1000, 'the estimate is recorded');
 }
+const SLOW_FIX = { write: { 'src/a.txt': 'a2' }, delayMs: 2500 };
 
 /** Exit contract: a provider error with nothing written is retried once automatically, then failed: repair_failed, status 2. */
 function failingRepairExits(fx) {
@@ -99,10 +102,9 @@ function failingRepairExits(fx) {
   assert.ok(r.out.judgments.some(j => j.code === 'repair_failed' && j.node === 'repair-rx-1'), JSON.stringify(r.out.judgments));
 }
 
-test('4505924571 a hanging review repair times out into a repair_failed judgment (never retried, drive never done); an owner RETRY continues to ship-ready', { skip: WIN_SKIP }, (t) => {
-  const fx = reviewedFail(t, { hang: true });
-  hangingRepairTimesOut(fx);
-  retryContinues(fx);
+test('4505924571 (D10) a review repair 2.5x past its duration estimate is not killed: it completes once, no judgment', { skip: WIN_SKIP }, (t) => {
+  const fx = reviewedFail(t, SLOW_FIX);
+  slowRepairCompletes(fx);
 });
 
 test('4505924571 a review repair that fails by provider error is a repair_failed judgment after its one infra retry; an owner RETRY continues', { skip: WIN_SKIP }, (t) => {
@@ -114,16 +116,14 @@ test('4505924571 a review repair that fails by provider error is a repair_failed
 // Regressions (CI ubuntu Node 18 job 134267621207: ship-ready missing_local_proof; Docker --cpus 2: node a timed out).
 // Each is RED on the old scenario (one DAG-wide 1 s budget for builder, repair and proof) and GREEN now: the hang's
 // short budget no longer bounds what should finish by itself.
-test('4505924571 (load) the timeout contract holds when builder a takes 1.5 s, longer than the hang budget', { skip: WIN_SKIP }, (t) => {
-  const fx = reviewedFail(t, { hang: true }, { builderMs: 1500 });
-  hangingRepairTimesOut(fx);
-  retryContinues(fx);
+test('4505924571 (load, D10) a slow repair completes when builder a takes 1.5 s too', { skip: WIN_SKIP }, (t) => {
+  const fx = reviewedFail(t, SLOW_FIX, { builderMs: 1500 });
+  slowRepairCompletes(fx);
 });
 
-test('4505924571 (load) the timeout contract holds when the proof takes 1.5 s, longer than the hang budget', { skip: WIN_SKIP }, (t) => {
-  const fx = reviewedFail(t, { hang: true }, { proofMs: 1500 });
-  hangingRepairTimesOut(fx);
-  retryContinues(fx);
+test('4505924571 (load, D10) a slow repair completes when the proof takes 1.5 s too', { skip: WIN_SKIP }, (t) => {
+  const fx = reviewedFail(t, SLOW_FIX, { proofMs: 1500 });
+  slowRepairCompletes(fx);
 });
 
 /** After a repair_failed judgment: status reports it; an owner RETRY cancels the repair, drive is done, ship-ready proves. */
@@ -348,15 +348,16 @@ test('4505924499 with engine state the carrier refuses a REPAIR whose writes lea
 
 // ------------------------------------------------------------------ MINOR: attempts, scope, unit checks
 
-test('4505924504 a released attempt that settles without an envelope counts as unknown usage (budget_unenforceable)', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { config: { timeoutMs: 1000, budget: { ticket_tokens: 1000000 } }, behaviour: { a: { hang: true } } });
+test('4505924504 a released attempt that settles without an envelope counts as unknown usage (usage_unknown)', { skip: WIN_SKIP }, (t) => {
+  // D10: no timer ends a worker any more, so the envelope-less settle is a crash (the worker kills its own group after writing).
+  const fx = fixture(t, { config: { budget: { ticket_tokens: 1000000 } }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, killGroup: true } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const r = fx.cli('drive');
   assert.equal(r.out.nodes.a.state, 'failed', r.stdout);
   const a = fx.readState().attempts.find(x => x.kind === 'node');
-  assert.equal(a.status, 'timed_out');
+  assert.equal(a.status, 'crashed');
   assert.ok(fx.readState().usage.some(u => u.source_execution_id === a.attempt_id), 'the attempt has a usage record');
-  assert.deepEqual(fx.cli('status').out.budget.flags, ['budget_unenforceable']);
+  assert.equal(fx.cli('status').out.budget.usage_unknown, true);
 });
 
 const unitNode = (id, extra = {}) => ({ id, writes: [`src/${id}.txt`], checks: ['ok'], ...extra });
@@ -420,10 +421,10 @@ test('4505921051 a re-imported execution with strictly larger counters replaces 
   assert.deepEqual(addUsageRecords(again.records, [rec(30, { source: 'codex' })]).refused, ['s1'], 'another source never replaces');
 });
 
-test('4505920974 suggestions compare the unrounded values (50.04 and 1.2004 fire)', () => {
+test('4505920974 suggestions compare the unrounded values (1.2004 fires; the token share prescribes nothing, D9)', () => {
   const m = { orchestrator_share_pct: 50, ui_ticket: true, review_to_build_ratio: 1.2, review_repairs: 0 };
   assert.deepEqual(suggest(m).map(s => s.rule), []);
-  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['split_session', 'parity_probe_first']);
+  assert.deepEqual(suggest(m, { orchestrator_share_pct: 50.04, review_to_build_ratio: 1.2004 }).map(s => s.rule), ['parity_probe_first']);
 });
 
 test('4505920963 eval counts a done review repair whose record is missing (candidate_unavailable)', () => {

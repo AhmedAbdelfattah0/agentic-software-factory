@@ -19,7 +19,11 @@ const REAL_FIXTURE = join(HERE, 'fixtures', 'ci-snapshot', 'ticket-b-abf4d7ea-ac
 const REPLICA = join(HERE, 'fixtures', 'ci-classify', 'synthetic-linked-abf4d7ea');
 const REPO = 'acme/widgets', ORIGIN = 'https://api.github.com', SHA = 'abf4d7ea' + 'ab'.repeat(16);
 const BILL = BILLING_ANNOTATION_ALLOWLIST[0];
-const BILL_TEXT = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
+// v2 (PR-6b): the message ACTUALLY RETRIEVED read-only on 2026-11-28 (a consumer repository's ci run 46037984363, check run 140638171120)
+const BILL_TEXT = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings";
+// v1's text: never retrieved (the same message cut after "increased."); v2 does not carry it
+const V1_TEXT = 'The job was not started because recent account payments have failed or your spending limit needs to be increased.';
+const RETRIEVED = join(HERE, 'fixtures', 'ci-classify', 'retrieved-billing-da7371c1');
 const IN_CHILD = process.env.CLASSIFY_MUTANT_RUN === '1';
 const url = (id) => `${ORIGIN}/repos/${REPO}/check-runs/${id}`;
 const nl = (items) => [{ total_count: items.length }, ...items].map((x) => JSON.stringify(x)).join('\n') + '\n';
@@ -105,7 +109,7 @@ test('3: one executed failure plus five billing jobs -> ci_mixed_execution (FAIL
 });
 
 test('4: annotation text differing by one character, or with extra text, or CRLF-terminated -> unavailable', () => {
-  for (const [label, ann] of [['one char', [BILL.replace('failed', 'faild')]], ['trailing dot dropped', [BILL.slice(0, -1)]], ['extra text', [`${BILL} Contact support.`]], ['CRLF suffix', [`${BILL}\r\n`]],
+  for (const [label, ann] of [['one char', [BILL.replace('failed', 'faild')]], ['last character dropped', [BILL.slice(0, -1)]], ['v1 text (cut after "increased.")', [V1_TEXT]], ['extra text', [`${BILL} Contact support.`]], ['CRLF suffix', [`${BILL}\r\n`]],
     ['second message extra', [BILL, 'something else']], ['upper-cased', [BILL.toUpperCase()]]]) {
     const r = classifySnapshot(snap([{ id: 1, ann }]));
     assert.equal(r.classification, 'unavailable', label);
@@ -519,6 +523,37 @@ test('INVALID_CODES: every semantic reason code has a breaking case and fires, w
   assertInvalid(classifySnapshot(new Proxy(base, {})), 'unreadable');
 });
 
+// ---- PR-6b allowlist v2: built from the ACTUALLY RETRIEVED annotation (G6); AC2 stays inactive ----
+test('v2: the retrieved real capture (6 zero-step billing jobs, 4 skipped deploy jobs, repo slug sanitized) is billing_blocked; never a pass', () => {
+  const RSHA = 'da7371c1c8926b102a80540a3956d686d465e62f';
+  const s = readSnapshot({ dir: RETRIEVED, repo: 'example-owner/example-repo', sha: RSHA, origin: ORIGIN });
+  assert.equal(s.state, 'snapshot_valid', JSON.stringify(s.reasons));
+  const msgs = s.check_runs.flatMap((r) => r.annotations.messages);
+  assert.equal(msgs.length, 6);
+  assert.ok(msgs.every((m) => m === BILL_TEXT), 'every retrieved message is exactly the v2 entry');
+  const r = classifySnapshot(s);
+  assert.equal(r.classification, 'billing_blocked');
+  assert.equal(r.ci_state, 'UNAVAILABLE', 'AC2 inactive: billing is never green');
+  assert.equal(r.billing_allowlist_version, 'github-actions-billing-annotation-v2');
+  assert.equal(r.rows.filter((x) => x.verdict === 'billing').length, 6);
+  assert.equal(r.rows.filter((x) => x.verdict === 'outside_r3').length, 4);
+  for (const f of readdirSync(RETRIEVED, { recursive: true }).map(String).filter((f) => f.endsWith('.jsonl'))) // sanitized: no owner or product name, in names or contents
+    assert.ok(!/storecraft|ahmed/i.test(f + readFileSync(join(RETRIEVED, f), 'utf8')), f);
+});
+test('v2: the v1-only text is now unavailable (never retrieved); an arbitrary CI failure annotation is never billing', () => {
+  const v1 = classifySnapshot(snap(six().map((x) => ({ ...x, ann: [V1_TEXT] }))));
+  assert.equal(v1.classification, 'unavailable');
+  assert.ok(v1.rows.every((x) => x.reasons.includes('R4_annotation_not_allowlisted')));
+  for (const text of ['Process completed with exit code 1.', 'The operation was canceled.', 'The job running on runner GitHub Actions 2 has exceeded the maximum execution time of 360 minutes.',
+    'No space left on device', `${BILL_TEXT}.`, ` ${BILL_TEXT}`, BILL_TEXT.replace('Billing & plans', 'Billing &amp; plans'), '']) {
+    const r = classifySnapshot(snap([{ id: 1, ann: [text] }]));
+    assert.notEqual(r.classification, 'billing_blocked', JSON.stringify(text));
+    assert.notEqual(r.classification, 'no_failure_observed', JSON.stringify(text));
+  }
+  // the real billing text on a job that EXECUTED a step is a code failure (R5), never billing
+  assert.equal(classifySnapshot(snap([{ id: 1, steps: [FAILSTEP] }])).classification, 'failed_code');
+});
+
 // ---- GENERATED differential/property test: an INDEPENDENT oracle over the planted spec (imports nothing from ci-classify.mjs) ----
 const mulberry32 = (a) => () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const ORACLE_BILL = BILL_TEXT; // the oracle's own copy of the allowlist
@@ -685,7 +720,7 @@ test('the classification vocabulary contains no pass-like member', () => {
 // ---- R2: the provisional 10 s threshold ----
 test('R2 parameter: BILLING_MAX_SECONDS is pinned at 10 (a provisional ESTIMATE; changing it is a deliberate edit of this test and the header)', () => {
   assert.equal(BILLING_MAX_SECONDS, 10);
-  assert.equal(BILLING_ALLOWLIST_VERSION, 'github-actions-billing-annotation-v1');
+  assert.equal(BILLING_ALLOWLIST_VERSION, 'github-actions-billing-annotation-v2');
   assert.deepEqual([...BILLING_ANNOTATION_ALLOWLIST], [BILL_TEXT]);
   assert.match(readFileSync(join(HERE, 'ci-classify.mjs'), 'utf8'), /PROVISIONAL PARAMETER[\s\S]*ESTIMATE[\s\S]*n = 1/);
 });

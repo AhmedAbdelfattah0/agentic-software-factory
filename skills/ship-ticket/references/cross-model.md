@@ -50,7 +50,8 @@ transport instructions and relay `--help`. Use only read-only dispatch/result
 mechanics here, not the delegates' implement-and-land workflows.
 
 - **Codex:** PLAN needs `codex-delegate` and `codex --version`; REVIEW can use
-  the binary with a verified watchdog/cancellation route, or the existing relay.
+  the binary with a verified cancellation route, or the existing relay (no
+  watchdog is required: execution duration is telemetry only).
   Follow [codex-cli.md](codex-cli.md).
 - **Claude:** use `claude-delegate`'s read-only relay, `claude --version` and
   `claude auth status`. A missing relay makes that route unavailable. A check
@@ -79,10 +80,14 @@ For POSIX shells, the explicit preflight/dispatch shape is:
 env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude auth status
 env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
   node "<installed-claude-delegate>/scripts/relay.mjs" \
-  --cd "<target-repo>" --read-only --effort high --timeout 10m
+  --cd "<target-repo>" --read-only --effort high
 ```
 
-Send the brief on stdin; set the per-call `--timeout` (PLAN: initial 10 minutes, delta 5 minutes, configurable).
+Send the brief on stdin. D10 (owner, 2026-11-28): execution duration is passive telemetry, so no relay call carries an
+execution timeout: run the relay WITHOUT `--timeout` (its unbounded route; the installed relays default to no timeout).
+A relay that cannot run without a timeout is not used for planning or review work: use another supported route. A
+timeout may only bound infrastructure (a handshake or connection). A relay result with `status: timeout` is a carrier
+failure (one `--session` resume, as below), never a stop of the debate or the review.
 For a reply, add `--session <sessionId>` with the same environment and flags.
 On Windows, construct a copied child environment in Node, delete those two keys,
 and spawn the same installed relay with argument arrays; do not mutate persistent
@@ -103,7 +108,7 @@ from the word “credits” alone. This auth behavior follows the
 Both relays accept this shape, using the discovered absolute skill path:
 
 ```text
-node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high --timeout <per-call timeout>
+node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high
 ```
 
 Send the self-contained brief on stdin; keep relay outputs in their default
@@ -113,11 +118,11 @@ temporary directory outside the repo. After process completion read `status`,
 read-only, effort and timeout flags. Never use a global latest-session resume.
 A successful exit alone is not a substantive review.
 
-Use each existing relay's watchdog with the per-call timeout (PLAN) or the
-remaining REVIEW budget; native
-timed polling is not equivalent to process cancellation. Preflight actual
-cancellation and completion reporting before promising a bounded review. Do not
-start a second timeout framework around a relay that already enforces it. Detect
+Never wrap a relay in a timeout of your own and never stop a planning or review
+call because it runs long (D10): a REVIEW second-opinion call has no time bound
+(its duration is telemetry only), and the relay serves its cancellation route,
+never a budget; native timed polling is not equivalent to process cancellation.
+Preflight cancellation and completion reporting. Detect
 carrier timing fields for the installed version, retain actual start/finish and
 collection delay separately from logger timestamps, and never infer execution
 duration from when several results were collected together. See
@@ -192,9 +197,9 @@ provider/consumer contract checks in [plan.md](plan.md) before dispatch.
 
 There is no default call or minute cap. The plan header records
 no budget field: a stop that is not convergence is `UNRESOLVED` (see the
-outcomes below; `LIMIT_REACHED` is reserved). Per-call process safety stays: each relay call gets
-its own `--timeout` (initial 10 minutes, delta 5 minutes, configurable), and one
-`--session` resume is allowed per timeout; a timeout alone is never a debate limit.
+outcomes below; `LIMIT_REACHED` is reserved). Duration is telemetry only (D10): a relay call runs
+without `--timeout` and is never stopped for running long (see the dispatch note above); one `--session` resume is
+allowed after a relay `status: timeout` (a carrier failure); a timeout alone is never a debate limit.
 
 The ledger tracks canonical outstanding findings in one shared ledger, derived from
 the counterpart's response objects. A renamed or split finding may carry an alias
@@ -423,11 +428,12 @@ Excess material findings set `overflow: true`.
 Route, in order:
 
 1. **Codex** in a fresh session, when available and within quota (preferred, on
-   any host): `second_opinion: codex`, identity `codex:<model>`, 10-minute
-   budget.
+   any host): `second_opinion: codex`, identity `codex:<model>`. Duration is
+   telemetry only: a slow leg keeps its ticket waiting.
 2. Otherwise a fresh **Fable** session (`second_opinion: fable`, identity as
-   recorded under "Dispatching Fable" below), on its own 10-minute budget, run after Codex is unavailable,
-   fails, times out or reports its usage limit. Record it accurately as a
+   recorded under "Dispatching Fable" below), run only after an actual Codex
+   failure: unavailable, failed, refused or its usage limit reported (a route
+   falls back only on an actual failure, never because a leg is slow). Record it accurately as a
    same-provider independent review, never as cross-provider or cross-model
    agreement. The gate accepts it because it differs from the Opus primary by
    `provider:model`; a builder recorded as `claude:provider-default` would make
@@ -437,7 +443,7 @@ Route, in order:
 
 **Dispatching Fable.** On a Claude host, start a new subagent with `model: fable`
 and no PLAN, BUILD or primary-review context: the same frozen scope packet,
-read-only, on its own 10-minute budget. Elsewhere use the `claude-delegate`
+read-only; its duration is telemetry only. Elsewhere use the `claude-delegate`
 read-only relay with the Fable model selected. Record the model id the carrier
 reports (`claude:fable-<version>`), or `claude:fable` when it reports none. The
 identity must differ from every builder identity, and the gate compares
@@ -454,10 +460,11 @@ a fallback that blocks. The one exception is engine-enforced: a risky unit's
 review with `config.unitReview` needs a provider other than the primary's (see
 [units.md](units.md)).
 
-If the primary finishes first, wait for the second opinion within its budget.
+If the primary finishes first, wait for the second opinion (its duration is telemetry only).
 Verify the cancellation route before launch; an advisory prompt is not a
-watchdog. If the Codex carrier cannot enforce its budget or be stopped, treat
-Codex as unavailable and run Fable.
+cancellation route. A carrier that cannot be stopped (no verified cancellation
+route) is a launch precondition failure, not a time rule: treat that route as
+unavailable and run the next one. Duration never makes a route unavailable.
 
 Reconcile under [review.md](review.md). Planning debate does **not** apply to code
 review: retain one repair batch and one targeted primary confirmation. PR-side

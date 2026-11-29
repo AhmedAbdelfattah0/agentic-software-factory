@@ -17,9 +17,9 @@
 import { randomUUID } from 'node:crypto';
 import { spawnSpec } from './carrier.mjs';
 import * as io from './engine-io.mjs';
-import { retire, leaderStart, LIVE } from './engine-quiesce.mjs';
+import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { note, judgment, closure, clampTimeout, coded } from './engine-dag.mjs';
+import { note, judgment, closure, estimateMs, coded } from './engine-dag.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { trustedEvents, untrustedEvents } from './engine-authority.mjs';
 
@@ -37,7 +37,7 @@ export const hasUnits = (S) => S.unit_checks !== undefined;
 /** `gate red`/proof/unit-check runner deps: durable commits, the launcher, binding re-check. */
 export function runnerDeps(E) {
   const { ctx } = E, platform = ctx.platform ?? process.platform, env = ctx.env ?? process.env;
-  return io.gateRedDeps({ repoRoot: ctx.repoRoot, dir: E.P.attempts, platform, env, alive: E.alive, spawnFn: ctx.spawn, ...(ctx.killGraceMs ? { killGraceMs: ctx.killGraceMs } : {}),
+  return io.gateRedDeps({ repoRoot: ctx.repoRoot, dir: E.P.attempts, platform, env, alive: E.alive, spawnFn: ctx.spawn,
     commit: async (snap) => { E.S = snap; await E.commit(); }, toSpec: (cmd, args) => spawnSpec(cmd, args, platform, env),
     verifyBinding: () => E.verifyBinding(), deadlineClock: ctx.deadlineClock });
 }
@@ -154,7 +154,10 @@ export function unitDrift(E) {
     const rec = S.unit_checks[u];
     if (!rec.evidence || rec.stale) return;
     rec.stale = true;
-    if (rec.evidence.state === 'verified') rec.invalidations = (rec.invalidations ?? 0) + 1;
+    // PR-4b: an invalidation a successor generation authorized (engine-succession.mjs rebindUnits) is not churn: no storm count
+    const byGeneration = rec.generation?.storm === true && rec.generation.evidence === rec.evidence.id;
+    if (byGeneration) { rec.generation.storm = false; cause = { ...cause, generation: rec.generation.g }; }
+    else if (rec.evidence.state === 'verified') rec.invalidations = (rec.invalidations ?? 0) + 1;
     note(S, 'UNIT_INVALIDATED', { unit: u, evidence: rec.evidence.id, cause, invalidations: rec.invalidations ?? 0 });
     rec.causes = [...(rec.causes ?? []), { seq: S.seq, evidence: rec.evidence.id, cause }].slice(-20);
     const touched = new Set(closure(S, all[u].nodes).map(id => S.nodes[id].unit).filter(x => x !== undefined && x !== u));
@@ -215,6 +218,13 @@ const holds = (S, u, slot) => holdsOf(S).some(h => h.unit === u && h.slots.inclu
 function recordRecheck(E, u) {
   const { S } = E, rec = S.unit_checks[u];
   if (!(rec.rounds > 0)) return;
+  // PR-4b: the one re-check a successor generation authorized for this unit is noted apart (it is not a slot of the record)
+  if (rec.generation?.recheck === true && rec.generation.evidence === rec.evidence?.id) {
+    rec.generation.recheck = false;
+    delete rec.cleared;
+    note(S, 'UNIT_RECHECK', { unit: u, kind: 'generation', generation: rec.generation.g, used: S.unit_ceiling?.used ?? 0, limit: ceiling(S).limit });
+    return;
+  }
   const { limit } = ceiling(S), held = holds(S, u, 'recheck');
   const kind = rec.cleared ? 'cleared' : rec.evidence?.state === 'failed' ? 'rerun' : 'invalidation';
   const n = spendOne(S, { unit: u, kind, seq: S.seq, ...(held ? { reserved: true } : {}) }, held ? 'recheck' : null);
@@ -266,15 +276,15 @@ async function runCheck(E, u, name, resources) {
   await E.commit();
   let result;
   try {
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command: { cmd: c.cmd, args: c.args ?? [] }, timeoutMs: clampTimeout(E.S.config.timeoutMs) });
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command: { cmd: c.cmd, args: c.args ?? [] } }); // D10: no time limit
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
-    armAttempt(E.S, a, clampTimeout(E.S.config.timeoutMs), E.ctx.deadlineClock); // S1: durable run only
+    armAttempt(E.S, a, estimateMs(E.S.config.timeoutMs), E.ctx.deadlineClock); // S1: durable run only (D10: telemetry record)
     await E.commit();
     await io.boundary(E.ctx.hooks, 'unit-check-running', { attempt_id: a.attempt_id, unit: u, check: name });
     launch.release();
     result = await launch.done;
   } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
-  if (result.quiescent !== true || !(await retire(E.S, a, E.alive, 'exited', { owned: true }))) {
+  if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) {
     a.status = 'unknown';
     pushJudgment(E.S, 'quiescence_unknown', u, `cannot prove unit-check runner group ${a.pgid ?? a.pid} (${u}/${name}) has exited; no check evidence recorded`);
     await E.commit();

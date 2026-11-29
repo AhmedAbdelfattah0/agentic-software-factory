@@ -361,7 +361,7 @@ test('docs: debate rule is consistent, the unrelated preflight paragraph is inta
     assert.doesNotMatch(t, /risk-floor\.mjs verify|verify --plan|best-effort lexical|--ticket <file/, f);
   }
   const ref = (f) => readFileSync(new URL(f, root), 'utf8').replace(/\s+/g, ' ');
-  assert.match(ref('SKILL.md'), /If the independent primary route or enforceable deadline is absent, follow the capability\/explicit-exception procedure in the review reference before REVIEW begins\. Missing Codex falls back to a fresh Fable session; if neither can run, use \*\*WAIT_FOR_USER\*\* — the second opinion is mandatory\. Missing concurrency only serializes the two reviews\./);
+  assert.match(ref('SKILL.md'), /If the independent primary route is absent, follow the capability procedure in the review reference before REVIEW begins\. Missing Codex falls back to a fresh Fable session; if neither can run, use \*\*WAIT_FOR_USER\*\* — the second opinion is mandatory\. Missing concurrency only serializes the two reviews\./);
   // S4 (owner decision 1, 2026-11-22) supersedes RC-1's security-only scope: the PLAN debate is the default for every
   // implementation plan; risk classification alone never skips it (review-wording.test.mjs pins the full S4 wording).
   assert.match(ref('references/cross-model.md'), /The PLAN debate is the default for every implementation plan \(a plan with a Design Contract\), STANDARD or ELEVATED\. Risk classification alone never skips it\./);

@@ -392,29 +392,35 @@ process.stdin.resume(); process.stdin.on('end', () => { appendFileSync('.specs/o
   assert.equal(result.succeeded, false);
 });
 
-test('integration: timeout kills the child process tree', async (t) => {
+test('integration (D10): a worker 3x past its duration estimate is never killed; after it exits its process tree is reaped', { skip: process.platform === 'win32' && 'win32: a tree is reaped only while its leader lives (taskkill /T); after the leader exits it is not observable (known limit N7)' }, async (t) => {
   const fx = fixture(t);
   const pidFile = join(fx.root, 'grandchild.pid');
   const env = fakeCli(t, fx, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs';
 const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
 writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
-setTimeout(() => {}, 600000);
+setTimeout(() => process.exit(0), 3000);
 `);
-  // dispatch arms its timer at spawn, before the worker is released, so no handshake can hold it
-  // until the grandchild exists. The precondition is observed instead: an attempt whose timeout
-  // fired before the fake CLI wrote grandchild.pid did not exercise the tree kill (#49: ENOENT
-  // under load), so it is repeated with a doubled budget. Every attempt must still time out.
-  let pid = null, timeoutMs = 5000;
-  for (; timeoutMs <= 40000 && pid === null; timeoutMs *= 2) {
-    const started = Date.now();
-    const result = await dispatch(config(fx, { timeoutMs }), { env, verifySubscription: () => true, handleSignals: false });
-    assert.equal(result.timed_out, true);
-    assert.equal(result.succeeded, false);
-    assert.ok(Date.now() - started < timeoutMs + 15000, 'returned soon after the timeout, not when the 600 s child ended');
-    if (existsSync(pidFile)) pid = Number(readFileSync(pidFile, 'utf8'));
-  }
-  assert.ok(pid, 'handshake: the fake CLI never wrote grandchild.pid before its timeout, even at a 40 s budget');
-  await waitFor(() => processGone(pid), 'grandchild was killed with the tree', { ms: 30000 });
+  const result = await dispatch(config(fx, { timeoutMs: 1000 }), { env, verifySubscription: () => true, handleSignals: false });
+  assert.equal(result.timed_out, false, 'never killed for its duration');
+  assert.equal(result.exit_code, 0, 'it ended by itself');
+  assert.equal(result.estimated_ms, 1000, 'the estimate is recorded');
+  assert.ok(result.duration_ms >= 3000, `the actual duration is recorded (${result.duration_ms} ms)`);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  await waitFor(() => processGone(pid), 'the grandchild was reaped with the tree after the worker exited', { ms: 30000 });
+  assert.equal(result.leftover_process, false);
+});
+
+test('D10: an exit-0 dispatch whose ownership check is UNAVAILABLE (git could not snapshot) is not a success', { skip: process.platform === 'win32' && 'POSIX index trick' }, async (t) => {
+  const fx = fixture(t);
+  const env = fakeCli(t, fx, `import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
+writeFileSync('src/built.txt', 'ok');
+rmSync('.git/index', { force: true }); mkdirSync('.git/index');
+process.stdout.write(${JSON.stringify(CLAUDE_OUT)});
+`);
+  const result = await dispatch(config(fx), { env, verifySubscription: () => true, handleSignals: false });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.ownership_check, 'unavailable');
+  assert.equal(result.succeeded, false, 'only the process-tree conjunct was relaxed; an unverifiable ownership check never passes');
 });
 
 test('integration: abort signal cancels a running node', async (t) => {

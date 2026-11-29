@@ -106,7 +106,7 @@ PROVE correction collects every failure from the full proof chain first, fixes t
 one consolidated batch, rederives affected inventories and reruns affected commands,
 and continues while each round makes progress (strictly fewer failures, or a failure
 set not seen before). It returns to the owner after two consecutive rounds without
-progress, at the 6-round backstop, or when the budget is spent
+progress, or at the 6-round backstop; token usage never stops it
 (`SKILL.md` "Bounded repair"). PROVE prepares
 screen classifications and pinned inputs; the complete screen comparison belongs
 to REVIEW's independent primary workflow.
@@ -163,8 +163,8 @@ stops shell interpolation of file names; it does not make a declaration trusted.
 - `verify` trusts the worker's `t0` claim unless the orchestrator also re-runs `run` itself.
 - Not scanned: a secret that was staged and then cleaned from the working copy, and intermediate commits between
   base and HEAD (declare a history-mode scanner such as `gitleaks git <base>..HEAD` as its own check if wanted).
-- A descendant that leaves the process group (`setsid`, daemonizing) is not killed on timeout (Windows: `taskkill
-  /T`, with a direct-child fallback reported as a degraded kill). The verdict is still a failure.
+- A descendant that leaves the process group (`setsid`, daemonizing) is not reaped after the check exits (Windows:
+  no tree is reaped after the check exits).
 - A changed file inside a directory argument (for example `semgrep --config rules/`) is not seen by `checker_modified`: name the files.
 - A bare command name is not looked up on PATH for `checker_modified`; only paths on disk are compared.
 - The `t0_check` evidence row is written by `run-log.mjs`, whose repository resolution trims pathnames (a checkout whose
@@ -191,10 +191,12 @@ node scripts/fast-checks.mjs run --repo <repo> --base <base sha> [--ticket <key>
 - A repository gate script that diffs `merge-base...HEAD` (for example a `local-gates.sh`) proves nothing before the one commit exists: run the underlying commands on the working tree instead. A rehearsal with `--allow-dirty` is never evidence.
 - A changed submodule, nested repository, symlink, unresolvable path, or a tracked file with an assume-unchanged or
   skip-worktree bit is a **failure**, never a silent drop.
-- Anything but a clean exit 0 fails: a non-zero exit, a **timeout**, a signal, a missing binary, an invalid or
-  empty declaration, a bad `--base`, or a file set git cannot list. A timeout is never a pass. Each check runs in
-  its own process group and the group is killed on timeout (on Windows `taskkill /T`; whether the tree is gone
-  afterwards is not observable there). Windows `.cmd` shims need their real executable; a very large file list can
+- Anything but a clean exit 0 fails: a non-zero exit, a signal, a missing binary, an invalid or empty
+  declaration, a bad `--base`, or a file set git cannot list. Execution duration is passive telemetry (D10): a
+  check's `timeout_ms` is its recorded estimate (`estimated_ms`, beside the measured `duration_ms`); no check is
+  killed or failed for running long (`timed_out` stays `false`), and a hung check keeps the run waiting. Each check
+  runs in its own process group, reaped after it exits (POSIX; on Windows the tree is not reaped once the check has
+  exited, a known limit). Windows `.cmd` shims need their real executable; a very large file list can
   exceed the OS argument limit and fails closed.
 - A file-scoped check with no changed files is reported `skipped`, not `pass`; `verify` refuses a `skipped` check
   when files changed (`fast_check_skipped`).
@@ -230,7 +232,7 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
 
 - **Early checks** are the T0 declaration above (`.ship-ticket/t0.json`, read from the merge base, the same scan set
   and argv), run by the engine itself, each check under the engine's runner protocol with its own `timeout_ms` (kept
-  as declared, 100 ms to 30 min) and with every `GIT_*` variable removed, as standalone T0 runs it. The record
+  as declared, 100 ms to 30 min: the recorded estimate, never a limit) and with every `GIT_*` variable removed, as standalone T0 runs it. The record
   `early_checks` holds names, enums and numbers only. No copy of a check's output is ever written to disk, also when
   its runner is refused or interrupted: a secrets scanner echoes the secret. No declaration is `not_declared`, which
   passes.
@@ -240,15 +242,16 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   (`quiescence_unknown`, drift) stays not proven through resume and recovery, and per-entry reuse draws only on the proof
   of a completed generation.
 - **The bounded proof** is the same `testCommands` run ship-ready performs, in declaration order. An entry may set its
-  own deadline `timeoutMs` (1 s to 1 h; default `config.timeoutMs`). A timed-out entry is named
-  (`proof_entry_timeout`), and the next `gate prove` re-runs the entries without a reusable pass and their dependency
-  closure: their declared `after` setups, every entry that declares `after` on a re-run entry, and every setup,
+  own duration estimate `timeoutMs` (1 s to 1 h; default `config.timeoutMs`), recorded and never enforced (D10: no
+  entry is ended by elapsed time; `proof_entry_timeout` is no longer produced). A failed entry is named, and the next
+  `gate prove` re-runs the entries without a reusable pass and their dependency closure: their declared `after` setups, every entry that declares `after` on a re-run entry, and every setup,
   consumer and teardown of a resource any re-run entry declares. A consumer that passed against an earlier setup
   execution is therefore re-run with the new one, never reused. Under security policy 2 every entry re-runs, and prove
   (and REVIEW) also refuse `control_unproven` while an effective, unwaived pair spec is not `pass` (skipped, missing or
-  truncated report), as ship-ready does. A runner whose deadline kill fails is recorded `unknown` after a 30 s grace
-  (shown in-process and with a real surviving child: the engine releases its lock, drops its handles to the launcher
-  and its process exits; the survivor itself is not stopped, and later work waits on the `unknown` attempt).
+  truncated report), as ship-ready does. A runner that PASSED (an accepted result frame, exit 0, no binding drift) but whose process group
+  cannot be proven gone gets one best-effort retire and is then recorded with a `leftover_process` note, its lock released
+  (D10); a failing runner (a non-zero exit is a failed check) or one without a valid result whose group cannot be proven
+  gone stays `unknown` (`quiescence_unknown`), as before.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, the first regular file with the execute bit), that file is fingerprinted, and the engine
   runs that resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)

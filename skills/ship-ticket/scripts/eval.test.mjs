@@ -140,16 +140,17 @@ test('a gate review record without severities leaves findings unknown, not empty
   assert.equal(evaluateRun(build('T1', 'run-1'), { state }).findings_by_severity, 'unknown');
 });
 
-// ---- eval: the three suggestion rules (both sides) -------------------------------
+// ---- eval: the two suggestion rules (both sides); token share is a measurement only (D9) ----
 
 const rules = (metrics) => suggest(metrics).map((s) => s.rule).sort();
 
-test('rule split-session fires only when orchestrator share is above 50%', () => {
+test('D9: the orchestrator token share is recorded and never prescribes anything (no split_session rule at any share)', () => {
   const at = (orch, other) => evaluateRun(attachUsage(build('T1', 'run-1'), [rec('run-1', 'orchestrator', orch, 0), rec('run-1', 'builder', other, 0)]), {});
-  assert.ok(rules(at(51, 49)).includes('split_session'));
-  assert.ok(!rules(at(50, 50)).includes('split_session'), 'exactly 50% does not fire');
-  assert.ok(!rules(at(10, 90)).includes('split_session'));
-  assert.ok(!rules(evaluateRun(build('T1', 'run-1'), {})).includes('split_session'), 'unknown share does not fire');
+  for (const [orch, other] of [[51, 49], [90, 10], [100, 0], [10, 90]]) {
+    const m = at(orch, other);
+    assert.equal(m.orchestrator_share_pct, orch, 'the share is still measured');
+    assert.deepEqual(rules(m), [], `${orch}%: no token-driven suggestion`);
+  }
 });
 
 test('rule parity-probe fires only for review/build above 1.2 on a UI ticket', () => {
@@ -197,7 +198,7 @@ test('CLI report --ticket prints metrics and suggestions and modifies nothing', 
   const out = JSON.parse(r.stdout);
   assert.equal(out.runs[0].orchestrator_share_pct, 90);
   assert.equal(out.runs[0].admission_refusals, 1);
-  assert.deepEqual(out.runs[0].suggestions.map((s) => s.rule).sort(), ['brief_too_weak', 'split_session']);
+  assert.deepEqual(out.runs[0].suggestions.map((s) => s.rule).sort(), ['brief_too_weak']);
   assert.deepEqual(f.snapshot(), before, 'read-only: the repo log dir is untouched');
 });
 
@@ -542,11 +543,15 @@ test('T-C1 legacy golden: eval, run-summary and run-log summary output for old l
   const got = await capture(dirname(fileURLToPath(import.meta.url)));
   // S-01b2 P5r (AMD-P5r-2): the ONE intended difference from the pinned base capture. Policy v2 makes the refusal of the
   // policy_version:99 fixture name both supported versions; the golden itself stays the pure origin/main capture.
-  const expected = structuredClone(golden.data), V1 = 'supports policy_version 1;', V12 = 'supports policy_version 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348;' /* S1: 13-24 (durableRun); PR-3: 25-48 (stageObligations twins); S5: 101-148 (earlyChecks twins); PR-2: 213-224, 237-248, 313-324, 337-348 (hostClaimRequired twins of the durable rows) */; // F12a: versions 3 and 4 (format-3 security block) are supported too
+  const expected = structuredClone(golden.data), V1 = 'supports policy_version 1;', V12 = 'supports policy_version 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 417, 418, 419, 420, 441, 442, 443, 444, 517, 518, 519, 520, 541, 542, 543, 544, 617, 618, 619, 620, 641, 642, 643, 644, 717, 718, 719, 720, 741, 742, 743, 744;' /* S1: 13-24 (durableRun); PR-3: 25-48 (stageObligations twins); S5: 101-148 (earlyChecks twins); PR-2: 213-224, 237-248, 313-324, 337-348 (hostClaimRequired twins of the durable rows); PR-4b: 417-744 (succession twins of the pinned durable rows) */; // F12a: versions 3 and 4 (format-3 security block) are supported too
   // S-12: versions 5-8 (1-4 with a pinned remote base) are supported too
   // S-28a: versions 9-12 (5-8 with a repository identity) are supported too
   assert.equal(expected.policy_refusal.stderr.split(V1).length, 2, 'the base capture names version 1 exactly once');
   expected.policy_refusal.stderr = expected.policy_refusal.stderr.replace(V1, V12);
+  // D9 (round 1): the second intended difference. The token-share `split_session` prescription was removed; the share itself
+  // stays a recorded figure. Every captured split_session suggestion and its fired count drop out; nothing else changes.
+  const { withoutSplitSession } = await import('./legacy-golden.capture.test-helper.mjs');
+  assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The fixtures really exercise the figures (a golden of unknowns would pass vacuously).
   const t1 = got.library.runs.find((r) => r.ticket === 'T1');

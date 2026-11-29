@@ -191,8 +191,6 @@ export const RUNNER_REFUSALS = new Set(['runner_output_tampered', 'runner_surviv
 const FRAME_CAP = 2 * STDOUT_CAP + 1024 * 1024;
 /** How long the result pipe may stay open after the launcher exited (it closes it right after the frame). */
 export const FRAME_CLOSE_MS = 5000;
-/** S5: how long a launcher may take to exit after its deadline's kill before the attempt is reported a survivor (not quiescent). */
-export const KILL_GRACE_MS = 30000;
 
 /**
  * Decode the sealed launcher's result: exactly one frame (SEALED_SCHEMA header line, then
@@ -225,8 +223,9 @@ export function decodeSealedFrame(buf, attemptId) {
  * `done` reports `quiescent: true` only when the group is proven gone (false: survived or
  * unknowable). It rejects with `runner_output_tampered` (no well-formed frame for this attempt,
  * a disagreeing or abnormal launcher exit, an oversized frame, a frame not latched at the
- * runner's exit (POSIX), or a result pipe still open `frameCloseMs` after the launcher exited)
- * unless the run timed out, which returns a result with `timedOut: true` and no exit code.
+ * runner's exit (POSIX), or a result pipe still open `frameCloseMs` after the launcher exited).
+ * D10: there is no time limit. The command runs until it ends by itself, however long that is;
+ * `timedOut` is always false (kept in the result shape for its readers).
  * It rejects with `runner_survivor` when stdout (or, with `report`, the report channel) was not
  * at EOF at the boundary. In the exit callback the launcher reads each channel in turn with ONE
  * read of up to STDOUT_CAP + 1 bytes, larger than any socket queue, so that single read empties the
@@ -254,10 +253,10 @@ export function decodeSealedFrame(buf, attemptId) {
  * platform rejects `channel_unsupported` before anything starts): the result then carries
  * `report` (bytes) and `report_eof: true`.
  */
-export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnFn, frameCloseMs = FRAME_CLOSE_MS, killGraceMs = KILL_GRACE_MS }) {
+export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnFn, frameCloseMs = FRAME_CLOSE_MS }) {
   // S5: `forensic: false` writes no `.out` copy at all (an early check's stdout can echo a secret); `env` replaces the runner
   // environment for this one attempt (early checks run with every GIT_* variable removed, as standalone T0 does).
-  return async ({ attempt_id: id, command, timeoutMs, report = false, forensic = true, env: runEnv = env }) => {
+  return async ({ attempt_id: id, command, report = false, forensic = true, env: runEnv = env }) => {
     if (typeof report !== 'boolean') throw coded('bad_input', `report must be true or false, not ${JSON.stringify(report)}`);
     if (report === true && platform !== 'darwin') {
       throw coded('channel_unsupported', `the runner report channel (/dev/fd/3) is unsupported on ${platform} (Linux: /dev/fd/N on a socketpair is ENXIO; win32: no /dev/fd)`);
@@ -279,33 +278,9 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
     child.stdin.on('error', () => {});
     if (!child.pid) { await exited; throw new Error('runner launcher failed to spawn'); }
     const pgid = platform === 'win32' ? null : child.pid;
-    let timedOut = false, killing = null;
+    const timedOut = false; // D10: no timer; elapsed time never ends a runner
     const done = (async () => {
-      let expired;
-      const deadline = new Promise(r => { expired = r; });
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killing = platform === 'win32' ? spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 30000 }) : killGroup(pgid, alive);
-        expired();
-      }, timeoutMs);
-      // S5: after the deadline's kill the launcher gets killGraceMs to exit; a kill that fails (an unkillable group) ends the
-      // wait with an explicit survivor result (never quiescent), so the caller records 'unknown' instead of holding the lock forever.
-      const status = await Promise.race([exited, deadline.then(async () => {
-        await killing;
-        let g;
-        const s = await Promise.race([exited, new Promise(r => { g = setTimeout(() => r(null), killGraceMs); })]);
-        clearTimeout(g);
-        return s;
-      })]);
-      clearTimeout(timer);
-      if (status === null) {
-        // The launcher survives: drop every parent-side handle to it (its pipes and the child handle itself) so this engine
-        // process can exit once the caller has recorded the attempt durably `unknown`; the survivor is not signalled further.
-        for (const s of [child.stdout, child.stdin]) { try { s?.destroy(); } catch { /* gone */ } }
-        try { child.unref?.(); } catch { /* no handle */ }
-        return { exitCode: null, stdout: '', stderr: '', timedOut: true, quiescent: false, survivor: true };
-      }
-      await killing;
+      const status = await exited;
       let grace;
       const pipeClosed = await Promise.race([closed.then(() => true), new Promise(r => { grace = setTimeout(() => r(false), frameCloseMs); })]);
       clearTimeout(grace);
@@ -317,7 +292,6 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
       const h = frame.head;
       const agrees = h !== undefined && status.signal === null && status.code !== null && (status.code === 0) === (h.exit_code === 0);
       if (!agrees) {
-        if (timedOut) return { exitCode: null, stdout: '', stderr: '', timedOut, quiescent };
         const why = frame.reason ?? `launcher exit ${status.signal ?? status.code} disagrees with the frame's exit_code ${h.exit_code}`;
         throw Object.assign(coded('runner_output_tampered', `runner result refused: ${why}`), { quiescent });
       }

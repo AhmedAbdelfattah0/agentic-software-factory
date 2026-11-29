@@ -210,6 +210,21 @@ What it enforces:
   installed or activated) are not writers: `prepareAgentTask` routes them through
   the same tier-to-`modelMap` code (REVIEW is always `strong`), forces the codex
   `read-only` sandbox and the claude `dontAsk` mode, and accepts no ownership.
+  Its second-opinion legs take the ordered `review_routes` of role
+  `second_opinion` in the approved wave manifest (`{role, provider, model,
+  budget_ms?}`; a provider id must have a verified carrier adapter), one
+  attempt per route, falling back only on an actual failure (never because a
+  leg is slow: duration is passive telemetry, a slow leg keeps its ticket
+  waiting; `budget_ms` is informational), and record `second_opinion: <provider:model>`
+  with `same_provider`; a launched or provider-reported model that is not exactly
+  the requested one is refused. Use full model ids: an obviously malformed id is
+  refused at wave validation; an alias that is a valid id is caught at run time
+  by the served-model equality for a provider that reports its model (claude),
+  not for one that reports none (codex: adapter-level check only). Map every
+  builder tier in `modelMap`: a builder on the default model of the primary's or
+  route 1's provider Blocks the review before either launches; a fallback route on
+  such a provider is skipped, and the ticket ends `second_opinion_unavailable`
+  only if no later route is usable.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
   and is not a `writes_outside_ownership` violation.
@@ -276,19 +291,19 @@ node <SHIP_TICKET_SKILL>/scripts/usage.mjs summary /abs/scratch/usage.jsonl --ru
 `--run-id` restricts the sum to one run when the log is shared; without it every
 run in the file is summed.
 
-Imports and budgets:
+Imports and token telemetry:
 
 ```bash
 node <SHIP_TICKET_SKILL>/scripts/usage.mjs import-session <session.jsonl> --run-id <ID> --out <usage.jsonl> [--since iso] [--until iso] [--role orchestrator|reviewer|unattributed] [--subagent-role orchestrator|reviewer|unattributed] [--phase <PHASE>]
 node <SHIP_TICKET_SKILL>/scripts/usage.mjs import-codex <relay-result.json> --run-id <ID> --out <usage.jsonl> [--phase <PHASE>]
 ```
 
-The budget metric
+The token metric
 is `processed_tokens = input + output + cache_read + cache_write` (or
-`output_tokens`); see Budgets below. With the run engine, import into
+`output_tokens`); see Token telemetry below. With the run engine, import into
 `git rev-parse --git-path ai-skills/ship-ticket/<TICKET>.usage.jsonl` (a legacy run; a durable run, the default:
-`<git-common-dir>/ai-skills/ship-ticket/runs/<TICKET>/usage.jsonl`): the engine reads
-that file before every dispatch.
+`<git-common-dir>/ai-skills/ship-ticket/runs/<TICKET>/usage.jsonl`): `status` reads
+that file for its token telemetry.
 
 ## Run engine
 
@@ -301,7 +316,7 @@ node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> -
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'pending->cancelled' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text>   # accept hand edits to done nodes, only when the tree is the frozen candidate
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs archive --repo <R> --ticket <T> --run-id <ID>   # copy state, engine log, usage and a sha256 manifest to the git common dir; run BEFORE `git worktree remove`
-node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the persisted-deadline sweep (measurement UNQUALIFIED: it measures and signals nothing yet)
+node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the recovery sweep (boot-identity settlement; duration telemetry, never a kill)
 ```
 
 The engine runs the process (dispatch, retries, staleness, resume) and leaves
@@ -311,7 +326,7 @@ reviewer independence, billing and ownership checks are the carrier's and
 
 **Files**, never committed. Every NEW run (S1) is a **durable run** (policy versions 13-24): its ledger `state.json`, the
 engine's event file `engine.jsonl`, `lock`, `attempts/` (per-attempt envelopes and outputs) and `usage.jsonl` (imported
-orchestrator/reviewer usage, read by budgets) live in one run directory of the git COMMON dir,
+orchestrator/reviewer usage, read by the token telemetry) live in one run directory of the git COMMON dir,
 `<git-common-dir>/ai-skills/ship-ticket/runs/<TICKET>/`, so `git worktree remove` loses none of them. A run started before
 S1 (policy versions 1-12), or a new run under the documented escape hatch (the DAG's `config.durableRun: false`, or
 `SHIP_TICKET_PLACEMENT=legacy` in the engine's environment), keeps the legacy placement under
@@ -327,10 +342,32 @@ observes no plan); `reconcile --deadlines` from another worktree never observes 
 against the caller's tree. Recovery in a durable run (resume, a later gate, the sweep) signals only a positively verified
 group (leader alive with the recorded start time); otherwise the attempt stays `unknown` with its locks
 (`quiescence_unknown`), including a dead leader whose group still has members, which then needs ending by hand. Start
-times are read time-zone and locale independently. Each launched attempt of a durable run carries a persisted `deadline`
-(limit and clock origin, `scripts/lib/deadline.mjs`); the consumed-execution measurement is UNQUALIFIED (its G0 fixtures
-have not all passed), so `reconcile --deadlines` measures nothing and sends no signal, and the launcher's in-process timers
-remain the only enforcer. The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
+times are read time-zone and locale independently. Each launched attempt of a durable run carries a persisted `deadline` record
+(`scripts/lib/deadline.mjs`: the duration estimate `limit_ms` and the clock origin; the field keeps its S1 name).
+
+**Execution duration is passive telemetry** (owner decision D10, 2026-11-28). No worker, runner (RED, proof, unit
+check, early check, evidence), review leg, repair, carrier dispatch, T0 check or supervisor op or tick is stopped,
+failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
+kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
+`started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
+warns, asks for approval or interrupts on an overrun. `reconcile --deadlines` only records the duration and settles an
+attempt whose boot ended (proven gone by boot identity); its measurement is UNQUALIFIED (G0 not passed), so the CLI
+measures nothing. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
+handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
+bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
+it (accepted limitation; no inactivity ceiling or heartbeat exists). While it waits it keeps its locks and its host claim
+(a hung heavy command holds a heavy slot: other heavy work is `held_heavy`; a hung supervisor tick holds the journal
+lock); `status` lists `live_attempts` (pid, start time) and `leftover_processes` for diagnosis. Perfect cleanup is not a release requirement: an
+attempt that COMPLETED with a valid result (a worker: the launcher's own envelope for that attempt and a result record()
+would accept, ownership included; a RED runner: an accepted sealed frame; a proof, unit, early or evidence check: an
+accepted frame with exit 0; for every runner no binding drift) and whose group cannot be proven gone gets one
+best-effort retire, then a `leftover_process` note on the attempt, its locks released, and the result is recorded, but
+only when the group is attributable (the launching engine process settles it, or its identity is verified). A group of
+unknown identity (a dead leader with live members, a reused pid), a failed attempt or one without a valid result keeps
+`quiescence_unknown` and its locks. A worker's result is read from disk in exactly one place (`engine-attempts.mjs` `workerResult`): the
+launcher's own envelope for that attempt (schema, attempt id, stdout bound to the attempt's output file, not older than the
+attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
+anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -363,12 +400,68 @@ a new-route signal raised by a client call such as `this.api.get(` stays unclass
 recording an obligation does not enforce deployment. Section 3b status rules are unchanged; [ship.md](ship.md) names the open
 obligation as the route for a deferred future-stage row and keeps the waiver route for every other row.
 
+**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, opt-in, UNQUALIFIED;
+`scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
+`config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
+the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
+instead of a new run. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+--prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
+paths, all inside some node's writes (`succession_out_of_scope` otherwise); a mode-only change is kind `mode`; no record
+gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
+transition is first recorded `prepared` and the predecessor head is retained under a run-private ref with a create-only
+`git update-ref` (expected old value: none), so a crash leaves the old run, a prepared transition that the next `succeed`
+resumes, or the committed generation (old and new head OIDs and the ref in its `git` record). Every generation that
+follows a review requires ONE fresh full review (primary and second opinion) naming it (`generation: <g>` on `gate
+review`, no RETRY written, of exactly the candidate the generation recorded: a later change needs `succeed` again); there is no assessment and no review retention. It counts in the two-round rule: after two
+unsuccessful rounds a review-opening generation needs `rca { differs, evidence }` (`rca_required`). A base generation
+invalidates every RED (evidence without its base binding included); a correction or mode generation invalidates the RED
+whose recorded inputs changed (spec, overlaid inputs) and the RED of every node whose own writes (its test inputs, not a
+dependent's implementation writes) the delta touches; the proof is always renewed; ship-ready refuses
+`red_renewal_pending` and `review_generation_stale` until both are recorded for the new base. RED on a succession run runs
+in an export of the approved base: a fresh `mkdtemp` directory in the OS temp dir (refused, `red_base_unsafe`, when that dir
+is inside the repository or has an ancestor `node_modules`), written from raw blobs with no checkout, so no filter,
+attribute, hook or config of the candidate repository applies, and verified against the base blob ids before RED; its path
+is recorded in the run state and removed on every path (a crash leftover at the next `gate red`). Only the approved test
+inputs are overlaid. The declared `config.redEnvironment.setup` steps then run there, inside `gate red` (a heavy command),
+under the runner protocol: its pre-launch reconcile runs first (a live setup or RED group of the node, or a live holder of
+its resources, refuses `runner_alive` / `resource_locked` before anything is removed or launched), each step holds the
+node's resources and a persisted deadline, and a held lock is never overwritten. Setup and RED run with a scrubbed
+environment (no `GIT_*`, `NODE_PATH`, `NODE_OPTIONS`, `npm_config_*`, `INIT_CWD`; `PATH` without entries in the
+repository, its common dir or ending in `node_modules/.bin`; `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `TMPDIR` pinned
+inside the export root). Every candidate-changed or candidate-deleted file inside the RED node's own writes (an implementation path excluded, per
+path) is applied to the export, imported or not: a changed one is overlaid, a deleted one is removed (with every directory the deletions leave empty) and recorded as absent, so anything re-appearing at that path (a dangling symlink included)
+invalidates RED. RED exports follow git: a directory exists only while it holds a tracked file, so a spec must not depend
+on an empty directory; CI on a fresh clone is the arbiter. Every RED input the export copies (specs, imported helpers, own-write inputs) must
+be part of the Git-defined candidate (on the base, or tracked or untracked-not-ignored in the candidate); a file that exists
+only in the work tree (ignored, and not listed by candidate-id) makes the renewal refuse `red_input_not_in_candidate`.
+A listed file that is not in the index and is ignored (`git rm --cached`, an ignore entry, the file left on disk) is
+hashed by candidate-id but no SHIP commit can contain it (`git add` refuses an ignored path), so it refuses
+`red_input_not_in_candidate` too; a force-added (tracked) ignored file and an untracked not-ignored file stay accepted. Every overlay path has one canonical
+spelling (NFC, no `./`; absolute, escaping or NUL paths refuse `red_input_path_invalid`) and every input is read by one
+reader whose membership is candidate-id's own (`candidate-id.mjs --entries`, additive: the listed entries the identity
+hashes, so deletions, ignored files and the pinned exclusions are decided there): an unlisted path is refused
+(`red_input_not_in_candidate`), a listed symlink or a symlinked component refuses `red_input_symlink`, and the bytes are
+verified against the listed size and sha256 (`red_input_changed`); ship-ready revalidates the recorded overlay through the
+same reader. The
+export fails closed (`red_base_unsupported`) on a `.git` path in any case, a case-fold collision or an entry below a
+symlink, and verifies each file's bytes and exec bit. Fidelity limits: LFS files are their pointer blobs as stored; `eol`,
+`ident` and `working-tree-encoding` are not applied; gitlinks are empty directories; overlaid files are written without
+their candidate mode. No declared environment gives
+`red_baseline_missing` (Blocked), and the checkout's dependencies are never linked. The RED evidence records `parser: 2` and
+its `base_tree` (overlay inputs with digests: a later change of an overlaid helper invalidates RED like a spec change). A
+generation re-records only the fingerprints it authorizes (its recorded candidate and base deltas). If `succeed` is killed
+inside `git update-ref`, `retained_ref_locked` names the stale `<ref>.lock`: once no git process runs, remove it and run
+`succeed` again; the ref is written with `core.fsync=reference`. A spec importing a candidate-changed helper outside the RED node's writes
+is refused (`red_helper_dependency`). Completed node outputs, attempts, the review chain, rounds and stage obligations are
+kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
+unit re-review that spend no `unitRecheckCeiling` slot and count no invalidation storm.
+
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
 - `config`: `provider`, `modelMap`, `permissionMode`, `billing`, `width`,
-  `memoryBudgetMb`, `timeoutMs` (clamped to 1 s..1 h for both validation and the
-  timer), `budget` (`{ticket_tokens, phase_tokens}`), `candidateExclusions` (exactly
+  `memoryBudgetMb`, `timeoutMs` (optional duration estimate, recorded normalized to
+  1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
   `.specs/plans/<TICKET>.md` and `session-log.md`, or absent; anything else is
   `dag_invalid` at `init`), `testCommands` (`{<name>: {cmd, args, format?}}`; an entry
   with `format` `tap|vitest-json|jest-json` is a RED runner, and `gate ship-ready`
@@ -383,7 +476,8 @@ are refused, never dropped.
   (ticket-level labels from the closed risk vocabulary plus `ui`; unioned with
   node `risk` for `gate ship-ready`), `acceptanceIds`, `unitRecheckCeiling` and `unitReview` (opt-in; [units.md](units.md)),
   `durableRun` (S1: absent or `{ version: 1 }` is the default durable run; `false` is the escape hatch to the legacy
-  per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations). Billing is
+  per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations),
+  `succession` and `redEnvironment` (PR-4b: opt-in; see Base and candidate succession). Billing is
   `subscription`: the engine CLI has no API-billing switch, so every dispatch of a DAG with
   `billing: "api"` is refused (`dispatch refused: api billing requires allowApiBilling`) by design;
   `allowApiBilling` exists only for a library caller the user authorized.
@@ -391,11 +485,12 @@ are refused, never dropped.
   `complexity`, `modelTier`, `estimatedMemoryMb`, `promptFile`,
   `phase` (`BUILD|PROVE|SHIP`; REPAIR is never a node: the engine dispatches repairs from review
   records only, so a REPAIR node is `dag_invalid`), `role` (`builder|repair|evidence`),
-  `evidence`, `redSpecs`, and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)).
+  `evidence`, `redSpecs`, and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
+  (PR-4b, succession runs only: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
 - `acceptance` and `config.acceptanceIds` are legal on a DAG without units; [units.md](units.md) applies only when a node has `unit`.
 
 `status` prints the compact `ship-ticket-engine-status-v1` view, including
-`red_pending`, `budget` (`{ticket, phase, flags}` or null) and `telemetry_degraded`, and `truncated_outputs` only when an attempt's output passed the capture cap (below).
+`red_pending`, `budget` (`{ticket, phase, usage_unknown}` or null) and `telemetry_degraded`, and `truncated_outputs` only when an attempt's output passed the capture cap (below).
 
 **Approval binding.** `init` recomputes the plan narrative digest (the plan
 file with the text between the RUN-STATE markers removed) and requires it to
@@ -472,6 +567,10 @@ Limits:
   (`early_checks_state_missing` otherwise). The offset is a ceiling on the core table: building the table refuses
   (`policy_table_ceiling`) a core row at or above 100, so a later doubling that grows the core past 99 rows must move the
   offset first.
+- PR-4b: every row of the merged table that is pinned and durable without repoIdentity (17-20 and their stage, early-checks
+  and host-claim twins) has a succession twin v + 400 (the same flags plus `succession`), derived outermost and recorded
+  last, so it composes with every other flag. An engine without PR-4b refuses such a run (`policy_version_unsupported`).
+  The flag, `config.succession` and `S.succession` must agree at every load (`succession_state_missing` otherwise).
 - The resolved semantics (`E.policy`) are consumed by the test-kind activation (`testKinds`) and by
   the check that a run's §3a block format matches `securityObligations`. Tests cover recording,
   preservation and enforcement, including commands that refuse when the recorded version's
@@ -511,7 +610,8 @@ written), and each is a judgment point:
 - `base_moved_remote`: the remote base no longer descends from the pinned commit (a force-push).
 - `base_moved_local` with `expected` (the pinned merge base) and `observed`: either the local base
   branch disagrees (reset it, or the owner decides, then retry), or the branch merged or rebased
-  onto another base mid-run. In that case, archive the run and start a new one, which pins again.
+  onto another base mid-run. In that case, archive the run and start a new one, which pins again
+  (on a `config.succession` run: record a successor generation instead, see Base and candidate succession).
   The pin is never moved silently.
 
 A remote that advanced with commits the branch lacks has no effect. `status` shows `base_advanced`
@@ -635,8 +735,8 @@ flag; workers, RED, proof and unit-check runners carry it on their attempt envel
 `status`/`eval` list them as `truncated_outputs` (`{attempt_id, kind, node, stdout_bytes}`). The state commit refuses (`unquiesced_exit`) to persist a terminal attempt that did not pass through it;
 a state file written before that rule is refused at load (`legacy_state`: confirm nothing of
 the run still runs, delete the state file, re-run `init`). Retries cover only spawn failures and provider errors with proven
-quiescence and no relevant writes, at most 1 per node, logged. A timeout or
-tree-kill alone never retries.
+quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
+attempt is ever ended by elapsed time).
 
 **Ownership.** Worker snapshots include the ticket plan file; its only allowed change
 is a verified RUN-STATE append (`run-state.mjs` `runStateAppendOnly`), so a worker that
@@ -770,14 +870,13 @@ ship-ready`. REPAIR authorization comes from engine state (the review chain), in
 the engine and in `carrier.mjs` whenever a state file exists; the carrier's
 timing-log check is only the fallback when no state file exists, and a missing or
 unwritable log only degrades telemetry. A repair goes through the RED barrier (it
-inherits the prerequisites of every node whose writes it overlaps) and budget
-admission like a node.
+inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
 (instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress or a backstop of 6 corrective rounds per ticket stop it, and the
-ticket's `config.budget` is mandatory for any run that uses this path. The Factory makes routine corrections
-as an edit plus a gate re-run. Before EACH correction round (an orchestrator direct edit or a gate re-run included) the orchestrator imports the usage so far with the existing usage tooling (`usage.mjs import-session` / `import-codex`) and checks the `config.budget` headroom; no headroom, or usage that is unknown or cannot be imported, stops to the owner, never a proceed-on-unknown. `config.budget` is set in the plan template's Budget line BEFORE approval, for every plan (single tickets included), so no later plan edit or re-approval is needed to get a correction budget; a plan without one has no Factory-owned correction, and the ticket returns to the owner at the first failure. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
+two consecutive rounds without progress or a backstop of 6 corrective rounds per ticket stop it. Token usage
+never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
+as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
 `prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
 keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
 Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
@@ -802,12 +901,11 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
 | `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| `budget_stop` | Owner | the approved budget is spent |
 | unit codes `unit_review_terminal`, `parent_ceiling`, `unit_check_failed`, `unit_invalidation_storm` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is retried by the supervisor, and only that ticket is Blocked (`retries_exhausted`) once the retries are spent. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
 **`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
@@ -820,26 +918,34 @@ a run with no failed node is not a dead end. The retry cap is unchanged.
 
 **Judgment points** (`status.judgments[].code`) stop the engine and go back to
 the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
-`crash_with_writes`, `quiescence_unknown` (always on Windows, where descendants
+`crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
-`repair_outside_findings`, `repair_unauthorized`, `round_limit`, `budget_stop`,
+`repair_outside_findings`, `repair_unauthorized`, `round_limit`,
 `red_invalidated`, `red_required`, `candidate_unavailable` and `repair_failed` (computed: a final-review
 repair that failed; it is terminal for its review execution, and a RETRY of that review (see the table below for whose)
 cancels it as `superseded by retry`). The gate adds
 unsupported RED runner output, `dispatched_before_red` and a terminal overflow FAIL
 (`review_terminal`) (all returned with `judgment_point: true`; the CLI exits 2).
 
-**Budgets.** `config.budget` holds dispatch thresholds: a warning at 80%, and at
-100% no new dispatch (`budget_stop`, a judgment point). Before every node **and
-repair** dispatch the engine re-reads its own records plus `<TICKET>.usage.jsonl`,
-deduplicated by `source_execution_id`, and evaluates `phase_tokens` with the
-dispatching item's phase. Work in flight can overshoot, and that is reported.
-Unknown usage (including a malformed import line, and an attempt that ran but settled without an
-envelope: a timeout or a crash) sets the `budget_unenforceable`
-flag rather than counting as within budget; the engine does not stop on it.
-`status.budget` shows the ticket and phase state (`ok|warn|stop_dispatch|unknown`)
-and the flags, plus `phase_unknown` (`{records, tokens}`) when imported usage carries no phase. Budgets never change review or model policy.
+**Token telemetry.** Token usage never gates anything (owner decision D9, 2026-11-28). `config.budget`
+(`{ticket_tokens, phase_tokens}`) holds token ESTIMATES: measurements for retrospective analysis, never
+constraints. The engine records them beside the actual usage (its own records plus `<TICKET>.usage.jsonl`,
+deduplicated by `source_execution_id`) and the difference; usage 10%, 100% or 1,000% over an estimate changes
+nothing. No dispatch, admission, routing, retry, recovery, escalation, completion or owner step reads it, there
+is no warning, judgment point or stop for it at node, phase, ticket or wave level, and no opt-in hard limit.
+`status.budget` reports `ticket` (`{estimate, used, delta}`), `usage_unknown` (true when some usage is
+unreported: a malformed import line, or an attempt that ran but settled without an envelope, which is counted
+as unknown, never 0) and `phase_unknown` (`{records, tokens}`) when imported usage carries no phase; `eval.mjs`
+reports the per-phase totals. The telemetry is fail-soft: an estimate the engine cannot read is recorded as no estimate,
+and an unreadable usage file as `usage_unknown`, never an error. A token judgment an older engine left (in its state, a
+retained drive output or an archive) is neutralised once, where the list enters: the engine's state load (so `status`,
+`drive`, the gates, wave state and `next` never see it), a retained drive output (`next --last`, and the supervisor, which
+takes a new generation of a drive that ended only in one) and an archive's derived judgment list (adoption; the archive's
+bytes are never rewritten). Exact code match only; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
+no-progress detection, deadlines and timeouts, host admission, quality gates and reviews, security and
+authorization boundaries, and real provider quota or availability errors (429, quota exhausted), which are
+provider facts, not token budgets.
 
 ## Gate verifier
 
@@ -847,13 +953,15 @@ and the flags, plus `phase_unknown` (`{records, tokens}`) when imported usage ca
   is not dispatched until RED is accepted, repairs included. The engine runs the
   DAG-bound runner itself: `gate red` input is `{node, command?, specs?}`, where
   `command` only names a formatted `config.testCommands` entry; the command, its
-  format, the timeout and the node's `resources` never come from the input. It runs
-  with a bounded timeout, its own process group and the resource locks
+  format, the duration estimate and the node's `resources` never come from the input. It runs
+  with no time limit (D10), its own process group and the resource locks
   under the same durable attempt protocol as workers, so a surviving runner
   holding a lock is reconciled, not re-run. A runner (RED or proof) is `exited` only
-  after its whole group is proven gone; a group that survives the kill, or whose
-  quiescence is unknown, leaves the attempt `unknown` with its locks held and returns
-  `quiescence_unknown` (judgment point) with no evidence or proof recorded. When a runner
+  after its whole group is proven gone, or (D10) after one best-effort retire when it
+  completed with an accepted result frame: a `leftover_process` note, its locks released;
+  a runner without a valid result whose group survives, or whose quiescence is unknown,
+  leaves the attempt `unknown` with its locks held and returns `quiescence_unknown`
+  (judgment point) with no evidence or proof recorded. When a runner
   changes the approval binding (plan narrative or DAG bytes), its result is dropped
   (`RED_DROPPED`) and the binding code is returned as a judgment point; the binding is
   re-verified before RED evidence or local proof is committed, so drifted evidence never
@@ -954,10 +1062,10 @@ node <SHIP_TICKET_SKILL>/scripts/eval.mjs report --repo <R> (--ticket <T> | --al
 ```
 
 Read-only (`ship-ticket-eval-v1`). Reads the run log, the engine state and usage
-files; anything a source does not carry is `unknown`, never zero. Exactly three
-suggestions exist and are printed, never applied: orchestrator share above 50% →
-split the session; review/build above 1.2 on a UI ticket → run the parity probe
-first; more than one REVIEW repair → the brief was too weak.
+files; anything a source does not carry is `unknown`, never zero. Exactly two
+suggestions exist and are printed, never applied: review/build above 1.2 on a UI
+ticket → run the parity probe first; more than one REVIEW repair → the brief was too weak. The orchestrator's
+token share (`orchestrator_share_pct`) is reported as a measurement only; it prescribes nothing.
 
 ## Docker ownership
 
@@ -990,9 +1098,11 @@ is no prune.
   provided. Declare `port:`/`db:` locks within a run and use distinct ports per run.
 - Gemini/Antigravity adapters are template-only (above).
 - **N7, Windows (not a supported engine target).** Process-group quiescence cannot be proven on
-  Windows, so every engine attempt ends in `quiescence_unknown` and its node `failed`: no node
-  reaches `done` and no Windows run completes through the engine. `mark failed->pending` cannot
-  change that. The Windows CI job runs the harness tests that do not need a node to reach
+  Windows (no pgid). Since D10, an attempt settled by the engine process that launched it and
+  COMPLETED with a valid result ends `done` with a `leftover_process` note (its tree is not
+  observable); every other attempt (no valid result, or settled by recovery: resume, a later
+  gate, the sweep) ends in `quiescence_unknown` and its node `failed`, which `mark failed->pending`
+  cannot change. The Windows CI job runs the harness tests that do not need a node to reach
   `done`; the ones that do are skipped with an N7 reason. The carrier's own dispatch and shim
   resolution are exercised there.
 - Worker worktree isolation and join are deferred: ownership checks plus content
