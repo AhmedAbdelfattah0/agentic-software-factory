@@ -143,3 +143,16 @@ test('F11 (RED on frozen: the claiming `run` is absent there) two concurrent `ru
   assert.equal(marks.filter(f => existsSync(f)).length, 1, `exactly one heavy command started (codes ${x.code}, ${y.code})`);
   assert.deepEqual([x.code, y.code].sort((a, b) => a - b), [0, 75], 'one ran, one was held');
 });
+
+test('D11 (RCA-D11-ROUND4): run prints {code} on stdout for a PERMANENT refusal only (a caller reads it as coded, never as a wait)', async () => {
+  for (const [platform, flags, code] of [['darwin', ['--class', 'heavy', '--weight', '9'], 'weight_exceeds_host_capacity'], ['win32', ['--class', 'heavy'], 'platform_unsupported']]) {
+    const printed = [];
+    const r = await run(['run', ...flags, '--', process.execPath, '-e', ''], { platform, log: () => {}, coded: (c) => printed.push(c) });
+    assert.equal(r.code, 2, code);
+    assert.equal(r.line.reason, code);
+    assert.deepEqual(printed, [code]);
+  }
+  // the real CLI: the code reaches stdout (the supervisor's out file), the line goes to stderr
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./host-admit.mjs', import.meta.url)), 'run', '--class', 'heavy', '--weight', '9', '--', process.execPath, '-e', ''], { encoding: 'utf8' });
+  if (process.platform === 'darwin') { assert.equal(cli.status, 2); assert.deepEqual(JSON.parse(cli.stdout.trim()), { code: 'weight_exceeds_host_capacity' }); }
+});

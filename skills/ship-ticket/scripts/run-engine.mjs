@@ -736,8 +736,25 @@ export async function mark(ctx) {
     const S = E.S;
     const unbound = verifyBinding(E);
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
-    const n = S.nodes[ctx.node];
     const [from, to] = MARKS[ctx.transition];
+    // D11 (RCA-D11-ROUND4): a final-review REPAIR that failed for a provider or infrastructure reason is re-queued within the
+    // round it already holds (round_held: no new repair round, the two-round rule unchanged); nothing else about a repair moves
+    const rep = !Object.hasOwn(S.nodes, ctx.node) ? (S.repairs ?? []).find(r => r.id === ctx.node && r.kind === 'review') : null;
+    if (rep) {
+      if (ctx.transition !== 'failed->pending' || rep.state !== 'failed' || !TRANSIENT_REASON.test(rep.reason ?? '') || !rep.round_held)
+        throw coded('mark_refused', `repair ${ctx.node}: only a review repair that failed for a provider or infrastructure reason within its round may be re-queued`);
+      rep.state = 'pending';
+      const cleared = S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node }));
+      S.judgments = S.judgments.filter(j => j.node !== ctx.node);
+      const ev = { run_id: S.run_id, event: 'MARK', event_id: 'mark-' + randomUUID(), node: ctx.node, transition: ctx.transition,
+        reason: ctx.reason, ...(cleared.length ? { cleared_judgments: cleared } : {}), timestamp: new Date().toISOString() };
+      note(S, 'MARK', { node: ctx.node, repair: true, event_id: ev.event_id, ...(cleared.length ? { cleared_judgments: cleared } : {}) });
+      S.outbox.push(ev);
+      await E.commit();
+      await deliver(E);
+      return view(E);
+    }
+    const n = S.nodes[ctx.node];
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
     let cleared = [], basis = null;
     if (ctx.transition === 'failed->pending') {

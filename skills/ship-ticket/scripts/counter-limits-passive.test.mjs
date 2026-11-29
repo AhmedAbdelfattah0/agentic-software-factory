@@ -120,7 +120,8 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
   assert.match(src('gate.mjs'), /'confirmation_spent'/);
   assert.match(src('engine-gates.mjs'), /'retry_unauthorized'/);
   assert.match(src('supervisor.mjs'), /export const MAX_FAILED_ROUNDS = 2;/);
-  assert.match(src('supervisor.mjs'), /if \(rounds >= MAX_FAILED_ROUNDS\) return recover\(J, ctx, t, S\);/);
+  assert.match(src('supervisor.mjs'), /if \(rounds >= MAX_FAILED_ROUNDS\) \{/);
+  assert.match(src('supervisor.mjs'), /return recover\(J, ctx, t, S\); \/\/ §7\.1: the loop ends; never a third review, never a stale drive/);
   // The replacement is the existing no-progress path only: the same cause on the same evidence twice.
   assert.match(src('run-engine.mjs'), /throw coded\('no_progress'/);
   assert.match(src('supervisor.mjs'), /parked: 'no_progress'/);

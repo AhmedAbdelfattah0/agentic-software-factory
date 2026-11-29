@@ -45,6 +45,12 @@ fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, tic
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
 if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
+// D11: the host-claim check refuses twice (a claim not visible yet: a wait), then the command runs
+if (beh === 'claim_twice') { const f = path.join(W, 'claim-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); refuseCoded('host_claim_required'); } }
+// D11: alternating wait kinds forever: an admission hold, then a SIGKILL, then a hold ...
+if (beh === 'alt_wait') { const f = path.join(W, 'alt-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  fs.writeFileSync(f, String(n + 1)); if (n % 2 === 0) process.exit(75); process.kill(process.pid, 'SIGKILL'); }
 // D11 table: admission holds the command twice, then admits it
 if (beh === 'held_twice') { const f = path.join(W, 'held-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   if (n < 2) { fs.writeFileSync(f, String(n + 1)); process.exit(75); } }
@@ -81,7 +87,7 @@ if (sub === 'gate review') {
   // the real gate's rules that matter here: one record per execution; an accepted FAIL that opens a repair needs its brief
   const input = JSON.parse(fs.readFileSync(flag('input'), 'utf8'));
   const refuse = (code) => { note({ type: 'GATE', gate: 'review', ok: false, code }); save(); process.stdout.write(JSON.stringify({ gate: 'review', ok: false, code })); process.exit(2); };
-  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file'].includes(k));
+  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file', 'generation'].includes(k));
   if (extra.length) { process.stderr.write('run-engine: bad_input: unknown input field(s) ' + extra.join(',')); process.exit(1); }
   if (S.review_chain.some((r) => r.review_execution === input.review_execution && r.kind === input.kind)) refuse('chain_broken');
   // the real gate refuses a same-provider second opinion when a builder ran on that provider's unresolved default model
@@ -102,8 +108,10 @@ if (sub === 'gate review') {
 // D11 table: the engine's mark failed->pending (only a failed node; the run resumes building)
 if (sub === 'mark') {
   const node = flag('node');
-  if (flag('transition') !== 'failed->pending' || S.nodes?.[node]?.state !== 'failed') { process.stderr.write('run-engine: mark_refused'); process.stdout.write(JSON.stringify({ code: 'mark_refused' })); process.exit(1); }
-  S.nodes[node] = { ...S.nodes[node], state: 'pending', retries: (S.nodes[node].retries ?? 0) + 1 }; S.phase = 'build'; S.judgments = [];
+  const rep = (S.repairs || []).find((r) => r.id === node);
+  if (flag('transition') !== 'failed->pending' || (rep ? rep.state : S.nodes?.[node]?.state) !== 'failed') { process.stderr.write('run-engine: mark_refused'); process.stdout.write(JSON.stringify({ code: 'mark_refused' })); process.exit(1); }
+  if (rep) rep.state = 'pending'; else S.nodes[node] = { ...S.nodes[node], state: 'pending', retries: (S.nodes[node].retries ?? 0) + 1 };
+  S.phase = 'build'; S.judgments = [];
   note({ type: 'MARK', node, transition: 'failed->pending', reason: flag('reason') }); save();
   process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'waiting', seq: S.seq }));
   return;

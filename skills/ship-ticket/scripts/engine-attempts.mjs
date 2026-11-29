@@ -346,10 +346,11 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   // D11 (a hot re-dispatch loop, also on main): the launcher's OWN NODE worker that died without an envelope and wrote nothing
   // takes the existing automatic infra retry (MAX_RETRIES), then fails with a transient reason (TRANSIENT_REASON: `mark`
   // always accepts its retry, and the supervisor issues that mark itself, paced), so a drive never re-dispatches it forever
-  // without any wait. A REPAIR item keeps main's behaviour (re-queued: one attempt per drive, never a terminal
-  // repair_failed for a transient death; `mark` takes only nodes). Recovery of an abandoned attempt (resume after a driver
-  // crash) keeps re-queuing it, once per recovery.
-  if (owned && a.kind === 'node') {
+  // without any wait. A final-review REPAIR is treated the same way: `mark` re-queues a review repair that failed for such a
+  // reason within the round it holds (RCA-D11-ROUND4), so it is never terminal for its review execution and never re-queued
+  // unpaced. A unit-review repair keeps main's re-queue (owner item, IMPL-D11-REPORT §10). Recovery of an abandoned attempt
+  // (resume after a driver crash) keeps re-queuing it, once per recovery.
+  if (owned && (a.kind === 'node' || item.kind === 'review')) {
     if ((item.retries ?? 0) < MAX_RETRIES) {
       item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
       item.reason = 'automatic retry after a worker died without an envelope';

@@ -402,24 +402,31 @@ test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair recor
   assert.deepEqual(runStateEvents(fx.planFile).filter(e => e.event === 'SHIP_READY').map(e => e.candidate_id), [c2]);
 });
 
-test('R9 (D11 Fable MAJOR-1) a REPAIR worker that dies without an envelope (wrote nothing) on two drives stays pending, never repair_failed; once the cause clears the third drive finishes it', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
+test('R9 (D11 RCA-D11-ROUND4) a REPAIR worker that dies without an envelope (wrote nothing) takes the one infra retry, then fails for a transient reason; mark re-queues it within its round (no new repair round), and once the cause clears it finishes', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } },
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { killGroup: true } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
-  for (let i = 0; i < 2; i++) {
-    const d = fx.cli('drive');
-    assert.equal(d.out.repairs[0].state, 'pending', `drive ${i + 1}: ${d.stdout}`);
-    assert.ok(!(d.out.judgments ?? []).some(j => j.code === 'repair_failed'), 'a transient death is never terminal for the review execution');
-  }
+  const d1 = fx.cli('drive'); // repairs dispatch once per drive: the first death takes the automatic infra retry
+  assert.equal(d1.out.repairs[0].state, 'pending', d1.stdout);
+  const d = fx.cli('drive');
+  assert.equal(d.out.repairs[0].state, 'failed', d.stdout);
+  assert.equal(fx.runs('fix').length, 2, 'the first run and its one automatic infra retry, then a transient failure: never re-queued unpaced');
+  assert.ok(d.out.judgments.some(j => j.code === 'repair_failed'));
+  const marked = fx.cli('mark', { node: 'repair-rx-1', transition: 'failed->pending', reason: 'retry after the outage' });
+  ok(marked);
+  assert.equal(marked.out.repairs[0].state, 'pending');
   const b = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
   b.fix = { write: { 'src/a.txt': 'fixed' } };
   writeFileSync(join(fx.root, 'behaviour.json'), JSON.stringify(b));
   const done = fx.cli('drive');
   ok(done);
   assert.equal(done.out.repairs[0].state, 'done');
+  assert.equal(done.out.rounds.review_repairs['rx-1'], 1, 'still the one repair round of the review execution');
   assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed');
+  // a repair that is not failed (or not for a transient reason) is never re-queued by mark
+  assert.equal(fx.cli('mark', { node: 'repair-rx-1', transition: 'failed->pending', reason: 'again' }).status, 1);
 });
 
 test('R9 round counters increase only on an actual dispatch: a refused repair dispatch spends nothing', { skip: WIN_SKIP }, async (t) => {
