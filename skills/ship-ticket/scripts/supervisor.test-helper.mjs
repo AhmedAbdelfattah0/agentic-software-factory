@@ -14,7 +14,8 @@
  * fail as the engine does under a held run lock (exit 1, nothing recorded). Other phases: owner_stop (run_mismatch), terminal (review_terminal).
  * PR-5b behaviours: `refuse_noevent` (a gate prints a refusal the engine records no event for); for the fake agent,
  * `second_provider: { <provider>: 'fail' | 'usage_limit' | 'hang' }` (that second-opinion route is unavailable) and
- * `report_model: { <leg>: <model> }` (the claude output names the model it served, as `modelUsage` does).
+ * `report_model: { <leg>: <model> }` (the claude output names the model it served, as `modelUsage` does); `fail_first_<leg>: n` (D11: that
+ * leg's provider exits 3 on its first n runs, then answers).
  *
  * CLI (the crash tests): node supervisor.test-helper.mjs tick|sweep <worldDir> [<boundary>:<n> kill|hang]
  *   kill: SIGKILL itself at the n-th hit of that boundary; hang: never resolve there (the journal lock stays held).
@@ -118,6 +119,9 @@ process.stdin.on('end', () => {
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
     if (beh['fail_' + leg]) process.exit(3);
+    // D11 tests: this leg's provider fails on its first N runs (a transient provider failure), then answers
+    if (beh['fail_first_' + leg]) { const f = path.join(W, 'failed-' + key + '-' + leg); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+      if (n < beh['fail_first_' + leg]) { fs.writeFileSync(f, String(n + 1)); process.exit(3); } }
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
     if (sp === 'fail') process.exit(3);
     if (sp === 'usage_limit') { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\n'); return; }

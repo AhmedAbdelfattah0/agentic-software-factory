@@ -36,16 +36,20 @@
  *                                              a refusal -> ticket Blocked), else ticket Blocked
  *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
  *   every other engine stop                 -> PARKED (recomputed every tick from the engine; never journal-Blocked)
- * Journal-Blocked (permanent for this wave) is reserved for the supervisor's own dead ends: an exhausted ambiguous op, a
- * failed or refused review leg, a refused authority need, an exhausted recovery. There is no unblock command (owner: a new
- * wave journal).
+ * Journal-Blocked (permanent for this wave) is reserved for concrete evidence (D11): a coded refusal (an engine refusal that is
+ * not a lock, a refused review route, provenance or independence, a reviewer or RCA output that ran and is unreadable), a
+ * refused authority need, the approved second-opinion routes all unusable, an RCA naming no different path, a refused
+ * succession. A cause that is the launcher's, the provider's, the host's, a lock's or the file system's is never a Block and
+ * never counted: the op is re-attempted, paced (`paced`: supervisor-journal.mjs backoffMs over the ticket's trailing waits).
+ * There is no unblock command (owner: a new wave journal).
  * Never drives or repairs a ticket while any op of it is live (a review in flight included). A third review of the same
  * loop is never dispatched: two FAILs in the engine's review_chain route to recovery.
  *
  * LAUNCH OP (supervisor-journal.mjs protocol): intent (op id fixed from persisted state) -> receipt file -> launcher spawned
  * (detached, its own group) -> pid, pgid, leader_start and the persisted deadline committed WHILE STILL AT intent -> release
  * byte -> acted. So an op at intent without a pid was never released (re-acted under the same id); with a pid it is
- * ambiguous (never replayed; the envelope or the group identity settles it, else bounded re-probe -> Blocked).
+ * ambiguous (never replayed; the envelope or the group identity settles it, re-probed read-only and paced, never Blocked by a
+ * count: D11).
  *
  * SWEEP (a separate launchd job): `run-engine reconcile --deadlines true` per durable run (a bounded bookkeeping subprocess:
  * the engine's recovery pass), then a lock-free read of the journal's own ops and the running tick, whose persisted duration
@@ -70,8 +74,9 @@
  * PR-2 SEAM: real host admission is `host-admit.mjs run -- <cmd>` (merged with PR-2: claim, derived weight, stdout passed
  * through, a hold exits ADMISSION_HELD_EXIT 75; a permanent refusal exits 2 and reads as nothing_ran). Every heavy command goes
  * through `admittedCommand` only, so it is re-pointed in one place; exit ADMISSION_HELD_EXIT is read as "held, nothing ran".
- * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
- * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
+ * A hold is never a Block (PR-5b), nor is any other wait (D11): the next attempt is paced (backoffMs), so the journal grows by
+ * at most one op per RETRY_MAX_MS per waiting ticket; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the
+ * re-attempts continue.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -90,7 +95,7 @@ import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
-import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
+import { journalPaths, withJournal, readJournal, opId, repoId, coded, backoffMs, retryDue, RETRY_BASE_MS, RETRY_MAX_MS } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
@@ -116,16 +121,16 @@ export const RECONCILE_BOUND_MS = 120 * 1000;
 /** PR-2 seam: the exit status by which `host-admit run` reports "held, the command did not run" (host-admit.mjs owns it). */
 export { ADMISSION_HELD_EXIT };
 /**
- * Outcomes that mean NOTHING RAN (the command never took effect in the engine): re-tried under a derived generation
- * `<gen>.r<k>`. `nothing_ran` (the engine recorded nothing: its run lock was held, a usage/bad_input refusal, an eventless gate
- * refusal, a wrapper or fork failure, a kill) at most RETRY_LIMITS.nothing_ran times, then the ticket alone is Blocked naming
- * the op. `held` (admission held it) is NEVER a Block (PR-5b): it is re-tried without a count limit, paced below.
+ * D11: a recorded result with `wait: true` (classify, the one place) means the op made no progress for a reason that is not
+ * the work's: admission held it, nothing ran (an uncoded exit, a lock, a launcher that never started, a kill), a provider
+ * failure of an agent, a lost launcher, or a drive that only re-queued infrastructure failures. It is re-attempted under the
+ * next generation `<gen>.r<k>`, paced by `paced`, with no count limit. An older journal's held/nothing_ran without the field
+ * reads the same.
  */
-export const RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
-const RETRYABLE = new Set(['held', 'nothing_ran']);
-/** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
-export const HOLD_RETRY_BASE_MS = 60 * 1000;
-export const HOLD_RETRY_MAX_MS = 30 * 60 * 1000;
+const isWait = (r) => r?.wait === true || (r?.wait === undefined && ['held', 'nothing_ran', 'lost', 'timed_out'].includes(r?.outcome));
+/** The pace of every re-attempt (supervisor-journal.mjs backoffMs; the names are kept for their readers). */
+export const HOLD_RETRY_BASE_MS = RETRY_BASE_MS;
+export const HOLD_RETRY_MAX_MS = RETRY_MAX_MS;
 export const HOLD_LONG_MS = 24 * 60 * 60 * 1000;
 /** PR-5b: tick and sweep start at decorrelated offsets (launchd starts both at load), so lock collisions do not repeat in lockstep. */
 export const START_JITTER_MS = Object.freeze({ tick: Object.freeze({ base: 0, spread: 15000 }), sweep: Object.freeze({ base: 20000, spread: 20000 }) });
@@ -172,7 +177,8 @@ export const SUCCEED_BOUND_MS = 120 * 1000;
  * one lifecycle owner of the transition). `--plan true` names the transition the work tree asks for (kind, changed paths);
  * the record then carries the RCA { differs, evidence } (§7.1: what the different path changes, and the evidence). Any refusal
  * (nothing changed, out of scope, an engine without succession, a run without config.succession) throws its engine code, so
- * recover() Blocks the ticket alone. -> { generation, kind } on success.
+ * recover() Blocks the ticket alone; a call that ran nothing (the run lock, no coded answer) throws with `wait` (D11: re-attempted,
+ * paced). -> { generation, kind } on success.
  */
 export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
   const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
@@ -181,10 +187,12 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
     if (r.status === 0 && out?.ok === true) return out;
-    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}`));
+    // D11: `wait` when nothing took effect for a reason that is not the record's: no coded answer, or the engine's run lock
+    throw Object.assign(coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}`)),
+      { wait: typeof out?.code !== 'string' || /^lock_/.test(out.code) });
   };
   const plan = call(['--plan', 'true']).transition;
-  const record = { kind: plan.kind, reason: `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`, ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
+  const record = { kind: plan.kind, reason: rcaReason(rca), ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
     rca: { differs: rca.differs, evidence: rca.evidence } };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
@@ -280,8 +288,14 @@ function reviewRoutesCheck(m) {
 const live = (o) => o.state !== 'recorded';
 const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === key);
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
-/** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). */
-export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
+/**
+ * Failed review rounds of the engine's review chain on the CURRENT candidate line (original or confirmation FAIL records): on a
+ * succession run, the FAILs of the current generation (PR-4b stamps each accepted review with it). The two-round rule is per
+ * line: after two FAILs the RCA must name a different, evidence-backed path; the succession it records opens a new line, and
+ * two FAILs on that line require a new RCA. Without succession nothing resets it (never a third repair round of one line).
+ */
+export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL'
+  && (r.generation ?? 0) === (S?.succession?.g ?? 0)).length;
 const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution === c.rx && r.kind === c.kind);
 
 // ---------------------------------------------------------------------------------------------------- launch ops
@@ -299,34 +313,35 @@ function opFiles(dir, id) {
 }
 
 /**
- * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
- * deterministic). `spent` names the exhausted cause (RETRY_LIMITS) and `last` the last retried op.
+ * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded waits (persisted, deterministic).
+ * `last` is the last waiting op. D11: no count is kept; the pace is `paced`'s.
  */
 function launchGen(J, repo, key, op, base) {
-  let nothing = 0, held = 0, firstHeld = null, last = null;
+  let last = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
-    const out = o?.result?.outcome;
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
-    if (out === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { last = o; continue; }
-    if (!RETRYABLE.has(out)) return { gen, last, held, firstHeld, spent: nothing >= RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
-    if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
+    if (o?.result?.outcome === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { last = o; continue; }
+    if (o?.state !== 'recorded' || !isWait(o.result)) return { gen, last };
     last = o;
   }
 }
 
 /**
- * PR-5b: after a hold the next attempt waits (paced, never a Block). Returns the wait to report, or null to launch now. The
- * clock (deps.now) paces only; an op id never depends on it.
+ * D11: the ONE pace of a ticket's automatic re-attempts (engine ops, review legs, the RCA, the succession call). Its trailing
+ * recorded waits (every kind together, by recorded time, so several nodes or legs failing in one outage share one pace) set
+ * the wait before the next effect: backoffMs(k) after the last one. Null when the next effect may run now.
  */
-function heldWait(ctx, g) {
-  if (g.last?.result?.outcome !== 'held') return null;
-  const now = ctx.deps.now(), at = g.last.result.at;
-  const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
-  const since = g.firstHeld?.result?.at;
-  if (!Number.isFinite(at) || now >= at + wait) return null;
-  return { held: 'admission', attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
+function paced(ctx, ops) {
+  const rec = ops.filter((o) => o.state === 'recorded' && Number.isFinite(o.result?.at)).sort((a, b) => a.result.at - b.result.at);
+  let k = 0;
+  while (k < rec.length && isWait(rec[rec.length - 1 - k].result)) k++;
+  if (!k) return null;
+  const last = rec.at(-1), now = ctx.deps.now();
+  if (retryDue(last.result.at, k, now)) return null;
+  return { held: last.result.outcome === 'held' ? 'admission' : 'transient', attempts: k, retry_after_ms: last.result.at + backoffMs(k) - now,
+    op_id: last.op_id, cause: last.result.cause ?? last.result.code ?? last.result.outcome, long_hold: now - rec[rec.length - k].result.at >= HOLD_LONG_MS };
 }
 
 /**
@@ -345,7 +360,7 @@ async function act(J, ctx, o) {
         : o.spec_kind === 'direct' ? { spec: { file: o.argv[0], args: o.argv.slice(1), shell: false }, env: deps.env } // PR-6b: a merge-ops child (not admitted: not heavy)
           : { spec: deps.admitted(o.argv), env: deps.env });
   }
-  catch (e) { return sameOpRetry(o) ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
+  catch (e) { return sameOpRetry(o) ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message, deps.now()) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
@@ -354,7 +369,7 @@ async function act(J, ctx, o) {
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
-  if (!child.pid) return sameOpRetry(o) ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
+  if (!child.pid) return sameOpRetry(o) ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start', deps.now()) // PR-6a R3: the SAME op, consecutive count
     : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
   await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
@@ -392,6 +407,10 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
   let o = J.op(id);
   if (o && o.state !== 'intent') return { op_id: id, state: o.state, existing: true };
   if (!o) {
+    // D11: a NEW engine, review or RCA effect waits for the ticket's pace (publication and merge ops pace their own re-runs).
+    // The callers decide every Block before they launch, so a pace never delays a Block.
+    const wait = publish || direct ? null : paced(ctx, opsOf(J, t.key));
+    if (wait) return { op_id: id, state: 'paced', ...wait };
     const files = opFiles(ctx.deps.runDir(t), id);
     mkdirSync(dirname(files.prompt), { recursive: true });
     if (prompt !== undefined) writeFileSync(files.prompt, prompt, { mode: 0o600 });
@@ -407,40 +426,57 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
 }
 
 /**
- * THE classifier of a finished launch (the one place). An agent task: ran or failed by its exit. An engine command: decided
- * from the ENGINE'S OWN RECORD, never from the exit code alone:
+ * THE classifier of a finished launch (the one place). Every result carries `at` (deps.now: pacing only) and, for an outcome
+ * that made no progress for a reason that is not the work's, `wait: true` (D11; see isWait).
+ * An agent task: `ran` when it exited 0 and its provider reported no error; otherwise `failed` (a provider failure: a wait).
+ * An engine command: decided from the ENGINE'S OWN RECORD, never from the exit code alone:
  *   collect (gate review)  `collected` when the review chain holds this execution; `refused` only when the engine logged a
- *                          review GATE refusal after the launch; otherwise `nothing_ran`.
- *   drive                  `held` on the admission exit; `ran` when the engine printed its status or its event seq moved;
+ *                          review GATE refusal after the launch; otherwise `nothing_ran` (a wait).
+ *   drive                  `held` on the admission exit; `ran` when the engine printed its status or its event seq moved (a
+ *                          wait when it ended `waiting` with the seq unmoved or after re-queueing infrastructure failures:
+ *                          INFRA_RETRY);
  *   gate red|reassess|ship-ready  `held` on the admission exit; `ran` only when the engine RECORDED the decision (a GATE event
- *                          of that gate after the launch: run-engine gate() notes every decision it makes; a refusal it returns
- *                          without an event, e.g. worktree_mismatch, no_state, lock_*, binding drift, took no effect);
- *   otherwise `nothing_ran` (its run lock was held, a usage/bad_input refusal, a wrapper failure, a kill).
- * A launch that never started (`env.launch_error`: the spec threw, the fork failed) is `nothing_ran` for an engine command and
- * a coded `refused` for an agent task (a review leg's route was refused: its caller decides, e.g. the next second-opinion route).
+ *                          of that gate after the launch);
+ *   otherwise nothing took effect: a coded engine refusal that is not a lock (`{ code }` on stdout: worktree_mismatch, a
+ *   missing or partial state, ...) is `refused` (deterministic evidence); anything else (its run lock was held, an uncoded or
+ *   signal exit, a wrapper failure, a kill) is `nothing_ran`, a wait.
+ * A launch that never started (`env.launch_error`): a launcher that did not spawn is `nothing_ran` (a wait) for every kind; a
+ * refused launch (the spec threw) is `nothing_ran` for an engine command and a coded `refused` for an agent task (its route
+ * was refused: the caller decides, e.g. the next second-opinion route).
  */
 function classify(ctx, o, env) {
-  if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', code: env.launch_error.code, reason: env.launch_error.reason }
-    : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason };
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
+  const at = ctx.deps.now();
+  if (env.launch_error) return o.spec_kind === 'agent' && env.launch_error.code !== 'spawn_failed'
+    ? { outcome: 'refused', code: env.launch_error.code, reason: env.launch_error.reason, at }
+    : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason, wait: true, at };
+  if (o.spec_kind === 'agent') {
+    const text = readText(o.files.out);
+    const ok = env.exit_code === 0 && text !== null && finalMessage(o.route.provider, text).is_error !== true;
+    return { outcome: ok ? 'ran' : 'failed', exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out, at,
+      ...(ok ? {} : { wait: true }) };
+  }
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
-  const cause = isObj(out) && typeof out.code === 'string' ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
-  if (o.collect && inChain(S, o.collect)) return { outcome: 'collected' };
-  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now() }; // collect included (PR-5b)
+  const coded = isObj(out) && typeof out.code === 'string' ? out.code : null;
+  const cause = coded ?? `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
+  if (o.collect && inChain(S, o.collect)) return { outcome: 'collected', at };
+  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', wait: true, at }; // collect included (PR-5b)
   if (o.collect) {
     const refusal = (S?.events ?? []).find((e) => e.type === 'GATE' && e.gate === 'review' && e.ok === false && e.seq > (o.seq_at ?? 0)
       && (e.review_execution === undefined || e.review_execution === o.collect.rx));
-    if (refusal) return { outcome: 'refused', code: refusal.code ?? null, seq: refusal.seq };
-    return { outcome: 'nothing_ran', cause };
+    if (refusal) return { outcome: 'refused', code: refusal.code ?? null, seq: refusal.seq, at };
+    return { outcome: 'nothing_ran', cause, wait: true, at };
   }
+  const after = (S?.events ?? []).filter((e) => e.seq > (o.seq_at ?? 0));
   const moved = seqOf(S) !== (o.seq_at ?? seqOf(S));
   const gate = o.op.startsWith('gate.') ? o.op.slice('gate.'.length) : null;
   const ran = gate === null ? moved || (isObj(out) && out.schema === STATUS_SCHEMA && typeof out.outcome === 'string')
-    : Array.isArray(S?.events) ? S.events.some((e) => e.type === 'GATE' && e.gate === gate && e.seq > (o.seq_at ?? 0)) : moved;
-  if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
-  return { outcome: 'nothing_ran', cause };
+    : Array.isArray(S?.events) ? after.some((e) => e.type === 'GATE' && e.gate === gate) : moved;
+  if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out, at,
+    ...(gate === null && isObj(out) && out.outcome === 'waiting' && (!moved || after.some((e) => e.type === 'INFRA_RETRY')) ? { wait: true } : {}) };
+  if (coded && !/^lock_/.test(coded)) return { outcome: 'refused', code: coded, reason: out.reasons?.[0] ?? null, at };
+  return { outcome: 'nothing_ran', cause, wait: true, at };
 }
 
 /** Settle one unsettled op (every tick, before any new effect). */
@@ -448,11 +484,21 @@ async function settle(J, ctx, o) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
+  // D11: a re-probe of an ambiguous op is read-only, so it continues, paced, while evidence can still settle the op; the effect
+  // is never replayed. No probe count Blocks the ticket.
+  const reprobe = async (note) => {
+    const now = deps.now();
+    if (!retryDue(o.last_probe_at, o.probes ?? 0, now)) return o;
+    await J.probe(o.op_id, note, now);
+    return J.op(o.op_id);
+  };
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
-    if ((o.probes ?? 0) >= MAX_PROBES) return o;
-    if (await J.probe(o.op_id, 'no direct probe for a succession call')) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id} stayed ambiguous after ${MAX_PROBES} probes`, { op_id: o.op_id });
-    return J.op(o.op_id);
+    // the direct probe: the engine's own generation record of THIS call (its reason, written by succeedViaEngine)
+    const t = ctx.ticket(o.ticket);
+    const gen = (t ? deps.readState(t)?.succession?.generations ?? [] : []).find((g) => g?.reason === o.record_reason);
+    if (gen) return J.move(o.op_id, 'recorded', { result: { outcome: 'succeeded', via: 'probe', detail: { generation: gen.g, kind: gen.kind } } });
+    return reprobe('no succession generation records this call yet');
   }
   if (o.state === 'intent' && !o.pid) {
     const t = ctx.ticket(o.ticket);
@@ -469,12 +515,7 @@ async function settle(J, ctx, o) {
   // finds the leader gone, read the one owner AGAIN (as the engine's own settle does) before classifying a lost op.
   const id = env ? null : groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
   if (id === 'gone') ({ env } = deps.opResult(o));
-  const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
-  const bounded = async (code, note) => {
-    if (spent) return o;
-    if (await J.probe(o.op_id, note)) await J.block(o.ticket, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`, { op_id: o.op_id });
-    return J.op(o.op_id);
-  };
+  const bounded = (_code, note) => reprobe(note); // D11: paced, never a count Block
   if (env) {
     // recorded only once whole-group quiescence is proven: a descendant still in the group keeps it unsettled (bounded)
     // the launcher exits right after its envelope: give the group a short bounded moment before counting a probe
@@ -493,8 +534,9 @@ async function settle(J, ctx, o) {
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
     if (result.outcome === 'nothing_ran' && !o.collect && o.spec_kind === 'engine') return J.move(o.op_id, 'recorded', { result: { ...result, ...(o.timed_out ? { timed_out: o.timed_out } : {}) } });
+    if (o.spec_kind === 'agent') return J.move(o.op_id, 'recorded', { result: { outcome: 'lost', wait: true, at: deps.now() } }); // a provider process that died: a wait
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
-    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
+    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}), wait: true, at: deps.now() } });
   }
   if (o.state === 'acted') return bounded('identity_unknown', `group identity ${id}: neither verified running nor proven gone`);
   return bounded('ambiguous_unresolved', `no envelope; group ${id}`);
@@ -560,10 +602,29 @@ function secondVerdict(o) {
 }
 
 /**
- * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
- * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header).
+ * The latest op of `op` for review execution `rx` across its re-attempt generations (`rx`, `rx.r1`, ...) and the generation the
+ * next re-attempt takes. D11: a leg whose recorded result is a wait (a provider failure, a lost launcher, a launcher that never
+ * started) is re-launched under `next`, paced by `paced`; nothing counts the generations.
  */
-async function review(J, ctx, t, S, { kind, rx, facts }) {
+function latestOf(J, repo, key, op, rx) {
+  let o = null;
+  for (let k = 0; ; k++) {
+    const gen = k ? `${rx}.r${k}` : rx;
+    const x = J.op(opId(repo, key, op, gen));
+    if (!x) return { o, next: gen };
+    o = x;
+  }
+}
+/** Whether a review leg, the RCA or the succession call needs a (re-)launch now: none yet, or its last run was a wait. */
+const relaunch = (L) => !L.o || (L.o.state === 'recorded' && isWait(L.o.result));
+
+/**
+ * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
+ * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header). Every Block
+ * condition is decided before any launch (D11: a launch never happens in the step that Blocks the ticket). `generation`: the
+ * succession generation that authorizes this original review (passed to the gate, PR-4b).
+ */
+async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   const repo = ctx.repo(t), prefix = kind === 'original' ? 'review' : 'confirmation';
   const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
   const soRoutes = ctx.secondRoutes ?? [];
@@ -589,13 +650,14 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
   // a fallback route only when it is about to launch (round 2: an unused route never Blocks).
   const defaultBuilt = (pv) => (facts.excluded_reviewers ?? []).includes(`${pv}:provider-default`);
   const unmappedWhy = (who, pv) => `${who} runs on ${pv}, and a builder ran on ${pv}:provider-default: no ${pv} reviewer can be shown independent; map every builder tier in the DAG modelMap`;
-  if (!leg('primary') && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
+  const P = latestOf(J, repo, t.key, `${prefix}.primary`, rx);
+  if (!P.o && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
   if (!leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
-  const started = [];
-  if (!leg('primary')) started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-primary`,
-    prompt: reviewPrompt(t, 'primary', kind, rx, facts) }));
+  // a primary leg whose launch was REFUSED (a coded route refusal, not a wait) is evidence: decided before any launch
+  if (P.o?.state === 'recorded' && !isWait(P.o.result) && P.o.result?.outcome !== 'ran')
+    return { blocked: await J.block(t.key, 'review_leg_failed', `${P.o.op_id} ended ${P.o.result?.outcome}${P.o.result?.code ? ` (${P.o.result.code})` : ''}`, { op_id: P.o.op_id }) };
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable
-  let so = null;
+  let so = null, soStart = null;
   const attempts = [];
   for (let i = 0; i < soRoutes.length && so === null; i++) {
     const o = leg(soName(i));
@@ -604,8 +666,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
         attempts.push({ op_id: null, outcome: 'ineligible', why: `reviewer_independence_unmapped_builder: ${unmappedWhy(`route ${soRoutes[i].provider}:${soRoutes[i].model}`, soRoutes[i].provider)}` });
         continue;
       }
-      started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: rx, bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
-        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts) }));
+      soStart = i;
       so = 'started';
     } else if (live(o)) so = 'live';
     else {
@@ -616,27 +677,35 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     }
   }
   if (so === null) return { blocked: await J.block(t.key, 'second_opinion_unavailable', `no approved second-opinion route produced a usable review (${attempts.map((a) => `${a.op_id}: ${a.why}`).join('; ')})`, { attempts }) };
-  if (started.length) return { dispatched: started };
-  const p = leg('primary');
+  const started = [];
+  if (relaunch(P)) started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: P.o ? P.next : rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-primary`,
+    prompt: reviewPrompt(t, 'primary', kind, rx, facts) }));
+  if (soStart !== null) started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(soStart)}`, gen: rx, bound: null, route: soRoute(soRoutes[soStart]), requested: requestedOf(soRoutes[soStart]),
+    nodeId: `${prefix}-${soName(soStart)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts) }));
+  if (started.length) return started.every((x) => x.state === 'paced') ? started[0] : { dispatched: started };
+  const p = P.o;
   if (live(p) || so === 'live') return { waiting: 'review legs live' };
-  if (p.result?.outcome !== 'ran') return { blocked: await J.block(t.key, 'review_leg_failed', `${p.op_id} ended ${p.result?.outcome}`, { op_id: p.op_id }) };
   const artifacts = { primary: agentJson(p), second_opinion: so.artifact };
+  // the primary RAN and its provider reported no error, so non-JSON is the reviewer's own output: evidence
   if (!isObj(artifacts.primary)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const provenance = { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation
-  const r = leg('reconcile');
-  if (!r) return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-reconcile`,
+  const R = latestOf(J, repo, t.key, `${prefix}.reconcile`, rx);
+  if (R.o?.state === 'recorded' && !isWait(R.o.result) && R.o.result?.outcome !== 'ran')
+    return { blocked: await J.block(t.key, 'review_leg_failed', `${R.o.op_id} ended ${R.o.result?.outcome}${R.o.result?.code ? ` (${R.o.result.code})` : ''}`, { op_id: R.o.op_id }) };
+  if (relaunch(R)) return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: R.o ? R.next : rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-reconcile`,
     prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts) })] };
+  const r = R.o;
   if (live(r)) return { waiting: 'reconcile leg live' };
-  const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
+  const input = agentJson(r);
   // the reconciler may add the reconciliation, never replace what the reviewers wrote
   if (!isObj(input) || input.kind !== kind || input.review_execution !== rx
     || JSON.stringify(input.primary) !== JSON.stringify(artifacts.primary) || JSON.stringify(input.second_opinion) !== JSON.stringify(artifacts.second_opinion))
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
   // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
   const fields = Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file'));
-  return collect(J, ctx, t, { prefix, kind, rx, input: fields, provenance });
+  return collect(J, ctx, t, { prefix, kind, rx, input: { ...fields, ...(generation !== undefined ? { generation } : {}) }, provenance });
 }
 
 /** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */
@@ -662,7 +731,7 @@ function repairBrief(t, rx, findings) {
  * Collect one review execution exactly once: the engine's review chain is probed first; otherwise `gate review` runs as an
  * ADMITTED, DETACHED engine launch op (pid/pgid/leader_start/deadline persisted before the release byte, never a spawnSync
  * under the journal lock) and the classifier reads the chain or a logged refusal. A nothing-ran outcome (run lock held,
- * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`, bounded, then the ticket alone is Blocked.
+ * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`, paced, with no count (D11).
  */
 async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const repo = ctx.repo(t);
@@ -676,9 +745,6 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
       return { blocked: await J.block(t.key, 'second_opinion_unavailable', `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}`, { op_id: prior.op_id, gate_code: prior.result?.code ?? null }) };
     return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
   }
-  if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: gate review recorded nothing ${RETRY_LIMITS[g.spent]} times (${g.last.result?.cause ?? g.spent})`, { op_id: g.last.op_id }) };
-  const wait = prior ? null : heldWait(ctx, g);
-  if (wait) return wait;
   let full = input;
   if (kind === 'original' && input.primary?.outcome === 'FAIL') {
     const findings = fixFindings(input);
@@ -689,42 +755,62 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
       full = { ...input, repair_prompt_file: brief };
     }
   }
-  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind }, record: provenance }) };
+  const l = await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind }, record: provenance });
+  return l.state === 'paced' ? l : { collecting: l };
 }
 
 // ---------------------------------------------------------------------------------------------------- recovery (§7.1)
 
-/** After two failed rounds: one RCA op (routed agent task); its record decides succession (PR-4b) or ticket-local Blocked. */
+/** The succession record's reason for RCA record `rca` (succeedViaEngine writes it; the probe of an interrupted call reads it). */
+const rcaReason = (rca) => `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`;
+
+/**
+ * After two failed rounds: the RCA op (routed agent task); its record decides succession (PR-4b) or ticket-local Blocked.
+ * D11: an RCA or succession call that did not run (a provider failure, a lost launcher, the engine's run lock) is re-attempted
+ * under its next generation, paced; Blocked only on evidence: an RCA that ran and is unreadable, an RCA naming no different
+ * evidence-backed path, an authority need, a refused succession (its engine code and the RCA attached).
+ */
 async function recover(J, ctx, t, S) {
+  const repo = ctx.repo(t);
   const rx = (S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx';
-  const id = opId(ctx.repo(t), t.key, 'rca', rx);
-  const o = J.op(id);
-  if (!o) {
+  const R = latestOf(J, repo, t.key, 'rca', rx);
+  if (R.o?.state === 'recorded' && !isWait(R.o.result) && R.o.result?.outcome !== 'ran')
+    return { blocked: await J.block(t.key, 'rca_unavailable', `RCA ${R.o.op_id} was refused: ${R.o.result?.code ?? R.o.result?.outcome}`, { op_id: R.o.op_id }) };
+  if (relaunch(R)) {
     const findings = (S?.review_chain ?? []).filter((r) => r.outcome === 'FAIL').map((r) => ({ kind: r.kind, review_execution: r.review_execution, fix_findings: r.fix_findings ?? [], candidate_id: r.candidate_id ?? null }));
     const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`, `Two review rounds failed on ${rx}. Findings: ${JSON.stringify(findings)}.`,
       'Reply with ONLY JSON { "hypothesis": string, "evidence": [string], "differs": string (what the new path changes vs the failed approach and why the evidence supports it), "path": "succession" | "blocked" }.', ''].join('\n\n');
-    return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
-      route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } }) };
+    const l = await launch(J, ctx, t, { op: 'rca', gen: R.o ? R.next : rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
+      route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } });
+    return l.state === 'paced' ? l : { rca: l };
   }
+  const o = R.o, id = o.op_id;
   if (live(o)) return { waiting: 'rca live' };
-  const rca = o.result?.outcome === 'ran' ? agentJson(o) : null;
-  if (!isObj(rca)) return { blocked: await J.block(t.key, 'rca_unreadable', `RCA ${id} left no readable record`, { op_id: id }) };
+  const rca = agentJson(o);
+  if (!isObj(rca)) return { blocked: await J.block(t.key, 'rca_unreadable', `RCA ${id} ran and left no readable record`, { op_id: id }) };
   const wants = [rca.event, ...(Array.isArray(rca.authority) ? rca.authority : [])].filter((e) => AUTHORITY_EVENTS.includes(e));
   if (wants.length) return { blocked: await requestAuthority(J, t.key, wants[0], `RCA ${id} proposes an authority event`) };
   const record = { hypothesis: String(rca.hypothesis ?? ''), evidence: Array.isArray(rca.evidence) ? rca.evidence.map(String) : [], differs: String(rca.differs ?? ''), path: rca.path };
   if (record.path !== 'succession' || !record.differs.trim() || !record.evidence.length)
     return { blocked: await J.block(t.key, 'recovery_no_different_path', 'the RCA names no different, evidence-backed path', { op_id: id, rca: record }) };
-  const sid = opId(ctx.repo(t), t.key, 'succeed', rx);
-  const s = J.op(sid);
-  if (s?.state === 'recorded') return { succeeded: s.result };
-  if (s) return { waiting: 'succession unsettled' }; // settle() resolves an interrupted call (ambiguous, bounded)
-  await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'succeed', gen: rx, rca_op: id });
+  const C = latestOf(J, repo, t.key, 'succeed', rx);
+  if (C.o?.state === 'recorded' && !isWait(C.o.result)) return { succeeded: C.o.result };
+  if (C.o && C.o.state !== 'recorded') return { waiting: 'succession unsettled' }; // settle() probes an interrupted call (read-only, paced)
+  const sid = opId(repo, t.key, 'succeed', C.o ? C.next : rx);
+  const wait = paced(ctx, opsOf(J, t.key));
+  if (wait) return { waiting: 'succession', ...wait };
+  await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'succeed', gen: C.o ? C.next : rx, rca_op: id, record_reason: rcaReason(record) });
   try {
     const result = await ctx.deps.succeed(t, record);
-    await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
+    await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}), at: ctx.deps.now() } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
-    await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
+    // the engine took its run lock before anything (nothing ran), or the call never produced a coded answer: a wait
+    if (e.wait) {
+      await J.move(sid, 'recorded', { result: { outcome: 'nothing_ran', cause: e.code ?? 'succession_failed', reason: e.message, wait: true, at: ctx.deps.now() } });
+      return { waiting: 'succession', cause: e.code ?? 'succession_failed' };
+    }
+    await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed', at: ctx.deps.now() } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: id, rca: record }) };
   }
 }
@@ -749,12 +835,13 @@ async function stepTicket(J, ctx, t) {
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
     const prior = J.op(opId(ctx.repo(t), t.key, op, gen));
-    if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${cmd} did not run (${g.spent}, last ${g.last.result?.cause ?? g.spent}) ${RETRY_LIMITS[g.spent]} times`, { op_id: g.last.op_id }) };
+    // D11: a coded engine refusal that is not a lock is deterministic evidence: the ticket alone is Blocked with it
+    if (prior?.state === 'recorded' && prior.result?.outcome === 'refused')
+      return { blocked: await J.block(t.key, 'engine_refused', `${prior.op_id}: ${cmd} refused ${prior.result.code}${prior.result.reason ? `: ${prior.result.reason}` : ''}`, { op_id: prior.op_id, engine_code: prior.result.code }) };
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null };
-    const wait = prior ? null : heldWait(ctx, g);
-    if (wait) return wait;
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }) };
+    const l = await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input });
+    return l.state === 'paced' ? l : { launched: l };
   };
   if (n.action === 'run') {
     if (n.command.cmd === 'init') return { parked: 'init_not_supervised' }; // init binds the owner START and the DAG file: the owner starts the run
@@ -763,8 +850,9 @@ async function stepTicket(J, ctx, t) {
   if (n.action === 'dispatch') {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
-    if (kind === 'original' && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
+    const generation = n.command.input?.generation; // PR-4b: a succession generation authorizes ONE fresh original (no RETRY)
+    if (kind === 'original' && (S?.review_chain ?? []).length && generation === undefined) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
+    return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {}, generation });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
@@ -784,7 +872,8 @@ async function stepTicket(J, ctx, t) {
 const genSeq = (g) => Number(/^s(\d+)/.exec(String(g))?.[1] ?? -1);
 /**
  * Ops whose proven-no-effect retries re-run the SAME op (PR-6a rearm; owner D11): a publication op (not its probes) and the
- * merge op (PR-6b; not its probes or the read-only validate). Their launch failures count consecutively (publishLaunchFailed).
+ * merge op (PR-6b; not its probes or the read-only validate). Their consecutive launch failures pace the next run (publishLaunchFailed,
+ * launchPaced; D11: never a Block).
  */
 const sameOpRetry = (o) => (o.spec_kind === 'publish' && !o.probe_of) || (o.spec_kind === 'direct' && o.op === MERGE_OP);
 /** The launch protocol handed to the publication ops (publish-ops.mjs), so they reuse it instead of a second one. */
@@ -823,7 +912,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live)) {
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
-        catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
+        // D11: a file-system or system-call failure (EIO, ENOSPC, EMFILE, ...) is a condition of the host, not of the op: it is
+        // reported and the op is settled again next tick; any other throw is a protocol error and Blocks with its code
+        catch (e) { if (e.syscall) out.settled.push({ op_id: o.op_id, error: e.code ?? e.message }); else await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
       }
       const nodes = w.manifest.tickets.map((t) => {
         let state;
@@ -842,7 +933,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
       for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
-        catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        catch (e) { out.tickets[key] = e.syscall ? { waiting: 'host_io', error: e.code ?? e.message } : { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
       }
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;

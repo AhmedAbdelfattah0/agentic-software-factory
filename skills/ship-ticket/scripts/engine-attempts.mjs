@@ -20,7 +20,7 @@ import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-re
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 
-const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
+const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1;
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -161,39 +161,102 @@ function changes(E, a) {
 
 const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_file) : null);
 
-/** Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. */
+/**
+ * D11: THE one way a failed attempt returns its item to `pending`: the attempt left no change at all (diffed against its OWN
+ * pre-attempt snapshot by the caller), so the failure is the launcher's, the provider's or the host's, never the work's. No
+ * count decides it (`retries` is telemetry). The item is not dispatched again in this engine command (E.requeued), so a
+ * persistent cause costs one attempt per drive; the caller (the supervisor's paced wait, or the orchestrator) decides when the
+ * next drive runs. The INFRA_RETRY event is what the supervisor reads as "this drive only retried infrastructure".
+ */
+function requeue(E, a, item, cause) {
+  item.retries = (item.retries ?? 0) + 1;
+  item.state = 'pending';
+  item.reason = `requeued after ${cause} (the attempt changed nothing)`;
+  E.requeued?.add(item.id);
+  note(E.S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause });
+}
+
+/**
+ * D11: the ownership of attempt `a` cannot be computed now (git could not snapshot the work tree). Nothing is decided and no new
+ * baseline is taken: the item is held `failed` under `ownership_unavailable`, and the attempt is marked so that recheckOwnership
+ * later classifies it from its ORIGINAL pre-attempt snapshot (an out-of-ownership write is never absorbed).
+ */
+function ownershipUnknown(E, a, item, reason) {
+  a.ownership_unknown = true;
+  item.state = 'failed'; item.reason = reason;
+  pushJudgment(E.S, 'ownership_unavailable', a.node, reason);
+}
+
+/** Record a retired (quiescent) attempt from its envelope: done, requeued (it changed nothing), a violation or a failure. */
 function record(E, a, item, env) {
   const { S } = E;
   a.envelope = env;
   const out = io.readIfExists(env.stdout_file);
-  S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
+  if (!S.usage.some(u => u.source_execution_id === a.attempt_id)) S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
     source: 'engine', source_execution_id: a.attempt_id, ...(out === null ? {} : extractUsage(a.provider, out) ?? {}) });
   const changed = changes(E, a);
-  if (changed === null) {
-    item.state = 'failed'; item.reason = 'ownership check unavailable: git could not snapshot the work tree';
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
+  if (changed === null) return ownershipUnknown(E, a, item, 'ownership check unavailable: git could not snapshot the work tree');
+  // D11: every exit, success or not, is checked against the write set first, so a failed attempt is never requeued over a write it
+  // made outside it (the next attempt's snapshot would otherwise absorb that write)
+  const outside = changed.filter(p => !under(p, a.allowed));
+  if (outside.length) {
+    item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
+    pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !under(p, a.allowed));
-    if (outside.length) {
-      item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
-      pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
-      return;
-    }
     item.state = 'done'; item.reason = null;
     if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
     else completeRepair(E, item, a, changed.length ? changed : item.writes);
     return;
   }
-  if (!changed.length && (item.retries ?? 0) < MAX_RETRIES) {
-    item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
-    item.reason = `automatic retry after ${env.spawn_error ?? 'provider error'}`;
-    note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: env.spawn_error ?? 'provider_error' });
-    return;
-  }
+  if (!changed.length) { a.status = 'retried'; return requeue(E, a, item, env.spawn_error ?? (out === null ? 'no_output' : 'provider_error')); }
   item.state = 'failed';
   item.reason = out === null ? 'worker left no output file' : env.spawn_error ? `spawn error ${env.spawn_error}` : `provider error (exit ${env.exit_code})`;
+}
+
+/** A released attempt that ran and left no envelope (a crash): changed nothing -> requeued; wrote -> crash_with_writes. */
+function recordCrash(E, a, item) {
+  const { S } = E;
+  // its usage is recorded as unknown, never zero (passive telemetry: it gates nothing)
+  if (!S.usage.some(u => u.source_execution_id === a.attempt_id)) S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
+    source: 'engine', source_execution_id: a.attempt_id });
+  const changed = changes(E, a);
+  if (changed === null) { a.status = 'crashed'; return ownershipUnknown(E, a, item, 'worker died without an envelope; ownership check unavailable'); }
+  if (changed.length) {
+    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
+    pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
+    return;
+  }
+  a.status = 'abandoned';
+  requeue(E, a, item, 'no_envelope');
+}
+
+/**
+ * D11: decide again what git could not compute when it was asked (drive, resume, mark and the sweep's reconcile call this), from
+ * the attempt's OWN records, never from a fresh baseline:
+ * - `ownership_unavailable`: the attempt is re-classified from ITS pre-attempt snapshot (record()/recordCrash()), so an
+ *   out-of-ownership write it made is still `ownership_violation`;
+ * - `candidate_unavailable`: the done review repair's record is written now (recordRepairCandidate).
+ * A judgment stays while git still cannot answer. Returns the cleared judgments [{ code, node }].
+ */
+export function recheckUnknown(E) {
+  const { S } = E, cleared = [];
+  const clear = (code, node) => { S.judgments = S.judgments.filter(j => !(j.code === code && j.node === node)); cleared.push({ code, node }); };
+  for (const a of S.attempts.filter(x => (x.ownership_unknown || x.candidate_unknown) && !LIVE.includes(x.status))) {
+    const item = itemOf(S, a);
+    if (!item) continue;
+    if (a.ownership_unknown) {
+      if (changes(E, a) === null) continue;
+      delete a.ownership_unknown;
+      clear('ownership_unavailable', a.node);
+      if (a.envelope) record(E, a, item, a.envelope); else recordCrash(E, a, item);
+    } else if (baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).candidate_id) {
+      clear('candidate_unavailable', a.node);
+      recordRepairCandidate(E, item, a);
+    }
+  }
+  return cleared;
 }
 
 /**
@@ -209,8 +272,18 @@ function completeRepair(E, repair, a, paths) {
   if (repair.kind === 'unit-review') return recordUnitRepair(E, repair, a); // pre-freeze: no freeze, no final confirmation
   if (repair.kind !== 'review') return;
   S.confirmation = { review_execution: repair.review_execution, closure: ids };
+  recordRepairCandidate(E, repair, a);
+}
+
+/**
+ * The repair record and re-freeze of a done review repair. D11: when git cannot compute the repaired candidate now, nothing is
+ * recorded and `candidate_unavailable` holds the run; recheckUnknown records it once the candidate is computable again.
+ */
+function recordRepairCandidate(E, repair, a) {
+  const { S, ctx } = E;
   const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
-  if (!c.candidate_id) { pushJudgment(S, 'candidate_unavailable', repair.id, `repaired candidate not computable: ${c.reason}`); return; }
+  if (!c.candidate_id) { a.candidate_unknown = true; pushJudgment(S, 'candidate_unavailable', repair.id, `repaired candidate not computable: ${c.reason}`); return; }
+  delete a.candidate_unknown;
   S.review_chain.push({ review_execution: repair.review_execution, kind: 'repair', old_candidate: repair.old_candidate ?? null,
     new_candidate: c.candidate_id, write_set: [...repair.writes], attempt_id: a.attempt_id });
   note(S, 'REPAIR_RECORDED', { review_execution: repair.review_execution, new_candidate: c.candidate_id });
@@ -295,7 +368,7 @@ export function completedValid(E, a, env) {
  * duplicate writer, however long it runs: elapsed time never settles an attempt, D10); unknown
  * quiescence -> judgment, locks kept, EXCEPT a completed valid result (D10: retireOrLeave records
  * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
- * writes (or never released) -> re-queued.
+ * writes (or never released) -> re-queued (D11: requeue, never a count).
  */
 export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
   const { S } = E;
@@ -319,22 +392,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   }
   if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
-  // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
-  // (passive telemetry: it gates nothing).
-  S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
-    source: 'engine', source_execution_id: a.attempt_id });
-  const changed = changes(E, a);
-  if (changed === null) {
-    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
-    return;
-  }
-  if (changed.length) {
-    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
-    pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
-    return;
-  }
-  a.status = 'abandoned'; item.state = 'pending';
+  return recordCrash(E, a, item);
 }
 
 /** A RED or proof runner left by a crashed gate: live -> blocks; unknown -> judgment; gone -> retired 'abandoned', locks released. */
@@ -351,9 +409,11 @@ async function settleRunner(E, a) {
  * Remove and return ({ code, node }[]) the SPENT judgments of `S`: a quiescence_unknown whose every
  * attempt has since been retired (its group proven gone), so the hazard it reported is over. A
  * worker's node stays failed (only mark retries it); a runner's gate can simply run again.
+ * D11: also an older engine's persisted `parent_ceiling` / `unit_invalidation_storm` (count judgments this engine never raises).
  */
 export function clearSpent(S) {
   const spent = (j) => {
+    if (j.code === 'parent_ceiling' || j.code === 'unit_invalidation_storm') return true;
     const mine = S.attempts.filter(a => a.node === j.node);
     // D10: an attempt that left with a leftover_process note (completed, valid) is not a live hazard either
     return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined));
@@ -440,13 +500,10 @@ async function runAttempt(E, job) {
   } finally { E.live.delete(id); }
 }
 
-/** The launcher itself failed to start (no pid recorded, nothing ran): retired, retried once, then failed. */
+/** The launcher itself failed to start (no pid recorded, nothing ran): retired and requeued (D11: never failed by a count). */
 async function settleSpawnFailure(E, a, item) {
   if (!(await retire(E.S, a, E.alive, 'spawn_failed', { owned: true }))) { unquiet(E.S, a, item); await E.commit(); return; }
-  if ((item.retries ?? 0) < MAX_RETRIES) {
-    item.retries = (item.retries ?? 0) + 1; item.state = 'pending';
-    note(E.S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'launcher_spawn_failed' });
-  } else { item.state = 'failed'; item.reason = 'launcher spawn failed'; }
+  requeue(E, a, item, 'launcher_spawn_failed');
   await E.commit();
 }
 
@@ -482,7 +539,7 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
     for (;;) {
       if (!failure && !S.judgments.length && !hold?.()) {
         const states = stateMemo(E);
-        const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id)
+        const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id) && !E.requeued?.has(n.id)
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
@@ -543,7 +600,7 @@ export async function runRepairs(E, transient) {
   const { S } = E;
   let batchOpen = false;
   for (const r of S.repairs) {
-    if (r.state !== 'pending' || S.judgments.length) continue;
+    if (r.state !== 'pending' || S.judgments.length || E.requeued?.has(r.id)) continue;
     const auth = authorize(S, r, batchOpen);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;

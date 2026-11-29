@@ -14,8 +14,9 @@
  *              pid commit), so nothing ran and it may be acted again under the SAME id.
  *   acted      the effect happened (the release byte was sent, the gate ran).
  *   recorded   its outcome is recorded (`result`); terminal.
- *   ambiguous  the effect may or may not have happened. NEVER replayed: re-probed a bounded number of times (MAX_PROBES), then
- *              the ticket alone is Blocked naming the op.
+ *   ambiguous  the effect may or may not have happened. NEVER replayed (a safety rule, not a count): re-probed read-only, paced
+ *              (retryDue), for as long as a probe can still obtain evidence. D11: no probe count Blocks; a ticket is Blocked only
+ *              on concrete evidence that the op cannot be resolved without the owner (the caller names it).
  * Allowed moves: intent -> acted | ambiguous | recorded; acted -> recorded | ambiguous; ambiguous -> recorded. Nothing ever
  * returns to intent or acted from ambiguous, and nothing leaves recorded.
  *
@@ -30,8 +31,17 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 
 export const JOURNAL_SCHEMA = 'ship-ticket-wave-journal-v1';
 export const OP_STATES = Object.freeze(['intent', 'acted', 'recorded', 'ambiguous']);
-/** Inconclusive probes of an ambiguous op before its ticket is Blocked. */
-export const MAX_PROBES = 3;
+/**
+ * D11: THE back-off of every automatic re-attempt of the supervisor, the publication ops and the merge ops (a held or failed
+ * launch, a re-probe): after the first non-progress outcome the next attempt may run at once (a blip recovers without delay);
+ * after the k-th consecutive one (k >= 2) it waits min(RETRY_MAX_MS, RETRY_BASE_MS * 2^(k-2)). `k` only sets the pace;
+ * nothing stops, Blocks or escalates on it.
+ */
+export const RETRY_BASE_MS = 60 * 1000;
+export const RETRY_MAX_MS = 30 * 60 * 1000;
+export const backoffMs = (k) => (k <= 1 ? 0 : Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(k - 2, 20)));
+/** Whether a re-attempt after the k-th consecutive non-progress outcome recorded at `at` (ms) is due at `now`. */
+export const retryDue = (at, k, now) => !Number.isFinite(at) || now >= at + backoffMs(k);
 const MOVES = { intent: ['acted', 'ambiguous', 'recorded'], acted: ['recorded', 'ambiguous'], ambiguous: ['recorded'], recorded: [] };
 const PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -141,18 +151,19 @@ function journalApi(paths, doc, hooks) {
       if (!['intent', 'acted'].includes(o.state)) throw coded('op_move_refused', `${id}: ${o.state} cannot be re-armed (an ambiguous op is never replayed)`);
       assertNoAuthority(fields, `op ${id}`);
       // the finished run's launch identity AND its probe budget: a probe count never carries over into the next run (R3 m2)
-      for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out', 'probes', 'last_probe']) delete o[k];
+      for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline', 'released', 'timed_out', 'probes', 'last_probe', 'last_probe_at']) delete o[k];
       Object.assign(o, fields, { state: 'intent' });
       await J.commit(point);
       return o;
     },
-    /** One inconclusive probe of ambiguous op `id`: true when the probe budget is now spent (the caller Blocks the ticket). */
-    async probe(id, note) {
+    /** One inconclusive probe of ambiguous op `id`, recorded (D11: `probes` is telemetry and paces the next probe). Commits. */
+    async probe(id, note, at = Date.now()) {
       const o = doc.ops[id];
       o.probes = (o.probes ?? 0) + 1;
       o.last_probe = note;
+      o.last_probe_at = at;
       await J.commit();
-      return o.probes >= MAX_PROBES;
+      return o;
     },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {

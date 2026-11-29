@@ -808,3 +808,15 @@ test('T8 pure core: a binding judgment in a fresh drive output is an owner stop 
   assert.equal(n.phase, 'INIT');
   assert.equal(n.stop_class, 'owner');
 });
+
+test('D11B pure core: after two FAILs a succession generation that requires a review names its ONE fresh original (no RETRY stop); once it is recorded the chain decides again', () => {
+  const fail = (kind) => ({ review_execution: 'rx-1', kind, outcome: 'FAIL', candidate_id: X, fix_findings: [{ id: 'f1' }], generation: 0 });
+  const chain = [fail('original'), { review_execution: 'rx-1', kind: 'repair', candidate_id: X }, fail('confirmation')];
+  const stuck = pureNext((i) => { i.S.review_chain = chain; i.S.freeze = { candidate: X }; });
+  assert.equal(stuck.code, 'confirmation_fail', 'control: without a generation the old line stops');
+  const gen = (renewed = null) => (i) => { i.S.review_chain = [...chain]; i.S.freeze = { candidate: X };
+    i.S.succession = { g: 1, generations: [{ g: 1, kind: 'correction', review_required: true, renewed: { review: renewed } }] }; };
+  const n = pureNext(gen());
+  assert.deepEqual([n.action, n.phase, n.command.input], ['dispatch', 'REVIEW', { kind: 'original', review_execution: 'rx-g1', generation: 1 }], JSON.stringify(n));
+  assert.equal(pureNext(gen('rx-g1')).code, 'confirmation_fail', 'a generation authorizes one review only');
+});

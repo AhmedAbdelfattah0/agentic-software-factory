@@ -35,7 +35,7 @@ import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
-import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
+import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, recheckUnknown } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
@@ -79,7 +79,6 @@ CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorizati
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MAX_RETRIES = 1;
 
 /**
  * The run's files (S1: lib/run-placement.mjs, the one placement resolver). An existing state decides its placement
@@ -159,7 +158,7 @@ function auditNow(ctx) {
 /** Context for one command: paths, state, serialized commits and live in-process attempts. */
 function open(ctx, prefer) {
   const P = locate(ctx, prefer);
-  const E = { ctx, P, S: null, policy: null, live: new Map(), refused: new Set(), lock: Promise.resolve(), verifyBinding: () => verifyBinding(E),
+  const E = { ctx, P, S: null, policy: null, live: new Map(), refused: new Set(), requeued: new Set(), lock: Promise.resolve(), verifyBinding: () => verifyBinding(E),
     stamps: { ev: new Map(), end: new Map() },
     alive: (pgid) => (ctx.groupAlive ?? ((g) => io.groupAlive(g, ctx.platform ?? process.platform)))(pgid),
     load() {
@@ -662,7 +661,7 @@ export async function resume(ctx) {
     if (unbound.length) return view(E, unbound);
     await deliver(E);
     const live = await reconcile(E, 1000);
-    const cleared = clearSpent(E.S);
+    const cleared = [...recheckUnknown(E), ...clearSpent(E.S)];
     const transient = drift(E);
     unitDrift(E);
     reconcileReviews(E);
@@ -680,6 +679,9 @@ export async function drive(ctx) {
     if (transient.length) return { ...view(E, transient), outcome: 'judgment' };
     await deliver(E);
     const live = await reconcile(E, 0);
+    // D11: what git could not answer earlier is decided now from the attempt's own records; a spent hazard clears itself
+    const cleared = [...recheckUnknown(E), ...clearSpent(E.S)];
+    if (cleared.length) note(E.S, 'RECHECKED', { cleared_judgments: cleared });
     transient.push(...drift(E));
     unitDrift(E);
     reconcileReviews(E); // idempotent: also recovers a crash between a unit re-check and its binding
@@ -707,7 +709,7 @@ export async function drive(ctx) {
 }
 
 /**
- * Restricted manual transition: only failed->pending (capped retry) and pending->cancelled, with a
+ * Restricted manual transition: only failed->pending (D11: never capped; `retries` is telemetry) and pending->cancelled, with a
  * reason. failed->pending clears the node's judgments and every spent one (engine-attempts.mjs
  * clearSpent) and records them as `cleared_judgments` [{ code, node }] on the MARK event (the
  * reason is the recorded authorization). `resume` clears spent judgments the same way.
@@ -725,9 +727,16 @@ export async function mark(ctx) {
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
     let cleared = [];
     if (ctx.transition === 'failed->pending') {
-      if ((n.retries ?? 0) >= MAX_RETRIES) throw coded('retry_cap', `node ${ctx.node} already used its retry`);
+      // D11: an attempt whose ownership git could not compute is decided from its own snapshot first; while it cannot be, the
+      // node is never requeued (a fresh snapshot would become the baseline and absorb a write outside the write set)
+      cleared.push(...recheckUnknown(E));
+      if (S.judgments.some(j => j.code === 'ownership_unavailable' && j.node === ctx.node)) {
+        await E.commit();
+        throw coded('ownership_unavailable', `node ${ctx.node}: its last attempt's ownership is still not computable; it is decided before any retry`);
+      }
+      if (n.state !== from) { await E.commit(); throw coded('mark_refused', `node ${ctx.node} is ${n.state} after its ownership re-check`); }
       n.retries = (n.retries ?? 0) + 1;
-      cleared = S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node }));
+      cleared.push(...S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node })));
       S.judgments = S.judgments.filter(j => j.node !== ctx.node);
       cleared.push(...clearSpent(S));
       restoreCheckFailed(S, ctx.node);
@@ -928,6 +937,14 @@ export async function reconcileDeadlines(ctx) {
       swept.push({ ...row, action: 'none', status: a.status });
     }
     if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
+    // D11: the sweep is the recovery pass the supervisor runs whatever the engine's next step is, so a transient cause never
+    // leaves a supervised ticket parked: attempts a crashed engine command left are settled (never signalled while live), what
+    // git could not answer is decided from the attempts' own records, and spent hazards clear (owning worktree only)
+    if (!E.foreign) {
+      await reconcile(E, 0);
+      const cleared = [...recheckUnknown(E), ...clearSpent(E.S)];
+      if (cleared.length) note(E.S, 'RECHECKED', { cleared_judgments: cleared });
+    }
     return { ticket: ctx.ticket, run_id: ctx.runId, measurement, swept };
   }, { foreign: true });
 }

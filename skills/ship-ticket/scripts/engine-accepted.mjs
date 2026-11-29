@@ -215,6 +215,11 @@ function reassess({ S, X, at, sec }) {
 function review({ S, X, at }) {
   const chain = S.review_chain ?? [], i = chain.length - 1, last = chain[i];
   if (!last) return P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
+  // PR-4b / D11: a succession generation that requires a review authorizes ONE fresh original naming it (engine-succession.mjs
+  // generationReview), so the changed approach an RCA recorded is reviewed instead of stopping on the old line's last record
+  const gen = (S.succession?.generations ?? []).at(-1);
+  if (gen?.review_required && !gen.renewed?.review && !chain.some(r => r.kind === 'original' && r.generation === gen.g))
+    return P('REVIEW', 'not_accepted', `succession generation ${gen.g} requires a fresh original review`, [at(['succession', 'g'], S.succession.g)], { code: 'review_owed', generation: gen.g });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
   if (['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS') {
@@ -356,7 +361,8 @@ export function nextStep(v) {
         return gated('REASSESS', 'reassess', go('REASSESS', 'run', cmd('gate reassess', {}), null,
           `${p.reason}: run gate reassess on the current candidate (add classifications/surfaces if it asks for them)`, p.evidence, { want: p.want }));
       case 'REVIEW':
-        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review'), 'reviewer',
+        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', p.generation === undefined ? undefined
+          : { kind: 'original', review_execution: `rx-g${p.generation}`, generation: p.generation }), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
           { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the

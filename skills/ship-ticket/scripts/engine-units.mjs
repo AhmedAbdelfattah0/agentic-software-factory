@@ -21,12 +21,10 @@ import { note, judgment, closure, estimateMs, coded } from './engine-dag.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { trustedEvents, untrustedEvents } from './engine-authority.mjs';
 
-/** Verified evidence invalidated more often than this in one run is an invalidation storm. */
-export const MAX_UNIT_INVALIDATIONS = 2;
 /**
- * Default of `config.unitRecheckCeiling`: unit check re-runs (a unit checked again after a failed,
- * stale or cleared result) allowed per run across ALL units together. A constant: neither the unit
- * count nor the node count scales it.
+ * D11: `config.unitRecheckCeiling` (default 4) and the invalidation count are PASSIVE telemetry: they are recorded and reported
+ * (status `unit_ceiling`, UNIT_RECHECK / UNIT_REVIEW_CYCLE / UNIT_INVALIDATED), and nothing refuses, holds or stops on them. The
+ * config key stays accepted because it is bound by the DAG digest.
  */
 export const DEFAULT_UNIT_RECHECK_CEILING = 4;
 const J = JSON.stringify;
@@ -143,8 +141,8 @@ const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.c
 /**
  * Record the invalidation of every unit whose evidence no longer binds (drive and resume), in
  * dependency order, with its cause; the units of its dependent closure (engine-dag closure()) are
- * invalidated with it. A verified unit invalidated more than MAX_UNIT_INVALIDATIONS times raises a
- * durable `unit_invalidation_storm` instead of re-running its checks.
+ * invalidated with it. D11: the invalidation count is telemetry; every invalidation re-runs the checks (it is a change of
+ * bound bytes, i.e. work). `unit_invalidation_storm` is no longer raised (an older run's persisted one is cleared on drive).
  */
 export function unitDrift(E) {
   const { S } = E;
@@ -160,8 +158,6 @@ export function unitDrift(E) {
     else if (rec.evidence.state === 'verified') rec.invalidations = (rec.invalidations ?? 0) + 1;
     note(S, 'UNIT_INVALIDATED', { unit: u, evidence: rec.evidence.id, cause, invalidations: rec.invalidations ?? 0 });
     rec.causes = [...(rec.causes ?? []), { seq: S.seq, evidence: rec.evidence.id, cause }].slice(-20);
-    if ((rec.invalidations ?? 0) > MAX_UNIT_INVALIDATIONS) pushJudgment(S, 'unit_invalidation_storm', u, `unit ${u} check evidence was invalidated `
-      + `${rec.invalidations} times in this run (last: ${J(cause)}); its checks are not re-run again: the owner decides (decomposition or contract churn)`);
     const touched = new Set(closure(S, all[u].nodes).map(id => S.nodes[id].unit).filter(x => x !== undefined && x !== u));
     for (const v of Object.keys(all)) if (touched.has(v)) invalidate(v, { dependency: u });
   };
@@ -177,9 +173,8 @@ function checkReady(S, states) {
     && ['pending', 'stale'].includes(states[u].state) && all[u].deps.every(d => states[d].state === 'verified'));
 }
 
-/** Units whose checks the engine would run now (an invalidation storm runs none). */
-const readyUnits = (E, states) => checkReady(E.S, states).filter(u => (E.S.unit_checks[u].invalidations ?? 0) <= MAX_UNIT_INVALIDATIONS
-  && !E.unitChecked?.has(u));
+/** Units whose checks the engine would run now (each at most once per engine command). */
+const readyUnits = (E, states) => checkReady(E.S, states).filter(u => !E.unitChecked?.has(u));
 
 /** Whether a drive has unit checks to run (dispatch then holds new nodes until they ran). */
 export const unitWork = (E) => hasUnits(E.S) && readyUnits(E, unitStates(E.S, E.ctx.repoRoot, E.unitCache ??= {})).length > 0;
@@ -216,9 +211,8 @@ const holds = (S, u, slot) => holdsOf(S).some(h => h.unit === u && h.slots.inclu
 /**
  * Before unit `u`'s checks run: a first check is free; a re-check (the unit already completed a
  * check round in this run, whatever later reset its evidence) spends one of the run's re-checks,
- * recorded with its kind (out of the unit's own repair hold when it has one). Once the unheld
- * allowance is spent, a durable `parent_ceiling` judgment is raised instead (no automatic retry;
- * nothing clears it in this run). Returns whether it was raised.
+ * recorded with its kind (out of the unit's own repair hold when it has one). D11: telemetry only; it never refuses and
+ * `parent_ceiling` is no longer raised. Returns false (kept so the caller's shape is unchanged).
  */
 function ceilingReached(E, u) {
   const { S } = E, rec = S.unit_checks[u];
@@ -230,12 +224,7 @@ function ceilingReached(E, u) {
     note(S, 'UNIT_RECHECK', { unit: u, kind: 'generation', generation: rec.generation.g, used: S.unit_ceiling?.used ?? 0, limit: ceiling(S).limit });
     return false;
   }
-  const { limit, used } = ceiling(S), held = holds(S, u, 'recheck');
-  if (!held && used + heldOf(S) >= limit) {
-    pushJudgment(S, 'parent_ceiling', u, `unit ${u} needs a re-check, but this run already spent its ${limit} unit re-check(s) `
-      + `(config.unitRecheckCeiling, across all units): the owner decides (decomposition, contract churn or a flaky check)`);
-    return true;
-  }
+  const { limit } = ceiling(S), held = holds(S, u, 'recheck');
   const kind = rec.cleared ? 'cleared' : rec.evidence?.state === 'failed' ? 'rerun' : 'invalidation';
   const n = spendOne(S, { unit: u, kind, seq: S.seq, ...(held ? { reserved: true } : {}) }, held ? 'recheck' : null);
   delete rec.cleared;
@@ -248,11 +237,10 @@ function ceilingReached(E, u) {
  * of the SAME run-wide allowance the re-checks spend, recorded with its kind and trigger. With
  * `slot` it comes out of the unit's hold; otherwise it needs `reserve` (>= 1) unheld slots, and
  * `hold` slots are then held for the unit (an opened repair holds its re-check and confirmation).
- * Never raises a judgment: the gate decides. Returns whether it was spent.
+ * D11: telemetry only, it always records and never refuses. Returns true.
  */
-export function spendCeiling(S, u, kind, trigger, { reserve = 1, slot = null, hold = null } = {}) {
-  const { limit, used } = ceiling(S), held = slot && holds(S, u, slot);
-  if (!held && used + heldOf(S) + reserve > limit) return false;
+export function spendCeiling(S, u, kind, trigger, { slot = null, hold = null } = {}) {
+  const { limit } = ceiling(S), held = slot && holds(S, u, slot);
   const n = spendOne(S, { unit: u, kind, seq: S.seq, trigger, ...(held ? { reserved: true } : {}) }, held ? slot : null);
   if (hold) S.unit_ceiling.holds = [...holdsOf(S), { unit: u, review_execution: hold.review_execution, slots: [...hold.slots] }];
   note(S, 'UNIT_REVIEW_CYCLE', { unit: u, kind, trigger, used: n, limit, ...(held ? { reserved: true } : {}) });
@@ -346,12 +334,16 @@ export async function runUnitChecks(E, transient = []) {
     const watched = [...new Set(Object.values(S.nodes).flatMap(n => [...n.reads, ...n.writes]))].sort();
     const preBase = baseCommit(E.ctx.repoRoot, S);
     const pre = io.fingerprints(E.ctx.repoRoot, watched), results = [];
+    let unstarted = null;
     for (const name of U.checks) {
-      let r = await runCheck(E, u, name, U.resources);
-      if (!r.refusal && r.error && !r.error_code) { note(E.S, 'UNIT_CHECK_RETRY', { unit: u, check: name, cause: r.error }); r = await runCheck(E, u, name, U.resources); }
+      const r = await runCheck(E, u, name, U.resources);
       if (r.refusal) return progressed;
+      // D11: a runner that never started (an untyped spawn error) is not a check result: no evidence is recorded and the unit
+      // stays unchecked; the next engine command runs it again (each unit at most once per command, so no spin)
+      if (r.error && !r.error_code) { unstarted = { check: name, cause: r.error }; break; }
       results.push(r);
     }
+    if (unstarted) { note(E.S, 'UNIT_CHECK_RETRY', { unit: u, ...unstarted }); await E.commit(); continue; }
     const unbound = E.verifyBinding();
     if (unbound.length) {
       note(E.S, 'UNIT_CHECK_DROPPED', { unit: u, binding: unbound.map(j => j.code) });

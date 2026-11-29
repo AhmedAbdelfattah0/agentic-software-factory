@@ -68,7 +68,7 @@
  *   mark(ctx & { node, transition: 'failed->pending'|'pending->cancelled', reason }) -> STATUS
  *     Any other transition, a missing reason, or any extra key (gate, writes, othersOwned,
  *     billing, rounds, ...) -> { code: 'mark_refused' }, state untouched. 'failed->pending'
- *     increments `retries`; when retries is already 1 -> { code: 'retry_cap' }.
+ *     increments `retries` (D11: telemetry, never capped).
  *     Records event { run_id, event: 'MARK', event_id, node, transition, reason } in BOTH the
  *     engine event file (git-path ai-skills/ship-ticket/<ticket>.engine.jsonl; never the timing
  *     log <ticket>.jsonl, which run-log.mjs owns) and the plan's RUN-STATE block, after the state
@@ -288,7 +288,7 @@ test('AC1 mark allows only pending->cancelled and failed->pending, and nothing e
   await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
 });
 
-test('AC1 failed->pending counts as an attempt and is capped at one retry', { skip: N7_SKIP }, async (t) => {
+test('AC1 failed->pending counts as an attempt and is never capped (D11: retries is telemetry)', { skip: N7_SKIP }, async (t) => {
   // D10: no timer fails a worker any more; a provider error after writing is the never-auto-retried failure used here.
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
@@ -300,11 +300,14 @@ test('AC1 failed->pending counts as an attempt and is capped at one retry', { sk
   const marked = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'retry after fix' }));
   assert.equal(marked.nodes.a.state, 'pending');
   assert.equal(marked.nodes.a.retries, 1);
+  rmSync(join(fx.repo, 'src', 'a.txt'), { force: true }); // the second attempt writes again, so it fails as work again
   const second = await drive(fx.ctx({ hooks }));
   assertStarted();
   assert.equal(second.nodes.a.state, 'failed');
   assert.equal(fx.runs('a').length, 2);
-  await assert.rejects(async () => mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' })), { code: 'retry_cap' });
+  const again = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again, with a different brief' }));
+  assert.equal(again.nodes.a.state, 'pending', 'no retry_cap (D11)');
+  assert.equal(again.nodes.a.retries, 2);
 });
 
 // ------------------------------------------------------------------ AC2 lock
@@ -559,14 +562,14 @@ test('AC4 (D10) a worker running past its duration estimate is never killed, fai
   assert.equal(fx.runs('a').length, 1);
 });
 
-test('AC4 a provider error with proven quiescence and no writes retries once, then fails', { skip: POSIX_ONLY }, async (t) => {
+test('AC4 a provider error with proven quiescence and no writes is requeued (D11), one attempt per drive, never failed', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { exit: 1 } } });
   await init(fx.ctx());
   const r = await drive(fx.ctx());
-  assert.equal(r.nodes.a.state, 'failed');
+  assert.equal(r.nodes.a.state, 'pending');
   assert.equal(r.nodes.a.retries, 1);
-  assert.equal(r.nodes.a.attempts, 2);
-  assert.equal(fx.runs('a').length, 2, 'retry cap is 1 per node');
+  assert.equal(r.nodes.a.attempts, 1);
+  assert.equal(fx.runs('a').length, 1, 'no second attempt inside the same drive');
 });
 
 // ------------------------------------------------------------------ AC5 staleness

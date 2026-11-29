@@ -668,7 +668,7 @@ test('R1-2 (MAJOR-2) gate red killed during a setup step: re-entry refuses runne
   assert.equal(after.attempts.filter(a => a.setup === 0).length, 1);
 });
 
-test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothing later: an unrelated re-review pays the ceiling (parent_ceiling)', { skip: SKIP }, (t) => {
+test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothing later: an unrelated re-review is recorded against the allowance, not the generation (D11: never refused)', { skip: SKIP }, (t) => {
   const { fx, o } = run(t, { config: { ...SUCCESSION, unitReview: true, unitRecheckCeiling: 1, acceptanceIds: ['AC1'] }, testCommands: { unit: TAP, ok: PASS },
     nodes: [{ id: 'r', unit: 'u-r', checks: ['ok'], acceptance: ['AC1'], writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
       { id: 'impl', deps: ['r'], unit: 'u-impl', checks: ['ok'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }] });
@@ -686,8 +686,9 @@ test('R1-3 (MAJOR-3) a generation before the first unit review authorizes nothin
   writeFileSync(join(fx.repo, 'docs', 'in.txt'), 'changed read, unrelated to the generation\n');
   for (let i = 0; i < 3 && units()['u-impl'].state !== 'verified'; i++) fx.cli('drive');
   const r = review('u-impl', 'urx-2');
-  assert.equal(r.out?.code, 'parent_ceiling', r.stdout);
-  assert.ok(!stateOf(fx).events.some(e => e.type === 'UNIT_REVIEW_CYCLE' && e.trigger?.cause === 'generation' && e.trigger?.predecessor === 'urx-1'));
+  ok(r, 'D11: the allowance never refuses a re-review');
+  const cycles = stateOf(fx).events.filter(e => e.type === 'UNIT_REVIEW_CYCLE' && e.unit === 'u-impl' && e.kind === 'unit_rereview');
+  assert.ok(cycles.length && cycles.every(e => e.trigger?.cause !== 'generation'), JSON.stringify(cycles));
 });
 
 test('R1-4 (Codex 4) RED setup and tests run with a scrubbed environment: no GIT_* or module-resolution variable points at the candidate', { skip: SKIP }, (t) => {
