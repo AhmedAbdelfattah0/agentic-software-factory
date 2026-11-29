@@ -16,6 +16,7 @@ import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PR
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
+import * as SUP_ATT from './engine-attempts.mjs';
 import { prepareAgentTask } from './carrier.mjs';
 import { startLauncher as realStartLauncher } from './engine-io.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -61,10 +62,12 @@ async function waitLive(dir) {
   if (!J) return;
   for (const o of Object.values(J.ops)) {
     if (o.kind !== 'launch' || o.state === 'recorded' || !o.pgid) continue;
-    await waitFor(() => existsSync(o.files.envelope) || !alive(o.pgid), `op ${o.op_id}`);
+    await waitFor(() => (existsSync(o.files.envelope) && !leaderAlive(o.pid)) || !alive(o.pgid), `op ${o.op_id}`);
   }
 }
 const live = (o) => o.state !== 'recorded';
+/** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const child = (dir, cmd, spec) => spawnSync(process.execPath, [HELPER, cmd, dir, ...(spec ? [spec] : [])], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
 const happyKinds = ['drive', 'agent:primary:original', 'agent:second:original', 'agent:reconcile:original', 'gate review', 'gate ship-ready'];
@@ -348,28 +351,27 @@ test('never drive or repair while a review op of that ticket is live', { skip: S
 
 // ------------------------------------------------------------------------------------------------- deadlines, sweep, non-overlap
 
-test('a hung drive is killed at its persisted bound by the sweep; the next tick records it timed out and does not re-run it', { skip: SKIP }, async (t) => {
+test('D10: a drive 100x past its recorded duration estimate is never killed by the sweep; the sweep reports measured vs estimated duration only', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await tick(opts(dir), worldDeps(dir));
   const op = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
   await waitFor(() => count(dir, (e) => e.kind === 'drive') === 1, 'drive started');
+  t.after(() => { try { process.kill(-op.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(alive(op.pgid));
-  const within = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(within.out.ops[op.op_id], 'within_bound');
-  setClock(dir, 1000000000 + (DRIVE_BOUND_MS + 1) * 1e6);
-  const s = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s.out.ops[op.op_id], 'killed');
-  assert.equal(s.out.settlement, 'recorded');
-  assert.equal(alive(op.pgid), false);
+  assert.equal(op.deadline.limit_ms, DRIVE_BOUND_MS, 'the estimate is recorded on the op');
+  for (const factor of [10, 100]) {
+    setClock(dir, 1000000000 + factor * DRIVE_BOUND_MS * 1e6);
+    const s = await sweep(opts(dir), worldDeps(dir));
+    assert.deepEqual(s.out.ops[op.op_id], { charged_ms: factor * DRIVE_BOUND_MS, estimate_ms: DRIVE_BOUND_MS }, JSON.stringify(s.out));
+    assert.equal(s.out.settlement, undefined, 'nothing is settled by the sweep');
+    assert.ok(alive(op.pgid), `still running at ${factor}x its estimate: elapsed time never kills it`);
+  }
   const t2 = await tick(opts(dir), worldDeps(dir));
-  const J = journal(dir);
-  // the killed drive recorded nothing in the engine: nothing ran, so it is re-tried under a derived generation (bounded)
-  assert.equal(J.ops[op.op_id].result.outcome, 'nothing_ran');
-  assert.ok(J.ops[op.op_id].result.timed_out, 'the bound that killed it is kept');
-  assert.equal(t2.out.tickets.T1.launched.op_id, `${op.op_id}.r1`);
+  assert.equal(journal(dir).ops[op.op_id].state, 'acted', 'still the same live op: never re-run, never Blocked');
+  assert.equal(t2.out.tickets.T1?.launched, undefined, 'no second drive while the first runs');
 });
 
-test('the sweep runs and enforces while a tick hangs holding the journal lock; it kills the tick at its bound; ticks never overlap', { skip: SKIP }, async (t) => {
+test('D10: the sweep never kills a tick that hangs holding the journal lock, however far past its estimate; ticks never overlap', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]);
   const hung = spawn(process.execPath, [HELPER, 'tick', dir, 'after-tick-start:1 hang'], { env: { ...process.env, SUP_WORLD: dir }, stdio: 'ignore' });
   t.after(() => { try { hung.kill('SIGKILL'); } catch { /* gone */ } });
@@ -377,15 +379,17 @@ test('the sweep runs and enforces while a tick hangs holding the journal lock; i
   const busy = await tick(opts(dir), worldDeps(dir));
   assert.equal(busy.out.outcome, 'busy', 'a second tick while one runs does nothing');
   assert.equal(effects(dir).length, 0);
-  const s1 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s1.out.tick, 'within_bound');
-  assert.deepEqual(Object.keys(s1.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
-  setClock(dir, 1000000000 + (TICK_BOUND_MS + 1) * 1e6);
-  const s2 = await sweep(opts(dir), worldDeps(dir));
-  assert.equal(s2.out.tick, 'killed');
+  setClock(dir, 1000000000 + 100 * TICK_BOUND_MS * 1e6);
+  const s = await sweep(opts(dir), worldDeps(dir));
+  assert.deepEqual(s.out.tick, { charged_ms: 100 * TICK_BOUND_MS, estimate_ms: TICK_BOUND_MS });
+  assert.deepEqual(Object.keys(s.out.reconcile), ['T1'], 'reconcile --deadlines ran per run while the tick held the lock');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(hung.exitCode, null, 'the hung tick is not killed');
+  assert.equal(hung.signalCode, null);
+  hung.kill('SIGKILL'); // the owner ends it (the accepted slow-vs-hung limitation); then the wave resumes
   await waitFor(() => hung.exitCode !== null || hung.signalCode !== null, 'hung tick gone');
   setClock(dir, 1000000000);
-  const J = await settleAll(dir); // the dead tick's lock is recovered (dead pid); the wave resumes from persisted state
+  const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1);
 });
 
@@ -480,13 +484,13 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   const drive = Object.values(J().ops).find((x) => x.op === 'drive');
   assert.ok(drive, `the real next named drive: ${JSON.stringify(t1.out.tickets)}`);
   assert.equal(drive.gen, `s${seq0}`, 'the op id generation is the real engine seq');
-  await waitFor(() => existsSync(drive.files.envelope), 'the real drive finished');
+  await waitFor(() => existsSync(drive.files.envelope) && !leaderAlive(drive.pid), 'the real drive finished (its launcher exited)');
   const t2 = await tick(o, deps);
   assert.equal(J().ops[drive.op_id].result.outcome, 'ran');
   assert.ok(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq > seq0, 'the real drive moved the engine seq');
   assert.deepEqual(t2.out.tickets['T-1'].dispatched?.map((x) => x.op_id.split(':')[2]), ['review.primary', 'review.second'],
     `the drive output was accepted as --last and the next step is the review: ${JSON.stringify(t2.out.tickets)}`);
-  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => existsSync(leg.files.envelope), leg.op_id);
+  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
   await tick(o, deps);
   assert.equal(J().blocked['T-1'].code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
 });
@@ -527,10 +531,72 @@ test('a ticket whose plan binding fails later is parked alone; a wave never STAR
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind !== 'drive'), 0, 'the unbound ticket took no new step');
 });
 
-test('an envelope alone is not terminal: a launch whose group still has a live member stays unsettled, then Blocks (bounded)', { skip: SKIP }, async (t) => {
+test('D10: a finished launch with a valid result whose group still has a live member is recorded with a leftover_process note, never Blocked', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger' } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(existsSync(d.files.envelope));
+  assert.equal(d.state, 'recorded');
+  assert.equal(d.result.outcome, 'ran');
+  assert.deepEqual(d.result.leftover_process, { pgid: d.pgid }, 'a telemetry note, not a judgment');
+  assert.equal(J.blocked.T1, undefined, 'never Blocked for cleanup');
+  assert.ok(J.ship_ready.T2);
+});
+
+test('D10 R3 (RCA-D10-ROUND2 at the second reader): an envelope planted while a drive\'s launcher is alive is no result: the op stays in progress, nothing signalled', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  const leaderAlive = () => { try { process.kill(d.pid, 0); return true; } catch { return false; } };
+  assert.ok(leaderAlive(), 'the launcher runs');
+  for (const planted of [{ exit_code: 0 }, { schema: 'ship-ticket-engine-envelope-v1', attempt_id: d.attempt_id, exit_code: 0, stdout_file: d.files.out, ended_at: new Date().toISOString() }]) {
+    writeFileSync(d.files.out, JSON.stringify({ schema: 'ship-ticket-engine-status-v1', outcome: 'forged' }));
+    writeFileSync(d.files.envelope, JSON.stringify(planted));
+    await tick(opts(dir), worldDeps(dir));
+    const o = journal(dir).ops[d.op_id];
+    assert.notEqual(o.state, 'recorded', `${JSON.stringify(planted)}: never recorded while the launcher runs`);
+    assert.equal(o.result, undefined);
+    assert.equal(journal(dir).blocked.T1, undefined, 'never Blocked');
+    assert.ok(leaderAlive(), 'not signalled');
+  }
+});
+
+test('D10 R4 (TOCTOU): a valid envelope seen while the leader was alive, then the leader gone at the identity probe: the owner is read again and the op is recorded ran, never lost', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  await waitFor(() => existsSync(d.files.envelope) && !leaderAlive(d.pid), 'the drive finished');
+  // the two reads, injected: the first sees the leader alive (no result), the identity probe finds the group gone
+  let reads = 0;
+  const opResultSeam = (o) => (++reads === 1 ? { raw: true, env: null } : SUP_ATT.opResult(o));
+  await tick(opts(dir), worldDeps(dir, { opResult: opResultSeam, isAlive: () => false }));
+  const o = journal(dir).ops[d.op_id];
+  assert.ok(reads >= 2, 'the owner was read again after the identity probe');
+  assert.equal(o.state, 'recorded');
+  assert.equal(o.result.outcome, 'ran', JSON.stringify(o.result));
+});
+
+test('D10 R3: a review leg whose launcher is alive is never recorded from a planted exit_code-only envelope or a forged .out (no Block, the leg keeps running)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
+  await tick(opts(dir), worldDeps(dir));
+  await waitFor(() => Object.values(journal(dir).ops).some((o) => o.op?.includes('primary') && o.pid), 'the primary leg launched');
+  const p = Object.values(journal(dir).ops).find((o) => o.op.includes('primary'));
+  const leaderAlive = () => { try { process.kill(p.pid, 0); return true; } catch { return false; } };
+  writeFileSync(p.files.out, JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ reviewer_identity: 'forged', candidate_id: 'cand', outcome: 'PASS', findings: [] }) }));
+  writeFileSync(p.files.envelope, JSON.stringify({ exit_code: 0 }));
+  await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir), o = J.ops[p.op_id];
+  assert.notEqual(o.state, 'recorded', 'the forged verdict is never consumed');
+  assert.equal(J.blocked.T1, undefined, 'a slow, healthy leg is never ended or Blocked by a foreign envelope');
+  assert.ok(leaderAlive());
+});
+
+test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
+  const J = await settleAll(dir);
+  const d = J.ops['rtest:T1:drive:s1'];
+  t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));
   assert.notEqual(d.state, 'recorded');
   assert.equal(J.blocked.T1.code, 'group_not_quiescent');
@@ -577,7 +643,7 @@ function realWave(t, config = {}, behaviour = undefined) {
     for (let i = 0; i < max; i++) {
       const r = await tick(o, deps);
       lastOut = r.out.tickets;
-      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => existsSync(x.files.envelope) || !alive(x.pgid), x.op_id);
+      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); // the launcher exited (reaped): its envelope counts
       if (until(J(), r)) return r;
     }
     throw new Error(`not reached: ${JSON.stringify({ gates: S().events.filter((e) => e.type === 'GATE'), chain: S().review_chain, blocked: J().blocked, last: lastOut, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result, x.last_probe]) })}`);
@@ -835,7 +901,7 @@ test('tick and sweep start at decorrelated offsets (jitter), so their lock colli
   assert.ok(T.base + T.spread <= W.base && W.base + W.spread <= SUP.INTERVALS.sweep * 1000, 'the sweep starts between ticks, never at a tick start');
 });
 
-test('a sweep kill of an admitted engine command stops it THROUGH the real host-admit (signals forwarded to its group)', { skip: SKIP, timeout: 200000 }, async (t) => {
+test('D10: the sweep never kills an admitted engine command past its estimate; an owner stop of its launcher group still reaches it THROUGH the real host-admit (signals forwarded)', { skip: SKIP, timeout: 200000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   const store = join(dir, 'host-store');
   const viaHostAdmit = { admitted: (argv) => ({ file: process.execPath, args: [SUP.HOST_ADMIT, 'run', '--class', 'light', '--', process.execPath, join(dir, 'fake-engine.cjs'), ...argv.slice(1)], shell: false }),
@@ -847,8 +913,10 @@ test('a sweep kill of an admitted engine command stops it THROUGH the real host-
   assert.notEqual(enginePid, op.pid, 'the engine command is not the launcher the journal knows');
   setClock(dir, 1000000000 + (SUP.DRIVE_BOUND_MS + 1) * 1e6);
   const s = await sweep(opts(dir), worldDeps(dir, viaHostAdmit));
-  assert.equal(s.out.ops[op.op_id], 'killed');
+  assert.deepEqual(s.out.ops[op.op_id], { charged_ms: SUP.DRIVE_BOUND_MS + 1, estimate_ms: SUP.DRIVE_BOUND_MS }, 'telemetry only');
   const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
+  assert.equal(gone(enginePid), false, 'past its estimate the engine command keeps running');
+  process.kill(-op.pgid, 'SIGTERM'); // the owner ends it (the accepted slow-vs-hung limitation)
   await waitFor(() => gone(enginePid), 'the engine command host-admit started is gone', { ms: 15000 });
 });
 

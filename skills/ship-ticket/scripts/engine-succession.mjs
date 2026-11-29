@@ -37,12 +37,12 @@ import { reconcileRedRunners } from './gate.mjs';
 import { tmpdir, devNull } from 'node:os';
 import { join, posix } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { coded, note, overlap, isObj, successionOn, clampTimeout, judgment } from './engine-dag.mjs';
+import { coded, note, overlap, isObj, successionOn, estimateMs, judgment } from './engine-dag.mjs';
 import { underHardenedGit, hardenedGitEnv, pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { authGit } from './engine-base.mjs';
 import { invalidateRed, redChanges } from './engine-attempts.mjs';
 import { unitStates, hasUnits } from './engine-units.mjs';
-import { retire, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import * as io from './engine-io.mjs';
 
@@ -476,7 +476,7 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
 }
 
 async function setupStep(E, node, s, i, deps) {
-  const S = E.S, timeoutMs = clampTimeout(S.config.timeoutMs);
+  const S = E.S, timeoutMs = estimateMs(S.config.timeoutMs); // D10: the recorded estimate, never a limit
   const a = { attempt_id: 'att-' + randomUUID(), kind: 'gate-red', node: node.id, setup: i, status: 'intent', resources: [...node.resources], started_at: new Date().toISOString() };
   const held = node.resources.filter(r => S.locks[r] !== undefined);
   if (held.length) return { refusal: no('resource_locked', held.map(r => `${r} is held by ${S.locks[r]}`)) }; // never overwrite a holder
@@ -485,14 +485,14 @@ async function setupStep(E, node, s, i, deps) {
   await E.commit();
   let result;
   try {
-    const launch = await deps.spawnRunner({ attempt_id: a.attempt_id, command: { cmd: s.cmd, args: s.args ?? [] }, timeoutMs });
+    const launch = await deps.spawnRunner({ attempt_id: a.attempt_id, command: { cmd: s.cmd, args: s.args ?? [] } }); // D10: no time limit
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     armAttempt(S, a, timeoutMs, E.ctx.deadlineClock);
     await E.commit();
     launch.release();
     result = await launch.done;
   } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, quiescent: true }; }
-  if (result.quiescent !== true || !(await retire(S, a, E.alive, 'exited', { owned: true }))) {
+  if (!(await retireRunner(S, a, E.alive, result, () => E.verifyBinding()))) { // D10: a passing step is never stalled on cleanup
     a.status = 'unknown';
     const reason = `cannot prove RED setup group ${a.pgid ?? a.pid} (${node.id} step ${i}) has exited; no RED recorded`;
     if (!S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === node.id)) S.judgments.push(judgment('quiescence_unknown', node.id, reason));

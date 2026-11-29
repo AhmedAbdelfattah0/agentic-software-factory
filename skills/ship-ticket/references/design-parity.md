@@ -94,9 +94,8 @@ interaction feel, and rendering defects outside the harness's demonstrated scope
 
 If no suitable harness exists, declare `PARITY | MANUAL — no repository harness`.
 The complete manual comparison still runs. During UNDERSTAND, set and record a
-realistic primary-review ceiling from the number of owned screens, states,
-locales and directions rather than discovering the default is too short after
-dispatch.
+realistic primary-review duration estimate from the number of owned screens,
+states, locales and directions (telemetry only: it never stops the review).
 
 The primary reviewer returns, per screen:
 

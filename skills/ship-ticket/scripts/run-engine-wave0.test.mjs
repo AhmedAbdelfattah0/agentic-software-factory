@@ -161,19 +161,16 @@ test('markers: the malformed-block messages tell the owner to fix in a separate 
 
 // ------------------------------------------------------------------ N1 spent judgments
 
-test('N1 resume clears a spent proof-runner quiescence_unknown (group since proven gone), so ship-ready can pass', { skip: WIN_SKIP }, async (t) => {
+test('N1 (D10) a proof runner that completed with a valid result but whose group cannot be proven gone never dead-ends ship-ready: leftover_process note, no judgment', { skip: WIN_SKIP }, async (t) => {
+  // Before D10 this was a quiescence_unknown judgment that resume cleared once the group was gone; a completed valid runner
+  // now leaves at once (the spent-judgment clearing stays covered by the mark test below and run-engine-review3 B).
   const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const unknown = await gate(fx.ctx({ groupAlive: () => null, gate: 'ship-ready', input: {} }));
-  assert.equal(unknown.code, 'quiescence_unknown', J(unknown));
-  assert.deepEqual(fx.readState().judgments.map(j => [j.code, j.node]), [['quiescence_unknown', 'proof']]);
-  const res = fx.cli('resume');
-  ok(res);
-  assert.deepEqual(fx.readState().judgments, [], 'the spent judgment is cleared');
-  const ev = fx.readState().events.filter(e => e.type === 'RESUME').at(-1);
-  assert.deepEqual(ev.cleared_judgments, [{ code: 'quiescence_unknown', node: 'proof' }]);
-  ok(fx.gate('ship-ready', {}), 'no dead end: ship-ready runs the proof again');
+  const r = await gate(fx.ctx({ groupAlive: () => null, gate: 'ship-ready', input: {} }));
+  assert.equal(r.ok, true, J(r));
+  assert.deepEqual(fx.readState().judgments, []);
+  assert.ok(fx.readState().attempts.some(a => a.kind === 'proof' && a.status === 'exited' && a.leftover_process));
 });
 
 test('N1 mark failed->pending clears the node judgments and every spent quiescence_unknown, never a live one; the cap is unchanged', { skip: WIN_SKIP }, async (t) => {
@@ -257,7 +254,7 @@ test('N2 a spec edit before build: the engine re-run re-establishes RED; the jud
 // ------------------------------------------------------------------ pgid reuse guard
 
 test('pgid reuse: an unknown attempt whose recorded leader pid now belongs to another process is never signalled', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { commit: true });
+  const fx = fixture(t, { commit: true, behaviour: { a: { exit: 1 } } }); // D10: without a valid result it stays unknown
   ok(fx.cli('init', { dag: fx.dagFile }));
   await drive(fx.ctx({ groupAlive: () => null }));
   const old = fx.readState().attempts.find(a => a.node === 'a');

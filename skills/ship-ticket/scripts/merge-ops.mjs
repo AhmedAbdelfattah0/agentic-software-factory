@@ -111,6 +111,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed } from './publish-ops.mjs';
+import { opResult } from './engine-attempts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -802,7 +803,8 @@ export async function settleMerge(J, ctx, o) {
   if (o.state === 'ambiguous' && o.result_why === 'unconfirmed') return probeStep(J, ctx, o);
   const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
   if (id === 'verified') return o; // still running: no deadline (owner D10/D11), never killed or counted for elapsed time
-  const env = readJson(o.files.envelope);
+  // D10 (RCA-D10-ROUND2): a merge op's result counts only through the one owner (this attempt's envelope, its launcher done)
+  const { env } = (deps.opResult ?? opResult)(o);
   if (!env && id !== 'gone') { // neither an envelope nor proof the group is gone
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     if (await J.probe(o.op_id, `group identity ${id}, no envelope`)) await J.block(o.ticket, 'identity_unknown', `op ${o.op_id}: no envelope and the group is not proven gone`, { op_id: o.op_id });

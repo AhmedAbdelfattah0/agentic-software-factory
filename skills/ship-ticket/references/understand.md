@@ -74,7 +74,8 @@ decision.
    split or approved multi-repository shipping contract; the default one-branch,
    one-commit, one-PR workflow covers a single repository only.
 7. **Preflight REVIEW now.** Confirm an independent primary-reviewer route exists
-   with the deadline/cancellation capability required by [review.md](review.md).
+   ([review.md](review.md); no deadline or cancellation capability is needed:
+   execution duration is passive telemetry).
    Select and preflight, using [cross-model.md](cross-model.md), the PLAN
    counterpart for every implementation plan (Claude host uses Codex, Codex
    host uses Claude; Fable as the declared degraded carrier when Codex is unavailable). For every ticket,

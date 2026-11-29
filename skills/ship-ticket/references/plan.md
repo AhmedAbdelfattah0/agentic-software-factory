@@ -199,7 +199,7 @@ The YAML header above this body carries (plain text in this template; a debate_p
      review_profile_reasons: [<evidence-backed trigger>]
      risk_floor: <the `risk-floor.mjs check` record_line (planned paths), or `not declared` when the base has no `.ship-ticket/risk-paths.json` and the plan does not opt into test kinds>
      risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release; omitted when risk_floor is `not declared`>
-     review_timeouts: {primary: 12m, confirmation: 6m}
+     review_timeouts: {primary: 12m, confirmation: 6m}   (optional ESTIMATES, recorded as telemetry only: never a ceiling or a stop; owner D10)
      second_opinion_estimate: 10m   (optional ESTIMATE, recorded as telemetry only: no ceiling, no fallback; owner D10)
      owned_screens:                      one entry per screen:
        - impl: <path>

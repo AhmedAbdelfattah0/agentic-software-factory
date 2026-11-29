@@ -55,6 +55,8 @@ if (sub === 'drive' && beh && Array.isArray(beh.judgments_once)) { const f = pat
   fs.writeFileSync(f, '1'); const S0 = JSON.parse(fs.readFileSync(path.join(W, 'state', key + '.json'), 'utf8'));
   process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: beh.judgments_once, seq: S0.seq })); process.exit(2); } }
 if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
+// D10: a lingering descendant AND no valid result (the engine refused before doing anything): the strict path stays.
+if (beh === 'linger_lock') { require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref(); process.stderr.write('run-engine: lock_held'); process.exit(1); }
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));
 const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(S)); fs.renameSync(sf + '.tmp', sf); };

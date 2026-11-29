@@ -30,6 +30,8 @@ const X = 'a'.repeat(64);
 const IDENTITY = 'github.com/acme/widget';
 const URL = 'https://github.com/acme/widget.git';
 const live = (o) => o.state !== 'recorded';
+/** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 // The git shim: every push/ls-remote ATTEMPT is logged; `pub.kill_after` = { push: n, 'ls-remote': n } SIGKILLs the parent
@@ -188,8 +190,9 @@ async function waitLive(dir) {
   const J = journal(dir);
   if (!J) return;
   // a merge-ops child (PR-6b, e.g. the Owner Merge validate) is settled only once its group is gone (settleMerge has no
-  // quiescence wait), so wait for that too: otherwise one unchanged tick under load reads as "settled"
-  for (const o of Object.values(J.ops)) if (o.kind === 'launch' && live(o) && o.pgid) await waitFor(() => (o.spec_kind === 'publish' && existsSync(o.files.envelope)) || !alive(o.pgid), `op ${o.op_id}`);
+  // quiescence wait), so wait for that too: otherwise one unchanged tick under load reads as "settled". D10: a publish
+  // op's envelope counts only once its launcher exited and was reaped (workerResult).
+  for (const o of Object.values(J.ops)) if (o.kind === 'launch' && live(o) && o.pgid) await waitFor(() => (o.spec_kind === 'publish' && existsSync(o.files.envelope) && !leaderAlive(o.pid)) || !alive(o.pgid), `op ${o.op_id}`);
 }
 async function settleAll(dir, over = {}, max = 40) {
   let last = '';
@@ -401,7 +404,9 @@ function fakeLauncher(decide) {
       const s = JSON.parse(readFileSync(spec.args[spec.args.indexOf('--spec') + 1], 'utf8'));
       const r = decide(s);
       writeFileSync(files.outFile, r ? JSON.stringify({ schema: 'ship-ticket-publish-v1', mode: 'run', ...r }) + '\n' : '');
-      writeFileSync(files.envelopeFile, JSON.stringify({ exit_code: r ? 0 : null, signal: r ? null : 'SIGKILL' }));
+      // the real launcher's envelope shape (D10: the one owner, workerResult, accepts only this attempt's envelope)
+      writeFileSync(files.envelopeFile, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: files.attemptId, exit_code: r ? 0 : null,
+        signal: r ? null : 'SIGKILL', spawn_error: null, stdout_file: files.outFile, ended_at: new Date().toISOString() }));
       cb();
     } };
     return ee;

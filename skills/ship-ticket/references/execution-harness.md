@@ -316,7 +316,7 @@ node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> -
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'pending->cancelled' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text>   # accept hand edits to done nodes, only when the tree is the frozen candidate
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs archive --repo <R> --ticket <T> --run-id <ID>   # copy state, engine log, usage and a sha256 manifest to the git common dir; run BEFORE `git worktree remove`
-node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the persisted-deadline sweep (measurement UNQUALIFIED: it measures and signals nothing yet)
+node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the recovery sweep (boot-identity settlement; duration telemetry, never a kill)
 ```
 
 The engine runs the process (dispatch, retries, staleness, resume) and leaves
@@ -342,10 +342,32 @@ observes no plan); `reconcile --deadlines` from another worktree never observes 
 against the caller's tree. Recovery in a durable run (resume, a later gate, the sweep) signals only a positively verified
 group (leader alive with the recorded start time); otherwise the attempt stays `unknown` with its locks
 (`quiescence_unknown`), including a dead leader whose group still has members, which then needs ending by hand. Start
-times are read time-zone and locale independently. Each launched attempt of a durable run carries a persisted `deadline`
-(limit and clock origin, `scripts/lib/deadline.mjs`); the consumed-execution measurement is UNQUALIFIED (its G0 fixtures
-have not all passed), so `reconcile --deadlines` measures nothing and sends no signal, and the launcher's in-process timers
-remain the only enforcer. The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
+times are read time-zone and locale independently. Each launched attempt of a durable run carries a persisted `deadline` record
+(`scripts/lib/deadline.mjs`: the duration estimate `limit_ms` and the clock origin; the field keeps its S1 name).
+
+**Execution duration is passive telemetry** (owner decision D10, 2026-11-28). No worker, runner (RED, proof, unit
+check, early check, evidence), review leg, repair, carrier dispatch, T0 check or supervisor op or tick is stopped,
+failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
+kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
+`started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
+warns, asks for approval or interrupts on an overrun. `reconcile --deadlines` only records the duration and settles an
+attempt whose boot ended (proven gone by boot identity); its measurement is UNQUALIFIED (G0 not passed), so the CLI
+measures nothing. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
+handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
+bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
+it (accepted limitation; no inactivity ceiling or heartbeat exists). While it waits it keeps its locks and its host claim
+(a hung heavy command holds a heavy slot: other heavy work is `held_heavy`; a hung supervisor tick holds the journal
+lock); `status` lists `live_attempts` (pid, start time) and `leftover_processes` for diagnosis. Perfect cleanup is not a release requirement: an
+attempt that COMPLETED with a valid result (a worker: the launcher's own envelope for that attempt and a result record()
+would accept, ownership included; a RED runner: an accepted sealed frame; a proof, unit, early or evidence check: an
+accepted frame with exit 0; for every runner no binding drift) and whose group cannot be proven gone gets one
+best-effort retire, then a `leftover_process` note on the attempt, its locks released, and the result is recorded, but
+only when the group is attributable (the launching engine process settles it, or its identity is verified). A group of
+unknown identity (a dead leader with live members, a reused pid), a failed attempt or one without a valid result keeps
+`quiescence_unknown` and its locks. A worker's result is read from disk in exactly one place (`engine-attempts.mjs` `workerResult`): the
+launcher's own envelope for that attempt (schema, attempt id, stdout bound to the attempt's output file, not older than the
+attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
+anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -438,8 +460,8 @@ unit re-review that spend no `unitRecheckCeiling` slot and count no invalidation
 are refused, never dropped.
 
 - `config`: `provider`, `modelMap`, `permissionMode`, `billing`, `width`,
-  `memoryBudgetMb`, `timeoutMs` (clamped to 1 s..1 h for both validation and the
-  timer), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
+  `memoryBudgetMb`, `timeoutMs` (optional duration estimate, recorded normalized to
+  1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
   `.specs/plans/<TICKET>.md` and `session-log.md`, or absent; anything else is
   `dag_invalid` at `init`), `testCommands` (`{<name>: {cmd, args, format?}}`; an entry
   with `format` `tap|vitest-json|jest-json` is a RED runner, and `gate ship-ready`
@@ -713,8 +735,8 @@ flag; workers, RED, proof and unit-check runners carry it on their attempt envel
 `status`/`eval` list them as `truncated_outputs` (`{attempt_id, kind, node, stdout_bytes}`). The state commit refuses (`unquiesced_exit`) to persist a terminal attempt that did not pass through it;
 a state file written before that rule is refused at load (`legacy_state`: confirm nothing of
 the run still runs, delete the state file, re-run `init`). Retries cover only spawn failures and provider errors with proven
-quiescence and no relevant writes, at most 1 per node, logged. A timeout or
-tree-kill alone never retries.
+quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
+attempt is ever ended by elapsed time).
 
 **Ownership.** Worker snapshots include the ticket plan file; its only allowed change
 is a verified RUN-STATE append (`run-state.mjs` `runStateAppendOnly`), so a worker that
@@ -896,7 +918,7 @@ a run with no failed node is not a dead end. The retry cap is unchanged.
 
 **Judgment points** (`status.judgments[].code`) stop the engine and go back to
 the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
-`crash_with_writes`, `quiescence_unknown` (always on Windows, where descendants
+`crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
 `repair_outside_findings`, `repair_unauthorized`, `round_limit`,
@@ -931,13 +953,15 @@ provider facts, not token budgets.
   is not dispatched until RED is accepted, repairs included. The engine runs the
   DAG-bound runner itself: `gate red` input is `{node, command?, specs?}`, where
   `command` only names a formatted `config.testCommands` entry; the command, its
-  format, the timeout and the node's `resources` never come from the input. It runs
-  with a bounded timeout, its own process group and the resource locks
+  format, the duration estimate and the node's `resources` never come from the input. It runs
+  with no time limit (D10), its own process group and the resource locks
   under the same durable attempt protocol as workers, so a surviving runner
   holding a lock is reconciled, not re-run. A runner (RED or proof) is `exited` only
-  after its whole group is proven gone; a group that survives the kill, or whose
-  quiescence is unknown, leaves the attempt `unknown` with its locks held and returns
-  `quiescence_unknown` (judgment point) with no evidence or proof recorded. When a runner
+  after its whole group is proven gone, or (D10) after one best-effort retire when it
+  completed with an accepted result frame: a `leftover_process` note, its locks released;
+  a runner without a valid result whose group survives, or whose quiescence is unknown,
+  leaves the attempt `unknown` with its locks held and returns `quiescence_unknown`
+  (judgment point) with no evidence or proof recorded. When a runner
   changes the approval binding (plan narrative or DAG bytes), its result is dropped
   (`RED_DROPPED`) and the binding code is returned as a judgment point; the binding is
   re-verified before RED evidence or local proof is committed, so drifted evidence never
@@ -1074,9 +1098,11 @@ is no prune.
   provided. Declare `port:`/`db:` locks within a run and use distinct ports per run.
 - Gemini/Antigravity adapters are template-only (above).
 - **N7, Windows (not a supported engine target).** Process-group quiescence cannot be proven on
-  Windows, so every engine attempt ends in `quiescence_unknown` and its node `failed`: no node
-  reaches `done` and no Windows run completes through the engine. `mark failed->pending` cannot
-  change that. The Windows CI job runs the harness tests that do not need a node to reach
+  Windows (no pgid). Since D10, an attempt settled by the engine process that launched it and
+  COMPLETED with a valid result ends `done` with a `leftover_process` note (its tree is not
+  observable); every other attempt (no valid result, or settled by recovery: resume, a later
+  gate, the sweep) ends in `quiescence_unknown` and its node `failed`, which `mark failed->pending`
+  cannot change. The Windows CI job runs the harness tests that do not need a node to reach
   `done`; the ones that do are skipped with an N7 reason. The carrier's own dispatch and shim
   resolution are exercised there.
 - Worker worktree isolation and join are deferred: ownership checks plus content

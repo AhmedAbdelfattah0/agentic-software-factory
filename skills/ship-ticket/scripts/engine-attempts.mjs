@@ -5,17 +5,16 @@
  * barrier, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { schedule, admit } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, LIVE, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, clampTimeout } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -23,6 +22,8 @@ import { recordRepaired, candidateReader, canonPath } from './engine-succession.
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
+/** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
+const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const itemOf = (S, a) => (a.kind === 'repair' ? S.repairs.find(r => r.id === a.node) : S.nodes[a.node]);
 const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.code === code && j.node === node)) S.judgments.push(judgment(code, node, reason)); };
@@ -223,41 +224,105 @@ const unquiet = (S, a, item) => {
   pushJudgment(S, 'quiescence_unknown', a.node, `cannot prove process group ${a.pgid ?? a.pid} has exited; nothing recorded`);
 };
 
+/** Upper bound on a launcher envelope (a few hundred bytes in practice): a larger or non-regular file is not one. */
+const ENVELOPE_CAP = 64 * 1024;
+/**
+ * Filesystem timestamp granularity tolerated by the freshness check (FAT 2 s, HFS+ 1 s; APFS and ext4 are finer). Safe:
+ * the attempt id binding already excludes another attempt's envelope; freshness only adds a replay bound. A wall-clock step
+ * backwards larger than this still fails closed (NO RESULT, the strict path): a known limit.
+ */
+const MTIME_SLACK_MS = 2000;
+
+/**
+ * D10 (RCA-D10-ROUND2): THE one way `settle` obtains a worker's result from disk. Returns `{ raw, env }`: `raw` whether any
+ * file sits at the attempt's envelope path, `env` the validated result or null (NO RESULT). Valid means: a regular file of at
+ * most ENVELOPE_CAP bytes (lstat: never a symlink) holding the launcher's envelope for THIS attempt (`schema`, `attempt_id`
+ * equal to the attempt's, `stdout_file` bound to the attempt's `out_file`), not older than the attempt's launch record
+ * (`ended_at` and the file's mtime at or after `started_at`), AND the launcher itself is done: this engine process awaited
+ * its exit (`owned`), the boot ended, or its leader pid is gone or proven reused (another start time). While the launcher
+ * leader is alive, an on-disk envelope is not a completion signal.
+ */
+export function workerResult(a, { owned = false, bootEnded = false } = {}) {
+  let st;
+  try { st = lstatSync(a.envelope_file); } catch { return { raw: false, env: null }; }
+  const none = { raw: true, env: null };
+  if (!st.isFile() || st.size > ENVELOPE_CAP) return none;
+  let env;
+  try { env = JSON.parse(readFileSync(a.envelope_file, 'utf8')); } catch { return none; }
+  if (!env || typeof env !== 'object' || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return none;
+  const since = Date.parse(a.started_at ?? ''), ended = Date.parse(env.ended_at ?? '');
+  if (!Number.isFinite(since) || !Number.isFinite(ended) || ended + MTIME_SLACK_MS < since || st.mtimeMs + MTIME_SLACK_MS < since) return none;
+  if (!owned && !bootEnded && a.pid) {
+    const now = processInfo(a.pid);
+    if (now.alive && !differentStart(now, a.leader_start ?? null)) return none; // the launcher is still running
+  }
+  return { raw: true, env };
+}
+
+/**
+ * D10 (RCA-D10-ROUND2, round 3): the supervisor's and the publish ops' launch op `o` (supervisor-journal.mjs) read through
+ * the SAME owner: its attempt id, its envelope and `.out` paths, its launcher pid and start time, and its receipt (written
+ * just before the spawn) as the start of the attempt. No receipt: no result. An op's attempt id (`<op>.a<n>`) does not
+ * change across its re-acts, so it does not exclude a previous run of the same op: what does is act() deleting the
+ * envelope, `.out` and receipt before it writes the new receipt, and an op being re-acted only after its earlier leader
+ * is proven gone. (A same-user process restoring an old envelope after that cleanup could be accepted within the 2 s
+ * timestamp tolerance: a documented limit.)
+ */
+export function opResult(o) {
+  let started = null;
+  try { started = new Date(statSync(o.files.receipt).mtimeMs).toISOString(); } catch { /* no receipt: NO RESULT below */ }
+  return workerResult({ attempt_id: o.attempt_id, envelope_file: o.files.envelope, out_file: o.files.out, started_at: started,
+    pid: o.pid, leader_start: o.leader_start ?? null });
+}
+
+/**
+ * D10: whether the VALIDATED worker result `env` (workerResult) is a successful completion: record()'s success predicate
+ * (exit 0, no spawn error, a provider result) AND its ownership check (a snapshot is available and every change is inside
+ * its write set or a verified RUN-STATE append). Read-only (no event).
+ */
+export function completedValid(E, a, env) {
+  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  const now = io.snapshot(E.ctx.repoRoot);
+  if (!now || !a.pre_snapshot) return false;
+  const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
+  return changed.every(p => under(p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+}
+
 /**
  * Settle an attempt with no in-process owner, or one whose launcher just exited. Envelope present
  * or group gone: retire() kills and awaits any surviving group member first (whole-group
  * quiescence); only then is it recorded. A live group without an envelope -> 'live' (never a
- * duplicate writer); unknown quiescence -> judgment, locks kept; quiescent with no relevant writes
- * (or never released) -> re-queued.
+ * duplicate writer, however long it runs: elapsed time never settles an attempt, D10); unknown
+ * quiescence -> judgment, locks kept, EXCEPT a completed valid result (D10: retireOrLeave records
+ * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
+ * writes (or never released) -> re-queued.
  */
-export async function settle(E, a, { timedOut = false, wait = 0, owned = false, deadlineWins = false, bootEnded = false } = {}) {
+export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
   const { S } = E;
   const item = itemOf(S, a);
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
-  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the deadline sweep).
+  // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the sweep).
   const how = { owned, bootEnded };
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
-  let env = io.readJson(a.envelope_file);
-  if (!env && a.status === 'intent') { // never released: no pid was recorded
+  // D10 (RCA-D10-ROUND2): every consumer below takes the worker's result ONLY from workerResult().
+  let { raw, env } = workerResult(a, how);
+  if (!raw && a.status === 'intent') { // never released: no pid was recorded
     if (await retire(S, a, E.alive, 'abandoned', how)) item.state = 'pending'; else unquiet(S, a, item);
     return;
   }
   if (!env) {
     let alive = E.alive(a.pgid);
-    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = io.readJson(a.envelope_file); }
-    env ??= io.readJson(a.envelope_file);
-    if (!env && alive === true && !timedOut) return 'live';
+    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
+    if (!env) ({ raw, env } = workerResult(a, how));
+    if (!env && alive === true) return 'live'; // a live group, or a launcher still running beside an on-disk envelope: never signalled
+    if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
-  if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
-  // S1 (Codex 4): a deadline the sweep proved expired while the group was alive wins over an envelope written after it:
-  // the envelope is kept as evidence (late_envelope), never recorded as the attempt's result.
-  if (env && deadlineWins) { a.late_envelope = { file: a.envelope_file, exit_code: env.exit_code ?? null }; env = null; }
+  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
-  // Released and ran, but left no envelope (timeout, crash): its usage is recorded as unknown, never zero
+  // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
   // (passive telemetry: it gates nothing).
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
     source: 'engine', source_execution_id: a.attempt_id });
-  if (timedOut) { a.status = 'timed_out'; item.state = 'failed'; item.reason = 'timeout (never retried automatically)'; return; }
   const changed = changes(E, a);
   if (changed === null) {
     a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
@@ -290,7 +355,8 @@ async function settleRunner(E, a) {
 export function clearSpent(S) {
   const spent = (j) => {
     const mine = S.attempts.filter(a => a.node === j.node);
-    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && a.quiesced === true);
+    // D10: an attempt that left with a leftover_process note (completed, valid) is not a live hazard either
+    return j.code === 'quiescence_unknown' && mine.length > 0 && mine.every(a => !LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined));
   };
   const cleared = S.judgments.filter(spent).map(j => ({ code: j.code, node: j.node }));
   S.judgments = S.judgments.filter(j => !spent(j));
@@ -321,12 +387,12 @@ export async function reconcile(E, wait) {
 async function runAttempt(E, job) {
   const { ctx, S, P } = E;
   const { item } = job, cfg = S.config, platform = ctx.platform ?? process.platform;
-  const timeoutMs = clampTimeout(cfg.timeoutMs);
+  const estimate = estimateMs(cfg.timeoutMs); // D10: the recorded duration estimate, never a limit
   item.state = 'running';
   let plan;
   try {
     plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-      ownership: { writes: job.writes, othersOwned: job.othersOwned }, timeoutMs, billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+      ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
       promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
       complexity: job.complexity ?? item.complexity ?? 'medium', modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
   } catch (e) { item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; }
@@ -361,20 +427,14 @@ async function runAttempt(E, job) {
     await io.boundary(ctx.hooks, 'after-spawn', { attempt_id: id });
     if (!child.pid) { await exited; await settleSpawnFailure(E, a, item); return true; }
     a.pid = child.pid; a.pgid = platform === 'win32' ? null : child.pid; a.leader_start = leaderStart(a.pgid); a.status = 'launched';
-    armAttempt(S, a, timeoutMs, ctx.deadlineClock); // S1: persisted with the pid, before the release byte
+    armAttempt(S, a, estimate, ctx.deadlineClock); // S1: persisted with the pid, before the release byte (D10: telemetry record)
     await E.commit();
     await io.boundary(ctx.hooks, 'after-pid', { attempt_id: id, pid: a.pid, pgid: a.pgid });
     await new Promise(r => child.stdin.end(io.RELEASE, r));
     await io.boundary(ctx.hooks, 'after-release', { attempt_id: id });
-    let timedOut = false, killing = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killing = platform === 'win32' ? spawnSync('taskkill', ['/pid', String(a.pid), '/T', '/F'], { stdio: 'ignore', timeout: 30000 }) : io.killGroup(a.pgid, E.alive);
-    }, timeoutMs);
+    // D10: no timer. The attempt runs until it ends by itself, however far past its estimate; elapsed time never kills it.
     await exited;
-    clearTimeout(timer);
-    await killing;
-    await settle(E, a, { timedOut, wait: 2000, owned: true });
+    await settle(E, a, { wait: 2000, owned: true });
     await E.commit();
     return true;
   } finally { E.live.delete(id); }

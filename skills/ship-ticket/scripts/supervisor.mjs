@@ -11,13 +11,13 @@
  *
  * CLI (exit 0 done, 2 refused, 1 usage):
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
- *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   deadline enforcement, never under the journal lock
+ *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
  *   supervisor.mjs install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]
  *     prints the two LaunchAgent plists (tick, sweep) and their paths; only `--write true` writes (or removes) them, and only
  *     under ~/Library/LaunchAgents. It never runs launchctl: bootstrapping is an owner action (H3).
  *
  * TICK (one-shot; launchd StartInterval, no KeepAlive): take the journal lock (busy -> exit, no overlap), record its own
- * identity and bound, bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
+ * identity and duration record (D10: telemetry, never a bound), bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
  * dependents hold and independent tickets continue): readRun + nextStep and at most one effect:
@@ -47,12 +47,12 @@
  * byte -> acted. So an op at intent without a pid was never released (re-acted under the same id); with a pid it is
  * ambiguous (never replayed; the envelope or the group identity settles it, else bounded re-probe -> Blocked).
  *
- * SWEEP (a separate launchd job, so a hung tick cannot stop enforcement): `run-engine reconcile --deadlines true` per
- * durable run (bounded subprocess), then the journal's own ops and the running tick: lock-free read, persisted deadline
- * observed with the clock resolveSweepClock allows, only an identity-VERIFIED expired group is signalled (killGroup), and
- * the timeout is recorded only if the journal lock is free (else the next tick settles it from the group identity).
- * UNQUALIFIED: lib/deadline MEASUREMENT_QUALIFIED is false (G0 not passed), so in production resolveSweepClock gives no
- * clock and the sweep measures and signals nothing (reported `unmeasured`); tests inject a testClock().
+ * SWEEP (a separate launchd job): `run-engine reconcile --deadlines true` per durable run (a bounded bookkeeping subprocess:
+ * the engine's recovery pass), then a lock-free read of the journal's own ops and the running tick, whose persisted duration
+ * record is observed with the clock resolveSweepClock allows (D10, owner 2026-11-28: execution duration is passive
+ * telemetry; the sweep never signals or ends an op or a tick because of elapsed time, however far past its estimate; a slow
+ * op and a hung one cannot be told apart and both keep running: accepted limitation). In production resolveSweepClock gives
+ * no clock (MEASUREMENT_QUALIFIED false) and the sweep reports each op `unmeasured`; tests inject a testClock().
  *
  * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
  * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
@@ -86,7 +86,7 @@ import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgen
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
-import { groupIdentity, killGroup, leaderStart, processInfo, sameStart } from './engine-quiesce.mjs';
+import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
@@ -94,6 +94,7 @@ import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
+import { opResult } from './engine-attempts.mjs';
 // ---- PR-6b merge (begin) ----
 import { mergeStep, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 // ---- PR-6b merge (end) ----
@@ -102,9 +103,11 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
 export const RUN_ENGINE = join(HERE, 'run-engine.mjs');
 export const HOST_ADMIT = join(HERE, 'host-admit.mjs');
-/** The tick's own bound (also its in-process watchdog); the sweep kills a tick past it (identity-verified). */
+/**
+ * D10: recorded duration ESTIMATES (persisted in each op's and the tick's `deadline` record, field names unchanged), never a
+ * limit: no timer, sweep or settle ends anything when one is exceeded.
+ */
 export const TICK_BOUND_MS = 15 * 60 * 1000;
-/** F3: a persisted bound on each supervisor-launched `drive` (supplementary liveness watchdog, not the attempt deadlines). */
 export const DRIVE_BOUND_MS = 4 * 60 * 60 * 1000;
 export const GATE_BOUND_MS = 2 * 60 * 60 * 1000;
 export const AGENT_BOUND_MS = 45 * 60 * 1000;
@@ -129,6 +132,8 @@ export const START_JITTER_MS = Object.freeze({ tick: Object.freeze({ base: 0, sp
 /** How long a settle waits for a launcher's group to vanish after its envelope before counting a probe. */
 const QUIESCE_WAIT_MS = 3000;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+/** D10: outcomes of a finished op that carry a valid result (an agent that exited 0, an engine command that recorded its own). */
+const VALID_OUTCOMES = new Set(['ran', 'collected', 'refused']);
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 /** Two unsuccessful review rounds on a candidate line end the review/repair loop (§7.1 rule 2). */
 export const MAX_FAILED_ROUNDS = 2;
@@ -202,6 +207,7 @@ const defaultDeps = () => ({
   verifySubscription,
   startLauncher,
   isAlive: (pgid) => groupAlive(pgid),
+  opResult, // D10: the one owner of a launch op's result (engine-attempts.mjs); a seam only for the TOCTOU test
   armClock: undefined, // the real clock (arming only); tests pass a testClock()
   sweepClock: undefined, // resolveSweepClock: no clock while MEASUREMENT_QUALIFIED is false
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
@@ -219,7 +225,11 @@ const defaultDeps = () => ({
 /** Injected deps over the defaults; an injected `undefined` keeps the default. */
 const withDefaults = (d) => { const out = defaultDeps(); for (const [k, v] of Object.entries(d ?? {})) if (v !== undefined) out[k] = v; return out; };
 
-/** The sweep's bounded `reconcile --deadlines` only (never under the journal lock; every other engine command is a launch op). */
+/**
+ * The sweep's bounded `reconcile --deadlines` only (never under the journal lock; every other engine command is a launch op).
+ * Its timeout is an infrastructure bound on the sweep's own bookkeeping command (it runs and waits on no development work;
+ * a killed reconcile loses nothing and the next sweep repeats it), not an execution ceiling (D10).
+ */
 function runEngine(argv, timeout) {
   const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
   let json = null;
@@ -358,7 +368,7 @@ async function act(J, ctx, o) {
 
 /** The routed, read-only agent task of a review leg or an RCA: prepareAgentTask (tier -> modelMap), billing env, subscription check. */
 function agentLaunch(ctx, o) {
-  const plan = agentPlan(ctx, { route: o.route, requested: o.requested, nodeId: o.node_id, workdir: o.cwd, timeoutMs: Math.min(o.bound_ms ?? 3600000, 3600000), promptFile: o.files.prompt });
+  const plan = agentPlan(ctx, { route: o.route, requested: o.requested, nodeId: o.node_id, workdir: o.cwd, promptFile: o.files.prompt }); // D10: no time limit
   const env = childEnv(plan.provider, plan.billing, ctx.deps.env);
   if (plan.billing === 'subscription' && ctx.deps.verifySubscription(plan.provider, env) === false)
     throw coded('subscription_unverified', `subscription authentication not verified for ${plan.provider}`);
@@ -452,7 +462,13 @@ async function settle(J, ctx, o) {
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
-  const env = readJsonFile(o.files.envelope);
+  // D10 (RCA-D10-ROUND2): the op's result comes ONLY from the one owner: this attempt's launcher envelope, once the launcher
+  // is done; a planted or foreign envelope, or one beside a running launcher, is no result (the op stays in progress).
+  let { env } = deps.opResult(o);
+  // D10 (round 4, TOCTOU): a valid envelope seen while the leader was alive is no result; when the identity probe then
+  // finds the leader gone, read the one owner AGAIN (as the engine's own settle does) before classifying a lost op.
+  const id = env ? null : groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
+  if (id === 'gone') ({ env } = deps.opResult(o));
   const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
   const bounded = async (code, note) => {
     if (spent) return o;
@@ -463,11 +479,16 @@ async function settle(J, ctx, o) {
     // recorded only once whole-group quiescence is proven: a descendant still in the group keeps it unsettled (bounded)
     // the launcher exits right after its envelope: give the group a short bounded moment before counting a probe
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
-    if (o.pgid && deps.isAlive(o.pgid) !== false) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
-    return J.move(o.op_id, 'recorded', { result: classify(ctx, o, env) });
+    const result = classify(ctx, o, env);
+    if (o.pgid && deps.isAlive(o.pgid) !== false) {
+      // D10: a completed op with a valid result is never stalled on cleanup: recorded with a leftover_process note
+      // (telemetry, not a Block or a warning); nothing is signalled. Without a valid result the bounded probes stay.
+      if (!VALID_OUTCOMES.has(result.outcome)) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
+      return J.move(o.op_id, 'recorded', { result: { ...result, leftover_process: { pgid: o.pgid } } });
+    }
+    return J.move(o.op_id, 'recorded', { result });
   }
-  const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-  if (id === 'verified') return o; // still running; the sweep enforces its bound if it has one (a second-opinion leg has none: D10)
+  if (id === 'verified') return o; // still running, however long (D10: elapsed time never ends it)
   if (o.state === 'acted' && id === 'gone') {
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -556,7 +577,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
   let primaryPlan = null;
   for (const [name, route, requested] of checks) {
     let plan;
-    try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, timeoutMs: 1000, promptFile: fileURLToPath(import.meta.url) }); }
+    try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
     catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
     if (name === 'primary') primaryPlan = plan;
     else if (requested && plan.provider === primaryPlan.provider && plan.model === primaryPlan.model)
@@ -837,7 +858,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
 
 // ---------------------------------------------------------------------------------------------------- sweep
 
-/** One sweep: engine reconcile per run, then the journal's own deadlines (lock-free read; signals only verified groups). */
+/** One sweep: engine reconcile per run, then the journal's own duration records (lock-free read; D10: telemetry, never a signal). */
 export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps, { routes: false });
@@ -851,34 +872,15 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
     out.reconcile[t.key] = r.timed_out ? 'timed_out' : r.status;
   }
   const clock = resolveSweepClock(deps.sweepClock);
-  if (!clock) out.measurement = 'unqualified: MEASUREMENT_QUALIFIED is false (G0), nothing measured or signalled';
-  const killed = [];
+  if (!clock) out.measurement = 'unqualified: MEASUREMENT_QUALIFIED is false (G0), nothing measured';
+  // D10: duration telemetry only. Each live op (and the running tick) is reported with its measured duration against its
+  // recorded estimate; nothing is signalled, killed or settled because of elapsed time.
+  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null }; };
   for (const o of Object.values(doc.ops)) {
     if (!live(o) || !o.pgid || !o.deadline) continue;
-    if (!clock) { out.ops[o.op_id] = 'unmeasured'; continue; }
-    const seen = observe(structuredClone(o.deadline), clock);
-    if (seen.boot_ended || !seen.expired) { out.ops[o.op_id] = seen.boot_ended ? 'boot_ended' : 'within_bound'; continue; }
-    const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
-    if (id !== 'verified') { out.ops[o.op_id] = `expired_${id}`; continue; }
-    const after = await killGroup(o.pgid, deps.isAlive);
-    out.ops[o.op_id] = after === false ? 'killed' : 'kill_unproven';
-    if (after === false) killed.push({ id: o.op_id, charged_ms: seen.charged_ms });
+    out.ops[o.op_id] = clock ? seenOf(o.deadline) : 'unmeasured';
   }
-  if (doc.tick && clock) {
-    const seen = observe(structuredClone(doc.tick.deadline), clock);
-    const now = processInfo(doc.tick.pid);
-    if (seen.expired && now.alive && doc.tick.start_identity && sameStart(now, doc.tick.start_identity)) {
-      try { process.kill(doc.tick.pid, 'SIGKILL'); out.tick = 'killed'; } catch { out.tick = 'kill_failed'; }
-    } else out.tick = seen.expired ? 'expired_unverified' : 'within_bound';
-  }
-  if (killed.length) {
-    try {
-      await withJournal(paths, w.manifest.wave_id, async (J) => {
-        for (const k of killed) if (J.op(k.id) && live(J.op(k.id))) await J.update(k.id, { timed_out: { charged_ms: k.charged_ms } });
-      });
-      out.settlement = 'recorded';
-    } catch (e) { out.settlement = e.code === 'journal_busy' ? 'deferred_to_tick' : `failed: ${e.message}`; }
-  }
+  if (doc.tick?.deadline) out.tick = clock ? seenOf(doc.tick.deadline) : 'unmeasured';
   return { code: 0, out };
 }
 
@@ -970,11 +972,7 @@ export async function main(argv, deps = {}) {
     const J = START_JITTER_MS[cmd];
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
-  if (cmd === 'tick') {
-    const watchdog = setTimeout(() => process.exit(70), TICK_BOUND_MS); // the tick's own in-process bound
-    watchdog.unref();
-    try { return await tick({ manifestPath, stateDir }, deps); } finally { clearTimeout(watchdog); }
-  }
+  if (cmd === 'tick') return tick({ manifestPath, stateDir }, deps); // D10: no in-process time bound
   if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);
 }

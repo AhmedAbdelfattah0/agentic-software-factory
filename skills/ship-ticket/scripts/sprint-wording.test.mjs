@@ -93,7 +93,7 @@ test('drift, CI, budget and second-reviewer details', () => {
   has(sprint, 'routine rebasing and base synchronization are Factory-owned: rebase, re-run the affected gates and continue.');
   has(sprint, 'Only a material scope, security or contract conflict, or an overlap with work outside the batch (see brief.md), parks the ticket. Run the base-drift check after each merge.');
   has(sprint, 'the local gates exit 0; every CI gate is green, or a qualified equivalent counts only after its qualification tests have passed');
-  has(sprint, 'Check the remaining budget in all three cap units (tickets, hours, second-reviewer runs) before starting more work; a cap decides only whether more work starts, never whether the second reviewer is available.');
+  has(sprint, 'Check the remaining budget in both cap units (tickets, second-reviewer runs) before starting more work; a cap decides only whether more work starts, never whether the second reviewer is available.');
   has(sprint, 'recorded as pass, fail or not run (not run before the preflight), the route (Codex or the Fable exception) and an integer expected-run count.');
   has(sprint, 'Permissions are the commands the phases run (git, gh, the package runner, tests and DB scripts, tracker comment or transition writes if used), recorded as yes or no plus that list.');
   has(sprint, 'every GUESS (numbered Qg1, Qg2 and so on, so each answer is recorded in the header)');
@@ -130,7 +130,8 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
   has(sprint, '`excluded` means not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`.');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
   has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), merge mode and scope, ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
-  has(sprint, 'Three units, counted separately: tickets, wall-clock hours, second-reviewer runs (the Fable exception budget is counted in runs)');
+  has(sprint, 'Two units, counted separately: tickets and second-reviewer runs (the Fable exception budget is counted in runs). Wall-clock duration is not a cap unit (owner decision D10)');
+  assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
     has(sprint, 'A `merged` or `ship_ready` entry records the PR number, the merge commit and the date it was verified.');
 });
 

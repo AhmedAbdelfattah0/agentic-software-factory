@@ -64,6 +64,7 @@ import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { opId, MAX_PROBES } from './supervisor-journal.mjs';
+import { opResult } from './engine-attempts.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -406,7 +407,7 @@ export async function settlePublish(J, ctx, o, sup) {
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     return probeOnce(J, o, note, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`);
   };
-  const env = readJson(o.files.envelope);
+  const { env } = (deps.opResult ?? opResult)(o); // D10 (RCA-D10-ROUND2): the one owner of a launch op's result
   if (env) {
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
     if (o.pgid && deps.isAlive(o.pgid) !== false) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
@@ -414,6 +415,8 @@ export async function settlePublish(J, ctx, o, sup) {
     const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
     if (id === 'verified') return o; // still running; the sweep enforces its bound
     if (id !== 'gone') return bounded('identity_unknown', `group identity ${id}: neither verified running nor proven gone`);
+    // D10 (round 4): a group proven gone continues to the op's own record (`.out`) below, the same as the envelope path;
+    // nothing is classified from the envelope here, so a leader reaped between the two reads loses nothing.
   }
   const out = readOut(o.files.out);
   const marker = existsSync(o.files.act);

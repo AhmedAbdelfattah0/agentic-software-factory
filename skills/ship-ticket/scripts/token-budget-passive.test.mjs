@@ -23,6 +23,8 @@ import { deriveTicketState } from './wave.mjs';
 import { sourceState, sourceRefusal, computedJudgments } from './engine-adopt.mjs';
 import { tick } from './supervisor.mjs';
 import { makeWorld, worldDeps, opts, journal, effects } from './supervisor.test-helper.mjs';
+/** D10: an op's envelope counts only once its launcher exited and was reaped (a zombie child still answers kill(pid, 0)). */
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 import { waitFor } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -187,7 +189,7 @@ test('D9 round 2: a supervisor tick over an older engine\'s drive that ended onl
   const settle = async (dir) => {
     for (let i = 0; i < 40; i++) {
       await tick(opts(dir), worldDeps(dir));
-      for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope), `op ${o.op_id}`);
+      for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope) && !leaderAlive(o.pid), `op ${o.op_id}`);
       if (journal(dir)?.ship_ready?.T1) return journal(dir);
     }
     return journal(dir);
@@ -201,7 +203,7 @@ test('D9 round 2: a supervisor tick over an older engine\'s drive that ended onl
     assert.ok(Object.keys(Jn.ops).some(id => /drive.*s1\.r1/.test(id)), `${code}: a new generation of the drive ran ${JSON.stringify(Object.keys(Jn.ops))}`);
   }
   const dir = mk([{ code: 'budget_stop', node: null }, { code: 'ownership_violation', node: 'a' }]);
-  for (let i = 0; i < 4; i++) { await tick(opts(dir), worldDeps(dir)); for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope), o.op_id); }
+  for (let i = 0; i < 4; i++) { await tick(opts(dir), worldDeps(dir)); for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => existsSync(o.files.envelope) && !leaderAlive(o.pid), o.op_id); }
   assert.equal(effects(dir).filter(e => e.kind === 'drive').length, 1, 'mixed: the real judgment keeps the ticket parked (no blind re-run)');
   assert.equal(journal(dir).ship_ready?.T1, undefined);
 });

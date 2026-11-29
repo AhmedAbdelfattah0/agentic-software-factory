@@ -213,10 +213,17 @@ table, and an in-flight worker is not one of them.
   budget.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
-  carrier/process status. Then verify cancellation, and keep REVIEW's recovery
-  budget and reviewer-independence rules (a second-opinion leg's duration is
-  telemetry only, never a deadline). The builder never takes over a
-  review.
+  carrier/process status and verify the old worker has stopped (cancellation:
+  never a second writer beside a live one; this is not a time rule), and keep
+  REVIEW's recovery budget and reviewer-independence rules. The builder never
+  takes over a review.
+- **Execution duration is passive telemetry** (owner decision D10). No planning,
+  building, testing, reviewing, repair or second-opinion work is stopped, failed
+  or replaced because it ran longer than estimated: estimates and actual
+  durations are recorded, never enforced, and need no warning or approval. Only
+  infrastructure timeouts stay (lock acquisition, connection and handshake
+  failures, short git/ps reads). A slow attempt and a hung one cannot be told
+  apart; a hung one keeps waiting until the owner ends it (accepted limitation).
 - A reply of "still running" is valid only if a watcher or an active bounded
   wait covers that item.
 
@@ -269,10 +276,9 @@ Determine these during UNDERSTAND and record them in the plan:
   with the primary review;
 - the available concurrent worker width and whether the carrier safely supports
   simultaneous disjoint writes in the target worktree;
-- the primary and confirmation time ceilings and a verified
-  deadline/cancellation route, not merely a timed native wait; the second
-  opinion has no time ceiling (its duration is telemetry only) and needs only a
-  verified cancellation route.
+- the primary, second-opinion and confirmation duration estimates (recorded
+  only; no deadline is required); the second opinion needs only a verified
+  cancellation route (a launch precondition, not a time rule).
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually
@@ -310,9 +316,8 @@ unless the run is bound with the opt-in test-kinds policy, where the engine reas
 (`engine-gates.mjs`); otherwise you run it and record the line.
 Text/keyword matching was evaluated and dropped; a measured corpus experiment is deferred.
 
-If the independent primary route or enforceable deadline is absent, follow the
-capability/explicit-exception procedure in the review reference before REVIEW
-begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
+If the independent primary route is absent, follow the capability procedure in
+the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
 **WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
 serializes the two reviews. Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.
 
@@ -554,8 +559,8 @@ Read the plan and Design Contract from disk before writing.
   every newly ready conflict-free node without waiting for unrelated siblings.
   When Node is available, derive waves with the harness `schedule` (run ID as
   `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
-  writers through `carrier.mjs run` so approval, billing, timeout and ownership
-  are enforced; import its usage on the activity's end event with `--metrics-from`.
+  writers through `carrier.mjs run` so approval, billing and ownership are
+  enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.
   Copy each scheduled node's `risk` and `complexity` into its dispatch JSON, and
   its `model` (if any) as `modelTier`, the carrier's model-tier input: the
   carrier routes the tier only from those fields, so omitting them turns a
@@ -784,8 +789,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   security check in plan section 3b whose status is anything other than
   `verified` or `not applicable` at release (a future-stage row deferred as an
   open obligation excepted, [references/ship.md](references/ship.md)), no safe local environment for
-  required attacks, enforceable primary-review deadlines missing without an
-  explicit advisory-only exception, a fallback to the manual flow after plan
+  required attacks, a fallback to the manual flow after plan
   approval on an ELEVATED or security-sensitive run, a degraded harness at SHIP on an ELEVATED or
   security-sensitive run ([references/ship.md](references/ship.md)), an
   `ADD_CONTROLS` reassessment awaiting the owner's `SECURITY_ADDENDUM`, or a

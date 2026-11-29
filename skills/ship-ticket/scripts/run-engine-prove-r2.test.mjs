@@ -143,38 +143,9 @@ test('X2 a relative PATH component resolves against the repository (the runner c
   assert.equal(runs(log), 2, 'the changed repository-relative executable was not reused');
 });
 
-// ------------------------------------------------------------------ K6 real surviving child: the engine process exits
-
-test('K6 with a REAL launcher child that survives its deadline kill, the engine process records the survivor and exits', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { commit: true, config: { ...EARLY, timeoutMs: 120000, testCommands: { hang: { cmd: NODE, args: ['-e', ''], timeoutMs: 1000 } } } });
-  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  const pidFile = join(fx.root, 'survivor.pid'), script = join(fx.root, 'k6.mjs');
-  const engine = pathToFileURL(fileURLToPath(new URL('./run-engine.mjs', import.meta.url))).href;
-  // The injected launcher is a real process in the engine's own process group (so the group kill of its pid finds nothing),
-  // that ignores SIGTERM, never reads its release byte and never writes a frame: it outlives the deadline and the grace.
-  writeFileSync(script, `import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
-const { gate } = await import(${J(engine)});
-const ctx = { repoRoot: ${J(fx.repo)}, ticket: 'T-1', runId: 'run-1', dagFile: ${J(fx.dagFile)}, env: process.env, verifySubscription: () => true,
-  handleSignals: false, groupAlive: () => true, killGraceMs: 300,
-  spawn: () => { const c = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: ['pipe', 'pipe', 'ignore'] });
-    writeFileSync(${J(pidFile)}, String(c.pid)); return c; } };
-const r = await gate({ ...ctx, gate: 'prove', input: {} });
-process.stdout.write(JSON.stringify(r) + '\\n');
-`);
-  const started = Date.now();
-  const r = spawnSync(NODE, [script], { encoding: 'utf8', env: fx.env, timeout: 60000 });
-  const took = Date.now() - started;
-  const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null;
-  t.after(() => { if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
-  assert.notEqual(r.signal, 'SIGTERM', `the engine process did not exit by itself (killed at the 60 s test timeout): ${r.stderr}`);
-  assert.equal(r.status, 0, r.stderr);
-  assert.ok(pid && alive(pid), 'control: the real child is still alive when the engine process has exited');
-  assert.equal(JSON.parse(r.stdout.trim().split('\n').at(-1)).code, 'quiescence_unknown', r.stdout);
-  assert.ok(took < 45000, `exited after ${took} ms`);
-  const a = fx.readState().attempts.find(x => x.node === 'hang');
-  assert.equal(a.status, 'unknown', 'the survivor stays durably unknown');
-});
+// D10 (owner, 2026-11-28): the runner deadline kill and its survivor grace no longer exist (no runner is ended by elapsed
+// time), so the former K5/K6 survivor-after-deadline tests have no behaviour left to test; duration-telemetry.test.mjs
+// proves a runner far past its estimate is never killed.
 
 // ------------------------------------------------------------------ B1 policy-table ceiling
 

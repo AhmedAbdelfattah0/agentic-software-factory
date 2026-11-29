@@ -29,9 +29,9 @@ import { randomUUID } from 'node:crypto';
 import { resolve, delimiter } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepare, checkInvocation } from './fast-checks.mjs';
-import { note, sha, clampTimeout, securityOn, entryAncestors, earlyChecksOn, judgment } from './engine-dag.mjs';
+import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
-import { LIVE, retire, leaderStart } from './engine-quiesce.mjs';
+import { LIVE, retire, retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import * as io from './engine-io.mjs';
 import { runnerDeps, truncation } from './engine-units.mjs';
@@ -47,8 +47,11 @@ const earlyEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) =>
 
 const J = JSON.stringify;
 
-/** An entry's deadline: its own timeoutMs with config.earlyChecks, else the run-wide config.timeoutMs (clamped as the carrier's). */
-export const entryTimeout = (S, c) => clampTimeout(earlyChecksOn(S) && c.timeoutMs !== undefined ? c.timeoutMs : S.config.timeoutMs);
+/**
+ * An entry's recorded duration estimate (D10: telemetry, never a limit): its own timeoutMs with config.earlyChecks, else the
+ * run-wide config.timeoutMs (normalized as before, so the command digest below and recorded rows stay byte-identical).
+ */
+export const entryTimeout = (S, c) => estimateMs(earlyChecksOn(S) && c.timeoutMs !== undefined ? c.timeoutMs : S.config.timeoutMs);
 
 /**
  * One early-check runner under the durable runner protocol: the same steps as one runProof entry (engine-gates.mjs), kept here
@@ -63,14 +66,14 @@ async function runEarlyAttempt(E, node, command, timeoutMs) {
   try {
     // forensic: false -> the launcher never writes the `.out` copy (a secrets scanner echoes the secret), so no refusal,
     // crash or interruption can leave scanner output on disk; the decision reads only the in-memory frame.
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, timeoutMs, forensic: false, env: earlyEnv(E.ctx.env ?? process.env) });
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(E.ctx.env ?? process.env) });
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
-    armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only
+    armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
     await E.commit();
     launch.release();
     result = await launch.done;
   } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
-  if (result.quiescent !== true || !(await retire(E.S, a, E.alive, 'exited', { owned: true }))) {
+  if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) {
     a.status = 'unknown';
     const reason = `cannot prove early-check runner group ${a.pgid ?? a.pid} (${node}) has exited; no early check recorded`;
     if (!E.S.judgments.some(j => j.code === 'quiescence_unknown' && j.node === node)) E.S.judgments.push(judgment('quiescence_unknown', node, reason));

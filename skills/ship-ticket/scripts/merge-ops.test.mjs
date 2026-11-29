@@ -602,7 +602,9 @@ function fakeMergeLauncher(decide) {
       const input = JSON.parse(readFileSync(spec.args[spec.args.indexOf('--input') + 1], 'utf8'));
       const r = decide(input);
       writeFileSync(files.outFile, r ? JSON.stringify({ schema: 'ship-ticket-merge-result-v1', ...r }) + '\n' : '');
-      writeFileSync(files.envelopeFile, JSON.stringify({ exit_code: r ? 0 : null, signal: r ? null : 'SIGKILL' }));
+      // the real launcher's envelope shape (D10: the one owner, workerResult, accepts only this attempt's envelope)
+      writeFileSync(files.envelopeFile, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: files.attemptId, exit_code: r ? 0 : null,
+        signal: r ? null : 'SIGKILL', spawn_error: null, stdout_file: files.outFile, ended_at: new Date().toISOString() }));
       cb();
     } };
     return ee;
