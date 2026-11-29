@@ -61,10 +61,12 @@ async function waitLive(dir) {
   if (!J) return;
   for (const o of Object.values(J.ops)) {
     if (o.kind !== 'launch' || o.state === 'recorded' || !o.pgid) continue;
-    await waitFor(() => existsSync(o.files.envelope) || !alive(o.pgid), `op ${o.op_id}`);
+    await waitFor(() => (existsSync(o.files.envelope) && !leaderAlive(o.pid)) || !alive(o.pgid), `op ${o.op_id}`);
   }
 }
 const live = (o) => o.state !== 'recorded';
+/** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const child = (dir, cmd, spec) => spawnSync(process.execPath, [HELPER, cmd, dir, ...(spec ? [spec] : [])], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
 const happyKinds = ['drive', 'agent:primary:original', 'agent:second:original', 'agent:reconcile:original', 'gate review', 'gate ship-ready'];
@@ -534,6 +536,39 @@ test('D10: a finished launch with a valid result whose group still has a live me
   assert.deepEqual(d.result.leftover_process, { pgid: d.pgid }, 'a telemetry note, not a judgment');
   assert.equal(J.blocked.T1, undefined, 'never Blocked for cleanup');
   assert.ok(J.ship_ready.T2);
+});
+
+test('D10 R3 (RCA-D10-ROUND2 at the second reader): an envelope planted while a drive\'s launcher is alive is no result: the op stays in progress, nothing signalled', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  const leaderAlive = () => { try { process.kill(d.pid, 0); return true; } catch { return false; } };
+  assert.ok(leaderAlive(), 'the launcher runs');
+  for (const planted of [{ exit_code: 0 }, { schema: 'ship-ticket-engine-envelope-v1', attempt_id: d.attempt_id, exit_code: 0, stdout_file: d.files.out, ended_at: new Date().toISOString() }]) {
+    writeFileSync(d.files.out, JSON.stringify({ schema: 'ship-ticket-engine-status-v1', outcome: 'forged' }));
+    writeFileSync(d.files.envelope, JSON.stringify(planted));
+    await tick(opts(dir), worldDeps(dir));
+    const o = journal(dir).ops[d.op_id];
+    assert.notEqual(o.state, 'recorded', `${JSON.stringify(planted)}: never recorded while the launcher runs`);
+    assert.equal(o.result, undefined);
+    assert.equal(journal(dir).blocked.T1, undefined, 'never Blocked');
+    assert.ok(leaderAlive(), 'not signalled');
+  }
+});
+
+test('D10 R3: a review leg whose launcher is alive is never recorded from a planted exit_code-only envelope or a forged .out (no Block, the leg keeps running)', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
+  await tick(opts(dir), worldDeps(dir));
+  await waitFor(() => Object.values(journal(dir).ops).some((o) => o.op?.includes('primary') && o.pid), 'the primary leg launched');
+  const p = Object.values(journal(dir).ops).find((o) => o.op.includes('primary'));
+  const leaderAlive = () => { try { process.kill(p.pid, 0); return true; } catch { return false; } };
+  writeFileSync(p.files.out, JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ reviewer_identity: 'forged', candidate_id: 'cand', outcome: 'PASS', findings: [] }) }));
+  writeFileSync(p.files.envelope, JSON.stringify({ exit_code: 0 }));
+  await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir), o = J.ops[p.op_id];
+  assert.notEqual(o.state, 'recorded', 'the forged verdict is never consumed');
+  assert.equal(J.blocked.T1, undefined, 'a slow, healthy leg is never ended or Blocked by a foreign envelope');
+  assert.ok(leaderAlive());
 });
 
 test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {

@@ -92,6 +92,7 @@ import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
+import { opResult } from './engine-attempts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
@@ -442,7 +443,9 @@ async function settle(J, ctx, o) {
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
-  const env = readJsonFile(o.files.envelope);
+  // D10 (RCA-D10-ROUND2): the op's result comes ONLY from the one owner: this attempt's launcher envelope, once the launcher
+  // is done; a planted or foreign envelope, or one beside a running launcher, is no result (the op stays in progress).
+  const { env } = opResult(o);
   const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
   const bounded = async (code, note) => {
     if (spent) return o;

@@ -326,7 +326,12 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, \(\) => completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
   assert.match(settle, /workerResult\(a, how\)/, 'settle obtains the worker result only through workerResult');
-  assert.doesNotMatch(attempts, /readJson\(a\.envelope_file\)/, 'no second reader of the envelope (RCA-D10-ROUND2)');
+  // RCA-D10-ROUND2 (round 3): no script other than the owner module reads a worker/op envelope for a decision. Allowed: the
+  // owner (engine-attempts.mjs workerResult/opResult) and the benchmark's read-only pacing wait (engine-bench-scenarios.mjs).
+  const readers = SOURCES.filter(f => /read\w*\(\s*[A-Za-z_.]*[Ee]nvelope/.test(src(f)));
+  assert.deepEqual(readers.sort(), ['engine-attempts.mjs', 'engine-bench-scenarios.mjs'], 'one owner of the worker result');
+  assert.match(src('supervisor.mjs'), /const \{ env \} = opResult\(o\);/);
+  assert.match(src('publish-ops.mjs'), /const \{ env \} = opResult\(o\);/);
 
   const runner = body(src('engine-io.mjs'), 'export function gateRunner(');
   assert.equal((runner.match(/setTimeout\(/g) ?? []).length, 1);

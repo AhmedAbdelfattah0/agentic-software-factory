@@ -5,7 +5,7 @@
  * barrier, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync, lstatSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { schedule, admit } from './harness.mjs';
@@ -226,6 +226,12 @@ const unquiet = (S, a, item) => {
 
 /** Upper bound on a launcher envelope (a few hundred bytes in practice): a larger or non-regular file is not one. */
 const ENVELOPE_CAP = 64 * 1024;
+/**
+ * Filesystem timestamp granularity tolerated by the freshness check (FAT 2 s, HFS+ 1 s; APFS and ext4 are finer). Safe:
+ * the attempt id binding already excludes another attempt's envelope; freshness only adds a replay bound. A wall-clock step
+ * backwards larger than this still fails closed (NO RESULT, the strict path): a known limit.
+ */
+const MTIME_SLACK_MS = 2000;
 
 /**
  * D10 (RCA-D10-ROUND2): THE one way `settle` obtains a worker's result from disk. Returns `{ raw, env }`: `raw` whether any
@@ -245,12 +251,24 @@ export function workerResult(a, { owned = false, bootEnded = false } = {}) {
   try { env = JSON.parse(readFileSync(a.envelope_file, 'utf8')); } catch { return none; }
   if (!env || typeof env !== 'object' || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return none;
   const since = Date.parse(a.started_at ?? ''), ended = Date.parse(env.ended_at ?? '');
-  if (!Number.isFinite(since) || !Number.isFinite(ended) || ended < since || st.mtimeMs < since) return none;
+  if (!Number.isFinite(since) || !Number.isFinite(ended) || ended + MTIME_SLACK_MS < since || st.mtimeMs + MTIME_SLACK_MS < since) return none;
   if (!owned && !bootEnded && a.pid) {
     const now = processInfo(a.pid);
     if (now.alive && !differentStart(now, a.leader_start ?? null)) return none; // the launcher is still running
   }
   return { raw: true, env };
+}
+
+/**
+ * D10 (RCA-D10-ROUND2, round 3): the supervisor's and the publish ops' launch op `o` (supervisor-journal.mjs) read through
+ * the SAME owner: its attempt id, its envelope and `.out` paths, its launcher pid and start time, and its receipt (written
+ * just before the spawn) as the start of the attempt. No receipt: no result.
+ */
+export function opResult(o) {
+  let started = null;
+  try { started = new Date(statSync(o.files.receipt).mtimeMs).toISOString(); } catch { /* no receipt: NO RESULT below */ }
+  return workerResult({ attempt_id: o.attempt_id, envelope_file: o.files.envelope, out_file: o.files.out, started_at: started,
+    pid: o.pid, leader_start: o.leader_start ?? null });
 }
 
 /**
