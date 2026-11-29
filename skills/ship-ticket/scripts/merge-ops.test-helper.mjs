@@ -5,11 +5,16 @@
  * appended to `<world>.calls.jsonl`.
  *
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
- *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text }, fail: { <path prefix>: true },
+ *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
+ *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
+ *          raw: { <path prefix>: body } (that body verbatim, as a 200),
+ *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only),
+ *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
+ *          several worlds: read on every call, advanced by an applied merge),
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
  *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
  */
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -21,9 +26,11 @@ export const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), MB = 'c'.repeat(40), 
 const ok = (v) => ({ status: 0, stdout: JSON.stringify(v), stderr: '' });
 const fail = (code = 1, stderr = 'HTTP 500') => ({ status: code, stdout: '', stderr });
 
-/** A green world: one successful Actions check on the head, no environments, no rules, one workflow without an environment. */
-/** A ruleset rule that makes GitHub refuse a merge whose head is not up to date with the base (strict required checks). */
+/** A ruleset rule that makes GitHub refuse a merge whose head is not up to date with the base (strict required checks). Branch
+ *  Protection is OPTIONAL (owner 2026-11-29): the green world carries it only so its required check name and its provider refusal
+ *  (`base_moves_at_merge`) are exercised; worlds without it merge too. */
 export const STRICT_RULE = Object.freeze({ type: 'required_status_checks', ruleset_id: 1, parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'test' }] } });
+/** A green world: one successful Actions check on the head, no environments, the strict rule, one workflow without an environment. */
 export function greenWorld(over = {}) {
   const job = { id: 501, name: 'test', run_id: 900, run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: '2026-11-28T10:00:00Z',
     completed_at: '2026-11-28T10:01:00Z', runner_name: 'GitHub Actions 1', check_run_url: `${ORIGIN}/repos/${REPO}/check-runs/501`, steps: [{ name: 'run', status: 'completed', conclusion: 'success', number: 1 }] };
@@ -34,7 +41,7 @@ export function greenWorld(over = {}) {
     pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, mergeable_state: 'clean', merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
     check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false, commit: { sha: BASE } }, status: { state: 'success', statuses: [] }, jobs: { '900-1': [job] }, annotations: {},
-    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE], rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: 'never', bypass_actors: [] } },
+    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE],
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
     fail: {}, merge: 'apply', ...over };
@@ -53,6 +60,7 @@ export function fakeGh(worldFile) {
     const W = JSON.parse(readFileSync(worldFile, 'utf8'));
     appendFileSync(`${worldFile}.calls.jsonl`, JSON.stringify(args) + '\n');
     const save = () => writeFileSync(worldFile, JSON.stringify(W));
+    if (W.shared_base && existsSync(W.shared_base)) { const tip = readFileSync(W.shared_base, 'utf8').trim(); W.branch.commit.sha = tip; W.pr.base.sha = tip; }
     if (args[0] === 'pr' && args[1] === 'merge') {
       const head = args[args.indexOf('--match-head-commit') + 1];
       if (W.merge === 'kill_parent') { if (process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL'); return fail(); } // only as the executable
@@ -67,15 +75,30 @@ export function fakeGh(worldFile) {
         save();
         if (strict) return fail(1, 'Head branch is not up to date with the base branch');
       }
+      // a listed refusal text while the merge DID apply on the same head (refusal text is never trusted over a read)
+      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED; save(); return fail(1, 'Base branch was modified'); }
+      // a listed refusal text while the PR was closed unmerged: not benign (moved)
+      if (W.merge === 'close_then_refuse') { W.pr.state = 'closed'; save(); return fail(1, 'Base branch was modified'); }
       if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
       W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
+      if (W.shared_base) writeFileSync(W.shared_base, 'e'.repeat(40)); // the merge advanced the shared base branch
       if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
       save();
       return { status: 0, stdout: '', stderr: '' };
     }
     if (args[0] !== 'api') return fail(2, 'fake gh: unsupported');
     const path = args.at(-1), pages = args.includes('--slurp');
-    if (Object.keys(W.fail ?? {}).some((p) => path.startsWith(p))) return fail();
+    { const raw = Object.entries(W.raw ?? {}).find(([p]) => path.startsWith(p)); if (raw) return ok(raw[1]); } // a verbatim (possibly malformed) 200 body
+    const f = Object.entries(W.fail ?? {}).find(([p]) => path.startsWith(p))?.[1];
+    if (f === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
+    if (f === 403) return fail(1, 'gh: Resource not accessible by integration (HTTP 403)'); // see also 403-upgrade/-abuse/-saml/-rate
+    if (f === 404) return fail(1, 'gh: Not Found (HTTP 404)');
+    if (f === 429) return fail(1, 'gh: API rate limit exceeded for installation (HTTP 429)');
+    if (f === '403-rate') return fail(1, 'gh: You have exceeded a secondary rate limit (HTTP 403)');
+    if (f === '403-upgrade') return fail(1, 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)');
+    if (f === '403-abuse') return fail(1, 'gh: You have triggered an abuse detection mechanism. (HTTP 403)');
+    if (f === '403-saml') return fail(1, 'gh: Resource protected by organization SAML enforcement. (HTTP 403)');
+    if (f) return fail();
     const R = `repos/${W.repo}`;
     const page = (list, key) => (pages ? [{ total_count: list.length, [key]: list }] : { total_count: list.length, [key]: list });
     if (path === `${R}/pulls/${W.pr.number}`) {
@@ -85,21 +108,25 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
-    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs, 'workflow_runs'));
+    // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)
+    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs.map((r) => ({ head_sha: W.pr.head.sha, conclusion: r.status === 'completed' ? 'success' : null, ...r })), 'workflow_runs'));
     let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
     if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));
     m = /\/check-runs\/(\d+)\/annotations/.exec(path);
     if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);
     if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
     if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
-    if (/\/branches\/[^/]+\/protection\/required_status_checks$/.test(path)) return W.classic_rsc ? ok(W.classic_rsc) : fail(1, 'HTTP 404');
-    if (/\/branches\/[^/]+\/protection\/enforce_admins$/.test(path)) return W.enforce_admins ? ok(W.enforce_admins) : fail(1, 'HTTP 404');
-    { const rs = /\/rulesets\/(\d+)$/.exec(path); if (rs) return W.rulesets?.[rs[1]] ? ok(W.rulesets[rs[1]]) : fail(1, 'HTTP 404'); }
-    if (path.startsWith(`${R}/branches/`)) return ok(W.branch);
+    if (path.startsWith(`${R}/branches/`)) {
+      W.branch_reads = (W.branch_reads ?? 0) + 1; save();
+      // a crash of the merge child at its n-th branch read (the 2nd is the re-read under the act claim, before the marker)
+      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL');
+      if (Array.isArray(W.branch_seq) && W.branch_seq.length) { W.branch.commit.sha = W.branch_seq.shift(); save(); }
+      return ok(W.branch);
+    }
     m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
     if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
     m = /\/git\/blobs\/([0-9a-z]+)/.exec(path);
-    if (m) return W.blobs[m[1]] !== undefined ? ok({ encoding: 'base64', content: Buffer.from(W.blobs[m[1]]).toString('base64') }) : fail(1, 'HTTP 404');
+    if (m) return W.blobs[m[1]] !== undefined ? ok({ encoding: 'base64', content: Buffer.from(W.blobs[m[1]]).toString('base64'), size: Buffer.byteLength(W.blobs[m[1]]) }) : fail(1, 'HTTP 404');
     if (path === R) return ok(W.repo_settings);
     return fail(1, `fake gh: no route ${path}`);
   };
