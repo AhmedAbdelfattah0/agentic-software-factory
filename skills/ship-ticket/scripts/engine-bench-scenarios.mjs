@@ -227,7 +227,9 @@ async function s5(meter) {
     worker_crash_with_writes: { outcome: wc.out?.outcome ?? null, judgments: codes(wc.out), writer_runs_after_second_drive: workerCrash.fx.runs('a').length,
       second_drive_judgments: codes(wcAgain.out) },
   };
-  const ok = shows.provider_error.node?.state === 'failed' && shows.provider_error.node.retries === 1 && shows.provider_error.node.attempts === 2 && shows.provider_error.writer_runs === 2
+  // D11: a provider error that wrote nothing is requeued (one attempt per drive), never failed by a count
+  const ok = shows.provider_error.node?.state === 'pending' && shows.provider_error.node.retries === 1 && shows.provider_error.node.attempts === 1 && shows.provider_error.writer_runs === 1
+    && shows.provider_error.judgments.length === 0
     && shows.over_estimate.node?.state === 'done' && shows.over_estimate.node_attempts_recorded === 1 && shows.over_estimate.writer_runs === 1
     && signal === 'SIGKILL' && shows.engine_crash.state_after_resume_while_live === 'running' && shows.engine_crash.state_after_worker_ended === 'done'
     && shows.engine_crash.final_outcome === 'done' && shows.engine_crash.writer_runs === 1

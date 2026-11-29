@@ -165,14 +165,15 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
  * D11: THE one way a failed attempt returns its item to `pending`: the attempt left no change at all (diffed against its OWN
  * pre-attempt snapshot by the caller), so the failure is the launcher's, the provider's or the host's, never the work's. No
  * count decides it (`retries` is telemetry). The item is not dispatched again in this engine command (E.requeued), so a
- * persistent cause costs one attempt per drive; the caller (the supervisor's paced wait, or the orchestrator) decides when the
+ * persistent cause costs one attempt per drive (an attempt of an earlier command, settled by reconcile, does not hold it back); the
+ * caller (the supervisor's paced wait, or the orchestrator) decides when the
  * next drive runs. The INFRA_RETRY event is what the supervisor reads as "this drive only retried infrastructure".
  */
 function requeue(E, a, item, cause) {
   item.retries = (item.retries ?? 0) + 1;
   item.state = 'pending';
   item.reason = `requeued after ${cause} (the attempt changed nothing)`;
-  E.requeued?.add(item.id);
+  if (E.live?.has(a.attempt_id)) E.requeued?.add(item.id); // launched by THIS command: not again in it (a reconciled one may run)
   note(E.S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause });
 }
 
@@ -429,12 +430,13 @@ export async function reconcile(E, wait) {
   for (const a of E.S.attempts) {
     if (E.live.has(a.attempt_id)) continue;
     const runner = RUNNER_KINDS.includes(a.kind);
-    // A worker left 'unknown' (its item failed with quiescence_unknown) is settled again through the one owner once its group
-    // can be proven gone (D11: its own envelope, or the crash path, decides; an attempt that changed nothing is requeued). An
-    // envelope that is still not its valid result keeps the strict path: retired (survivors killed), the item stays failed.
-    // Until then it is live: keeps its locks and blocks dispatch, so a node marked failed->pending never runs beside it.
+    // A worker left 'unknown' (its item failed with quiescence_unknown) whose item is still that failure is settled again through
+    // the one owner once its group can be proven gone (D11: its own envelope, or the crash path, decides; an attempt that changed
+    // nothing is requeued). Once the orchestrator re-decided the item (a mark), or while the envelope is still not its valid
+    // result, it is only retired (survivors killed), as before. Until then it is live: keeps its locks and blocks dispatch, so a
+    // node marked failed->pending never runs beside it.
     if (!runner && a.status === 'unknown') {
-      if ((await settle(E, a, { wait })) === 'live') { live = true; continue; }
+      if (itemOf(E.S, a)?.state === 'failed' && (await settle(E, a, { wait })) === 'live') { live = true; continue; }
       if (a.status === 'unknown' && !(await retire(E.S, a, E.alive, 'abandoned'))) live = true;
       continue;
     }

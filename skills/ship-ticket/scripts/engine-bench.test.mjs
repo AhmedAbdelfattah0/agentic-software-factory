@@ -106,13 +106,13 @@ test('S4 six nodes in two waves and a join all complete within the configured wi
   assert.deepEqual(r.shows.start_waves, [['n1', 'n2', 'n3'], ['n4', 'n5'], ['n6']]);
 });
 
-test('S5 failure and recovery: one retry on a provider error, a worker over its duration estimate completes once (D10), no second writer after a crash, a judgment for a crash with writes', { skip: N7_SKIP }, async () => {
+test('S5 failure and recovery: a provider error that wrote nothing is requeued (D11), a worker over its duration estimate completes once (D10), no second writer after a crash, a judgment for a crash with writes', { skip: N7_SKIP }, async () => {
   const r = await scenario('S5');
   assertResult(r, 'S5');
   const s = r.shows;
-  assert.deepEqual([s.provider_error.node.state, s.provider_error.node.retries, s.provider_error.node.attempts, s.provider_error.writer_runs], ['failed', 1, 2, 2]);
+  assert.deepEqual([s.provider_error.node.state, s.provider_error.node.retries, s.provider_error.node.attempts, s.provider_error.writer_runs], ['pending', 1, 1, 1]);
+  assert.deepEqual(s.provider_error.judgments, [], 'D11: never a judgment for an infrastructure failure');
   assert.deepEqual([s.over_estimate.node.state, s.over_estimate.node_attempts_recorded, s.over_estimate.writer_runs, s.over_estimate.judgments], ['done', 1, 1, []]);
-  assert.match(s.provider_error.reason, /provider error/);
   assert.equal(s.engine_crash.killed_by, 'SIGKILL');
   assert.equal(s.engine_crash.state_after_resume_while_live, 'running');
   assert.deepEqual([s.engine_crash.state_after_worker_ended, s.engine_crash.final_outcome, s.engine_crash.writer_runs], ['done', 'done', 1]);
@@ -120,7 +120,7 @@ test('S5 failure and recovery: one retry on a provider error, a worker over its 
   assert.ok(s.worker_crash_with_writes.judgments.includes('crash_with_writes'));
   assert.equal(s.worker_crash_with_writes.writer_runs_after_second_drive, 1, 'never retried automatically');
   assert.equal(r.metrics.retries, 1, 'only the provider error was retried');
-  assert.equal(r.metrics.owner_interventions, 3, 'the failed provider-error node and the crash with writes (two judgments) wait for the owner; D10: the over-estimate worker completed');
+  assert.equal(r.metrics.owner_interventions, 2, 'the crash with writes (two judgments) waits for the owner; D11: the provider error is requeued, D10: the over-estimate worker completed');
 });
 
 test('S6 one undeclared file is an ownership violation and the whole run stops, dependents and independents alike', { skip: N7_SKIP }, async () => {

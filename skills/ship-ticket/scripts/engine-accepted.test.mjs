@@ -476,7 +476,7 @@ test('T6 a state committed between the two state reads (around status) is refuse
 });
 
 test('T6 an open engine judgment (a failed node) STOPs with its code', { skip: WIN_SKIP }, async (t) => {
-  const fx = flagged(t, { behaviour: { a: { exit: 1 } } });
+  const fx = flagged(t, { behaviour: { a: { write: { 'src/a.txt': 'partial' }, exit: 1 } } }); // D11: a failure that wrote (one that wrote nothing is requeued)
   ok(fx.cli('init', { dag: fx.dagFile }));
   const d = drive(fx);
   const n = next(fx, { last: d.file });

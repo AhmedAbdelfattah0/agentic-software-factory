@@ -90,27 +90,27 @@ function slowRepairCompletes(fx) {
 }
 const SLOW_FIX = { write: { 'src/a.txt': 'a2' }, delayMs: 2500 };
 
-/** Exit contract: a provider error with nothing written is retried once automatically, then failed: repair_failed, status 2. */
-function failingRepairExits(fx) {
-  const first = fx.cli('drive');
-  ok(first);
-  assert.deepEqual([first.out.outcome, first.out.repairs[0].state], ['waiting', 'pending'], first.stdout);
-  const r = fx.cli('drive');
-  assert.equal(r.out.repairs[0].state, 'failed', r.stdout);
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.equal(r.out.outcome, 'judgment');
-  assert.ok(r.out.judgments.some(j => j.code === 'repair_failed' && j.node === 'repair-rx-1'), JSON.stringify(r.out.judgments));
-}
-
 test('4505924571 (D10) a review repair 2.5x past its duration estimate is not killed: it completes once, no judgment', { skip: WIN_SKIP }, (t) => {
   const fx = reviewedFail(t, SLOW_FIX);
   slowRepairCompletes(fx);
 });
 
-test('4505924571 a review repair that fails by provider error is a repair_failed judgment after its one infra retry; an owner RETRY continues', { skip: WIN_SKIP }, (t) => {
+test('4505924571 (D11) a review repair that fails by provider error and wrote nothing is requeued on every drive (never repair_failed by a count); an owner RETRY still continues', { skip: WIN_SKIP }, (t) => {
   const fx = reviewedFail(t, { exit: 1 });
-  failingRepairExits(fx);
-  retryContinues(fx);
+  for (let i = 0; i < 4; i++) {
+    const d = fx.cli('drive');
+    ok(d);
+    assert.deepEqual([d.out.outcome, d.out.repairs[0].state], ['waiting', 'pending'], d.stdout);
+    assert.equal(d.out.judgments.some(j => j.code === 'repair_failed'), false, d.stdout);
+  }
+  assert.equal(fx.readState().rounds.review_repairs['rx-1'], 1, 'one repair round held: no second repair of the execution');
+  fx.appendRunState(retry('rx-2', 'rx-1'));
+  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  assert.deepEqual([fx.readState().repairs[0].state, fx.readState().repairs[0].reason], ['cancelled', 'superseded by retry']);
+  const d = fx.cli('drive');
+  ok(d);
+  assert.equal(d.out.outcome, 'done');
+  ok(fx.gate('ship-ready', {}));
 });
 
 // Regressions (CI ubuntu Node 18 job 134267621207: ship-ready missing_local_proof; Docker --cpus 2: node a timed out).
@@ -125,20 +125,6 @@ test('4505924571 (load, D10) a slow repair completes when the proof takes 1.5 s 
   const fx = reviewedFail(t, SLOW_FIX, { proofMs: 1500 });
   slowRepairCompletes(fx);
 });
-
-/** After a repair_failed judgment: status reports it; an owner RETRY cancels the repair, drive is done, ship-ready proves. */
-function retryContinues(fx) {
-  assert.ok(fx.cli('status').out.judgments.some(j => j.code === 'repair_failed'), 'status reports it too');
-  fx.appendRunState(retry('rx-2', 'rx-1'));
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
-  const s = fx.readState().repairs[0];
-  assert.deepEqual([s.state, s.reason], ['cancelled', 'superseded by retry']);
-  const d = fx.cli('drive');
-  ok(d);
-  assert.equal(d.out.outcome, 'done');
-  assert.equal(d.out.judgments.length, 0, d.stdout);
-  ok(fx.gate('ship-ready', {}));
-}
 
 /** A final-review FAIL on `src/a.txt` repaired by `fix`; node a carries `risk`. */
 function repaired(t, risk = []) {
