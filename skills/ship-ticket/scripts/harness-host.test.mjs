@@ -742,21 +742,29 @@ test('CPU-aware: memory pressure 4 and swap-used growth still hold with idle CPU
   assert.deepEqual(LIGHT(snap({ samples: [S({ load1: 9 }), S({ t_ms: T0 + 20000, load1: 9, ...idle })], provider_errors: 1 }), R(0)).reasons, ['held_provider']);
 });
 
-test('CPU-aware: heavy slots and hysteresis are unchanged; a high-load idle-CPU window is clean', () => {
+test('CPU-aware: hysteresis unchanged; a high-load idle-CPU window is clean but keeps ONE heavy slot (pre-existing limit)', () => {
   const ok = win(10, { load1: 9 }, { load1: 9, cpu_busy_ppm: 300000 });
   const c1 = admitHost(ok, 'LIGHT', R(0), null);
   assert.deepEqual(c1.reasons, ['held_hysteresis']);
   const next = snap({ now_ms: T0 + 41000, samples: [S({ t_ms: T0 + 20000, load1: 9 }), S({ t_ms: T0 + 40000, load1: 9, cpu_busy_ppm: 300000 })] });
   const c2 = admitHost(next, 'HEAVY', R(0), c1.history);
   assert.equal(c2.admit, true);
-  assert.equal(c2.signals.heavy_slots, 2);
-  assert.deepEqual(HEAVY(ok, R(2, 2)).reasons, ['held_heavy']);
+  assert.equal(c2.signals.heavy_slots, 1);
+  assert.deepEqual(HEAVY(ok, R(1, 1)).reasons, ['held_heavy']);
+  // pressure 1, high load, available CPU: LIGHT is admitted beside a running heavy, a SECOND heavy is held
+  assert.equal(LIGHT(ok, R(1, 1)).admit, true);
+  assert.equal(HEAVY(ok, R(0)).admit, true);
+  // low load, healthy, pressure 1: two heavy slots as before
+  const low = win(10, {}, { cpu_busy_ppm: 300000 });
+  assert.equal(HEAVY(low, R(1, 1)).admit, true);
+  assert.equal(HEAVY(low, R(1, 1)).signals.heavy_slots, 2);
   const warn = win(10, { load1: 9 }, { load1: 9, cpu_busy_ppm: 300000, pressure_level: 2 });
   assert.equal(HEAVY(warn, R(0)).admit, true);
   assert.deepEqual(HEAVY(warn, R(1, 1)).reasons, ['held_heavy']);
 });
 
-// Real hostSnapshot with injected cumulative os.cpus() readings. The first reading also gives the core count.
+// Real hostSnapshot with injected cumulative os.cpus() readings. Call 1 gives the core count only; then ONE read per sample,
+// paired with that sample's now(). The fake clock gives samples at 20000 and 40000 (20 s gap) and now_ms 60000.
 const core = (user, nice, sys, idle, irq) => ({ model: 'm', speed: 1, times: { user, nice, sys, idle, irq } });
 const seqCpus = (...readings) => { let i = 0; return () => readings[Math.min(i++, readings.length - 1)]; };
 const cpuSnap = (cpusFn, o = {}) => hostSnapshot({ platform: 'darwin', exec: fakeExec([], { swap: () => 'total = 7168.00M  used = 10.00M  free = 7158.00M\n' }),
@@ -766,42 +774,91 @@ test('hostSnapshot measures CPU busy over the INTERVAL between two cumulative re
   // Since boot each core is ~99% idle (cumulative), but over the 20 s interval the cores were 90% busy (nice and irq count as busy).
   const r0 = [core(1000, 0, 0, 99000, 0), core(1000, 0, 0, 99000, 0)];
   const r1 = [core(16000, 0, 3000, 101000, 0), core(15000, 1000, 2000, 101000, 1000)];
-  const s = await cpuSnap(seqCpus(r0, r1));
+  const s = await cpuSnap(seqCpus(r0, r0, r1));
   assert.equal(s.cores, 2);
   assert.deepEqual(s.samples.map(x => x.cpu_busy_ppm), [null, 900000]);
   assert.deepEqual(admitHost(s, 'LIGHT', R(0), null).reasons, ['held_load']);              // load 9 on 2 cores, measured busy
   // Same cumulative history, idle interval (10% busy): available CPU, so high load alone no longer holds.
-  const idle = [core(2000, 0, 0, 108000, 0), core(2000, 0, 0, 108000, 0)];
-  const si = await cpuSnap(seqCpus(r0, idle));
+  const idle = [core(3000, 0, 0, 117000, 0), core(3000, 0, 0, 117000, 0)];
+  const si = await cpuSnap(seqCpus(r0, r0, idle));
   assert.deepEqual(si.samples.map(x => x.cpu_busy_ppm), [null, 100000]);
   assert.deepEqual(admitHost(si, 'LIGHT', R(0), null).reasons, ['held_hysteresis']);       // clean window (cold start)
-  // Rounds UP: 1 busy ms of 3 total is 333334 ppm, never understated.
-  const s3 = await cpuSnap(seqCpus([core(0, 0, 0, 0, 0)], [core(1, 0, 0, 2, 0)]));
+  // Rounds UP, never understated: 6667 busy of 20001 ms is 333333.3 -> 333334.
+  const s3 = await cpuSnap(seqCpus([core(0, 0, 0, 0, 0)], [core(0, 0, 0, 0, 0)], [core(6667, 0, 0, 13334, 0)]));
   assert.equal(s3.samples[1].cpu_busy_ppm, 333334);
+});
+
+test('hostSnapshot pairs each CPU read with its own timestamp: a delayed start cannot dilute a busy window with idle time', async () => {
+  // Simulated host: 8 s idle, then fully busy. The process pauses 8 s between start-up and sample 0's timestamp.
+  let T = 0;
+  const at = () => { const idle = Math.min(T, 8000), user = Math.max(0, T - 8000); return [core(user, 0, 0, idle, 0), core(user, 0, 0, idle, 0)]; };
+  let first = true;
+  const s = await hostSnapshot({ platform: 'darwin', exec: fakeExec([], { swap: () => 'total = 7168.00M  used = 10.00M  free = 7158.00M\n' }),
+    now: () => { if (first) { first = false; T += 8000; } return T; }, sleep: async ms => { T += ms; }, loadavg: () => [9, 9, 9], cpus: at });
+  assert.deepEqual(s.samples.map(x => x.cpu_busy_ppm), [null, 1000000]);   // the true 20 s interval, not 714286 (28 s incl. 8 s idle)
+  assert.deepEqual(admitHost(s, 'LIGHT', R(0), null).reasons, ['held_load']);
+});
+
+test('hostSnapshot plausibility: the tick delta must be 0.5x..1.5x of cores x sample gap, and the gap must be 15..30 s', async () => {
+  const r0 = [core(0, 0, 0, 0, 0), core(0, 0, 0, 0, 0)];
+  const per = (total) => [core(total / 4, 0, 0, total / 4, 0), core(total / 4, 0, 0, total / 4, 0)];   // total ms over 2 cores, 50% busy
+  // 2 cores x 20 s = 40000 ms expected.
+  for (const [total, want] of [[40000, 500000], [20000, 500000], [60000, 500000], [19996, null], [60004, null], [120000, null], [4000, null]]) {
+    const s = await cpuSnap(seqCpus(r0, r0, per(total)));
+    assert.equal(s.samples[1].cpu_busy_ppm, want, String(total));
+  }
+  // A 5 s pause between sample 1's timestamp and its read (idle) stays inside the band and dilutes at most to 80% busy: still holds.
+  const paused = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 5000, 0), core(20000, 0, 0, 5000, 0)]));
+  assert.equal(paused.samples[1].cpu_busy_ppm, 800000);
+  assert.deepEqual(admitHost(paused, 'LIGHT', R(0), null).reasons, ['held_load']);
+  // A 25 s idle pause (ratio 2.25) is rejected: unmeasured, so the conservative load hold.
+  const long = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 25000, 0), core(20000, 0, 0, 25000, 0)]));
+  assert.equal(long.samples[1].cpu_busy_ppm, null);
+  // Clock gap outside 15..30 s: no measurement even when the ticks match the gap.
+  for (const gap of [10000, 31000]) {
+    let t = 0; const g = await cpuSnap(seqCpus(r0, r0, per(2 * gap)), { now: () => (t += gap) });
+    assert.equal(g.samples[1].cpu_busy_ppm, null, String(gap));
+  }
 });
 
 test('hostSnapshot: an unreliable CPU interval is null (unmeasured), and with high load that holds held_load', async () => {
   const r0 = [core(1000, 0, 0, 9000, 0), core(1000, 0, 0, 9000, 0)];
-  const busyLater = (f) => [f(core(2000, 0, 0, 9500, 0)), core(2000, 0, 0, 9500, 0)];
+  const later = [core(6000, 0, 0, 24000, 0), core(6000, 0, 0, 24000, 0)];   // 2 x 20000 ms, 25% busy
+  const busyLater = (f) => [f(later[0]), later[1]];
   const cases = {
-    missing_key: seqCpus(r0, busyLater(c => ({ ...c, times: { user: 2000, nice: 0, sys: 0, idle: 9500 } }))),
-    backwards: seqCpus(r0, [core(500, 0, 0, 9500, 0), core(2000, 0, 0, 9500, 0)]),
-    zero_delta: seqCpus(r0, r0),
-    core_count_change: seqCpus(r0, [core(2000, 0, 0, 9500, 0), core(2000, 0, 0, 9500, 0), core(1, 0, 0, 1, 0)]),
-    non_finite: seqCpus(r0, busyLater(c => ({ ...c, times: { ...c.times, sys: NaN } }))),
-    infinite: seqCpus(r0, busyLater(c => ({ ...c, times: { ...c.times, idle: Infinity } }))),
-    negative: seqCpus([core(1000, 0, 0, 9000, -5), core(1000, 0, 0, 9000, 0)], busyLater(c => c)),
-    no_times: seqCpus(r0, [{}, {}]),
-    holes: seqCpus(r0, new Array(2)),
-    not_array: seqCpus(r0, null),
-    throws: (() => { let i = 0; return () => { if (i++ === 0) return r0; throw new Error('cpus failed'); }; })(),
+    missing_key: seqCpus(r0, r0, busyLater(c => ({ ...c, times: { user: 6000, nice: 0, sys: 0, idle: 24000 } }))),
+    backwards: seqCpus(r0, r0, [core(500, 0, 0, 24000, 0), later[1]]),
+    zero_delta: seqCpus(r0, r0, r0),
+    core_count_change: seqCpus(r0, r0, [...later, core(1, 0, 0, 1, 0)]),
+    non_finite: seqCpus(r0, r0, busyLater(c => ({ ...c, times: { ...c.times, sys: NaN } }))),
+    infinite: seqCpus(r0, r0, busyLater(c => ({ ...c, times: { ...c.times, idle: Infinity } }))),
+    negative: seqCpus(r0, [core(1000, 0, 0, 9000, -5), r0[1]], later),
+    no_times: seqCpus(r0, r0, [{}, {}]),
+    holes: seqCpus(r0, r0, new Array(2)),
+    not_array: seqCpus(r0, r0, null),
+    throws: (() => { let i = 0; return () => { if (i++ < 2) return r0; throw new Error('cpus failed'); }; })(),
   };
   for (const [name, fn] of Object.entries(cases)) {
     const s = await cpuSnap(fn);
     assert.deepEqual(s.samples.map(x => x.cpu_busy_ppm), [null, null], name);
     assert.deepEqual(admitHost(s, 'LIGHT', R(0), null).reasons, ['held_load'], name);
   }
+  // Sanity: the same readings with valid counters measure (so the cases above are null for their defect alone).
+  assert.equal((await cpuSnap(seqCpus(r0, r0, later))).samples[1].cpu_busy_ppm, 250000);
   // No real interval: the clock did not advance between the two readings.
-  const flat = await cpuSnap(seqCpus(r0, busyLater(c => c)), { now: () => 20000 });
+  const flat = await cpuSnap(seqCpus(r0, r0, later), { now: () => 20000 });
   assert.equal(flat.samples[1].cpu_busy_ppm, null);
+});
+
+test('CPU-aware: available needs EVERY interval of the window measured; one measured interval beside an unmeasured one is not enough', () => {
+  const three = (a, b, c) => snap({ now_ms: T0 + 41000, samples: [S({ t_ms: T0, ...a }), S({ t_ms: T0 + 20000, ...b }), S({ t_ms: T0 + 40000, ...c })] });
+  const partial = LIGHT(three({ load1: 9 }, { load1: 9, cpu_busy_ppm: null }, { cpu_busy_ppm: 100000 }), R(0));
+  assert.deepEqual(partial.reasons, ['held_load']);
+  assert.equal(partial.signals.cpu_measured, false);
+  assert.equal(partial.signals.cpu_busy_max_ppm, 100000);
+  assert.deepEqual(LIGHT(three({ load1: 9 }, { cpu_busy_ppm: 100000 }, {}), R(0)).reasons, ['held_load']);
+  assert.equal(LIGHT(three({ load1: 9 }, { load1: 9, cpu_busy_ppm: 200000 }, { cpu_busy_ppm: 100000 }), R(0)).admit, true);
+  // a one-sample window is unmeasured, even if the sample carries a value
+  const one = snap({ samples: [S({ t_ms: T0 + 20000, load1: 9, cpu_busy_ppm: 100000 })] });
+  assert.deepEqual(LIGHT(one, R(0)).reasons.includes('held_load'), true);
 });

@@ -334,7 +334,8 @@ export const HOST_POLICY = Object.freeze({
   load_den: 5,                   // load15 is NOT evaluated (a lagging 15-min average: it holds for minutes after a burst, forever under steady load)
   // High load holds (held_load) only when measured CPU does not show capacity is available. Load average counts runnable and
   // short-waiting threads, not CPU saturation (ASSESS-HOST-ADMISSION-LOAD-2026-11-29: load above 60% of cores while the CPU was
-  // 34-54% busy). Available = the window has >= 1 valid interval measurement (cpu_busy_ppm) and none is >= this threshold.
+  // 34-54% busy). Available = EVERY interval of the window is measured (cpu_busy_ppm on every sample after the first) and none
+  // is >= this threshold. High load still keeps ONE heavy slot (heavy_slots_healthy needs no high load).
   // 750000 ppm = 75% busy (idle under 25%: about a quarter of the cores free), well above the 34-54% busy seen on the live host.
   // No valid measurement in the window = unmeasured = the plain load hold (never easier to admit).
   cpu_busy_hold_ppm: 750000,
@@ -457,9 +458,11 @@ export function admitHost(snapshot, cls, running, history) {
   // load1 and load5 only: load15 is lagging history, not current availability.
   const loadHigh = samples.some(x => ['load1', 'load5'].some(k => x[k] * HOST_POLICY.load_den >= cores * HOST_POLICY.load_num));
   // Measured CPU (interval busy fraction, exact integers). The whole window counts here too: any busy interval keeps the hold.
+  // Measured means EVERY interval of the window is measured (every sample after the first carries a valid cpu_busy_ppm): one
+  // measured interval beside an unmeasured one cannot vouch for the unmeasured part. A one-sample window is unmeasured.
   const measured = samples.filter(x => isInt(x.cpu_busy_ppm)).map(x => x.cpu_busy_ppm);
-  const cpuMeasured = measured.length > 0;
-  const cpuBusyMax = cpuMeasured ? Math.max(...measured) : null;
+  const cpuMeasured = samples.length >= 2 && samples.slice(1).every(x => isInt(x.cpu_busy_ppm));
+  const cpuBusyMax = measured.length > 0 ? Math.max(...measured) : null;
   const cpuAvailable = cpuMeasured && cpuBusyMax < HOST_POLICY.cpu_busy_hold_ppm;
   if (loadHigh && !cpuAvailable) holds.push('held_load');
   if (providers > 0) holds.push('held_provider');
@@ -487,7 +490,9 @@ export function admitHost(snapshot, cls, running, history) {
   const resumed = base.state !== 'held' || clean_streak >= HOST_POLICY.clean_samples_to_resume;
   const healthy = clean && resumed;
   const pressure_warn = samples.some(x => x.pressure_level === 2);   // window-wide
-  const heavy_slots = healthy && !pressure_warn ? HOST_POLICY.heavy_slots_healthy : HOST_POLICY.heavy_slots_default;
+  // High load keeps ONE heavy slot even when the CPU is available (the pre-CPU-aware limit, preserved literally): available CPU
+  // admits LIGHT work and the first HEAVY slot, never a second heavy suite beside a running one on a loaded host.
+  const heavy_slots = healthy && !pressure_warn && !loadHigh ? HOST_POLICY.heavy_slots_healthy : HOST_POLICY.heavy_slots_default;
   const reasons = [...holds];
   if (clean && !resumed) reasons.push('held_hysteresis');
   // HEAVY occupancy comes only from the caller's `running.heavy` (wave journal); real suites are serialized at execution time by the host-provided heavy-suite wrapper (not part of this repository).
@@ -508,8 +513,9 @@ export function admitHost(snapshot, cls, running, history) {
  *   1. sysctl -n kern.memorystatus_vm_pressure_level  -> parsePressure, grammar /^[124]\n?$/
  *   2. sysctl -n vm.swapusage                        -> parseSwapUsedKb100, grammar below (one record)
  *   3. os.loadavg()                                  -> array of exactly 3, finite >= 0 (range-checked in admitHost)
- *   4. os.cpus() times {user,nice,sys,idle,irq}      -> cpuTimes/cpuBusyPpm: finite safe integers >= 0, same core count, no counter
- *                                                       going backwards, positive total and clock delta; anything else = null (unmeasured)
+ *   4. os.cpus() times {user,nice,sys,idle,irq}      -> cpuTimes/cpuBusyPpm: safe integers >= 0, same core count, no counter going
+ *                                                       backwards, clock delta inside the 15..30 s sample gap, tick delta within
+ *                                                       0.5x..1.5x of cores x clock delta; anything else = null (unmeasured)
  *   5. injected now()/cpus()/providerErrors/platform -> range/type validated in admitHost
  *   6. caller-supplied snapshot, cls, running, history -> validated in admitHost
  *   No other external text is read or parsed (vm_stat and ps are NOT used by the host path).
@@ -556,10 +562,16 @@ function cpuTimes(reading) {
 /**
  * CPU busy over the INTERVAL between two cumulative readings, in ppm rounded UP (never understated):
  * busy = delta(user+nice+sys+irq) / delta(user+nice+sys+idle+irq), summed over all cores. A cumulative reading alone is never used.
- * null (= unmeasured) unless: both readings valid, same core count, no counter went backwards, total delta > 0, clock delta > 0.
+ * Each reading is taken at the SAME moment as its sample's t_ms, so the measured interval is the sample gap.
+ * null (= unmeasured) unless: both readings valid, same core count (= cores), no counter went backwards, the clock delta is
+ * inside the policy's 15..30 s sample gap, and the PLAUSIBILITY check holds: the total tick delta (all five fields, all cores,
+ * in ms) is within 0.5x..1.5x of cores x clock delta (exact integers). The band absorbs tick granularity and a short scheduling
+ * pause between a timestamp and its read; a larger mismatch means the CPU interval is not the sampled interval (a delayed
+ * read, a suspended host, a counter in other units), so the busy fraction could be diluted by time outside the window.
  */
-function cpuBusyPpm(prev, cur, dtMs) {
-  if (prev === null || cur === null || prev.length !== cur.length || !(dtMs > 0)) return null;
+function cpuBusyPpm(prev, cur, dtMs, cores) {
+  if (prev === null || cur === null || prev.length !== cores || cur.length !== cores || !isInt(dtMs)
+    || dtMs < HOST_POLICY.sample_gap_min_ms || dtMs > HOST_POLICY.sample_gap_max_ms) return null;
   let busy = 0, total = 0;
   for (let i = 0; i < cur.length; i++) for (let j = 0; j < CPU_FIELDS.length; j++) {
     const d = cur[i][j] - prev[i][j];
@@ -568,20 +580,21 @@ function cpuBusyPpm(prev, cur, dtMs) {
     if (CPU_FIELDS[j] !== 'idle') busy += d;
   }
   if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(busy * PPM)) return null;
+  const expected = cores * dtMs;   // ms of CPU time the sampled interval contains
+  if (2 * total < expected || 2 * total > 3 * expected) return null;   // plausibility: 0.5x..1.5x
   return Math.ceil(busy * PPM / total);
 }
 /**
  * The only I/O reader for admitHost. Every source is injectable. Takes `samples` readings `intervalMs`
  * apart (default 2 x 20 s, inside the accepted 15..30 s window). Strict parsing: garbled output yields
- * null fields, which admitHost treats as snapshot_unavailable. os.cpus() is read once up front (core count, and the baseline
- * CPU reading) and once per later sample; each later sample carries cpu_busy_ppm over the interval since the previous reading
- * (the first sample is null: no interval ends there). An unreliable interval is null (unmeasured), never an error.
+ * null fields, which admitHost treats as snapshot_unavailable. os.cpus() is read once up front for the core count only, and
+ * once at EVERY sample, paired with that sample's t_ms (no separate baseline). Each later sample carries cpu_busy_ppm over the
+ * interval since the previous sample (the first is null: no interval ends there). An unreliable interval is null, never an error.
  */
 export async function hostSnapshot(probe = {}) {
   const platform = probe.platform ?? process.platform;
   const readCpus = probe.cpus ?? cpus;
-  const first = readCpus();
-  const cores = first.length;
+  const cores = readCpus().length;
   const safeCpus = () => { try { return cpuTimes(readCpus()); } catch { return null; } };
   const now = probe.now ?? Date.now;
   const sleep = probe.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
@@ -591,15 +604,15 @@ export async function hostSnapshot(probe = {}) {
   const loadavg = probe.loadavg ?? loadavgOs;
   const base = { schema: HOST_SNAPSHOT_SCHEMA, platform, cores, now_ms: null, samples: [], provider_errors: probe.providerErrors ?? [] };
   if (platform !== 'darwin') return base;
-  let prevCpu = cpuTimes(first), prevT = null;
+  let prevCpu = null, prevT = null;
   for (let i = 0; i < count; i++) {
     if (i > 0) await sleep(intervalMs);
     const la = loadavg();
     const [l1, l5, l15] = Array.isArray(la) && la.length === 3 ? la : [null, null, null];
     const t = now();
-    const cpu = i === 0 ? prevCpu : safeCpus();   // sample 0 uses the up-front reading (taken just before it): no interval ends there
-    const cpu_busy_ppm = i === 0 ? null : cpuBusyPpm(prevCpu, cpu, t - prevT);
-    if (cpu !== null && cpu.length !== cores) prevCpu = null; else prevCpu = cpu;
+    const cpu = safeCpus();   // read at the same moment as t_ms: the CPU interval is the sample interval
+    const cpu_busy_ppm = i === 0 ? null : cpuBusyPpm(prevCpu, cpu, t - prevT, cores);
+    prevCpu = cpu;
     prevT = t;
     base.samples.push({ t_ms: t, pressure_level: parsePressure(run(BIN.sysctl, ['-n', 'kern.memorystatus_vm_pressure_level'])), swap_used_kb100: parseSwapUsedKb100(run(BIN.sysctl, ['-n', 'vm.swapusage'])), load1: l1, load5: l5, load15: l15, cpu_busy_ppm });
   }

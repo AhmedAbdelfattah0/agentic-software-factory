@@ -102,18 +102,21 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   in the window holds with `held_pressure`; level 1 and 2 samples both count as clean for hysteresis. Level 2 never blocks, but it does not open the second HEAVY slot: that needs level 1 on every sample of the window (`pressure_warn` is window-wide: any level-2 sample). Level 4 is a
   pragmatic threshold, subject to real-world validation, not a proven safety boundary; swap growth, load and
   provider errors keep their own holds. Load: `held_load` fires only when some sample in the window has `load1` or
-  `load5` at or above 60% of cores AND the CPU is not shown to be available. Available means the window has at least one
-  valid CPU measurement and none of them is at or above `cpu_busy_hold_ppm` (750000 ppm, 75% busy). Each sample may carry
+  `load5` at or above 60% of cores AND the CPU is not shown to be available. Available means EVERY interval of the window
+  has a valid CPU measurement (every sample after the first) and none of them is at or above `cpu_busy_hold_ppm` (750000 ppm, 75% busy). Each sample may carry
   `cpu_busy_ppm`: the busy fraction (user+nice+sys+irq over the total including idle, summed over all cores, rounded up)
   of the interval ENDING at that sample, computed by `hostSnapshot` from the DELTA of two cumulative `os.cpus()` readings,
-  never from one cumulative reading. It is absent or null (unmeasured) for the first sample of a window and for an
-  unreliable interval (a malformed or missing counter, a counter going backwards, a core-count change, a zero total or
-  clock delta). With no valid measurement in the window the rule is the plain load hold (unmeasured CPU never makes
+  never from one cumulative reading; each reading is taken at the same moment as its sample's timestamp (no separate
+  baseline). It is absent or null (unmeasured) for the first sample of a window and for an unreliable interval (a
+  malformed or missing counter, a counter going backwards, a core-count change, a clock delta outside the 15..30 s
+  sample gap, or a total tick delta outside 0.5x..1.5x of cores x clock delta, which means the CPU interval is not the
+  sampled one and could be diluted by time outside the window). With no valid measurement in the window the rule is the plain load hold (unmeasured CPU never makes
   admission easier); a present but malformed `cpu_busy_ppm` is `snapshot_unavailable`. `load15` is still read and
   validated but never holds: it is a lagging 15-minute average that stays above the limit for minutes after a burst and
   forever under a steady load, and load averages count waiting threads, not CPU saturation (the live host held on load
-  alone at 34-54% CPU busy). A high-load window with available CPU is clean, so it counts for hysteresis and can open the
-  second HEAVY slot like any other clean window. The signals report `load_high`, `load1_max`, `load5_max`,
+  alone at 34-54% CPU busy). A high-load window with available CPU is clean, so it counts for hysteresis and admits LIGHT work
+  and the first HEAVY slot, but high load (load1/load5) keeps ONE HEAVY slot, as before this rule: the second HEAVY slot
+  still needs a healthy window with no `pressure_warn` and no high load. The signals report `load_high`, `load1_max`, `load5_max`,
   `cpu_measured`, `cpu_busy_max_ppm` and `cpu_available`. Hold reasons: `held_pressure`, `held_swap`, `held_load`, `held_provider`, `held_heavy`,
   `held_hysteresis`, `held_resample`. Caller contract: a host that is recovering (`held_hysteresis`)
   needs two clean samples, each at least 15 s after the previous counted one, and the next sample must
