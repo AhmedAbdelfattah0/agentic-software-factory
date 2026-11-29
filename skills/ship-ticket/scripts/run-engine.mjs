@@ -940,7 +940,7 @@ export async function reconcileDeadlines(ctx) {
     // D11: the sweep is the recovery pass the supervisor runs whatever the engine's next step is, so a transient cause never
     // leaves a supervised ticket parked: attempts a crashed engine command left are settled (never signalled while live), what
     // git could not answer is decided from the attempts' own records, and spent hazards clear (owning worktree only)
-    if (!E.foreign) {
+    if (!E.foreign && !E.verifyBinding().length) { // like drive/resume/mark: nothing is recorded under a drifted plan or DAG
       await reconcile(E, 0);
       const cleared = [...recheckUnknown(E), ...clearSpent(E.S)];
       if (cleared.length) note(E.S, 'RECHECKED', { cleared_judgments: cleared });

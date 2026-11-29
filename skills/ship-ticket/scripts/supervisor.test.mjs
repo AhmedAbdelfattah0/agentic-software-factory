@@ -1065,9 +1065,11 @@ test('D11B a succession call refused on the engine run lock is a wait (re-attemp
   assert.deepEqual(J2.blocked.T1.rca.differs, 'd');
 });
 
-test('D11B the two-round rule is per candidate line: FAILs of an earlier succession generation do not re-enter recovery; two on the new line do', () => {
+test('D11B the two-round rule is per candidate line: FAILs before the RCA\'s generation do not re-enter recovery; two on the new line do; a generation without an RCA resets nothing', () => {
   const fail = (kind, generation) => ({ review_execution: `rx${generation}`, kind, outcome: 'FAIL', generation });
-  const S = { succession: { g: 1 }, review_chain: [fail('original', 0), { kind: 'repair' }, fail('confirmation', 0)] };
+  const base = { succession: { g: 1, generations: [{ g: 1, kind: 'base' }] }, review_chain: [fail('original', 0), { kind: 'repair' }, fail('confirmation', 0)] };
+  assert.equal(failedRounds(base), 2, 'a moved base (no RCA) opens no new line: still two FAILs, so the RCA is owed');
+  const S = { succession: { g: 1, generations: [{ g: 1, kind: 'correction', rca: { differs: 'd', evidence: ['e'] } }] }, review_chain: [fail('original', 0), { kind: 'repair' }, fail('confirmation', 0)] };
   assert.equal(failedRounds(S), 0, 'the RCA-recorded succession opened a new line');
   S.review_chain.push(fail('original', 1));
   assert.equal(failedRounds(S), 1);

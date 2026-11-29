@@ -290,12 +290,15 @@ const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === ke
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
 /**
  * Failed review rounds of the engine's review chain on the CURRENT candidate line (original or confirmation FAIL records): on a
- * succession run, the FAILs of the current generation (PR-4b stamps each accepted review with it). The two-round rule is per
- * line: after two FAILs the RCA must name a different, evidence-backed path; the succession it records opens a new line, and
- * two FAILs on that line require a new RCA. Without succession nothing resets it (never a third repair round of one line).
+ * succession run, the FAILs since the last generation that carries an RCA (PR-4b stamps each accepted review with its
+ * generation). The two-round rule is per line: after two FAILs the RCA must name a different, evidence-backed path; the
+ * succession it records opens a new line, and two FAILs on that line require a new RCA. A generation without an RCA (a moved
+ * base, a mode change) resets nothing, and without succession nothing resets it (never a third repair round of one line).
  */
-export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL'
-  && (r.generation ?? 0) === (S?.succession?.g ?? 0)).length;
+export const failedRounds = (S) => {
+  const line = (S?.succession?.generations ?? []).filter((g) => isObj(g?.rca)).at(-1)?.g ?? 0; // the line the last RCA opened
+  return (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && (r.generation ?? 0) >= line).length;
+};
 const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution === c.rx && r.kind === c.kind);
 
 // ---------------------------------------------------------------------------------------------------- launch ops
@@ -474,7 +477,7 @@ function classify(ctx, o, env) {
   const ran = gate === null ? moved || (isObj(out) && out.schema === STATUS_SCHEMA && typeof out.outcome === 'string')
     : Array.isArray(S?.events) ? after.some((e) => e.type === 'GATE' && e.gate === gate) : moved;
   if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out, at,
-    ...(gate === null && isObj(out) && out.outcome === 'waiting' && (!moved || after.some((e) => e.type === 'INFRA_RETRY')) ? { wait: true } : {}) };
+    ...(gate === null && isObj(out) && out.outcome === 'waiting' && (!moved || after.some((e) => e.type === 'INFRA_RETRY' || e.type === 'UNIT_CHECK_RETRY')) ? { wait: true } : {}) };
   if (coded && !/^lock_/.test(coded)) return { outcome: 'refused', code: coded, reason: out.reasons?.[0] ?? null, at };
   return { outcome: 'nothing_ran', cause, wait: true, at };
 }
@@ -500,6 +503,8 @@ async function settle(J, ctx, o) {
     if (gen) return J.move(o.op_id, 'recorded', { result: { outcome: 'succeeded', via: 'probe', detail: { generation: gen.g, kind: gen.kind } } });
     return reprobe('no succession generation records this call yet');
   }
+  if (o.state === 'intent' && !o.pid && J.doc.blocked[o.ticket]) // nothing runs after a Block; the never-released op ran nothing
+    return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the ticket is Blocked' } });
   if (o.state === 'intent' && !o.pid) {
     const t = ctx.ticket(o.ticket);
     // never released: re-act under the same id, unless the engine state moved past the generation it was decided at

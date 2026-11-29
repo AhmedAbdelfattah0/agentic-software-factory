@@ -146,7 +146,7 @@ async function lane(t, lanes, index, family) {
     assert.deepEqual(x.seen.slice(0, x.fired), hits.slice(0, k), `crash point ${k} (${key}) fired on a path that differs from the reference: ${trace(x)}`);
     // An exception inside unit-check runCheck's launch try block (its 'running' commit, the
     // unit-check-running hook) is absorbed as a runner start failure: the unreleased runner is
-    // killed and the check retried once (UNIT_CHECK_RETRY, no recheck spent). Not a crash.
+    // killed and the check is left unchecked for the next command (UNIT_CHECK_RETRY, no evidence, D11). Not a crash.
     const absorbed = !x.r.error;
     if (absorbed) assert.ok(d.raw().events.some(e => e.type === 'UNIT_CHECK_RETRY'), `crash point ${k} (${key}) fired but neither crashed nor was absorbed: ${trace(x)}`);
     else assert.match(x.r.error.message, /crash at/);

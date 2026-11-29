@@ -373,9 +373,7 @@ PROVE and REVIEW have separate limits:
   amount) never stops, warns, re-plans or returns to the owner
   ([references/execution-harness.md](references/execution-harness.md) "Token
   telemetry"). The number of rounds is telemetry and never stops anything (owner
-  D11); a defect that failed in the previous round and still fails is NOT progress,
-  whatever new defects appear beside it, so a new failure never masks a recurring
-  one. Repeated identical failure leads to a diagnosis and a different approach. No signature
+  D11); repeated identical failure leads to a diagnosis and a different approach. No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
 - REVIEW may apply at most one consolidated candidate repair batch followed by

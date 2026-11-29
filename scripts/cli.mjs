@@ -1555,6 +1555,9 @@ function cmdValidate() {
 // `scope` limits each term to the skills that can legitimately be talking about
 // it, plus the repo guidance files. A term with no scope applies everywhere.
 const RETIRED_VOCABULARY = [
+  // D11 (owner standing decision, 2026-11-28): no counter, round or retry ceiling ends work; counts are telemetry.
+  [/\b6 corrective rounds\b|\b6-round backstop\b|\bcapped at 1\b|\bretry cap is unchanged\b/gi,
+    'D11: corrective rounds, retries and probes are telemetry; no backstop, retry cap or probe budget ends work', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   // D10 (owner, 2026-11-28): execution duration is passive telemetry; no deadline, watchdog or time ceiling stops work.
   [/\benforce(?:s)? its deadline and cancel\b|\bSet the watchdog to the remaining ceiling\b|\benforceable primary-review deadlines? missing\b|\bverified\s+deadline\/cancellation route\b|\bdeadline\/cancellation capability\b/gi,
     'D10: execution duration is passive telemetry; no review deadline, watchdog or cancellation route is required', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],

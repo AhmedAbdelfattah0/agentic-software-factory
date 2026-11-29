@@ -17,7 +17,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { cpSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { cpSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { init, drive, mark, reconcileDeadlines, status } from './run-engine.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
@@ -137,6 +137,31 @@ test('D11B-E7 ownership_unavailable with clean writes resolves by itself once gi
   assert.equal(s.nodes.a.state, 'done', 'the attempt\'s own result is recorded');
   assert.equal(fx.runs('a').length, 1);
   assert.notEqual(launches(await next(fx)), null, 'the supervisor continues the run');
+});
+
+test('D11B-E9 quiescence_unknown on a worker is not terminal: once its group is proven gone, the sweep settles it from its own envelope', { skip: SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, behaviour: { a: { exit: 1 } } });
+  await init(fx.ctx());
+  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  assert.ok(codes(r).includes('quiescence_unknown'), JSON.stringify(r.judgments));
+  assert.equal(r.nodes.a.state, 'failed');
+  await reconcileDeadlines(fx.ctx()); // the supervisor's sweep, with the real group probe
+  const s = await status(fx.ctx());
+  assert.deepEqual(codes(s), [], JSON.stringify(s.judgments));
+  assert.equal(s.nodes.a.state, 'pending', 'its own envelope (a provider error, nothing written) requeues it');
+  assert.equal(launches(await next(fx)), 'drive');
+});
+
+test('D11B-E10 the sweep records nothing while the approval binding has drifted (like drive, resume and mark)', { skip: SKIP }, async (t) => {
+  const { fx, restore } = await brokenSnapshot(t, { 'src/a.txt': 'a1' });
+  restore();
+  const dag = readFileSync(fx.dagFile, 'utf8');
+  writeFileSync(fx.dagFile, dag + ' ');
+  await reconcileDeadlines(fx.ctx());
+  assert.ok(fx.readState().judgments.some(j => j.code === 'ownership_unavailable'), 'nothing decided under a drifted DAG');
+  writeFileSync(fx.dagFile, dag);
+  await reconcileDeadlines(fx.ctx());
+  assert.equal(fx.readState().judgments.some(j => j.code === 'ownership_unavailable'), false);
 });
 
 test('D11B-E8 source guard: no retry ceiling on engine attempts or mark, and no unit allowance refusal remains', () => {

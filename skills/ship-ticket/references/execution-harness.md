@@ -891,8 +891,8 @@ unwritable log only degrades telemetry. A repair goes through the RED barrier (i
 inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
-(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress
-(a defect that still fails is never progress), and two consecutive rounds without progress stop it; the round
+(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
+and two consecutive rounds without progress stop it; the round
 count itself stops nothing (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a

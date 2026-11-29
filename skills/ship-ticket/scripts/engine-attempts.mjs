@@ -429,10 +429,15 @@ export async function reconcile(E, wait) {
   for (const a of E.S.attempts) {
     if (E.live.has(a.attempt_id)) continue;
     const runner = RUNNER_KINDS.includes(a.kind);
-    // A worker left 'unknown' (its item already failed with a judgment) is retired, releasing its
-    // locks, once its group is proven gone (retire kills survivors). Until then it is live: keeps its
-    // locks and blocks dispatch, so a node marked failed->pending never runs beside it.
-    if (!runner && a.status === 'unknown') { if (!(await retire(E.S, a, E.alive, 'abandoned'))) live = true; continue; }
+    // A worker left 'unknown' (its item failed with quiescence_unknown) is settled again through the one owner once its group
+    // can be proven gone (D11: its own envelope, or the crash path, decides; an attempt that changed nothing is requeued). An
+    // envelope that is still not its valid result keeps the strict path: retired (survivors killed), the item stays failed.
+    // Until then it is live: keeps its locks and blocks dispatch, so a node marked failed->pending never runs beside it.
+    if (!runner && a.status === 'unknown') {
+      if ((await settle(E, a, { wait })) === 'live') { live = true; continue; }
+      if (a.status === 'unknown' && !(await retire(E.S, a, E.alive, 'abandoned'))) live = true;
+      continue;
+    }
     if (!(runner ? ['intent', 'running', 'unknown'] : UNSETTLED).includes(a.status)) continue;
     if ((runner ? await settleRunner(E, a) : await settle(E, a, { wait })) === 'live') live = true;
   }

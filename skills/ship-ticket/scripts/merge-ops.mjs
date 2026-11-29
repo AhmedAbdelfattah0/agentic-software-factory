@@ -948,7 +948,9 @@ export async function settleMerge(J, ctx, o) {
 async function settleMergeOp(J, ctx, o) {
   const { deps } = ctx;
   if (o.state === 'intent' && !o.pid) {
-    if (o.op !== MERGE_OP) return ctx.act(J, ctx, o); // a read-only child never released: nothing ran, act now
+    if (J.doc.blocked[o.ticket]) return o; // nothing runs after a Block
+    // a read-only child never released: nothing ran, act now; one re-armed on an unreadable provider read waits its pace (D11)
+    if (o.op !== MERGE_OP) return retryDue(Date.parse(o.wait?.last_at ?? ''), o.wait?.count ?? 0, nowOf(ctx)) ? ctx.act(J, ctx, o) : o;
     // a merge op: a waiting one is re-run by mergeStep (fresh owner_publish, fresh input); a never-released one is a launch failure
     return isWaiting(o) ? o : publishLaunchFailed(J, o, 'never_released', null, nowOf(ctx));
   }
@@ -1008,7 +1010,7 @@ async function probeStep(J, ctx, o) {
   const last = probes.at(-1)?.result;
   if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile' } });
   if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
-  if (!t) return o;
+  if (!t || J.doc.blocked[o.ticket]) return o; // nothing runs after a Block
   // D11: the merge is never replayed; probing (read-only) continues, paced, while GitHub can still answer
   if (!retryDue(probes.length ? o.last_probe_at : undefined, probes.length, nowOf(ctx))) return o;
   o = await J.update(o.op_id, { last_probe_at: nowOf(ctx) });
