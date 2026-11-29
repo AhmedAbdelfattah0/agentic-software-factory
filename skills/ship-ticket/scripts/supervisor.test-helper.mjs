@@ -47,8 +47,11 @@ if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
-// the engine refused before doing anything; like run-engine.mjs main (D11) it prints the refusal code on stdout too
-const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); if (code.startsWith('lock_')) process.stdout.write(JSON.stringify({ code })); process.exit(1); };
+// the engine refused before doing anything; like run-engine.mjs main (D11) it prints every coded refusal on stdout too
+const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); process.stdout.write(JSON.stringify({ code })); process.exit(1); };
+// D11 review: a TRANSIENT failure (the command is SIGKILLed) on the first two launches, then the command runs normally
+if (beh === 'kill_twice') { const f = path.join(W, 'killed-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); process.kill(process.pid, 'SIGKILL'); } }
 if (beh === 'lock') refuseCoded('lock_held');
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); refuseCoded('lock_held'); } }
 if (beh === 'bad_input') refuseCoded('bad_input'); // a deterministic refusal: the same cause every time

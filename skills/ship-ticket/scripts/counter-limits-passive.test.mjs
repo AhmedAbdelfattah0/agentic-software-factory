@@ -103,8 +103,9 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
     [/\bREPAIR_RESERVE\b|\bceilingRefused\b|ceiling_refused: true/, 'the unit allowance refusal of a repair'],
     [/rounds\.length > 64/, 'the debate round cap'],
   ];
-  // PR-6a's publication ops keep the one count the owner kept: CONSECUTIVE genuine launch failures (a real infrastructure
-  // failure, nothing ran); a wait there is never counted. Every other source carries no count Block at all.
+  // PR-6a/6b's publication and merge ops still Block after CONSECUTIVE genuine launch failures (nothing ran: a real
+  // infrastructure failure); a wait there is never counted. This bound is an OPEN OWNER-DECISION item (D11 review MINOR-1:
+  // no owner ruling records it); it is pinned here only so a change to it is deliberate. Every other source has no count Block.
   const GENUINE_LAUNCH_FAILURES = new Set(['publish-ops.mjs']);
   for (const f of SOURCES) for (const [re, what] of REMOVED) {
     if (GENUINE_LAUNCH_FAILURES.has(f) && what.startsWith('the supervisor')) continue;
@@ -123,6 +124,11 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
   // The replacement is the existing no-progress path only: the same cause on the same evidence twice.
   assert.match(src('run-engine.mjs'), /throw coded\('no_progress'/);
   assert.match(src('supervisor.mjs'), /parked: 'no_progress'/);
+  // owner clarification 2026-11-29: an identical repeat is DIAGNOSED by the existing recovery (RCA, then a different path
+  // through succession, or a Block carrying the evidence), never parked or Blocked because it happened twice
+  assert.match(src('supervisor.mjs'), /if \(!prior && g\.stuck\) return recover\(J, ctx, t, S, repeatOf\(op, g, seqOf\(S\)\)\);/);
+  assert.match(src('supervisor.mjs'), /if \(!prior && g\.stuck\) return recover\(J, ctx, t, ctx\.deps\.readState\(t\), repeatOf\(prefix, g, seq\)\);/);
+  assert.doesNotMatch(src('supervisor.mjs'), /g\.stuck\) return \{ parked/, 'an identical repeat never parks');
   // Waits are never counted: a host hold and a held run lock re-try without limit.
   assert.match(src('supervisor.mjs'), /const isWait = \(r\) => r\?\.outcome === 'held' \|\| \(r\?\.outcome === 'nothing_ran' && LOCK_CODES\.has\(r\.cause\)\);/);
 });

@@ -95,7 +95,15 @@ function retryBasis(E, n) {
   const prompt = n.promptFile ? io.readIfExists(n.promptFile) : null;
   return { reason: n.reason ?? null, candidate: c.candidate_id ?? (snap ? sha(JSON.stringify(snap)) : null), prompt: prompt === null ? null : sha(prompt) };
 }
-const sameBasis = (a, b) => b.candidate !== null && a?.candidate === b.candidate && a.reason === b.reason && a.prompt === b.prompt;
+/**
+ * D11 (reviews: Opus MINOR-2, Fable MAJOR-3): a PROVIDER or INFRASTRUCTURE failure reason (a provider error exit, a spawn
+ * error, a launcher that failed to spawn, a worker that left no output file or died without an envelope, git unable to
+ * snapshot) is a real condition to wait for and resume, never no-progress evidence: a retry after it is always accepted,
+ * byte change or not. Only the engine's own deterministic findings (a write outside the write set, a refused dispatch,
+ * unproven quiescence) can prove that an identical retry makes no progress.
+ */
+const TRANSIENT_REASON = /^(?:provider error|spawn error|launcher spawn failed|worker left no output file|worker died without an envelope|ownership check unavailable)/;
+const sameBasis = (a, b) => b.candidate !== null && !TRANSIENT_REASON.test(b.reason ?? '') && a?.candidate === b.candidate && a.reason === b.reason && a.prompt === b.prompt;
 
 /**
  * The run's files (S1: lib/run-placement.mjs, the one placement resolver). An existing state decides its placement
@@ -1125,9 +1133,10 @@ if (isEntrypoint(import.meta.url)) {
     if (r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true))) process.exitCode = 2;
   }).catch(e => {
     process.stderr.write(`run-engine: ${e.message}\n`);
-    // D11: a held run lock is also printed on stdout, so a caller (the supervisor) tells that WAIT from a repeated refusal
-    // (no progress). Only the lock codes: every other failure's output is unchanged.
-    if (e.code === 'lock_held' || e.code === 'lock_timeout') process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
+    // D11: every CODED refusal is also printed on stdout, so a caller (the supervisor) tells an engine refusal (the only
+    // no-progress evidence when it repeats unchanged) from a transient failure (a signal, a launch error: a wait). An
+    // uncoded error prints nothing on stdout.
+    if (typeof e.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(e.code)) process.stdout.write(JSON.stringify({ code: e.code }) + '\n');
     process.exitCode = 1;
   });
 }

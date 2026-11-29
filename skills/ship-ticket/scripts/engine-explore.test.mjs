@@ -12,7 +12,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { POSIX } from './engine-test-fixture.mjs';
 import { Driver, explore, twoUnitWorld, twoUnitRoots, PASS_CMD } from './engine-explore.test-helper.mjs';
 import { drive } from './run-engine.mjs';
@@ -46,7 +47,8 @@ test('exploration: two units + a unit-less integration node, ceilings 0-4: no pr
   assert.ok(total('repairs_bound') > 0, 'a repaired unit was bound to its confirmation candidate');
   assert.ok(total('unit_review_terminal') > 0, 'a unit review ended terminal');
   assert.ok(total('ship_ready') > 0, 'SHIP_READY was reached');
-  assert.ok(total('no_progress') > 0, 'an identical retry of the integration node was refused as no_progress (D11)');
+  // D11 (reviews): a provider failure is never no-progress, so the explored integration retries are accepted; the identical
+  // retry after an engine finding (refused no_progress) is pinned by gap A below, which the P9 mutant must fail.
   assert.ok(total('past_limit') > 0, 'unit cycles were recorded past the configured unitRecheckCeiling: telemetry, never a stop (D11)');
 });
 
@@ -59,31 +61,29 @@ async function steps(d, actions) {
   return out;
 }
 
-test('gap A: an integration node spanning two units fails, is retried, fails again identically (no_progress, D11); units and their reviews are untouched, ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
-  const d = await Driver.create(t, twoUnitWorld('fail'), { unitRecheckCeiling: 4 });
+test('gap A: an integration node spanning two units is refused at dispatch (its prompt is gone: an engine finding), retried, refused again identically (no_progress, D11); restoring the prompt is a changed approach; units stay verified', { skip: WIN_SKIP }, async (t) => {
+  const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 4 });
+  const prompt = join(d.fx.root, 'prompt-i.txt');
+  rmSync(prompt);
   const [first] = await steps(d, [{ kind: 'drive' }]);
-  assert.equal(first.status, 2, first.stdout);
-  assert.deepEqual([first.out.nodes.i.state, first.out.units.uA.state, first.out.units.uB.state], ['failed', 'verified', 'verified']);
-  assert.ok(first.out.judgments.some(j => j.code === 'node_failed' && j.node === 'i'), J(first.out.judgments));
+  assert.deepEqual([first.out.nodes.i.state, first.out.units.uA.state, first.out.units.uB.state], ['failed', 'verified', 'verified'], first.stdout);
   await steps(d, [{ kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }]);
   const [mark1, again] = await steps(d, [{ kind: 'mark', node: 'i' }, { kind: 'drive' }]);
   assert.equal(mark1.status, 0, mark1.stderr);
-  assert.deepEqual([again.out.nodes.i.state, again.out.nodes.i.attempts, again.out.nodes.i.retries], ['failed', 2, 1]);
+  assert.equal(again.out.nodes.i.state, 'failed');
   const [mark2] = await steps(d, [{ kind: 'mark', node: 'i' }]);
   assert.equal(mark2.status, 1);
-  assert.match(mark2.stderr, /no_progress/, 'the same failure on the same candidate and prompt: diagnose and change the approach');
-  assert.equal(d.oracle.facts().runs.i, 2, 'two runs: the first and its retry');
+  assert.match(mark2.stderr, /no_progress/, 'the same engine finding on the same candidate and prompt: diagnose and change the approach');
   const st = d.lastStatus;
   assert.deepEqual(['uA', 'uB'].map(u => [st.units[u].state, st.units[u].review.state]), [['verified', 'pass'], ['verified', 'pass']],
     'a failed unit-less integration node never stales the units it depends on');
-  assert.deepEqual(st.unit_ceiling, { limit: 4, used: 0 }, 'the integration retry spends no unit allowance');
-  const [review, ship] = await steps(d, [{ kind: 'final' }, { kind: 'ship' }]);
-  assert.equal(review.status, 0, 'the final review may record (it reviews code), but ship-ready needs every node done');
-  assert.equal(ship.status, 2);
-  assert.ok(ship.out.reasons.includes('nodes_unfinished'), J(ship.out.reasons));
+  writeFileSync(prompt, 'NODE=i\n'); // the changed approach: the prompt exists again
+  const [mark3, fixed] = await steps(d, [{ kind: 'mark', node: 'i' }, { kind: 'drive' }]);
+  assert.equal(mark3.status, 0, mark3.stderr);
+  assert.equal(fixed.out.nodes.i.state, 'done', fixed.stdout);
 });
 
-test('gap A (D11): an integration node failing without writes gets the automatic infra retry; a mark is still accepted, and only an identical repeat is no_progress', { skip: WIN_SKIP }, async (t) => {
+test('gap A (D11): an integration node failing without writes gets the automatic infra retry; a provider failure is never no-progress, so every mark is accepted', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('infra'), { unitRecheckCeiling: 2 });
   const [first] = await steps(d, [{ kind: 'drive' }]);
   assert.deepEqual([first.out.nodes.i.state, first.out.nodes.i.attempts, first.out.nodes.i.retries], ['failed', 2, 1]);
@@ -93,8 +93,7 @@ test('gap A (D11): an integration node failing without writes gets the automatic
   assert.equal(again.out.nodes.i.state, 'failed');
   assert.equal(d.oracle.facts().runs.i, 3);
   const [mark2] = await steps(d, [{ kind: 'mark', node: 'i' }]);
-  assert.equal(mark2.status, 1);
-  assert.match(mark2.stderr, /no_progress/);
+  assert.equal(mark2.status, 0, 'the same provider failure on the same bytes is a real condition, retried: never no_progress');
 });
 
 test('gap A: the integration node\'s attempt of unknown quiescence WITHOUT a valid result is a judgment (D10: a valid one leaves a leftover_process note); once its group is gone resume clears it, and the units stay verified', { skip: WIN_SKIP }, async (t) => {

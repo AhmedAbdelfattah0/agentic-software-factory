@@ -289,34 +289,47 @@ test('AC1 mark allows only pending->cancelled and failed->pending, and nothing e
   await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
 });
 
-test('AC1 (D11) failed->pending counts as an attempt; an identical repeat is no_progress, a changed one is never capped', { skip: N7_SKIP }, async (t) => {
-  // D10: no timer fails a worker any more; a provider error after writing is the never-auto-retried failure used here.
-  const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
-  const { hooks, assertStarted } = startedHooks(fx, 'a');
+test('AC1 (D11) failed->pending counts as an attempt; an identical repeat after an engine finding is no_progress, a changed one is never capped', { skip: N7_SKIP }, async (t) => {
+  // D11 (reviews): a provider failure is a real condition, never no-progress (AC1b); the engine finding used here is a refused
+  // dispatch (the node's prompt file is gone), which repeats identically until the approach changes.
+  const fx = fixture(t);
   await init(fx.ctx());
-  const first = await drive(fx.ctx({ hooks }));
-  assertStarted();
+  const prompt = join(fx.root, 'prompt-a.txt');
+  rmSync(prompt);
+  const first = await drive(fx.ctx());
   assert.equal(first.nodes.a.state, 'failed');
   assert.equal(first.nodes.a.retries, 0);
   const marked = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'retry after fix' }));
   assert.equal(marked.nodes.a.state, 'pending');
   assert.equal(marked.nodes.a.retries, 1);
-  const second = await drive(fx.ctx({ hooks }));
-  assertStarted();
+  const second = await drive(fx.ctx());
   assert.equal(second.nodes.a.state, 'failed');
-  assert.equal(fx.runs('a').length, 2);
   // Nothing changed since the first retry and the node failed the same way: proven no progress (diagnose, change the approach).
   const before = readFileSync(fx.stateFile(), 'utf8');
   await assert.rejects(async () => mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' })), { code: 'no_progress' });
   assert.equal(readFileSync(fx.stateFile(), 'utf8'), before, 'a refused mark leaves state untouched');
-  // The approach changed (the candidate moved): the retry is accepted; no count refuses it.
-  writeFileSync(join(fx.repo, 'docs-fix.txt'), 'changed approach');
+  // The approach changed (the prompt exists again): the retry is accepted; no count refuses it, and the node runs.
+  writeFileSync(prompt, 'NODE=a\n');
   const third = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'after RCA: changed approach' }));
   assert.equal(third.nodes.a.retries, 2, 'a second retry past the former one-retry cap');
-  const after = await drive(fx.ctx({ hooks }));
-  assertStarted();
-  assert.equal(fx.runs('a').length, 3, 'the third run happened');
-  assert.equal(after.nodes.a.state, 'failed');
+  const after = await drive(fx.ctx());
+  assert.equal(fx.runs('a').length, 1, 'the run happened');
+  assert.equal(after.nodes.a.state, 'done');
+});
+
+test('AC1b (D11 reviews: Opus MINOR-2, Fable MAJOR-3) a provider failure is never no-progress evidence: three identical provider failures, then the provider recovers and the next mark is accepted with no byte change', { skip: N7_SKIP }, async (t) => {
+  const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
+  await init(fx.ctx());
+  assert.equal((await drive(fx.ctx())).nodes.a.state, 'failed');
+  assert.match(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).nodes.a.reason ?? '', /^provider error/);
+  for (let i = 1; i <= 2; i++) {
+    const m = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: `provider outage ${i}` }));
+    assert.equal(m.nodes.a.retries, i, 'the same provider failure on the same bytes is retried, never refused no_progress');
+    assert.equal((await drive(fx.ctx())).nodes.a.state, 'failed');
+  }
+  assert.equal(fx.runs('a').length, 3, 'three identical provider failures');
+  const m3 = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'the provider recovered' }));
+  assert.equal(m3.nodes.a.retries, 3, 'accepted without any byte change');
 });
 
 // ------------------------------------------------------------------ AC2 lock

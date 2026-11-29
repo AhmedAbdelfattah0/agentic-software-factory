@@ -390,7 +390,9 @@ export class Oracle {
       try { prompt = n.promptFile ? hex(readFileSync(n.promptFile)) : null; } catch { prompt = null; }
       const basis = { reason: n.reason ?? null, candidate: this.candidate(), prompt };
       const last = M.marks[action.node];
-      const same = Boolean(last && basis.candidate !== null && last.candidate === basis.candidate && last.reason === basis.reason && last.prompt === basis.prompt);
+      // a provider or infrastructure failure reason is never no-progress evidence (D11 reviews)
+      const infra = /^(?:provider error|spawn error|launcher spawn failed|worker left no output file|worker died without an envelope|ownership check unavailable)/.test(basis.reason ?? '');
+      const same = Boolean(last && basis.candidate !== null && !infra && last.candidate === basis.candidate && last.reason === basis.reason && last.prompt === basis.prompt);
       const refusedNoProgress = res.status === 1 && /^run-engine: no_progress: /.test(res.stderr);
       if (ok && same) bad('P9', `an identical retry of ${action.node} was accepted (same reason, candidate and prompt as its previous retry)`);
       if (refusedNoProgress && !same) bad('P9', `a changed retry of ${action.node} was refused no_progress`);
