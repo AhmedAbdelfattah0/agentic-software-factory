@@ -93,7 +93,7 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   never the plan. Neither command reserves memory.
 - `admitHost(snapshot, cls, running, history)` (library function in `harness.mjs`, pure, no I/O; the
   reader is `hostSnapshot()`) decides whether ONE more task may start from kernel-sourced health only
-  (macOS memory pressure, swap USED growth, load averages, injected provider errors) and the caller's
+  (macOS memory pressure, swap USED growth, load averages with measured CPU busy, injected provider errors) and the caller's
   `running` occupancy. It is fail-safe: any invalid snapshot, history or argument holds
   (`snapshot_unavailable` / `invalid_args`), including every non-darwin host without an injected valid
   snapshot; there is no fallback admit and it never terminates running work. HEAVY cap is 1, or 2 only
@@ -101,7 +101,20 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   the boolean signal `pressure_warn` (not a hold reason), and only a sample at level 4 (`critical`) anywhere
   in the window holds with `held_pressure`; level 1 and 2 samples both count as clean for hysteresis. Level 2 never blocks, but it does not open the second HEAVY slot: that needs level 1 on every sample of the window (`pressure_warn` is window-wide: any level-2 sample). Level 4 is a
   pragmatic threshold, subject to real-world validation, not a proven safety boundary; swap growth, load and
-  provider errors keep their own holds. Hold reasons: `held_pressure`, `held_swap`, `held_load`, `held_provider`, `held_heavy`,
+  provider errors keep their own holds. Load: `held_load` fires only when some sample in the window has `load1` or
+  `load5` at or above 60% of cores AND the CPU is not shown to be available. Available means the window has at least one
+  valid CPU measurement and none of them is at or above `cpu_busy_hold_ppm` (750000 ppm, 75% busy). Each sample may carry
+  `cpu_busy_ppm`: the busy fraction (user+nice+sys+irq over the total including idle, summed over all cores, rounded up)
+  of the interval ENDING at that sample, computed by `hostSnapshot` from the DELTA of two cumulative `os.cpus()` readings,
+  never from one cumulative reading. It is absent or null (unmeasured) for the first sample of a window and for an
+  unreliable interval (a malformed or missing counter, a counter going backwards, a core-count change, a zero total or
+  clock delta). With no valid measurement in the window the rule is the plain load hold (unmeasured CPU never makes
+  admission easier); a present but malformed `cpu_busy_ppm` is `snapshot_unavailable`. `load15` is still read and
+  validated but never holds: it is a lagging 15-minute average that stays above the limit for minutes after a burst and
+  forever under a steady load, and load averages count waiting threads, not CPU saturation (the live host held on load
+  alone at 34-54% CPU busy). A high-load window with available CPU is clean, so it counts for hysteresis and can open the
+  second HEAVY slot like any other clean window. The signals report `load_high`, `load1_max`, `load5_max`,
+  `cpu_measured`, `cpu_busy_max_ppm` and `cpu_available`. Hold reasons: `held_pressure`, `held_swap`, `held_load`, `held_provider`, `held_heavy`,
   `held_hysteresis`, `held_resample`. Caller contract: a host that is recovering (`held_hysteresis`)
   needs two clean samples, each at least 15 s after the previous counted one, and the next sample must
   arrive within 30 s or the recovery streak restarts. An already-open host also needs counted samples at
@@ -118,7 +131,8 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   and load decisions use EXACT arithmetic: each `N.NN` is parsed to an integer count of hundredths (BigInt), converted to
   one common integer unit (hundredths of KB), `used <= total` and `total == used + free` are compared exactly (no
   tolerance; values beyond the safe-integer range are rejected, never rounded), growth is an exact integer difference
-  compared with the exact 2 MB tolerance, and load is compared as `5*load >= 3*cores`.
+  compared with the exact 2 MB tolerance, load is compared as `5*load >= 3*cores`, and CPU busy is an exact integer ppm
+  compared with `cpu_busy_hold_ppm`.
 - `scripts/host-admit.mjs` is the CLI over `admitHost`/`hostSnapshot` and the host claim store
   (`host-claims.mjs`, `~/.ai-skills-state/host-resources/`, override `AI_SKILLS_HOST_RESOURCES_DIR`). One invocation
   takes up to two `hostSnapshot` windows (about 20 s per window, so up to about 40 s). Occupancy is the sum of the

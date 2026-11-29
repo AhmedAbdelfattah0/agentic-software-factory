@@ -330,8 +330,14 @@ export function resourceSnapshot() {
 export const HOST_POLICY = Object.freeze({
   pressure_levels: Object.freeze([1, 2, 4]), // documented kern.memorystatus_vm_pressure_level values
   pressure_hold_level: 4,        // any sample in the window >= 4 (critical) holds; level 2 (warn) is a non-blocking signal (pressure_warn). Pragmatic threshold, subject to real-world validation, not a proven safety boundary
-  load_num: 3,                   // any of load1/5/15 >= 60% of cores (= 3/5, compared as 5*load >= 3*cores, no float fraction) holds
-  load_den: 5,
+  load_num: 3,                   // load1 or load5 >= 60% of cores (= 3/5, compared as 5*load >= 3*cores, no float fraction) is HIGH load;
+  load_den: 5,                   // load15 is NOT evaluated (a lagging 15-min average: it holds for minutes after a burst, forever under steady load)
+  // High load holds (held_load) only when measured CPU does not show capacity is available. Load average counts runnable and
+  // short-waiting threads, not CPU saturation (ASSESS-HOST-ADMISSION-LOAD-2026-11-29: load above 60% of cores while the CPU was
+  // 34-54% busy). Available = the window has >= 1 valid interval measurement (cpu_busy_ppm) and none is >= this threshold.
+  // 750000 ppm = 75% busy (idle under 25%: about a quarter of the cores free), well above the 34-54% busy seen on the live host.
+  // No valid measurement in the window = unmeasured = the plain load hold (never easier to admit).
+  cpu_busy_hold_ppm: 750000,
   sample_gap_min_ms: 15000,      // consecutive samples must be 15..30 s apart; closer cannot show swap is flat
   sample_gap_max_ms: 30000,      // a larger gap is stale (held_resample)
   max_snapshot_age_ms: 30000,    // snapshot.now_ms - latest.t_ms must be 0..30 s (freshness bound)
@@ -384,17 +390,22 @@ function validHistory(h) {
   return x;
 }
 const SNAPSHOT_KEYS = ['schema', 'platform', 'cores', 'now_ms', 'samples', 'provider_errors'];
-const SAMPLE_KEYS = ['t_ms', 'pressure_level', 'swap_used_kb100', 'load1', 'load5', 'load15'];
+// cpu_busy_ppm is OPTIONAL: absent or null = unmeasured (first sample of a window, or an unreliable interval). load15 stays a
+// required, validated field (telemetry), but it no longer contributes to any decision.
+const SAMPLE_KEYS = ['t_ms', 'pressure_level', 'swap_used_kb100', 'load1', 'load5', 'load15', 'cpu_busy_ppm'];
+const PPM = 1000000;
 // Unknown properties are rejected (stricter): an unrecognised field could be a signal this version does not understand.
 const onlyKeys = (o, keys) => Object.keys(o).every(k => keys.includes(k));
 function validSample(x) {
   return isPlain(x) && onlyKeys(x, SAMPLE_KEYS) && isInt(x.t_ms) && HOST_POLICY.pressure_levels.includes(x.pressure_level) && isInt(x.swap_used_kb100)
-    && ['load1', 'load5', 'load15'].every(k => typeof x[k] === 'number' && Number.isFinite(x[k]) && x[k] >= 0);
+    && ['load1', 'load5', 'load15'].every(k => typeof x[k] === 'number' && Number.isFinite(x[k]) && x[k] >= 0)
+    // A PRESENT malformed measurement is invalid (snapshot_unavailable), never read as unmeasured: with low load that would admit.
+    && (x.cpu_busy_ppm === undefined || x.cpu_busy_ppm === null || (isInt(x.cpu_busy_ppm) && x.cpu_busy_ppm <= PPM));
 }
 
 /**
  * admitHost(snapshot, cls, running, history)  -- the approved positional contract.
- *   snapshot: { platform, cores, now_ms, samples: [{t_ms, pressure_level, swap_used_kb100, load1, load5, load15}] (oldest first),
+ *   snapshot: { platform, cores, now_ms, samples: [{t_ms, pressure_level, swap_used_kb100, load1, load5, load15, cpu_busy_ppm?}] (oldest first),
  *               provider_errors (count or [{kind,t_ms}]) }   (no process counting: unknown properties such as heavy_processes are rejected)
  *   cls: 'HEAVY'|'LIGHT'   running: {total, heavy} nonneg safe ints, heavy <= total
  *   history: undefined | {state:'open'|'held', clean_streak, last_admit_t_ms, last_sample_t_ms} as returned last time
@@ -443,8 +454,14 @@ export function admitHost(snapshot, cls, running, history) {
   // Exact: load >= (3/5)*cores  <=>  5*load >= 3*cores. Kernel loadavg is fixed-point (multiples of 1/2048), so 5*load is exact.
   const loadLimit = cores * HOST_POLICY.load_num / HOST_POLICY.load_den;   // display only
   // The WHOLE window counts: an earlier high reading is not forgotten because the latest one dipped under the limit.
-  const loadHigh = samples.some(x => ['load1', 'load5', 'load15'].some(k => x[k] * HOST_POLICY.load_den >= cores * HOST_POLICY.load_num));
-  if (loadHigh) holds.push('held_load');
+  // load1 and load5 only: load15 is lagging history, not current availability.
+  const loadHigh = samples.some(x => ['load1', 'load5'].some(k => x[k] * HOST_POLICY.load_den >= cores * HOST_POLICY.load_num));
+  // Measured CPU (interval busy fraction, exact integers). The whole window counts here too: any busy interval keeps the hold.
+  const measured = samples.filter(x => isInt(x.cpu_busy_ppm)).map(x => x.cpu_busy_ppm);
+  const cpuMeasured = measured.length > 0;
+  const cpuBusyMax = cpuMeasured ? Math.max(...measured) : null;
+  const cpuAvailable = cpuMeasured && cpuBusyMax < HOST_POLICY.cpu_busy_hold_ppm;
+  if (loadHigh && !cpuAvailable) holds.push('held_load');
   if (providers > 0) holds.push('held_provider');
   // A sample counts only if it is >= 15 s after the last counted one; replays and near-duplicates are ONE sample.
   // But a real stop signal in such a snapshot is never hidden: it resets the clean streak (stop signals are evaluated first).
@@ -476,7 +493,9 @@ export function admitHost(snapshot, cls, running, history) {
   // HEAVY occupancy comes only from the caller's `running.heavy` (wave journal); real suites are serialized at execution time by the host-provided heavy-suite wrapper (not part of this repository).
   if (cls === 'HEAVY' && run.heavy >= heavy_slots) reasons.push('held_heavy');
   const admit = reasons.length === 0;
-  return result(admit, reasons, { platform: 'darwin', available: true, pressure_level: latest.pressure_level, pressure_warn, swap, load_high: loadHigh, load_limit: loadLimit, provider_errors: providers,
+  return result(admit, reasons, { platform: 'darwin', available: true, pressure_level: latest.pressure_level, pressure_warn, swap, load_high: loadHigh, load_limit: loadLimit,
+    load1_max: Math.max(...samples.map(x => x.load1)), load5_max: Math.max(...samples.map(x => x.load5)), cpu_measured: cpuMeasured, cpu_busy_max_ppm: cpuBusyMax,
+    cpu_available: cpuAvailable, provider_errors: providers,
     clean, clean_streak, healthy, heavy_slots, heavy_running: run.heavy },
   { state: clean && resumed ? 'open' : 'held', clean_streak, last_admit_t_ms: admit ? latest.t_ms : hist.last_admit_t_ms, last_sample_t_ms: latest.t_ms });
 }
@@ -489,8 +508,10 @@ export function admitHost(snapshot, cls, running, history) {
  *   1. sysctl -n kern.memorystatus_vm_pressure_level  -> parsePressure, grammar /^[124]\n?$/
  *   2. sysctl -n vm.swapusage                        -> parseSwapUsedKb100, grammar below (one record)
  *   3. os.loadavg()                                  -> array of exactly 3, finite >= 0 (range-checked in admitHost)
- *   4. injected now()/cpus()/providerErrors/platform -> range/type validated in admitHost
- *   5. caller-supplied snapshot, cls, running, history -> validated in admitHost
+ *   4. os.cpus() times {user,nice,sys,idle,irq}      -> cpuTimes/cpuBusyPpm: finite safe integers >= 0, same core count, no counter
+ *                                                       going backwards, positive total and clock delta; anything else = null (unmeasured)
+ *   5. injected now()/cpus()/providerErrors/platform -> range/type validated in admitHost
+ *   6. caller-supplied snapshot, cls, running, history -> validated in admitHost
  *   No other external text is read or parsed (vm_stat and ps are NOT used by the host path).
  */
 export function parsePressure(out) {
@@ -518,14 +539,50 @@ export function parseSwapUsedKb100(out) {
   return Number(used);
 }
 const BIN = Object.freeze({ sysctl: '/usr/sbin/sysctl' });
+const CPU_FIELDS = ['user', 'nice', 'sys', 'idle', 'irq'];
+/** One os.cpus() reading as per-core [user, nice, sys, idle, irq] safe integers (ms), or null if any entry is malformed. */
+function cpuTimes(reading) {
+  if (!Array.isArray(reading) || reading.length < 1) return null;
+  const out = [];
+  for (let i = 0; i < reading.length; i++) {
+    const t = isPlain(reading[i]) ? reading[i].times : null;
+    if (!isPlain(t)) return null;
+    const row = CPU_FIELDS.map(k => t[k]);
+    if (!row.every(isInt)) return null;
+    out.push(row);
+  }
+  return out;
+}
+/**
+ * CPU busy over the INTERVAL between two cumulative readings, in ppm rounded UP (never understated):
+ * busy = delta(user+nice+sys+irq) / delta(user+nice+sys+idle+irq), summed over all cores. A cumulative reading alone is never used.
+ * null (= unmeasured) unless: both readings valid, same core count, no counter went backwards, total delta > 0, clock delta > 0.
+ */
+function cpuBusyPpm(prev, cur, dtMs) {
+  if (prev === null || cur === null || prev.length !== cur.length || !(dtMs > 0)) return null;
+  let busy = 0, total = 0;
+  for (let i = 0; i < cur.length; i++) for (let j = 0; j < CPU_FIELDS.length; j++) {
+    const d = cur[i][j] - prev[i][j];
+    if (d < 0) return null;
+    total += d;
+    if (CPU_FIELDS[j] !== 'idle') busy += d;
+  }
+  if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(busy * PPM)) return null;
+  return Math.ceil(busy * PPM / total);
+}
 /**
  * The only I/O reader for admitHost. Every source is injectable. Takes `samples` readings `intervalMs`
  * apart (default 2 x 20 s, inside the accepted 15..30 s window). Strict parsing: garbled output yields
- * null fields, which admitHost treats as snapshot_unavailable.
+ * null fields, which admitHost treats as snapshot_unavailable. os.cpus() is read once up front (core count, and the baseline
+ * CPU reading) and once per later sample; each later sample carries cpu_busy_ppm over the interval since the previous reading
+ * (the first sample is null: no interval ends there). An unreliable interval is null (unmeasured), never an error.
  */
 export async function hostSnapshot(probe = {}) {
   const platform = probe.platform ?? process.platform;
-  const cores = (probe.cpus ?? cpus)().length;
+  const readCpus = probe.cpus ?? cpus;
+  const first = readCpus();
+  const cores = first.length;
+  const safeCpus = () => { try { return cpuTimes(readCpus()); } catch { return null; } };
   const now = probe.now ?? Date.now;
   const sleep = probe.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
   const count = probe.samples ?? 2;
@@ -534,11 +591,17 @@ export async function hostSnapshot(probe = {}) {
   const loadavg = probe.loadavg ?? loadavgOs;
   const base = { schema: HOST_SNAPSHOT_SCHEMA, platform, cores, now_ms: null, samples: [], provider_errors: probe.providerErrors ?? [] };
   if (platform !== 'darwin') return base;
+  let prevCpu = cpuTimes(first), prevT = null;
   for (let i = 0; i < count; i++) {
     if (i > 0) await sleep(intervalMs);
     const la = loadavg();
     const [l1, l5, l15] = Array.isArray(la) && la.length === 3 ? la : [null, null, null];
-    base.samples.push({ t_ms: now(), pressure_level: parsePressure(run(BIN.sysctl, ['-n', 'kern.memorystatus_vm_pressure_level'])), swap_used_kb100: parseSwapUsedKb100(run(BIN.sysctl, ['-n', 'vm.swapusage'])), load1: l1, load5: l5, load15: l15 });
+    const t = now();
+    const cpu = i === 0 ? prevCpu : safeCpus();   // sample 0 uses the up-front reading (taken just before it): no interval ends there
+    const cpu_busy_ppm = i === 0 ? null : cpuBusyPpm(prevCpu, cpu, t - prevT);
+    if (cpu !== null && cpu.length !== cores) prevCpu = null; else prevCpu = cpu;
+    prevT = t;
+    base.samples.push({ t_ms: t, pressure_level: parsePressure(run(BIN.sysctl, ['-n', 'kern.memorystatus_vm_pressure_level'])), swap_used_kb100: parseSwapUsedKb100(run(BIN.sysctl, ['-n', 'vm.swapusage'])), load1: l1, load5: l5, load15: l15, cpu_busy_ppm });
   }
   base.now_ms = now();
   return base;
