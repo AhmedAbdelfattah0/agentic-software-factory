@@ -1057,8 +1057,7 @@ for (const [tag, specPath, req, writes] of [['ROOT', 'red.test.cjs', './', ['red
 
 const LSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\nimport { want } from './lib/h.mjs';\n"
   + "test('fails on assertion', () => { assert.equal(value(), want); });\n";
-test('RD-M1 a path Git lists as deleted (git rm --cached, then ignored) is ABSENT: its on-disk bytes never reach RED', { skip: SKIP,
-  todo: 'KNOWN LIMIT: candidate-id itself hashes the on-disk bytes of a path removed from the index (git diff <base> sees the work-tree file); membership is candidate-id\'s own decision (RCA addendum), so closing this needs a candidate-id identity change' }, (t) => {
+test('RD-M1 a file removed from the index (git rm --cached), ignored and left on disk is refused: the SHIP commit cannot contain it', { skip: SKIP }, (t) => {
   const { fx, o } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/lib/h.mjs': 'export const want = 2;\n' },
     nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
     behaviour: { r: { write: { 'spec/red.test.mjs': LSPEC } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
@@ -1066,8 +1065,8 @@ test('RD-M1 a path Git lists as deleted (git rm --cached, then ignored) is ABSEN
   o.git('rm', '-q', '--cached', 'spec/lib/h.mjs');
   writeFileSync(join(fx.repo, '.gitignore'), 'spec/lib\n');
   writeFileSync(join(fx.repo, 'spec', 'lib', 'h.mjs'), 'export const want = 3;\n'); // ignored bytes on disk (RED would fail on them for the wrong reason)
-  const red = fx.gate('red', { node: 'r', command: 'unit' });
-  assert.notEqual(red.out?.code, 'red_accepted', red.stdout);
+  const red = refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_input_not_in_candidate');
+  assert.match(red.out.reasons[0], /spec\/lib\/h\.mjs .*ignored and untracked: the SHIP commit cannot contain it/);
 });
 
 test('RD-M2 a tracked directory replaced by a symlink to an ignored directory: RED never reads through it', { skip: SKIP }, (t) => {
@@ -1189,4 +1188,22 @@ test('RF-ANCESTOR freshness uses the same reader: a listed helper whose ancestor
   mkdirSync(join(repo, 'elsewhere')); writeFileSync(join(repo, 'elsewhere', 'h.mjs'), 'v2\n');
   rmSync(join(repo, 'spec', 'lib'), { recursive: true }); symlinkSync('../elsewhere', join(repo, 'spec', 'lib'));
   assert.notEqual(candidateReader(repo, commit, []).digestOf('spec/lib/h.mjs'), before, 'an identical byte stream through a symlinked ancestor is not the recorded input');
+});
+
+test('RD-M1b the fixture variant (read with existsSync, not imported): de-tracked + ignored + left on disk is refused, never a vacuous RED', { skip: SKIP }, (t) => {
+  const { fx, o } = baseResident(t, { 'spec/fixtures/x.json': '{}\n' }, DSPEC('./fixtures/x.json'));
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  o.git('rm', '-q', '--cached', 'spec/fixtures/x.json');
+  writeFileSync(join(fx.repo, '.gitignore'), 'spec/fixtures\n'); // the file stays on disk; a fresh clone of the SHIP commit has no fixture
+  const red = refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_input_not_in_candidate');
+  assert.match(red.out.reasons[0], /spec\/fixtures\/x\.json .*ignored and untracked/);
+});
+
+test('RD-M1c a force-added ignored file (tracked, in the index) is part of the SHIP commit and stays accepted', { skip: SKIP }, (t) => {
+  const { fx, o } = run(t, { base: { 'src/impl.mjs': IMPL_V1, '.gitignore': 'spec/helper.mjs\n' },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': GSPEC, 'spec/helper.mjs': 'export const want = 2;\n' } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  o.git('add', '-f', 'spec/helper.mjs');
+  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'tracked (force-added) although ignored: accepted');
 });

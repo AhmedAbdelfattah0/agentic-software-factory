@@ -171,6 +171,15 @@ export function candidateReader(root, commit, exclusions = []) {
   try { list = r.status === 0 ? JSON.parse(r.stdout).entries : null; } catch { list = null; }
   if (!Array.isArray(list)) throw coded('candidate_unavailable', `candidate-id --entries: ${String(r.stderr || r.error?.message || 'no listing').trim()}`);
   const listed = new Map(list.map(e => [canonPath(e.path) ?? e.path, e]));
+  // what SHIP can commit: a listed file that is NOT in the index AND is ignored (git rm --cached + ignore, left on disk) is
+  // hashed by candidate-id but `git add` refuses it, so no commit holds it. One index and one check-ignore query per reader.
+  const idx = git(root, [...ISOLATED, 'ls-files', '-z'], { maxBuffer: 256 * 1024 * 1024 });
+  if (idx.status !== 0) throw coded('candidate_unavailable', `git ls-files: ${idx.stderr.trim()}`);
+  const index = new Set(idx.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')));
+  const outside = list.filter(e => e.kind === 'file' && !index.has(canonPath(e.path) ?? e.path)).map(e => e.path);
+  const ign = outside.length ? spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'check-ignore', '-z', '--stdin'], { cwd: root, env: exportEnv(), input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }) : null;
+  if (ign && ign.status !== 0 && ign.status !== 1) throw coded('candidate_unavailable', `git check-ignore: ${String(ign.stderr).trim()}`);
+  const ignored = new Set((ign?.status === 0 ? ign.stdout.split('\0').filter(Boolean) : []).map(p => canonPath(p) ?? p));
   const read = (rel) => {
     const c = canonPath(rel);
     if (c === null) return { path: String(rel), code: 'red_input_path_invalid' };
@@ -179,6 +188,7 @@ export function candidateReader(root, commit, exclusions = []) {
     if (e.kind === 'deleted') return { path: c, absent: true };
     if (e.kind === 'symlink') return { path: c, code: 'red_input_symlink' };
     if (e.kind !== 'file') return { path: c, code: 'red_input_not_regular' };
+    if (ignored.has(c)) return { path: c, uncommittable: true };
     let at = root;
     for (const seg of c.split('/')) {
       at = join(at, seg);
@@ -193,7 +203,7 @@ export function candidateReader(root, commit, exclusions = []) {
   };
   // through read() (the same component walk and verification): 'sha256:<listed>' (what candidate-id hashes), 'missing'
   // (deleted, or nothing the candidate holds), 'base' (unlisted: unchanged against the base), or `refused:<code>`
-  const digestOf = (rel) => { const r = read(rel); return r.bytes ? `sha256:${listed.get(r.path).sha256}` : r.base ? 'base' : r.absent || r.unlisted ? 'missing' : `refused:${r.code}`; };
+  const digestOf = (rel) => { const r = read(rel); return r.bytes ? `sha256:${listed.get(r.path).sha256}` : r.base ? 'base' : r.absent || r.unlisted ? 'missing' : r.uncommittable ? 'refused:uncommittable' : `refused:${r.code}`; };
   const inCandidate = (c) => listed.has(c) && listed.get(c).kind !== 'deleted';
   /** The base blob of an unchanged path (Git-defined: the base is the approved tree), raw bytes, or null. */
   const baseBytes = (c) => { const b = spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'cat-file', 'blob', `${commit}:${c}`], { cwd: root, env: exportEnv(), maxBuffer: 256 * 1024 * 1024 }); return b.status === 0 ? b.stdout : null; };
@@ -273,6 +283,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
       entries.push({ path, from, bytes, digest: 'base' });
       continue;
     }
+    if (r.uncommittable) return no('red_input_not_in_candidate', [`${r.path} is ignored and untracked: the SHIP commit cannot contain it (git add refuses an ignored path); track it or drop the input`]);
     if (r.unlisted) return no('red_input_not_in_candidate', [`${r.path} exists only in the work tree (ignored, excluded or not part of the candidate): `
       + 'a RED input must be part of the candidate identity (tracked or untracked-not-ignored, not pinned-excluded); add it to the candidate']);
     entries.push({ path, from, bytes: r.bytes, digest: R.digestOf(r.path) });
