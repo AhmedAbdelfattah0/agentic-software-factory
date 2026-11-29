@@ -29,7 +29,7 @@ export function greenWorld(over = {}) {
     url: `${ORIGIN}/repos/${REPO}/check-runs/501`, app: { slug: 'github-actions' }, output: { annotations_count: 0 } };
   return {
     repo: REPO,
-    pr: { number: 7, state: 'open', merged: false, draft: false, merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
+    pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
     check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false }, jobs: { '900-1': [job] }, annotations: {},
     environments: [], rules: [{ type: 'pull_request' }],

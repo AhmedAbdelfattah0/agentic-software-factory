@@ -48,7 +48,7 @@
  * last_at passive telemetry) and the next tick re-runs it with a fresh input. CI pending, an unreadable read, GitHub
  * unavailable or rate-limited, a moved engine state: all re-checked every tick (nothing local can see them end). Only a
  * journal-local cause (migration order) parks `no_progress` when it repeats with the engine seq and the merged set unchanged.
- * Only a genuine launch failure (no result and no marker, never released, never spawned, a child error) counts, and only
+ * Only a genuine launch failure (no result and no marker, never released, never spawned, an unusable input) counts, and only
  * CONSECUTIVELY: publish-ops publishLaunchFailed, 4 in a row record `nothing_ran` and Block the ticket alone.
  *
  * UNQUALIFIED: Automatic Merge is off by default and has had no real run (fake gh and real local git only). On a repository
@@ -183,6 +183,11 @@ export function prFailures(pr, cmp, input, S) {
   if (pr.merged === true) f.push(hard('pr_already_merged'));
   else if (pr.state !== 'open') f.push(hard('pr_not_open', pr.state));
   if (pr.draft === true) f.push(hard('pr_draft'));
+  // GitHub computes mergeability asynchronously: null (or absent) is a WAIT before the act, never a merge attempt (D11)
+  if (pr.merged !== true && pr.state === 'open') {
+    if (pr.mergeable === false) f.push(hard('pr_not_mergeable', pr.mergeable_state ?? null));
+    else if (pr.mergeable !== true) f.push(pending('mergeability_unknown', pr.mergeable_state ?? null));
+  }
   if (pr.head?.sha !== input.head_sha) f.push(hard('head_moved', `PR head ${pr.head?.sha}, evaluated ${input.head_sha}`));
   const B = recordedBase(S);
   if (B) {
@@ -546,8 +551,11 @@ export async function mergeStep(J, ctx, t, S, published = null) {
 export const isWaiting = (o) => Boolean(o && o.op === MERGE_OP && o.state === 'intent' && !o.pid && (o.wait || o.failures));
 /** Pending causes the journal or the engine state alone decide (so a repeat with both unchanged is no progress). */
 const LOCAL_CAUSES = new Set(['migration_order_pending']);
-/** Children errors that are launch failures (counted consecutively), not waits. */
-const LAUNCH_FAILURES = new Set(['merge_child_error', 'merge_input_invalid']);
+/**
+ * Child results that are launch failures (counted consecutively), not waits: only an input the child cannot use. A child error
+ * before the marker (an unparsable provider page, an outage-shaped reply) stays a wait: a provider condition is never counted.
+ */
+const LAUNCH_FAILURES = new Set(['merge_input_invalid']);
 /** The no-progress key of a wait: null unless every cause is journal-local; else cause | engine seq | merged set. */
 function waitKey(cause, S, J) {
   if (typeof cause !== 'string' || !cause || !cause.split(',').every((c) => LOCAL_CAUSES.has(c))) return null;

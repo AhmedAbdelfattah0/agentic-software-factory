@@ -90,6 +90,9 @@ test('G5 no-reuse negative: the same candidate content on a moved base or range 
   assert.deepEqual(codes(prFailures({ ...pr, base: { ...pr.base, sha: 'f'.repeat(40) } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['base_moved']);
   assert.deepEqual(codes(prFailures({ ...pr, head: { sha: 'f'.repeat(40) } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['head_moved']);
   assert.deepEqual(codes(prFailures({ ...pr, draft: true }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_draft']);
+  // D11: GitHub still computing mergeability is a WAIT before the act (never a merge attempt that ends ambiguous); conflicts are hard
+  for (const mergeable of [null, undefined]) assert.deepEqual(prFailures({ ...pr, mergeable }, { merge_base_commit: { sha: MB } }, input, greenState()).map((f) => [f.code, f.kind]), [['mergeability_unknown', 'pending']]);
+  assert.deepEqual(codes(prFailures({ ...pr, mergeable: false }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_not_mergeable']);
   assert.deepEqual(codes(prFailures({ ...pr, state: 'closed' }, { merge_base_commit: { sha: MB } }, input, greenState())), ['pr_not_open']);
   assert.deepEqual(codes(prFailures({ ...pr, base: { ...pr.base, ref: 'release' } }, { merge_base_commit: { sha: MB } }, input, greenState())), ['base_ref_mismatch']);
   assert.deepEqual(codes(prFailures(pr, null, input, greenState())), ['merge_base_unreadable']);
@@ -461,6 +464,15 @@ test('D11: only CONSECUTIVE launch failures count, in the one record: 3 no-resul
   assert.equal(m.length, 1, 'the same op, recorded nothing_ran with its Block');
   assert.deepEqual([m[0].state, m[0].result.outcome, m[0].failures], ['recorded', 'nothing_ran', 4]);
   assert.equal(J.blocked.T1.op_id, m[0].op_id);
+});
+
+test('D11: a child error before the act marker (e.g. an unparsable provider page) is a WAIT, never counted toward the launch-failure Block', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }]);
+  const ERR = { acted: false, outcome: 'held', failures: [{ code: 'merge_child_error', kind: 'pending', detail: 'Unexpected token' }] };
+  for (let i = 0; i < 12; i++) await tick(opts(dir), deps(dir, fakeDeps(() => ERR)));
+  const m = mergeOpsOf(dir);
+  assert.deepEqual(journal(dir).blocked, {});
+  assert.deepEqual([m.length, m[0].wait?.cause, m[0].failures ?? 0], [1, 'merge_child_error', 0]);
 });
 
 test('D11: a migration-order hold (journal-local cause) parks no_progress when nothing changed; another ticket merging wakes it', { skip: SKIP, timeout: 120000 }, async (t) => {
