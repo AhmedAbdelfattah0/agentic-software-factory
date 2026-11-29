@@ -107,6 +107,7 @@ import { readFileSync, readlinkSync, realpathSync, existsSync, lstatSync, openSy
 import { resolve, dirname, basename, isAbsolute, join, relative, sep, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateEngineDag, planNarrativeDigest, runStateEvents, sha, normDigest, BEGIN, END } from './engine-dag.mjs';
+import { requiredArtifacts } from './stage-obligations.mjs';
 import { parseRunState, malformedReason } from './run-state.mjs';
 import { gitPath, writeStateAtomic } from './lib/durable-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
@@ -403,7 +404,7 @@ function linkTarget(p, target) {
  * Classify candidate entries [{ path, kind }] against a contract's mode, planned and supporting entries (see the
  * header for the rules). `readlink(path)` returns a symlink's link text. Returns [{ path, kind, class, via, flags }].
  */
-export function classify(entries, { mode, planned, supporting, readlink, readHead = () => '' }) {
+export function classify(entries, { mode, planned, supporting, required = [], readlink, readHead = () => '' }) {
   const make = mode === 'engine' ? engineMatcher : literalMatcher;
   const match = make(planned), lower = make(planned.map(p => p.toLowerCase()));
   const supportMatch = literalMatcher(supporting);
@@ -430,14 +431,16 @@ export function classify(entries, { mode, planned, supporting, readlink, readHea
       // a glob entry that matches the path itself lists it; only coverage from below is unlisted
       if (!(via === 'glob' && self.some(([w, re]) => w === root && re.test(path)))) flags.push('unlisted_under_directory_write');
       if (isBroad(root)) flags.push('broad_planned');
-    } else if (support !== undefined) {
+    } else if (support !== undefined || required.includes(path)) {
+      // `required`: exact paths only (never a prefix); the same supporting-file checks apply
+      const via2 = required.includes(path) ? 'required_artifact' : 'supporting';
       if (kind === 'file' && !manifest) {
         if (gitMode === '100755') flags.push('executable_mode');
         let head = '';
         try { head = String(readHead(path) ?? ''); } catch { head = '#!'; /* unreadable: fail closed */ }
         if (head.startsWith('#!')) flags.push('shebang');
-        if (support.split('/').at(-1) === 'docs' && !DOCS_ALLOWED.test(path)) flags.push('docs_not_allowlisted');
-        if (!flags.some(x => ['executable_mode', 'shebang', 'docs_not_allowlisted'].includes(x))) { cls = 'supporting'; via = 'supporting'; }
+        if (support !== undefined && support.split('/').at(-1) === 'docs' && !DOCS_ALLOWED.test(path)) flags.push('docs_not_allowlisted');
+        if (!flags.some(x => ['executable_mode', 'shebang', 'docs_not_allowlisted'].includes(x))) { cls = 'supporting'; via = via2; }
       }
     } else if (lower(path.toLowerCase())) flags.push('case_alias');
     return { path, kind, class: cls, via, flags };
@@ -492,10 +495,12 @@ function readDag(dagFile, ticket) {
   try { doc = JSON.parse(raw); } catch { refuse('dag_invalid', 'the DAG is not JSON'); }
   let dag;
   try { dag = validateEngineDag(doc, ticket ? { ticket } : {}); } catch (e) { refuse('dag_invalid', e.message); }
-  return { digest: sha(raw), writes: [...new Set(dag.nodes.flatMap(n => n.writes))].sort() };
+  // labels: the same set run-engine.mjs binds as the run's risk_labels (config + node labels of the DAG its digest names)
+  return { digest: sha(raw), writes: [...new Set(dag.nodes.flatMap(n => n.writes))].sort(), labels: [...new Set([...(dag.config.riskLabels ?? []), ...dag.nodes.flatMap(n => n.risk ?? [])])] };
 }
 
 /** The mode checks of the contract `c` (see the header); refuses dag_required, dag_unbound, contract_* or manual_with_engine_evidence. */
+/** Returns the bound DAG's risk labels (engine mode), or [] (manual mode has no label source). */
 function bindMode(c, { repo, ticket, runId, events, dag }) {
   const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === runId);
   if (c.mode === 'manual') {
@@ -506,7 +511,7 @@ function bindMode(c, { repo, ticket, runId, events, dag }) {
     const evidence = bound.length ? 'a DAG_BOUND of this run' : placed?.state === 'ambiguous' ? 'engine state in two placements'
       : placed ? placed.state : existsSync(gitPath(repo, `${base}.engine.jsonl`)) ? `${base}.engine.jsonl` : null;
     if (evidence) refuse('manual_with_engine_evidence', `the contract is manual mode but ${evidence} exists; an engine run needs an engine-mode contract (re-approve through ExitPlanMode)`);
-    return;
+    return [];
   }
   if (dag === undefined) refuse('dag_required', 'the approved contract is engine mode: pass the bound DAG with --dag (a failed engine init does not make a run manual)');
   const d = readDag(dag, ticket);
@@ -514,6 +519,7 @@ function bindMode(c, { repo, ticket, runId, events, dag }) {
   if (bound.length && !(bound.length === 1 && normDigest(bound[0].dag_digest) === d.digest)) refuse('dag_unbound', 'the run has DAG_BOUND events but not exactly one naming this DAG');
   const planned = [...new Set(c.planned)].sort();
   if (planned.join('\0') !== d.writes.join('\0')) refuse('contract_dag_mismatch', `planned ${JSON.stringify(planned)} differs from the DAG writes ${JSON.stringify(d.writes)}`);
+  return d.labels;
 }
 
 // ---------------------------------------------------------------------------------------------------- the check
@@ -526,7 +532,8 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   const approved = approvedPlan(plan, runId);
   const block = validatePlanText(approved.text);
   const c = block.contract;
-  bindMode(c, { repo, ticket, runId, events: approved.events, dag });
+  // D5/D14: a ui run's own design-parity artifact (exact path, this ticket) is a required artifact: accepted, never material
+  const required = requiredArtifacts(bindMode(c, { repo, ticket, runId, events: approved.events, dag }), ticket);
   const exclusions = [`.specs/plans/${ticket}.md`, 'session-log.md'];
   const r = spawnSync(process.execPath, [CANDIDATE_CLI, '--repo', repo, '--base', base, ...exclusions.flatMap(x => ['--exclude', x])],
     { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
@@ -543,7 +550,7 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   // so no reachable state found so far sets it without the index; it is kept so a future source of the bit is not lost.
   const raw = gitZ(top, ['diff', '--raw', '-z', '--no-renames', cand.merge_base, '--']);
   for (let i = 0; i + 1 < raw.length; i += 2) { const m = /^:\d{6} (\d{6}) /.exec(raw[i]); if (m && m[1] === '100755') exec.add(raw[i + 1]); }
-  const files = classify(cand.paths.map(p => ({ path: p.path, kind: p.kind, mode: exec.has(p.path) ? '100755' : p.mode })), { mode: c.mode, planned: c.planned, supporting: c.supporting, readlink: (p) => readlinkSync(join(top, p)), readHead });
+  const files = classify(cand.paths.map(p => ({ path: p.path, kind: p.kind, mode: exec.has(p.path) ? '100755' : p.mode })), { mode: c.mode, planned: c.planned, supporting: c.supporting, required, readlink: (p) => readlinkSync(join(top, p)), readHead });
   // candidate-id excludes by prefix, so a path below an exclusion FILE (session-log.md/x, the plan path used as a
   // directory) is missing from its set; enumerate the same way (tracked diff + untracked, non-ignored) and flag it.
   const changed = [...gitZ(top, ['diff', '--name-only', '-z', '--no-renames', cand.merge_base, '--']),
@@ -555,7 +562,7 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   const count = (k) => files.filter(f => f.class === k).length;
   const counts = { planned: count('planned'), supporting: count('supporting'), material: count('material'), total: files.length };
   const record = { schema: SCHEMA, ticket, run_id: runId, base, merge_base: cand.merge_base, candidate_id: cand.candidate_id,
-    approved_plan_digest: approved.digest, mode: c.mode, dag_digest: c.dag, roots: [...c.planned].sort(), supporting: [...c.supporting].sort(),
+    approved_plan_digest: approved.digest, mode: c.mode, dag_digest: c.dag, roots: [...c.planned].sort(), supporting: [...c.supporting].sort(), required_artifacts: required,
     broad_planned: c.planned.filter(isBroad).sort(), contract: block.body, contract_sha256: block.bodySha, approval_caveat: APPROVAL_CAVEAT, exclusions, files, counts, outcome: counts.material ? 'MATERIAL' : 'CLEAN' };
   return { exit: counts.material ? 1 : 0, record, text: JSON.stringify(record, null, 1) + '\n' };
 }

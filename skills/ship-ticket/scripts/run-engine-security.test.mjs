@@ -532,8 +532,10 @@ test('[D5] a ui run: its own design-parity artifact never raises out-of-plan-pat
   const d = fx.cli('drive');
   assert.ok(!codes(d.out).includes('security_reapproval'), d.stdout);
   const rv = fx.gate('review', secReview(fx, 'rx-1'));
-  assert.notEqual(rv.out?.code, 'security_reapproval', J(rv.out));
-  assert.notEqual(rv.out?.code, 'reassess_stale', J(rv.out));
+  ok(rv, 'review');
+  assert.equal(rv.out.code, 'review_accepted', J(rv.out));
+  assert.equal(fx.readState().security.reapproval, undefined, 'no REAPPROVAL after review');
+  // ship-ready of a ui run additionally needs parity-measurements risk evidence (a separate fixture): not asserted here
 });
 
 test('[D5] the same artifact in a run WITHOUT the ui label still raises out-of-plan-path and latches REAPPROVAL', { skip: WIN_SKIP }, (t) => {
@@ -547,6 +549,9 @@ for (const [name, path] of [
   ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
   ['a file below the artifact path as a directory', `${PARITY}/inner.md`],
   ['a path differing only by the dot', '.specs/design-parity/T-1xmd'],
+  ['a suffix .md*', `${PARITY}x`],
+  ['a sibling .mdx', '.specs/design-parity/T-1.mdx'],
+  ['a path below the artifact (.md/x)', `${PARITY}/x`],
   ['a sibling of the artifact (.json)', '.specs/design-parity/T-1.json'],
   ['another .specs file (the plan file itself is a pinned exclusion, never a candidate path)', '.specs/reviews/T-1.md'],
   ['an ordinary out-of-contract source file', 'docs/outside.md'],
