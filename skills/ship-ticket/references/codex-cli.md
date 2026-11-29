@@ -147,3 +147,18 @@ Supply the exact merge-base-to-working-tree retrieval recipe,
 all untracked candidate files, candidate ID, ACs and exclusions. Start fresh,
 concurrently with the primary workflow. Result and fallback policy are shared
 with the Claude route in [cross-model.md](cross-model.md).
+
+Approved REVIEW carriers are exactly the read-only relay, `codex exec -s
+read-only` and `codex review`. Each is one-shot: the process and everything it
+started end with the review, including on failure, cancellation or interruption.
+The Codex plugin's Companion path (a forwarder subagent, `codex-companion task`,
+its shared per-workspace broker and app-server) is not a REVIEW carrier: it keeps
+a broker, an app-server and the configured MCP servers alive per workspace until
+the owning session ends, which grows without bound across tickets and worktrees.
+Never shut down a broker another job may use. A review that needs Codex starts a
+fresh relay run per leg; its result, provenance (thread id, codex version,
+effort) and history stay in that run's own `--out-dir` artifacts. To verify,
+count `codex app-server`, `app-server-broker` and MCP child processes before and
+after one review: the counts are unchanged. Live evidence, kept in the
+assessment records: the Codex lifecycle live test and the relay real-review
+resource test (both dated 2026-11-29).

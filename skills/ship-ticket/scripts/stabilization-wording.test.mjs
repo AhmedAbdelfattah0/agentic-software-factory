@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 // STAB-410 PR-1 wording pins (F-1, F-2/F-13, F-3, F-4, F-10, F-11, F-14 and the admission anti-loop sentence).
@@ -105,4 +105,24 @@ test('F-4 resume: understand.md routes on the START event, not on the approval_s
 
 test('F-4 resume: a START with a digest mismatch routes to changed-plan re-approval via brief.mjs start-check', () => {
   assert.ok(doc('understand.md').includes('a START whose digest does not match the plan is a changed plan: route to the changed-plan re-approval bullet; the check is `brief.mjs start-check`'));
+});
+
+test('REVIEW carrier: Codex reviews use the one-shot relay/exec/review; the Companion broker path is not a review carrier', () => {
+  const t = doc('codex-cli.md');
+  assert.ok(t.includes('Approved REVIEW carriers are exactly the read-only relay, `codex exec -s read-only` and `codex review`.'));
+  assert.ok(t.includes('Each is one-shot: the process and everything it started end with the review, including on failure, cancellation or interruption.'));
+  assert.ok(t.includes("The Codex plugin's Companion path (a forwarder subagent, `codex-companion task`, its shared per-workspace broker and app-server) is not a REVIEW carrier"));
+  assert.ok(t.includes('Never shut down a broker another job may use.'));
+  assert.ok(t.includes('A review that needs Codex starts a fresh relay run per leg'));
+  assert.ok(flat(doc('cross-model.md')).includes('the Codex plugin\'s Companion path is not one'));
+});
+
+test('REVIEW carrier: no skill reference tells an orchestrator to dispatch through the Codex forwarder or companion', () => {
+  const dir = fileURLToPath(new URL('../references/', import.meta.url));
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.md'))) {
+    const t = flat(read(`../references/${f}`));
+    // Only the single codex-cli.md rule may name the companion, and only to exclude it.
+    const stripped = f === 'codex-cli.md' ? t.replace(/The Codex plugin's Companion path .*?is not a REVIEW carrier/, '') : t;
+    assert.doesNotMatch(stripped, /codex:codex-rescue|codex-rescue|codex-companion/, f);
+  }
 });
