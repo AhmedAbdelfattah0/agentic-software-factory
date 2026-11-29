@@ -31,18 +31,20 @@ function parseArgs(argv) {
   let repo = process.cwd();
   let base;
   const excludes = new Set();
+  let listEntries = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--repo') repo = argv[++index];
     else if (arg === '--base') base = argv[++index];
     else if (arg === '--exclude') excludes.add(argv[++index]);
+    else if (arg === '--entries') listEntries = true; // additive, read-only: also list the entries the hash covers
     else fail(`unknown or incomplete argument: ${arg}`);
   }
 
-  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>]');
+  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>] [--entries]');
   if ([repo, base, ...excludes].some((value) => value === undefined)) fail('an option is missing its value');
-  return { repo: resolve(repo), base, excludes };
+  return { repo: resolve(repo), base, excludes, listEntries };
 }
 
 /** Split a NUL-delimited git output Buffer into non-empty Buffers. */
@@ -66,7 +68,7 @@ function toRepoPath(root, input) {
   return rel.split(sep).join('/');
 }
 
-const { repo, base, excludes: rawExcludes } = parseArgs(process.argv.slice(2));
+const { repo, base, excludes: rawExcludes, listEntries } = parseArgs(process.argv.slice(2));
 const root = git(repo, ['rev-parse', '--show-toplevel']).trim();
 const mergeBase = git(root, ['merge-base', 'HEAD', base]).trim();
 const excludes = new Set([...rawExcludes].map((item) => {
@@ -101,6 +103,7 @@ const hash = createHash('sha256');
 hash.update('ship-ticket-candidate-v1\0');
 
 const paths = [];
+const covered = []; // --entries only: what the hash below covered, entry by entry (the hash computation is unchanged)
 for (const [repoPath, pathBuffer] of entries) {
   const absolute = resolve(root, repoPath);
   let kind = 'deleted';
@@ -141,6 +144,7 @@ for (const [repoPath, pathBuffer] of entries) {
   hash.update(content);
   hash.update('\0');
   paths.push({ path: repoPath, kind, mode });
+  if (listEntries) covered.push({ path: repoPath, kind, mode, size: content.length, sha256: createHash('sha256').update(content).digest('hex') });
 }
 
 console.log(JSON.stringify({
@@ -148,4 +152,5 @@ console.log(JSON.stringify({
   merge_base: mergeBase,
   candidate_id: hash.digest('hex'),
   paths,
+  ...(listEntries ? { entries: covered } : {}),
 }, null, 2));
