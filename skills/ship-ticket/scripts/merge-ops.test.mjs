@@ -344,8 +344,8 @@ test('deploy coupling stays fail-closed beside the best-effort rules read: envir
   }
   // MALFORMED provider bodies of every coupling read wait (never "no environments", never a throw); a well-formed empty list proceeds
   const ENV = `repos/${REPO}/environments`, TREE = `repos/${REPO}/git/trees/`, BLOB = `repos/${REPO}/git/blobs/`;
-  const bodies = [[ENV, [{}]], [ENV, {}], [ENV, [null]], [ENV, [{ environments: 'x' }]], [ENV, [{ environments: [{}] }]], [ENV, [{ environments: [{ name: 5 }] }]],
-    [TREE, {}], [TREE, null], [TREE, { truncated: false, tree: [null] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: 5 }] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: '.github/workflows/ci.yml' }] }],
+  const bodies = [[ENV, [{}]], [ENV, {}], [ENV, [null]], [ENV, [{ environments: 'x' }]], [ENV, [{ environments: [{}] }]], [ENV, [{ environments: [{ name: 5 }] }]], [ENV, [{ total_count: 1 }]], [ENV, [{ total_count: 1, environments: [{ name: '' }] }]], [ENV, null], [ENV, [[]]],
+    [TREE, {}], [TREE, null], [TREE, [{ truncated: false, tree: [] }]], [TREE, { truncated: false, tree: [null] }], [TREE, { truncated: false, tree: [{ type: 'blob' }] }], [TREE, { truncated: false, tree: [{ path: '.github/workflows/ci.yml', sha: 'w1' }] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: 5 }] }], [TREE, { truncated: false, tree: [{ type: 'blob', path: '.github/workflows/ci.yml' }] }],
     [BLOB, {}], [BLOB, null], [BLOB, { encoding: 'base64', content: 5 }], [BLOB, [1]]];
   for (const [prefix, body] of bodies) {
     const x = await run({ world: { raw: { [prefix]: body } } });
@@ -353,6 +353,28 @@ test('deploy coupling stays fail-closed beside the best-effort rules read: envir
   }
   const empty = await run({ world: { raw: { [ENV]: [{ total_count: 0, environments: [] }] } } });
   assert.equal(empty.r.outcome, 'merged', JSON.stringify(empty.r.failures));
+  // COMPLETENESS and STRICT decoding, checked once in the shared read helpers (RCA-AMB-COUPLING-READS)
+  const b64 = (t) => Buffer.from(t).toString('base64');
+  const WF = greenWorld().blobs.w1;
+  const wrapped = b64(WF).replace(/(.{60})/g, '$1\n'); // GitHub wraps blob content at 60 characters
+  const incomplete = [
+    [ENV, []], [ENV, [{ total_count: 1, environments: [] }]], [ENV, [{ total_count: 2, environments: [{ name: 'a' }] }, { total_count: 3, environments: [{ name: 'b' }] }]],
+    [BLOB, { encoding: 'base64', content: '!!!' }], [BLOB, { encoding: 'base64', content: b64(WF).slice(0, -3) }], [BLOB, { encoding: 'base64', content: b64('abc'), size: 5 }],
+    [BLOB, { encoding: 'base64', content: '', size: 10 }],
+  ];
+  for (const [prefix, body] of incomplete) {
+    const x = await run({ world: { raw: { [prefix]: body } } });
+    assert.deepEqual([x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], ['held', ['deploy_coupling_unreadable'], 0], `${prefix} ${JSON.stringify(body)}: ${JSON.stringify(x.r.failures)}`);
+  }
+  // a short page BEFORE the last one is a missing page; the same helper serves the rules and the workflow-runs reads
+  const many = Array.from({ length: 99 }, (_, i) => ({ type: 'pull_request', i }));
+  const short = await run({ world: { raw: { [`repos/${REPO}/rules/branches/`]: [many, [{ type: 'deletion' }]] } } });
+  assert.deepEqual([short.r.outcome, codes(short.r.failures)], ['held', ['rules_unreadable']], JSON.stringify(short.r.failures));
+  const runs = await run({ world: { raw: { [`repos/${REPO}/actions/runs?`]: [{ total_count: 2, workflow_runs: [{ id: 900, run_attempt: 1, status: 'completed' }] }] } } });
+  assert.deepEqual([runs.r.outcome, codes(runs.r.failures).includes('ci_unreadable'), mergeCalls(runs.c.worldFile).length], ['held', true, 0], JSON.stringify(runs.r.failures));
+  // a well-formed complete read: wrapped base64 with a matching size still proceeds
+  const real = await run({ world: { raw: { [BLOB]: { encoding: 'base64', content: wrapped, size: Buffer.byteLength(WF) } } } });
+  assert.equal(real.r.outcome, 'merged', JSON.stringify(real.r.failures));
   const wf = await run({ world: { rules: [{ type: 'workflows' }] } });
   assert.equal(wf.r.outcome, 'needs_owner_authority');
   assert.deepEqual(wf.r.failures.find((f) => f.code === 'deploy_coupling_not_covered')?.detail?.unknown, ['org_required_workflows']);
@@ -703,7 +725,7 @@ test('supervisor: the merge child dies after its marker -> ambiguous, bounded pr
   assert.deepEqual(perTicketMerges(dir), { T1: 1, T3: 1, T4: 1 }, 'the ambiguous merge was attempted once and never replayed; no same-base sibling merge');
 });
 
-test('act claim is published ATOMICALLY: an unparseable (empty/partial) claim is held by an unknown live holder and survives settle; a stray temp file is no claim; concurrent claimants: exactly one wins and every loser reads the winner (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('act claim: an unparseable (empty/partial) claim is held by an unknown live holder and survives settle; a stray temp file is no claim (POSIX supervisor launcher; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const { claimOf } = await import('./merge-ops.mjs');
   for (const content of ['', '{"input":"/w']) { // what a non-atomic create shows between create and write
     const { dir } = await wave(t, [{ key: 'T1' }]);
@@ -718,6 +740,9 @@ test('act claim is published ATOMICALLY: an unparseable (empty/partial) claim is
   mkdirSync(dirname(c), { recursive: true }); writeFileSync(`${c}.99999.deadbeef.tmp`, JSON.stringify({ input: '/gone', head: HEAD, ticket: 'T9' }));
   const J = await runWith(dir, 6);
   assert.deepEqual([J.ship_ready.T1?.merge, existsSync(c)], ['merged', false]);
+});
+
+test('act claim exclusivity across PROCESSES (runs on every platform: no process groups): exactly one of 12 concurrent claimants wins, every loser reads the winner, no temp left; the publish is a link', { timeout: 300000 }, async (t) => {
   // the publish is a hard link of a complete, fsynced temp file: the claim name never opens for writing (the empty-file window
   // between create and write cannot be timed in a test, so the shape is pinned; the empty/partial cases above pin the reader)
   const { takeClaim } = await import('./merge-ops.mjs');
@@ -765,7 +790,7 @@ test('act claim publication, behaviourally: between the temp write and the link 
   fs.linkSync = () => { const e = new Error('no links'); e.code = 'EPERM'; throw e; }; syncBuiltinESMExports();
   const p2 = join(d, 'merge-claims', 'y.claim');
   const r2 = takeClaim({ claim: p2, head_sha: 'h', ticket: { key: 'T3' } }, '/in/T3');
-  assert.deepEqual([r2.ok, /fail closed/.test(r2.reason), existsSync(p2)], [false, true, false]);
+  assert.deepEqual([r2.ok, r2.code, /EPERM/.test(r2.reason), existsSync(p2)], [false, 'claim_publish_unsupported', true, false]);
 });
 
 test('act claim: the holder crashes between its claim and its marker -> nothing was sent, the claim is released at the next settle, one merge in total (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {

@@ -83,8 +83,9 @@
  * atomically (a fsynced temp file hard-linked to the claim name: never visible empty); an unparseable claim is kept (an
  * unknown holder). OWNER ITEM: a Blocked ticket whose merge stays ambiguous (it may have landed), or whose merge op is Blocked
  * `identity_unknown`, holds every later same-repository, same-base ticket of the wave as a wait
- * (`sibling_merge_unsettled`) until the owner resolves that op. UNVERIFIED ON WINDOWS: the claim tests are POSIX-only
- * (skipped on Windows CI); NTFS supports hard links, so the linkSync publication is atomic there by inference only. SCOPE: per wave; a second Factory wave merging onto the same base is not
+ * (`sibling_merge_unsettled`) until the owner resolves that op. A claim that cannot be published at all (no hard links, a
+ * permission error) is its own wait, `claim_publish_unsupported` (errno in the reason). WINDOWS: the process-exclusivity and
+ * the behavioural publication tests run there too; the supervisor-level claim tests need the POSIX launcher and are skipped. SCOPE: per wave; a second Factory wave merging onto the same base is not
  * serialized against this one and is part of the accepted EXTERNAL-writer residual below.
  * BASE FRESHNESS, the boundary: the Factory guarantees the exact head (`--match-head-commit`; live PR head == pushed ==
  * reviewed commit) and Factory-side base freshness: the live base tip against the recorded base (`base_moved`), the
@@ -395,6 +396,40 @@ function ghJson(gh, path, { pages = false } = {}) {
   }
   try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
 }
+/**
+ * A paginated list read (RCA-AMB-COUPLING-READS: completeness is checked HERE, once, for every caller) -> { ok, items } |
+ * { ok: false, reason, refused }. The pages must be a non-empty array, every page must carry the list (`key`, or the page
+ * itself), every page before the last must be full (`per_page`), and when pages carry `total_count` every total must be the
+ * same safe integer and equal the collected items. Anything else is incomplete: `{ ok: false }`, never a partial list.
+ */
+function ghList(gh, path, key = null, perPage = 100) {
+  const r = ghJson(gh, path, { pages: true });
+  if (!r.ok) return r;
+  if (!Array.isArray(r.value) || !r.value.length) return { ok: false, reason: 'no pages' };
+  const lists = r.value.map((p) => (key === null ? p : isObj(p) ? p[key] : null));
+  if (!lists.every(Array.isArray)) return { ok: false, reason: `pages malformed (${key ?? 'list'})` };
+  if (lists.slice(0, -1).some((l) => l.length !== perPage)) return { ok: false, reason: 'incomplete: a short page before the last' };
+  const items = lists.flat();
+  const totals = key === null ? [] : r.value.map((p) => p.total_count);
+  if (totals.some((n) => n !== undefined) && !(totals.every((n) => Number.isSafeInteger(n) && n >= 0) && new Set(totals).size === 1 && totals[0] === items.length))
+    return { ok: false, reason: `incomplete: ${items.length} items, total_count ${JSON.stringify([...new Set(totals)])}` };
+  return { ok: true, items };
+}
+/**
+ * STRICT base64 decode of a git blob (RCA-AMB-COUPLING-READS): GitHub's line wraps removed, then only the base64 alphabet
+ * with correct padding, a decode/re-encode round trip, and the byte length equal to `size` (the blob's, else the tree
+ * entry's) when given. -> Buffer | null.
+ */
+export function decodeBlob(value, size) {
+  if (!isObj(value) || value.encoding !== 'base64' || typeof value.content !== 'string') return null;
+  const s = value.content.replace(/\r?\n/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(s)) return null;
+  const buf = Buffer.from(s, 'base64');
+  if (buf.toString('base64') !== s) return null;
+  const want = value.size ?? size;
+  if (want !== undefined && (!Number.isSafeInteger(want) || want !== buf.length)) return null;
+  return buf;
+}
 /** The subset of an Octokit client reconcileMerge uses, over `gh api`. */
 export const ghClient = (gh) => ({ rest: { pulls: { get: async ({ owner, repo, pull_number }) => {
   const r = ghJson(gh, `repos/${owner}/${repo}/pulls/${pull_number}`);
@@ -477,12 +512,14 @@ export function captureCi(gh, repo, head, dir) {
   const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
   const cr = ghJson(gh, `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`, { pages: true });
   if (!cr.ok) return { ok: false, reason: `check-runs ${cr.reason}` };
-  const runs = ghJson(gh, `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`, { pages: true });
+  // workflow runs: complete (ghList) or unreadable, since they decide "a run still in progress" and red runs; check runs and
+  // jobs are checked for completeness by ci-snapshot.mjs (pages_complete), whose valid snapshot alone gates CI
+  const runs = ghList(gh, `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`, 'workflow_runs');
   if (!runs.ok) return { ok: false, reason: `runs ${runs.reason}` };
   mkdirSync(join(dir, 'jobs'), { recursive: true });
   mkdirSync(join(dir, 'annotations'), { recursive: true });
   writeFileSync(join(dir, 'check-runs.jsonl'), cr.value.map((p) => page(p, 'check_runs')).join('\n') + '\n');
-  for (const run of runs.value.flatMap((p) => p.workflow_runs ?? [])) {
+  for (const run of runs.items) {
     for (let a = 1; a <= (Number.isSafeInteger(run.run_attempt) ? run.run_attempt : 1); a++) {
       const jobs = ghJson(gh, `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`, { pages: true });
       if (!jobs.ok) return { ok: false, reason: `jobs ${jobs.reason}` };
@@ -496,7 +533,7 @@ export function captureCi(gh, repo, head, dir) {
   }
   const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
   // a check run that does not exist yet (a job behind `needs:`, a late workflow) is not in the snapshot: hold while any run of the head is not completed
-  const incomplete = runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r.status !== 'completed').map((r) => String(r.id));
+  const incomplete = runs.items.filter((r) => r.status !== 'completed').map((r) => String(r.id));
   const all = cr.value.flatMap((p) => p.check_runs ?? []);
   // the LATEST run of each check name (the highest id: a re-run supersedes the earlier attempt) that finished red
   const latest = new Map();
@@ -508,7 +545,7 @@ export function captureCi(gh, repo, head, dir) {
   // the LATEST run per (workflow, event) of this head decides: a newer green supersedes an older red, a newer red is never hidden
   const newest = new Map();
   const order = (r) => [Date.parse(r.created_at ?? '') || 0, Number(r.id) || 0];
-  for (const r of runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r?.head_sha === head)) {
+  for (const r of runs.items.filter((r) => r?.head_sha === head)) {
     const k = `${r.workflow_id ?? r.name ?? r.id}|${r.event ?? ''}`, cur = newest.get(k);
     if (!cur || order(r)[0] > order(cur)[0] || (order(r)[0] === order(cur)[0] && order(r)[1] > order(cur)[1])) newest.set(k, r);
   }
@@ -531,8 +568,8 @@ export function requiredChecks(gh, repo, ref) {
   const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
   const B = branch.ok && isObj(branch.value) ? branch.value : null;
   const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
-  const rulesR = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
-  const raw = rulesR.ok ? (Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat() : null) : rulesR.refused ? [] : null;
+  const rulesR = ghList(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`);
+  const raw = rulesR.ok ? rulesR.items : rulesR.refused ? [] : null;
   const good = (c) => typeof c === 'string' && c !== '';
   // a documented list of required checks: an array whose every entry names a context (a string, or { context })
   const names = (xs) => (Array.isArray(xs) && xs.every((c) => good(typeof c === 'string' ? c : c?.context)) ? xs.map((c) => (typeof c === 'string' ? c : c.context)) : null);
@@ -566,10 +603,9 @@ export function requiredChecks(gh, repo, ref) {
 export function readCoupling(gh, repo, rules, trees, authorized) {
   // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
   const str = (v) => typeof v === 'string' && v !== '';
-  const env = ghJson(gh, `repos/${repo}/environments?per_page=100`, { pages: true });
+  const env = ghList(gh, `repos/${repo}/environments?per_page=100`, 'environments');
   if (!env.ok) return { unreadable: `environments ${env.reason}` };
-  if (!(Array.isArray(env.value) && env.value.every((p) => isObj(p) && Array.isArray(p.environments) && p.environments.every((x) => isObj(x) && str(x.name)))))
-    return { unreadable: 'environments malformed' };
+  if (!env.items.every((x) => isObj(x) && str(x.name))) return { unreadable: 'environments malformed' };
   const workflowTexts = {};
   for (const sha of trees) {
     const tree = ghJson(gh, `repos/${repo}/git/trees/${sha}?recursive=1`);
@@ -578,11 +614,12 @@ export function readCoupling(gh, repo, rules, trees, authorized) {
     for (const e of tree.value.tree.filter((e) => e.type === 'blob' && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(e.path))) {
       if (!str(e.sha)) return { unreadable: `workflow ${e.path} has no blob sha` };
       const blob = ghJson(gh, `repos/${repo}/git/blobs/${e.sha}`);
-      if (!blob.ok || !isObj(blob.value) || blob.value.encoding !== 'base64' || typeof blob.value.content !== 'string') return { unreadable: `workflow ${e.path} ${blob.ok ? 'malformed or not base64' : blob.reason}` };
-      workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = Buffer.from(blob.value.content, 'base64').toString('utf8');
+      const bytes = blob.ok ? decodeBlob(blob.value, e.size) : null;
+      if (!bytes) return { unreadable: `workflow ${e.path} ${blob.ok ? 'malformed, not strict base64 or of the wrong size' : blob.reason}` };
+      workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = bytes.toString('utf8');
     }
   }
-  return deployCoupling({ environments: env.value.flatMap((p) => p.environments.map((x) => x.name)), workflowTexts, rules: rules ?? [], authorized });
+  return deployCoupling({ environments: env.items.map((x) => x.name), workflowTexts, rules: rules ?? [], authorized });
 }
 
 // ------------------------------------------------------------------------------------------------- the child: run
@@ -599,7 +636,7 @@ export const claimOf = (dir, repo, base) => join(dir, 'merge-claims', `${sha256(
  * ENOTSUP, ...) fails closed: a wait, never a non-atomic publish. An existing claim of THIS op is kept.
  */
 export function takeClaim(input, inputFile) {
-  if (typeof input.claim !== 'string' || !input.claim) return { ok: false, reason: 'no claim path in the input' };
+  if (typeof input.claim !== 'string' || !input.claim) return { ok: false, code: 'claim_path_missing', reason: 'no claim path in the input' };
   const tmp = `${input.claim}.${process.pid}.${createHash('sha256').update(`${inputFile}|${Math.random()}`).digest('hex').slice(0, 8)}.tmp`;
   try {
     mkdirSync(dirname(input.claim), { recursive: true });
@@ -608,7 +645,7 @@ export function takeClaim(input, inputFile) {
     linkSync(tmp, input.claim);
     return { ok: true };
   } catch (e) {
-    if (e.code !== 'EEXIST') return { ok: false, reason: `claim not taken (${e.code ?? e.message}): fail closed` };
+    if (e.code !== 'EEXIST') return { ok: false, code: 'claim_publish_unsupported', reason: `claim not published (${e.code ?? e.message}): fail closed, nothing sent` };
     const c = readJson(input.claim);
     return c?.input === inputFile ? { ok: true } : { ok: false, reason: `the merge act of ${c?.ticket ?? 'an unknown holder (claim unreadable)'} onto the same base is not settled (claim held)` };
   } finally { rmSync(tmp, { force: true }); }
@@ -716,7 +753,8 @@ export async function runMerge(input, inputFile, io = {}) {
   // INTERNAL MERGE SERIALIZATION: the act CLAIM of this repository + base (exclusive create, like the marker). Another op holds
   // it -> nothing is sent, no marker: a wait. Released by settleMerge (releaseClaims), or here when this run sends nothing.
   const claim = takeClaim(input, inputFile);
-  if (!claim.ok) return res({ acted: false, outcome: 'held', failures: [pending('sibling_merge_unsettled', claim.reason)] });
+  // its own cause when the claim could not be published at all (no hard links, a permission error): visible, never a sibling
+  if (!claim.ok) return res({ acted: false, outcome: 'held', failures: [pending(claim.code ?? 'sibling_merge_unsettled', claim.reason)] });
   const unclaim = (o) => { rmSync(input.claim, { force: true }); return res(o); };
   // the last live base re-read, UNDER the claim (a sibling that merged first is seen here): it narrows the window to the merge
   // call itself; it cannot close it (no expected-base parameter exists). An EXTERNAL writer inside that window is the accepted residual.
