@@ -59,8 +59,8 @@
  * coupling read unless its workflow shows a deploy-shaped key (deploy, deployment, workflow_call), which the scan treats as unknown.
  * KNOWN RESIDUAL (TRACK-A, not closed): `gh pr merge` has no provider-side expected-BASE guard (`--match-head-commit` binds the
  * head only). The live base tip is compared with the recorded base right before the marker, but a base advance between that
- * read and the merge (for example another ticket's merge) is not refused by GitHub. Base renewal (a successor generation,
- * PR-4b) is not merged, so a moved base is prevented, not revalidated.
+ * read and the merge (for example another ticket's merge) is not refused by GitHub. Base renewal (PR-4b's successor
+ * generation) is not wired into this merge step, so a moved base is prevented here, not revalidated.
  *
  * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
  * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;
