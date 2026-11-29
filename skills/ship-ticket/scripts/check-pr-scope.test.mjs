@@ -335,8 +335,8 @@ for (const [name, path] of [
   ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
   ['a file below the artifact path', `${PARITY}/x.md`],
   ['a lookalike without the dot', `.specs/design-parity/${TICKET}xmd`],
-  ['a suffix', `${PARITY}x`],
-  ['a sibling extension', `.specs/design-parity/${TICKET}.mdx`],
+  ['a suffix', `${PARITY}.bak`],
+  ['a sibling extension (.mdx)', `.specs/design-parity/${TICKET}.mdx`],
   ['a sibling json', `.specs/design-parity/${TICKET}.json`],
   ['another .specs file', `.specs/reviews/${TICKET}.md`],
   ['a case variant', `.specs/design-parity/${TICKET.toLowerCase()}.md`],
@@ -350,6 +350,13 @@ for (const [name, path] of [
     assert.equal(byPath(out.json)[path].class, 'material');
   });
 }
+
+test('[D5] a symlink, a directory/submodule and a deleted entry AT the exact required path stay MATERIAL', () => {
+  const entries = ['symlink', 'submodule', 'deleted', 'file'].map(kind => ({ path: PARITY, kind }));
+  const out = S.classify(entries, { mode: 'engine', planned: ['src'], supporting: [], required: [PARITY], readlink: () => 'x' });
+  assert.deepEqual(out.map(f => f.class), ['material', 'material', 'material', 'supporting']);
+  assert.equal(out[3].via, 'required_artifact');
+});
 
 test('[D5] the artifact with an executable bit or a shebang is still flagged, not CLEAN', (t) => {
   const a = parityRun(t, ['ui']);

@@ -80,6 +80,11 @@
  *     webp, ico, pdf, csv; anything else, json/yaml/toml and extensionless files included, flag docs_not_allowlisted).
  *     Under a tests-class entry any other plain file is supporting by the owner-approved design (D1): production code
  *     placed in a tests-named directory is classified supporting and listed for the reviewer;
+ *  2b. required artifact (D5/D14): engine mode only; EXACT path `.specs/design-parity/<ticket>.md` of this ticket, and only
+ *     when the `ui` risk label is in the DAG bound by digest (config.riskLabels or a node's risk). It is accepted as supporting
+ *     (via `required_artifact`), stays in the candidate identity, and is listed in the record's `required_artifacts`. Its kind
+ *     must be `file` (a symlink, directory/submodule or deletion stays material) and the exec-bit and shebang checks still
+ *     apply. Manual mode has no label source and never accepts it; any other path follows the rules above;
  *  3. material: anything else.
  * Advisory flags never change the exit code: case_alias, symlink, symlink_target_outside_contract, submodule,
  * deleted, dependency_manifest, unlisted_under_directory_write, broad_planned, line_terminator, executable_mode,
