@@ -21,9 +21,11 @@ export const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), MB = 'c'.repeat(40), 
 const ok = (v) => ({ status: 0, stdout: JSON.stringify(v), stderr: '' });
 const fail = (code = 1, stderr = 'HTTP 500') => ({ status: code, stdout: '', stderr });
 
-/** A green world: one successful Actions check on the head, no environments, no rules, one workflow without an environment. */
-/** A ruleset rule that makes GitHub refuse a merge whose head is not up to date with the base (strict required checks). */
+/** A ruleset rule that makes GitHub refuse a merge whose head is not up to date with the base (strict required checks). Branch
+ *  Protection is OPTIONAL (owner 2026-11-29): the green world carries it only so its required check name and its provider refusal
+ *  (`base_moves_at_merge`) are exercised; worlds without it merge too. */
 export const STRICT_RULE = Object.freeze({ type: 'required_status_checks', ruleset_id: 1, parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'test' }] } });
+/** A green world: one successful Actions check on the head, no environments, the strict rule, one workflow without an environment. */
 export function greenWorld(over = {}) {
   const job = { id: 501, name: 'test', run_id: 900, run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'success', started_at: '2026-11-28T10:00:00Z',
     completed_at: '2026-11-28T10:01:00Z', runner_name: 'GitHub Actions 1', check_run_url: `${ORIGIN}/repos/${REPO}/check-runs/501`, steps: [{ name: 'run', status: 'completed', conclusion: 'success', number: 1 }] };
@@ -34,7 +36,7 @@ export function greenWorld(over = {}) {
     pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, mergeable_state: 'clean', merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
     check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false, commit: { sha: BASE } }, status: { state: 'success', statuses: [] }, jobs: { '900-1': [job] }, annotations: {},
-    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE], rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: 'never', bypass_actors: [] } },
+    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE],
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
     fail: {}, merge: 'apply', ...over };
@@ -67,6 +69,10 @@ export function fakeGh(worldFile) {
         save();
         if (strict) return fail(1, 'Head branch is not up to date with the base branch');
       }
+      // a listed refusal text while the merge DID apply on the same head (refusal text is never trusted over a read)
+      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED; save(); return fail(1, 'Base branch was modified'); }
+      // a listed refusal text while the PR was closed unmerged: not benign (moved)
+      if (W.merge === 'close_then_refuse') { W.pr.state = 'closed'; save(); return fail(1, 'Base branch was modified'); }
       if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
       W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
       if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
@@ -92,9 +98,6 @@ export function fakeGh(worldFile) {
     if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);
     if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
     if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
-    if (/\/branches\/[^/]+\/protection\/required_status_checks$/.test(path)) return W.classic_rsc ? ok(W.classic_rsc) : fail(1, 'HTTP 404');
-    if (/\/branches\/[^/]+\/protection\/enforce_admins$/.test(path)) return W.enforce_admins ? ok(W.enforce_admins) : fail(1, 'HTTP 404');
-    { const rs = /\/rulesets\/(\d+)$/.exec(path); if (rs) return W.rulesets?.[rs[1]] ? ok(W.rulesets[rs[1]]) : fail(1, 'HTTP 404'); }
     if (path.startsWith(`${R}/branches/`)) return ok(W.branch);
     m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
     if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
