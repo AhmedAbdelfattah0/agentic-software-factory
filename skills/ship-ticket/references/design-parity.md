@@ -25,6 +25,8 @@ Create `.specs/design-parity/<TICKET>.md` with:
 - its pinned reference path, or its approved unreferenced classification;
 - accepted deviations already approved by a named human.
 
+For a `ui` run, this exact artifact (this ticket's own path only) counts as inside the Design Contract at reassess, so it never raises `out-of-plan-path`, and `check-pr-scope.mjs` accepts it as a required artifact instead of material; any other path still follows the normal scope rules.
+
 Formatters, generators and documentation updates finish in PROVE. The primary
 reviewer's comparison result is appended to the plan's execution block with the
 candidate ID and artifact digest; do not rewrite the evidence artifact to insert

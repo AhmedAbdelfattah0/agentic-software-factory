@@ -298,6 +298,91 @@ test('engine mode: a DAG with no writes and an empty planned list makes every pa
   assert.equal(byPath(out.json)['src/a.ts'].class, 'material');
 });
 
+// ------------------------------------------------------------------ D5/D14: a ui run's own design-parity artifact is accepted
+
+const PARITY = `.specs/design-parity/${TICKET}.md`;
+/** An engine-mode run (planned: src) whose DAG carries `riskLabels`; the plan binds the DAG digest. */
+function parityRun(t, riskLabels) {
+  const r = repo(t);
+  const raw = JSON.stringify({ ...DAG([['src']]), config: { ...DAG([['src']]).config, riskLabels } });
+  const file = join(r.dir, '.git', 'ui.dag.json');
+  writeFileSync(file, raw);
+  writePlan(r, contract({ mode: 'engine', dag: sha(raw), planned: ['src'], supporting: [] }));
+  r.write('src/a.ts');
+  return { r, file, check: () => run(r, ['--dag', file]) };
+}
+
+test('[D5] a ui run: its own design-parity artifact is CLEAN, listed as supporting via required_artifact, and recorded', (t) => {
+  const { r, check } = parityRun(t, ['ui']);
+  r.write(PARITY);
+  const out = check();
+  assert.equal(out.status, 0, out.stderr + out.stdout);
+  assert.equal(out.json.outcome, 'CLEAN');
+  assert.deepEqual(byPath(out.json)[PARITY], { path: PARITY, kind: 'file', class: 'supporting', via: 'required_artifact', flags: [] });
+  assert.deepEqual(out.json.required_artifacts, [PARITY]);
+});
+
+test('[D5] the same file in an engine-mode run WITHOUT ui is MATERIAL', (t) => {
+  const { r, check } = parityRun(t, []);
+  r.write(PARITY);
+  const out = check();
+  assert.equal(out.status, 1, out.stderr);
+  assert.equal(byPath(out.json)[PARITY].class, 'material');
+  assert.deepEqual(out.json.required_artifacts, []);
+});
+
+for (const [name, path] of [
+  ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
+  ['a file below the artifact path', `${PARITY}/x.md`],
+  ['a lookalike without the dot', `.specs/design-parity/${TICKET}xmd`],
+  ['a suffix', `${PARITY}.bak`],
+  ['a sibling extension (.mdx)', `.specs/design-parity/${TICKET}.mdx`],
+  ['a sibling json', `.specs/design-parity/${TICKET}.json`],
+  ['another .specs file', `.specs/reviews/${TICKET}.md`],
+  ['a case variant', `.specs/design-parity/${TICKET.toLowerCase()}.md`],
+  ['an ordinary out-of-contract file', 'docs/outside.md'],
+]) {
+  test(`[D5] a ui run: ${name} (${path}) is still MATERIAL`, (t) => {
+    const { r, check } = parityRun(t, ['ui']);
+    r.write(path);
+    const out = check();
+    assert.equal(out.status, 1, out.stderr);
+    assert.equal(byPath(out.json)[path].class, 'material');
+  });
+}
+
+test('[D5] a symlink, a directory/submodule and a deleted entry AT the exact required path stay MATERIAL', () => {
+  const entries = ['symlink', 'submodule', 'deleted', 'file'].map(kind => ({ path: PARITY, kind }));
+  const out = S.classify(entries, { mode: 'engine', planned: ['src'], supporting: [], required: [PARITY], readlink: () => 'x' });
+  assert.deepEqual(out.map(f => f.class), ['material', 'material', 'material', 'supporting']);
+  assert.equal(out[3].via, 'required_artifact');
+});
+
+test('[D5] the artifact with an executable bit or a shebang is still flagged, not CLEAN', (t) => {
+  const a = parityRun(t, ['ui']);
+  a.r.write(PARITY);
+  a.r.git(['update-index', '--add', '--chmod=+x', PARITY]); // the git index carries the bit on every platform (core.filemode may be false)
+  const x = a.check();
+  assert.equal(x.status, 1, x.stderr);
+  assert.ok(byPath(x.json)[PARITY].flags.includes('executable_mode'));
+  assert.equal(byPath(x.json)[PARITY].class, 'material');
+  const b = parityRun(t, ['ui']);
+  b.r.write(PARITY, '#!/bin/sh\n');
+  const y = b.check();
+  assert.equal(y.status, 1, y.stderr);
+  assert.ok(byPath(y.json)[PARITY].flags.includes('shebang'));
+});
+
+test('[D5] manual mode is unchanged: the artifact is MATERIAL (no label source)', (t) => {
+  const r = repo(t);
+  writePlan(r, `${TABLE}\n\n${CHECKOUT}`);
+  r.write(PARITY);
+  const out = run(r);
+  assert.equal(out.status, 1, out.stderr);
+  assert.equal(byPath(out.json)[PARITY].class, 'material');
+  assert.deepEqual(out.json.required_artifacts, []);
+});
+
 test('engine binding: dag sha, exactly one matching DAG_BOUND when any exist, planned == writes, a valid DAG', (t) => {
   const r = repo(t);
   const d = dagFile(r, [['src/checkout']]);
