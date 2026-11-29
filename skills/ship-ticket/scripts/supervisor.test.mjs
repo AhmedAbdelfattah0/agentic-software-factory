@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
+import { decideOutcome } from './merge-ops.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
@@ -212,8 +213,10 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
       for (const key of ['T1', 'T2']) {
         const same = key === 'T2' ? Boolean(J.ship_ready.T2) : J.blocked.T1?.code === 'not_a_repo';
         if (same) continue;
-        assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
-        assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
+        // D11 (Track A): the uncertain op is preserved and probed, paced; never replayed; Blocked only with concrete evidence
+        const amb = Object.values(J.ops).filter((o) => o.ticket === key && o.state === 'ambiguous');
+        assert.ok(amb.length || J.blocked[key]?.evidence === 'no_direct_probe', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key] ?? null)}`);
+        if (J.blocked[key]) assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
       }
       killWorld(dir); rmSync(dir, { recursive: true, force: true });
     }
@@ -488,19 +491,20 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   assert.ok(drive, `the real next named drive: ${JSON.stringify(t1.out.tickets)}`);
   assert.equal(drive.gen, `s${seq0}`, 'the op id generation is the real engine seq');
   await waitFor(() => existsSync(drive.files.envelope) && !leaderAlive(drive.pid), 'the real drive finished (its launcher exited)');
-  // The launcher's exit is seen before its group is reaped: a settle may find the group still alive for a moment and leave the
-  // op unsettled for that tick (never a result from an envelope alone, D10). Tick until the op is recorded, not once.
-  let t2 = await tick(o, deps);
-  for (let i = 0; i < 10 && J().ops[drive.op_id].state !== 'recorded'; i++) { await new Promise((r) => setTimeout(r, 200)); t2 = await tick(o, deps); }
+  const t2 = await tick(o, deps);
   const diag = () => JSON.stringify({ ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result?.outcome, x.last_probe, x.probes]), blocked: J().blocked });
   assert.equal(J().ops[drive.op_id].result?.outcome, 'ran', diag());
   assert.ok(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq > seq0, 'the real drive moved the engine seq');
   assert.deepEqual(t2.out.tickets['T-1'].dispatched?.map((x) => x.op_id.split(':')[2]), ['review.primary', 'review.second'],
     `the drive output was accepted as --last and the next step is the review: ${JSON.stringify(t2.out.tickets)}`);
   for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
+  const before = new Set(Object.keys(J().ops));
   await tick(o, deps);
-  for (let i = 0; i < 10 && !J().blocked['T-1']; i++) { await new Promise((r) => setTimeout(r, 200)); await tick(o, deps); } // the same reaping race
   assert.equal(J().blocked['T-1']?.code, 'second_opinion_unavailable', diag());
+  // RCA-D11-ROUND5 (R5-MAJOR-1): the step that Blocks launches nothing (the primary leg that left no final message is NOT
+  // re-launched beside the Block); every op is then waited for, so no agent outlives the test
+  assert.deepEqual(Object.keys(J().ops).filter((k) => !before.has(k)), [], `no launch in the step that Blocked: ${diag()}`);
+  for (const x of Object.values(J().ops)) if (x.pgid) await waitFor(() => !alive(x.pgid), `${x.op_id} gone`);
   assert.equal(J().blocked['T-1']?.code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
 });
 
@@ -510,7 +514,16 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
 async function clockTicks(dir, n, { stop = () => false, step = 31 * 60 * 1000, over = {} } = {}) {
   let now = 1e12;
   const o = { now: () => now, ...over };
-  for (let i = 0; i < n && !stop(journal(dir)); i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, o)); await waitLive(dir); now += step; }
+  for (let i = 0; i < n && !stop(journal(dir)); i++) {
+    await waitLive(dir);
+    const before = journal(dir), had = new Set(Object.keys(before?.ops ?? {})), wasBlocked = new Set(Object.keys(before?.blocked ?? {}));
+    await tick(opts(dir), worldDeps(dir, o));
+    // invariant (RCA-D11-ROUND5): a step that journal-Blocks a ticket launches nothing for it
+    const after = journal(dir);
+    for (const k of Object.keys(after?.blocked ?? {}).filter((x) => !wasBlocked.has(x)))
+      assert.deepEqual(Object.values(after.ops).filter((x) => !had.has(x.op_id) && x.ticket === k && x.kind === 'launch').map((x) => x.op_id), [], `${k}: launched in the step that Blocked it`);
+    await waitLive(dir); now += step;
+  }
   return { J: journal(dir), now: () => now, over: o };
 }
 const opsOfT = (J, key, op) => Object.values(J.ops).filter((o) => o.ticket === key && o.op === op).sort((x, y) => x.gen.localeCompare(y.gen, 'en', { numeric: true }));
@@ -616,12 +629,20 @@ test('D11 (Fable MAJOR-2): a REVIEW COLLECTION with a transient cause recovers b
 // causes only). Anything else (parked, Blocked without evidence, rca_unreadable after an RCA that never ran,
 // retries_exhausted) fails the cell. Engine-level mark (AC1b/AC1c) and the publish/merge owner item are pinned at the end.
 const TWO_FAILS = { outcomes: { original: 'FAIL', confirmation: 'FAIL' } };
-const SUCC_DIR = new Map(); // the world of the running cell, for a succession seam that applies the generation
+const SUCC_DIR = new Map();
+/** RCA-D11-ROUND5: inject THIS exact engine failure (a failed node's reason and its judgments) into the world's engine state. */
+const injectNode = (reason, judgments) => Object.assign((dir) => { const S = readState(dir, 'T1'); S.nodes = { a: { state: 'failed', reason } }; S.judgments = judgments.map((code) => ({ code, node: 'a' })); writeState(dir, 'T1', S); },
+  { injected: [reason, ...judgments] }); // the world of the running cell, for a succession seam that applies the generation
 const TABLE = [
   // stage, cause, world ticket, expected outcome, extra checks
   ['drive', 'transient (SIGKILL twice)', { behaviour: { drive: 'kill_twice' } }, 'progresses'],
   ['drive', 'resource hold (held twice)', { behaviour: { drive: 'held_twice' } }, 'progresses'],
-  ['drive', 'provider/infra node failure (no envelope, wrote nothing)', { behaviour: { drive: 'node_transient_once' } }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.result?.outcome === 'ran'), 'the supervisor marked the transient node')],
+  ['drive', 'provider/infra node failure (no envelope, wrote nothing)', { phase: 'judgment', behaviour: {} }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.result?.outcome === 'ran'), 'the supervisor marked the transient node'),
+    {}, injectNode('worker died without an envelope; it wrote nothing', ['node_failed']), ['judgment:node_failed', 'failed:worker died without an envelope; it wrote nothing']],
+  ['drive', 'a launcher that failed to spawn (launcher spawn failed)', { phase: 'judgment', behaviour: {} }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.node === 'a')),
+    {}, injectNode('launcher spawn failed', ['node_failed']), ['failed:launcher spawn failed']],
+  ['drive', 'a dead worker whose ownership check was unavailable', { phase: 'judgment', behaviour: {} }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.node === 'a')),
+    {}, injectNode('worker died without an envelope; ownership check unavailable', ['ownership_unavailable', 'node_failed']), ['failed:worker died without an envelope; ownership check unavailable']],
   ['drive', 'coded deterministic refusal', { behaviour: { drive: 'bad_input' } }, 'blocked_with_evidence'],
   ['gate', 'transient (SIGKILL twice)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'kill_twice' } }, 'progresses'],
   ['gate', 'resource hold (held twice)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'held_twice' } }, 'progresses'],
@@ -633,9 +654,9 @@ const TABLE = [
   ['repeat RCA', 'provider failure of the RCA', { behaviour: { drive: 'bad_input', fail_once_rca: true } }, 'blocked_with_evidence', (J) => assert.ok(opsOfT(J, 'T1', 'rca').some((o) => o.result?.outcome === 'ran'))],
   ['repeat RCA', 'refused route (authorization)', { behaviour: { drive: 'bad_input' } }, 'blocked_with_evidence', (J) => assert.equal(J.blocked.T1.code, 'subscription_unverified'), { verifySubscription: () => false }],
   ['repair', 'provider/infra failure of a final-review repair', { phase: 'judgment', behaviour: {} }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.node === 'repair-rx-1')),
-    {}, (dir) => { const S = readState(dir, 'T1'); S.repairs = [{ id: 'repair-rx-1', kind: 'review', state: 'failed', reason: 'provider error (exit 1)', round_held: true }]; S.judgments = [{ code: 'repair_failed', node: 'repair-rx-1' }]; writeState(dir, 'T1', S); }],
+    {}, (dir) => { const S = readState(dir, 'T1'); S.repairs = [{ id: 'repair-rx-1', kind: 'review', state: 'failed', reason: 'provider error (exit 1)', round_held: true }]; S.judgments = [{ code: 'repair_failed', node: 'repair-rx-1' }]; writeState(dir, 'T1', S); }, ['judgment:repair_failed']],
   ['drive', 'transient snapshot failure (ownership_unavailable)', { phase: 'judgment', behaviour: {} }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.node === 'a')),
-    {}, (dir) => { const S = readState(dir, 'T1'); S.nodes = { a: { state: 'failed', reason: 'ownership check unavailable: git could not snapshot the work tree' } }; S.judgments = [{ code: 'ownership_unavailable', node: 'a' }, { code: 'node_failed', node: 'a' }]; writeState(dir, 'T1', S); }],
+    {}, injectNode('ownership check unavailable: git could not snapshot the work tree', ['ownership_unavailable', 'node_failed']), ['judgment:ownership_unavailable', 'failed:ownership check unavailable']],
   ['review legs', 'provider failure of the PRIMARY leg (did not run)', { phase: 'review_owed', behaviour: { fail_once_primary: true } }, 'progresses',
     (J) => assert.deepEqual(opsOfT(J, 'T1', 'review.primary').map((o) => o.result?.outcome), ['failed', 'ran'])],
   ['gate', 'host-claim check not visible yet (host_claim_required twice)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'claim_twice' } }, 'progresses',
@@ -649,12 +670,22 @@ const TABLE = [
       S.succession = { g: 1, generations: [{ g: 1, kind: 'rca', review_required: true, renewed: {} }] }; S.events.push({ seq: S.seq, type: 'GENERATION' }); writeState(dir, tk.key, S);
       const w = JSON.parse(readFileSync(join(dir, 'world.json'), 'utf8')); delete w.behaviour[tk.key].outcomes; writeFileSync(join(dir, 'world.json'), JSON.stringify(w));
       return { generation: 1 }; } }],
+  ['mark', 'the attempt\'s ownership still cannot be checked (ownership_unavailable twice)', { phase: 'judgment', behaviour: { mark: 'own_unavailable_twice' } }, 'progresses',
+    (J) => assert.ok(!Object.values(J.ops).some((o) => o.op === 'rca'), 'a wait, never diagnosed'),
+    {}, (dir) => { const S = readState(dir, 'T1'); S.nodes = { a: { state: 'failed', reason: 'ownership check unavailable: git could not snapshot the work tree' } }; S.judgments = [{ code: 'ownership_unavailable', node: 'a' }]; writeState(dir, 'T1', S); }],
+  ['succession', 'run lock held by another holder (lock_held once)', { behaviour: { ...TWO_FAILS, rca: DIFFERENT } }, 'progresses', (J) => assert.ok(opsOfT(J, 'T1', 'succeed').some((o) => o.result?.outcome === 'nothing_ran')),
+    (() => { let n = 0; return { succeed: async (tk) => {
+      if (n++ === 0) throw Object.assign(new Error('lock_held: another holder'), { code: 'lock_held' });
+      const dir = SUCC_DIR.get(tk.key); const S = readState(dir, tk.key); S.seq += 1; S.phase = 'review_owed';
+      S.succession = { g: 1, generations: [{ g: 1, kind: 'rca', review_required: true, renewed: {} }] }; writeState(dir, tk.key, S);
+      const w = JSON.parse(readFileSync(join(dir, 'world.json'), 'utf8')); delete w.behaviour[tk.key].outcomes; writeFileSync(join(dir, 'world.json'), JSON.stringify(w));
+      return { generation: 1 }; } }; })()],
   ['succession', 'coded refusal by the real engine (pre review)', { behaviour: { drive: 'bad_input', rca: DIFFERENT } }, 'blocked_with_evidence', (J) => assert.equal(J.blocked.T1.code, 'succession_pre_review'), succeedRefusing('succession_pre_review')],
 ];
 const EVIDENCE = (b) => Boolean(b && typeof b.code === 'string' && b.code !== 'rca_unreadable' && b.code !== 'retries_exhausted' && (b.failure || b.rca || b.op_id));
 
 test('D11 recovery table (RCA-D11-ROUND3): every STAGE x CAUSE cell progresses, waits paced, or Blocks only WITH evidence', { skip: SKIP, timeout: 900000 }, async (t) => {
-  for (const [stage, cause, tk, expected, check, over = {}, setup] of TABLE) {
+  for (const [stage, cause, tk, expected, check, over = {}, setup] of TABLE) { // (the 8th element, `injects`, is checked by the inventory)
     await t.test(`${stage} x ${cause}`, async (st) => {
       const dir = world(st, [{ key: 'T1', ...tk }]);
       SUCC_DIR.set('T1', dir);
@@ -713,8 +744,7 @@ test('D11 recovery table (RCA-D11-ROUND3): every STAGE x CAUSE cell progresses, 
   // engine level (run-engine.test AC1b, AC1c): mark accepts every provider/infra retry; the owner-flagged publish/merge bound
   const ra = readFileSync(join(HERE, 'run-engine.mjs'), 'utf8');
   assert.match(ra, /const sameBasis = \(a, b\) => b\.candidate !== null && !TRANSIENT_REASON\.test\(b\.reason \?\? ''\)/);
-  assert.match(readFileSync(join(HERE, 'publish-ops.mjs'), 'utf8'), /export const PUBLISH_RETRY_LIMITS = Object\.freeze\(\{ nothing_ran: 4 \}\);/,
-    'the one documented owner-decision bound (publish/merge consecutive genuine launch failures)');
+  assert.doesNotMatch(readFileSync(join(HERE, 'publish-ops.mjs'), 'utf8'), /PUBLISH_RETRY_LIMITS/, 'owner D11 (Track A): no publish/merge launch-failure bound');
 });
 
 // ------------------------------------------------------------------ D11 RCA-D11-ROUND4: the terminal-exit inventory, from the CODE
@@ -723,7 +753,7 @@ test('D11 recovery table (RCA-D11-ROUND3): every STAGE x CAUSE cell progresses, 
 // from what reviewers probed. Classes: coded (a deterministic refusal or decision, Blocked or stopped WITH evidence),
 // protocol (a genuine protocol protection, documented), owner (an open owner item, IMPL-D11-REPORT), wait (must retry, paced:
 // its `cell` names the recovery-table row that proves it).
-const TERMINAL_SOURCES = ['supervisor.mjs', 'engine-attempts.mjs', 'run-engine.mjs', 'engine-units.mjs', 'engine-unit-review.mjs', 'publish-ops.mjs', 'merge-ops.mjs', 'host-admit.mjs'];
+const TERMINAL_SOURCES = ['supervisor.mjs', 'engine-attempts.mjs', 'run-engine.mjs', 'engine-units.mjs', 'engine-unit-review.mjs', 'engine-accepted.mjs', 'publish-ops.mjs', 'merge-ops.mjs', 'host-admit.mjs'];
 const TERMINAL_PATTERNS = [
   ['block', /\bJ\.block\(\s*[^,]+,\s*(?:[^,]*\?\?\s*)?'([a-z_]+)'/g],
   ['block', /\bblockIn\(\s*J,\s*[^,]+,\s*(?:[^,]*\?\?\s*)?'([a-z_]+)'/g],
@@ -738,6 +768,11 @@ const TERMINAL_PATTERNS = [
   ['merge-prevented', /\bhard\('([a-z_]+)'/g],
   ['merge-authority', /\bauthority\('([a-z_]+)'/g],
   ['merge-claim', /code: '(claim_publish_unsupported)'/g],
+  // RCA-D11-ROUND5 (R5-MAJOR-2 d): expression-built judgments, the generic park, engine-accepted's stops, transient judgments
+  ['judgment-expr', /\b(?:pushJudgment\(\s*[^,]+,|judgment\()\s*([a-zA-Z_][\w.]*)\s*,/g],
+  ['park-expr', /\bparked:\s*([a-zA-Z_][\w.]*)\s*(?:\?\?|,|\})/g],
+  ['accepted', /\bblock\(\s*'([a-z_]+)'/g],
+  ['transient', /\btransientOnce\([^,]+,\s*'([a-z_]+)'/g],
 ];
 /** PR-6b merge waits are re-evaluated every tick with no count (D11 B2); their cell is the merge-ops source contract, not the table. */
 const MERGE_WAIT = 'merge-ops: held, re-evaluated every tick, no pending-attempt limit';
@@ -750,14 +785,14 @@ const MERGE_PREVENTED = ['base_moved', 'base_ref_mismatch', 'candidate_not_head'
   'pr_merged_other_base', 'pr_merged_other_head', 'pr_not_mergeable', 'pr_not_open', 'range_moved', 'range_unbound', 'review_not_exact_head', 'review_not_passed',
   'second_opinion_pass_unproven', 'ship_ready_not_on_final_head', 'stage_record_unreadable', 'worktree_head_mismatch', 'worktree_not_clean'];
 const REGISTRY = {
-  'block:ambiguous_unresolved': ['protocol', 'an effect that may have happened is never replayed (MAX_PROBES probes that RAN; a probe that could not run counts none)'],
-  'block:identity_unknown': ['protocol', 'the same replay protection for a live-but-unverified group'],
-  'block:group_not_quiescent': ['protocol', 'an envelope beside a live group with no valid result (D10 strict path)'],
+  'block:ambiguous_unresolved': ['coded', 'only with concrete evidence the owner is needed: an interrupted succession call has no direct probe; a merge op whose ticket left the wave (owner D11, Track A: never a probe count)'],
+  'block:identity_unknown': ['protocol', 'now a PACED read-only probe note (never a Block): a live-but-unverified group is probed again, never replayed'],
+  'block:group_not_quiescent': ['protocol', 'now a PACED read-only probe note (never a Block): an envelope beside a live group with no valid result'],
   'block:authority_required': ['protocol', 'RUN-STATE authority (RETRY, START) is the owner\'s; the supervisor never writes it'],
   'block:publish_preconditions_unmet': ['coded', 'PR-6a: the publication preconditions, with the reason'],
   'block:publish_target_unbound': ['coded', 'PR-6a: no bound publication target'],
   'block:publish_refused': ['coded', 'PR-6a: a publication child refused, with its code'],
-  'block:retries_exhausted': ['owner', 'publish/merge: 4 CONSECUTIVE genuine launch failures (IMPL-D11-REPORT, owner item)'],
+  'block:publish_launch_refused': ['coded', 'publish/merge: the launch spec itself could not be built (a deterministic refusal, with its code); genuine launch failures are re-attempted, paced, never counted to a stop'],
   'block:rca_route_refused': ['coded', 'an RCA route refusal (authorization) carries its code'],
   'block:rca_unreadable': ['coded', 'an RCA that RAN and answered unparsably (a not-run RCA is re-launched)'],
   'block:recovery_no_different_path': ['coded', 'the RCA record (and the repeat failure) is the evidence'],
@@ -778,31 +813,45 @@ const REGISTRY = {
   'judgment:candidate_unavailable': ['coded', 'the candidate cannot be computed (Factory fixes the tree)'],
   'judgment:crash_with_writes': ['protocol', 'a worker killed AFTER writing: its partial writes need a decision, never a blind retry'],
   'judgment:quiescence_unknown': ['protocol', 'a process group that cannot be proven gone keeps its locks'],
-  'judgment:node_failed': ['wait', 'a provider/infra reason is marked by the supervisor, paced; a deterministic reason is the engine\'s stop', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
-  'judgment:ownership_unavailable': ['wait', 'a transient snapshot failure is marked (mark clears the node\'s judgments)', 'drive x transient snapshot failure (ownership_unavailable)'],
-  'judgment:repair_failed': ['wait', 'a final-review repair failed for a provider/infra reason is re-queued by mark within its round', 'repair x provider/infra failure of a final-review repair'],
+  'judgment:node_failed': ['wait', 'a provider/infra reason is marked by the supervisor, paced; a deterministic reason is the engine\'s stop'],
+  'judgment:ownership_unavailable': ['wait', 'a transient snapshot failure is marked after the ownership re-check (mark clears the node\'s judgments)'],
+  'judgment:repair_failed': ['wait', 'a final-review repair failed for a provider/infra reason is re-queued by mark within its round'],
   'judgment:unit_check_failed': ['coded', 'a unit check failed (deterministic evidence)'],
   'judgment:unit_review_terminal': ['protocol', 'the two-round rule at unit level (one repair per unit review execution)'],
   'park:commit_not_recorded': ['protocol', 'PR-6a: recomputed every tick until the record exists'], 'park:push_not_recorded': ['protocol', 'PR-6a, the same'],
   'park:pr_not_recorded': ['protocol', 'PR-6a, the same'], 'park:publication_not_recorded': ['protocol', 'PR-6b, the same'],
   'park:gate_refused': ['coded', 'a review gate refusal with its code'], 'park:init_not_supervised': ['protocol', 'init binds the owner START'],
   'park:no_progress': ['protocol', 'an engine command already recorded at this seq is never blindly re-run; recomputed every tick until the state moves'],
-  'failed:ownership check unavailable': ['wait', 'TRANSIENT_REASON', 'drive x transient snapshot failure (ownership_unavailable)'],
+  'failed:ownership check unavailable': ['wait', 'TRANSIENT_REASON'],
   'failed:wrote outside its write set': ['coded', 'an ownership violation (owner)'],
   'failed:process-group quiescence not proven (unknowable, or alive after SIGKILL)': ['protocol', 'quiescence_unknown'],
-  'failed:worker died without an envelope; ownership check unavailable': ['wait', 'TRANSIENT_REASON', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
+  'failed:worker died without an envelope; ownership check unavailable': ['wait', 'TRANSIENT_REASON'],
   'failed:worker died without an envelope after writing': ['protocol', 'crash_with_writes'],
-  'failed:worker died without an envelope; it wrote nothing': ['wait', 'TRANSIENT_REASON', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
+  'failed:worker died without an envelope; it wrote nothing': ['wait', 'TRANSIENT_REASON'],
   'failed:dispatch refused': ['coded', 'a refused dispatch (an engine finding: no_progress on an identical mark)'],
-  'failed:launcher spawn failed': ['wait', 'TRANSIENT_REASON', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
+  'failed:launcher spawn failed': ['wait', 'TRANSIENT_REASON'],
   'failed:the host rebooted during the attempt (settled from another worktree; ownership not checked)': ['protocol', 'ownership not checked: its writes need a decision'],
   'max:MAX_FAILED_ROUNDS': ['protocol', 'the two-failed-review-rounds rule (mandatory RCA)'], 'max:MAX_REVIEW_REPAIRS': ['protocol', 'one repair per review execution'],
-  'max:MAX_PROVE_BATCHES': ['protocol', 'dead path (inventory E2)'], 'max:MAX_PROBES': ['protocol', 'replay protection of an ambiguous effect'],
-  'max:MAX_RETRIES': ['wait', 'the one automatic infra retry, then a transient failure the supervisor marks', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
-  ...Object.fromEntries(MERGE_HELD.map((c) => [`merge-held:${c}`, ['wait', 'a provider read, CI or sibling claim not settled yet: the merge is held', MERGE_WAIT]])),
+  'max:MAX_PROVE_BATCHES': ['protocol', 'dead path (inventory E2)'], 'max:MAX_LAST_BYTES': ['protocol', 'engine-accepted: the byte bound of a retained drive output it parses (input bound, class d)'], 
+  'max:MAX_RETRIES': ['protocol', 'the one automatic infra retry inside a drive; what follows is a transient failed reason (each a wait entry with its own row)'],
+  ...Object.fromEntries(MERGE_HELD.map((c) => [`merge-held:${c}`, ['held', 'a provider read, CI or sibling claim not settled yet: the merge is HELD (merge-ops decideOutcome)']])),
   ...Object.fromEntries(MERGE_PREVENTED.map((c) => [`merge-prevented:${c}`, ['coded', 'a real merge condition (failed CI, a moved head or base, a refusal): prevented with its failures as evidence']])),
   'merge-authority:deploy_coupling_not_covered': ['protocol', 'a deployment coupling the approved scope does not cover needs the owner\'s authority'],
-  'merge-claim:claim_publish_unsupported': ['wait', 'the merge claim cannot be published here (hard links, permissions): held, nothing sent', MERGE_WAIT],
+  'merge-claim:claim_publish_unsupported': ['held', 'the merge claim cannot be published here (hard links, permissions): held, nothing sent'],
+  // expression-built exits (RCA-D11-ROUND5: registered explicitly, with their reason)
+  'judgment-expr:auth.code': ['protocol', 'engine-attempts authorize(): round_limit / repair_unauthorized (the two-round rule and repair authority), transient'],
+  'judgment-expr:code': ['protocol', 'the pushJudgment / transientOnce helper definitions (their literal codes are registered at each call)'],
+  'judgment-expr:e.code': ['coded', 'run-engine: a malformed RUN-STATE (run_state_malformed), with its message'],
+  'park-expr:n.code': ['protocol', 'every other engine stop is PARKED, recomputed from the engine every tick (its codes are the engine\'s judgments, each registered)'],
+  'accepted:attempts_live': ['protocol', 'nextStep: an attempt is live (recomputed every tick; the supervisor waits)'],
+  'accepted:authority_untrusted': ['protocol', 'nextStep: an authority line seen while something could run (the owner re-appends it)'],
+  'accepted:candidate_unavailable': ['coded', 'nextStep: the candidate cannot be computed'],
+  'accepted:drive_judgment': ['protocol', 'nextStep: the last drive ended in judgments (each registered; transient ones are marked)'],
+  'accepted:run_mismatch': ['coded', 'nextStep: another run'],
+  'accepted:unit_review_owed': ['protocol', 'nextStep: a unit review is owed (the orchestrator relays it)'],
+  'transient:post_freeze_drift': ['coded', 'drift after the freeze: the repair waits for the owner'],
+  'transient:red_invalidated': ['protocol', 'RED evidence invalidated: gate red renews it'],
+  'transient:red_required': ['protocol', 'a RED barrier: gate red first'],
 };
 
 test('D11 terminal-exit inventory (RCA-D11-ROUND4): every terminal exit in the code is registered; every wait cell is in the recovery table', () => {
@@ -811,14 +860,34 @@ test('D11 terminal-exit inventory (RCA-D11-ROUND4): every terminal exit in the c
   assert.ok(found.size > 40, `the scan found ${found.size} exits`);
   const unregistered = [...found].filter((k) => !REGISTRY[k]);
   assert.deepEqual(unregistered, [], 'an unregistered terminal exit: classify it (coded / protocol / owner / wait with its table cell)');
-  for (const [k, [cls, why, cell]] of Object.entries(REGISTRY)) {
-    assert.ok(['coded', 'protocol', 'owner', 'wait'].includes(cls) && why, k);
-    if (cls === 'wait' && cell === MERGE_WAIT) continue; // checked once below against the merge-ops source
-    if (cls === 'wait') assert.ok(TABLE.some(([stage, cause]) => `${stage} x ${cause}` === cell), `${k}: its recovery-table cell "${cell}" exists`);
+  for (const [k, [cls, why]] of Object.entries(REGISTRY)) {
+    assert.ok(['coded', 'protocol', 'owner', 'wait', 'held'].includes(cls) && why, k);
+    // RCA-D11-ROUND5 (R5-MAJOR-2): a `wait` entry needs a recovery-table row that INJECTS its own code (the row's setup writes
+    // that exact reason or judgment into the engine state) and asserts a non-terminal outcome; a label is not enough
+    if (cls !== 'wait') continue;
+    const rows = TABLE.filter((row) => (row[7] ?? []).includes(k));
+    assert.ok(rows.length, `${k}: no recovery-table row injects it`);
+    const literal = k.slice(k.indexOf(':') + 1);
+    for (const row of rows) {
+      assert.equal(row[3], 'progresses', `${k}: its row asserts progress`);
+      const injected = [...(row[6]?.injected ?? []), String(row[6])].join('\n');
+      assert.ok(injected.includes(literal), `${k}: the row "${row[0]} x ${row[1]}" injects a different failure`);
+    }
   }
+  // every injected key is classified `wait` (reclassifying it as coded/protocol fails here)
+  for (const row of TABLE) for (const k of row[7] ?? []) assert.equal(REGISTRY[k]?.[0], 'wait', `${row[0]} x ${row[1]} injects ${k}, which must be classified wait`);
+  // merge-ops: every held code really holds (the decision function, not a label)
+  for (const c of [...MERGE_HELD, 'claim_publish_unsupported']) assert.equal(decideOutcome([{ code: c, kind: 'pending' }]), 'held', c);
+  for (const c of MERGE_PREVENTED) assert.equal(decideOutcome([{ code: c, kind: 'hard' }]), 'prevented', c);
   assert.deepEqual(Object.keys(REGISTRY).filter((k) => !found.has(k)), [], 'a registry entry the code no longer has: remove it');
   // the merge waits' contract: a held merge has no pending-attempt limit (D11 B2) and is decided again every tick
   const mo = readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8');
+  // RCA-D11-ROUND5: ONE owner of "did a probe run" (supervisor-journal probeRan); no file counts raw probe records
+  const po = readFileSync(join(HERE, 'publish-ops.mjs'), 'utf8');
+  for (const [name, src] of [['merge-ops', mo], ['publish-ops', po]]) assert.match(src, /import \{[^}]*\bprobeRan\b[^}]*\} from '\.\/supervisor-journal\.mjs'/, name);
+  assert.doesNotMatch(mo, /probes\.length >= MAX_PROBES/, 'merge-ops counts only probes that ran');
+  assert.match(mo, /const ran = probes\.filter\(probeRan\)/);
+  assert.match(po, /!probeRan\(p\)/);
   assert.doesNotMatch(mo, /\bPENDING_LIMIT\b/);
   assert.match(mo, /failures\.length \? 'held' : null/);
 });
@@ -962,14 +1031,15 @@ test('D10 R3: a review leg whose launcher is alive is never recorded from a plan
   assert.ok(leaderAlive());
 });
 
-test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, then Blocks (bounded; strict path kept)', { skip: SKIP }, async (t) => {
+test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, probed paced, never Blocked by a probe count (D11 Track A; strict path kept)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   const d = J.ops['rtest:T1:drive:s1'];
   t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));
-  assert.notEqual(d.state, 'recorded');
-  assert.equal(J.blocked.T1.code, 'group_not_quiescent');
+  assert.notEqual(d.state, 'recorded', 'no result is taken from an envelope beside a live group');
+  assert.equal(J.blocked.T1, undefined, 'a probe count never Blocks');
+  assert.ok(d.probes >= 1 && /group_not_quiescent/.test(d.last_probe), JSON.stringify(d));
   assert.ok(J.ship_ready.T2);
 });
 

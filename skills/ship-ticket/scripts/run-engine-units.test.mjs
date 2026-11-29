@@ -237,16 +237,20 @@ test('checks: a failing unit check blocks done and every dependent; one mark re-
   assert.equal(checkRuns(fx, 'api').length, 2, 'the node re-run made the evidence stale, so the checks ran again');
 });
 
-test('checks: a runner that cannot start is retried once (UNIT_CHECK_RETRY), then the unit fails; nothing more', { skip: WIN_SKIP }, (t) => {
+test('checks (D11 RCA-D11-ROUND5): a runner that cannot start is retried once (UNIT_CHECK_RETRY); a check that never started is NO evidence: nothing fails, the unit stays unverified, the next drive runs it again', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { missing: { cmd: 'definitely-not-a-command-ais3', args: [] } } },
     nodes: [node('a', { unit: 'api', checks: ['missing'] })] });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const r = fx.cli('drive');
-  assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.equal(checkRuns(fx, 'api').length, 2);
   assert.equal(unitEvents(fx, 'UNIT_CHECK_RETRY').length, 1);
-  assert.equal(r.out.units.api.state, 'failed');
+  assert.equal(unitEvents(fx, 'UNIT_CHECK_UNSTARTED').length, 1);
+  assert.notEqual(r.out.units.api.state, 'failed', r.stdout);
+  assert.notEqual(r.out.nodes.a.state, 'failed', 'a check that never started fails no node');
+  assert.ok(!(r.out.judgments ?? []).some(j => j.code === 'unit_check_failed'), JSON.stringify(r.out.judgments));
   assert.ok(checkRuns(fx, 'api').every(a => a.status === 'exited' && a.quiesced === true));
+  fx.cli('drive');
+  assert.equal(checkRuns(fx, 'api').length, 4, 'the next drive runs the check again (paced by the drive cadence)');
 });
 
 // ------------------------------------------------------------------ invalidation closure, projection, eval

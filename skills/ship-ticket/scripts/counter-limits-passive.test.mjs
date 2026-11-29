@@ -103,16 +103,11 @@ test('D11 (c) no source raises a count-based stop again; the two-review-round ru
     [/\bREPAIR_RESERVE\b|\bceilingRefused\b|ceiling_refused: true/, 'the unit allowance refusal of a repair'],
     [/rounds\.length > 64/, 'the debate round cap'],
   ];
-  // PR-6a/6b's publication and merge ops still Block after CONSECUTIVE genuine launch failures (nothing ran: a real
-  // infrastructure failure); a wait there is never counted. This bound is an OPEN OWNER-DECISION item (D11 review MINOR-1:
-  // no owner ruling records it); it is pinned here only so a change to it is deliberate. Every other source has no count Block.
-  const GENUINE_LAUNCH_FAILURES = new Set(['publish-ops.mjs']);
-  for (const f of SOURCES) for (const [re, what] of REMOVED) {
-    if (GENUINE_LAUNCH_FAILURES.has(f) && what.startsWith('the supervisor')) continue;
-    assert.doesNotMatch(src(f), re, `${f} reintroduces ${what}`);
-  }
-  assert.match(src('publish-ops.mjs'), /did not run \$\{failures\} times in a row \(a genuine launch failure/);
-  assert.match(src('publish-ops.mjs'), /Owner D11: a WAIT is never counted/);
+  // owner D11 (Track A correction): no source keeps a count Block, publication and merge launch failures and probes included
+  for (const f of SOURCES) for (const [re, what] of REMOVED) assert.doesNotMatch(src(f), re, `${f} reintroduces ${what}`);
+  assert.doesNotMatch(src('publish-ops.mjs'), /PUBLISH_RETRY_LIMITS|>= MAX_PROBES/);
+  assert.doesNotMatch(src('merge-ops.mjs'), />= MAX_PROBES/);
+  assert.doesNotMatch(src('supervisor.mjs'), /MAX_PROBES/);
   // Kept assurance (owner clarification 2026-11-28): one repair and one confirmation per review execution, a new original
   // review only through a RETRY, two failed review rounds => the mandatory RCA, never a third review.
   assert.match(src('engine-attempts.mjs'), /MAX_REVIEW_REPAIRS = 1/);

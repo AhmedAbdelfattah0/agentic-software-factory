@@ -170,6 +170,20 @@ function changes(E, a) {
 
 const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_file) : null);
 
+/**
+ * D11 (RCA-D11-ROUND5): before a node whose ownership check was UNAVAILABLE is retried, its ORIGINAL attempt's writes are
+ * checked against that attempt's own pre-attempt snapshot (a retry takes a fresh one, so they would otherwise become the new
+ * baseline and escape the check). -> { unavailable } (still no snapshot) | { outside: [paths] } | { ok }.
+ */
+export function recheckOwnership(E, nodeId) {
+  const a = (E.S.attempts ?? []).findLast(x => x.node === nodeId && x.pre_snapshot);
+  if (!a) return { unavailable: true };
+  const changed = changes(E, a);
+  if (changed === null) return { unavailable: true };
+  const outside = changed.filter(p => !under(p, a.allowed ?? []));
+  return outside.length ? { outside } : { ok: true };
+}
+
 /** Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. */
 function record(E, a, item, env) {
   const { S } = E;

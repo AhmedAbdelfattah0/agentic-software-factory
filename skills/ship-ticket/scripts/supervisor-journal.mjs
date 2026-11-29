@@ -32,6 +32,21 @@ export const JOURNAL_SCHEMA = 'ship-ticket-wave-journal-v1';
 export const OP_STATES = Object.freeze(['intent', 'acted', 'recorded', 'ambiguous']);
 /** Inconclusive probes of an ambiguous op before its ticket is Blocked. */
 export const MAX_PROBES = 3;
+/**
+ * D11 (RCA-D11-ROUND5): the ONE owner of "did this probe (a read-only child) actually RUN": a probe recorded with a result its
+ * child produced. A probe that never ran (nothing_ran: the launcher or fork failed; lost; timed_out; superseded) proves
+ * nothing about the ambiguous effect and never counts toward MAX_PROBES (supervisor, merge-ops, publish-ops).
+ */
+/**
+ * D11 (owner, Track A correction): the ONE pacing of a re-attempt that must not hammer (a launch that did not start, a read-only
+ * probe): the wait after the k-th consecutive attempt is min(30 min, 60 s * 2^(k-1)); a counter decides only the pacing, never
+ * a stop. `at` is the last attempt's time (ms).
+ */
+export const BACKOFF_BASE_MS = 60 * 1000, BACKOFF_MAX_MS = 30 * 60 * 1000;
+export const backoffMs = (k) => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(Math.max(k - 1, 0), 20));
+export const pacedOut = (at, k, now) => Number.isFinite(at) && k > 0 && now < at + backoffMs(k);
+const PROBE_NOT_RUN = new Set(['nothing_ran', 'lost', 'timed_out', 'superseded']);
+export const probeRan = (p) => p?.state === 'recorded' && Boolean(p.result) && !PROBE_NOT_RUN.has(p.result.outcome);
 const MOVES = { intent: ['acted', 'ambiguous', 'recorded'], acted: ['recorded', 'ambiguous'], ambiguous: ['recorded'], recorded: [] };
 const PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -147,10 +162,11 @@ function journalApi(paths, doc, hooks) {
       return o;
     },
     /** One inconclusive probe of ambiguous op `id`: true when the probe budget is now spent (the caller Blocks the ticket). */
-    async probe(id, note) {
+    async probe(id, note, at = Date.now()) {
       const o = doc.ops[id];
-      o.probes = (o.probes ?? 0) + 1;
+      o.probes = (o.probes ?? 0) + 1; // telemetry and pacing (owner D11, Track A): the caller never stops on it
       o.last_probe = note;
+      o.last_probe_at = at;
       await J.commit();
       return o.probes >= MAX_PROBES;
     },

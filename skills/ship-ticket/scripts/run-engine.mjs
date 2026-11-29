@@ -37,7 +37,7 @@ import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
-import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, TRANSIENT_REASON } from './engine-attempts.mjs';
+import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, TRANSIENT_REASON, recheckOwnership } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
@@ -758,6 +758,13 @@ export async function mark(ctx) {
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
     let cleared = [], basis = null;
     if (ctx.transition === 'failed->pending') {
+      // D11 (RCA-D11-ROUND5): an attempt whose ownership check was unavailable is checked NOW against its own pre-attempt
+      // snapshot before any retry: never a fresh baseline that would hide its writes outside the write set
+      if (/ownership check unavailable/.test(n.reason ?? '')) {
+        const own = recheckOwnership(E, ctx.node);
+        if (own.unavailable) throw coded('ownership_unavailable', `node ${ctx.node}: its attempt's ownership still cannot be checked (git cannot snapshot the work tree); retry once it can`);
+        if (own.outside) throw coded('ownership_violation', `node ${ctx.node}: its attempt wrote outside its write set: ${own.outside.join(', ')} (the owner decides)`);
+      }
       basis = retryBasis(E, n);
       const prev = S.events.findLast(e => e.type === 'MARK' && e.node === ctx.node && e.retry_basis);
       if (prev && sameBasis(prev.retry_basis, basis)) throw coded('no_progress', `node ${ctx.node} failed again with the same reason `

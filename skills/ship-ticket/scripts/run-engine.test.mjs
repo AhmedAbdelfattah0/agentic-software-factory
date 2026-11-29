@@ -347,6 +347,26 @@ test('AC1c (D11, a hot loop also on main) a worker that dies without an envelope
   }
 });
 
+test('AC1d (D11 RCA-D11-ROUND5) an attempt whose ownership check was unavailable is re-checked against ITS OWN pre-attempt snapshot before any retry: still broken -> ownership_unavailable (a wait); writes outside -> ownership_violation; clean -> retried', { skip: N7_SKIP }, async (t) => {
+  const restoreGit = (fx) => { rmSync(join(fx.repo, '.git', 'index'), { recursive: true, force: true }); spawnSync('git', ['read-tree', 'HEAD'], { cwd: fx.repo }); };
+  for (const [writes, expect] of [[{ 'src/a.txt': 'a1', 'docs/outside.txt': 'x' }, 'ownership_violation'], [{ 'src/a.txt': 'a1' }, 'retried']]) {
+    const fx = fixture(t, { behaviour: { a: { write: writes, breakGit: true } } });
+    await init(fx.ctx());
+    const first = await drive(fx.ctx());
+    assert.equal(first.nodes.a.state, 'failed');
+    assert.match(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).nodes.a.reason, /ownership check unavailable/);
+    await assert.rejects(async () => mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'git still broken' })), { code: 'ownership_unavailable' });
+    restoreGit(fx);
+    if (expect === 'ownership_violation') {
+      await assert.rejects(async () => mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'git works again' })), { code: 'ownership_violation' },
+        'the original attempt\'s outside write is caught, never absorbed into a fresh baseline');
+    } else {
+      const m = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'git works again' }));
+      assert.equal(m.nodes.a.state, 'pending');
+    }
+  }
+});
+
 // ------------------------------------------------------------------ AC2 lock
 
 test('AC2 a second mutator is refused while the lock is held', async (t) => {

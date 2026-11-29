@@ -337,6 +337,14 @@ export async function runUnitChecks(E, transient = []) {
       let r = await runCheck(E, u, name, U.resources);
       if (!r.refusal && r.error && !r.error_code) { note(E.S, 'UNIT_CHECK_RETRY', { unit: u, check: name, cause: r.error }); r = await runCheck(E, u, name, U.resources); }
       if (r.refusal) return progressed;
+      // D11 (RCA-D11-ROUND5): a check that NEVER STARTED twice (a spawn error, no exit status) is no evidence about the unit:
+      // nothing is recorded and no node fails; the unit stays unverified and the next drive runs the check again. A check
+      // that ran and failed keeps gating.
+      if (r.error && !r.error_code && r.exit_code === null) {
+        note(E.S, 'UNIT_CHECK_UNSTARTED', { unit: u, check: name, cause: r.error });
+        await E.commit();
+        return progressed;
+      }
       results.push(r);
     }
     const unbound = E.verifyBinding();

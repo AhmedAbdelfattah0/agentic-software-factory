@@ -45,9 +45,14 @@ fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, tic
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
 if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
+// defined before every behaviour that uses it (a use before it was a ReferenceError: an UNCODED exit 1, the wrong cause)
+const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); process.stdout.write(JSON.stringify({ code })); process.exit(1); };
 // D11: the host-claim check refuses twice (a claim not visible yet: a wait), then the command runs
 if (beh === 'claim_twice') { const f = path.join(W, 'claim-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   if (n < 2) { fs.writeFileSync(f, String(n + 1)); refuseCoded('host_claim_required'); } }
+// D11: the engine's mark refuses twice because the attempt's ownership still cannot be checked (a wait), then marks
+if (beh === 'own_unavailable_twice') { const f = path.join(W, 'own-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); refuseCoded('ownership_unavailable'); } }
 // D11: alternating wait kinds forever: an admission hold, then a SIGKILL, then a hold ...
 if (beh === 'alt_wait') { const f = path.join(W, 'alt-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   fs.writeFileSync(f, String(n + 1)); if (n % 2 === 0) process.exit(75); process.kill(process.pid, 'SIGKILL'); }
@@ -57,7 +62,6 @@ if (beh === 'held_twice') { const f = path.join(W, 'held-' + key + '-' + sub.rep
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
 // the engine refused before doing anything; like run-engine.mjs main (D11) it prints every coded refusal on stdout too
-const refuseCoded = (code) => { process.stderr.write('run-engine: ' + code + ': refused'); process.stdout.write(JSON.stringify({ code })); process.exit(1); };
 // D11 review: a TRANSIENT failure (the command is SIGKILLed) on the first two launches, then the command runs normally
 if (beh === 'kill_twice') { const f = path.join(W, 'killed-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   if (n < 2) { fs.writeFileSync(f, String(n + 1)); process.kill(process.pid, 'SIGKILL'); } }
