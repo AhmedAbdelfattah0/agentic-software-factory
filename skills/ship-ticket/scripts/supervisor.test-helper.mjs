@@ -132,8 +132,8 @@ process.stdin.on('end', () => {
 export const CODEX_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' });
 export const FABLE_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'claude', model: 'claude-fable-5' });
 
-/** Create a world: tickets [{ key, deps?, phase?, behaviour? }]; `routes` = the manifest's review_routes. Returns { dir, manifest }. */
-export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE] } = {}) {
+/** Create a world: tickets [{ key, deps?, phase?, behaviour? }]; `routes` = the manifest's review_routes; `publication` (PR-6a). Returns { dir, manifest }. */
+export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication } = {}) {
   mkdirSync(join(dir, 'state'), { recursive: true });
   mkdirSync(join(dir, 'runs'), { recursive: true });
   writeFileSync(join(dir, 'fake-engine.cjs'), FAKE_ENGINE);
@@ -141,7 +141,7 @@ export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE]
   writeFileSync(join(dir, 'effects.jsonl'), '');
   writeFileSync(join(dir, 'clock'), '1000000000');
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: 1, ...(merge_strategy ? { merge_strategy } : {}),
-    ...(routes ? { review_routes: routes } : {}),
+    ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}),
     tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [] })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
@@ -198,7 +198,8 @@ export function worldDeps(dir, over = {}) {
     armClock: worldClock(dir),
     sweepClock: worldClock(dir),
     reconcile: (t) => { appendFileSync(join(dir, 'effects.jsonl'), JSON.stringify({ kind: 'reconcile', ticket: t.key }) + '\n'); return { status: 0 }; },
-    env: { ...process.env, SUP_WORLD: dir },
+    // PR-6a: a world with fake providers on PATH (publish-ops.test.mjs: a git shim and a fake gh in <world>/bin)
+    env: { ...process.env, SUP_WORLD: dir, ...(existsSync(join(dir, 'bin')) ? { PATH: `${join(dir, 'bin')}:${process.env.PATH}` } : {}) },
     ...over,
   };
 }

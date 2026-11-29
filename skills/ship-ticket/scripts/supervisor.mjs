@@ -25,7 +25,10 @@
  *                                              collect op that records the assembled input with `gate review` once
  *                                              (second opinion: the approved manifest routes, see SECOND OPINION below)
  *   dispatch review confirmation            -> primary + second-opinion legs, then the collect op (no reconciliation)
- *   stop owner_publish                      -> recorded ship-ready; merge per the persisted strategy (never merged here)
+ *   stop owner_publish                      -> recorded ship-ready; merge per the persisted strategy (never merged here).
+ *                                              PR-6a: when the manifest authorizes `publication: pull_request`, first the
+ *                                              publication ops of publish-ops.mjs (adopt the SHIP commit, push it, open the
+ *                                              PR), each a journal op with its own classifier; then ship-ready as above
  *   stop after two failed review rounds     -> an RCA op (routed agent task) -> a different evidence-backed path ->
  *                                              `succeed` (PR-4b: run-engine succeed --plan, then the record with the RCA;
  *                                              a refusal -> ticket Blocked), else ticket Blocked
@@ -75,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -88,6 +91,7 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed } from './publish-ops.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SUPERVISOR_SCHEMA = 'ship-ticket-supervisor-v1';
@@ -199,6 +203,7 @@ const defaultDeps = () => ({
   succeed: (t, rca) => succeedViaEngine(t, rca),
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
+  publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
 });
@@ -232,7 +237,8 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   // the sweep skips the route check: deadline enforcement of live ops never stops on a route configuration problem
   const routes = checkRoutes ? reviewRoutesCheck(p.manifest) : { ok: true, all: [], second: [] };
   if (!routes.ok) return { ok: false, code: routes.code, problems: [{ code: routes.code, detail: routes.detail }] };
-  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second };
+  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
+    publication: publicationOf(p.manifest) };
 }
 
 /**
@@ -266,7 +272,8 @@ function readText(file) { try { const b = readFileSync(file); return b.length > 
 /** The op's files in its ticket's run directory (deterministic from the op id). */
 function opFiles(dir, id) {
   const base = join(dir, id.replace(/:/g, '__'));
-  return { prompt: `${base}.prompt`, out: `${base}.out`, envelope: `${base}.envelope.json`, receipt: `${base}.receipt`, input: `${base}.input.json`, brief: `${base}.repair-brief.md` };
+  return { prompt: `${base}.prompt`, out: `${base}.out`, envelope: `${base}.envelope.json`, receipt: `${base}.receipt`, input: `${base}.input.json`, brief: `${base}.repair-brief.md`,
+    spec: `${base}.publish.json`, act: `${base}.act`, created: `${base}.created`, body: `${base}.body.md` };
 }
 
 /**
@@ -310,8 +317,8 @@ async function act(J, ctx, o) {
   mkdirSync(dirname(f.out), { recursive: true });
   for (const x of [f.out, f.envelope, f.receipt]) rmSync(x, { force: true }); // an earlier unreleased attempt's files: nothing ran
   let spec, env, plan;
-  try { ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o) : { spec: deps.admitted(o.argv), env: deps.env }); }
-  catch (e) { return J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
+  try { ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o) : o.spec_kind === 'publish' ? { spec: deps.publishCommand(o.mode, f.spec), env: deps.env } : { spec: deps.admitted(o.argv), env: deps.env }); }
+  catch (e) { return o.spec_kind === 'publish' && !o.probe_of ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
@@ -320,7 +327,8 @@ async function act(J, ctx, o) {
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
-  if (!child.pid) return J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
+  if (!child.pid) return o.spec_kind === 'publish' && !o.probe_of ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
+    : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
   await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
@@ -352,7 +360,7 @@ function agentPlan(ctx, { route, requested, ...task }) {
 }
 
 /** Intent (or the existing record) for a launch op, then act on it when it is at intent with no pid. */
-async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requested, nodeId, input, collect, record }) {
+async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requested, nodeId, input, collect, record, publish }) {
   const id = opId(ctx.repo(t), t.key, op, gen);
   let o = J.op(id);
   if (o && o.state !== 'intent') return { op_id: id, state: o.state, existing: true };
@@ -363,7 +371,8 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
     if (input !== undefined) writeFileSync(files.input, JSON.stringify(input), { mode: 0o600 });
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'launch', op, gen, cwd: t.worktree, bound_ms: bound, files,
       seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}), ...(record ?? {}),
-      ...(route ? { spec_kind: 'agent', route, node_id: nodeId, ...(requested ? { requested } : {}) } : { spec_kind: 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
+      ...(publish ? publishIntent(files, publish)
+        : route ? { spec_kind: 'agent', route, node_id: nodeId, ...(requested ? { requested } : {}) } : { spec_kind: 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
   }
   if (o.pid) return { op_id: id, state: o.state };
   o = await act(J, ctx, o);
@@ -410,6 +419,7 @@ function classify(ctx, o, env) {
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o) {
   const { deps } = ctx;
+  if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
@@ -685,7 +695,9 @@ async function recover(J, ctx, t, S) {
 async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
-  if (ops.some(live)) return { skipped: 'op_live', ops: ops.filter(live).map((o) => o.op_id) };
+  // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
+  const busy = (o) => live(o) && !(o.spec_kind === 'publish' && o.state === 'intent' && !o.pid && (o.wait || o.failures));
+  if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   const rounds = failedRounds(S);
   if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
@@ -718,6 +730,7 @@ async function stepTicket(J, ctx, t) {
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
   if (n.code === 'owner_publish') {
+    if (ctx.publication === 'pull_request') return publishStep(J, ctx, t, S, n, SUP); // PR-6a: push + PR (never a merge)
     J.doc.ship_ready[t.key] = { at_seq: seqOf(S), merge: ctx.strategy === 'owner' ? 'awaiting_owner_merge' : 'prevented: merge executor not implemented (PR-6b); awaiting owner merge' };
     await J.commit();
     return { ship_ready: J.doc.ship_ready[t.key] };
@@ -728,6 +741,8 @@ async function stepTicket(J, ctx, t) {
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
 }
 const genSeq = (g) => Number(/^s(\d+)/.exec(String(g))?.[1] ?? -1);
+/** The launch protocol handed to the publication ops (publish-ops.mjs), so they reuse it instead of a second one. */
+const SUP = Object.freeze({ launch, opFiles });
 
 // ---------------------------------------------------------------------------------------------------- tick
 
@@ -740,7 +755,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
-  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, ticket: (k) => byKey.get(k) ?? null,
+  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -750,11 +765,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'a wave starts only fully bound' } };
       }
-      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes };
+      // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
+      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
       else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
-        || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes)) {
+        || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes) || (J.doc.binding.publication ?? 'none') !== w.publication) {
         J.doc.tick = null; await J.commit();
-        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy or review routes) changed since this wave started: a plan change is the owner\'s' } };
+        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, settled: [], tickets: {} };
@@ -772,7 +788,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       });
       const { decisions, ready } = evaluateReadiness(nodes);
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
-      for (const key of admissionOrder(nodes, ready)) {
+      // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE, so readiness counts
+      // it as done for its dependents) is still stepped for publication when the wave authorizes it, until the journal records
+      // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
+      const publishable = ctx.publication === 'pull_request'
+        ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
+      for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
       }
