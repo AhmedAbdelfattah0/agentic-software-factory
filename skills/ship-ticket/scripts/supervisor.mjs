@@ -77,7 +77,7 @@ import { isEntrypoint } from './harness.mjs';
 import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
-import { reportedModelNames } from './usage.mjs';
+import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
@@ -239,6 +239,8 @@ const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution
 // ---------------------------------------------------------------------------------------------------- launch ops
 
 function readJsonFile(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
+/** A drive output whose judgments are all obsolete token codes (D9 usage.mjs withoutObsoleteTokenJudgments). */
+const tokenOnly = (file) => { const d = readJsonFile(file); return isObj(d) && d.outcome === 'judgment' && Array.isArray(d.judgments) && d.judgments.length > 0 && withoutObsoleteTokenJudgments(d.judgments).length === 0; };
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
 /** The op's files in its ticket's run directory (deterministic from the op id). */
@@ -257,6 +259,8 @@ function launchGen(J, repo, key, op, base) {
     const gen = k ? `${base}.r${k}` : base;
     const o = J.op(opId(repo, key, op, gen));
     const out = o?.result?.outcome;
+    // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
+    if (out === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { last = o; continue; }
     if (!RETRYABLE.has(out)) return { gen, last, held, firstHeld, spent: nothing >= RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
     if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
     last = o;

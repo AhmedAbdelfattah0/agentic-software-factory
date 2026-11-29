@@ -26,6 +26,7 @@ import { runPolicy } from './engine-policy.mjs';
 import { LIVE, unretired } from './engine-quiesce.mjs';
 import { observeAuthority } from './engine-authority.mjs';
 import { redInvalidJudgments, securityJudgments } from './engine-gates.mjs';
+import { withoutObsoleteTokenJudgments } from './usage.mjs';
 
 /**
  * The node definition fields that must be equal for a node to be adopted (AC2 "scope"; promptFile by path, R11). Omitted on
@@ -126,7 +127,7 @@ export function archiveFinality(src) {
 
 /** Every judgment a `status` of `S` would show from its own records (not binding drift): stored, failed nodes and repairs, invalid RED, security. */
 export function computedJudgments(S) {
-  return [...(S.judgments ?? []),
+  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? []), // D9: the archive's bytes stay; only the derived list is neutralised
     ...Object.entries(S.nodes ?? {}).filter(([, n]) => n?.state === 'failed').map(([id, n]) => judgment('node_failed', id, n.reason ?? 'terminal failure')),
     ...(S.repairs ?? []).filter(r => r?.state === 'failed' && r.kind !== 'unit-review').map(r => judgment('repair_failed', r.id, r.reason ?? 'terminal failure')),
     ...redInvalidJudgments(S), ...securityJudgments(S)];
