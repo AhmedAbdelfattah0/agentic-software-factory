@@ -5,11 +5,14 @@
  * appended to `<world>.calls.jsonl`.
  *
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
- *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text }, fail: { <path prefix>: true },
+ *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
+ *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
+ *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
+ *          several worlds: read on every call, advanced by an applied merge),
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
  *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
  */
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -55,6 +58,7 @@ export function fakeGh(worldFile) {
     const W = JSON.parse(readFileSync(worldFile, 'utf8'));
     appendFileSync(`${worldFile}.calls.jsonl`, JSON.stringify(args) + '\n');
     const save = () => writeFileSync(worldFile, JSON.stringify(W));
+    if (W.shared_base && existsSync(W.shared_base)) { const tip = readFileSync(W.shared_base, 'utf8').trim(); W.branch.commit.sha = tip; W.pr.base.sha = tip; }
     if (args[0] === 'pr' && args[1] === 'merge') {
       const head = args[args.indexOf('--match-head-commit') + 1];
       if (W.merge === 'kill_parent') { if (process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL'); return fail(); } // only as the executable
@@ -75,13 +79,20 @@ export function fakeGh(worldFile) {
       if (W.merge === 'close_then_refuse') { W.pr.state = 'closed'; save(); return fail(1, 'Base branch was modified'); }
       if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
       W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
+      if (W.shared_base) writeFileSync(W.shared_base, 'e'.repeat(40)); // the merge advanced the shared base branch
       if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
       save();
       return { status: 0, stdout: '', stderr: '' };
     }
     if (args[0] !== 'api') return fail(2, 'fake gh: unsupported');
     const path = args.at(-1), pages = args.includes('--slurp');
-    if (Object.keys(W.fail ?? {}).some((p) => path.startsWith(p))) return fail();
+    const f = Object.entries(W.fail ?? {}).find(([p]) => path.startsWith(p))?.[1];
+    if (f === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
+    if (f === 403) return fail(1, 'gh: Resource not accessible by integration (HTTP 403)');
+    if (f === 404) return fail(1, 'gh: Not Found (HTTP 404)');
+    if (f === 429) return fail(1, 'gh: API rate limit exceeded for installation (HTTP 429)');
+    if (f === '403-rate') return fail(1, 'gh: You have exceeded a secondary rate limit (HTTP 403)');
+    if (f) return fail();
     const R = `repos/${W.repo}`;
     const page = (list, key) => (pages ? [{ total_count: list.length, [key]: list }] : { total_count: list.length, [key]: list });
     if (path === `${R}/pulls/${W.pr.number}`) {
@@ -98,7 +109,10 @@ export function fakeGh(worldFile) {
     if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);
     if (path.startsWith(`${R}/environments`)) return ok(page(W.environments.map((name) => ({ name })), 'environments'));
     if (path.startsWith(`${R}/rules/branches/`)) return ok(pages ? [W.rules] : W.rules);
-    if (path.startsWith(`${R}/branches/`)) return ok(W.branch);
+    if (path.startsWith(`${R}/branches/`)) {
+      if (Array.isArray(W.branch_seq) && W.branch_seq.length) { W.branch.commit.sha = W.branch_seq.shift(); save(); }
+      return ok(W.branch);
+    }
     m = /\/git\/trees\/([0-9a-z]+)/.exec(path);
     if (m) return W.trees[m[1]] ? ok({ truncated: false, tree: W.trees[m[1]] }) : fail(1, 'HTTP 404');
     m = /\/git\/blobs\/([0-9a-z]+)/.exec(path);

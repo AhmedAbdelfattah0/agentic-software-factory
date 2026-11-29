@@ -43,8 +43,9 @@
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
  *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
  *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe. The one exception
- *                   (owner 2026-11-29): an unreadable rules endpoint means org required workflows are not checked (recorded
- *                   in the protection note), not a wait; environments, trees and workflow blobs stay fail-closed.
+ *                   (owner 2026-11-29): a DEFINITE refusal (HTTP 403/404, not a rate limit) of the rules endpoint means no
+ *                   ruleset, so no org required workflow rule to detect (recorded in the protection note), not a wait; any
+ *                   other rules failure waits (`rules_unreadable`); environments, trees and workflow blobs stay fail-closed.
  * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held: a WAIT, never
  * counted or Blocked by count or duration (owner D11). The child's held result (no act marker) RE-ARMS the same op
  * (supervisor-journal rearm: one record per wait, `wait: { kind, cause, reason, count, since, last_at, keys }`, count/since/
@@ -60,18 +61,25 @@
  * The scan fails closed (UNKNOWN) on: flow mappings, anchors/aliases, complex `?` keys, escaped double-quoted keys, YAML tags
  * and directives, a second document, and `environment`/remote `uses:` not at a line start. Other YAML it reads line by line.
  * BRANCH PROTECTION IS OPTIONAL (owner 2026-11-29, ASSESS-AUTOMATIC-MERGE-BOUNDARY): it is never a prerequisite of Automatic
- * Merge. When readable, the rules (`rules/branches/<ref>`) and the classic summary of `branches/<ref>` are RECORDED (the result's
- * `protection` note) and what they enforce is RESPECTED: their required check names must be present on the head, and a required
- * merge queue is `merge_queue_unsupported`. A missing protection, or a refused (403/404) or malformed rules/protection read, is
- * "no extra required names, no queue detected, org required workflows not checked": never a wait, never a park. Only the
+ * Merge. The rules (`rules/branches/<ref>`) and the classic summary of `branches/<ref>` are RECORDED in a `protection` note on
+ * every result from that read on (not on an invalid input or the already-merged shortcut, which return before it), and what
+ * they enforce is RESPECTED: their required check names must be present on the head, and a required merge queue is
+ * `merge_queue_unsupported`. A missing protection, a DEFINITE refusal of the rules endpoint (HTTP 403/404, not a rate limit)
+ * or a malformed ENTRY (ignored and counted in the note) is "no extra required names, no queue, org required workflows not
+ * checked": never a wait, never a park. Any OTHER rules failure (timeout, 5xx, 429, a malformed body) is a provider wait
+ * (`rules_unreadable`): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory control. The
  * BRANCH read itself (the live base tip, a plain repository read) is required: unreadable -> a wait (`base_tip_unreadable`).
+ * INTERNAL MERGE SERIALIZATION: the Factory is never its own concurrent writer. mergeStep does not launch a ticket's merge while
+ * another ticket's merge op onto the same repository and base branch is unsettled (running, acted not yet settled, or
+ * ambiguous): a wait (`sibling_merge_unsettled`, journal-derived, never a Block). The next run re-reads the live base, so a
+ * sibling that merged first makes it `base_moved` (revalidation by succession), never a merge onto the moved tip.
  * BASE FRESHNESS, the boundary: the Factory guarantees the exact head (`--match-head-commit`; live PR head == pushed ==
  * reviewed commit) and Factory-side base freshness: the live base tip against the recorded base (`base_moved`), the
  * `mergeable_state` gate (`behind` -> `base_moved`), a final live-base re-read before the marker, the already-merged shortcut
- * counted only onto the recorded base, the supervisor's one merge op per head and reconciliation of an ambiguous merge (never replayed).
- * It does NOT guarantee freshness against an EXTERNAL writer between that last check and `gh pr merge`: the merge call has no
- * expected-BASE parameter (RCA-PR6B-BASE-ROUND2), so such a merge can land on a moved base and is not undone. The owner accepts
- * that residual where Branch Protection is absent; Branch Protection, when present (an up-to-date requirement the merging
+ * counted only onto the recorded base, one merge op per head, the sibling serialization above and reconciliation of an ambiguous merge (never replayed).
+ * It does NOT guarantee freshness against an EXTERNAL writer (anyone but this Factory's own serialized merges) between that last
+ * check and `gh pr merge`: the merge call has no expected-BASE parameter (RCA-PR6B-BASE-ROUND2), so such a merge can land on a
+ * moved base and is not undone. The owner accepts that EXTERNAL-writer residual only, where Branch Protection is absent; Branch Protection, when present (an up-to-date requirement the merging
  * token cannot bypass), is an ADDITIONAL guard: GitHub then refuses the stale merge (`provider_refused` below), never required.
  * OWNER NOTE (TRACK-A, documented, no code): a PR retargeted to another base after the reads is not bound at the merge
  * (reconcileMerge does not check base.ref).
@@ -357,10 +365,18 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
   const r = spawnSync('gh', args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, env: { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' } });
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.code ?? null, signal: r.signal ?? null };
 };
-/** One read-only `gh api` call -> { ok, value } | { ok: false, reason }. `pages`: --paginate --slurp (an array of pages). */
+/**
+ * One read-only `gh api` call -> { ok, value } | { ok: false, reason, refused }. `pages`: --paginate --slurp (an array of pages).
+ * The reason keeps the `HTTP nnn` gh prints on stderr; `refused` is a DEFINITE refusal: HTTP 403 or 404, not a rate limit
+ * (GitHub also answers a secondary rate limit with 403, naming it), no timeout.
+ */
 function ghJson(gh, path, { pages = false } = {}) {
   const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
-  if (r.status !== 0) return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}` };
+  if (r.status !== 0) {
+    const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
+    return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
+      refused: !r.timedOut && !limited && (http === '403' || http === '404') };
+  }
   try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
 }
 /** The subset of an Octokit client reconcileMerge uses, over `gh api`. */
@@ -488,39 +504,47 @@ export function captureCi(gh, repo, head, dir) {
 /**
  * The base branch read. Branch Protection is OPTIONAL (owner 2026-11-29): the live base `tip` comes from `branches/<ref>` (a
  * plain repository read on every plan; unreadable -> tip null, a wait at the caller, because base freshness cannot be checked).
- * The protection reads are BEST-EFFORT: only when readable they give the required check NAMES (rulesets `required_status_checks`
- * plus the classic summary contexts/checks of a protected branch) and whether a merge queue is required. An unreadable,
- * refused (403/404) or malformed rules or protection read means no extra required names and no queue detected: never a wait,
- * never a park. -> { tip, required, merge_queue, rules (the rule list, or null when unreadable), protection (the recorded note) }.
+ * The protection reads are BEST-EFFORT and RECORDED (`protection`): when readable they give the required check NAMES (rulesets
+ * `required_status_checks` plus the classic summary contexts/checks of a protected branch) and whether a merge queue is
+ * required; a malformed entry is ignored and counted in the note. A DEFINITE refusal of the rules endpoint (HTTP 403/404, not a
+ * rate limit) means no rules: no extra names, no queue, never a wait. Any OTHER rules failure (timeout, 5xx, 429, a malformed
+ * body) leaves `rules` null: the caller waits (`rules_unreadable`), because an undetected merge queue would enqueue the merge
+ * (exit 0) and take it out of the Factory's control. -> { tip, required, merge_queue, rules (list, or null), protection }.
  */
 export function requiredChecks(gh, repo, ref) {
-  if (typeof ref !== 'string' || !ref) return { tip: null, required: [], merge_queue: false, rules: null, protection: { branch: 'unreadable (no base ref)' } };
+  if (typeof ref !== 'string' || !ref) return { tip: null, required: [], merge_queue: false, rules: null, protection: { branch: 'unreadable (no base ref)', rules: 'not read' } };
   const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
   const B = branch.ok && isObj(branch.value) ? branch.value : null;
   const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
   const rulesR = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
-  const raw = rulesR.ok && Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat() : null;
+  const raw = rulesR.ok ? (Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat() : null) : rulesR.refused ? [] : null;
   const rules = raw ? raw.filter((r) => isObj(r) && typeof r.type === 'string') : null;
-  const names = (xs) => (Array.isArray(xs) ? xs.map((c) => (typeof c === 'string' ? c : c?.context)).filter((c) => typeof c === 'string' && c) : []);
-  const rsc = (rules ?? []).filter((r) => r.type === 'required_status_checks');
-  // a dropped entry: not an object with a string type, or a required_status_checks rule without a readable names list
-  const ignored = raw ? raw.length - rules.length + rsc.filter((r) => !Array.isArray(r.parameters?.required_status_checks)).length : 0;
+  const good = (c) => typeof c === 'string' && c !== '';
+  const ctx = (c) => (typeof c === 'string' ? c : c?.context);
+  // the names of a list, and how many of its entries are malformed (a list that is not an array counts as one)
+  const read = (xs) => (Array.isArray(xs) ? { names: xs.map(ctx).filter(good), bad: xs.filter((c) => !good(ctx(c))).length } : { names: [], bad: 1 });
+  const rsc = (rules ?? []).filter((r) => r.type === 'required_status_checks').map((r) => read(r.parameters?.required_status_checks));
   const summary = B?.protected === true && isObj(B.protection?.required_status_checks) ? B.protection.required_status_checks : null;
-  const required = [...new Set([...rsc.flatMap((r) => names(r.parameters?.required_status_checks)), ...(summary ? [...names(summary.contexts), ...names(summary.checks)] : [])])].sort();
+  const classic = summary ? [read(summary.contexts), read(summary.checks)] : [];
+  const required = [...new Set([...rsc, ...classic].flatMap((x) => x.names))].sort();
   const merge_queue = (rules ?? []).some((r) => r.type === 'merge_queue');
+  const ruleBad = raw ? raw.length - rules.length + rsc.reduce((n, x) => n + x.bad, 0) : 0, classicBad = classic.reduce((n, x) => n + x.bad, 0);
   const protection = {
-    branch: tip === null ? `unreadable (${branch.ok ? 'malformed' : branch.reason})` : B.protected === true ? 'protected' : B.protected === false ? 'not protected' : 'protection flag not returned',
-    rules: rules ? (ignored ? `read (${ignored} malformed entries ignored)` : 'read') : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason}): no extra required checks known, no merge queue detected, org required workflows not checked`,
-    required, merge_queue,
-    // informational only, never a gate: a readable ruleset asks for the head to be up to date (GitHub then refuses a stale merge)
-    up_to_date_rule: rules ? rsc.some((r) => r.parameters?.strict_required_status_checks_policy === true) : null };
+    branch: tip === null ? `unreadable (${branch.ok ? 'malformed' : branch.reason})`
+      : B.protected === true ? (!summary ? 'protected (required_status_checks not returned or malformed)' : classicBad ? `protected (${classicBad} malformed required entries ignored)` : 'protected')
+        : B.protected === false ? 'not protected' : 'protection flag not returned',
+    rules: rulesR.ok && raw ? (ruleBad ? `read (${ruleBad} malformed entries ignored)` : 'read')
+      : raw ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked`
+        : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason})`,
+    required, merge_queue };
   return { tip, required, merge_queue, rules, protection };
 }
 
 /**
  * Read the effective deploy configuration (AC4) and decide; a failed environments, tree or workflow read -> { unreadable }.
- * `rules` is requiredChecks' best-effort rule list: null (unreadable, e.g. a 403 on a plan without rulesets) means no org
- * required workflow rule is detected (recorded in the protection note), never a wait (owner 2026-11-29).
+ * `rules` is requiredChecks' rule list: [] after a DEFINITE refusal of the rules endpoint (HTTP 403/404) means no org required
+ * workflow rule exists to detect (recorded in the protection note), never a wait (owner 2026-11-29); null (any other failure)
+ * is already the caller's `rules_unreadable` wait.
  */
 export function readCoupling(gh, repo, rules, trees, authorized) {
   const env = ghJson(gh, `repos/${repo}/environments?per_page=100`, { pages: true });
@@ -587,9 +611,10 @@ export async function runMerge(input, inputFile, io = {}) {
   failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
   if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
   // Branch Protection is optional: its reads are recorded (protection note) and an enforced merge queue is respected; an absent
-  // or unreadable protection is no failure. Only the BRANCH read (the live tip) is required for base freshness.
+  // protection or a definite 403/404 is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
   const res = (o) => out({ ...o, protection: req?.protection ?? null });
+  if (req && req.rules === null) failures.push(pending('rules_unreadable', req.protection.rules)); // transient: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S) : null;
   // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
@@ -695,6 +720,18 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
   const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
+  // INTERNAL MERGE SERIALIZATION (owner): the Factory is never its own concurrent writer. While another ticket's merge op onto the
+  // same repository and base branch is unsettled, this ticket's merge is not launched: a WAIT (never a Block, park or count),
+  // derived from the journal every tick. The next run after the sibling settles re-reads the live base (base_moved if it merged).
+  const sib = siblingInFlight(J, key, pub);
+  if (sib) {
+    const reason = `merge op ${sib.op_id} of ${sib.ticket} onto the same base is not settled (${sib.state === 'ambiguous' ? 'ambiguous: it may have merged' : sib.pid ? 'its child is running or unsettled' : 'launched, not released'})`;
+    if (isWaiting(cur)) {
+      const now = new Date().toISOString();
+      await J.update(cur.op_id, { wait: { kind: 'held', cause: 'sibling_merge_unsettled', reason, count: (cur.wait?.count ?? 0) + 1, since: cur.wait?.since ?? now, last_at: now, keys: [cur.wait?.keys?.[1] ?? null, null] } });
+    }
+    return { held: 'sibling_merge_unsettled', sibling: sib.op_id, reason, ...telemetry };
+  }
   if (isWaiting(cur)) {
     // the existing no-progress rule, for a journal-local cause only: the same cause on the last two runs with the engine seq and
     // the merged set unchanged -> PARKED no_progress (no child, no write) until either moves. Provider causes are never parked.
@@ -706,6 +743,23 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   }
   // the first run of this head (or a legacy recorded non-terminal attempt): a new op
   return { merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') };
+}
+
+/**
+ * Another ticket's merge op onto the same repository and base branch that is NOT settled: running or acted and not yet
+ * settled, launched but not released, or ambiguous (it may have merged). A waiting op (re-armed, no pid: provably invoked
+ * nothing) and a recorded one are settled. The base comes from the op's own input file; an input that cannot be read or names
+ * no base counts as the same base (fail closed: a wait, never a concurrent merge).
+ */
+function siblingInFlight(J, key, pub) {
+  for (const o of Object.values(J.doc.ops)) {
+    if (o.op !== MERGE_OP || o.ticket === key || o.state === 'recorded' || isWaiting(o)) continue;
+    const inp = readJson(o.files?.input);
+    if (typeof inp?.repo === 'string' && inp.repo.toLowerCase() !== pub.repo.toLowerCase()) continue;
+    if (typeof inp?.base === 'string' && inp.base !== pub.base) continue;
+    return o;
+  }
+  return null;
 }
 
 /** A merge op re-armed by a hold or a proven-no-effect launch failure: at intent, no pid (re-run under the SAME id, D11). */
@@ -736,7 +790,7 @@ function childInput(ctx, J, t, S, pub, mode) {
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
   return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
-    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, number: pub.number, head_sha: pub.head_sha,
+    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, base: pub.base, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
 }
 
