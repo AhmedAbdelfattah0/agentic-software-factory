@@ -12,6 +12,16 @@ the person. The engine cannot tell who approved a plan: approval is the host's p
 engine binds that approval to a digest. Reviewer identities are checked for distinctness, and the
 orchestrator is the party that runs reviews; the engine never dispatches REVIEW.
 
+## Counters are telemetry (owner decision D11)
+
+No count stops work: node retries, the unit re-check allowance, invalidations, nothing-ran and launch-failure counts,
+probe counts and correction or recon rounds are recorded and reported. What still stops or bounds work: G1 an ambiguous
+effect is never replayed; G2 ownership is judged from the attempt's own snapshot; G3 nothing executes for a terminal or
+Blocked ticket; G4 each automatic re-attempt is bounded within one command and paced across commands; G5 two failed
+review rounds lead to the root-cause assessment, then a different path or a Block; G6 every stop is visible with its
+cause. A parked node is continued by the supervising agent with `mark` or `resume` (execution-harness.md "Stops and how
+to continue").
+
 ## Refusal codes
 
 | Code | Meaning |

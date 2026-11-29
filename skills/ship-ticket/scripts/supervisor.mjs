@@ -117,11 +117,10 @@ export const RECONCILE_BOUND_MS = 120 * 1000;
 export { ADMISSION_HELD_EXIT };
 /**
  * Outcomes that mean NOTHING RAN (the command never took effect in the engine): re-tried under a derived generation
- * `<gen>.r<k>`. `nothing_ran` (the engine recorded nothing: its run lock was held, a usage/bad_input refusal, an eventless gate
- * refusal, a wrapper or fork failure, a kill) at most RETRY_LIMITS.nothing_ran times, then the ticket alone is Blocked naming
- * the op. `held` (admission held it) is NEVER a Block (PR-5b): it is re-tried without a count limit, paced below.
+ * `<gen>.r<k>`, at most one launch per tick. `nothing_ran` (the engine recorded nothing: its run lock was held, a usage/bad_input
+ * refusal, an eventless gate refusal, a wrapper or fork failure, a kill) is counted and reported (`nothing_ran` on the step's
+ * result), never a Block (D11: a count is telemetry). `held` (admission held it) is never a Block either (PR-5b), paced below.
  */
-export const RETRY_LIMITS = Object.freeze({ nothing_ran: 4 });
 const RETRYABLE = new Set(['held', 'nothing_ran']);
 /** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
 export const HOLD_RETRY_BASE_MS = 60 * 1000;
@@ -300,7 +299,7 @@ function opFiles(dir, id) {
 
 /**
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
- * deterministic). `spent` names the exhausted cause (RETRY_LIMITS) and `last` the last retried op.
+ * deterministic). `nothing` counts the nothing-ran outcomes (telemetry) and `last` is the last retried op.
  */
 function launchGen(J, repo, key, op, base) {
   let nothing = 0, held = 0, firstHeld = null, last = null;
@@ -310,7 +309,7 @@ function launchGen(J, repo, key, op, base) {
     const out = o?.result?.outcome;
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
     if (out === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { last = o; continue; }
-    if (!RETRYABLE.has(out)) return { gen, last, held, firstHeld, spent: nothing >= RETRY_LIMITS.nothing_ran ? 'nothing_ran' : null };
+    if (!RETRYABLE.has(out)) return { gen, last, held, firstHeld, nothing };
     if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
     last = o;
   }
@@ -448,7 +447,8 @@ async function settle(J, ctx, o) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
-  if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
+  if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated (no direct probe can
+    // resolve it, so its probe count still ends in the evidence-carrying Block: the owner's hand-off, D11 keeps it)
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     if (await J.probe(o.op_id, 'no direct probe for a succession call')) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id} stayed ambiguous after ${MAX_PROBES} probes`, { op_id: o.op_id });
@@ -469,9 +469,13 @@ async function settle(J, ctx, o) {
   // finds the leader gone, read the one owner AGAIN (as the engine's own settle does) before classifying a lost op.
   const id = env ? null : groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
   if (id === 'gone') ({ env } = deps.opResult(o));
-  const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
+  // D11: a re-probe a later tick can resolve (the group may still exit or write its envelope, its identity may still be read)
+  // is counted, never a Block; nothing is replayed meanwhile (the ticket stays op_live). Only an ambiguous op with no envelope
+  // whose group is proven GONE, which no later probe can resolve, keeps the evidence-carrying Block at MAX_PROBES (the owner's
+  // hand-off, like a succession call).
+  const reprobe = async (note) => { await J.probe(o.op_id, note); return J.op(o.op_id); };
   const bounded = async (code, note) => {
-    if (spent) return o;
+    if (J.doc.blocked[o.ticket]) return o; // Blocked (the actual Block, not the count: probes counted while `unknown` must still Block once gone)
     if (await J.probe(o.op_id, note)) await J.block(o.ticket, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`, { op_id: o.op_id });
     return J.op(o.op_id);
   };
@@ -483,7 +487,7 @@ async function settle(J, ctx, o) {
     if (o.pgid && deps.isAlive(o.pgid) !== false) {
       // D10: a completed op with a valid result is never stalled on cleanup: recorded with a leftover_process note
       // (telemetry, not a Block or a warning); nothing is signalled. Without a valid result the bounded probes stay.
-      if (!VALID_OUTCOMES.has(result.outcome)) return bounded('group_not_quiescent', 'envelope written but its process group is still alive');
+      if (!VALID_OUTCOMES.has(result.outcome)) return reprobe('envelope written but its process group is still alive');
       return J.move(o.op_id, 'recorded', { result: { ...result, leftover_process: { pgid: o.pgid } } });
     }
     return J.move(o.op_id, 'recorded', { result });
@@ -496,8 +500,8 @@ async function settle(J, ctx, o) {
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
     return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
   }
-  if (o.state === 'acted') return bounded('identity_unknown', `group identity ${id}: neither verified running nor proven gone`);
-  return bounded('ambiguous_unresolved', `no envelope; group ${id}`);
+  if (o.state === 'acted') return reprobe(`group identity ${id}: neither verified running nor proven gone`);
+  return id === 'gone' ? bounded('ambiguous_unresolved', `no envelope; group ${id}`) : reprobe(`no envelope; group ${id}`);
 }
 
 // ---------------------------------------------------------------------------------------------------- reviews
@@ -662,7 +666,7 @@ function repairBrief(t, rx, findings) {
  * Collect one review execution exactly once: the engine's review chain is probed first; otherwise `gate review` runs as an
  * ADMITTED, DETACHED engine launch op (pid/pgid/leader_start/deadline persisted before the release byte, never a spawnSync
  * under the journal lock) and the classifier reads the chain or a logged refusal. A nothing-ran outcome (run lock held,
- * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`, bounded, then the ticket alone is Blocked.
+ * usage refusal, wrapper failure, kill) is re-tried under `<rx>.r<k>`, one launch per tick, counted (D11: never a Block).
  */
 async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const repo = ctx.repo(t);
@@ -676,7 +680,6 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
       return { blocked: await J.block(t.key, 'second_opinion_unavailable', `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}`, { op_id: prior.op_id, gate_code: prior.result?.code ?? null }) };
     return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
   }
-  if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: gate review recorded nothing ${RETRY_LIMITS[g.spent]} times (${g.last.result?.cause ?? g.spent})`, { op_id: g.last.op_id }) };
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
@@ -689,7 +692,8 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
       full = { ...input, repair_prompt_file: brief };
     }
   }
-  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind }, record: provenance }) };
+  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv('gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind }, record: provenance }),
+    ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------- recovery (§7.1)
@@ -749,12 +753,12 @@ async function stepTicket(J, ctx, t) {
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
     const prior = J.op(opId(ctx.repo(t), t.key, op, gen));
-    if (!prior && g.spent) return { blocked: await J.block(t.key, 'retries_exhausted', `${g.last.op_id}: ${cmd} did not run (${g.spent}, last ${g.last.result?.cause ?? g.spent}) ${RETRY_LIMITS[g.spent]} times`, { op_id: g.last.op_id }) };
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null };
     const wait = prior ? null : heldWait(ctx, g);
     if (wait) return wait;
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }) };
+    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
+      ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
   if (n.action === 'run') {
     if (n.command.cmd === 'init') return { parked: 'init_not_supervised' }; // init binds the owner START and the DAG file: the owner starts the run

@@ -1560,6 +1560,9 @@ const RETIRED_VOCABULARY = [
     'D10: execution duration is passive telemetry; no review deadline, watchdog or cancellation route is required', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   [/\bkilled on timeout\b|\bclamped to 1 s\.\.1 h for both validation and the\s+timer\b|\bin-process timers\s+remain the only enforcer\b|\bPreflight reliable deadline\b|\btimeout \(never retried automatically\)/gi,
     'D10: no worker, runner or check is ended by elapsed time; timeoutMs is a recorded estimate', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
+  // D11 (owner, 2026-11-29): counters are telemetry; no round, wave, retry, allowance or probe count stops work.
+  [/\bbackstop ceiling\b|\b6 corrective rounds\b|\b6-round backstop\b|\bat most three dependency-driven waves\b|\bat most 64 attempted rounds\b|\bcounts as a retry, capped at 1\b|\bThe retry cap is unchanged\b|\bneeds 3 unheld slots\b/gi,
+    'D11: counters are telemetry; no round, wave, retry or allowance count stops work', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   [/\bestimated (?:parallel )?(?:savings|saved time)\b/gi, 'ship-ticket reports measured concurrent overlap with timing limitations, not causal time savings', ['ship-ticket']],
   [/\boptional Codex opinion\b/gi, 'ship-ticket selects its optional counterpart from the host identity', ['ship-ticket']],
   [/\bCross-model plan critique\b/gi, 'ship-ticket PLAN uses bounded reciprocal debate and records convergence', ['ship-ticket']],

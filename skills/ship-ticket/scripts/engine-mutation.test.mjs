@@ -36,16 +36,21 @@ export const MUTANTS = [
     from: 'const quiet = unreleased ? false : await quiesce(a.pgid, isAlive);', to: 'const quiet = false;' },
   { name: 'retry authorization: an untrusted (dispatched) RETRY authorizes a review', property: 'P2', file: 'engine-authority.mjs',
     from: "return { retry: trustedEvents(S, 'RETRY').find(match) ?? null,", to: "return { retry: [...trustedEvents(S, 'RETRY'), ...untrustedEvents(S, 'RETRY')].find(match) ?? null," },
-  { name: 'retry authorization: mark failed->pending ignores the one-retry cap', property: 'P9', file: 'run-engine.mjs',
-    from: 'if ((n.retries ?? 0) >= MAX_RETRIES) throw coded', to: 'if (false) throw coded' },
-  { name: 'ceiling: a unit re-check never hits parent_ceiling', property: 'P8', file: 'engine-units.mjs',
-    from: 'if (!held && used + heldOf(S) >= limit) {', to: 'if (false) {' },
-  // Not equivalent (Codex trace): a cycle released while stale and then restored confirms with no hold;
-  // engine-explore.test.mjs "P8 (Codex trace)" reaches spendCeiling() there at used == limit.
-  { name: 'ceiling: a unit review cycle spends without room', property: 'P8', file: 'engine-units.mjs',
-    from: 'if (!held && used + heldOf(S) + reserve > limit) return false;', to: '' },
-  { name: 'ceiling: a unit FAIL opens its repair whatever the room', property: 'P8', file: 'engine-unit-review.mjs',
-    from: 'const opensNow = opens && affordReview && room - reCost >= REPAIR_RESERVE;', to: 'const opensNow = opens;' },
+  // D11: the one-retry cap, the unit allowance refusals and the invalidation storm were demoted to telemetry. These mutants put
+  // each back (or drop the cycle-integrity hold check that replaced the incidental ceiling refusal); the corrected oracle must
+  // catch each on its own property.
+  { name: 'D11: mark refuses a second retry again (retry_cap)', property: 'P11', file: 'run-engine.mjs',
+    from: "      n.retries = (n.retries ?? 0) + 1;\n      cleared = S.judgments", to: "      if ((n.retries ?? 0) >= 1) throw coded('retry_cap', 'mutant');\n      n.retries = (n.retries ?? 0) + 1;\n      cleared = S.judgments" },
+  { name: 'D11: a unit re-check past the allowance raises parent_ceiling again', property: 'P8', file: 'engine-units.mjs',
+    from: "  const { limit } = ceiling(S), held = holds(S, u, 'recheck');\n", to: "  const { limit } = ceiling(S), held = holds(S, u, 'recheck');\n  if (!held && (S.unit_ceiling?.used ?? 0) >= limit) pushJudgment(S, 'parent_ceiling', u, 'mutant');\n" },
+  { name: 'D11: a repeated invalidation raises unit_invalidation_storm again', property: 'P8', file: 'engine-units.mjs',
+    from: "    rec.causes = [...(rec.causes ?? []), { seq: S.seq, evidence: rec.evidence.id, cause }].slice(-20);\n",
+    to: "    rec.causes = [...(rec.causes ?? []), { seq: S.seq, evidence: rec.evidence.id, cause }].slice(-20);\n    if ((rec.invalidations ?? 0) > 1) pushJudgment(S, 'unit_invalidation_storm', u, 'mutant');\n" },
+  { name: 'D11: a unit FAIL past the allowance opens no repair again', property: 'P8', file: 'engine-unit-review.mjs',
+    from: 'const { limit } = ceiling(S), opensNow = opens;', to: 'const { limit, used } = ceiling(S), opensNow = opens && used < limit;' },
+  // engine-explore.test.mjs "P8 (Codex trace)": a cycle released while stale and then restored must not confirm.
+  { name: 'cycle integrity: a confirmation whose cycle hold was released is accepted', property: 'P8', file: 'engine-unit-review.mjs',
+    from: "  if (!confirmationHeld(S, u, rx)) return no('unit_review_open'", to: "  if (false) return no('unit_review_open'" },
   { name: 'drift: a done node whose declared paths changed is never stale nor post_freeze_drift', property: 'P12', file: 'run-engine.mjs',
     from: 'function drift(E, { mutate = true } = {}) {\n', to: 'function drift(E, { mutate = true } = {}) {\n  return [];\n' },
 ];
@@ -94,5 +99,5 @@ test('mutation: the property harness passes on the unpatched copy and fails on e
   }
   const survivors = mutants.filter(r => !caught(r)).map(r => `${r.m.name} (exit ${r.code}, violated ${r.violations.join(',') || 'none'})`);
   assert.deepEqual(survivors, [], 'every mutant is caught by an oracle verdict on its own property');
-  assert.ok(mutants.length >= 8, 'the freshness, quiescence, retry-authorization, ceiling and drift guards are all mutated');
+  assert.ok(mutants.length >= 8, 'the freshness, quiescence, retry-authorization, drift, cycle-integrity and D11 (no retry cap, no allowance judgment or terminal FAIL, no storm) guards are all mutated');
 });

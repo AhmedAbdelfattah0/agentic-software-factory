@@ -8,8 +8,9 @@
  * result counts. The stored check evidence is bound to the current fingerprints of the unit's
  * reads and writes, the resolved config.base commit, each node's attempt count and each dependency
  * unit's evidence; its validity is recomputed at every use (the projection is never authority).
- * Wave 2b-i adds the run-wide re-check ceiling (`parent_ceiling`) and the owner clearing path
- * (`clearUnit`, authorized by a trusted RUN-STATE UNIT_CLEAR).
+ * Wave 2b-i adds the run-wide re-check allowance and the owner clearing path (`clearUnit`, authorized
+ * by a trusted RUN-STATE UNIT_CLEAR). D11: the allowance and the invalidation count are telemetry; no
+ * count raises a judgment (`parent_ceiling`, `unit_invalidation_storm` are read only in older runs).
  * `E` is run-engine.mjs's command context.
  */
 import { randomUUID } from 'node:crypto';
@@ -21,15 +22,12 @@ import { note, judgment, closure, estimateMs, coded } from './engine-dag.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { trustedEvents, untrustedEvents } from './engine-authority.mjs';
 
-/** Verified evidence invalidated more often than this in one run is an invalidation storm. */
-export const MAX_UNIT_INVALIDATIONS = 2;
 /**
- * Default of `config.unitRecheckCeiling`: unit check re-runs (a unit checked again after a failed,
- * stale or cleared result) allowed per run across ALL units together. A constant: neither the unit
- * count nor the node count scales it.
+ * Default of `config.unitRecheckCeiling`: the reported allowance of unit check re-runs (a unit checked
+ * again after a failed, stale or cleared result) per run across ALL units together. D11: telemetry
+ * only; spending past it is recorded, never refused.
  */
 export const DEFAULT_UNIT_RECHECK_CEILING = 4;
-const J = JSON.stringify;
 
 /** Whether the run has units (the DAG tagged at least one node). */
 export const hasUnits = (S) => S.unit_checks !== undefined;
@@ -143,8 +141,8 @@ const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.c
 /**
  * Record the invalidation of every unit whose evidence no longer binds (drive and resume), in
  * dependency order, with its cause; the units of its dependent closure (engine-dag closure()) are
- * invalidated with it. A verified unit invalidated more than MAX_UNIT_INVALIDATIONS times raises a
- * durable `unit_invalidation_storm` instead of re-running its checks.
+ * invalidated with it. D11: the invalidation count is telemetry; each invalidation is changed bound
+ * bytes, so the unit is simply re-checked (no storm judgment).
  */
 export function unitDrift(E) {
   const { S } = E;
@@ -160,8 +158,6 @@ export function unitDrift(E) {
     else if (rec.evidence.state === 'verified') rec.invalidations = (rec.invalidations ?? 0) + 1;
     note(S, 'UNIT_INVALIDATED', { unit: u, evidence: rec.evidence.id, cause, invalidations: rec.invalidations ?? 0 });
     rec.causes = [...(rec.causes ?? []), { seq: S.seq, evidence: rec.evidence.id, cause }].slice(-20);
-    if ((rec.invalidations ?? 0) > MAX_UNIT_INVALIDATIONS) pushJudgment(S, 'unit_invalidation_storm', u, `unit ${u} check evidence was invalidated `
-      + `${rec.invalidations} times in this run (last: ${J(cause)}); its checks are not re-run again: the owner decides (decomposition or contract churn)`);
     const touched = new Set(closure(S, all[u].nodes).map(id => S.nodes[id].unit).filter(x => x !== undefined && x !== u));
     for (const v of Object.keys(all)) if (touched.has(v)) invalidate(v, { dependency: u });
   };
@@ -177,9 +173,8 @@ function checkReady(S, states) {
     && ['pending', 'stale'].includes(states[u].state) && all[u].deps.every(d => states[d].state === 'verified'));
 }
 
-/** Units whose checks the engine would run now (an invalidation storm runs none). */
-const readyUnits = (E, states) => checkReady(E.S, states).filter(u => (E.S.unit_checks[u].invalidations ?? 0) <= MAX_UNIT_INVALIDATIONS
-  && !E.unitChecked?.has(u));
+/** Units whose checks the engine would run now (each unit at most once per engine command). */
+const readyUnits = (E, states) => checkReady(E.S, states).filter(u => !E.unitChecked?.has(u));
 
 /** Whether a drive has unit checks to run (dispatch then holds new nodes until they ran). */
 export const unitWork = (E) => hasUnits(E.S) && readyUnits(E, unitStates(E.S, E.ctx.repoRoot, E.unitCache ??= {})).length > 0;
@@ -216,47 +211,38 @@ const holds = (S, u, slot) => holdsOf(S).some(h => h.unit === u && h.slots.inclu
 /**
  * Before unit `u`'s checks run: a first check is free; a re-check (the unit already completed a
  * check round in this run, whatever later reset its evidence) spends one of the run's re-checks,
- * recorded with its kind (out of the unit's own repair hold when it has one). Once the unheld
- * allowance is spent, a durable `parent_ceiling` judgment is raised instead (no automatic retry;
- * nothing clears it in this run). Returns whether it was raised.
+ * recorded with its kind (out of the unit's own repair hold when it has one). D11: spending past the
+ * allowance is recorded, never refused (no judgment is raised).
  */
-function ceilingReached(E, u) {
+function recordRecheck(E, u) {
   const { S } = E, rec = S.unit_checks[u];
-  if (!(rec.rounds > 0)) return false;
+  if (!(rec.rounds > 0)) return;
   // PR-4b: the one re-check a successor generation authorized for this unit spends no slot of the run-wide ceiling
   if (rec.generation?.recheck === true && rec.generation.evidence === rec.evidence?.id) {
     rec.generation.recheck = false;
     delete rec.cleared;
     note(S, 'UNIT_RECHECK', { unit: u, kind: 'generation', generation: rec.generation.g, used: S.unit_ceiling?.used ?? 0, limit: ceiling(S).limit });
-    return false;
+    return;
   }
-  const { limit, used } = ceiling(S), held = holds(S, u, 'recheck');
-  if (!held && used + heldOf(S) >= limit) {
-    pushJudgment(S, 'parent_ceiling', u, `unit ${u} needs a re-check, but this run already spent its ${limit} unit re-check(s) `
-      + `(config.unitRecheckCeiling, across all units): the owner decides (decomposition, contract churn or a flaky check)`);
-    return true;
-  }
+  const { limit } = ceiling(S), held = holds(S, u, 'recheck');
   const kind = rec.cleared ? 'cleared' : rec.evidence?.state === 'failed' ? 'rerun' : 'invalidation';
   const n = spendOne(S, { unit: u, kind, seq: S.seq, ...(held ? { reserved: true } : {}) }, held ? 'recheck' : null);
   delete rec.cleared;
   note(S, 'UNIT_RECHECK', { unit: u, kind, used: n, limit, ...(held ? { reserved: true } : {}) });
-  return false;
 }
 
 /**
  * A unit review cycle (Wave 2b-ii: a re-review, a unit repair, a targeted confirmation) spends one
  * of the SAME run-wide allowance the re-checks spend, recorded with its kind and trigger. With
- * `slot` it comes out of the unit's hold; otherwise it needs `reserve` (>= 1) unheld slots, and
- * `hold` slots are then held for the unit (an opened repair holds its re-check and confirmation).
- * Never raises a judgment: the gate decides. Returns whether it was spent.
+ * `slot` it comes out of the unit's hold when the unit holds it; `hold` slots are then held for the
+ * unit (an opened repair holds its re-check and confirmation: cycle state, not a count). D11: always
+ * recorded, never refused (spending past the allowance is telemetry).
  */
-export function spendCeiling(S, u, kind, trigger, { reserve = 1, slot = null, hold = null } = {}) {
-  const { limit, used } = ceiling(S), held = slot && holds(S, u, slot);
-  if (!held && used + heldOf(S) + reserve > limit) return false;
+export function spendCeiling(S, u, kind, trigger, { slot = null, hold = null } = {}) {
+  const { limit } = ceiling(S), held = slot && holds(S, u, slot);
   const n = spendOne(S, { unit: u, kind, seq: S.seq, trigger, ...(held ? { reserved: true } : {}) }, held ? slot : null);
   if (hold) S.unit_ceiling.holds = [...holdsOf(S), { unit: u, review_execution: hold.review_execution, slots: [...hold.slots] }];
   note(S, 'UNIT_REVIEW_CYCLE', { unit: u, kind, trigger, used: n, limit, ...(held ? { reserved: true } : {}) });
-  return true;
 }
 
 /** Release the unused slots held for unit review execution `rx` (its cycle ended or was cancelled). */
@@ -314,8 +300,8 @@ export const bindingHeld = (transient) => transient.some(j => BINDING_CODES.has(
 /**
  * Run the checks of every ready unit (nothing live, no durable judgment), in dependency order,
  * each unit at most once per engine command. Before each pick, stale evidence is recorded as an
- * invalidation (unitDrift), so a re-check inside one drive counts toward the storm guard, and every
- * re-check spends the run's parent-wide ceiling (ceilingReached). A check whose runner failed to
+ * invalidation (unitDrift), counted as telemetry, and every re-check is recorded against the run's
+ * reported allowance (recordRecheck; D11: never refused). A check whose runner failed to
  * start is retried once (UNIT_CHECK_RETRY, an infra retry: it spends no re-check); a failing exit
  * is never retried, nor is a typed runner refusal (io.RUNNER_REFUSALS: a recorded fail that keeps
  * its code). Checks that change the declared paths of ANY node (unit-less upstream generators included) or move the config.base commit fail with that cause. Evidence is bound to
@@ -340,7 +326,7 @@ export async function runUnitChecks(E, transient = []) {
     const u = readyUnits(E, states)[0];
     if (!u) return progressed;
     const all = units(S), U = all[u];
-    if (ceilingReached(E, u)) { await E.commit(); return progressed; }
+    recordRecheck(E, u);
     E.unitChecked.add(u);
     // Every node's declared paths (unit-less upstream generators included) and the base commit.
     const watched = [...new Set(Object.values(S.nodes).flatMap(n => [...n.reads, ...n.writes]))].sort();
@@ -392,14 +378,15 @@ export function unverified(E) {
 }
 
 /**
- * The owner clearing path for a unit's two dead ends: a post-freeze `unit_check_failed` and a
- * `unit_invalidation_storm`. It requires a trusted RUN-STATE `UNIT_CLEAR` (engine-authority.mjs,
+ * The owner clearing path for a unit's dead end: a post-freeze `unit_check_failed` (and a
+ * `unit_invalidation_storm` an older engine persisted). It requires a trusted RUN-STATE `UNIT_CLEAR` (engine-authority.mjs,
  * the RETRY model: observed while nothing dispatched could run) of this run naming the unit, the
  * unit's current evidence id as `predecessor`, `authorized_by` and `reason`; an untrusted match is
  * `unit_clear_unauthorized`, none is `unit_clear_refused`. It removes that unit's storm judgment and
  * resets only that unit's evidence and invalidation counter, so the next drive re-checks it. That
- * re-check still spends the run's parent-wide ceiling: the ceiling, its counter, a `parent_ceiling`
- * judgment and the unit's completed rounds are never reset. Returns the UNIT_CLEARED record.
+ * re-check is recorded against the run's allowance (telemetry; the counter and the unit's completed
+ * rounds are never reset). D11: no storm judgment is raised any more; a storm judgment persisted by an
+ * older engine is still cleared here. Returns the UNIT_CLEARED record.
  */
 export function clearUnit(E, u) {
   const { S } = E;

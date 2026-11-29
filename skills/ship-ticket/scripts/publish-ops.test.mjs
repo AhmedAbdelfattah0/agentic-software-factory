@@ -17,7 +17,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tick } from './supervisor.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, PUBLISH_RETRY_LIMITS } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths } from './publish-ops.mjs';
+/** D11: the former count limits, kept here only so the tests prove the work goes past them. */
+const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -453,16 +455,16 @@ test('D11 unit: the wait path has no count or duration branch: a record of 1,000
   assert.deepEqual(journal(w.dir).blocked, {});
 });
 
-test('m2: launch failures count only CONSECUTIVELY in the ONE record: 1,000 waits with 4 scattered no-result children never Block; 4 in a row do', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('m2: launch failures count only CONSECUTIVELY in the ONE record: 120 waits with 4 scattered no-result children never Block; 12 in a row are counted and re-run, never Blocked (D11)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = pubWorld(t);
-  const scattered = new Set([100, 300, 600, 900]);
+  const scattered = new Set([15, 45, 75, 105]); // D11: the former Block needed 4; the count now resets between them and never Blocks
   let pushRuns = 0;
   const over = fakeDeps((s) => {
     if (s.op === 'commit') return commitOk(w);
     pushRuns += 1;
     return scattered.has(pushRuns) ? null : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' };
   });
-  for (let i = 0; i < 1010; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
+  for (let i = 0; i < 125; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
   const J = journal(w.dir);
   assert.deepEqual(J.blocked, {}, 'scattered failures between waits are not consecutive');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, 'every retry re-ran the same op');
@@ -470,10 +472,12 @@ test('m2: launch failures count only CONSECUTIVELY in the ONE record: 1,000 wait
   const all = fakeDeps((s) => (s.op === 'commit' ? commitOk(v) : null));
   for (let i = 0; i < 12; i++) await tick(opts(v.dir), worldDeps(v.dir, all));
   const Jv = journal(v.dir);
-  assert.equal(Jv.blocked.T1?.code, 'retries_exhausted', 'consecutive genuine launch failures keep the existing bound');
+  assert.deepEqual(Jv.blocked, {}, 'D11: consecutive genuine launch failures are counted, never a Block');
   const pv = Object.values(Jv.ops).filter((o) => o.op === 'push');
   assert.equal(pv.length, 1, 'one op, its failure count in the record');
-  assert.equal(pv[0].failures, PUBLISH_RETRY_LIMITS.nothing_ran);
+  assert.ok(pv[0].failures > FORMER_NOTHING_RAN_LIMIT, `re-run past the former limit: ${pv[0].failures}`);
+  assert.ok(['intent', 'acted'].includes(pv[0].state), `the SAME op, re-armed and re-run each tick: ${pv[0].state}`);
+  assert.equal(effects(v.dir).filter((e) => e.kind === 'git:push').length, 0, 'nothing pushed by a child that left no result');
 });
 
 test('M1b: alternating wait / no-result launch 100 times keeps ONE record: constant run-dir files and journal size, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -559,19 +563,29 @@ test('a lost response after PR create never creates a second PR: the op is ambig
   assert.equal(count(a9.dir, 'gh:create'), 1);
 });
 
-test('delayed visibility after a lost create: the list miss is NOT proof; bounded probes, the op stays ambiguous, ticket alone Blocked', { skip: SKIP }, async (t) => {
+test('delayed visibility after a lost create: the list miss is NOT proof; read-only re-probes past MAX_PROBES are counted, the op stays ambiguous and is never replayed (D11: no count Block)', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { pub: { lost_create: true, hide: 99 } });
-  const J = await settleAll(w.dir);
+  const J = await runTicks(w.dir, 24);
   assert.equal(count(w.dir, 'gh:create'), 1, 'never a second create');
-  assert.equal(J.blocked.T1.code, 'ambiguous_unresolved');
-  const pr = J.ops[J.blocked.T1.op_id];
-  assert.equal(pr.op, 'pr');
+  assert.deepEqual(J.blocked, {}, 'a probe count never Blocks');
+  const pr = Object.values(J.ops).find((o) => o.op === 'pr');
   assert.equal(pr.state, 'ambiguous');
-  assert.equal(pr.probes, MAX_PROBES);
-  assert.equal(Object.values(J.ops).filter((o) => o.op === 'pr.probe').length, MAX_PROBES, 'bounded re-probes');
-  const n = effects(w.dir).length;
-  await settleAll(w.dir);
-  assert.equal(effects(w.dir).length, n, 'a spent ambiguous op is never probed or replayed again');
+  assert.ok(pr.probes > MAX_PROBES, `counted past the former cap: ${pr.probes}`);
+  const probes = Object.values(J.ops).filter((o) => o.op === 'pr.probe');
+  assert.ok(probes.length > MAX_PROBES && new Set(probes.map((o) => o.gen)).size === probes.length, 'one new read-only probe op per tick, never a re-run');
+  assert.equal(J.ship_ready.T1, undefined);
+  // G3: a Blocked ticket's ambiguous op is never probed (the reprobe guard), and the probing resumes only when unblocked here
+  const jf = journalFile(w.dir), probesNow = () => Object.values(journal(w.dir).ops).filter((o) => o.op === 'pr.probe').length;
+  writeFileSync(jf, JSON.stringify({ ...journal(w.dir), blocked: { T1: { code: 'owner_hold', reason: 'another cause' } } }));
+  const before = probesNow();
+  await runTicks(w.dir, 4);
+  assert.equal(probesNow(), before, 'no probe child is launched for a Blocked ticket');
+  writeFileSync(jf, JSON.stringify({ ...journal(w.dir), blocked: {} }));
+  // once the PR becomes visible the next probe adopts it: still one create
+  writeFileSync(join(w.dir, 'gh.json'), JSON.stringify({ ...ghState(w.dir), hidden: {} }));
+  const after = await settleAll(w.dir);
+  assert.equal(after.ship_ready.T1?.publication.pr.number, 100, JSON.stringify(after.blocked));
+  assert.equal(count(w.dir, 'gh:create'), 1, 'adopted, never re-created');
 });
 
 test('a lost response after the push (the effect landed, the child died): ambiguous, probed, adopted; one push attempt', { skip: SKIP }, async (t) => {
@@ -734,7 +748,7 @@ test('D11: the remote unavailable before the act is a WAIT: the SAME op re-run, 
   assert.deepEqual(J.blocked, {}, 'an outage never becomes a Block by a count');
   const p = Object.values(J.ops).filter((o) => o.op === 'push');
   assert.equal(p.length, 1, 'one op for the whole outage');
-  assert.ok(p[0].wait.count > PUBLISH_RETRY_LIMITS.nothing_ran && p[0].wait.cause === 'remote_unavailable' && !existsSync(p[0].files.act));
+  assert.ok(p[0].wait.count > FORMER_NOTHING_RAN_LIMIT && p[0].wait.cause === 'remote_unavailable' && !existsSync(p[0].files.act));
   assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 0);
   const world = JSON.parse(readFileSync(join(w.dir, 'world.json'), 'utf8'));
   writeFileSync(join(w.dir, 'world.json'), JSON.stringify({ ...world, pub: {} }));
@@ -744,21 +758,22 @@ test('D11: the remote unavailable before the act is a WAIT: the SAME op re-run, 
   assert.equal(J2.ops[p[0].op_id].result.outcome, 'published', 'the waiting op itself completed');
 });
 
-test('kill between the act marker and the push: ambiguous, probes find nothing, Blocked; a later candidate change never replays it', { skip: SKIP }, async (t) => {
+test('kill between the act marker and the push: ambiguous, probes find nothing and are counted past MAX_PROBES (D11: no count Block); a later candidate change never replays it', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { pub: { kill_before_push: true } });
-  const J = await settleAll(w.dir);
-  assert.equal(J.blocked.T1.code, 'ambiguous_unresolved');
-  const push = J.ops[J.blocked.T1.op_id];
-  assert.equal(push.op, 'push');
+  const J = await runTicks(w.dir, 20);
+  assert.deepEqual(J.blocked, {}, 'a probe count never Blocks');
+  const push = Object.values(J.ops).find((o) => o.op === 'push' && !o.probe_of);
   assert.equal(push.state, 'ambiguous');
+  assert.ok(push.probes > MAX_PROBES, `counted: ${push.probes}`);
   assert.ok(existsSync(push.files.act), 'the marker preceded the (never run) push');
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
   // a successor candidate (the engine state moves to another X) does not erase the predecessor ambiguity
   const S = readState(w.dir, 'T1'); const Y = 'e'.repeat(64);
   writeState(w.dir, 'T1', { ...S, review_chain: [{ ...S.review_chain[0], candidate_id: Y }], freeze: { ...S.freeze, candidate: Y }, local_proof: { candidate_id: Y }, ship_ready: { ...S.ship_ready, candidate_id: Y } });
-  const n = effects(w.dir).length;
-  const J2 = await settleAll(w.dir);
-  assert.equal(effects(w.dir).length, n, 'no new attempt of any kind');
+  const pushAttempts = () => effects(w.dir).filter((e) => e.kind === 'git:push').length;
+  assert.equal(pushAttempts(), 1, 'the one killed attempt');
+  const J2 = await runTicks(w.dir, 6);
+  assert.equal(pushAttempts(), 1, 'the push is never replayed (only read-only probes run)');
   assert.equal(J2.ops[push.op_id].state, 'ambiguous');
   assert.ok(!Object.keys(J2.ops).some((id) => id.includes(`:c${Y}`)), 'no op of the successor candidate starts');
 });
@@ -776,7 +791,26 @@ test('a multi-ticket wave: one ticket Blocked (diverged remote) while the indepe
   assert.equal(ghState(w.dir).prs.length, 1);
 });
 
-test('Block atomicity: a kill right after a refused outcome or a spent probe budget is written leaves the Block written too', { skip: SKIP }, async (t) => {
+test('a Blocked ticket gets no NEW probe, but a probe verdict already recorded is still read and recorded (evidence is never dropped)', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { lost_create: true, hide: 99 } });
+  await runTicks(w.dir, 12);
+  const jf = journalFile(w.dir), Jb = journal(w.dir);
+  const parent = Object.values(Jb.ops).find((o) => o.op === 'pr' && o.state === 'ambiguous');
+  const tmpl = Object.values(Jb.ops).find((o) => o.op === 'pr.probe' && o.state === 'recorded');
+  assert.ok(parent && tmpl, 'an ambiguous pr op with a recorded probe');
+  const probes = () => Object.values(journal(w.dir).ops).filter((o) => o.op === 'pr.probe').length;
+  const gen = `${parent.gen}.p${(parent.probes ?? 0) + 1}`, id = tmpl.op_id.replace(/[^:]+$/, gen);
+  // the ticket is Blocked for another cause, and the next probe's verdict (a match) is already recorded
+  writeFileSync(jf, JSON.stringify({ ...Jb, blocked: { T1: { code: 'owner_hold', reason: 'another cause' } },
+    ops: { ...Jb.ops, [id]: { ...tmpl, op_id: id, gen, state: 'recorded', result: { outcome: 'match', code: null, facts: { number: 100 } } } } }));
+  const before = probes();
+  const J = await runTicks(w.dir, 3);
+  assert.deepEqual([J.ops[parent.op_id].state, J.ops[parent.op_id].result?.how], ['recorded', 'probe'], 'the recorded match is recorded although the ticket is Blocked');
+  assert.equal(probes(), before, 'no new probe child is launched for the Blocked ticket');
+  assert.equal(count(w.dir, 'gh:create'), 1, 'never a second create');
+});
+
+test('Block atomicity: a kill right after a refused outcome leaves the Block written too; a kill after a probe record persists the count and no Block (D11)', { skip: SKIP }, async (t) => {
   const w = pubWorld(t);
   const other = join(w.dir, 'other');
   sh(w.dir, 'clone', '-q', w.bare, other);
@@ -792,11 +826,14 @@ test('Block atomicity: a kill right after a refused outcome or a spent probe bud
   const v = pubWorld(t, { pub: { lost_create: true, hide: 99 } });
   killed = false;
   for (let i = 0; i < 40 && !killed; i++) { await waitLive(v.dir); killed = child(v.dir, `after-probe-record:${MAX_PROBES} kill`).signal === 'SIGKILL'; }
-  assert.ok(killed, 'killed right after the last probe was recorded');
+  assert.ok(killed, 'killed right after the MAX_PROBES-th probe was recorded');
   const Jv = journal(v.dir);
   const pr = Object.values(Jv.ops).find((o) => o.op === 'pr');
   assert.equal(pr.probes, MAX_PROBES);
-  assert.equal(Jv.blocked.T1?.code, 'ambiguous_unresolved', 'a spent budget is never persisted without its Block');
+  assert.deepEqual(Jv.blocked, {}, 'D11: a probe count is telemetry, never a Block');
+  const after = await runTicks(v.dir, 4);
+  assert.ok(Object.values(after.ops).find((o) => o.op === 'pr').probes > MAX_PROBES, 'probing continues after the crash');
+  assert.equal(count(v.dir, 'gh:create'), 1, 'never a second create');
 });
 
 test('a remote head moved to an UNREVIEWED commit during the PR step is never published: before create 0 creates, after create Blocked publish_head_moved', { skip: SKIP }, async (t) => {

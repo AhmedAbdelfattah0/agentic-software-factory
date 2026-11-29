@@ -729,7 +729,6 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   for (const k of ['started_at', 'ended_at']) if (metrics[k] !== null && !(typeof metrics[k] === 'string' && realInstant(metrics[k]))) add('debate_attestation_invalid', `metrics.${k} must be an ISO-8601 instant or null`);
   if (att.limit !== null && att.limit !== undefined) add('debate_limit_unsupported', 'a limit record is not supported: LIMIT_REACHED is reserved until an authenticated telemetry source exists (F-105-1); a debate that stopped is UNRESOLVED');
   if (att.budget !== undefined) add('debate_limit_unsupported', 'a budget record is not supported: the 5-round / 45-minute checkpoint is telemetry and never stops a debate');
-  if (rounds.length > 64) { add('debate_attestation_invalid', `the attestation records ${rounds.length} rounds; at most 64 attempted rounds are allowed`); return done(); }
   const tooBig = evidenceSizeProblem(rounds, bundleDir);
   if (tooBig) { add('debate_evidence_mismatch', tooBig); return done(); }
   // ---- carrier: a transport label, never an outcome; Fable or any substitute only as the declared degraded carrier
