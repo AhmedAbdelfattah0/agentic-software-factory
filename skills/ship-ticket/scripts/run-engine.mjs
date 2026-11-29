@@ -18,8 +18,8 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
- *      Any command that fails with a coded error exits 1 and writes `run-engine: <code>: <message>` to stderr; for a held
- *        run lock (`lock_held`, `lock_timeout`) also `{"code":"<code>"}` to stdout (D11: the supervisor reads it as a wait).
+ *      Any command that fails with a coded error exits 1 and writes `run-engine: <code>: <message>` to stderr and
+ *        `{"code":"<code>"}` to stdout (D11: the supervisor reads a coded refusal as deterministic, a held lock as a wait).
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
@@ -37,7 +37,7 @@ import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
-import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
+import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, TRANSIENT_REASON } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
@@ -95,14 +95,6 @@ function retryBasis(E, n) {
   const prompt = n.promptFile ? io.readIfExists(n.promptFile) : null;
   return { reason: n.reason ?? null, candidate: c.candidate_id ?? (snap ? sha(JSON.stringify(snap)) : null), prompt: prompt === null ? null : sha(prompt) };
 }
-/**
- * D11 (reviews: Opus MINOR-2, Fable MAJOR-3): a PROVIDER or INFRASTRUCTURE failure reason (a provider error exit, a spawn
- * error, a launcher that failed to spawn, a worker that left no output file or died without an envelope, git unable to
- * snapshot) is a real condition to wait for and resume, never no-progress evidence: a retry after it is always accepted,
- * byte change or not. Only the engine's own deterministic findings (a write outside the write set, a refused dispatch,
- * unproven quiescence) can prove that an identical retry makes no progress.
- */
-const TRANSIENT_REASON = /^(?:provider error|spawn error|launcher spawn failed|worker left no output file|worker died without an envelope|ownership check unavailable)/;
 const sameBasis = (a, b) => b.candidate !== null && !TRANSIENT_REASON.test(b.reason ?? '') && a?.candidate === b.candidate && a.reason === b.reason && a.prompt === b.prompt;
 
 /**

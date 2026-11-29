@@ -45,6 +45,9 @@ fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, tic
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
 if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
 if (beh === 'held') process.exit(75);
+// D11 table: admission holds the command twice, then admits it
+if (beh === 'held_twice') { const f = path.join(W, 'held-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); process.exit(75); } }
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
 // the engine refused before doing anything; like run-engine.mjs main (D11) it prints every coded refusal on stdout too
@@ -55,6 +58,13 @@ if (beh === 'kill_twice') { const f = path.join(W, 'killed-' + key + '-' + sub.r
 if (beh === 'lock') refuseCoded('lock_held');
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); refuseCoded('lock_held'); } }
 if (beh === 'bad_input') refuseCoded('bad_input'); // a deterministic refusal: the same cause every time
+// D11 mutant pins: two DIFFERENT coded refusals, then the command runs (no identical repeat)
+if (beh === 'two_codes') { const f = path.join(W, 'codes-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); refuseCoded(n === 0 ? 'bad_input' : 'stale_input'); } }
+// D11 mutant pins: the same coded refusal twice, but each one moved the engine state (a new seq), then the command runs
+if (beh === 'coded_moving_twice') { const f = path.join(W, 'moving-' + key + '-' + sub.replace(/ /g, '_')); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  if (n < 2) { fs.writeFileSync(f, String(n + 1)); const sf0 = path.join(W, 'state', key + '.json'); const S0 = JSON.parse(fs.readFileSync(sf0, 'utf8'));
+    S0.seq += 1; S0.events.push({ seq: S0.seq, type: 'NOTE' }); fs.writeFileSync(sf0, JSON.stringify(S0)); refuseCoded('bad_input'); } }
 // D9: an older engine's drive that stopped on a judgment list (behaviour { drive: { judgments_once: [...] } }) printed it and
 // moved nothing (no dispatch, no seq): only the first drive does it, later drives run normally
 if (sub === 'drive' && beh && Array.isArray(beh.judgments_once)) { const f = path.join(W, 'judged_once-' + key); if (!fs.existsSync(f)) {
@@ -88,6 +98,22 @@ if (sub === 'gate review') {
   save();
   process.stdout.write(JSON.stringify({ gate: 'review', ok: true, code: 'review_accepted' }));
   return;
+}
+// D11 table: the engine's mark failed->pending (only a failed node; the run resumes building)
+if (sub === 'mark') {
+  const node = flag('node');
+  if (flag('transition') !== 'failed->pending' || S.nodes?.[node]?.state !== 'failed') { process.stderr.write('run-engine: mark_refused'); process.stdout.write(JSON.stringify({ code: 'mark_refused' })); process.exit(1); }
+  S.nodes[node] = { ...S.nodes[node], state: 'pending', retries: (S.nodes[node].retries ?? 0) + 1 }; S.phase = 'build'; S.judgments = [];
+  note({ type: 'MARK', node, transition: 'failed->pending', reason: flag('reason') }); save();
+  process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'waiting', seq: S.seq }));
+  return;
+}
+// D11 table: a drive whose node fails for a transient reason once (node_transient_once), then builds normally
+if (sub === 'drive' && beh === 'node_transient_once' && !S.nodes?.a) {
+  S.nodes = { a: { state: 'failed', reason: 'worker died without an envelope; it wrote nothing', retries: 0 } }; S.phase = 'judgment';
+  note({ type: 'DISPATCH' }); save();
+  process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: [{ code: 'node_failed', node: 'a' }], seq: S.seq }));
+  process.exit(2);
 }
 const next = { build: 'review_owed', repair_owed: 'confirmation_owed', ship_owed: 'published' };
 if (sub === 'drive' && S.phase === 'repair_owed') S.review_chain.push({ review_execution: 'rx-1', kind: 'repair' });
@@ -125,6 +151,8 @@ process.stdin.on('end', () => {
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
     if (beh['fail_' + leg]) process.exit(3);
     // D11: the provider fails this leg ONCE (an outage), then works
+    // D11: the provider answers this leg ONCE with a usage-limit error (exit 0, no final message), then works
+    if (beh['usage_limit_once_' + leg]) { const f = path.join(W, 'usage-once-' + key + '-' + leg); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'usage limit reached' }) + '\n'); return; } }
     if (beh['fail_once_' + leg]) { const f = path.join(W, 'failed-once-' + key + '-' + leg); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.exit(3); } }
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
     if (sp === 'fail') process.exit(3);

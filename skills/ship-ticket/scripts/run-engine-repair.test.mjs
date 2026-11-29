@@ -402,6 +402,26 @@ test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair recor
   assert.deepEqual(runStateEvents(fx.planFile).filter(e => e.event === 'SHIP_READY').map(e => e.candidate_id), [c2]);
 });
 
+test('R9 (D11 Fable MAJOR-1) a REPAIR worker that dies without an envelope (wrote nothing) on two drives stays pending, never repair_failed; once the cause clears the third drive finishes it', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } },
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { killGroup: true } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
+  for (let i = 0; i < 2; i++) {
+    const d = fx.cli('drive');
+    assert.equal(d.out.repairs[0].state, 'pending', `drive ${i + 1}: ${d.stdout}`);
+    assert.ok(!(d.out.judgments ?? []).some(j => j.code === 'repair_failed'), 'a transient death is never terminal for the review execution');
+  }
+  const b = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
+  b.fix = { write: { 'src/a.txt': 'fixed' } };
+  writeFileSync(join(fx.root, 'behaviour.json'), JSON.stringify(b));
+  const done = fx.cli('drive');
+  ok(done);
+  assert.equal(done.out.repairs[0].state, 'done');
+  assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed');
+});
+
 test('R9 round counters increase only on an actual dispatch: a refused repair dispatch spends nothing', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true });
   ok(fx.cli('init', { dag: fx.dagFile }));

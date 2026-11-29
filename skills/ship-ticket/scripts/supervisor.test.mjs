@@ -118,9 +118,11 @@ test('supervisor source: no RUN-STATE writer, and only the allowed engine comman
   const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8') + readFileSync(join(HERE, 'supervisor-journal.mjs'), 'utf8');
   for (const w of ['appendRunStateOnce', 'eventLine', 'runStateAppendOnly', 'workerRunStateAppend', 'appendFileSync']) assert.ok(!src.includes(w), `no RUN-STATE writer: ${w}`);
   assert.ok(!/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/.test(src), 'never runs launchctl');
-  assert.deepEqual(ENGINE_COMMANDS, ['drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
+  // D11 (RCA-D11-ROUND3): `mark` only for failed->pending of a provider/infra node failure (the supervisor's paced retry)
+  assert.deepEqual(ENGINE_COMMANDS, ['drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile', 'mark']);
+  assert.match(readFileSync(join(HERE, 'supervisor.mjs'), 'utf8'), /engineArgv\('mark', t, \['--node', node, '--transition', 'failed->pending'/);
   const t = { key: 'T1', worktree: '/w', run_id: 'r' };
-  for (const bad of ['init', 'mark', 'archive', 'adopt', 'rebind', 'clear-unit', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
+  for (const bad of ['init', 'archive', 'adopt', 'rebind', 'clear-unit', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
   assert.deepEqual(engineArgv('drive', t).slice(2), ['drive', '--repo', '/w', '--ticket', 'T1', '--run-id', 'r']);
 });
 
@@ -599,6 +601,108 @@ test('D11 (Fable MAJOR-2): a REVIEW COLLECTION with a transient cause recovers b
   assert.deepEqual(opsOfT(J2, 'T1', 'review').map((o) => o.result?.cause), ['bad_input', 'bad_input']);
   assert.equal(J2.blocked.T1?.code, 'recovery_no_different_path');
   assert.equal(J2.blocked.T1.failure.op, 'review');
+});
+
+// ------------------------------------------------------------------ D11 RCA-D11-ROUND3: the STAGE x CAUSE recovery table
+// One systematic table over the real seams (the fake world's engine and agent PROCESSES; nothing fakes the mechanism under
+// test). Allowed outcomes: it PROGRESSES, a PACED wait, or a diagnosis then a Block WITH evidence (coded or authorization
+// causes only). Anything else (parked, Blocked without evidence, rca_unreadable after an RCA that never ran,
+// retries_exhausted) fails the cell. Engine-level mark (AC1b/AC1c) and the publish/merge owner item are pinned at the end.
+const TWO_FAILS = { outcomes: { original: 'FAIL', confirmation: 'FAIL' } };
+const TABLE = [
+  // stage, cause, world ticket, expected outcome, extra checks
+  ['drive', 'transient (SIGKILL twice)', { behaviour: { drive: 'kill_twice' } }, 'progresses'],
+  ['drive', 'resource hold (held twice)', { behaviour: { drive: 'held_twice' } }, 'progresses'],
+  ['drive', 'provider/infra node failure (no envelope, wrote nothing)', { behaviour: { drive: 'node_transient_once' } }, 'progresses', (J) => assert.ok(Object.values(J.ops).some((o) => o.op === 'mark' && o.result?.outcome === 'ran'), 'the supervisor marked the transient node')],
+  ['drive', 'coded deterministic refusal', { behaviour: { drive: 'bad_input' } }, 'blocked_with_evidence'],
+  ['gate', 'transient (SIGKILL twice)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'kill_twice' } }, 'progresses'],
+  ['gate', 'resource hold (held twice)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'held_twice' } }, 'progresses'],
+  ['gate', 'coded deterministic refusal (eventless)', { phase: 'ship_owed', behaviour: { 'gate ship-ready': 'refuse_noevent' } }, 'blocked_with_evidence'],
+  ['review collect', 'transient (SIGKILL twice)', { phase: 'review_owed', behaviour: { 'gate review': 'kill_twice' } }, 'progresses'],
+  ['review collect', 'resource hold (held twice)', { phase: 'review_owed', behaviour: { 'gate review': 'held_twice' } }, 'progresses'],
+  ['review collect', 'coded deterministic refusal', { phase: 'review_owed', behaviour: { 'gate review': 'bad_input' } }, 'blocked_with_evidence'],
+  ['review RCA (two failed rounds)', 'provider failure of the RCA', { behaviour: { ...TWO_FAILS, fail_once_rca: true } }, 'blocked_with_evidence', (J) => assert.ok(opsOfT(J, 'T1', 'rca').some((o) => o.result?.outcome === 'ran'), 'the not-run RCA was re-launched and decided')],
+  ['repeat RCA', 'provider failure of the RCA', { behaviour: { drive: 'bad_input', fail_once_rca: true } }, 'blocked_with_evidence', (J) => assert.ok(opsOfT(J, 'T1', 'rca').some((o) => o.result?.outcome === 'ran'))],
+  ['repeat RCA', 'refused route (authorization)', { behaviour: { drive: 'bad_input' } }, 'blocked_with_evidence', (J) => assert.equal(J.blocked.T1.code, 'subscription_unverified'), { verifySubscription: () => false }],
+  ['succession', 'coded refusal by the real engine (pre review)', { behaviour: { drive: 'bad_input', rca: DIFFERENT } }, 'blocked_with_evidence', (J) => assert.equal(J.blocked.T1.code, 'succession_pre_review'), succeedRefusing('succession_pre_review')],
+];
+const EVIDENCE = (b) => Boolean(b && typeof b.code === 'string' && b.code !== 'rca_unreadable' && b.code !== 'retries_exhausted' && (b.failure || b.rca || b.op_id));
+
+test('D11 recovery table (RCA-D11-ROUND3): every STAGE x CAUSE cell progresses, waits paced, or Blocks only WITH evidence', { skip: SKIP, timeout: 900000 }, async (t) => {
+  for (const [stage, cause, tk, expected, check, over = {}] of TABLE) {
+    await t.test(`${stage} x ${cause}`, async (st) => {
+      const dir = world(st, [{ key: 'T1', ...tk }]);
+      const { J } = await clockTicks(dir, 30, { over, stop: (j) => Boolean(j?.ship_ready?.T1 || j?.blocked?.T1) });
+      const got = J.ship_ready.T1 ? 'progresses' : EVIDENCE(J.blocked.T1) ? 'blocked_with_evidence' : `stuck ${JSON.stringify(J.blocked.T1 ?? null)}`;
+      assert.equal(got, expected, `${stage} x ${cause}: ${JSON.stringify(J.blocked)}`);
+      if (check) check(J);
+    });
+  }
+  await t.test('repeat RCA x persistent provider failure: a PACED wait (no RCA launch per tick), never a Block', async (st) => {
+    const dir = world(st, [{ key: 'T1', behaviour: { drive: 'bad_input', fail_rca: true } }]);
+    const over = { now: () => 1e12 };
+    for (let i = 0; i < 8; i++) { await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); }
+    const n = opsOfT(journal(dir), 'T1', 'rca').length;
+    const r = await tick(opts(dir), worldDeps(dir, over));
+    assert.equal(r.out.tickets.T1?.held, 'transient', JSON.stringify(r.out.tickets.T1));
+    assert.equal(opsOfT(journal(dir), 'T1', 'rca').length, n, 'paced: no new RCA op at the same instant');
+    assert.ok(n <= 2, `${n} RCA ops in 8 ticks at one instant`);
+    assert.deepEqual(journal(dir).blocked, {});
+  });
+  await t.test('drive x provider/infra node failure, repeated: the supervisor marks are PACED (never a park)', async (st) => {
+    const dir = world(st, [{ key: 'T1', phase: 'judgment', behaviour: {} }]);
+    const S = readState(dir, 'T1'); S.nodes = { a: { state: 'failed', reason: 'provider error (exit 1)' } }; writeState(dir, 'T1', S);
+    const over = { now: () => 1e12 };
+    await waitLive(dir); await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); // mark 1 (at once)
+    const S2 = readState(dir, 'T1'); S2.nodes.a = { state: 'failed', reason: 'provider error (exit 1)' }; S2.phase = 'judgment'; writeState(dir, 'T1', S2); // it failed again
+    const r = await tick(opts(dir), worldDeps(dir, over));
+    assert.equal(r.out.tickets.T1?.held, 'transient', JSON.stringify(r.out.tickets.T1));
+    assert.deepEqual(journal(dir).blocked, {});
+  });
+  // engine level: mark accepts every provider/infra retry (run-engine.test AC1b, AC1c); a REPAIR (final-review and unit-review)
+  // worker's transient death is re-queued, never repair_failed (run-engine-repair.test R9 Fable MAJOR-1), because only NODE
+  // items take the infra-retry-then-fail branch; the primary review leg's single provider failure (review_leg_failed) is a
+  // documented OWNER item (IMPL-D11-REPORT), like the publish/merge bound below
+  assert.match(readFileSync(join(HERE, 'engine-attempts.mjs'), 'utf8'), /if \(owned && a\.kind === 'node'\) \{/);
+  // engine level (run-engine.test AC1b, AC1c): mark accepts every provider/infra retry; the owner-flagged publish/merge bound
+  const ra = readFileSync(join(HERE, 'run-engine.mjs'), 'utf8');
+  assert.match(ra, /const sameBasis = \(a, b\) => b\.candidate !== null && !TRANSIENT_REASON\.test\(b\.reason \?\? ''\)/);
+  assert.match(readFileSync(join(HERE, 'publish-ops.mjs'), 'utf8'), /export const PUBLISH_RETRY_LIMITS = Object\.freeze\(\{ nothing_ran: 4 \}\);/,
+    'the one documented owner-decision bound (publish/merge consecutive genuine launch failures)');
+});
+
+test('D11 mutant pins (Fable round-2 MINOR-1): two DIFFERENT coded refusals are no identical repeat; the same code at a MOVED seq is none either (collect); a launch error twice is a wait', { skip: SKIP, timeout: 300000 }, async (t) => {
+  await t.test('stuck needs the SAME cause', async (st) => {
+    const dir = world(st, [{ key: 'T1', behaviour: { drive: 'two_codes' } }]);
+    const J = await settleAll(dir);
+    assert.deepEqual(opsOfT(J, 'T1', 'drive').slice(0, 2).map((o) => o.result?.cause), ['bad_input', 'stale_input']);
+    assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 0);
+    assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  });
+  await t.test('a collect repeat counts only at the CURRENT seq (rx is constant)', async (st) => {
+    const dir = world(st, [{ key: 'T1', phase: 'review_owed', behaviour: { 'gate review': 'coded_moving_twice' } }]);
+    const J = await settleAll(dir);
+    assert.deepEqual(opsOfT(J, 'T1', 'review').slice(0, 2).map((o) => o.result?.cause), ['bad_input', 'bad_input']);
+    assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 0, 'each refusal moved the engine state: not an identical repeat');
+    assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  });
+  await t.test('a launch (fork) error twice is uncoded: a wait, never diagnosed', async (st) => {
+    const dir = world(st, [{ key: 'T1' }]);
+    let forks = 0;
+    const over = { startLauncher: (o) => (o.files.outFile.includes('T1__drive') && forks++ < 2 ? { pid: undefined, on() {}, stdin: null } : realStartLauncher(o)) };
+    const { J } = await clockTicks(dir, 16, { over, stop: (j) => Boolean(j?.ship_ready?.T1 || j?.blocked?.T1) });
+    assert.deepEqual(opsOfT(J, 'T1', 'drive').slice(0, 2).map((o) => [o.result?.cause, o.result?.coded ?? false]), [['spawn_failed', false], ['spawn_failed', false]]);
+    assert.equal(count(dir, (e) => e.ticket === 'T1' && e.leg === 'rca'), 0);
+    assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  });
+});
+
+test('D11 (Fable round-2 MINOR-2): an RCA that exits 0 with a provider error (a usage-limit reply, no final message) is NOT run: re-launched, never rca_unreadable', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', usage_limit_once_rca: true } }]);
+  const J = await settleAll(dir);
+  const rcas = opsOfT(J, 'T1', 'rca');
+  assert.ok(rcas.length >= 2, JSON.stringify(rcas.map((o) => o.result)));
+  assert.equal(J.blocked.T1?.code, 'recovery_no_different_path', JSON.stringify(J.blocked));
 });
 
 test('D11: the two-failed-REVIEW-rounds rule is unchanged: two FAILs -> the review RCA (keyed by the review execution), never a third review', { skip: SKIP }, async (t) => {

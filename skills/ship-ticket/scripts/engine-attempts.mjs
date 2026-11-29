@@ -21,6 +21,15 @@ import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
+/**
+ * D11 (reviews: Opus MINOR-2, Fable MAJOR-3; RCA-D11-ROUND3): a node's PROVIDER or INFRASTRUCTURE failure reason, as this
+ * module writes it (a provider error exit, a spawn error, a launcher that failed to spawn, a worker that left no output file
+ * or died without an envelope, git unable to snapshot). It is a real condition to wait for and resume, never no-progress
+ * evidence: `mark` always accepts a retry after it (run-engine.mjs sameBasis), and the supervisor issues that mark itself,
+ * paced like a wait. Only the engine's own deterministic findings (a write outside the write set, a refused dispatch,
+ * unproven quiescence) can prove that an identical retry makes no progress.
+ */
+export const TRANSIENT_REASON = /^(?:provider error|spawn error|launcher spawn failed|worker left no output file|worker died without an envelope|ownership check unavailable)/;
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -334,11 +343,13 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
-  // D11 (a hot re-dispatch loop, also on main): the launcher's OWN worker that died without an envelope and wrote nothing
-  // takes the existing automatic infra retry (MAX_RETRIES), then fails with a transient reason (a `mark` is always accepted
-  // after it: run-engine.mjs TRANSIENT_REASON), so a drive never re-dispatches it forever without any wait. Recovery of an
-  // abandoned attempt (resume after a driver crash) keeps re-queuing it, once per recovery.
-  if (owned) {
+  // D11 (a hot re-dispatch loop, also on main): the launcher's OWN NODE worker that died without an envelope and wrote nothing
+  // takes the existing automatic infra retry (MAX_RETRIES), then fails with a transient reason (TRANSIENT_REASON: `mark`
+  // always accepts its retry, and the supervisor issues that mark itself, paced), so a drive never re-dispatches it forever
+  // without any wait. A REPAIR item keeps main's behaviour (re-queued: one attempt per drive, never a terminal
+  // repair_failed for a transient death; `mark` takes only nodes). Recovery of an abandoned attempt (resume after a driver
+  // crash) keeps re-queuing it, once per recovery.
+  if (owned && a.kind === 'node') {
     if ((item.retries ?? 0) < MAX_RETRIES) {
       item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
       item.reason = 'automatic retry after a worker died without an envelope';

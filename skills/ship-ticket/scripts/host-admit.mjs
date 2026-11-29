@@ -100,6 +100,9 @@ async function runClaimed(argv, deps, platform, usage) {
   const a = parseRunArgs(argv);
   if (!a) return usage();
   const log = deps.log ?? ((l) => process.stderr.write(JSON.stringify(l) + '\n'));
+  // D11 (RCA-D11-ROUND3): a PERMANENT refusal also prints its code on stdout (the command's own output channel), so a caller
+  // (the supervisor) reads it as a coded, deterministic refusal (diagnosed, then Blocked with evidence), never as a wait.
+  const coded = deps.coded ?? ((reason) => process.stdout.write(JSON.stringify({ code: reason }) + '\n'));
   // Engine commands: class, weight and run binding come from the command and the run, never from the caller.
   const spec = engineClaimSpec(a.command);
   if (spec && (a.cls !== null || a.weight !== null)) return usage({ note: 'an engine command derives its class and weight; drop --class/--weight' });
@@ -110,12 +113,12 @@ async function runClaimed(argv, deps, platform, usage) {
   const opId = a.opId ?? spec?.opId ?? boundedOpId(['op', basename(a.command[0]), randomUUID().slice(0, 8)]);
   if (platform === 'win32' || (cls === 'heavy' && platform !== 'darwin')) {
     const line = { admit: false, reason: 'platform_unsupported', class: cls, platform, note: 'not an allow: apply the manual rule' };
-    log(line); return { line, code: 2 };
+    log(line); coded(line.reason); return { line, code: 2 };
   }
   // A weight above the host maximum could never be admitted: a permanent refusal, not an endless hold.
   if (cls === 'heavy' && weight > HOST_POLICY.heavy_slots_healthy) {
     const line = { admit: false, reason: 'weight_exceeds_host_capacity', op_id: opId, weight, heavy_slots_max: HOST_POLICY.heavy_slots_healthy };
-    log(line); return { line, code: 2 };
+    log(line); coded(line.reason); return { line, code: 2 };
   }
   const env = deps.env ?? process.env;
   const dir = deps.dir ?? storeDir(env);
