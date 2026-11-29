@@ -361,7 +361,7 @@ test('[D5] a symlink, a directory/submodule and a deleted entry AT the exact req
 test('[D5] the artifact with an executable bit or a shebang is still flagged, not CLEAN', (t) => {
   const a = parityRun(t, ['ui']);
   a.r.write(PARITY);
-  chmodSync(join(a.r.dir, PARITY), 0o755);
+  a.r.git(['update-index', '--add', '--chmod=+x', PARITY]); // the git index carries the bit on every platform (core.filemode may be false)
   const x = a.check();
   assert.equal(x.status, 1, x.stderr);
   assert.ok(byPath(x.json)[PARITY].flags.includes('executable_mode'));
