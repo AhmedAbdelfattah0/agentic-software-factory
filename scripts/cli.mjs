@@ -1680,6 +1680,10 @@ const RETIRED_VOCABULARY = [
   // reviewer, review, Fable exception, probe, evidence size) and negations ("there is no token ceiling") stay allowed.
   // Round 2: a negation right before the phrase ("no", "not", "never", "without") is allowed text, never a rule.
   [/(?<!\b(?:no|not|never|without) `?)(?:\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|\bconfig\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceilings? (?:(?:is|was) (?:spent|reached)|(?:must |will |shall )?stops?)\b|\bconfig\.budget`? headroom)/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
+  // D11 (owner decision 2026-11-28): counters are passive telemetry; only proven no progress, real conditions and the
+  // two-review-round rule stop work. The kept engine counters (`rounds.prove_repair_batches`, `round_limit`) stay allowed.
+  [/\bbackstop ceiling\b|\b6 corrective rounds\b|\b6-round backstop\b|\bsecond-reviewer cap\b|\bcapped at 1\b|\bretry cap is unchanged\b|\bat most three dependency-driven waves\b/gi,
+    'D11: no aggregate round, retry, recon-wave or second-reviewer-run ceiling; counts are telemetry', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
 ];
 
 function cmdHelp() {

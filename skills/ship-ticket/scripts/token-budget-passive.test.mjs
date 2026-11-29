@@ -328,8 +328,9 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
     join(REPO, 'docs', 'lifecycle.md'), join(REPO, 'AGENTS.md'), join(REPO, 'README.md'), join(REPO, 'docs', 'sprint-and-extended-run.md'),
     join(SKILL, 'references', 'harness-internals.md'), join(SKILL, 'references', 'observability.md')];
   for (const f of others) assert.doesNotMatch(readFileSync(f, 'utf8'), OLD, f);
-  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /when the second-reviewer cap is spent/);
-  assert.match(readFileSync(join(SKILL, 'references', 'prove.md'), 'utf8'), /at the 6-round backstop; token usage never stops it/);
+  // D11 (owner 2026-11-28): the round and second-reviewer caps are telemetry too; the no-progress RCA and the review rule stay.
+  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /Owner approval is required when the root-cause analysis finds no different, evidence-backed path/);
+  assert.match(readFileSync(join(SKILL, 'references', 'prove.md'), 'utf8'), /The total number of rounds is telemetry; token usage never stops it/);
   assert.match(readFileSync(join(SKILL, 'references', 'sprint.md'), 'utf8'), /So do a security, approval or ownership class,/);
   // Routing and concurrency: no rule lets token cost decide width, routing or redundancy.
   assert.match(docs.skill, /\*\*Models and concurrency\.\*\* Token usage never gates anything: concurrency is\s+governed by host resource admission, ownership and dependencies, never by token cost/);

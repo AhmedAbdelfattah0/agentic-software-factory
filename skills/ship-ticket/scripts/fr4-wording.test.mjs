@@ -32,10 +32,12 @@ test('a qualifying Major or Blocker after cycle 2 stops automatic repair and ope
   assert.ok(section.includes('Root-Cause / Architecture Assessment'));
 });
 
-test('no third repair cycle in one review execution; the Factory resumes on progress and the owner decides when none is made', () => {
+test('no third repair cycle in one review execution; the Factory resumes on a different path and the owner decides when the RCA finds none', () => {
   assert.ok(section.includes('There is no third repair cycle inside one review execution'));
   assert.ok(section.includes('the Factory resumes on its own'));
-  assert.ok(section.includes('Owner approval is required when two consecutive rounds show no progress'));
+  assert.ok(section.includes('Two failed review rounds always require this root-cause analysis (the two-review-round rule)'));
+  assert.ok(section.includes('Owner approval is required when the root-cause analysis finds no different, evidence-backed path'));
+  assert.ok(!section.includes('backstop ceiling'), 'D11: no aggregate round ceiling');
   assert.ok(section.includes('a revised plan returns to the owner'));
 });
 

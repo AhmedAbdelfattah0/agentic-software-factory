@@ -93,7 +93,8 @@ test('drift, CI, budget and second-reviewer details', () => {
   has(sprint, 'routine rebasing and base synchronization are Factory-owned: rebase, re-run the affected gates and continue.');
   has(sprint, 'Only a material scope, security or contract conflict, or an overlap with work outside the batch (see brief.md), parks the ticket. Run the base-drift check after each merge.');
   has(sprint, 'the local gates exit 0; every CI gate is green, or a qualified equivalent counts only after its qualification tests have passed');
-  has(sprint, 'Check the remaining budget in both cap units (tickets, second-reviewer runs) before starting more work; a cap decides only whether more work starts, never whether the second reviewer is available.');
+  has(sprint, 'Before starting more work, check that it is inside the approved ticket set and, for a Fable exception run, inside the owner\'s authorization; Codex second-reviewer runs are counted as telemetry only and never decide whether work starts or whether the second reviewer is available.');
+  assert.doesNotMatch(sprint, /remaining budget in both cap units/, 'D11: second-reviewer runs are telemetry, never a cap unit');
   has(sprint, 'recorded as pass, fail or not run (not run before the preflight), the route (Codex or the Fable exception) and an integer expected-run count.');
   has(sprint, 'Permissions are the commands the phases run (git, gh, the package runner, tests and DB scripts, tracker comment or transition writes if used), recorded as yes or no plus that list.');
   has(sprint, 'every GUESS (numbered Qg1, Qg2 and so on, so each answer is recorded in the header)');
@@ -116,7 +117,7 @@ test('final micro-commit rules', () => {
   has(sprint, 'It may apply to an ELEVATED pair only when that semantic independence is verified in the plans.');
   has(sprint, 'After the owner answers, re-run the wave split rules: an answer can change a ticket\'s tier or dependencies (an ELEVATED upgrade may force a re-split).');
   has(sprint, 'A ticket that might add a migration reserves an identifier too, released if unused. If the ticket it must follow is parked, it may run alone; the later ticket rebases on whatever merges first and the reserved identifiers are re-assigned.');
-  has(sprint, 'one independent second opinion per ticket plus one targeted confirmation per ticket that needs a repair; repairs beyond that, and every Factory `RETRY` (each spends one second-reviewer run), are counted when they happen.');
+  has(sprint, 'one independent second opinion per ticket plus one targeted confirmation per ticket that needs a repair; repairs beyond that, and every Factory `RETRY` (each uses one second-reviewer run), are counted when they happen.');
   const row = read('../references/sprint.md').split('\n').find((l) => l.includes('| parked '));
   assert.ok(row && /proposed/.test(row), 'the parked example row shows a proposed wave label');
 });
@@ -130,7 +131,8 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
   has(sprint, '`excluded` means not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`.');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
   has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), merge mode and scope, ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
-  has(sprint, 'Two units, counted separately: tickets and second-reviewer runs (the Fable exception budget is counted in runs). Wall-clock duration is not a cap unit (owner decision D10)');
+  has(sprint, 'The approved ticket set is the run\'s scope, and the owner-authorized Fable exception is counted in runs (an authorization boundary: a Fable run beyond it needs the owner). Codex second-reviewer runs are not a cap unit (owner decision D11): they are counted as telemetry and never stop, park or hold back work. Wall-clock duration is not a cap unit (owner decision D10)');
+  assert.doesNotMatch(sprint, /Two units, counted separately|or the backstop ceiling/, 'D11: no second-reviewer run cap, no round backstop');
   assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
     has(sprint, 'A `merged` or `ship_ready` entry records the PR number, the merge commit and the date it was verified.');
 });
@@ -167,7 +169,7 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
   has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`). A dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
-  has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
+  has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the approved scope.');
 });
 
 test('extended-run preflight and cold resume', () => {

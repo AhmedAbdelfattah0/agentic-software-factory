@@ -350,7 +350,8 @@ check, early check, evidence), review leg, repair, carrier dispatch, T0 check or
 failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
 kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
-warns, asks for approval or interrupts on an overrun. `reconcile --deadlines` only records the duration and settles an
+warns, asks for approval or interrupts on an overrun. Counters are telemetry too (owner decision D11): only proven no
+progress, real conditions and the two-review-round rule stop work. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); its measurement is UNQUALIFIED (G0 not passed), so the CLI
 measures nothing. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
@@ -454,7 +455,7 @@ inside `git update-ref`, `retained_ref_locked` names the stale `<ref>.lock`: onc
 `succeed` again; the ref is written with `core.fsync=reference`. A spec importing a candidate-changed helper outside the RED node's writes
 is refused (`red_helper_dependency`). Completed node outputs, attempts, the review chain, rounds and stage obligations are
 kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
-unit re-review that spend no `unitRecheckCeiling` slot and count no invalidation storm.
+unit re-review that are noted apart from the run-wide unit record (`unitRecheckCeiling` is passive telemetry).
 
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
@@ -873,16 +874,19 @@ unwritable log only degrades telemetry. A repair goes through the RED barrier (i
 inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
-(instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress or a backstop of 6 corrective rounds per ticket stop it. Token usage
+(instructions, not engine checks): progress is judged per defect (the same failing test identity, or the same
+finding id carried forward), and after two consecutive rounds without progress the Factory writes a root-cause
+analysis and continues only on a different, evidence-backed approach (the owner when there is none). The total
+number of corrective rounds is telemetry and never stops work. Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
 `prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
 keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
 Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
 which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the
-owner's name) when the cause is a review FAIL that stays inside the approved scope. Each new original review
-spends one second-reviewer run of the cap. A counter moves only when the dispatch is actually
+owner's name) when the cause is a review FAIL that stays inside the approved scope; it reports every carried
+`fix_findings` id in `primary.checked_findings` (`incomplete_contract` otherwise). Each new original review's
+second-reviewer run is recorded as telemetry, never a cap. A counter moves only when the dispatch is actually
 launched, never on a refused one; an automatic infra retry of a review repair re-dispatches
 within the round it already holds. Counters are never reset.
 
@@ -901,20 +905,23 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
 | `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `parent_ceiling`, `unit_check_failed`, `unit_invalidation_storm` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)). The count-based `parent_ceiling` and `unit_invalidation_storm` are no longer raised (D11: unit re-checks and invalidations are telemetry); one persisted by an older engine is spent, and `resume` or `mark` clears it (`cleared_judgments`) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h; `retries_exhausted` applies only to nothing-ran and launch-failure retries. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A held run lock (`lock_held`, `lock_timeout`) is a wait too, re-tried every tick with no limit. Any other nothing-ran cause that repeats identically (the same cause twice in a row at the same engine seq) is proven no progress: the ticket parks `no_progress` (recomputed every tick, never a count-based Block) until the engine state moves. `retries_exhausted` applies only to a publication or merge op's CONSECUTIVE genuine launch failures (nothing ran: the child never spawned, died before acting or left no result); a wait there is never counted. A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
-**`mark`** accepts only `failed->pending` (counts as a retry, capped at 1) and
+**`mark`** accepts only `failed->pending` (counts as a retry; the count is telemetry, never a cap) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
 evidence, change ownership, enable API billing or reset a counter; any other
 transition or extra key is `mark_refused`. `failed->pending` clears the node's judgments
 and every **spent** judgment: a `quiescence_unknown` whose every attempt has since been retired
 (its group proven gone), such as a RED or proof runner's. `resume` clears
 spent judgments the same way and records them on its RESUME event, so a spent runner judgment on
-a run with no failed node is not a dead end. The retry cap is unchanged.
+a run with no failed node is not a dead end. A persisted count-based `parent_ceiling` or `unit_invalidation_storm`
+from an older engine is spent as well. `failed->pending` is refused `no_progress` only when the node failed again with
+the same reason, on the same candidate and the same prompt bytes as at its previous retry (each MARK event records its
+`retry_basis`): diagnose, then change the approach (a new prompt, plan or decomposition); any change is retried.
 
 **Judgment points** (`status.judgments[].code`) stop the engine and go back to
 the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
@@ -942,10 +949,12 @@ and an unreadable usage file as `usage_unknown`, never an error. A token judgmen
 retained drive output or an archive) is neutralised once, where the list enters: the engine's state load (so `status`,
 `drive`, the gates, wave state and `next` never see it), a retained drive output (`next --last`, and the supervisor, which
 takes a new generation of a drive that ended only in one) and an archive's derived judgment list (adoption; the archive's
-bytes are never rewritten). Exact code match only; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
-no-progress detection, deadlines and timeouts, host admission, quality gates and reviews, security and
-authorization boundaries, and real provider quota or availability errors (429, quota exhausted), which are
-provider facts, not token budgets.
+bytes are never rewritten). Exact code match only; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: proven no progress,
+the two-review-round rule (one repair and one confirmation per review execution, then the mandatory root-cause
+analysis), technical protocol timeouts that detect a communication or infrastructure failure, host admission,
+quality gates and reviews, security and authorization boundaries, and real provider quota or availability errors
+(429, quota exhausted), which are provider facts, not token budgets. Counters are telemetry (owner decision D11):
+only proven no progress, real conditions and the two-review-round rule stop work.
 
 ## Gate verifier
 

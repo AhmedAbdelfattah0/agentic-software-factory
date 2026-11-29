@@ -37,7 +37,7 @@ flowchart TB
 - **Queue file.** A markdown file under the repository Git common directory, never committed. It is a
   progress and resume record, never an execution authority: plan approvals, digests and engine state
   stay authoritative.
-- **Cap.** Counted separately in tickets and second-reviewer runs. The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
+- **Cap.** The approved ticket set is the scope, and the owner-authorized Fable exception is counted in runs (an authorization boundary). Codex second-reviewer runs are counted as telemetry only and never stop or park work (D11). The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
 - **Merge is always opt-in.** The merge strategy is selected once at the start of every run, in the
   unified plan: Owner Merge (the default) or Automatic Merge with an explicit scope that says yes or no
   for each sensitive class (migrations, payments, RLS, deployment prerequisites). A sensitive class the

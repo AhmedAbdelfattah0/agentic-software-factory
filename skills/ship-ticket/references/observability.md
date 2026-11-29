@@ -578,7 +578,7 @@ Useful end metrics are:
 - `primary_review`: `finding_count=<n>`;
 - `optional_review` (the mandatory second opinion; the activity name is historical): `counterpart_agent=codex|fable|other|unavailable`, outcome `pass`, `findings`, or `degraded` and metric
   `reason=timeout|unavailable|no_concurrency|tool_error`;
-- PROVE phase: `repair_batches=0|1|2`;
+- PROVE phase: `repair_batches=<n>` (the corrective rounds; telemetry, never a limit);
 - CI wait: `poll_count=<n>`.
 
 Example:

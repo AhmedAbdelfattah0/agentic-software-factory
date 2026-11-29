@@ -263,7 +263,7 @@ contract body: <the `contract body: sha256:<hex>` line printed by `check-pr-scop
 **Decomposition:** <ONE unit (no unit fields) / SPLIT into N units: names> ·
 rationale: <independent boundaries · shared contracts · acceptance criteria per
 unit · file ownership · expected size and risk · overhead vs value>. <If split:
-`config.acceptanceIds`, `config.unitRecheckCeiling` and its reasoning, and whether
+`config.acceptanceIds`, `config.unitRecheckCeiling` if set (a passive estimate, never a limit), and whether
 `config.unitReview` is on.>
 
 **Token estimate (optional):** `config.budget`: `{ "ticket_tokens": <positive integer> }` (optionally `phase_tokens`), or leave `config.budget` out. A value the engine cannot read is recorded as no estimate. Token usage never gates anything: the estimate is passive telemetry recorded beside the actual usage and the difference for retrospective analysis, never a ceiling, and usage over it by any amount needs no re-plan, approval or new START ([execution-harness.md](execution-harness.md) "Token telemetry").
@@ -495,7 +495,7 @@ counts are reported as signals, never as triggers. Weigh, and write down:
 - **Expected size and risk.** Rough size, risk labels, and where review effort
   would concentrate.
 - **Overhead vs value.** Each unit adds checks, a unit review (two reviewers when
-  risky) and ceiling spend; split only where that buys smaller, independent
+  risky) and re-check work; split only where that buys smaller, independent
   reviews.
 
 Then decide:
@@ -509,7 +509,7 @@ Then decide:
   `config.acceptanceIds`, `config.unitRecheckCeiling`, `config.unitReview`);
   they are fixed at approval and never re-decomposed at run time.
 
-When the plan chooses to split, read [units.md](units.md) before writing the DAG: it holds the `config.acceptanceIds` declaration, the `config.unitRecheckCeiling` sizing and the known over-review cost.
+When the plan chooses to split, read [units.md](units.md) before writing the DAG: it holds the `config.acceptanceIds` declaration, the passive `config.unitRecheckCeiling` record and the known over-review cost.
 
 ### Full-stack: the frontend does not wait for the backend
 

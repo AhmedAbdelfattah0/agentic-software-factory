@@ -300,7 +300,7 @@ Outcomes, independent of the carrier:
   attestation, each response object, the dispositions line and each retained
   `result.json`) passes one structural bounds gate before any processing: at most
   64 levels deep, 100,000 nodes, 1,024 array elements and 1,000,000 characters per
-  string, finite numbers only; at most 64 attempted rounds; a relay exit code is a
+  string, finite numbers only; the number of attempted rounds is not capped (D11); a relay exit code is a
   non-negative integer. A round references at most the four evidence files `brief`, `result`, `events` and `message`; each is at most 16 MiB and a debate bundle at most 64 MiB in total, checked from the file sizes before any read
   (another `files` name is refused, never read; each distinct file is read and hashed
   once; an unreadable or oversized file is a typed refusal, never a crash). The

@@ -104,9 +104,12 @@ coverage before targeted confirmation.
 
 PROVE correction collects every failure from the full proof chain first, fixes them in
 one consolidated batch, rederives affected inventories and reruns affected commands,
-and continues while each round makes progress (strictly fewer failures, or a failure
-set not seen before). It returns to the owner after two consecutive rounds without
-progress, or at the 6-round backstop; token usage never stops it
+and continues while each round makes progress, judged per failing test identity (the
+runner's test or spec name and file in the parsed results): a test that failed in the
+previous round and still fails is not resolved, whatever new failures appear beside it.
+After two consecutive rounds without progress the Factory writes a root-cause analysis
+and continues only on a different, evidence-backed approach; it returns to the owner
+when the analysis finds none. The total number of rounds is telemetry; token usage never stops it
 (`SKILL.md` "Bounded repair"). PROVE prepares
 screen classifications and pinned inputs; the complete screen comparison belongs
 to REVIEW's independent primary workflow.
