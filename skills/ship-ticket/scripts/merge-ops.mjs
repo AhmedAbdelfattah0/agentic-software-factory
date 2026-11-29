@@ -976,7 +976,9 @@ async function settleMergeOp(J, ctx, o) {
     // (consecutive count); a hold is a WAIT: the same op is re-armed, one record per wait (D11), never counted
     const held = res?.schema === RESULT_SCHEMA && res.acted === false && res.outcome === 'held' ? res : null;
     const fail = !res || res.schema !== RESULT_SCHEMA ? 'no_result' : held && held.failures.find((f) => LAUNCH_FAILURES.has(f?.code))?.code;
-    if (fail) return publishLaunchFailed(J, o, fail, held ? (held.failures[0]?.detail ?? null) : null, { at: ctx.deps.now() });
+    // RCA-D11-ROUND6: an input the merge child refuses (merge_input_invalid) never improves by itself: a deterministic
+    // refusal, Blocked with it as evidence; a child that left no result is a transient launch failure (paced retry)
+    if (fail) return publishLaunchFailed(J, o, fail, held ? (held.failures[0]?.detail ?? null) : null, { at: ctx.deps.now(), deterministic: fail === 'merge_input_invalid' });
     if (held) {
       const t = ctx.ticket(o.ticket);
       const prev = o.wait ?? null, now = new Date().toISOString();
@@ -1005,11 +1007,13 @@ async function probeStep(J, ctx, o) {
   const last = ran.at(-1)?.result;
   if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile' } });
   if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
+  if (J.doc.blocked[o.ticket]) return o; // RCA-D11-ROUND6: nothing is launched for a Blocked ticket (its evidence stands)
   if (!t) { // the ticket left the wave: no probe can be launched for it (concrete evidence), the merge is never replayed
     if (!J.doc.blocked[o.ticket]) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome is indeterminate and its ticket is no longer in the wave; never retried`, { op_id: o.op_id, probes: ran.length });
     return o;
   }
-  if (pacedOut(o.last_probe_at, ran.length, ctx.deps.now())) return o; // read-only probes continue, paced (owner D11, Track A)
+  // read-only probes continue, paced by EVERY probe launch (one that never ran included: RCA-D11-ROUND6) (owner D11, Track A)
+  if (pacedOut(o.last_probe_at, probes.length, ctx.deps.now())) return o;
   await J.update(o.op_id, { last_probe_at: ctx.deps.now() });
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time

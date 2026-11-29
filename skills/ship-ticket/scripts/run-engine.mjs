@@ -728,6 +728,19 @@ export async function drive(ctx) {
  * clearSpent) and records them as `cleared_judgments` [{ code, node }] on the MARK event (the
  * reason is the recorded authorization). `resume` clears spent judgments the same way.
  */
+/**
+ * D11 (RCA-D11-ROUND5/6): the ONE ownership gate of every retry `mark` allows (a node or a final-review repair): an attempt
+ * whose ownership check was unavailable is checked NOW against its own pre-attempt snapshot. Still unavailable -> the wait
+ * code `ownership_unavailable`; a write outside the write set -> `ownership_violation` (the owner decides). Never a fresh
+ * baseline that would absorb the original attempt's writes.
+ */
+function ownershipRetryGate(E, id, reason) {
+  if (!/ownership check unavailable/.test(reason ?? '')) return;
+  const own = recheckOwnership(E, id);
+  if (own.unavailable) throw coded('ownership_unavailable', `${id}: its attempt's ownership still cannot be checked (git cannot snapshot the work tree); retry once it can`);
+  if (own.outside) throw coded('ownership_violation', `${id}: its attempt wrote outside its write set: ${own.outside.join(', ')} (the owner decides)`);
+}
+
 export async function mark(ctx) {
   const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !['node', 'transition', 'reason'].includes(k));
   if (extra.length || !Object.hasOwn(MARKS, ctx.transition ?? '') || typeof ctx.reason !== 'string' || !ctx.reason.trim())
@@ -743,6 +756,7 @@ export async function mark(ctx) {
     if (rep) {
       if (ctx.transition !== 'failed->pending' || rep.state !== 'failed' || !TRANSIENT_REASON.test(rep.reason ?? '') || !rep.round_held)
         throw coded('mark_refused', `repair ${ctx.node}: only a review repair that failed for a provider or infrastructure reason within its round may be re-queued`);
+      ownershipRetryGate(E, ctx.node, rep.reason); // RCA-D11-ROUND6: the SAME re-check as a node (one function, both paths)
       rep.state = 'pending';
       const cleared = S.judgments.filter(j => j.node === ctx.node).map(j => ({ code: j.code, node: j.node }));
       S.judgments = S.judgments.filter(j => j.node !== ctx.node);
@@ -760,11 +774,7 @@ export async function mark(ctx) {
     if (ctx.transition === 'failed->pending') {
       // D11 (RCA-D11-ROUND5): an attempt whose ownership check was unavailable is checked NOW against its own pre-attempt
       // snapshot before any retry: never a fresh baseline that would hide its writes outside the write set
-      if (/ownership check unavailable/.test(n.reason ?? '')) {
-        const own = recheckOwnership(E, ctx.node);
-        if (own.unavailable) throw coded('ownership_unavailable', `node ${ctx.node}: its attempt's ownership still cannot be checked (git cannot snapshot the work tree); retry once it can`);
-        if (own.outside) throw coded('ownership_violation', `node ${ctx.node}: its attempt wrote outside its write set: ${own.outside.join(', ')} (the owner decides)`);
-      }
+      ownershipRetryGate(E, ctx.node, n.reason);
       basis = retryBasis(E, n);
       const prev = S.events.findLast(e => e.type === 'MARK' && e.node === ctx.node && e.retry_basis);
       if (prev && sameBasis(prev.retry_basis, basis)) throw coded('no_progress', `node ${ctx.node} failed again with the same reason `

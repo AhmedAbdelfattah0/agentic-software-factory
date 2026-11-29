@@ -13,7 +13,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
 import { decideOutcome } from './merge-ops.mjs';
-import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
+import { withJournal, journalPaths, opId, assertNoAuthority, readJournal } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
@@ -76,7 +76,7 @@ const kindOf = (e) => (e.kind === 'agent' ? `agent:${e.leg}:${e.review_kind}` : 
 
 // ------------------------------------------------------------------------------------------------- journal
 
-test('journal: fixed op ids, intent before effect, ambiguous never replayed, bounded probes, one lock', async (t) => {
+test('journal: fixed op ids, intent before effect, ambiguous never replayed, probes counted (no budget), one lock', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'supj-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const P = journalPaths(dir, 'W-1');
@@ -90,8 +90,8 @@ test('journal: fixed op ids, intent before effect, ambiguous never replayed, bou
     assert.equal(again.extra, undefined, 'an existing op is returned untouched, never re-created');
     await J.move(a.op_id, 'ambiguous');
     for (const to of ['intent', 'acted']) await assert.rejects(J.move(a.op_id, to), /op_move_refused/, `ambiguous -> ${to}`);
-    for (let i = 1; i < MAX_PROBES; i++) assert.equal(await J.probe(a.op_id, 'x'), false);
-    assert.equal(await J.probe(a.op_id, 'x'), true, 'the probe budget is bounded');
+    for (let i = 1; i <= 5; i++) assert.equal((await J.probe(a.op_id, 'x', 1000 + i)).probes, i, 'a probe is counted (telemetry and pacing), never a budget');
+    assert.equal(J.op(a.op_id).last_probe_at, 1005);
     await J.move(a.op_id, 'recorded', { result: { outcome: 'ran' } });
     await assert.rejects(J.move(a.op_id, 'ambiguous'), /op_move_refused/, 'recorded is terminal');
     await assert.rejects(withJournal(P, 'W-1', async () => {}), /journal_busy/, 'one lock: a second holder is refused, never waited for');
@@ -529,7 +529,7 @@ async function clockTicks(dir, n, { stop = () => false, step = 31 * 60 * 1000, o
 const opsOfT = (J, key, op) => Object.values(J.ops).filter((o) => o.ticket === key && o.op === op).sort((x, y) => x.gen.localeCompare(y.gen, 'en', { numeric: true }));
 const DIFFERENT = { hypothesis: 'the run input is stale', evidence: ['the same refusal at one seq, ops s1 and s1.r1'], differs: 'rebind the run through a new generation instead of re-running the same command', path: 'succession' };
 /** The real engine's refusal of `run-engine succeed` in these states (engine-succession.mjs), thrown by the default seam's shape. */
-const succeedRefusing = (code) => ({ succeed: async () => { throw Object.assign(new Error(`${code}: refused by the engine`), { code }); } });
+const succeedRefusing = (code) => ({ succeed: async () => { throw Object.assign(new Error(`${code}: refused by the engine`), { code, refusal: true }); } }); // the engine's coded refusal (succeedViaEngine marks it)
 /** A succession that moves the engine seq but fixes nothing (only for the record-comparison test: no claim of a different approach). */
 const succeedMovingOnly = (dir) => ({ succeed: async (tk) => { const S = readState(dir, tk.key); S.seq += 1; S.events.push({ seq: S.seq, type: 'GENERATION' }); writeState(dir, tk.key, S); return { generation: S.seq }; } });
 
@@ -803,8 +803,6 @@ const REGISTRY = {
   'block:second_opinion_not_distinct': ['coded', 'reviewer independence (configuration)'],
   'block:second_opinion_route_missing': ['coded', 'no approved second-opinion route (configuration)'],
   'block:second_opinion_unavailable': ['owner', 'every approved route tried once (PR-5b); a paced re-launch of the legs is an owner item'],
-  'block:settle_failed': ['protocol', 'an internal settle error, with its message'],
-  'block:supervisor_error': ['protocol', 'an internal error, with its message'],
   'block:succession_failed': ['coded', 'the engine refused the succession, with its code and the failure'],
   'judgment:approval_mismatch': ['coded', 'the approved plan moved (owner)'], 'judgment:dag_mismatch': ['coded', 'the DAG moved (owner)'],
   'judgment:run_mismatch': ['coded', 'another run (owner)'], 'judgment:billing_unverified': ['coded', 'an unproven billing route'],
@@ -887,6 +885,13 @@ test('D11 terminal-exit inventory (RCA-D11-ROUND4): every terminal exit in the c
   for (const [name, src] of [['merge-ops', mo], ['publish-ops', po]]) assert.match(src, /import \{[^}]*\bprobeRan\b[^}]*\} from '\.\/supervisor-journal\.mjs'/, name);
   assert.doesNotMatch(mo, /probes\.length >= MAX_PROBES/, 'merge-ops counts only probes that ran');
   assert.match(mo, /const ran = probes\.filter\(probeRan\)/);
+  // RCA-D11-ROUND6: a caught exception never Blocks (both boundaries), and every mark retry passes the ONE ownership gate
+  const sup = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8'), re = readFileSync(join(HERE, 'run-engine.mjs'), 'utf8');
+  assert.doesNotMatch(sup, /catch \(e\) \{[^\n]*J\.block\(/, 'no one-line catch produces a journal Block');
+  assert.match(sup, /catch \(e\) \{ out\.settled\.push\(\{ op_id: o\.op_id, state: o\.state, \.\.\.\(await boundaryFailure\(J, o\.ticket, e/, 'the settle boundary classifies by cause');
+  assert.match(sup, /catch \(e\) \{ out\.tickets\[key\] = await boundaryFailure\(J, key, e\); \}/, 'the tick boundary classifies by cause');
+  assert.match(sup, /if \(errnoOf\(e\) && !deterministicErrno\(e\)\) return \{ transient:/, 'a route error is transient only for a transient errno');
+  assert.equal((re.match(/ownershipRetryGate\(E, ctx\.node, (?:rep|n)\.reason\)/g) ?? []).length, 2, 'the node and the repair retry both pass the one ownership gate');
   assert.match(po, /!probeRan\(p\)/);
   assert.doesNotMatch(mo, /\bPENDING_LIMIT\b/);
   assert.match(mo, /failures\.length \? 'held' : null/);
@@ -924,6 +929,52 @@ test('D11 (Fable round-2 MINOR-2): an RCA that exits 0 with a provider error (a 
   const rcas = opsOfT(J, 'T1', 'rca');
   assert.ok(rcas.length >= 2, JSON.stringify(rcas.map((o) => o.result)));
   assert.equal(J.blocked.T1?.code, 'recovery_no_different_path', JSON.stringify(J.blocked));
+});
+
+test('RCA-D11-ROUND6: a TRANSIENT failure of the read-only `succeed --plan` (EAGAIN: nothing started) is a wait, never succession_failed; a coded engine refusal Blocks with evidence', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', rca: DIFFERENT } }]);
+  let calls = 0;
+  const run = (exe, args) => { calls += 1;
+    if (calls === 1) return { pid: 0, status: null, stdout: '', stderr: '', error: Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' }) };
+    return args.includes('--plan') ? { pid: 7, status: 0, stdout: JSON.stringify({ ok: true, transition: { kind: 'base' } }) } : { pid: 8, status: 0, stdout: JSON.stringify({ ok: true, generation: { g: 1, kind: 'base' } }) }; };
+  const J = await settleAll(dir, { succeed: (tk, rca) => SUP.succeedViaEngine(tk, rca, { run }) });
+  const succeeds = opsOfT(J, 'T1', 'succeed');
+  assert.deepEqual(succeeds.map((o) => o.result?.outcome), ['nothing_ran', 'succeeded'], JSON.stringify(succeeds.map((o) => o.result)));
+  // the read-only --plan killed (SIGTERM) or exiting uncoded is transient too, and it carries no elapsed-time kill
+  let seen = null;
+  const killed = (exe, args, o) => { seen = o; return { pid: 7, status: null, signal: 'SIGTERM', stdout: '' }; };
+  await assert.rejects(SUP.succeedViaEngine({ worktree: '/w', key: 'T1', run_id: 'r' }, DIFFERENT, { run: killed }), (e) => e.transient === true && !e.refusal && !e.ambiguous);
+  assert.equal(seen.timeout, undefined, 'no elapsed-time kill on the read-only --plan call');
+  assert.equal(J.blocked.T1, undefined, 'a spawn failure of a read-only call is never a Block');
+  const dir2 = world(t, [{ key: 'T1', behaviour: { drive: 'bad_input', rca: DIFFERENT } }]);
+  const refuse = () => ({ pid: 9, status: 2, stdout: JSON.stringify({ ok: false, code: 'succession_pre_review', reasons: ['no review yet'] }) });
+  const J2 = await settleAll(dir2, { succeed: (tk, rca) => SUP.succeedViaEngine(tk, rca, { run: refuse }) });
+  assert.equal(J2.blocked.T1?.code, 'succession_pre_review', 'the engine\'s coded refusal is the evidence');
+});
+
+test('RCA-D11-ROUND6: an exception at the tick boundary (a state read EIO) is TRANSIENT: no Block, the next tick re-reads and the ticket progresses; a Blocked ticket launches nothing (its unreleased intent stays)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  let failed = 0;
+  const base = worldDeps(dir);
+  const over = { next: async (tk, last) => { if (failed++ === 0) throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' }); return base.next(tk, last); } };
+  const r1 = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(r1.out.tickets.T1?.transient, 'EIO', JSON.stringify(r1.out.tickets.T1));
+  assert.deepEqual(journal(dir).blocked, {}, 'a caught exception never Blocks');
+  const J = await settleAll(dir, over);
+  assert.ok(J.ship_ready.T1, 'the next healthy tick re-read the ticket and it progressed');
+  // the dispatch choke point: an unreleased intent of a journal-Blocked ticket is never launched
+  const dir2 = world(t, [{ key: 'T1' }]);
+  await tick(opts(dir2), worldDeps(dir2, { startLauncher: () => ({ pid: undefined, on() {}, stdin: null }) })); // the drive intent is recorded, its launch fails
+  const P = journalPaths(join(dir2, 'journal'), WAVE_ID);
+  await withJournal(P, WAVE_ID, async (Jw) => {
+    const d = Object.values(Jw.doc.ops).find((o) => o.op === 'drive');
+    Object.assign(d, { state: 'intent', pid: undefined, result: undefined }); // an unreleased intent
+    await Jw.block('T1', 'recovery_no_different_path', 'blocked with evidence', { evidence: 'test' });
+  });
+  const before = effects(dir2).filter((e) => e.kind === 'drive').length;
+  await tick(opts(dir2), worldDeps(dir2));
+  await waitLive(dir2);
+  assert.equal(effects(dir2).filter((e) => e.kind === 'drive').length, before, 'nothing launched for the Blocked ticket');
 });
 
 test('D11: the two-failed-REVIEW-rounds rule is unchanged: two FAILs -> the review RCA (keyed by the review execution), never a third review', { skip: SKIP }, async (t) => {

@@ -84,7 +84,7 @@ import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrde
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
-import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
+import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary, errnoOf, deterministicErrno } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
@@ -194,21 +194,27 @@ export const SUCCEED_BOUND_MS = 120 * 1000;
  */
 export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
   const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
-  const call = (extra) => {
-    const r = run(process.execPath, [...argv, ...extra], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  // RCA-D11-ROUND6: a failure is TRANSIENT by default (`transient: true`: nothing took effect, retried); only the engine's own
+  // coded refusal is evidence (`refusal`), and only a timeout/kill DURING the effectful record call may have taken effect
+  // (`ambiguous`: never replayed). The --plan call is read-only: any failure of it is transient.
+  const call = (extra, effectful) => {
+    // the read-only --plan call has NO elapsed-time kill (owner D10/D11); the effectful record call keeps its protocol bound
+    const r = run(process.execPath, [...argv, ...extra], { encoding: 'utf8', ...(effectful ? { timeout, killSignal: 'SIGKILL' } : {}), maxBuffer: 16 * 1024 * 1024 });
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
     if (r.status === 0 && out?.ok === true) return out;
-    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}`));
+    const started = r.pid !== undefined && r.pid !== 0 && !(r.error && r.error.code !== 'ETIMEDOUT');
+    const kind = typeof out?.code === 'string' ? 'refusal' : effectful && started && (r.error?.code === 'ETIMEDOUT' || r.signal) ? 'ambiguous' : 'transient';
+    throw Object.assign(coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}${r.error ? ` (${r.error.code ?? r.error.message})` : ''}`)), { [kind]: true });
   };
-  const plan = call(['--plan', 'true']).transition;
+  const plan = call(['--plan', 'true'], false).transition;
   const record = { kind: plan.kind, reason: `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`, ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
     rca: { differs: rca.differs, evidence: rca.evidence } };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
     writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
-    const out = call(['--input', file]);
+    const out = call(['--input', file], true);
     return { generation: out.generation.g, kind: out.generation.kind };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -370,6 +376,8 @@ function heldWait(ctx, g) {
  */
 async function act(J, ctx, o) {
   const { deps } = ctx;
+  // RCA-D11-ROUND6: the ONE dispatch choke point launches nothing for a journal-Blocked ticket (no execution after a Block)
+  if (J.doc.blocked[o.ticket]) return o;
   // a publication/merge op re-armed after a genuine launch failure is re-attempted, paced (owner D11, Track A: never a count stop)
   if (sameOpRetry(o) && o.failures && pacedOut(o.last_failure_at, o.failures - 1, deps.now())) return o; // the first re-attempt at once
   const f = o.files;
@@ -641,7 +649,12 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   for (const [name, route, requested] of checks) {
     let plan;
     try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
-    catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
+    catch (e) {
+      // RCA-D11-ROUND6 (classified by CAUSE): a route refusal (configuration, subscription, provenance) is evidence: it
+      // Blocks; a TRANSIENT OS error carried by the failure (EAGAIN, EIO ...) leaves the ticket as it was for the next tick
+      if (errnoOf(e) && !deterministicErrno(e)) return { transient: errnoOf(e), reason: String(e.message).slice(0, 300) };
+      return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`, { evidence: e.code }) };
+    }
     if (name === 'primary') primaryPlan = plan;
     else if (requested && plan.provider === primaryPlan.provider && plan.model === primaryPlan.model)
       return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `${name}: route ${plan.provider}:${plan.model} is the primary reviewer's own route`) };
@@ -827,13 +840,29 @@ async function recover(J, ctx, t, S, repeat = null) {
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
-    if (LOCK_CODES.has(e.code)) { // refused before any effect (the engine takes its lock first): a wait for the other holder
-      await J.move(sid, 'recorded', { result: { outcome: 'nothing_ran', cause: e.code, at: ctx.deps.now() } });
-      return { held: 'run_lock', cause: e.code, op_id: sid };
+    if (LOCK_CODES.has(e.code) || (!e.refusal && !e.ambiguous)) { // nothing took effect: a lock wait, or transient by default
+      await J.move(sid, 'recorded', { result: { outcome: 'nothing_ran', cause: e.code ?? 'succession_failed', at: ctx.deps.now() } });
+      return { held: LOCK_CODES.has(e.code) ? 'run_lock' : 'transient', cause: e.code ?? null, op_id: sid };
+    }
+    if (e.ambiguous) { // the record call may have taken effect and has no direct probe: never replayed, Blocked with that evidence
+      await J.move(sid, 'ambiguous', { why: `the succession record call ended without a result (${e.code})` });
+      return { blocked: await J.block(t.key, 'ambiguous_unresolved', `op ${sid}: the succession record call may have taken effect (${e.message}); it is never repeated`, { op_id: sid, evidence: 'no_direct_probe', rca: record, ...failure }) };
     }
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: id, rca: record, ...failure }) };
   }
+}
+
+/**
+ * RCA-D11-ROUND6: the ONE classifier of a failure caught at the tick or settle boundary, by the CAUSE it carries: a
+ * DETERMINISTIC environment errno (ENOENT, EACCES, EPERM, ENOEXEC, ENOTDIR: engine-io DETERMINISTIC_ERRNO) Blocks that
+ * ticket with the error attached (concrete evidence); everything else (a transient errno, a signal, an internal error) is
+ * TRANSIENT: the ticket stays as it was, the failure is reported in the tick output, the next tick retries.
+ */
+async function boundaryFailure(J, ticket, e, extra = {}) {
+  const errno = errnoOf(e), reason = String(e?.message ?? e).slice(0, 300);
+  if (deterministicErrno(e) && ticket) return { blocked: await J.block(ticket, `env_${errno.toLowerCase()}`, reason, { ...extra, evidence: { errno, message: reason } }) };
+  return { transient: errno ?? e?.code ?? 'error', reason };
 }
 
 // ---------------------------------------------------------------------------------------------------- one ticket
@@ -983,8 +1012,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live)) {
+        // RCA-D11-ROUND6: an exception at the settle boundary is TRANSIENT by default (the op stays as it was; the next tick
+        // settles it again); a Block comes only from an explicit, evidence-carrying decision, never from a caught exception
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
-        catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
+        catch (e) { out.settled.push({ op_id: o.op_id, state: o.state, ...(await boundaryFailure(J, o.ticket, e, { op_id: o.op_id })) }); }
       }
       const nodes = w.manifest.tickets.map((t) => {
         let state;
@@ -1002,8 +1033,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const publishable = ctx.publication === 'pull_request'
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
       for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
+        // RCA-D11-ROUND6: the same at the tick boundary: an exception or IO/spawn error while stepping a ticket (a state read,
+        // a spawn) leaves the ticket as it was and is retried at the next tick (the tick cadence paces it); never a Block
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
-        catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        catch (e) { out.tickets[key] = await boundaryFailure(J, key, e); }
       }
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;

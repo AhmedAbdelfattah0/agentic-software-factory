@@ -176,8 +176,10 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
  * baseline and escape the check). -> { unavailable } (still no snapshot) | { outside: [paths] } | { ok }.
  */
 export function recheckOwnership(E, nodeId) {
-  const a = (E.S.attempts ?? []).findLast(x => x.node === nodeId && x.pre_snapshot);
-  if (!a) return { unavailable: true };
+  // the SPECIFIC original attempt (the last one of this node), never an earlier attempt's snapshot (a false violation)
+  const a = (E.S.attempts ?? []).findLast(x => x.node === nodeId);
+  if (!a) return { ok: true }; // nothing was ever launched: nothing could have written
+  if (!a.pre_snapshot) return a.pid ? { unavailable: true } : { ok: true }; // never launched (no pid): it wrote nothing
   const changed = changes(E, a);
   if (changed === null) return { unavailable: true };
   const outside = changed.filter(p => !under(p, a.allowed ?? []));

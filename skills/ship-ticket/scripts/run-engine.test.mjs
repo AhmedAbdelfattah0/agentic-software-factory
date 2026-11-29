@@ -347,6 +347,15 @@ test('AC1c (D11, a hot loop also on main) a worker that dies without an envelope
   }
 });
 
+test('AC1e (RCA-D11-ROUND6) the ownership re-check uses the SPECIFIC original attempt: no snapshot and never launched -> ok; launched without a snapshot -> unavailable; an EARLIER attempt\'s snapshot is never used', async () => {
+  const { recheckOwnership } = await import('./engine-attempts.mjs');
+  const E = (attempts) => ({ S: { attempts } });
+  assert.deepEqual(recheckOwnership(E([{ node: 'a' }]), 'a'), { ok: true }, 'never launched: nothing could have written');
+  assert.deepEqual(recheckOwnership(E([{ node: 'a', pid: 5 }]), 'a'), { unavailable: true });
+  assert.deepEqual(recheckOwnership(E([{ node: 'a', pid: 4, pre_snapshot: { x: 1 } }, { node: 'a', pid: 5 }]), 'a'), { unavailable: true }, 'the earlier attempt\'s snapshot is not the original attempt\'s');
+  assert.deepEqual(recheckOwnership(E([]), 'a'), { ok: true });
+});
+
 test('AC1d (D11 RCA-D11-ROUND5) an attempt whose ownership check was unavailable is re-checked against ITS OWN pre-attempt snapshot before any retry: still broken -> ownership_unavailable (a wait); writes outside -> ownership_violation; clean -> retried', { skip: N7_SKIP }, async (t) => {
   const restoreGit = (fx) => { rmSync(join(fx.repo, '.git', 'index'), { recursive: true, force: true }); spawnSync('git', ['read-tree', 'HEAD'], { cwd: fx.repo }); };
   for (const [writes, expect] of [[{ 'src/a.txt': 'a1', 'docs/outside.txt': 'x' }, 'ownership_violation'], [{ 'src/a.txt': 'a1' }, 'retried']]) {

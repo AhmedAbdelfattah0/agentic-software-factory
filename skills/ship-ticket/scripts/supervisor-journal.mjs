@@ -14,8 +14,8 @@
  *              pid commit), so nothing ran and it may be acted again under the SAME id.
  *   acted      the effect happened (the release byte was sent, the gate ran).
  *   recorded   its outcome is recorded (`result`); terminal.
- *   ambiguous  the effect may or may not have happened. NEVER replayed: re-probed a bounded number of times (MAX_PROBES), then
- *              the ticket alone is Blocked naming the op.
+ *   ambiguous  the effect may or may not have happened. NEVER replayed: re-probed read-only, paced, for as long as evidence
+ *              is obtainable (owner D11, Track A: no probe count stops it); Blocked only on concrete evidence.
  * Allowed moves: intent -> acted | ambiguous | recorded; acted -> recorded | ambiguous; ambiguous -> recorded. Nothing ever
  * returns to intent or acted from ambiguous, and nothing leaves recorded.
  *
@@ -31,11 +31,10 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 export const JOURNAL_SCHEMA = 'ship-ticket-wave-journal-v1';
 export const OP_STATES = Object.freeze(['intent', 'acted', 'recorded', 'ambiguous']);
 /** Inconclusive probes of an ambiguous op before its ticket is Blocked. */
-export const MAX_PROBES = 3;
 /**
  * D11 (RCA-D11-ROUND5): the ONE owner of "did this probe (a read-only child) actually RUN": a probe recorded with a result its
  * child produced. A probe that never ran (nothing_ran: the launcher or fork failed; lost; timed_out; superseded) proves
- * nothing about the ambiguous effect and never counts toward MAX_PROBES (supervisor, merge-ops, publish-ops).
+ * nothing about the ambiguous effect and never counts (supervisor, merge-ops, publish-ops).
  */
 /**
  * D11 (owner, Track A correction): the ONE pacing of a re-attempt that must not hammer (a launch that did not start, a read-only
@@ -161,14 +160,14 @@ function journalApi(paths, doc, hooks) {
       await J.commit(point);
       return o;
     },
-    /** One inconclusive probe of ambiguous op `id`: true when the probe budget is now spent (the caller Blocks the ticket). */
+    /** One inconclusive probe of ambiguous op `id` (its count and time: telemetry and pacing, never a stop). Commits. */
     async probe(id, note, at = Date.now()) {
       const o = doc.ops[id];
       o.probes = (o.probes ?? 0) + 1; // telemetry and pacing (owner D11, Track A): the caller never stops on it
       o.last_probe = note;
       o.last_probe_at = at;
       await J.commit();
-      return o.probes >= MAX_PROBES;
+      return o;
     },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {

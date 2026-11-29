@@ -485,6 +485,12 @@ test('m2 (D11 Track A): genuine launch failures never Block by a count: 1,000 wa
   const Jd = await settleAll(d.dir, refusing);
   assert.equal(Jd.blocked.T1?.code, 'publish_launch_refused', JSON.stringify(Jd.blocked));
   assert.equal(Jd.blocked.T1.cause, 'spec_invalid', 'the refusal is the evidence');
+  // RCA-D11-ROUND6: the publication CHILD refusing its spec (bad_spec) is deterministic too: Blocked with it, never retried forever
+  const b = pubWorld(t);
+  const badSpec = fakeDeps((s) => (s.op === 'commit' ? commitOk(b) : { outcome: 'not_applied', code: 'bad_spec', reason: 'the spec is malformed' }));
+  const Jb = await settleAll(b.dir, badSpec);
+  assert.equal(Jb.blocked.T1?.code, 'publish_launch_refused', JSON.stringify(Jb.blocked));
+  assert.equal(Jb.blocked.T1.cause, 'bad_spec');
 });
 
 test('M1b: alternating wait / no-result launch 100 times keeps ONE record: constant run-dir files and journal size, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {

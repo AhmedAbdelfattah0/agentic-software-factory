@@ -186,6 +186,15 @@ export const artifactDigests = (repoRoot, artifacts = {}) =>
 
 /** The typed refusals gateRunner rejects with: callers keep the code and never retry them automatically. */
 export const RUNNER_REFUSALS = new Set(['runner_output_tampered', 'runner_survivor', 'channel_unsupported']);
+/**
+ * D11 (RCA-D11-ROUND6): classify a failure by the CAUSE it carries, not by where it surfaces. A missing or non-executable
+ * command, or a denied path (ENOENT, EACCES, EPERM, ENOEXEC, ENOTDIR) is a DETERMINISTIC environment defect: concrete
+ * evidence, reported with the error attached. Every other errno or signal (EAGAIN, EMFILE, ENOMEM, EBUSY, EIO, a kill) is
+ * TRANSIENT: wait and retry. -> the errno code carried by `e` (its code, or one named in its message), or null.
+ */
+export const DETERMINISTIC_ERRNO = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOEXEC', 'ENOTDIR']);
+export const errnoOf = (e) => (typeof e?.code === 'string' && /^E[A-Z0-9]+$/.test(e.code) ? e.code : /\b(E[A-Z]{3,})\b/.exec(String(e?.message ?? e ?? ''))?.[1] ?? null);
+export const deterministicErrno = (e) => DETERMINISTIC_ERRNO.has(errnoOf(e));
 
 /** Upper bound on a sealed result frame: its header plus the capped stdout and the capped report. */
 const FRAME_CAP = 2 * STDOUT_CAP + 1024 * 1024;

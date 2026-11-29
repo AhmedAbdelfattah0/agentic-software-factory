@@ -283,7 +283,7 @@ async function runCheck(E, u, name, resources) {
     await io.boundary(E.ctx.hooks, 'unit-check-running', { attempt_id: a.attempt_id, unit: u, check: name });
     launch.release();
     result = await launch.done;
-  } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
+  } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), ...(io.errnoOf(e) ? { errno: io.errnoOf(e) } : {}), quiescent: true }; } // retire() decides
   if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) {
     a.status = 'unknown';
     pushJudgment(E.S, 'quiescence_unknown', u, `cannot prove unit-check runner group ${a.pgid ?? a.pid} (${u}/${name}) has exited; no check evidence recorded`);
@@ -291,7 +291,7 @@ async function runCheck(E, u, name, resources) {
     return { refusal: true };
   }
   a.envelope = { exitCode: result.exitCode, timedOut: result.timedOut, ...truncation(result) };
-  return { name, exit_code: result.exitCode, result: result.exitCode === 0 && !result.timedOut ? 'pass' : 'fail', ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}) };
+  return { name, exit_code: result.exitCode, result: result.exitCode === 0 && !result.timedOut ? 'pass' : 'fail', ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.errno ? { errno: result.errno } : {}) };
 }
 
 /** The judgments `verifyBinding` returns: while one is held (transient), nothing more runs in this drive. */
@@ -337,10 +337,11 @@ export async function runUnitChecks(E, transient = []) {
       let r = await runCheck(E, u, name, U.resources);
       if (!r.refusal && r.error && !r.error_code) { note(E.S, 'UNIT_CHECK_RETRY', { unit: u, check: name, cause: r.error }); r = await runCheck(E, u, name, U.resources); }
       if (r.refusal) return progressed;
-      // D11 (RCA-D11-ROUND5): a check that NEVER STARTED twice (a spawn error, no exit status) is no evidence about the unit:
-      // nothing is recorded and no node fails; the unit stays unverified and the next drive runs the check again. A check
-      // that ran and failed keeps gating.
-      if (r.error && !r.error_code && r.exit_code === null) {
+      // D11 (RCA-D11-ROUND5/6): a check that NEVER STARTED twice for a TRANSIENT cause (EAGAIN, EMFILE, ...) is no evidence
+      // about the unit: nothing is recorded and no node fails; the next drive runs it again. A DETERMINISTIC cause (the
+      // command is missing or not executable: ENOENT, EACCES ...) is concrete evidence: recorded as the failed check, its
+      // error attached (unit_check_failed). A check that ran and failed keeps gating.
+      if (r.error && !r.error_code && r.exit_code === null && !io.DETERMINISTIC_ERRNO.has(r.errno ?? io.errnoOf(r.error))) {
         note(E.S, 'UNIT_CHECK_UNSTARTED', { unit: u, check: name, cause: r.error });
         await E.commit();
         return progressed;

@@ -971,6 +971,12 @@ test('D11 (Track A): genuine merge launch failures never Block by a count: scatt
   assert.equal(m.length, 1, 'the same op');
   assert.equal(m[0].state, 'intent', 'still pending (re-armed)');
   assert.ok(m[0].failures > 4, `past the former bound of 4: ${m[0].failures}`);
+  // RCA-D11-ROUND6: an input the merge child REFUSES (merge_input_invalid) is deterministic: Blocked with it as evidence
+  const w2 = await wave(t, [{ key: 'T1' }]);
+  const invalid = () => ({ ...HELD, failures: [{ code: 'merge_input_invalid', kind: 'pending', detail: 'the merge input does not parse' }] });
+  for (let i = 0; i < 6 && !journal(w2.dir).blocked.T1; i++) await tick(opts(w2.dir), deps(w2.dir, { ...fakeDeps(invalid), now: () => now }));
+  assert.equal(journal(w2.dir).blocked.T1?.code, 'publish_launch_refused', JSON.stringify(journal(w2.dir).blocked));
+  assert.equal(journal(w2.dir).blocked.T1.cause, 'merge_input_invalid');
 });
 
 test('D11: a child error before the act marker (e.g. an unparsable provider page) is a WAIT, never counted toward the launch-failure Block', { skip: SKIP, timeout: 120000 }, async (t) => {

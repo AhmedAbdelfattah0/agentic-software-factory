@@ -237,20 +237,37 @@ test('checks: a failing unit check blocks done and every dependent; one mark re-
   assert.equal(checkRuns(fx, 'api').length, 2, 'the node re-run made the evidence stale, so the checks ran again');
 });
 
-test('checks (D11 RCA-D11-ROUND5): a runner that cannot start is retried once (UNIT_CHECK_RETRY); a check that never started is NO evidence: nothing fails, the unit stays unverified, the next drive runs it again', { skip: WIN_SKIP }, (t) => {
+test('checks (D11 RCA-D11-ROUND6): a check whose command is MISSING (ENOENT: deterministic) is concrete evidence: the unit fails with the spawn error attached (unit_check_failed), after the one retry', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { missing: { cmd: 'definitely-not-a-command-ais3', args: [] } } },
     nodes: [node('a', { unit: 'api', checks: ['missing'] })] });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const r = fx.cli('drive');
+  assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.equal(checkRuns(fx, 'api').length, 2);
   assert.equal(unitEvents(fx, 'UNIT_CHECK_RETRY').length, 1);
-  assert.equal(unitEvents(fx, 'UNIT_CHECK_UNSTARTED').length, 1);
-  assert.notEqual(r.out.units.api.state, 'failed', r.stdout);
-  assert.notEqual(r.out.nodes.a.state, 'failed', 'a check that never started fails no node');
-  assert.ok(!(r.out.judgments ?? []).some(j => j.code === 'unit_check_failed'), JSON.stringify(r.out.judgments));
-  assert.ok(checkRuns(fx, 'api').every(a => a.status === 'exited' && a.quiesced === true));
-  fx.cli('drive');
-  assert.equal(checkRuns(fx, 'api').length, 4, 'the next drive runs the check again (paced by the drive cadence)');
+  assert.equal(unitEvents(fx, 'UNIT_CHECK_UNSTARTED').length, 0, 'a deterministic cause is no wait');
+  assert.equal(r.out.units.api.state, 'failed');
+  const j = (r.out.judgments ?? []).find(x => x.code === 'unit_check_failed');
+  assert.ok(j, JSON.stringify(r.out.judgments));
+  assert.match(JSON.stringify(fx.readState().unit_checks.api.evidence), /ENOENT/, 'the spawn error is the evidence');
+});
+
+test('checks (D11 RCA-D11-ROUND6): a check that never started for a TRANSIENT cause (EAGAIN) is NO evidence: nothing fails, the unit stays unverified, the next drive runs it again', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { ok: { cmd: process.execPath, args: ['-e', 'void "ais-unit-check-marker"'] } } },
+    nodes: [node('a', { unit: 'api', checks: ['ok'] })] });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { drive } = await import('./run-engine.mjs');
+  const { spawn: realSpawn } = await import('node:child_process');
+  // the unit check's launcher fails to spawn (EAGAIN: no process slot); every other launch is real
+  const st = await drive(fx.ctx({ spawn: (cmd, args, o) => {
+    if (JSON.stringify(args).includes('ais-unit-check-marker')) throw Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' });
+    return realSpawn(cmd, args, o);
+  } }));
+  assert.equal(unitEvents(fx, 'UNIT_CHECK_UNSTARTED').length, 1, JSON.stringify(st.units));
+  assert.notEqual(st.units.api.state, 'failed');
+  assert.notEqual(st.nodes.a.state, 'failed', 'a transient never-started check fails no node');
+  const again = await drive(fx.ctx());
+  assert.equal(again.units.api.state, 'verified', 'the next drive ran it again');
 });
 
 // ------------------------------------------------------------------ invalidation closure, projection, eval

@@ -57,6 +57,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -427,6 +428,24 @@ test('R9 (D11 RCA-D11-ROUND4) a REPAIR worker that dies without an envelope (wro
   assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed');
   // a repair that is not failed (or not for a transient reason) is never re-queued by mark
   assert.equal(fx.cli('mark', { node: 'repair-rx-1', transition: 'failed->pending', reason: 'again' }).status, 1);
+});
+
+test('R9 (RCA-D11-ROUND6) a final-review REPAIR whose ownership check was unavailable goes through the SAME ownership re-check as a node before mark re-queues it: still broken -> ownership_unavailable; a write outside -> ownership_violation (never absorbed)', { skip: WIN_SKIP, timeout: 120000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } },
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed', 'docs/outside.txt': 'x' }, breakGit: true } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
+  const d = fx.cli('drive');
+  const rep = fx.readState().repairs[0];
+  assert.equal(rep.state, 'failed', d.stdout);
+  assert.match(rep.reason, /ownership check unavailable/);
+  const broken = fx.cli('mark', { node: 'repair-rx-1', transition: 'failed->pending', reason: 'git still broken' });
+  assert.equal(broken.status, 1); assert.match(broken.stderr, /ownership_unavailable/);
+  rmSync(join(fx.repo, '.git', 'index'), { recursive: true, force: true }); spawnSync('git', ['read-tree', 'HEAD'], { cwd: fx.repo });
+  const after = fx.cli('mark', { node: 'repair-rx-1', transition: 'failed->pending', reason: 'git works again' });
+  assert.equal(after.status, 1); assert.match(after.stderr, /ownership_violation/, 'the original attempt\'s outside write is caught, never absorbed into a fresh baseline');
+  assert.equal(fx.readState().repairs[0].state, 'failed');
 });
 
 test('R9 round counters increase only on an actual dispatch: a refused repair dispatch spends nothing', { skip: WIN_SKIP }, async (t) => {

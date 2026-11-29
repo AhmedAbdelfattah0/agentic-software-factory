@@ -436,7 +436,9 @@ export async function settlePublish(J, ctx, o, sup) {
     return J.rearm(o.op_id, { failures: 0, wait: { kind: out.outcome, cause: out.code ?? null, reason: out.reason ?? null, count: (prev?.count ?? 0) + 1,
       since: prev?.since ?? now, last_at: now, delta, keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
   }
-  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null, { at: deps.now?.() ?? Date.now() });
+  // RCA-D11-ROUND6: a spec or usage the publication child itself refuses (bad_spec, usage) never improves: a deterministic
+  // refusal, Blocked with it as evidence; a child that left no result is a transient launch failure (paced retry)
+  if (!marker && (!out || out.outcome === 'not_applied')) return publishLaunchFailed(J, o, out?.code ?? 'no_result', out?.reason ?? null, { at: deps.now?.() ?? Date.now(), deterministic: ['bad_spec', 'usage'].includes(out?.code) });
   return J.move(o.op_id, 'ambiguous', { why: out?.reason ?? 'the act started (marker present) and left no conclusive result', ...(out?.facts ? { facts: out.facts } : {}) });
 }
 
@@ -450,9 +452,12 @@ async function reprobe(J, ctx, o, sup) {
   if (!t) return o;
   // D11: probe n counts only once it RAN; a probe that never ran is retried under `<gen>.p<n>.r<k>` (the same walk as every op)
   const n = (o.probes ?? 0) + 1;
-  let gen = `${o.gen}.p${n}`, p;
-  for (let k = 1; (p = J.op(opId(ctx.repo(t), t.key, `${o.op}.probe`, gen)))?.state === 'recorded' && !probeRan(p); k++) gen = `${o.gen}.p${n}.r${k}`;
+  let gen = `${o.gen}.p${n}`, p, notRun = 0;
+  for (let k = 1; (p = J.op(opId(ctx.repo(t), t.key, `${o.op}.probe`, gen)))?.state === 'recorded' && !probeRan(p); k++) { gen = `${o.gen}.p${n}.r${k}`; notRun = k; }
+  // RCA-D11-ROUND6: a probe that never ran is retried paced too (by its own retry count since the last launch)
+  if (!p && notRun && pacedOut(o.probe_launched_at, notRun, now)) return o;
   if (!p) {
+    await J.update(o.op_id, { probe_launched_at: now });
     await sup.launch(J, ctx, t, { op: `${o.op}.probe`, gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'probe', spec: o.publish_spec, probe_of: o.op_id } });
     return J.op(o.op_id);
   }
