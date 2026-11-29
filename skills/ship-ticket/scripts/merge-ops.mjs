@@ -61,12 +61,18 @@
  * The scan fails closed (UNKNOWN) on: flow mappings, anchors/aliases, complex `?` keys, escaped double-quoted keys, YAML tags
  * and directives, a second document, and `environment`/remote `uses:` not at a line start. Other YAML it reads line by line.
  * BASE FRESHNESS (RCA-PR6B-BASE-ROUND2): `gh pr merge` has no expected-BASE parameter (`--match-head-commit` binds the head
- * only), so no client re-read can make "fresh base evidence at the merge" true. It is PROVIDER-enforced instead: Automatic
- * Merge acts only when the base branch's protection is READ and shown strict ("require branches to be up to date", a ruleset
- * `strict_required_status_checks_policy` or classic `required_status_checks.strict`, with at least one required check);
- * not strict -> needs-owner-authority (`base_update_not_enforced`); unreadable (e.g. a 403 rules endpoint) -> a wait. The
- * live tip compares and the last re-read before the marker only NARROW the window. A provider refusal after the marker,
- * confirmed by a read (open, unmerged, same head), is benign: `provider_refused`, the marker removed, the SAME op waits.
+ * only), so no client re-read can make "fresh base evidence at the merge" true. It is PROVIDER-enforced instead, FOR A
+ * MERGING TOKEN THAT CANNOT BYPASS IT: Automatic Merge acts only when the base branch's protection is READ and shown strict
+ * ("require branches to be up to date", with at least one required check) AND enforced against the merging credential:
+ * a ruleset `strict_required_status_checks_policy` whose ruleset reads `current_user_can_bypass: 'never'` with no bypass
+ * actors, or classic `required_status_checks.strict` with `enforcement_level: 'everyone'`, `enforce_admins.enabled`, or a
+ * non-admin token (`permissions.admin: false`). A bypassable or absent rule -> needs-owner-authority
+ * (`base_update_not_enforced`, naming the bypass); unreadable (e.g. a 403 rules endpoint) -> a wait. Field names are from
+ * the GitHub REST shapes as recalled (not re-verified against a primary source in this session); any other shape fails
+ * closed. The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
+ * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
+ * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
+ * the provider message in its record. A timeout, transport or rate-limit error, or unknown message stays ambiguous.
  * RESIDUAL: base renewal (PR-4b's successor generation) is not wired into this merge step, so a moved base is prevented
  * here, not revalidated ("repaired or revalidated" is partly true).
  *
@@ -341,7 +347,7 @@ export function deployCoupling({ environments, workflowTexts, rules, authorized 
 /** The default `gh` runner of a child: argv only (no shell), bounded, non-interactive. */
 export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_MS) => {
   const r = spawnSync('gh', args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, env: { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' } });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.code ?? null };
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.code ?? null, signal: r.signal ?? null };
 };
 /** One read-only `gh api` call -> { ok, value } | { ok: false, reason }. `pages`: --paginate --slurp (an array of pages). */
 function ghJson(gh, path, { pages = false } = {}) {
@@ -383,6 +389,16 @@ export async function reconcileMerge(client, owner, repo, pullNumber, headSha, l
   }
   return null;
 }
+
+/**
+ * GitHub's own merge refusals (exact substrings of the provider message gh prints). Only an exit with a real non-zero status,
+ * no timeout and no signal, whose stderr carries one of these, is a DEFINITE refusal; anything else after the marker (a
+ * timeout, a transport or rate-limit error, an unknown message) may still commit later and stays ambiguous.
+ */
+export const GITHUB_MERGE_REFUSALS = Object.freeze(['Base branch was modified', 'Head branch was modified', 'Pull Request is not mergeable',
+  'Head branch is not up to date with the base branch', 'base branch policy prohibits the merge', 'Required status check', 'is not mergeable']);
+export const definiteRefusal = (r) => Number.isInteger(r?.status) && r.status !== 0 && !r.timedOut && !r.signal && !r.error
+  && GITHUB_MERGE_REFUSALS.some((m) => String(r.stderr ?? '').includes(m));
 
 /** THE merge command (the only one this module builds): explicit PR, repo, method and the exact evaluated head. */
 export function mergeArgv({ number, repo, method, head }) {
@@ -449,8 +465,14 @@ export function captureCi(gh, repo, head, dir) {
   const failed = [...latest.values()].filter((x) => x.head_sha === head && x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)).map((x) => x.name);
   // a completed workflow RUN of this head that ended red may have created no check run at all (startup_failure, an invalid
   // workflow file; ci-snapshot.mjs documents that such runs "may be absent"): it is red too
-  for (const r of runs.value.flatMap((p) => p.workflow_runs ?? []))
-    if (r?.head_sha === head && r.status === 'completed' && RED_CONCLUSIONS.includes(r.conclusion)) failed.push(`workflow:${r.name ?? r.id}`);
+  // the LATEST run per (workflow, event) of this head decides: a newer green supersedes an older red, a newer red is never hidden
+  const newest = new Map();
+  const order = (r) => [Date.parse(r.created_at ?? '') || 0, Number(r.id) || 0];
+  for (const r of runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r?.head_sha === head)) {
+    const k = `${r.workflow_id ?? r.name ?? r.id}|${r.event ?? ''}`, cur = newest.get(k);
+    if (!cur || order(r)[0] > order(cur)[0] || (order(r)[0] === order(cur)[0] && order(r)[1] > order(cur)[1])) newest.set(k, r);
+  }
+  for (const r of newest.values()) if (r.status === 'completed' && RED_CONCLUSIONS.includes(r.conclusion)) failed.push(`workflow:${r.name ?? r.id}`);
   failed.sort();
   return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))] };
 }
@@ -473,14 +495,40 @@ export function requiredChecks(gh, repo, ref) {
   // RCA base round 2: is "up to date before merging" PROVIDER-enforced? A ruleset with strict required checks, or classic
   // protection whose required_status_checks is strict; either needs at least one required check to enforce anything
   const named = (xs) => (Array.isArray(xs) ? xs : []).map((c) => (typeof c === 'string' ? c : c?.context)).filter((c) => typeof c === 'string' && c);
-  let strict = list.some((r) => r?.type === 'required_status_checks' && r.parameters?.strict_required_status_checks_policy === true && named(r.parameters?.required_status_checks).length > 0);
+  // ...and ENFORCED against the merging credential (the same `gh` token that merges): a bypass-capable actor would be accepted
+  // by GitHub on a moved base, so a bypassable strict rule is not the guarantee (round 2)
+  let strict = false, bypass = null;
+  for (const r of list.filter((x) => x?.type === 'required_status_checks' && x.parameters?.strict_required_status_checks_policy === true && named(x.parameters?.required_status_checks).length > 0)) {
+    if (!Number.isSafeInteger(r.ruleset_id)) return { unreadable: 'strict rule without a ruleset id' };
+    const rs = ghJson(gh, `repos/${repo}/rulesets/${r.ruleset_id}`);
+    if (!rs.ok) return { unreadable: `ruleset ${r.ruleset_id} ${rs.reason}` };
+    const actors = Array.isArray(rs.value?.bypass_actors) ? rs.value.bypass_actors : [];
+    if (rs.value?.current_user_can_bypass === 'never' && actors.length === 0) { strict = true; break; }
+    bypass = `ruleset ${r.ruleset_id}: current_user_can_bypass ${JSON.stringify(rs.value?.current_user_can_bypass ?? null)}, ${actors.length} bypass actor(s)`;
+  }
   if (!strict && branch.value?.protected === true) {
-    const c = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/required_status_checks`);
-    if (!c.ok) return { unreadable: `branch protection ${c.reason}` }; // a protected branch whose protection cannot be read: a wait
-    strict = c.value?.strict === true && [...named(c.value?.contexts), ...named(c.value?.checks)].length > 0;
+    const summary = branch.value?.protection?.required_status_checks;
+    // the branch summary says no required status checks are enforced: nothing to read further, not strict (MINOR-2)
+    if (summary?.enforcement_level === 'off' || (summary && !named(summary.contexts).length && !named(summary.checks).length && summary.enforcement_level !== undefined)) bypass ??= 'classic protection enforces no required status checks';
+    else {
+      const c = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/required_status_checks`);
+      if (!c.ok) return { unreadable: `classic required status checks not configured or not readable (${c.reason})` }; // a wait
+      if (c.value?.strict === true && [...named(c.value?.contexts), ...named(c.value?.checks)].length > 0) {
+        // admins are bound when the checks are enforced for everyone or enforce_admins is on; otherwise only a non-admin token is
+        const repoR = ghJson(gh, `repos/${repo}`);
+        if (!repoR.ok) return { unreadable: `repository permissions ${repoR.reason}` };
+        if (summary?.enforcement_level === 'everyone' || repoR.value?.permissions?.admin === false) strict = true;
+        else {
+          const ea = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/enforce_admins`);
+          if (!ea.ok) return { unreadable: `enforce_admins ${ea.reason}` };
+          if (ea.value?.enabled === true) strict = true;
+          else bypass ??= `classic strict checks, admins not enforced and the merging token is ${repoR.value?.permissions?.admin === true ? 'an admin' : 'of unknown admin permission'}`;
+        }
+      } else bypass ??= 'classic required status checks are not strict';
+    }
   }
   return { required: [...new Set([...fromRules, ...fromClassic].filter((c) => typeof c === 'string' && c))].sort(), merge_queue: list.some((r) => r?.type === 'merge_queue'),
-    tip: SHA40.test(branch.value?.commit?.sha ?? '') ? branch.value.commit.sha : null, strict };
+    tip: SHA40.test(branch.value?.commit?.sha ?? '') ? branch.value.commit.sha : null, strict, bypass };
 }
 
 /** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
@@ -553,7 +601,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : { unreadable: 'no PR' };
   if (req.unreadable) failures.push(pending('required_checks_unreadable', req.unreadable));
   if (req.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
-  if (!req.unreadable && !req.strict) failures.push(authority('base_update_not_enforced', 'the base branch does not require branches to be up to date before merging (strict required status checks): GitHub would not refuse a merge onto a moved base, so base freshness at the merge cannot be guaranteed'));
+  if (!req.unreadable && !req.strict) failures.push(authority('base_update_not_enforced', `GitHub would not refuse this token's merge onto a moved base (strict up-to-date checks not enforced for the merging credential${req.bypass ? `: ${req.bypass}` : ''}), so base freshness at the merge cannot be guaranteed`));
   const B1 = S ? recordedBase(S) : null;
   // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
   if (!req.unreadable && B1) {
@@ -601,7 +649,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const moved = after.ok && after.value.merged === false && (after.value.head?.sha !== input.head_sha || after.value.state === 'closed');
   // the provider REFUSED (non-zero exit) and the PR reads open, unmerged, on the same head: a confirmed no-effect (for example
   // strict protection with a base that moved after the last read). Benign: the supervisor re-arms the SAME op as a wait.
-  if (!moved && r.status !== 0 && after.ok && after.value.merged === false && after.value.state === 'open' && after.value.head?.sha === input.head_sha)
+  if (!moved && definiteRefusal(r) && after.ok && after.value.merged === false && after.value.state === 'open' && after.value.head?.sha === input.head_sha)
     return out({ acted: true, outcome: 'provider_refused', method, exit: r.status, refusal: String(r.stderr ?? '').split('\n')[0].slice(0, 300), failures: [] });
   return out({ acted: true, outcome: moved ? 'head_moved' : 'unconfirmed', method, exit: r.status, failures: moved ? [hard('head_moved', after.value.head?.sha ?? null)] : [] });
 }

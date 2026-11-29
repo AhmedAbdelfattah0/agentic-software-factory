@@ -293,7 +293,7 @@ test('RCA base round 2: base freshness is PROVIDER-enforced (strict up-to-date p
   assert.deepEqual([rl.acted, rl.outcome, mergeCalls(loose.worldFile).length], [false, 'needs_owner_authority', 0], JSON.stringify(rl.failures));
   assert.ok(rl.failures.some((f) => f.code === 'base_update_not_enforced' && f.kind === 'authority'));
   // classic protection: strict read from its own endpoint; an unprotected branch is not strict; an unreadable protection waits
-  const classic = child(t, { world: { rules: [], classic_rsc: { strict: true, contexts: ['test'] }, branch: { name: 'main', protected: true, commit: { sha: BASE } } } });
+  const classic = child(t, { world: { rules: [], classic_rsc: { strict: true, contexts: ['test'] }, enforce_admins: { enabled: true }, branch: { name: 'main', protected: true, commit: { sha: BASE } } } });
   assert.equal((await classic.run()).outcome, 'merged');
   const unprot = child(t, { world: { rules: [] } });
   assert.ok(codes((await unprot.run()).failures).includes('base_update_not_enforced'));
@@ -306,6 +306,39 @@ test('RCA base round 2: base freshness is PROVIDER-enforced (strict up-to-date p
   const strict = child(t, { world: { merge: 'base_moves_at_merge' } });
   const rs = await strict.run();
   assert.deepEqual([rs.acted, rs.outcome, mergeCalls(strict.worldFile).length], [true, 'provider_refused', 1], JSON.stringify(rs));
+});
+
+test('round 2: strict counts only when the MERGING credential cannot bypass it; only a DEFINITE allow-listed refusal is benign', async (t) => {
+  const run = async (world) => { const c = child(t, { world }); return { r: await c.run(), c }; };
+  const bypassable = (x) => x.r.outcome === 'needs_owner_authority' && x.r.failures.some((f) => f.code === 'base_update_not_enforced');
+  // rulesets: the strict rule's ruleset must read current_user_can_bypass === 'never'
+  for (const who of ['always', 'pull_requests_only', 'exempt']) assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, current_user_can_bypass: who } } })), who);
+  assert.equal((await run({ rulesets: {} })).r.outcome, 'held', 'the ruleset is unreadable: a wait');
+  // classic: strict + enforce_admins, or an actor without admin; an admin with admins not enforced can bypass
+  const classic = (over) => ({ rules: [], classic_rsc: { strict: true, contexts: ['test'] }, branch: { name: 'main', protected: true, commit: { sha: BASE } }, ...over });
+  assert.ok(bypassable(await run(classic({ enforce_admins: { enabled: false }, repo_settings: { allow_merge_commit: true, permissions: { admin: true } } }))), 'admin bypass');
+  assert.equal((await run(classic({ enforce_admins: { enabled: false }, repo_settings: { allow_merge_commit: true, permissions: { admin: false } } }))).r.outcome, 'merged', 'a non-admin cannot bypass');
+  assert.equal((await run(classic({ enforce_admins: { enabled: true } }))).r.outcome, 'merged');
+  // after the marker: a timeout (status null) or an unlisted error is NOT a refusal: it stays unconfirmed (ambiguous -> probes)
+  for (const merge of ['timeout', 'refuse_unlisted']) {
+    const x = await run({ merge });
+    assert.deepEqual([x.r.acted, x.r.outcome], [true, 'unconfirmed'], merge);
+  }
+  const listed = await run({ merge: 'refuse_static' });
+  assert.deepEqual([listed.r.outcome, listed.r.refusal], ['provider_refused', 'GraphQL: Pull Request is not mergeable (mergePullRequest)'], 'an allow-listed GitHub refusal, its message kept');
+  // MINOR-2: a protected branch whose summary says required checks are off: no required status checks -> park (not wait)
+  assert.ok(bypassable(await run({ rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'off', contexts: [] } } } })), 'checks off');
+  assert.equal((await run(classic({ branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'everyone', contexts: ['test'] } } }, repo_settings: { allow_merge_commit: true, permissions: { admin: true } } }))).r.outcome, 'merged', 'enforcement_level everyone binds admins too');
+  assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, current_user_can_bypass: 'never', bypass_actors: [{ actor_type: 'RepositoryRole', actor_id: 5 }] } } })), 'bypass actors listed');
+});
+
+test('round 2: the latest run per workflow decides (an older red run superseded by a green one does not prevent)', async (t) => {
+  const red = { id: 800, name: 'ci', workflow_id: 5, event: 'pull_request', run_attempt: 1, head_sha: HEAD, status: 'completed', conclusion: 'failure' };
+  const green = { ...red, id: 900, conclusion: 'success' };
+  const r = await child(t, { world: { runs: [red, green] } }).run();
+  assert.equal(r.outcome, 'merged', JSON.stringify(r.failures));
+  const r2 = await child(t, { world: { runs: [{ ...green, id: 800 }, { ...red, id: 900 }] } }).run();
+  assert.equal(r2.outcome, 'prevented', 'a newer red is never hidden by an older green');
 });
 
 test('MAJOR-2: a completed head workflow RUN with a red conclusion and no check runs is red: alone prevented, beside a green workflow never merged', async (t) => {
@@ -349,8 +382,8 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['no allowed merge method', { world: { repo_settings: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: true } } }, 'merge_method_unavailable', 'prevented'],
     ['head commit is not the reviewed candidate (HEAD matches, tree clean)', { candidate: () => ({ candidate_id: 'another' }) }, 'candidate_not_head', 'prevented'],
     ['one green check while another run of the head is still in progress', { world: { runs: [{ id: 900, run_attempt: 1, status: 'completed' }, { id: 901, run_attempt: 1, status: 'in_progress' }] } }, 'ci_runs_in_progress', 'held'],
-    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
-    ['a required check (classic protection) is absent', { world: { rules: [], classic_rsc: { strict: true, contexts: ['e2e'] }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
+    ['a required check (ruleset) is absent', { world: { rules: [{ type: 'required_status_checks', ruleset_id: 1, parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'lint' }] } }] } }, 'required_check_missing', 'held'],
+    ['a required check (classic protection) is absent', { world: { rules: [], classic_rsc: { strict: true, contexts: ['e2e'] }, enforce_admins: { enabled: true }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { contexts: ['e2e'], checks: [] } } } } }, 'required_check_missing', 'held'],
     ['a merge queue is required', { world: { rules: [{ type: 'merge_queue' }, STRICT_RULE] } }, 'merge_queue_unsupported', 'prevented'],
   ];
   for (const [label, over, code, outcome] of cases) {
@@ -666,11 +699,11 @@ function perTicketMerges(dir) {
 async function runWith(dir, n = 12) {
   for (let i = 0; i < n; i++) {
     const J = journal(dir);
-    for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, { timeoutMs: 20000 });
+    for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`);
     await tick(opts(dir), deps(dir, { env: { ...deps(dir).env, FAKE_GH_DIR: dir } }));
   }
   const J = journal(dir);
-  for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, { timeoutMs: 20000 });
+  for (const o of Object.values(J?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`);
   return journal(dir);
 }
 
@@ -730,6 +763,7 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     const before = launched.length;
     const k = seed(J, 't8'); writeFileSync(`${files('t8').input}.acting`, 'x'); res('t8', { acted: true, outcome: 'provider_refused', failures: [], refusal: 'Head branch is not up to date' });
     const rk = await settleMerge(J, ctx, J.op(k));
+    assert.match(rk.wait.reason, /Head branch is not up to date/, 'the provider message is in the wait record for the owner');
     assert.deepEqual([rk.state, rk.pid, rk.wait?.cause, existsSync(`${files('t8').input}.acting`), launched.length, J.doc.blocked.T8], ['intent', undefined, 'provider_refused', false, before, undefined]);
   });
 });
