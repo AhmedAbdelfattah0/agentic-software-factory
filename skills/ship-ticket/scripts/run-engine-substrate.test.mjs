@@ -209,10 +209,11 @@ test('N3 (E8) resume never signals a live leader whose start time was not record
   const file = stateOf(fx.repo), s0 = readJson(file);
   s0.attempts.find(x => x.attempt_id === a.attempt_id).leader_start = null;
   writeFileSync(file, JSON.stringify(s0));
-  writeFileSync(a.envelope_file, JSON.stringify({ exit_code: 0, stdout_file: a.out_file })); // settle would now retire it
+  writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() })); // settle would now retire it
   assert.equal(fx.cli('resume').status, 0);
   assert.ok(groupAlive(a.pgid), 'HAZARD: a group with no verified leader identity was signalled');
-  assert.equal(attemptOf(fx.repo, a.attempt_id).status, 'unknown');
+  // D10 (RCA-D10-ROUND2): while the launcher leader is alive an on-disk envelope is no completion, so the attempt stays live
+  assert.equal(attemptOf(fx.repo, a.attempt_id).status, 'launched');
 });
 
 test('Codex 1: recovery never signals a group whose leader is dead while members remain (identity not positively verified)', { skip: SKIP }, async (t) => {
@@ -265,7 +266,7 @@ test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt p
   assert.deepEqual([b.status, b.late_envelope, b.deadline.timed_out], ['launched', undefined, undefined]);
   // the worker completes (100x after its estimate): a valid result, then its group ends
   writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
-  writeFileSync(a.envelope_file, JSON.stringify({ exit_code: 0, stdout_file: a.out_file }));
+  writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() }));
   killQuietly(a.pgid);
   assert.ok(await waitUntil(() => !groupAlive(a.pgid), 10000));
   assert.equal(cli('resume').status, 0);
@@ -281,7 +282,7 @@ test('L3: after a reboot (another boot id) the attempt is settled through settle
   const { testClock = (c) => c } = await deadlineMod();
   await sweep(fx, (await clockFor(a)).at(1000));
   writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
-  writeFileSync(a.envelope_file, JSON.stringify({ exit_code: 0, stdout_file: a.out_file }));
+  writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() }));
   await sweep(fx, testClock({ bootId: 'another-boot', nowNs: () => 5n }));
   assert.ok(groupAlive(a.pgid), 'the (here still running) group was not signalled: after a reboot its pgid may be anyone');
   const s = readJson(stateOf(fx.repo)), b = s.attempts.find(x => x.attempt_id === a.attempt_id);

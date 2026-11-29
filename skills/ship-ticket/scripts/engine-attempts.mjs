@@ -5,14 +5,14 @@
  * barrier, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { schedule, admit } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, retireOrLeave, LIVE, leaderStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
@@ -209,15 +209,42 @@ const unquiet = (S, a, item) => {
   pushJudgment(S, 'quiescence_unknown', a.node, `cannot prove process group ${a.pgid ?? a.pid} has exited; nothing recorded`);
 };
 
+/** Upper bound on a launcher envelope (a few hundred bytes in practice): a larger or non-regular file is not one. */
+const ENVELOPE_CAP = 64 * 1024;
+
 /**
- * D10: whether worker envelope `env` of attempt `a` is a COMPLETED valid result: the launcher's own envelope for THIS attempt
- * (its schema, `attempt_id` equal to the attempt's, `stdout_file` bound to the attempt's `out_file`), record()'s success
- * predicate (exit 0, no spawn error, a provider result) AND its ownership check (a snapshot is available and every change is
- * inside its write set or a verified RUN-STATE append). Read-only (no event). Anything else keeps the strict path.
+ * D10 (RCA-D10-ROUND2): THE one way `settle` obtains a worker's result from disk. Returns `{ raw, env }`: `raw` whether any
+ * file sits at the attempt's envelope path, `env` the validated result or null (NO RESULT). Valid means: a regular file of at
+ * most ENVELOPE_CAP bytes (lstat: never a symlink) holding the launcher's envelope for THIS attempt (`schema`, `attempt_id`
+ * equal to the attempt's, `stdout_file` bound to the attempt's `out_file`), not older than the attempt's launch record
+ * (`ended_at` and the file's mtime at or after `started_at`), AND the launcher itself is done: this engine process awaited
+ * its exit (`owned`), the boot ended, or its leader pid is gone or proven reused (another start time). While the launcher
+ * leader is alive, an on-disk envelope is not a completion signal.
+ */
+export function workerResult(a, { owned = false, bootEnded = false } = {}) {
+  let st;
+  try { st = lstatSync(a.envelope_file); } catch { return { raw: false, env: null }; }
+  const none = { raw: true, env: null };
+  if (!st.isFile() || st.size > ENVELOPE_CAP) return none;
+  let env;
+  try { env = JSON.parse(readFileSync(a.envelope_file, 'utf8')); } catch { return none; }
+  if (!env || typeof env !== 'object' || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return none;
+  const since = Date.parse(a.started_at ?? ''), ended = Date.parse(env.ended_at ?? '');
+  if (!Number.isFinite(since) || !Number.isFinite(ended) || ended < since || st.mtimeMs < since) return none;
+  if (!owned && !bootEnded && a.pid) {
+    const now = processInfo(a.pid);
+    if (now.alive && !differentStart(now, a.leader_start ?? null)) return none; // the launcher is still running
+  }
+  return { raw: true, env };
+}
+
+/**
+ * D10: whether the VALIDATED worker result `env` (workerResult) is a successful completion: record()'s success predicate
+ * (exit 0, no spawn error, a provider result) AND its ownership check (a snapshot is available and every change is inside
+ * its write set or a verified RUN-STATE append). Read-only (no event).
  */
 export function completedValid(E, a, env) {
-  if (!env || env.schema !== ENVELOPE_SCHEMA || env.attempt_id !== a.attempt_id || env.stdout_file !== a.out_file) return false;
-  if (env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
@@ -240,16 +267,18 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the sweep).
   const how = { owned, bootEnded };
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
-  let env = io.readJson(a.envelope_file);
-  if (!env && a.status === 'intent') { // never released: no pid was recorded
+  // D10 (RCA-D10-ROUND2): every consumer below takes the worker's result ONLY from workerResult().
+  let { raw, env } = workerResult(a, how);
+  if (!raw && a.status === 'intent') { // never released: no pid was recorded
     if (await retire(S, a, E.alive, 'abandoned', how)) item.state = 'pending'; else unquiet(S, a, item);
     return;
   }
   if (!env) {
     let alive = E.alive(a.pgid);
-    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); env = io.readJson(a.envelope_file); }
-    env ??= io.readJson(a.envelope_file);
-    if (!env && alive === true) return 'live';
+    for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
+    if (!env) ({ raw, env } = workerResult(a, how));
+    if (!env && alive === true) return 'live'; // a live group, or a launcher still running beside an on-disk envelope: never signalled
+    if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
   if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);

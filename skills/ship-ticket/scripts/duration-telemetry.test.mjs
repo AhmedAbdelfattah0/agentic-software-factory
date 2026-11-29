@@ -19,7 +19,7 @@ import { validateEngineDag } from './engine-dag.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { retireOrLeave, retireRunner } from './engine-quiesce.mjs';
-import { completedValid } from './engine-attempts.mjs';
+import { workerResult } from './engine-attempts.mjs';
 import { waitUntil } from './engine-test-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -159,11 +159,79 @@ test('D10 R1-D status shows the leftover note of a completed attempt (diagnosis 
   assert.equal(st.out.live_attempts, undefined, 'nothing is live');
 });
 
-test('D10 R1-A a planted envelope is not completed evidence: wrong schema, another attempt id or an unbound stdout never counts as a valid result', () => {
-  const a = { attempt_id: 'att-1', out_file: '/x/att-1.out', provider: 'claude' };
-  const env = { schema: 'ship-ticket-engine-envelope-v1', attempt_id: 'att-1', stdout_file: '/x/att-1.out', exit_code: 0, spawn_error: null };
-  for (const bad of [{ ...env, schema: undefined }, { ...env, attempt_id: 'att-2' }, { ...env, stdout_file: '/tmp/forged.out' }, { exit_code: 0, stdout_file: '/x/att-1.out' }])
-    assert.equal(completedValid({}, a, bad), false, JSON.stringify(bad));
+
+// ---------------------------------------------------------------- round 2 (RCA-D10-ROUND2): ONE reader of the worker's result
+
+/** A run whose node `a` hangs, its driver SIGKILLed after the release: returns { fx, a } with the worker group alive. */
+async function orphan(t) {
+  const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { hang: true } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const script = join(fx.root, 'crash-driver.mjs');
+  writeFileSync(script, `import { drive } from ${JSON.stringify(pathToFileURL(join(HERE, 'run-engine.mjs')).href)};
+const ctx = JSON.parse(process.argv[2]);
+await drive({ ...ctx, verifySubscription: () => true, handleSignals: false,
+  hooks: { boundary(name) { if (name === 'after-release') process.kill(process.pid, 'SIGKILL'); } } });
+`);
+  const c = spawnSync(process.execPath, [script, JSON.stringify({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1', dagFile: fx.dagFile })], { env: fx.env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(c.signal, 'SIGKILL', c.stderr);
+  assert.ok(await waitUntil(() => fx.runs('a').length === 1, 20000), 'the worker runs');
+  const a = fx.readState().attempts.find(x => x.node === 'a');
+  t.after(() => { try { process.kill(-a.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  return { fx, a };
+}
+const goneGroup = async (pgid) => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } assert.ok(await waitUntil(() => { try { process.kill(-pgid, 0); return false; } catch { return true; } }, 10000)); };
+const envelopeOf = (a, over = {}) => ({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, signal: null, spawn_error: null,
+  stdout_file: a.out_file, ended_at: new Date().toISOString(), ...over });
+const VALID_OUT = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } });
+async function resumeState(fx) { const { resume } = await import('./run-engine.mjs'); await resume(fx.ctx()); return fx.readState(); }
+
+for (const [what, over] of [['another attempt id', (a) => ({ attempt_id: 'att-forged' })], ['stdout bound elsewhere', () => ({ stdout_file: '/tmp/d10-forged.out' })],
+  ['a stale envelope (ended before the attempt started)', (a) => ({ ended_at: new Date(Date.parse(a.started_at) - 60000).toISOString() })]]) {
+  test(`D10 R2 an envelope with ${what}, its group gone: NO RESULT, strict (never done, the lock kept)`, { skip: WIN_SKIP }, async (t) => {
+    const { fx, a } = await orphan(t);
+    await goneGroup(a.pgid);
+    writeFileSync(a.out_file, VALID_OUT);
+    writeFileSync(a.envelope_file, JSON.stringify(envelopeOf(a, over(a))));
+    const S = await resumeState(fx), b = S.attempts.find(x => x.attempt_id === a.attempt_id);
+    assert.notEqual(S.nodes.a.state, 'done');
+    assert.equal(b.status, 'unknown', JSON.stringify(b));
+    assert.equal(S.locks['db:test'], a.attempt_id, 'the lock is kept');
+    assert.ok(S.judgments.some(j => j.code === 'quiescence_unknown'));
+  });
+}
+
+test('D10 R2 a correctly shaped envelope planted while the launcher is still alive is no completion: the group is not signalled, the attempt stays running', { skip: WIN_SKIP }, async (t) => {
+  const { fx, a } = await orphan(t);
+  writeFileSync(a.out_file, VALID_OUT);
+  writeFileSync(a.envelope_file, JSON.stringify(envelopeOf(a)));
+  const S = await resumeState(fx), b = S.attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.ok(pidAlive(a.pgid), 'never signalled because of an on-disk envelope');
+  assert.equal(b.status, 'launched');
+  assert.notEqual(S.nodes.a.state, 'done');
+  assert.equal(S.locks['db:test'], a.attempt_id);
+});
+
+test('D10 R2 a valid envelope of a finished launcher with its group gone is accepted: done, the lock released (no stall)', { skip: WIN_SKIP }, async (t) => {
+  const { fx, a } = await orphan(t);
+  await goneGroup(a.pgid);
+  writeFileSync(a.out_file, VALID_OUT);
+  writeFileSync(a.envelope_file, JSON.stringify(envelopeOf(a)));
+  const S = await resumeState(fx), b = S.attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.equal(S.nodes.a.state, 'done', JSON.stringify(b));
+  assert.deepEqual([b.status, b.quiesced, S.locks['db:test']], ['exited', true, undefined]);
+});
+
+test('D10 R2 workerResult is the one reader: shape, binding, freshness and the launcher being done decide; owned means awaited', (t) => {
+  const a = { attempt_id: 'att-1', out_file: '/x/att-1.out', started_at: new Date(Date.now() - 5000).toISOString(), pid: process.pid, leader_start: null };
+  const dir = join(fixture(t, {}).root, 'env');
+  mkdirSync(dir, { recursive: true });
+  a.envelope_file = join(dir, 'e.json');
+  assert.deepEqual(workerResult(a), { raw: false, env: null }, 'no file: no result');
+  writeFileSync(a.envelope_file, JSON.stringify(envelopeOf(a)));
+  assert.equal(workerResult(a).env, null, 'its launcher pid (here this live process) is alive: not done');
+  assert.equal(workerResult(a, { owned: true }).env.attempt_id, 'att-1', 'awaited by this engine process: done');
+  writeFileSync(a.envelope_file, 'x'.repeat(70 * 1024));
+  assert.deepEqual(workerResult(a, { owned: true }), { raw: true, env: null }, 'oversized: not an envelope');
 });
 
 test('D10 R1-B a proof/check runner that exits non-zero is a FAILED attempt (strict), and a passing one with binding drift is not valid either', async () => {
@@ -256,6 +324,8 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false \} = \{\}\)/, 'settle takes no timeout or deadline flag');
   assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, \(\) => completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
+  assert.match(settle, /workerResult\(a, how\)/, 'settle obtains the worker result only through workerResult');
+  assert.doesNotMatch(attempts, /readJson\(a\.envelope_file\)/, 'no second reader of the envelope (RCA-D10-ROUND2)');
 
   const runner = body(src('engine-io.mjs'), 'export function gateRunner(');
   assert.equal((runner.match(/setTimeout\(/g) ?? []).length, 1);

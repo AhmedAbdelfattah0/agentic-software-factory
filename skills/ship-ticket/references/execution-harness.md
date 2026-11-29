@@ -364,7 +364,10 @@ accepted frame with exit 0; for every runner no binding drift) and whose group c
 best-effort retire, then a `leftover_process` note on the attempt, its locks released, and the result is recorded, but
 only when the group is attributable (the launching engine process settles it, or its identity is verified). A group of
 unknown identity (a dead leader with live members, a reused pid), a failed attempt or one without a valid result keeps
-`quiescence_unknown` and its locks. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
+`quiescence_unknown` and its locks. A worker's result is read from disk in exactly one place (`engine-attempts.mjs` `workerResult`): the
+launcher's own envelope for that attempt (schema, attempt id, stdout bound to the attempt's output file, not older than the
+attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
+anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
