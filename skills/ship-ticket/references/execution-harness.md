@@ -411,7 +411,10 @@ path) is applied to the export, imported or not: a changed one is overlaid, a de
 invalidates RED. RED exports follow git: a directory exists only while it holds a tracked file, so a spec must not depend
 on an empty directory; CI on a fresh clone is the arbiter. Every RED input the export copies (specs, imported helpers, own-write inputs) must
 be part of the Git-defined candidate (on the base, or tracked or untracked-not-ignored in the candidate); a file that exists
-only in the work tree (ignored) makes the renewal refuse `red_input_not_in_candidate`. Every overlay path has one canonical
+only in the work tree (ignored, and not listed by candidate-id) makes the renewal refuse `red_input_not_in_candidate`.
+Limit: a file removed from the index (`git rm --cached`), ignored and left on disk is still listed and hashed by
+candidate-id, so RED reads those bytes although the ship commit lacks them; an imported helper then fails to load on a fresh
+clone (CI catches it), but a fixture read with `existsSync`/`readFileSync` can yield a vacuous RED that CI does not catch. Every overlay path has one canonical
 spelling (NFC, no `./`; absolute, escaping or NUL paths refuse `red_input_path_invalid`) and every input is read by one
 reader whose membership is candidate-id's own (`candidate-id.mjs --entries`, additive: the listed entries the identity
 hashes, so deletions, ignored files and the pinned exclusions are decided there): an unlisted path is refused

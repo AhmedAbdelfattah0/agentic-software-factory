@@ -42,7 +42,7 @@ function parseArgs(argv) {
     else fail(`unknown or incomplete argument: ${arg}`);
   }
 
-  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>]');
+  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>] [--entries]');
   if ([repo, base, ...excludes].some((value) => value === undefined)) fail('an option is missing its value');
   return { repo: resolve(repo), base, excludes, listEntries };
 }
