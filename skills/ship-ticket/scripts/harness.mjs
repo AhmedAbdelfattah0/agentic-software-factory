@@ -570,9 +570,10 @@ function cpuTimes(reading) {
  * inside the policy's 15..30 s sample gap, and the PLAUSIBILITY check holds: the total tick delta (all five fields, all cores,
  * in ms) is within 0.9x..1.1x of cores x clock delta (exact integers; the live ratio was 0.99, and a false null only makes the
  * host conservative). A larger mismatch means the CPU interval is not the sampled interval (a delayed read, a suspended host,
- * a counter in other units). WORST CASE for a host 100% busy over the sampled gap and idle outside it: the bracket lets the end
- * read run at most 1 s past t_ms, so at the 15 s minimum gap at most 1 s of idle per core enters the interval (busy >= 15/16 =
- * 93.75%), and the band alone caps any idle extension at 10% (busy >= 1/1.1 = 90.9%): both stay above the 75% hold threshold.
+ * a counter in other units). WORST CASE for a host 100% busy over the sampled gap and idle outside it: the bracket lets EACH
+ * read run up to 1 s past its t_ms, so at the 15 s minimum gap up to 1 s of the busy time can be lost (start read late) while
+ * idle time enters (end read late), and the band admits ticks up to 110%: busy >= 14 / (1.1 x 15) = 14/16.5 = ~84.85% (a
+ * delay of 1 s at both reads was measured at 933334 ppm), still above the 75% hold threshold, so the host still holds.
  */
 function cpuBusyPpm(prev, cur, dtMs, cores) {
   if (prev === null || cur === null || prev.length !== cores || cur.length !== cores || !isInt(dtMs)
