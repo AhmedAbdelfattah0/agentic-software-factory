@@ -19,7 +19,7 @@ import { judgment, note, closure, scope, under, overlap, providerOk, clampTimeou
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
-import { recordRepaired, candidateReader } from './engine-succession.mjs';
+import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
@@ -78,16 +78,21 @@ export function budgetVerdict(E, phase) {
 // ---- RED barrier ------------------------------------------------------------------------------
 
 /** What changed since RED evidence `ev` was accepted ({ changed, moved }), or null when it still binds. */
-export function redChanges(E, ev) {
+export function redChanges(E, ev, readers) {
   const { S, ctx } = E;
   E.baseCommit ??= baseCommit(ctx.repoRoot, S);
-  const changed = Object.entries(ev.spec_digests ?? {}).filter(([f, digest]) => io.repoFileDigest(ctx.repoRoot, f) !== digest).map(([f]) => f);
+  // PR-4b: a succession RED binds its inputs in candidate-id's representation (base_tree.overlay), never by raw work-tree bytes
+  // (a CRLF checkout of an LF blob is unchanged); frozen evidence has no base_tree and keeps the raw spec-digest compare
+  const recorded = new Set((ev.base_tree?.overlay ?? []).map(x => x.from));
+  const changed = Object.entries(ev.spec_digests ?? {}).filter(([f]) => !ev.base_tree || !recorded.has(canonPath(f) ?? f))
+    .filter(([f, digest]) => io.repoFileDigest(ctx.repoRoot, f) !== digest).map(([f]) => f);
   // PR-4b: on a succession run the overlaid test inputs RED executed in the base tree (base_tree.overlay: helpers, designed
   // baseline harnesses) bind it too; frozen evidence carries no base_tree, so every other run reads spec digests only, as before
   // read through the ONE reader that recorded them (engine-succession.mjs candidateReader): an absence holds only while Git
   // lists nothing at the path; a symlink there, or anything outside the Git-defined candidate, differs from the record
   if (ev.base_tree?.overlay?.length) {
-    const R = candidateReader(ctx.repoRoot, ev.base_tree.commit, S.pinned_exclusions ?? []);
+    const key = ev.base_tree.commit, R = readers?.get(key) ?? candidateReader(ctx.repoRoot, key, S.pinned_exclusions ?? []);
+    readers?.set(key, R); // `readers` (optional): one candidate listing shared by one freshness pass
     for (const x of ev.base_tree.overlay) if (!changed.includes(x.from) && R.digestOf(x.from) !== x.digest) changed.push(x.from);
   }
   const moved = ev.base_commit !== undefined && ev.base_commit !== E.baseCommit;

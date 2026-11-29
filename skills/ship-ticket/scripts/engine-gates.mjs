@@ -155,14 +155,15 @@ function barrierNeeded(S) {
  * (`gate red`), or the spec and base are restored to the old evidence's bytes (RED_RESTORED).
  */
 export async function refreshRed(E, transient) {
+  const readers = new Map(); // PR-4b: one candidate listing per pass (succession evidence only)
   for (const d of barrierNeeded(E.S)) {
     const ev = E.S.gates.red[d];
-    const what = ev && redChanges(E, ev);
+    const what = ev && redChanges(E, ev, readers);
     if (what) invalidateRed(E, d, what);
     const inv = E.S.gates.red_invalid?.[d];
     if (!inv) continue;
     if (inv.rerun) {
-      if (!redChanges(E, inv.evidence)) { E.S.gates.red[d] = inv.evidence; delete E.S.gates.red_invalid[d]; note(E.S, 'RED_RESTORED', { node: d }); }
+      if (!redChanges(E, inv.evidence, readers)) { E.S.gates.red[d] = inv.evidence; delete E.S.gates.red_invalid[d]; note(E.S, 'RED_RESTORED', { node: d }); }
       continue;
     }
     const before = E.S.attempts.length;

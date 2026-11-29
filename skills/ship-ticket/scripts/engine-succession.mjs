@@ -191,12 +191,9 @@ export function candidateReader(root, commit, exclusions = []) {
     if (bytes.length !== e.size || sha256hex(bytes) !== e.sha256) return { path: c, code: 'red_input_changed' };
     return { path: c, bytes };
   };
-  const digestOf = (rel) => {
-    const c = canonPath(rel), e = c === null ? null : listed.get(c);
-    if (c === null) return 'refused:red_input_path_invalid';
-    if (!e) return inBase(root, commit, c) ? 'base' : 'missing';
-    return e.kind === 'file' ? `sha256:${e.sha256}` : e.kind === 'deleted' ? 'missing' : `refused:${e.kind}`;
-  };
+  // through read() (the same component walk and verification): 'sha256:<listed>' (what candidate-id hashes), 'missing'
+  // (deleted, or nothing the candidate holds), 'base' (unlisted: unchanged against the base), or `refused:<code>`
+  const digestOf = (rel) => { const r = read(rel); return r.bytes ? `sha256:${listed.get(r.path).sha256}` : r.base ? 'base' : r.absent || r.unlisted ? 'missing' : `refused:${r.code}`; };
   const inCandidate = (c) => listed.has(c) && listed.get(c).kind !== 'deleted';
   /** The base blob of an unchanged path (Git-defined: the base is the approved tree), raw bytes, or null. */
   const baseBytes = (c) => { const b = spawnSync('git', ['--no-replace-objects', ...ISOLATED, 'cat-file', 'blob', `${commit}:${c}`], { cwd: root, env: exportEnv(), maxBuffer: 256 * 1024 * 1024 }); return b.status === 0 ? b.stdout : null; };
@@ -270,7 +267,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
     if (r.code) return no(r.code, [`${r.path} is not a regular repository file: refused`]);
     if (r.absent) { absent.push(r.path); continue; } // deleted by the candidate: deleted in the export too (applied, and bound)
     if (r.code === undefined && r.base) { // unchanged against the base: the export already holds those bytes
-      if (path === from) continue;
+      if (path === from) { entries.push({ path, from, bytes: null, digest: 'base' }); continue; } // recorded (freshness: still unlisted), not copied
       const bytes = R.baseBytes(r.path);
       if (!bytes) return no('red_input_changed', [`${r.path}: the base blob cannot be read`]);
       entries.push({ path, from, bytes, digest: 'base' });
@@ -278,7 +275,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
     }
     if (r.unlisted) return no('red_input_not_in_candidate', [`${r.path} exists only in the work tree (ignored, excluded or not part of the candidate): `
       + 'a RED input must be part of the candidate identity (tracked or untracked-not-ignored, not pinned-excluded); add it to the candidate']);
-    entries.push({ path, from, bytes: r.bytes, digest: `sha256:${sha256hex(r.bytes)}` });
+    entries.push({ path, from, bytes: r.bytes, digest: R.digestOf(r.path) });
   }
   return { ok: true, overlay: entries.sort((a, b) => (a.path < b.path ? -1 : 1)), absent: [...new Set(absent)].sort() };
 }
@@ -440,6 +437,7 @@ export async function prepareRedTree(E, node, specs, commit, depsFor) {
     exportBaseTree(root, commit, dir);
     const placed = [];
     for (const { path, from, bytes, digest: d } of o.overlay) { // the bytes candidateReader read: the only source of overlay bytes
+      if (bytes === null) { placed.push({ path, from, digest: d }); continue; } // base-backed and unchanged: the export holds it
       mkdirSync(join(dir, posix.dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), bytes);
       placed.push({ path, from, digest: d });
@@ -802,9 +800,9 @@ export function generationReview(S, input, candidate) {
 export function successionShipRefusal(E) {
   const S = E.S;
   if (!successionOn(S)) return null;
-  const base = S.base.merge_base;
+  const base = S.base.merge_base, readers = new Map(); // one candidate listing per freshness pass
   const stale = Object.entries(S.nodes).filter(([, n]) => (n.redSpecs ?? []).length && n.state !== 'cancelled')
-    .filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base || (S.gates.red[d].base_tree && redChanges(E, S.gates.red[d]))).map(([d]) => d); // the recorded overlay revalidated through the one reader
+    .filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base || (S.gates.red[d].base_tree && redChanges(E, S.gates.red[d], readers))).map(([d]) => d); // the recorded overlay revalidated through the one reader
   if (stale.length) return no('red_renewal_pending', [`RED of ${stale.join(', ')} is not recorded on the current base ${base} (gate red renews it on the approved base)`]);
   const gen = (S.succession?.generations ?? []).findLast(x => x.review_required);
   if (!gen) return null;

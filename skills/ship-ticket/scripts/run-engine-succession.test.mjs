@@ -1151,3 +1151,42 @@ test('RE-O1 an overlaid RED input that leaves the candidate after RED (ignored l
   ok(fx.gate('review', passReview('rx1', candidate(fx, stateOf(fx)))));
   refused(fx.gate('ship-ready', {}), 'red_renewal_pending');
 });
+
+// ------------------------------------------------------------------ freshness in candidate-id's representation (single-source round 1)
+
+test('RF-CRLF a Git-clean base spec checked out with CRLF (core.autocrlf) is not invalidated: RED stays valid, ship-ready accepts; a real edit still invalidates', { skip: SKIP }, (t) => {
+  const SPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\ntest('fails on assertion', () => { assert.equal(value(), 2); });\n";
+  const { fx, o } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'spec/red.test.mjs': SPEC },
+    nodes: [{ id: 'r', writes: ['spec'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/marker.txt': 'r ran\n' } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  o.git('config', 'core.autocrlf', 'true');
+  rmSync(join(fx.repo, 'spec', 'red.test.mjs')); o.git('checkout', '--', 'spec/red.test.mjs');
+  assert.ok(readFileSync(join(fx.repo, 'spec', 'red.test.mjs'), 'utf8').includes('\r\n'), 'the work tree holds CRLF');
+  assert.equal(o.git('status', '--porcelain', '--', 'spec/red.test.mjs'), '', 'and Git reports it clean');
+  ok(fx.gate('red', { node: 'r', command: 'unit' }));
+  ok(fx.cli('drive'));
+  let S = stateOf(fx);
+  assert.ok(S.gates.red.r && !S.gates.red_invalid?.r, 'RED is not invalidated by the CRLF representation');
+  ok(fx.gate('review', passReview('rx1', candidate(fx, S))));
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), SPEC.replace("equal(value(), 2)", "equal(value(), 3)"));
+  const after = fx.gate('ship-ready', {}); // a genuine edit of the spec still never ships (drift of the frozen node, or RED unbound)
+  assert.equal(after.status, 2, after.stdout);
+  assert.ok(['post_freeze_drift', 'red_renewal_pending'].includes(after.out?.code), after.stdout);
+});
+
+test('RF-ANCESTOR freshness uses the same reader: a listed helper whose ancestor directory became a symlink is no longer the recorded digest', { skip: FS_SKIP }, async (t) => {
+  const { candidateReader } = await import('./engine-succession.mjs');
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-anc-')));
+  t.after(() => spawnSync('rm', ['-rf', repo]));
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
+  git('init', '-q'); mkdirSync(join(repo, 'spec', 'lib'), { recursive: true }); writeFileSync(join(repo, 'spec', 'lib', 'h.mjs'), 'v1\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const commit = git('rev-parse', 'HEAD').stdout.trim();
+  writeFileSync(join(repo, 'spec', 'lib', 'h.mjs'), 'v2\n');
+  const before = candidateReader(repo, commit, []).digestOf('spec/lib/h.mjs');
+  assert.match(before, /^sha256:/);
+  mkdirSync(join(repo, 'elsewhere')); writeFileSync(join(repo, 'elsewhere', 'h.mjs'), 'v2\n');
+  rmSync(join(repo, 'spec', 'lib'), { recursive: true }); symlinkSync('../elsewhere', join(repo, 'spec', 'lib'));
+  assert.notEqual(candidateReader(repo, commit, []).digestOf('spec/lib/h.mjs'), before, 'an identical byte stream through a symlinked ancestor is not the recorded input');
+});
