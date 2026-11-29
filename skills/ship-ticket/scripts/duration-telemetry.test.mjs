@@ -291,6 +291,7 @@ const TIMER_SITES = {
   'host-admit.mjs': [1, 'post-exit wait for the admitted group to vanish before the claim release; never a kill'],
   'launcher.mjs': [5, 'post-exit drain, resource sampler, signal re-raise: all after or beside the provider, never a kill of it'],
   'supervisor.mjs': [1, 'delay() of the post-envelope QUIESCE_WAIT_MS'],
+  'publish-ops.mjs': [1, 'delay() of the post-envelope QUIESCE_WAIT_MS (PR-6a publish ops, same settle shape as the supervisor)'],
   'lib/durable-io.mjs': [1, 'delay() between lock and fsync retries'],
 };
 
