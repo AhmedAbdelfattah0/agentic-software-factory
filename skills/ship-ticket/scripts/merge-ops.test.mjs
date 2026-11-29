@@ -292,6 +292,9 @@ test('owner 2026-11-29: Branch Protection is OPTIONAL: absent, non-strict or unr
   const none = await run({ world: { rules: [] } });
   assert.deepEqual([none.r.acted, none.r.outcome, mergeCalls(none.c.worldFile).length], [true, 'merged', 1], JSON.stringify(none.r.failures));
   assert.deepEqual(none.r.protection, { branch: 'not protected', rules: 'read', required: [], merge_queue: false, up_to_date_rule: false });
+  // a malformed rule entry is ignored, and the note says so
+  const odd = await run({ world: { rules: [null, { type: 'required_status_checks', parameters: { required_status_checks: 'x' } }] } });
+  assert.deepEqual([odd.r.outcome, odd.r.protection.rules], ['merged', 'read (2 malformed entries ignored)']);
   // a refused rules endpoint (HTTP 403 on a plan without rulesets) with a readable branch: proceeds, recorded as unreadable
   const forbidden = await run({ world: { fail: { [`repos/${REPO}/rules/branches/`]: true } } });
   assert.deepEqual([forbidden.r.outcome, mergeCalls(forbidden.c.worldFile).length], ['merged', 1], JSON.stringify(forbidden.r.failures));
@@ -369,7 +372,7 @@ test('after the marker only a DEFINITE allow-listed refusal is benign', async (t
   // a timeout (status null) or an unlisted error is NOT a refusal: it stays unconfirmed (ambiguous -> probes)
   for (const merge of ['timeout', 'refuse_unlisted']) {
     const x = await run({ merge });
-    assert.deepEqual([x.r.acted, x.r.outcome], [true, 'unconfirmed'], merge);
+    assert.deepEqual([x.r.acted, x.r.outcome, existsSync(`${x.c.inputFile}.acting`), mergeCalls(x.c.worldFile).length], [true, 'unconfirmed', true, 1], `${merge}: ambiguous, the marker kept, one merge call`);
   }
   const listed = await run({ merge: 'refuse_static' });
   assert.deepEqual([listed.r.outcome, listed.r.refusal, mergeCalls(listed.c.worldFile).length], ['provider_refused', 'GraphQL: Pull Request is not mergeable (mergePullRequest)', 1], 'an allow-listed GitHub refusal, its message kept');

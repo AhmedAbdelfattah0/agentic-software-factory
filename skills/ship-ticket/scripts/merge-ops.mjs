@@ -499,15 +499,18 @@ export function requiredChecks(gh, repo, ref) {
   const B = branch.ok && isObj(branch.value) ? branch.value : null;
   const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
   const rulesR = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
-  const rules = rulesR.ok && Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat().filter((r) => isObj(r) && typeof r.type === 'string') : null;
+  const raw = rulesR.ok && Array.isArray(rulesR.value) && rulesR.value.every(Array.isArray) ? rulesR.value.flat() : null;
+  const rules = raw ? raw.filter((r) => isObj(r) && typeof r.type === 'string') : null;
   const names = (xs) => (Array.isArray(xs) ? xs.map((c) => (typeof c === 'string' ? c : c?.context)).filter((c) => typeof c === 'string' && c) : []);
   const rsc = (rules ?? []).filter((r) => r.type === 'required_status_checks');
+  // a dropped entry: not an object with a string type, or a required_status_checks rule without a readable names list
+  const ignored = raw ? raw.length - rules.length + rsc.filter((r) => !Array.isArray(r.parameters?.required_status_checks)).length : 0;
   const summary = B?.protected === true && isObj(B.protection?.required_status_checks) ? B.protection.required_status_checks : null;
   const required = [...new Set([...rsc.flatMap((r) => names(r.parameters?.required_status_checks)), ...(summary ? [...names(summary.contexts), ...names(summary.checks)] : [])])].sort();
   const merge_queue = (rules ?? []).some((r) => r.type === 'merge_queue');
   const protection = {
     branch: tip === null ? `unreadable (${branch.ok ? 'malformed' : branch.reason})` : B.protected === true ? 'protected' : B.protected === false ? 'not protected' : 'protection flag not returned',
-    rules: rules ? 'read' : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason}): no extra required checks known, no merge queue detected, org required workflows not checked`,
+    rules: rules ? (ignored ? `read (${ignored} malformed entries ignored)` : 'read') : `unreadable (${rulesR.ok ? 'malformed' : rulesR.reason}): no extra required checks known, no merge queue detected, org required workflows not checked`,
     required, merge_queue,
     // informational only, never a gate: a readable ruleset asks for the head to be up to date (GitHub then refuses a stale merge)
     up_to_date_rule: rules ? rsc.some((r) => r.parameters?.strict_required_status_checks_policy === true) : null };
