@@ -296,19 +296,19 @@ test('owner 2026-11-29: Branch Protection is OPTIONAL: absent, non-strict or ref
   // a malformed rule entry is ignored, and the note says so
   const odd = await run({ world: { rules: [null, { type: 'required_status_checks', parameters: { required_status_checks: 'x' } }, { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 5 }, { context: 'lint' }] } }] } });
   // MALFORMED is not missing (Codex round 2): a 200 whose structure is not as documented is a provider anomaly -> a wait
-  assert.deepEqual([odd.r.outcome, codes(odd.r.failures), odd.r.protection.rules, mergeCalls(odd.c.worldFile).length], ['held', ['rules_unreadable'], 'unreadable (rules malformed: 3 entries)', 0]);
+  assert.deepEqual([odd.r.outcome, codes(odd.r.failures), odd.r.protection.rules, mergeCalls(odd.c.worldFile).length], ['held', ['rules_unreadable'], 'unreadable (rules malformed: 3 entries (type "required_status_checks"))', 0]);
   // a rule of an UNRELATED type, whatever its parameters, is normal: ignored
   const unrelated = await run({ world: { rules: [{ type: 'pull_request', parameters: 'anything' }, { type: 'deletion' }] } });
   assert.deepEqual([unrelated.r.outcome, unrelated.r.protection.rules], ['merged', 'read'], JSON.stringify(unrelated.r.failures));
   // a DEFINITE refusal of the rules endpoint (HTTP 403 on a plan without rulesets, or 404) with a readable branch: proceeds
-  for (const code of [403, '403-upgrade', 404]) {
+  for (const code of ['403-upgrade', 404]) { // the two OBSERVED "not available" answers (consumer repository)
     const x = await run({ world: { fail: { [RULES]: code } } });
     assert.deepEqual([x.r.outcome, mergeCalls(x.c.worldFile).length], ['merged', 1], `${code}: ${JSON.stringify(x.r.failures)}`);
     assert.match(x.r.protection.rules, new RegExp(`^not available \\(exit 1: HTTP ${String(code).slice(0, 3)}\\): no rules, no merge queue, org required workflows not checked$`));
     assert.deepEqual([x.r.protection.required, x.r.protection.merge_queue], [[], false]);
   }
   // any OTHER rules failure (rate limit 429, 5xx, timeout, a malformed body) is a WAIT: an undetected merge queue would enqueue
-  for (const [label, world] of [['429', { fail: { [RULES]: 429 } }], ['403 secondary rate limit', { fail: { [RULES]: '403-rate' } }], ['403 abuse detection', { fail: { [RULES]: '403-abuse' } }], ['403 SAML', { fail: { [RULES]: '403-saml' } }], ['500', { fail: { [RULES]: true } }], ['timeout', { fail: { [RULES]: 'timeout' } }], ['malformed', { rules: { wrong: 'type' } }]]) {
+  for (const [label, world] of [['429', { fail: { [RULES]: 429 } }], ['403 secondary rate limit', { fail: { [RULES]: '403-rate' } }], ['403 Resource not accessible by integration (a permission failure)', { fail: { [RULES]: 403 } }], ['403 abuse detection', { fail: { [RULES]: '403-abuse' } }], ['403 SAML', { fail: { [RULES]: '403-saml' } }], ['500', { fail: { [RULES]: true } }], ['timeout', { fail: { [RULES]: 'timeout' } }], ['malformed', { rules: { wrong: 'type' } }]]) {
     const x = await run({ world });
     assert.deepEqual([x.r.acted, x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], [false, 'held', ['rules_unreadable'], 0], `${label}: ${JSON.stringify(x.r.failures)}`);
     assert.match(x.r.protection.rules, /^unreadable \(/, label);
@@ -346,6 +346,18 @@ test('provider-read REGISTRY: every endpoint merge-ops reads is registered and r
   assert.ok(used.length >= 14, `readValidated call sites: ${used.length}`);
   for (const n of used) assert.ok(Object.hasOwn(PROVIDER_READS, n), `unregistered provider read: ${n}`);
   for (const [n, e] of Object.entries(PROVIDER_READS)) assert.ok(used.includes(n) || (e.within && used.includes(e.within)), `registered but never read: ${n}`);
+  // REGISTRY-LEVEL assertions (Opus round 4 MINOR-3: a duplicate caller check must not mask a dropped schema requirement)
+  const item = (n, x) => PROVIDER_READS[n].item(x), body = (n, x) => PROVIDER_READS[n].body(x);
+  assert.deepEqual([item('environments', { name: 'prod' }), item('environments', {}), item('environments', { name: '' }), item('environments', { name: 5 })], [true, false, false, false]);
+  assert.deepEqual([item('rules', { type: 'pull_request' }), item('rules', { type: 'license_compliance_scanning' }), item('rules', { type: 'oops' }), item('rules', { type: '' })], [true, true, false, false]);
+  const run0 = { id: 1, status: 'completed', head_sha: HEAD, conclusion: 'success' };
+  assert.deepEqual([item('workflow_runs', run0), item('workflow_runs', { ...run0, name: null }), item('workflow_runs', { ...run0, conclusion: null }), item('workflow_runs', { ...run0, status: 'queued', conclusion: null })], [true, true, false, true]);
+  const pr0 = greenWorld().pr; const { draft, ...noDraft } = pr0;
+  assert.deepEqual([body('pull', pr0), body('pull', noDraft), body('pull', { ...pr0, draft: 'no' })], [true, true, false]);
+  assert.deepEqual([body('repo', { allow_merge_commit: null, allow_squash_merge: null })], [false], 'null allow_* (no push access) waits');
+  // the rule types are the complete documented list (25, OpenAPI repository-rule-detailed), sorted, unique
+  const { RULE_TYPES } = await import('./merge-ops.mjs');
+  assert.deepEqual([RULE_TYPES.length, new Set(RULE_TYPES).size, [...RULE_TYPES].sort().join()], [25, 25, RULE_TYPES.join()]);
   const run = async (over) => { const c = child(t, over); return { r: await c.run(), c }; };
   const CR = `repos/${REPO}/commits/${HEAD}/check-runs`, RUNS = `repos/${REPO}/actions/runs?`, JOBS = `repos/${REPO}/actions/runs/900/attempts/1/jobs`;
   const TREE = `repos/${REPO}/git/trees/`, BLOB = `repos/${REPO}/git/blobs/`, RULES = `repos/${REPO}/rules/branches/`;
@@ -371,6 +383,25 @@ test('provider-read REGISTRY: every endpoint merge-ops reads is registered and r
     await assert.doesNotReject(async () => { x = await run({ world }); }, label);
     assert.deepEqual([x.r.acted, x.r.outcome, codes(x.r.failures).includes(code), mergeCalls(x.c.worldFile).length], [false, 'held', true, 0], `${label}: ${JSON.stringify(x.r.failures)}`);
   }
+  // Codex final check: each registry entry is tight enough
+  const RUN = { id: 900, run_attempt: 1, status: 'completed', head_sha: HEAD };
+  const ENVS = `repos/${REPO}/environments`;
+  const tight = [
+    ['a completed run with a null conclusion', { raw: { [RUNS]: [{ total_count: 1, workflow_runs: [{ ...RUN, conclusion: null }] }] } }, 'ci_unreadable'],
+    ['a completed run with an unknown conclusion', { raw: { [RUNS]: [{ total_count: 1, workflow_runs: [{ ...RUN, conclusion: 'oops' }] }] } }, 'ci_unreadable'],
+    ['a rule of an unknown type', { raw: { [RULES]: [[{ type: 'oops' }]] } }, 'rules_unreadable'],
+    ['environments pages without total_count', { raw: { [ENVS]: [{ environments: [] }] } }, 'deploy_coupling_unreadable'],
+    ['workflow-run pages without total_count', { raw: { [RUNS]: [{ workflow_runs: [{ ...RUN, conclusion: 'success' }] }] } }, 'ci_unreadable'],
+  ];
+  for (const [label, world, code] of tight) {
+    const x = await run({ world });
+    assert.deepEqual([x.r.outcome, codes(x.r.failures).includes(code), mergeCalls(x.c.worldFile).length], ['held', true, 0], `${label}: ${JSON.stringify(x.r.failures)}`);
+  }
+  const unknownRule = await run({ world: { raw: { [RULES]: [[{ type: 'oops' }]] } } });
+  assert.match(unknownRule.r.protection.rules, /oops/, 'the unknown rule type is named in the wait note');
+  // an in-progress run's null conclusion is documented and fine (it waits as in progress, not as unreadable)
+  const prog = await run({ world: { raw: { [RUNS]: [{ total_count: 1, workflow_runs: [{ ...RUN, status: 'in_progress', conclusion: null }] }] } } });
+  assert.deepEqual([prog.r.outcome, codes(prog.r.failures)], ['held', ['ci_runs_in_progress']], JSON.stringify(prog.r.failures));
   // EXTRA undocumented keys are allowed; a complete, well-formed read with matching sizes proceeds
   const extra = await run({ world: { raw: { [TREE]: { truncated: false, sha: 'x', url: 'u', tree: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1', size: Buffer.byteLength(wf), mode: '100644' }] },
     [BLOB]: { encoding: 'base64', content: b64, size: Buffer.byteLength(wf), node_id: 'n' } } } });
@@ -380,7 +411,7 @@ test('provider-read REGISTRY: every endpoint merge-ops reads is registered and r
 test('deploy coupling stays fail-closed beside the best-effort rules read: environments, trees and blobs unreadable wait; a readable org required workflow rule parks', async (t) => {
   const run = async (over) => { const c = child(t, over); return { r: await c.run(), c }; };
   const RULES = `repos/${REPO}/rules/branches/`;
-  for (const [label, fail] of [['environments', { [RULES]: 403, [`repos/${REPO}/environments`]: true }], ['tree', { [`repos/${REPO}/git/trees/`]: true }], ['blob', { [`repos/${REPO}/git/blobs/`]: true }]]) {
+  for (const [label, fail] of [['environments', { [RULES]: '403-upgrade', [`repos/${REPO}/environments`]: true }], ['tree', { [`repos/${REPO}/git/trees/`]: true }], ['blob', { [`repos/${REPO}/git/blobs/`]: true }]]) {
     const x = await run({ world: { fail } });
     assert.deepEqual([x.r.outcome, codes(x.r.failures), mergeCalls(x.c.worldFile).length], ['held', ['deploy_coupling_unreadable'], 0], label);
   }
@@ -442,7 +473,7 @@ test('malformed protection fields are a WAIT (rules_unreadable), never a merge w
   const ruleset = () => greenWorld();
   const classic = () => greenWorld({ rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [{ context: 'test' }] } } } });
   const strictIdx = (w) => w.rules.findIndex((r) => r.type === 'required_status_checks');
-  const RULES = /^unreadable \(rules malformed: 1 entries\)$/, CLASSIC = /^protected \(required_status_checks malformed\)$/;
+  const RULES = /^unreadable \(rules malformed: 1 entries/, CLASSIC = /^protected \(required_status_checks malformed\)$/;
   const fields = [
     ['rule type', ruleset, (w) => `rules.${strictIdx(w)}.type`, 'rules', RULES],
     ['rule parameters', ruleset, (w) => `rules.${strictIdx(w)}.parameters`, 'rules', RULES],

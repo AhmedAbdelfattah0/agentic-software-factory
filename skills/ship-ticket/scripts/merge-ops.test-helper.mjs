@@ -109,7 +109,7 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)
-    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs.map((r) => ({ head_sha: W.pr.head.sha, conclusion: null, ...r })), 'workflow_runs'));
+    if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs.map((r) => ({ head_sha: W.pr.head.sha, conclusion: r.status === 'completed' ? 'success' : null, ...r })), 'workflow_runs'));
     let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
     if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));
     m = /\/check-runs\/(\d+)\/annotations/.exec(path);

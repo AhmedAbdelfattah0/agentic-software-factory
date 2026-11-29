@@ -65,12 +65,15 @@
  * every result from that read on (not on an invalid input or the already-merged shortcut, which return before it), and what
  * they enforce is RESPECTED: their required check names must be present on the head, and a required merge queue is
  * `merge_queue_unsupported`. A missing protection or a DEFINITE refusal of the rules endpoint (HTTP 404, or a 403 saying the
- * feature or resource is not available: ghJson `refused`; never a rate limit, abuse detection or SAML 403) is "no extra
+ * feature is not available, the observed "Upgrade to GitHub Pro" wording: ghJson `refused`; never a permission, rate-limit,
+ * abuse-detection or SAML 403) is "no extra
  * required names, no queue, org required workflows not checked": never a wait, never a park. MALFORMED is not missing: a
  * rule entry without a string type, a required_status_checks rule or classic summary without its documented lists, or a
  * protection flag that is not a boolean is a provider wait (`rules_unreadable`), like any OTHER rules failure (timeout, 5xx,
  * 429, any other 403, a malformed body): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory
- * control, and a dropped required name would merge without it. A rule of an unrelated type is ignored. The
+ * control, and a dropped required name would merge without it. A rule of a DOCUMENTED type the Factory does not use is ignored
+ * (GitHub still enforces it at merge time: at worst a benign refusal); a type outside the complete documented list (RULE_TYPES,
+ * from the GitHub OpenAPI description) waits, named in the note, until the list gains it (a one-line change). The
  * BRANCH read itself (the live base tip, a plain repository read) is required: unreadable -> a wait (`base_tip_unreadable`).
  * INTERNAL MERGE SERIALIZATION (RCA-PR6B-SIBLING-HOLD-ROUND2): serialized at the ACT, not at the launch. Right before its
  * marker, the merge child exclusively creates the act CLAIM of its repository + base branch (`<wave journal dir>/merge-claims`,
@@ -382,17 +385,17 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
 /**
  * One read-only `gh api` call -> { ok, value } | { ok: false, reason, refused }. `pages`: --paginate --slurp (an array of pages).
  * The reason keeps the `HTTP nnn` gh prints on stderr. `refused` is a DEFINITE "not available here": HTTP 404 (the resource or
- * feature is missing), or an HTTP 403 whose message says the feature or resource is not available. Source: on the consumer
+ * feature is missing), or an HTTP 403 whose message says the feature is not available. Source: on the consumer
  * repository, rulesets returned 403 "Upgrade to GitHub Pro" and branch protection 404 (OBSERVED, ASSESS-STORECRAFT-CICD-
- * 2026-11-29 :98/:408). `Resource not accessible` is accepted as the same class at the coordinator's direction (UNVERIFIED
- * there). Any other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout are NOT refused.
+ * 2026-11-29 :98/:408). Only that wording counts: `Resource not accessible by integration` is a token PERMISSION failure, not
+ * an unavailable feature, so it WAITS like every other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout.
  */
 function ghJson(gh, path, { pages = false } = {}) {
   const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
   if (r.status !== 0) {
     const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
     return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
-      refused: !r.timedOut && !limited && (http === '404' || (http === '403' && /Upgrade to GitHub Pro|Resource not accessible/i.test(String(r.stderr ?? '')))) };
+      refused: !r.timedOut && !limited && (http === '404' || (http === '403' && /Upgrade to GitHub Pro or make this repository public to enable this feature/i.test(String(r.stderr ?? '')))) };
   }
   try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
 }
@@ -402,7 +405,7 @@ function ghJson(gh, path, { pages = false } = {}) {
  * itself), every page before the last must be full (`per_page`), and when pages carry `total_count` every total must be the
  * same safe integer and equal the collected items. Anything else is incomplete: `{ ok: false }`, never a partial list.
  */
-function ghList(gh, path, key = null, perPage = 100) {
+function ghList(gh, path, key = null, perPage = 100, requireTotal = false) {
   const r = ghJson(gh, path, { pages: true }); // (called only by readValidated)
   if (!r.ok) return r;
   if (!Array.isArray(r.value) || !r.value.length) return { ok: false, reason: 'no pages' };
@@ -411,6 +414,7 @@ function ghList(gh, path, key = null, perPage = 100) {
   if (lists.slice(0, -1).some((l) => l.length !== perPage)) return { ok: false, reason: 'incomplete: a short page before the last' };
   const items = lists.flat();
   const totals = key === null ? [] : r.value.map((p) => p.total_count);
+  if (requireTotal && totals.some((n) => n === undefined)) return { ok: false, reason: 'incomplete: a page without its documented total_count' };
   if (totals.some((n) => n !== undefined) && !(totals.every((n) => Number.isSafeInteger(n) && n >= 0) && new Set(totals).size === 1 && totals[0] === items.length))
     return { ok: false, reason: `incomplete: ${items.length} items, total_count ${JSON.stringify([...new Set(totals)])}` };
   return { ok: true, items, pages: r.value };
@@ -430,23 +434,38 @@ const V = {
   obj: (shape) => (v) => isObj(v) && Object.entries(shape).every(([k, p]) => (k.endsWith('?') ? !Object.hasOwn(v, k.slice(0, -1)) || p(v[k.slice(0, -1)]) : Object.hasOwn(v, k) && p(v[k]))),
 };
 const RSC_LIST = V.arr(V.obj({ context: V.nstr }));
+/**
+ * The COMPLETE documented repository rule types: the 25 `type` enums of `repository-rule-detailed` (the GET rules/branches item)
+ * in github/rest-api-description api.github.com.json at d560905bbf50d79e40d6a006ce2e5834cfd86a31 (fetched 2026-11-29). The
+ * three that matter here are enforced (required_status_checks names, merge_queue, workflows); every other DOCUMENTED type is
+ * ignored: GitHub itself still enforces it at merge time, so an ignored rule can only produce a benign refusal, never an unsafe
+ * merge. Only a type NOT in this list (a new GitHub rule, or an empty or non-string type) waits, named in the note; adding the
+ * new type here (one line) releases it. Trade-off: liveness for a brand-new rule type in exchange for never misreading one.
+ */
+export const RULE_TYPES = Object.freeze(['branch_name_pattern', 'code_coverage', 'code_quality', 'code_scanning', 'commit_author_email_pattern',
+  'commit_message_pattern', 'committer_email_pattern', 'copilot_code_review', 'creation', 'deletion', 'file_extension_restriction', 'file_path_restriction',
+  'license_compliance_scanning', 'max_file_path_length', 'max_file_size', 'merge_queue', 'non_fast_forward', 'pull_request', 'required_deployments',
+  'required_linear_history', 'required_signatures', 'required_status_checks', 'tag_name_pattern', 'update', 'workflows']);
+/** The documented conclusions of a COMPLETED workflow run; a run not completed has a null conclusion. */
+const RUN_CONCLUSIONS = Object.freeze(['success', 'failure', 'cancelled', 'skipped', 'timed_out', 'neutral', 'action_required', 'stale', 'startup_failure']);
 export const PROVIDER_READS = Object.freeze({
-  pull: { body: V.obj({ number: V.int, state: V.nstr, merged: V.bool, draft: V.bool, mergeable: V.nullable(V.bool), mergeable_state: V.nstr,
+  pull: { body: V.obj({ number: V.int, state: V.nstr, merged: V.bool, 'draft?': V.bool, mergeable: V.nullable(V.bool), mergeable_state: V.nstr,
     merge_commit_sha: V.nullable(V.str), head: V.obj({ sha: V.sha }), base: V.obj({ ref: V.nstr, sha: V.sha, repo: V.obj({ full_name: V.nstr }) }) }) },
   compare: { body: V.obj({ merge_base_commit: V.obj({ sha: V.sha }) }) },
   branch: { body: V.obj({ name: V.nstr, protected: V.bool, commit: V.obj({ sha: V.sha }), 'protection?': V.obj({}) }) },
   // the classic summary of a PROTECTED branch (branch.protection.required_status_checks), validated by requiredChecks
   branch_protection_summary: { within: 'branch', body: V.obj({ 'enforcement_level?': V.nstr, contexts: V.arr(V.nstr), checks: RSC_LIST }) },
-  rules: { pages: null, item: (r) => V.obj({ type: V.nstr })(r) && (r.type !== 'required_status_checks' || V.obj({ parameters: V.obj({ required_status_checks: RSC_LIST }) })(r)) },
+  rules: { pages: null, item: (r) => V.obj({ type: V.oneOf(...RULE_TYPES) })(r) && (r.type !== 'required_status_checks' || V.obj({ parameters: V.obj({ required_status_checks: RSC_LIST }) })(r)) },
   status: { body: V.obj({ state: V.nstr, statuses: V.arr(V.obj({ context: V.nstr, state: V.oneOf('error', 'failure', 'pending', 'success') })) }) },
-  workflow_runs: { pages: 'workflow_runs', item: V.obj({ id: V.int, status: V.nstr, head_sha: V.sha, conclusion: V.nullable(V.nstr), 'run_attempt?': V.int,
-    'name?': V.str, 'event?': V.str, 'workflow_id?': V.int, 'created_at?': V.str }) },
-  check_runs: { pages: 'check_runs', item: V.obj({ id: V.int, name: V.nstr, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str), 'output?': V.obj({ 'annotations_count?': V.int }) }) },
-  jobs: { pages: 'jobs', item: V.obj({ id: V.int, run_id: V.int, status: V.nstr, conclusion: V.nullable(V.str) }) },
+  workflow_runs: { pages: 'workflow_runs', total: true, item: (r) => V.obj({ id: V.int, status: V.nstr, head_sha: V.sha, conclusion: V.nullable(V.nstr), 'run_attempt?': V.int,
+    'name?': V.nullable(V.str), 'event?': V.str, 'workflow_id?': V.int, 'created_at?': V.str })(r) && (r.status !== 'completed' || RUN_CONCLUSIONS.includes(r.conclusion)) },
+  check_runs: { pages: 'check_runs', total: true, item: V.obj({ id: V.int, name: V.nstr, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str), 'output?': V.obj({ 'annotations_count?': V.int }) }) },
+  jobs: { pages: 'jobs', total: true, item: V.obj({ id: V.int, run_id: V.int, status: V.nstr, conclusion: V.nullable(V.str) }) },
   annotations: { pages: null, item: V.obj({}) },
-  environments: { pages: 'environments', item: V.obj({ name: V.nstr }) },
+  environments: { pages: 'environments', total: true, item: V.obj({ name: V.nstr }) },
   tree: { body: V.obj({ truncated: V.bool, tree: V.arr(V.obj({ path: V.nstr, type: V.oneOf('blob', 'tree', 'commit'), sha: V.nstr, 'size?': V.int })) }) },
   blob: { body: V.obj({ encoding: V.oneOf('base64'), content: V.str, size: V.int }) },
+  // a token without push access reads these as null: repo_settings_unreadable, a visible wait (Opus round 4 MINOR-2)
   repo: { body: V.obj({ allow_merge_commit: V.bool, allow_squash_merge: V.bool }) },
 });
 /** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
@@ -454,10 +473,11 @@ function readValidated(gh, name, path) {
   const S = PROVIDER_READS[name];
   if (!S) return { ok: false, reason: `unregistered read ${name}` };
   if (Object.hasOwn(S, 'pages')) {
-    const r = ghList(gh, path, S.pages);
+    const r = ghList(gh, path, S.pages, 100, S.total === true);
     if (!r.ok) return r;
-    const bad = r.items.filter((x) => { try { return !S.item(x); } catch { return true; } }).length;
-    return bad ? { ok: false, reason: `${name} malformed: ${bad} entries` } : r;
+    const bad = r.items.filter((x) => { try { return !S.item(x); } catch { return true; } });
+    const types = [...new Set(bad.filter((x) => isObj(x) && typeof x.type === 'string').map((x) => x.type))];
+    return bad.length ? { ok: false, reason: `${name} malformed: ${bad.length} entries${types.length ? ` (type ${types.map((x) => JSON.stringify(x)).join(', ')})` : ''}` } : r;
   }
   const r = ghJson(gh, path);
   if (!r.ok) return r;
