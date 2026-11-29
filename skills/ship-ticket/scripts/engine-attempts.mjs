@@ -262,7 +262,11 @@ export function workerResult(a, { owned = false, bootEnded = false } = {}) {
 /**
  * D10 (RCA-D10-ROUND2, round 3): the supervisor's and the publish ops' launch op `o` (supervisor-journal.mjs) read through
  * the SAME owner: its attempt id, its envelope and `.out` paths, its launcher pid and start time, and its receipt (written
- * just before the spawn) as the start of the attempt. No receipt: no result.
+ * just before the spawn) as the start of the attempt. No receipt: no result. An op's attempt id (`<op>.a<n>`) does not
+ * change across its re-acts, so it does not exclude a previous run of the same op: what does is act() deleting the
+ * envelope, `.out` and receipt before it writes the new receipt, and an op being re-acted only after its earlier leader
+ * is proven gone. (A same-user process restoring an old envelope after that cleanup could be accepted within the 2 s
+ * timestamp tolerance: a documented limit.)
  */
 export function opResult(o) {
   let started = null;

@@ -16,6 +16,7 @@ import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PR
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
+import * as SUP_ATT from './engine-attempts.mjs';
 import { prepareAgentTask } from './carrier.mjs';
 import { startLauncher as realStartLauncher } from './engine-io.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -478,13 +479,13 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   const drive = Object.values(J().ops).find((x) => x.op === 'drive');
   assert.ok(drive, `the real next named drive: ${JSON.stringify(t1.out.tickets)}`);
   assert.equal(drive.gen, `s${seq0}`, 'the op id generation is the real engine seq');
-  await waitFor(() => existsSync(drive.files.envelope), 'the real drive finished');
+  await waitFor(() => existsSync(drive.files.envelope) && !leaderAlive(drive.pid), 'the real drive finished (its launcher exited)');
   const t2 = await tick(o, deps);
   assert.equal(J().ops[drive.op_id].result.outcome, 'ran');
   assert.ok(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq > seq0, 'the real drive moved the engine seq');
   assert.deepEqual(t2.out.tickets['T-1'].dispatched?.map((x) => x.op_id.split(':')[2]), ['review.primary', 'review.second'],
     `the drive output was accepted as --last and the next step is the review: ${JSON.stringify(t2.out.tickets)}`);
-  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => existsSync(leg.files.envelope), leg.op_id);
+  for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
   await tick(o, deps);
   assert.equal(J().blocked['T-1'].code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
 });
@@ -554,6 +555,21 @@ test('D10 R3 (RCA-D10-ROUND2 at the second reader): an envelope planted while a 
     assert.equal(journal(dir).blocked.T1, undefined, 'never Blocked');
     assert.ok(leaderAlive(), 'not signalled');
   }
+});
+
+test('D10 R4 (TOCTOU): a valid envelope seen while the leader was alive, then the leader gone at the identity probe: the owner is read again and the op is recorded ran, never lost', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await tick(opts(dir), worldDeps(dir));
+  const d = Object.values(journal(dir).ops).find((o) => o.op === 'drive');
+  await waitFor(() => existsSync(d.files.envelope) && !leaderAlive(d.pid), 'the drive finished');
+  // the two reads, injected: the first sees the leader alive (no result), the identity probe finds the group gone
+  let reads = 0;
+  const opResultSeam = (o) => (++reads === 1 ? { raw: true, env: null } : SUP_ATT.opResult(o));
+  await tick(opts(dir), worldDeps(dir, { opResult: opResultSeam, isAlive: () => false }));
+  const o = journal(dir).ops[d.op_id];
+  assert.ok(reads >= 2, 'the owner was read again after the identity probe');
+  assert.equal(o.state, 'recorded');
+  assert.equal(o.result.outcome, 'ran', JSON.stringify(o.result));
 });
 
 test('D10 R3: a review leg whose launcher is alive is never recorded from a planted exit_code-only envelope or a forged .out (no Block, the leg keeps running)', { skip: SKIP }, async (t) => {

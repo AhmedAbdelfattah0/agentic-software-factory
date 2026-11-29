@@ -202,6 +202,7 @@ const defaultDeps = () => ({
   verifySubscription,
   startLauncher,
   isAlive: (pgid) => groupAlive(pgid),
+  opResult, // D10: the one owner of a launch op's result (engine-attempts.mjs); a seam only for the TOCTOU test
   armClock: undefined, // the real clock (arming only); tests pass a testClock()
   sweepClock: undefined, // resolveSweepClock: no clock while MEASUREMENT_QUALIFIED is false
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
@@ -445,7 +446,11 @@ async function settle(J, ctx, o) {
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
   // D10 (RCA-D10-ROUND2): the op's result comes ONLY from the one owner: this attempt's launcher envelope, once the launcher
   // is done; a planted or foreign envelope, or one beside a running launcher, is no result (the op stays in progress).
-  const { env } = opResult(o);
+  let { env } = deps.opResult(o);
+  // D10 (round 4, TOCTOU): a valid envelope seen while the leader was alive is no result; when the identity probe then
+  // finds the leader gone, read the one owner AGAIN (as the engine's own settle does) before classifying a lost op.
+  const id = env ? null : groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
+  if (id === 'gone') ({ env } = deps.opResult(o));
   const spent = (o.probes ?? 0) >= MAX_PROBES; // budget spent, ticket Blocked: only proven quiescence can still settle it
   const bounded = async (code, note) => {
     if (spent) return o;
@@ -465,7 +470,6 @@ async function settle(J, ctx, o) {
     }
     return J.move(o.op_id, 'recorded', { result });
   }
-  const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
   if (id === 'verified') return o; // still running, however long (D10: elapsed time never ends it)
   if (o.state === 'acted' && id === 'gone') {
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
