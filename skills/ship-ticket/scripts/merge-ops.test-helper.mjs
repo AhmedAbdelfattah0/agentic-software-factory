@@ -34,7 +34,7 @@ export function greenWorld(over = {}) {
     pr: { number: 7, state: 'open', merged: false, draft: false, mergeable: true, mergeable_state: 'clean', merge_commit_sha: null, head: { sha: HEAD, ref: 'feat/T1' }, base: { ref: 'main', sha: BASE, repo: { full_name: REPO } } },
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
     check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false, commit: { sha: BASE } }, status: { state: 'success', statuses: [] }, jobs: { '900-1': [job] }, annotations: {},
-    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE], rulesets: { 1: { id: 1, current_user_can_bypass: 'never', bypass_actors: [] } },
+    environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE], rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: 'never', bypass_actors: [] } },
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
     fail: {}, merge: 'apply', ...over };

@@ -73,9 +73,18 @@
  * the GitHub REST shapes verified (by the Opus round-3 review) against: github/rest-api-description api.github.com.json;
  * docs.github.com/en/rest/repos/rules; /en/rest/branches/branch-protection; /en/rest/branches/branches;
  * about-protected-branches; about-rulesets; cli/cli pkg/cmd/pr/merge/merge.go. Every field is checked by
- * TYPE and VALUE: a malformed structure is unreadable (a wait), a malformed enforcement field (`bypass_actors` not a real empty
- * array, `current_user_can_bypass` not exactly 'never', `strict`/`enabled` not exactly true, `admin` not exactly false) is
- * not enforcing (park); an absent, null or wrongly typed field is never the permissive value. The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
+ * TYPE and VALUE: a malformed structure is unreadable (a wait); a malformed enforcement field (ruleset `enforcement` not exactly
+ * 'active', `current_user_can_bypass` not exactly 'never', `bypass_actors` present but not an array or non-empty,
+ * `strict`/`enabled` not exactly true, `admin` not exactly false) is not enforcing (park). The ONE designed exception:
+ * `bypass_actors` absent/null/[] counts as enforcing ONLY together with `current_user_can_bypass === 'never'` (it is returned
+ * only to ruleset writers). No other absent, null or wrongly typed field is the permissive value.
+ * OWNER NOTES (documented, no code): (a) the classic required_status_checks endpoint likely returns 404 to a pull-only or
+ * non-admin token, so the `admin === false` path probably WAITS forever in practice (liveness only, never a merge);
+ * (b) fixture gap: a ruleset-protected branch may read `protected: true` with summary `enforcement_level: 'off'` (handled as
+ * "no classic checks", the ruleset path still decides); (c) a PR retargeted to another base after the reads is not bound at
+ * the merge (reconcileMerge does not check base.ref): the same TRACK-A family; (d) the meaning of `current_user_can_bypass`
+ * and `permissions.admin` for a NON-USER credential (an app or deploy token) is unverified.
+ * The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
  * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
  * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
  * the provider message in its record. A timeout, transport or rate-limit error, or unknown message stays ambiguous.
@@ -486,7 +495,8 @@ export function captureCi(gh, repo, head, dir) {
 /**
  * The required checks of the base branch: rulesets (`rules/branches`, type required_status_checks) plus classic protection
  * (`branches/<ref>`: protection.required_status_checks contexts/checks); and whether a merge queue is required. -> { required,
- * merge_queue } | { unreadable }. An empty set means none is declared (reported, not assumed green beyond the snapshot).
+ * merge_queue, tip (the live base tip or null), strict (up-to-date checks enforced against the merging token), bypass (why
+ * not, or null) } | { unreadable }. An empty set means none is declared (reported, not assumed green beyond the snapshot).
  */
 export function requiredChecks(gh, repo, ref) {
   if (typeof ref !== 'string' || !ref) return { unreadable: 'no base ref' };
@@ -495,7 +505,8 @@ export function requiredChecks(gh, repo, ref) {
   const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
   if (!branch.ok) return { unreadable: `branch ${branch.reason}` };
   // round 3: every protection field is validated by TYPE and VALUE. A malformed structure is unreadable (a wait); a malformed
-  // enforcement field is NOT enforcing (park). An absent, null or wrongly typed field is never read as the permissive value.
+  // enforcement field is NOT enforcing (park). The one designed exception is `bypass_actors` absent/null/[] together with
+  // `current_user_can_bypass === 'never'`; no other absent, null or wrongly typed field is read as the permissive value.
   const bad = (what) => ({ unreadable: `${what} malformed` });
   const ctxList = (xs, objs) => Array.isArray(xs) && xs.every((c) => (objs ? isObj(c) && typeof c.context === 'string' && c.context : typeof c === 'string' && c));
   if (!Array.isArray(rules.value) || !rules.value.every(Array.isArray)) return bad('branch rules');
@@ -528,8 +539,10 @@ export function requiredChecks(gh, repo, ref) {
     // to users with write access to the ruleset: NOT RETURNED (absent/null) is informational when the token is 'never'; a value
     // of the wrong type, or a listed actor, is not enforcing (fail closed)
     const actorsOk = actors === undefined || actors === null || (Array.isArray(actors) && actors.length === 0);
-    if (who === 'never' && actorsOk) { strict = true; break; }
-    bypass = `ruleset ${r.ruleset_id}: current_user_can_bypass ${JSON.stringify(who ?? null)}, bypass_actors ${Array.isArray(actors) ? `${actors.length} actor(s)` : actors === undefined || actors === null ? 'not returned' : `of the wrong type (${JSON.stringify(actors)})`}`;
+    // defence in depth: only an ACTIVE ruleset enforces (evaluate/disabled/absent/other: not enforcing)
+    const active = rs.value?.enforcement === 'active';
+    if (active && who === 'never' && actorsOk) { strict = true; break; }
+    bypass = `ruleset ${r.ruleset_id}: enforcement ${JSON.stringify(rs.value?.enforcement ?? null)}, current_user_can_bypass ${JSON.stringify(who ?? null)}, bypass_actors ${Array.isArray(actors) ? `${actors.length} actor(s)` : actors === undefined || actors === null ? 'not returned' : `of the wrong type (${JSON.stringify(actors)})`}`;
   }
   if (!strict && B.protected) {
     // the branch summary says no required status checks are enforced: nothing further to read, not strict (MINOR-2)

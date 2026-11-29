@@ -312,7 +312,7 @@ test('round 2: strict counts only when the MERGING credential cannot bypass it; 
   const run = async (world) => { const c = child(t, { world }); return { r: await c.run(), c }; };
   const bypassable = (x) => x.r.outcome === 'needs_owner_authority' && x.r.failures.some((f) => f.code === 'base_update_not_enforced');
   // rulesets: the strict rule's ruleset must read current_user_can_bypass === 'never'
-  for (const who of ['always', 'pull_requests_only', 'exempt']) assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, current_user_can_bypass: who } } })), who);
+  for (const who of ['always', 'pull_requests_only', 'exempt']) assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: who } } })), who);
   assert.equal((await run({ rulesets: {} })).r.outcome, 'held', 'the ruleset is unreadable: a wait');
   // classic: strict + enforce_admins, or an actor without admin; an admin with admins not enforced can bypass
   const classic = (over) => ({ rules: [], classic_rsc: { strict: true, contexts: ['test'], checks: [] }, branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'non_admins', contexts: ['test'], checks: [] } } }, ...over });
@@ -330,10 +330,10 @@ test('round 2: strict counts only when the MERGING credential cannot bypass it; 
   assert.ok(bypassable(await run({ rules: [], branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'off', contexts: [], checks: [] } } } })), 'checks off');
   // Opus round 3: `enforcement_level: 'everyone'` is not a documented value; it never stands in for enforce_admins
   assert.notEqual((await run(classic({ branch: { name: 'main', protected: true, commit: { sha: BASE }, protection: { required_status_checks: { enforcement_level: 'everyone', contexts: ['test'], checks: [] } } }, repo_settings: { allow_merge_commit: true, permissions: { admin: true } }, enforce_admins: { enabled: false } }))).r.outcome, 'merged', 'enforcement_level everyone does not bind an admin token');
-  assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, current_user_can_bypass: 'never', bypass_actors: [{ actor_type: 'RepositoryRole', actor_id: 5 }] } } })), 'bypass actors listed');
+  assert.ok(bypassable(await run({ rulesets: { 1: { id: 1, enforcement: 'active', current_user_can_bypass: 'never', bypass_actors: [{ actor_type: 'RepositoryRole', actor_id: 5 }] } } })), 'bypass actors listed');
 });
 
-test('round 3: every protection field is checked by TYPE and VALUE; absent, null or wrongly typed is never the permissive value (no merge)', async (t) => {
+test('round 3: every protection field is checked by TYPE and VALUE; absent, null or wrongly typed never merges (the one designed case: bypass_actors not returned with current_user_can_bypass never)', async (t) => {
   const clone = (o) => JSON.parse(JSON.stringify(o));
   const setPath = (obj, path, v) => { const ks = path.split('.'); let o = obj; for (const k of ks.slice(0, -1)) o = o[k]; if (v === undefined) delete o[ks.at(-1)]; else o[ks.at(-1)] = v; return obj; };
   const ruleset = () => greenWorld({ bypass: 1 }); // the default world: a strict ruleset rule, ruleset 1 never bypassable
@@ -351,6 +351,7 @@ test('round 3: every protection field is checked by TYPE and VALUE; absent, null
     ['required check context', ruleset, (w) => `rules.${strictIdx(w)}.parameters.required_status_checks.0.context`],
     ['ruleset_id', ruleset, (w) => `rules.${strictIdx(w)}.ruleset_id`],
     ['current_user_can_bypass', ruleset, () => 'rulesets.1.current_user_can_bypass'],
+    ['ruleset enforcement', ruleset, () => 'rulesets.1.enforcement'],
     ['protected', classic, () => 'branch.protected'],
     ['protection.required_status_checks', classic, () => 'branch.protection.required_status_checks'],
     ['enforcement_level', classic, () => 'branch.protection.required_status_checks.enforcement_level'],
@@ -370,11 +371,17 @@ test('round 3: every protection field is checked by TYPE and VALUE; absent, null
   }
   // bypass_actors (returned only to ruleset writers): not returned + 'never' is enforcing; not returned + another answer parks;
   // a wrong type or a listed actor parks
-  const rs = (actors, who = 'never') => { const w = ruleset(); w.rulesets[1] = { id: 1, current_user_can_bypass: who, ...(actors === undefined ? {} : { bypass_actors: actors }) }; return w; };
+  const rs = (actors, who = 'never') => { const w = ruleset(); w.rulesets[1] = { id: 1, enforcement: 'active', current_user_can_bypass: who, ...(actors === undefined ? {} : { bypass_actors: actors }) }; return w; };
   for (const a of [undefined, null, []]) assert.equal((await child(t, { world: rs(a) }).run()).outcome, 'merged', `bypass_actors ${JSON.stringify(a)} + never`);
   for (const [a, who] of [[undefined, 'always'], [null, 'pull_requests_only'], [undefined, null], [undefined, 5], [{ wrong: 'type' }, 'never'], ['x', 'never'], [[{ actor_id: 1 }], 'never']]) {
     const r = await child(t, { world: rs(a, who) }).run();
     assert.ok(r.outcome === 'needs_owner_authority' && codes(r.failures).includes('base_update_not_enforced'), `bypass_actors ${JSON.stringify(a)} + ${who}: ${JSON.stringify(r.failures)}`);
+  }
+  // a ruleset that is not ACTIVE (evaluate mode, disabled, or another value) enforces nothing (Fable MINOR-1)
+  for (const e of ['evaluate', 'disabled', 'ACTIVE']) {
+    const w = ruleset(); w.rulesets[1].enforcement = e;
+    const r = await child(t, { world: w }).run();
+    assert.ok(r.outcome === 'needs_owner_authority' && codes(r.failures).includes('base_update_not_enforced'), `enforcement ${e}: ${JSON.stringify(r.failures)}`);
   }
   // permissions.admin: with admins NOT enforced, only a real boolean false lets a token count as unable to bypass
   for (const v of [undefined, null, 'false', 0]) {
