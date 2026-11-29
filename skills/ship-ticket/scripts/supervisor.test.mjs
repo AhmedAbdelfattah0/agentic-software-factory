@@ -733,7 +733,22 @@ const TERMINAL_PATTERNS = [
   ['park', /\bparked:\s*'([a-z_]+)'/g],
   ['failed', /\.state = 'failed'; (?:item\.)?reason = '([^':]+)/g],
   ['max', /\b(MAX_[A-Z_]+)\b/g],
+  // PR-6b merge-ops (#166 included): a pending failure HOLDS the merge (a wait), a hard one PREVENTS it, an authority one parks
+  ['merge-held', /\bpending\(\s*(?:[^,'()]*\?\?\s*)?'([a-z_]+)'/g],
+  ['merge-prevented', /\bhard\('([a-z_]+)'/g],
+  ['merge-authority', /\bauthority\('([a-z_]+)'/g],
+  ['merge-claim', /code: '(claim_publish_unsupported)'/g],
 ];
+/** PR-6b merge waits are re-evaluated every tick with no count (D11 B2); their cell is the merge-ops source contract, not the table. */
+const MERGE_WAIT = 'merge-ops: held, re-evaluated every tick, no pending-attempt limit';
+const MERGE_HELD = ['base_tip_unreadable', 'candidate_unreadable', 'ci_billing_blocked', 'ci_not_green', 'ci_runs_in_progress', 'ci_status_pending', 'ci_status_unreadable',
+  'ci_unreadable', 'deploy_coupling_unreadable', 'engine_state_moved', 'engine_state_unreadable', 'merge_base_unreadable', 'merge_child_error', 'merge_input_invalid',
+  'mergeability_unknown', 'migration_order_pending', 'pr_unreadable', 'range_unbound', 'repo_settings_unreadable', 'required_check_missing', 'rules_unreadable',
+  'worktree_unreadable', 'sibling_merge_unsettled', 'unknown' /* `mergeable_state:<state ?? 'unknown'>`: GitHub still computing mergeability */];
+const MERGE_PREVENTED = ['base_moved', 'base_ref_mismatch', 'candidate_not_head', 'candidate_unknown', 'ci_failed', 'current_stage_obligation_open', 'head_moved',
+  'local_gates_not_green', 'local_gates_not_on_final_head', 'merge_method_unavailable', 'merge_queue_unsupported', 'pr_already_merged', 'pr_draft', 'pr_identity_mismatch',
+  'pr_merged_other_base', 'pr_merged_other_head', 'pr_not_mergeable', 'pr_not_open', 'range_moved', 'range_unbound', 'review_not_exact_head', 'review_not_passed',
+  'second_opinion_pass_unproven', 'ship_ready_not_on_final_head', 'stage_record_unreadable', 'worktree_head_mismatch', 'worktree_not_clean'];
 const REGISTRY = {
   'block:ambiguous_unresolved': ['protocol', 'an effect that may have happened is never replayed (MAX_PROBES probes that RAN; a probe that could not run counts none)'],
   'block:identity_unknown': ['protocol', 'the same replay protection for a live-but-unverified group'],
@@ -784,6 +799,10 @@ const REGISTRY = {
   'max:MAX_FAILED_ROUNDS': ['protocol', 'the two-failed-review-rounds rule (mandatory RCA)'], 'max:MAX_REVIEW_REPAIRS': ['protocol', 'one repair per review execution'],
   'max:MAX_PROVE_BATCHES': ['protocol', 'dead path (inventory E2)'], 'max:MAX_PROBES': ['protocol', 'replay protection of an ambiguous effect'],
   'max:MAX_RETRIES': ['wait', 'the one automatic infra retry, then a transient failure the supervisor marks', 'drive x provider/infra node failure (no envelope, wrote nothing)'],
+  ...Object.fromEntries(MERGE_HELD.map((c) => [`merge-held:${c}`, ['wait', 'a provider read, CI or sibling claim not settled yet: the merge is held', MERGE_WAIT]])),
+  ...Object.fromEntries(MERGE_PREVENTED.map((c) => [`merge-prevented:${c}`, ['coded', 'a real merge condition (failed CI, a moved head or base, a refusal): prevented with its failures as evidence']])),
+  'merge-authority:deploy_coupling_not_covered': ['protocol', 'a deployment coupling the approved scope does not cover needs the owner\'s authority'],
+  'merge-claim:claim_publish_unsupported': ['wait', 'the merge claim cannot be published here (hard links, permissions): held, nothing sent', MERGE_WAIT],
 };
 
 test('D11 terminal-exit inventory (RCA-D11-ROUND4): every terminal exit in the code is registered; every wait cell is in the recovery table', () => {
@@ -794,9 +813,14 @@ test('D11 terminal-exit inventory (RCA-D11-ROUND4): every terminal exit in the c
   assert.deepEqual(unregistered, [], 'an unregistered terminal exit: classify it (coded / protocol / owner / wait with its table cell)');
   for (const [k, [cls, why, cell]] of Object.entries(REGISTRY)) {
     assert.ok(['coded', 'protocol', 'owner', 'wait'].includes(cls) && why, k);
+    if (cls === 'wait' && cell === MERGE_WAIT) continue; // checked once below against the merge-ops source
     if (cls === 'wait') assert.ok(TABLE.some(([stage, cause]) => `${stage} x ${cause}` === cell), `${k}: its recovery-table cell "${cell}" exists`);
   }
   assert.deepEqual(Object.keys(REGISTRY).filter((k) => !found.has(k)), [], 'a registry entry the code no longer has: remove it');
+  // the merge waits' contract: a held merge has no pending-attempt limit (D11 B2) and is decided again every tick
+  const mo = readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8');
+  assert.doesNotMatch(mo, /\bPENDING_LIMIT\b/);
+  assert.match(mo, /failures\.length \? 'held' : null/);
 });
 
 test('D11 mutant pins (Fable round-2 MINOR-1): two DIFFERENT coded refusals are no identical repeat; the same code at a MOVED seq is none either (collect); a launch error twice is a wait', { skip: SKIP, timeout: 300000 }, async (t) => {

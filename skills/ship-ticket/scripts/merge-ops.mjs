@@ -42,7 +42,10 @@
  *   deploy coupling (AC4) verified BEFORE merge from the effective configuration: every repository environment, every
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
  *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
- *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe.
+ *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe. The one exception
+ *                   (owner 2026-11-29): a DEFINITE refusal (ghJson `refused`: HTTP 404 or a feature-unavailable 403) of the rules endpoint means no
+ *                   ruleset, so no org required workflow rule to detect (recorded in the protection note), not a wait; any
+ *                   other rules failure waits (`rules_unreadable`); environments, trees and workflow blobs stay fail-closed.
  * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held: a WAIT, never
  * counted or Blocked by count or duration (owner D11). The child's held result (no act marker) RE-ARMS the same op
  * (supervisor-journal rearm: one record per wait, `wait: { kind, cause, reason, count, since, last_at, keys }`, count/since/
@@ -52,38 +55,51 @@
  * Only a genuine launch failure (no result and no marker, never released, never spawned, an unusable input) counts, and only
  * CONSECUTIVELY: publish-ops publishLaunchFailed, 4 in a row record `nothing_ran` and Block the ticket alone.
  *
- * UNQUALIFIED: Automatic Merge is off by default and has had no real run (fake gh and real local git only). On a repository
- * whose branch-rules endpoint is refused (HTTP 403 on a private plan without rulesets support), requiredChecks and the deploy
- * coupling read are unreadable, so every Automatic Merge there HOLDS (a wait, re-checked every tick, never merged); treating
- * that refusal as "no rules" is an owner decision, not made here.
+ * UNQUALIFIED: Automatic Merge is off by default and has had no real run (fake gh and real local git only).
  * UNQUALIFIED (AC4 blind spot): a push-triggered deploy that uses secrets without a GitHub environment is invisible to the
  * coupling read unless its workflow shows a deploy-shaped key (deploy, deployment, workflow_call), which the scan treats as unknown.
  * The scan fails closed (UNKNOWN) on: flow mappings, anchors/aliases, complex `?` keys, escaped double-quoted keys, YAML tags
  * and directives, a second document, and `environment`/remote `uses:` not at a line start. Other YAML it reads line by line.
- * BASE FRESHNESS (RCA-PR6B-BASE-ROUND2): `gh pr merge` has no expected-BASE parameter (`--match-head-commit` binds the head
- * only), so no client re-read can make "fresh base evidence at the merge" true. It is PROVIDER-enforced instead, FOR A
- * MERGING TOKEN THAT CANNOT BYPASS IT: Automatic Merge acts only when the base branch's protection is READ and shown strict
- * ("require branches to be up to date", with at least one required check) AND enforced against the merging credential:
- * a ruleset `strict_required_status_checks_policy` whose ruleset reads `current_user_can_bypass: 'never'` (the per-token
- * field; `bypass_actors`, returned only to ruleset writers, must be not returned or an empty array), or classic
- * `required_status_checks.strict` with `enforce_admins.enabled` or a non-admin token (`permissions.admin: false`).
- * Documented limit: a custom repository role with "bypass branch protections" is exempt by default (Enterprise), so
- * `admin: false` does not prove "cannot bypass" for such a role. A bypassable or absent rule -> needs-owner-authority
- * (`base_update_not_enforced`, naming the bypass); unreadable (e.g. a 403 rules endpoint) -> a wait. Field names are from
- * the GitHub REST shapes verified (by the Opus round-3 review) against: github/rest-api-description api.github.com.json;
- * docs.github.com/en/rest/repos/rules; /en/rest/branches/branch-protection; /en/rest/branches/branches;
- * about-protected-branches; about-rulesets; cli/cli pkg/cmd/pr/merge/merge.go. Every field is checked by
- * TYPE and VALUE: a malformed structure is unreadable (a wait); a malformed enforcement field (ruleset `enforcement` not exactly
- * 'active', `current_user_can_bypass` not exactly 'never', `bypass_actors` present but not an array or non-empty,
- * `strict`/`enabled` not exactly true, `admin` not exactly false) is not enforcing (park). The ONE designed exception:
- * `bypass_actors` absent/null/[] counts as enforcing ONLY together with `current_user_can_bypass === 'never'` (it is returned
- * only to ruleset writers). No other absent, null or wrongly typed field is the permissive value.
- * OWNER NOTES (documented, no code): (a) the classic required_status_checks endpoint likely returns 404 to a pull-only or
- * non-admin token, so the `admin === false` path probably WAITS forever in practice (liveness only, never a merge);
- * (b) fixture gap: a ruleset-protected branch may read `protected: true` with summary `enforcement_level: 'off'` (handled as
- * "no classic checks", the ruleset path still decides); (c) a PR retargeted to another base after the reads is not bound at
- * the merge (reconcileMerge does not check base.ref): the same TRACK-A family; (d) the meaning of `current_user_can_bypass`
- * and `permissions.admin` for a NON-USER credential (an app or deploy token) is unverified.
+ * BRANCH PROTECTION IS OPTIONAL (owner 2026-11-29, ASSESS-AUTOMATIC-MERGE-BOUNDARY): it is never a prerequisite of Automatic
+ * Merge. The rules (`rules/branches/<ref>`) and the classic summary of `branches/<ref>` are RECORDED in a `protection` note on
+ * every result from that read on (not on an invalid input or the already-merged shortcut, which return before it), and what
+ * they enforce is RESPECTED: their required check names must be present on the head, and a required merge queue is
+ * `merge_queue_unsupported`. A missing protection or a DEFINITE refusal of the rules endpoint (HTTP 404, or a 403 saying the
+ * feature is not available, the observed "Upgrade to GitHub Pro" wording: ghJson `refused`; never a permission, rate-limit,
+ * abuse-detection or SAML 403) is "no extra
+ * required names, no queue, org required workflows not checked": never a wait, never a park. MALFORMED is not missing: a
+ * rule entry without a string type, a required_status_checks rule or classic summary without its documented lists, or a
+ * protection flag that is not a boolean is a provider wait (`rules_unreadable`), like any OTHER rules failure (timeout, 5xx,
+ * 429, any other 403, a malformed body): an undetected merge queue would enqueue the merge (exit 0) and take it out of Factory
+ * control, and a dropped required name would merge without it. A rule of a DOCUMENTED type the Factory does not use is ignored
+ * (GitHub still enforces it at merge time: at worst a benign refusal); a type outside the complete documented list (RULE_TYPES,
+ * from the GitHub OpenAPI description) waits, named in the note, until the list gains it (a one-line change). The
+ * BRANCH read itself (the live base tip, a plain repository read) is required: unreadable -> a wait (`base_tip_unreadable`).
+ * INTERNAL MERGE SERIALIZATION (RCA-PR6B-SIBLING-HOLD-ROUND2): serialized at the ACT, not at the launch. Right before its
+ * marker, the merge child exclusively creates the act CLAIM of its repository + base branch (`<wave journal dir>/merge-claims`,
+ * claimOf). A claim held by another op -> nothing sent, no marker: the wait `sibling_merge_unsettled` (the op's wait cause in
+ * the journal; never a Block, park or count). The final live-base re-read runs UNDER the claim, so a ticket that lost the race
+ * sees the moved tip: `prevented: base_moved` (revalidation by succession), never a merge onto it. A merely waiting sibling
+ * (CI pending, mergeable_state blocked) never holds the claim, so it holds nobody. settleMerge releases a claim whose holder is
+ * recorded, waiting (sent nothing) or gone from the journal; a live or AMBIGUOUS holder keeps it, and so does a holder
+ * Blocked `identity_unknown` (its child's group was never proven gone, so it may still send). The claim is published
+ * atomically (a fsynced temp file hard-linked to the claim name: never visible empty); an unparseable claim is kept (an
+ * unknown holder). OWNER ITEM: a Blocked ticket whose merge stays ambiguous (it may have landed), or whose merge op is Blocked
+ * `identity_unknown`, holds every later same-repository, same-base ticket of the wave as a wait
+ * (`sibling_merge_unsettled`) until the owner resolves that op. A claim that cannot be published at all (no hard links, a
+ * permission error) is its own wait, `claim_publish_unsupported` (errno in the reason). WINDOWS: the process-exclusivity and
+ * the behavioural publication tests run there too; the supervisor-level claim tests need the POSIX launcher and are skipped. SCOPE: per wave; a second Factory wave merging onto the same base is not
+ * serialized against this one and is part of the accepted EXTERNAL-writer residual below.
+ * BASE FRESHNESS, the boundary: the Factory guarantees the exact head (`--match-head-commit`; live PR head == pushed ==
+ * reviewed commit) and Factory-side base freshness: the live base tip against the recorded base (`base_moved`), the
+ * `mergeable_state` gate (`behind` -> `base_moved`), a final live-base re-read before the marker, the already-merged shortcut
+ * counted only onto the recorded base, one merge op per head, the sibling serialization above and reconciliation of an ambiguous merge (never replayed).
+ * It does NOT guarantee freshness against an EXTERNAL writer (anyone but this Factory's own serialized merges) between that last
+ * check and `gh pr merge`: the merge call has no expected-BASE parameter (RCA-PR6B-BASE-ROUND2), so such a merge can land on a
+ * moved base and is not undone. The owner accepts that EXTERNAL-writer residual only, where Branch Protection is absent; Branch Protection, when present (an up-to-date requirement the merging
+ * token cannot bypass), is an ADDITIONAL guard: GitHub then refuses the stale merge (`provider_refused` below), never required.
+ * OWNER NOTE (TRACK-A, documented, no code): a PR retargeted to another base after the reads is not bound at the merge
+ * (reconcileMerge does not check base.ref).
  * The live tip compares and the last re-read before the marker only NARROW the window. After the marker, only a
  * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
  * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
@@ -98,7 +114,7 @@
  *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
  *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync, linkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -250,7 +266,8 @@ export function prFailures(pr, cmp, input, S) {
 
 /**
  * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
- * still in progress and every REQUIRED check (branch rules + classic protection) present among its check runs. Billing is never
+ * still in progress and every REQUIRED check present among its check runs (the names requiredChecks could read; none when
+ * Branch Protection is absent or unreadable: every check run and workflow run of the head is still evaluated). Billing is never
  * green (AC2). `ci` = { incomplete: [run ids], names: [check-run names], required: [contexts] } (optional for a pure call).
  */
 export function ciFailures(snapshot, classification, head, ci = {}) {
@@ -365,15 +382,127 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
   const r = spawnSync('gh', args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, env: { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' } });
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.code ?? null, signal: r.signal ?? null };
 };
-/** One read-only `gh api` call -> { ok, value } | { ok: false, reason }. `pages`: --paginate --slurp (an array of pages). */
+/**
+ * One read-only `gh api` call -> { ok, value } | { ok: false, reason, refused }. `pages`: --paginate --slurp (an array of pages).
+ * The reason keeps the `HTTP nnn` gh prints on stderr. `refused` is a DEFINITE "not available here": HTTP 404 (the resource or
+ * feature is missing), or an HTTP 403 whose message says the feature is not available. Source: on the consumer
+ * repository, rulesets returned 403 "Upgrade to GitHub Pro" and branch protection 404 (OBSERVED, ASSESS-STORECRAFT-CICD-
+ * 2026-11-29 :98/:408). Only that wording counts: `Resource not accessible by integration` is a token PERMISSION failure, not
+ * an unavailable feature, so it WAITS like every other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout.
+ */
 function ghJson(gh, path, { pages = false } = {}) {
   const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
-  if (r.status !== 0) return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}` };
+  if (r.status !== 0) {
+    const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
+    return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
+      refused: !r.timedOut && !limited && (http === '404' || (http === '403' && /Upgrade to GitHub Pro or make this repository public to enable this feature/i.test(String(r.stderr ?? '')))) };
+  }
   try { return { ok: true, value: JSON.parse(r.stdout) }; } catch { return { ok: false, reason: 'not_json' }; }
+}
+/**
+ * A paginated list read (RCA-AMB-COUPLING-READS: completeness is checked HERE, once, for every caller) -> { ok, items } |
+ * { ok: false, reason, refused }. The pages must be a non-empty array, every page must carry the list (`key`, or the page
+ * itself), every page before the last must be full (`per_page`), and when pages carry `total_count` every total must be the
+ * same safe integer and equal the collected items. Anything else is incomplete: `{ ok: false }`, never a partial list.
+ */
+function ghList(gh, path, key = null, perPage = 100, requireTotal = false) {
+  const r = ghJson(gh, path, { pages: true }); // (called only by readValidated)
+  if (!r.ok) return r;
+  if (!Array.isArray(r.value) || !r.value.length) return { ok: false, reason: 'no pages' };
+  const lists = r.value.map((p) => (key === null ? p : isObj(p) ? p[key] : null));
+  if (!lists.every(Array.isArray)) return { ok: false, reason: `pages malformed (${key ?? 'list'})` };
+  if (lists.slice(0, -1).some((l) => l.length !== perPage)) return { ok: false, reason: 'incomplete: a short page before the last' };
+  const items = lists.flat();
+  const totals = key === null ? [] : r.value.map((p) => p.total_count);
+  if (requireTotal && totals.some((n) => n === undefined)) return { ok: false, reason: 'incomplete: a page without its documented total_count' };
+  if (totals.some((n) => n !== undefined) && !(totals.every((n) => Number.isSafeInteger(n) && n >= 0) && new Set(totals).size === 1 && totals[0] === items.length))
+    return { ok: false, reason: `incomplete: ${items.length} items, total_count ${JSON.stringify([...new Set(totals)])}` };
+  return { ok: true, items, pages: r.value };
+}
+
+/*
+ * THE PROVIDER-READ REGISTRY (RCA-AMB-COUPLING-READS, round 2): every GitHub endpoint this module reads, with the DOCUMENTED
+ * fields it relies on (required unless the key ends in `?`), their types and enumerated values. Extra, undocumented keys are
+ * allowed (GitHub adds fields); a missing, mistyped or unknown-enum documented field makes the whole read UNREADABLE (each
+ * caller's existing wait), never a throw. `pages`: a paginated list (ghList completeness) whose items are `item`; `null` =
+ * pages that are arrays themselves. Every read goes through readValidated (a test scans this file for any other read).
+ */
+const V = {
+  str: (v) => typeof v === 'string', nstr: (v) => typeof v === 'string' && v !== '', int: (v) => Number.isSafeInteger(v) && v >= 0,
+  bool: (v) => typeof v === 'boolean', sha: (v) => typeof v === 'string' && SHA40.test(v), any: () => true,
+  nullable: (p) => (v) => v === null || p(v), oneOf: (...xs) => (v) => xs.includes(v), arr: (p) => (v) => Array.isArray(v) && v.every(p),
+  obj: (shape) => (v) => isObj(v) && Object.entries(shape).every(([k, p]) => (k.endsWith('?') ? !Object.hasOwn(v, k.slice(0, -1)) || p(v[k.slice(0, -1)]) : Object.hasOwn(v, k) && p(v[k]))),
+};
+const RSC_LIST = V.arr(V.obj({ context: V.nstr }));
+/**
+ * The COMPLETE documented repository rule types: the 25 `type` enums of `repository-rule-detailed` (the GET rules/branches item)
+ * in github/rest-api-description api.github.com.json at d560905bbf50d79e40d6a006ce2e5834cfd86a31 (fetched 2026-11-29). The
+ * three that matter here are enforced (required_status_checks names, merge_queue, workflows); every other DOCUMENTED type is
+ * ignored: GitHub itself still enforces it at merge time, so an ignored rule can only produce a benign refusal, never an unsafe
+ * merge. Only a type NOT in this list (a new GitHub rule, or an empty or non-string type) waits, named in the note; adding the
+ * new type here (one line) releases it. Trade-off: liveness for a brand-new rule type in exchange for never misreading one.
+ */
+export const RULE_TYPES = Object.freeze(['branch_name_pattern', 'code_coverage', 'code_quality', 'code_scanning', 'commit_author_email_pattern',
+  'commit_message_pattern', 'committer_email_pattern', 'copilot_code_review', 'creation', 'deletion', 'file_extension_restriction', 'file_path_restriction',
+  'license_compliance_scanning', 'max_file_path_length', 'max_file_size', 'merge_queue', 'non_fast_forward', 'pull_request', 'required_deployments',
+  'required_linear_history', 'required_signatures', 'required_status_checks', 'tag_name_pattern', 'update', 'workflows']);
+/** The documented conclusions of a COMPLETED workflow run; a run not completed has a null conclusion. */
+const RUN_CONCLUSIONS = Object.freeze(['success', 'failure', 'cancelled', 'skipped', 'timed_out', 'neutral', 'action_required', 'stale', 'startup_failure']);
+export const PROVIDER_READS = Object.freeze({
+  pull: { body: V.obj({ number: V.int, state: V.nstr, merged: V.bool, 'draft?': V.bool, mergeable: V.nullable(V.bool), mergeable_state: V.nstr,
+    merge_commit_sha: V.nullable(V.str), head: V.obj({ sha: V.sha }), base: V.obj({ ref: V.nstr, sha: V.sha, repo: V.obj({ full_name: V.nstr }) }) }) },
+  compare: { body: V.obj({ merge_base_commit: V.obj({ sha: V.sha }) }) },
+  branch: { body: V.obj({ name: V.nstr, protected: V.bool, commit: V.obj({ sha: V.sha }), 'protection?': V.obj({}) }) },
+  // the classic summary of a PROTECTED branch (branch.protection.required_status_checks), validated by requiredChecks
+  branch_protection_summary: { within: 'branch', body: V.obj({ 'enforcement_level?': V.nstr, contexts: V.arr(V.nstr), checks: RSC_LIST }) },
+  rules: { pages: null, item: (r) => V.obj({ type: V.oneOf(...RULE_TYPES) })(r) && (r.type !== 'required_status_checks' || V.obj({ parameters: V.obj({ required_status_checks: RSC_LIST }) })(r)) },
+  status: { body: V.obj({ state: V.nstr, statuses: V.arr(V.obj({ context: V.nstr, state: V.oneOf('error', 'failure', 'pending', 'success') })) }) },
+  workflow_runs: { pages: 'workflow_runs', total: true, item: (r) => V.obj({ id: V.int, status: V.nstr, head_sha: V.sha, conclusion: V.nullable(V.nstr), 'run_attempt?': V.int,
+    'name?': V.nullable(V.str), 'event?': V.str, 'workflow_id?': V.int, 'created_at?': V.str })(r) && (r.status !== 'completed' || RUN_CONCLUSIONS.includes(r.conclusion)) },
+  check_runs: { pages: 'check_runs', total: true, item: V.obj({ id: V.int, name: V.nstr, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str), 'output?': V.obj({ 'annotations_count?': V.int }) }) },
+  jobs: { pages: 'jobs', total: true, item: V.obj({ id: V.int, run_id: V.int, status: V.nstr, conclusion: V.nullable(V.str) }) },
+  annotations: { pages: null, item: V.obj({}) },
+  environments: { pages: 'environments', total: true, item: V.obj({ name: V.nstr }) },
+  tree: { body: V.obj({ truncated: V.bool, tree: V.arr(V.obj({ path: V.nstr, type: V.oneOf('blob', 'tree', 'commit'), sha: V.nstr, 'size?': V.int })) }) },
+  blob: { body: V.obj({ encoding: V.oneOf('base64'), content: V.str, size: V.int }) },
+  // a token without push access reads these as null: repo_settings_unreadable, a visible wait (Opus round 4 MINOR-2)
+  repo: { body: V.obj({ allow_merge_commit: V.bool, allow_squash_merge: V.bool }) },
+});
+/** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
+function readValidated(gh, name, path) {
+  const S = PROVIDER_READS[name];
+  if (!S) return { ok: false, reason: `unregistered read ${name}` };
+  if (Object.hasOwn(S, 'pages')) {
+    const r = ghList(gh, path, S.pages, 100, S.total === true);
+    if (!r.ok) return r;
+    const bad = r.items.filter((x) => { try { return !S.item(x); } catch { return true; } });
+    const types = [...new Set(bad.filter((x) => isObj(x) && typeof x.type === 'string').map((x) => x.type))];
+    return bad.length ? { ok: false, reason: `${name} malformed: ${bad.length} entries${types.length ? ` (type ${types.map((x) => JSON.stringify(x)).join(', ')})` : ''}` } : r;
+  }
+  const r = ghJson(gh, path);
+  if (!r.ok) return r;
+  let good = false;
+  try { good = S.body(r.value); } catch { good = false; }
+  return good ? r : { ok: false, reason: 'malformed' };
+}
+/**
+ * STRICT base64 decode of a git blob (RCA-AMB-COUPLING-READS): GitHub's line wraps removed, then only the base64 alphabet
+ * with correct padding, a decode/re-encode round trip, and the byte length equal to BOTH the blob's `size` and the tree
+ * entry's `size` when given (contradictory evidence is unreadable). -> Buffer | null.
+ */
+export function decodeBlob(value, size) {
+  if (!isObj(value) || value.encoding !== 'base64' || typeof value.content !== 'string') return null;
+  const s = value.content.replace(/\r?\n/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(s)) return null;
+  const buf = Buffer.from(s, 'base64');
+  if (buf.toString('base64') !== s) return null;
+  // the blob's own size AND the tree entry's size (when given) must both equal the decoded length: neither overrides the other
+  for (const want of [value.size, size]) if (want !== undefined && (!Number.isSafeInteger(want) || want !== buf.length)) return null;
+  return buf;
 }
 /** The subset of an Octokit client reconcileMerge uses, over `gh api`. */
 export const ghClient = (gh) => ({ rest: { pulls: { get: async ({ owner, repo, pull_number }) => {
-  const r = ghJson(gh, `repos/${owner}/${repo}/pulls/${pull_number}`);
+  const r = readValidated(gh, 'pull', `repos/${owner}/${repo}/pulls/${pull_number}`);
   if (!r.ok) throw new Error(`pulls.get: ${r.reason}`);
   return { data: r.value };
 } } } });
@@ -451,29 +580,31 @@ const RED_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'startup_failure'
 export function captureCi(gh, repo, head, dir) {
   rmSync(dir, { recursive: true, force: true }); // a re-run of the same op (a wait) reads only THIS capture, never a stale page
   const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
-  const cr = ghJson(gh, `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`, { pages: true });
+  const cr = readValidated(gh, 'check_runs', `repos/${repo}/commits/${head}/check-runs?filter=all&per_page=100`);
   if (!cr.ok) return { ok: false, reason: `check-runs ${cr.reason}` };
-  const runs = ghJson(gh, `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`, { pages: true });
+  // workflow runs: complete (ghList) or unreadable, since they decide "a run still in progress" and red runs; check runs and
+  // jobs are checked for completeness by ci-snapshot.mjs (pages_complete), whose valid snapshot alone gates CI
+  const runs = readValidated(gh, 'workflow_runs', `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`);
   if (!runs.ok) return { ok: false, reason: `runs ${runs.reason}` };
   mkdirSync(join(dir, 'jobs'), { recursive: true });
   mkdirSync(join(dir, 'annotations'), { recursive: true });
-  writeFileSync(join(dir, 'check-runs.jsonl'), cr.value.map((p) => page(p, 'check_runs')).join('\n') + '\n');
-  for (const run of runs.value.flatMap((p) => p.workflow_runs ?? [])) {
+  writeFileSync(join(dir, 'check-runs.jsonl'), cr.pages.map((p) => page(p, 'check_runs')).join('\n') + '\n');
+  for (const run of runs.items) {
     for (let a = 1; a <= (Number.isSafeInteger(run.run_attempt) ? run.run_attempt : 1); a++) {
-      const jobs = ghJson(gh, `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`, { pages: true });
+      const jobs = readValidated(gh, 'jobs', `repos/${repo}/actions/runs/${run.id}/attempts/${a}/jobs?per_page=100`);
       if (!jobs.ok) return { ok: false, reason: `jobs ${jobs.reason}` };
-      writeFileSync(join(dir, 'jobs', `run-${run.id}-${a}.jsonl`), jobs.value.map((p) => page(p, 'jobs')).join('\n') + '\n');
+      writeFileSync(join(dir, 'jobs', `run-${run.id}-${a}.jsonl`), jobs.pages.map((p) => page(p, 'jobs')).join('\n') + '\n');
     }
   }
-  for (const c of cr.value.flatMap((p) => p.check_runs ?? []).filter((c) => (c.output?.annotations_count ?? 0) > 0)) {
-    const ann = ghJson(gh, `repos/${repo}/check-runs/${c.id}/annotations?per_page=100`, { pages: true });
+  for (const c of cr.items.filter((c) => (c.output?.annotations_count ?? 0) > 0)) {
+    const ann = readValidated(gh, 'annotations', `repos/${repo}/check-runs/${c.id}/annotations?per_page=100`);
     if (!ann.ok) return { ok: false, reason: `annotations ${ann.reason}` };
-    writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.value.flat().map((x) => JSON.stringify(x)).join('\n') + '\n');
+    writeFileSync(join(dir, 'annotations', `${c.id}.jsonl`), ann.items.map((x) => JSON.stringify(x)).join('\n') + '\n');
   }
   const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
   // a check run that does not exist yet (a job behind `needs:`, a late workflow) is not in the snapshot: hold while any run of the head is not completed
-  const incomplete = runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r.status !== 'completed').map((r) => String(r.id));
-  const all = cr.value.flatMap((p) => p.check_runs ?? []);
+  const incomplete = runs.items.filter((r) => r.status !== 'completed').map((r) => String(r.id));
+  const all = cr.items;
   // the LATEST run of each check name (the highest id: a re-run supersedes the earlier attempt) that finished red
   const latest = new Map();
   for (const x of all) if (typeof x?.name === 'string' && (!latest.has(x.name) || Number(x.id) > Number(latest.get(x.name).id))) latest.set(x.name, x);
@@ -484,7 +615,7 @@ export function captureCi(gh, repo, head, dir) {
   // the LATEST run per (workflow, event) of this head decides: a newer green supersedes an older red, a newer red is never hidden
   const newest = new Map();
   const order = (r) => [Date.parse(r.created_at ?? '') || 0, Number(r.id) || 0];
-  for (const r of runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r?.head_sha === head)) {
+  for (const r of runs.items.filter((r) => r?.head_sha === head)) {
     const k = `${r.workflow_id ?? r.name ?? r.id}|${r.event ?? ''}`, cur = newest.get(k);
     if (!cur || order(r)[0] > order(cur)[0] || (order(r)[0] === order(cur)[0] && order(r)[1] > order(cur)[1])) newest.set(k, r);
   }
@@ -494,99 +625,61 @@ export function captureCi(gh, repo, head, dir) {
 }
 
 /**
- * The required checks of the base branch: rulesets (`rules/branches`, type required_status_checks) plus classic protection
- * (`branches/<ref>`: protection.required_status_checks contexts/checks); and whether a merge queue is required. -> { required,
- * merge_queue, tip (the live base tip or null), strict (up-to-date checks enforced against the merging token), bypass (why
- * not, or null) } | { unreadable }. An empty set means none is declared (reported, not assumed green beyond the snapshot).
+ * The base branch read. Branch Protection is OPTIONAL (owner 2026-11-29): the live base `tip` comes from `branches/<ref>` (a
+ * plain repository read on every plan; unreadable -> tip null, a wait at the caller, because base freshness cannot be checked).
+ * The protection reads are RECORDED (`protection`): when readable they give the required check NAMES (rulesets
+ * `required_status_checks` plus the classic summary contexts/checks of a protected branch) and whether a merge queue is
+ * required. A DEFINITE refusal of the rules endpoint (ghJson `refused`: HTTP 404 or a feature-unavailable 403) means no rules:
+ * no extra names, no queue, never a wait. Any OTHER rules failure, and a MALFORMED rule entry, classic summary or protection
+ * flag (named in the note), leaves `rules` null: the caller waits (`rules_unreadable`). -> { tip, required, merge_queue, rules (list, or null), protection }.
  */
 export function requiredChecks(gh, repo, ref) {
-  if (typeof ref !== 'string' || !ref) return { unreadable: 'no base ref' };
-  const rules = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`, { pages: true });
-  if (!rules.ok) return { unreadable: `branch rules ${rules.reason}` };
-  const branch = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}`);
-  if (!branch.ok) return { unreadable: `branch ${branch.reason}` };
-  // round 3: every protection field is validated by TYPE and VALUE. A malformed structure is unreadable (a wait); a malformed
-  // enforcement field is NOT enforcing (park). The one designed exception is `bypass_actors` absent/null/[] together with
-  // `current_user_can_bypass === 'never'`; no other absent, null or wrongly typed field is read as the permissive value.
-  const bad = (what) => ({ unreadable: `${what} malformed` });
-  const ctxList = (xs, objs) => Array.isArray(xs) && xs.every((c) => (objs ? isObj(c) && typeof c.context === 'string' && c.context : typeof c === 'string' && c));
-  if (!Array.isArray(rules.value) || !rules.value.every(Array.isArray)) return bad('branch rules');
-  const list = rules.value.flat();
-  if (!list.every((r) => isObj(r) && typeof r.type === 'string')) return bad('branch rule');
-  const rsc = list.filter((r) => r.type === 'required_status_checks');
-  for (const r of rsc) {
-    const P = r.parameters;
-    if (!isObj(P) || !ctxList(P.required_status_checks, true) || typeof P.strict_required_status_checks_policy !== 'boolean') return bad('required_status_checks rule');
-  }
-  const fromRules = rsc.flatMap((r) => r.parameters.required_status_checks.map((c) => c.context));
-  const B = branch.value;
-  if (!isObj(B) || typeof B.protected !== 'boolean') return bad('branch protection flag');
-  let summary = null;
-  if (B.protected) {
-    summary = B.protection?.required_status_checks;
-    if (!isObj(summary) || typeof summary.enforcement_level !== 'string' || !summary.enforcement_level || !ctxList(summary.contexts, false) || !ctxList(summary.checks, true))
-      return bad('branch protection required_status_checks');
-  }
-  const fromClassic = summary ? [...summary.contexts, ...summary.checks.map((c) => c.context)] : [];
-  // RCA base round 2: "up to date before merging" PROVIDER-enforced (strict, with at least one required check) AND enforced
-  // against the merging credential (the same `gh` token that merges); a bypass-capable actor is accepted by GitHub on a moved base
-  let strict = false, bypass = null;
-  for (const r of rsc.filter((x) => x.parameters.strict_required_status_checks_policy === true && x.parameters.required_status_checks.length > 0)) {
-    if (!Number.isSafeInteger(r.ruleset_id)) return bad('strict rule ruleset_id');
-    const rs = ghJson(gh, `repos/${repo}/rulesets/${r.ruleset_id}`);
-    if (!rs.ok) return { unreadable: `ruleset ${r.ruleset_id} ${rs.reason}` };
-    const who = rs.value?.current_user_can_bypass, actors = rs.value?.bypass_actors;
-    // `current_user_can_bypass` is the per-token answer ('never' = this credential cannot bypass). `bypass_actors` is returned only
-    // to users with write access to the ruleset: NOT RETURNED (absent/null) is informational when the token is 'never'; a value
-    // of the wrong type, or a listed actor, is not enforcing (fail closed)
-    const actorsOk = actors === undefined || actors === null || (Array.isArray(actors) && actors.length === 0);
-    // defence in depth: only an ACTIVE ruleset enforces (evaluate/disabled/absent/other: not enforcing)
-    const active = rs.value?.enforcement === 'active';
-    if (active && who === 'never' && actorsOk) { strict = true; break; }
-    bypass = `ruleset ${r.ruleset_id}: enforcement ${JSON.stringify(rs.value?.enforcement ?? null)}, current_user_can_bypass ${JSON.stringify(who ?? null)}, bypass_actors ${Array.isArray(actors) ? `${actors.length} actor(s)` : actors === undefined || actors === null ? 'not returned' : `of the wrong type (${JSON.stringify(actors)})`}`;
-  }
-  if (!strict && B.protected) {
-    // the branch summary says no required status checks are enforced: nothing further to read, not strict (MINOR-2)
-    if (summary.enforcement_level === 'off' || !fromClassic.length) bypass ??= 'classic protection enforces no required status checks';
-    else {
-      const c = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/required_status_checks`);
-      if (!c.ok) return { unreadable: `classic required status checks not configured or not readable (${c.reason})` }; // a wait
-      if (!isObj(c.value) || !ctxList(c.value.contexts, false) || !ctxList(c.value.checks, true)) return bad('classic required_status_checks');
-      if (c.value.strict === true && c.value.contexts.length + c.value.checks.length > 0) {
-        // admins are bound only when enforce_admins is on (documented); otherwise only a non-admin token counts as bound
-        const repoR = ghJson(gh, `repos/${repo}`);
-        if (!repoR.ok) return { unreadable: `repository permissions ${repoR.reason}` };
-        if (repoR.value?.permissions?.admin === false) strict = true;
-        else {
-          const ea = ghJson(gh, `repos/${repo}/branches/${encodeURIComponent(ref)}/protection/enforce_admins`);
-          if (!ea.ok) return { unreadable: `enforce_admins ${ea.reason}` };
-          if (ea.value?.enabled === true) strict = true;
-          else bypass ??= `classic strict checks, admins not enforced (enforce_admins.enabled ${JSON.stringify(ea.value?.enabled ?? null)}) and the merging token's admin permission is ${JSON.stringify(repoR.value?.permissions?.admin ?? null)}`;
-        }
-      } else bypass ??= `classic required status checks are not strict (strict ${JSON.stringify(c.value.strict ?? null)})`;
-    }
-  }
-  return { required: [...new Set([...fromRules, ...fromClassic])].sort(), merge_queue: list.some((r) => r.type === 'merge_queue'),
-    tip: SHA40.test(B.commit?.sha ?? '') ? B.commit.sha : null, strict, bypass };
+  if (typeof ref !== 'string' || !ref) return { tip: null, required: [], merge_queue: false, rules: null, protection: { branch: 'unreadable (no base ref)', rules: 'not read' } };
+  const branch = readValidated(gh, 'branch', `repos/${repo}/branches/${encodeURIComponent(ref)}`);
+  const B = branch.ok && isObj(branch.value) ? branch.value : null;
+  const tip = SHA40.test(B?.commit?.sha ?? '') ? B.commit.sha : null;
+  const rulesR = readValidated(gh, 'rules', `repos/${repo}/rules/branches/${encodeURIComponent(ref)}?per_page=100`);
+  // the registry validates every rule entry (a malformed one makes the read unreadable); a definite refusal means no rules
+  const rules = rulesR.ok ? rulesR.items : rulesR.refused ? [] : null;
+  const summary = B?.protected === true ? B.protection?.required_status_checks : undefined;
+  const classicBad = B?.protected === true && !PROVIDER_READS.branch_protection_summary.body(summary);
+  const required = [...new Set([...(rules ?? []).filter((r) => r.type === 'required_status_checks').flatMap((r) => r.parameters.required_status_checks.map((c) => c.context)),
+    ...(B?.protected === true && !classicBad ? [...summary.contexts, ...summary.checks.map((c) => c.context)] : [])])].sort();
+  const merge_queue = (rules ?? []).some((r) => r.type === 'merge_queue');
+  const protection = {
+    branch: tip === null ? `unreadable (${branch.reason ?? 'malformed'})` : B.protected ? (classicBad ? 'protected (required_status_checks malformed)' : 'protected') : 'not protected',
+    rules: rules && rulesR.ok ? 'read' : rules ? `not available (${rulesR.reason}): no rules, no merge queue, org required workflows not checked` : `unreadable (${rulesR.reason})`,
+    required, merge_queue };
+  // a malformed classic summary of a readable branch is unreadable protection too: the caller's rules_unreadable wait
+  return { tip, required, merge_queue, rules: classicBad ? null : rules, protection };
 }
 
-/** Read the effective deploy configuration (AC4) and decide; any failed read -> { unreadable }. */
-export function readCoupling(gh, repo, baseRef, trees, authorized) {
-  const env = ghJson(gh, `repos/${repo}/environments?per_page=100`, { pages: true });
+/**
+ * Read the effective deploy configuration (AC4) and decide; a failed environments, tree or workflow read -> { unreadable }.
+ * `rules` is requiredChecks' rule list: [] after a DEFINITE refusal of the rules endpoint (ghJson `refused`) means no org required
+ * workflow rule exists to detect (recorded in the protection note), never a wait (owner 2026-11-29); null (any other failure)
+ * is already the caller's `rules_unreadable` wait.
+ */
+export function readCoupling(gh, repo, rules, trees, authorized) {
+  // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
+  const str = (v) => typeof v === 'string' && v !== '';
+  const env = readValidated(gh, 'environments', `repos/${repo}/environments?per_page=100`);
   if (!env.ok) return { unreadable: `environments ${env.reason}` };
-  const rules = ghJson(gh, `repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}?per_page=100`, { pages: true });
-  if (!rules.ok) return { unreadable: `branch rules ${rules.reason}` };
+  if (!env.items.every((x) => isObj(x) && str(x.name))) return { unreadable: 'environments malformed' };
   const workflowTexts = {};
   for (const sha of trees) {
-    const tree = ghJson(gh, `repos/${repo}/git/trees/${sha}?recursive=1`);
-    if (!tree.ok || tree.value?.truncated !== false || !Array.isArray(tree.value?.tree)) return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
+    const tree = readValidated(gh, 'tree', `repos/${repo}/git/trees/${sha}?recursive=1`);
+    if (!tree.ok || !isObj(tree.value) || tree.value.truncated !== false || !Array.isArray(tree.value.tree) || !tree.value.tree.every((e) => isObj(e) && str(e.path) && str(e.type)))
+      return { unreadable: `tree ${sha} ${tree.ok ? 'truncated or malformed' : tree.reason}` };
     for (const e of tree.value.tree.filter((e) => e.type === 'blob' && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(e.path))) {
-      const blob = ghJson(gh, `repos/${repo}/git/blobs/${e.sha}`);
-      if (!blob.ok || blob.value?.encoding !== 'base64') return { unreadable: `workflow ${e.path} ${blob.ok ? 'not base64' : blob.reason}` };
-      workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = Buffer.from(blob.value.content, 'base64').toString('utf8');
+      if (!str(e.sha)) return { unreadable: `workflow ${e.path} has no blob sha` };
+      const blob = readValidated(gh, 'blob', `repos/${repo}/git/blobs/${e.sha}`);
+      const bytes = blob.ok ? decodeBlob(blob.value, e.size) : null;
+      if (!bytes) return { unreadable: `workflow ${e.path} ${blob.ok ? 'malformed, not strict base64 or of the wrong size' : blob.reason}` };
+      workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = bytes.toString('utf8');
     }
   }
-  return deployCoupling({ environments: env.value.flatMap((p) => (p.environments ?? []).map((x) => x.name)), workflowTexts, rules: rules.value.flat(), authorized });
+  return deployCoupling({ environments: env.items.map((x) => x.name), workflowTexts, rules: rules ?? [], authorized });
 }
 
 // ------------------------------------------------------------------------------------------------- the child: run
@@ -594,6 +687,47 @@ export function readCoupling(gh, repo, baseRef, trees, authorized) {
 const out = (o) => ({ schema: RESULT_SCHEMA, ...o });
 const decideOutcome = (failures) => (failures.some((f) => f.kind === 'authority') ? 'needs_owner_authority' : failures.some((f) => f.kind === 'hard') ? 'prevented' : failures.length ? 'held' : null);
 export const markerOf = (inputFile) => `${inputFile}.acting`;
+/** The act claim of one repository + base branch inside the wave's journal directory (per wave: see the header). */
+export const claimOf = (dir, repo, base) => join(dir, 'merge-claims', `${sha256(`${String(repo).toLowerCase()}|${base}`).slice(0, 32)}.claim`);
+/**
+ * Take the claim exclusively AND atomically (Codex round 2): the content (the claiming op's input file and head) is written
+ * and fsynced to a unique temp file in the same directory, then published with linkSync (exclusive: EEXIST when held), so a
+ * claim name is never visible empty or partial. The temp is always unlinked. A filesystem without hard links (EPERM,
+ * ENOTSUP, ...) fails closed: a wait, never a non-atomic publish. An existing claim of THIS op is kept.
+ */
+export function takeClaim(input, inputFile) {
+  if (typeof input.claim !== 'string' || !input.claim) return { ok: false, code: 'claim_path_missing', reason: 'no claim path in the input' };
+  const tmp = `${input.claim}.${process.pid}.${createHash('sha256').update(`${inputFile}|${Math.random()}`).digest('hex').slice(0, 8)}.tmp`;
+  try {
+    mkdirSync(dirname(input.claim), { recursive: true });
+    const fd = openSync(tmp, 'wx', 0o600);
+    try { writeFileSync(fd, JSON.stringify({ input: inputFile, head: input.head_sha, ticket: input.ticket?.key ?? null })); fsyncSync(fd); } finally { closeSync(fd); }
+    linkSync(tmp, input.claim);
+    return { ok: true };
+  } catch (e) {
+    if (e.code !== 'EEXIST') return { ok: false, code: 'claim_publish_unsupported', reason: `claim not published (${e.code ?? e.message}): fail closed, nothing sent` };
+    const c = readJson(input.claim);
+    return c?.input === inputFile ? { ok: true } : { ok: false, reason: `the merge act of ${c?.ticket ?? 'an unknown holder (claim unreadable)'} onto the same base is not settled (claim held)` };
+  } finally { rmSync(tmp, { force: true }); }
+}
+/**
+ * Release every claim of this wave whose holder sent nothing or is settled: holder op recorded, waiting (re-armed, no pid,
+ * no marker), or gone from the journal. A live holder (running) and an AMBIGUOUS one (a possibly-sent merge) keep it. A claim
+ * that cannot be parsed is NEVER deleted: it is held by an unknown, possibly live holder (claims are published atomically, so
+ * none exists but by corruption; no pre-atomic claim exists in the wild: Automatic Merge has had no real run). No timer, no
+ * TTL. Temp files (`*.tmp`, a crash between write and link) are not claims and are ignored.
+ */
+export function releaseClaims(J) {
+  const dir = J.paths?.dir ? join(J.paths.dir, 'merge-claims') : null;
+  let names = [];
+  try { names = dir ? readdirSync(dir) : []; } catch { return; }
+  for (const n of names.filter((x) => x.endsWith('.claim'))) {
+    const c = readJson(join(dir, n));
+    if (!isObj(c) || typeof c.input !== 'string') continue; // unparseable: kept (an unknown holder), never guessed away
+    const o = Object.values(J.doc.ops).find((x) => x.op === MERGE_OP && x.files?.input === c.input);
+    if (!o || o.state === 'recorded' || isWaiting(o)) rmSync(join(dir, n), { force: true });
+  }
+}
 function writeMarker(file) { const fd = openSync(file, 'wx', 0o600); try { writeFileSync(fd, 'acting\n'); fsyncSync(fd); } finally { closeSync(fd); } }
 
 /**
@@ -622,7 +756,7 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof c?.candidate_id !== 'string') failures.push(pending('candidate_unreadable', c?.reason ?? null));
     else if (c.candidate_id !== input.candidate_id) failures.push(hard('candidate_not_head', `head commit candidate ${c.candidate_id}, reviewed ${input.candidate_id}`));
   }
-  const prR = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const prR = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   const pr = prR.ok ? prR.value : null;
   if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
     const B0 = S ? recordedBase(S) : null;
@@ -634,22 +768,24 @@ export async function runMerge(input, inputFile, io = {}) {
     }
     return out({ acted: false, outcome: 'prevented', failures: [hard('pr_merged_other_head', pr.head?.sha ?? null)] });
   }
-  const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? ghJson(gh, `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
+  const cmpR = pr && SHA40.test(pr.base?.sha ?? '') ? readValidated(gh, 'compare', `repos/${input.repo}/compare/${pr.base.sha}...${input.head_sha}`) : { ok: false };
   failures.push(...(S ? prFailures(pr, cmpR.ok ? cmpR.value : null, input, S) : []));
   if (!prR.ok) failures.push(pending('pr_unreadable', prR.reason));
-  const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : { unreadable: 'no PR' };
-  if (req.unreadable) failures.push(pending('required_checks_unreadable', req.unreadable));
-  if (req.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
-  if (!req.unreadable && !req.strict) failures.push(authority('base_update_not_enforced', `GitHub would not refuse this token's merge onto a moved base (strict up-to-date checks not enforced for the merging credential${req.bypass ? `: ${req.bypass}` : ''}), so base freshness at the merge cannot be guaranteed`));
+  // Branch Protection is optional: its reads are recorded (protection note) and an enforced merge queue is respected; an absent
+  // protection or a definite refusal (404, feature-unavailable 403) is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
+  const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
+  const res = (o) => out({ ...o, protection: req?.protection ?? null });
+  if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
+  if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S) : null;
   // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
-  if (!req.unreadable && B1) {
-    if (req.tip === null) failures.push(pending('base_tip_unreadable'));
+  if (req && B1) {
+    if (req.tip === null) failures.push(pending('base_tip_unreadable', req.protection.branch));
     else if (req.tip !== B1.sha) failures.push(hard('base_moved', `live base tip ${req.tip}, recorded ${B1.sha}: a moved base needs revalidation (successor generation)`));
   }
   // GitHub's own merge preconditions (mergeable_state) before the marker; `unstable` reads the commit statuses (status API)
   if (pr?.state === 'open' && pr.merged !== true && pr.mergeable === true && pr.mergeable_state === 'unstable') {
-    const st = ghJson(gh, `repos/${input.repo}/commits/${input.head_sha}/status`);
+    const st = readValidated(gh, 'status', `repos/${input.repo}/commits/${input.head_sha}/status`);
     const list = st.ok && Array.isArray(st.value?.statuses) ? st.value.statuses : null;
     if (!list) failures.push(pending('ci_status_unreadable', st.reason ?? 'malformed'));
     else {
@@ -660,37 +796,44 @@ export async function runMerge(input, inputFile, io = {}) {
     }
   }
   const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
-  failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
+  failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req?.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
   const B = S ? recordedBase(S) : null;
   if (pr && B) {
-    const c = readCoupling(gh, input.repo, pr.base?.ref ?? B.ref, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
+    const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
     else if (!c.covered) failures.push(authority('deploy_coupling_not_covered', { uncovered: c.uncovered, unknown: c.unknown, coupled: c.coupled }));
   }
-  const repoR = ghJson(gh, `repos/${input.repo}`);
+  const repoR = readValidated(gh, 'repo', `repos/${input.repo}`);
   const method = repoR.ok ? (repoR.value.allow_merge_commit === true ? 'merge' : repoR.value.allow_squash_merge === true ? 'squash' : null) : null;
   if (!repoR.ok) failures.push(pending('repo_settings_unreadable', repoR.reason));
   else if (!method) failures.push(hard('merge_method_unavailable', 'neither merge commits nor squash merges are allowed'));
-  if (input.mode === 'validate') return out({ acted: false, outcome: 'validated', failures });
+  if (input.mode === 'validate') return res({ acted: false, outcome: 'validated', failures });
   const verdict = decideOutcome(failures);
-  if (verdict) return out({ acted: false, outcome: verdict, failures });
-  // a last live base re-read right before the marker: it narrows the window; the GUARANTEE is the provider's strict check
-  const last = ghJson(gh, `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
-  if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return out({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
-  if (B1 && last.value.commit.sha !== B1.sha) return out({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
+  if (verdict) return res({ acted: false, outcome: verdict, failures });
+  // INTERNAL MERGE SERIALIZATION: the act CLAIM of this repository + base (exclusive create, like the marker). Another op holds
+  // it -> nothing is sent, no marker: a wait. Released by settleMerge (releaseClaims), or here when this run sends nothing.
+  const claim = takeClaim(input, inputFile);
+  // its own cause when the claim could not be published at all (no hard links, a permission error): visible, never a sibling
+  if (!claim.ok) return res({ acted: false, outcome: 'held', failures: [pending(claim.code ?? 'sibling_merge_unsettled', claim.reason)] });
+  const unclaim = (o) => { rmSync(input.claim, { force: true }); return res(o); };
+  // the last live base re-read, UNDER the claim (a sibling that merged first is seen here): it narrows the window to the merge
+  // call itself; it cannot close it (no expected-base parameter exists). An EXTERNAL writer inside that window is the accepted residual.
+  const last = readValidated(gh, 'branch', `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
+  if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
+  if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
   const [owner, name] = input.repo.split('/');
   const r = gh(mergeArgv({ number: input.number, repo: input.repo, method, head: input.head_sha }), MERGE_CALL_TIMEOUT_MS);
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, logger);
-  if (sha) return out({ acted: true, outcome: 'merged', merge_commit_sha: sha, method, exit: r.status, failures: [] });
-  const after = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  if (sha) return res({ acted: true, outcome: 'merged', merge_commit_sha: sha, method, exit: r.status, failures: [] });
+  const after = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   const moved = after.ok && after.value.merged === false && (after.value.head?.sha !== input.head_sha || after.value.state === 'closed');
   // the provider REFUSED (non-zero exit) and the PR reads open, unmerged, on the same head: a confirmed no-effect (for example
-  // strict protection with a base that moved after the last read). Benign: the supervisor re-arms the SAME op as a wait.
+  // Branch Protection, where present, requiring an up-to-date head after the base moved). Benign: the SAME op is re-armed as a wait.
   if (!moved && definiteRefusal(r) && after.ok && after.value.merged === false && after.value.state === 'open' && after.value.head?.sha === input.head_sha)
-    return out({ acted: true, outcome: 'provider_refused', method, exit: r.status, refusal: String(r.stderr ?? '').split('\n')[0].slice(0, 300), failures: [] });
-  return out({ acted: true, outcome: moved ? 'head_moved' : 'unconfirmed', method, exit: r.status, failures: moved ? [hard('head_moved', after.value.head?.sha ?? null)] : [] });
+    return res({ acted: true, outcome: 'provider_refused', method, exit: r.status, refusal: String(r.stderr ?? '').split('\n')[0].slice(0, 300), failures: [] });
+  return res({ acted: true, outcome: moved ? 'head_moved' : 'unconfirmed', method, exit: r.status, failures: moved ? [hard('head_moved', after.value.head?.sha ?? null)] : [] });
 }
 
 /** A read-only probe of an ambiguous merge: merged (confirmed) | not_merged (head moved or PR closed unmerged) | indeterminate. */
@@ -699,7 +842,7 @@ export async function runProbe(input, io = {}) {
   const [owner, name] = String(input.repo).split('/');
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
   if (sha) return out({ outcome: 'merged', merge_commit_sha: sha });
-  const pr = ghJson(gh, `repos/${input.repo}/pulls/${input.number}`);
+  const pr = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   if (!pr.ok) return out({ outcome: 'unreadable', reason: pr.reason }); // a provider read error: a wait, never an indeterminate probe
   if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
   return out({ outcome: 'indeterminate' });
@@ -785,7 +928,7 @@ function childInput(ctx, J, t, S, pub, mode) {
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
   return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
-    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, number: pub.number, head_sha: pub.head_sha,
+    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, base: pub.base, claim: J.paths?.dir ? claimOf(J.paths.dir, pub.repo, pub.base) : null, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
 }
 
@@ -794,6 +937,11 @@ function childInput(ctx, J, t, S, pub, mode) {
  * the merge command is ambiguous until a probe confirms it, a bounded number of times, then the ticket alone is Blocked.
  */
 export async function settleMerge(J, ctx, o) {
+  const r = await settleMergeOp(J, ctx, o);
+  releaseClaims(J); // after every settle: a claim whose holder sent nothing or is settled goes (journal-derived, no timer)
+  return r;
+}
+async function settleMergeOp(J, ctx, o) {
   const { deps } = ctx;
   if (o.state === 'intent' && !o.pid) {
     if (o.op !== MERGE_OP) return ctx.act(J, ctx, o); // a read-only child never released: nothing ran, act now
