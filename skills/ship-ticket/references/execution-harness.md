@@ -109,7 +109,8 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   never from one cumulative reading; each reading is taken at the same moment as its sample's timestamp (no separate
   baseline). It is absent or null (unmeasured) for the first sample of a window and for an unreliable interval (a
   malformed or missing counter, a counter going backwards, a core-count change, a clock delta outside the 15..30 s
-  sample gap, or a total tick delta outside 0.5x..1.5x of cores x clock delta, which means the CPU interval is not the
+  sample gap, a read that took more than 1 s after its timestamp (monotonic-clock bracket), or a total tick delta outside
+  0.9x..1.1x of cores x clock delta, which means the CPU interval is not the
   sampled one and could be diluted by time outside the window). With no valid measurement in the window the rule is the plain load hold (unmeasured CPU never makes
   admission easier); a present but malformed `cpu_busy_ppm` is `snapshot_unavailable`. `load15` is still read and
   validated but never holds: it is a lagging 15-minute average that stays above the limit for minutes after a burst and

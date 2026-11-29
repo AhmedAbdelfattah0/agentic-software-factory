@@ -515,7 +515,8 @@ export function admitHost(snapshot, cls, running, history) {
  *   3. os.loadavg()                                  -> array of exactly 3, finite >= 0 (range-checked in admitHost)
  *   4. os.cpus() times {user,nice,sys,idle,irq}      -> cpuTimes/cpuBusyPpm: safe integers >= 0, same core count, no counter going
  *                                                       backwards, clock delta inside the 15..30 s sample gap, tick delta within
- *                                                       0.5x..1.5x of cores x clock delta; anything else = null (unmeasured)
+ *                                                       0.9x..1.1x of cores x clock delta, each read bracketed <= 1 s by the
+ *                                                       monotonic clock; anything else = null (unmeasured)
  *   5. injected now()/cpus()/providerErrors/platform -> range/type validated in admitHost
  *   6. caller-supplied snapshot, cls, running, history -> validated in admitHost
  *   No other external text is read or parsed (vm_stat and ps are NOT used by the host path).
@@ -546,6 +547,7 @@ export function parseSwapUsedKb100(out) {
 }
 const BIN = Object.freeze({ sysctl: '/usr/sbin/sysctl' });
 const CPU_FIELDS = ['user', 'nice', 'sys', 'idle', 'irq'];
+const CPU_READ_BRACKET_MS = 1000;   // a t_ms capture + os.cpus() read slower than this (descheduled) is dropped
 /** One os.cpus() reading as per-core [user, nice, sys, idle, irq] safe integers (ms), or null if any entry is malformed. */
 function cpuTimes(reading) {
   if (!Array.isArray(reading) || reading.length < 1) return null;
@@ -562,12 +564,15 @@ function cpuTimes(reading) {
 /**
  * CPU busy over the INTERVAL between two cumulative readings, in ppm rounded UP (never understated):
  * busy = delta(user+nice+sys+irq) / delta(user+nice+sys+idle+irq), summed over all cores. A cumulative reading alone is never used.
- * Each reading is taken at the SAME moment as its sample's t_ms, so the measured interval is the sample gap.
+ * Each reading is taken right after its sample's t_ms inside a monotonic-clock bracket of at most CPU_READ_BRACKET_MS (1 s;
+ * hostSnapshot drops a slower read), so the counters and the timestamp describe the same moment to within 1 s.
  * null (= unmeasured) unless: both readings valid, same core count (= cores), no counter went backwards, the clock delta is
  * inside the policy's 15..30 s sample gap, and the PLAUSIBILITY check holds: the total tick delta (all five fields, all cores,
- * in ms) is within 0.5x..1.5x of cores x clock delta (exact integers). The band absorbs tick granularity and a short scheduling
- * pause between a timestamp and its read; a larger mismatch means the CPU interval is not the sampled interval (a delayed
- * read, a suspended host, a counter in other units), so the busy fraction could be diluted by time outside the window.
+ * in ms) is within 0.9x..1.1x of cores x clock delta (exact integers; the live ratio was 0.99, and a false null only makes the
+ * host conservative). A larger mismatch means the CPU interval is not the sampled interval (a delayed read, a suspended host,
+ * a counter in other units). WORST CASE for a host 100% busy over the sampled gap and idle outside it: the bracket lets the end
+ * read run at most 1 s past t_ms, so at the 15 s minimum gap at most 1 s of idle per core enters the interval (busy >= 15/16 =
+ * 93.75%), and the band alone caps any idle extension at 10% (busy >= 1/1.1 = 90.9%): both stay above the 75% hold threshold.
  */
 function cpuBusyPpm(prev, cur, dtMs, cores) {
   if (prev === null || cur === null || prev.length !== cores || cur.length !== cores || !isInt(dtMs)
@@ -581,14 +586,15 @@ function cpuBusyPpm(prev, cur, dtMs, cores) {
   }
   if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(busy * PPM)) return null;
   const expected = cores * dtMs;   // ms of CPU time the sampled interval contains
-  if (2 * total < expected || 2 * total > 3 * expected) return null;   // plausibility: 0.5x..1.5x
+  if (10 * total < 9 * expected || 10 * total > 11 * expected) return null;   // plausibility: 0.9x..1.1x
   return Math.ceil(busy * PPM / total);
 }
 /**
  * The only I/O reader for admitHost. Every source is injectable. Takes `samples` readings `intervalMs`
  * apart (default 2 x 20 s, inside the accepted 15..30 s window). Strict parsing: garbled output yields
  * null fields, which admitHost treats as snapshot_unavailable. os.cpus() is read once up front for the core count only, and
- * once at EVERY sample, paired with that sample's t_ms (no separate baseline). Each later sample carries cpu_busy_ppm over the
+ * once at EVERY sample, right after that sample's t_ms (no separate baseline), bracketed by the monotonic clock `probe.mono`
+ * (default performance.now): a read whose bracket (t_ms capture + read) exceeds 1 s is dropped (null). Each later sample carries cpu_busy_ppm over the
  * interval since the previous sample (the first is null: no interval ends there). An unreliable interval is null, never an error.
  */
 export async function hostSnapshot(probe = {}) {
@@ -597,6 +603,7 @@ export async function hostSnapshot(probe = {}) {
   const cores = readCpus().length;
   const safeCpus = () => { try { return cpuTimes(readCpus()); } catch { return null; } };
   const now = probe.now ?? Date.now;
+  const mono = probe.mono ?? (() => performance.now());
   const sleep = probe.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
   const count = probe.samples ?? 2;
   const intervalMs = probe.intervalMs ?? 20000;
@@ -609,8 +616,11 @@ export async function hostSnapshot(probe = {}) {
     if (i > 0) await sleep(intervalMs);
     const la = loadavg();
     const [l1, l5, l15] = Array.isArray(la) && la.length === 3 ? la : [null, null, null];
+    const m0 = mono();
     const t = now();
-    const cpu = safeCpus();   // read at the same moment as t_ms: the CPU interval is the sample interval
+    const read = safeCpus();   // read right after t_ms: the CPU interval is the sample interval
+    const m1 = mono();
+    const cpu = Number.isFinite(m0) && Number.isFinite(m1) && m1 >= m0 && m1 - m0 <= CPU_READ_BRACKET_MS ? read : null;
     const cpu_busy_ppm = i === 0 ? null : cpuBusyPpm(prevCpu, cpu, t - prevT, cores);
     prevCpu = cpu;
     prevT = t;

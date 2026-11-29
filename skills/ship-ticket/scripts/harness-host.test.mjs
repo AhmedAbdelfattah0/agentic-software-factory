@@ -799,18 +799,23 @@ test('hostSnapshot pairs each CPU read with its own timestamp: a delayed start c
   assert.deepEqual(admitHost(s, 'LIGHT', R(0), null).reasons, ['held_load']);
 });
 
-test('hostSnapshot plausibility: the tick delta must be 0.5x..1.5x of cores x sample gap, and the gap must be 15..30 s', async () => {
+test('hostSnapshot plausibility: the tick delta must be 0.9x..1.1x of cores x sample gap, and the gap must be 15..30 s', async () => {
   const r0 = [core(0, 0, 0, 0, 0), core(0, 0, 0, 0, 0)];
   const per = (total) => [core(total / 4, 0, 0, total / 4, 0), core(total / 4, 0, 0, total / 4, 0)];   // total ms over 2 cores, 50% busy
   // 2 cores x 20 s = 40000 ms expected.
-  for (const [total, want] of [[40000, 500000], [20000, 500000], [60000, 500000], [19996, null], [60004, null], [120000, null], [4000, null]]) {
+  for (const [total, want] of [[40000, 500000], [36000, 500000], [44000, 500000], [38000, 500000], [42000, 500000], [35996, null], [44004, null],
+    [34000, null], [46000, null], [20000, null], [60000, null], [120000, null], [4000, null]]) {
     const s = await cpuSnap(seqCpus(r0, r0, per(total)));
     assert.equal(s.samples[1].cpu_busy_ppm, want, String(total));
   }
-  // A 5 s pause between sample 1's timestamp and its read (idle) stays inside the band and dilutes at most to 80% busy: still holds.
-  const paused = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 5000, 0), core(20000, 0, 0, 5000, 0)]));
-  assert.equal(paused.samples[1].cpu_busy_ppm, 800000);
+  // 1 s of idle beyond a fully busy 20 s gap (ratio 1.05) stays inside the band and reads 952381: still holds.
+  const paused = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 1000, 0), core(20000, 0, 0, 1000, 0)]));
+  assert.equal(paused.samples[1].cpu_busy_ppm, 952381);
   assert.deepEqual(admitHost(paused, 'LIGHT', R(0), null).reasons, ['held_load']);
+  // 10 s of idle beyond a fully busy 20 s gap (ratio 1.5, would read 666667 and admit) is rejected: unmeasured.
+  const ten = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 10000, 0), core(20000, 0, 0, 10000, 0)]));
+  assert.equal(ten.samples[1].cpu_busy_ppm, null);
+  assert.deepEqual(admitHost(ten, 'LIGHT', R(0), null).reasons, ['held_load']);
   // A 25 s idle pause (ratio 2.25) is rejected: unmeasured, so the conservative load hold.
   const long = await cpuSnap(seqCpus(r0, r0, [core(20000, 0, 0, 25000, 0), core(20000, 0, 0, 25000, 0)]));
   assert.equal(long.samples[1].cpu_busy_ppm, null);
@@ -861,4 +866,32 @@ test('CPU-aware: available needs EVERY interval of the window measured; one meas
   // a one-sample window is unmeasured, even if the sample carries a value
   const one = snap({ samples: [S({ t_ms: T0 + 20000, load1: 9, cpu_busy_ppm: 100000 })] });
   assert.deepEqual(LIGHT(one, R(0)).reasons.includes('held_load'), true);
+});
+
+// Simulated host on one clock (wall = monotonic = T): fully busy for the first 20 s, idle afterwards. `pauseMs` of idle elapse
+// between sample 1's timestamp and its CPU read (a descheduled process).
+async function pausedRead(pauseMs) {
+  let T = 0, calls = 0;
+  const at = () => { const user = Math.min(T, 20000), idle = Math.max(0, T - 20000); return [core(user, 0, 0, idle, 0), core(user, 0, 0, idle, 0)]; };
+  return hostSnapshot({ platform: 'darwin', exec: fakeExec([], { swap: () => 'total = 7168.00M  used = 10.00M  free = 7158.00M\n' }),
+    now: () => T, mono: () => T, sleep: async ms => { T += ms; }, loadavg: () => [9, 9, 9],
+    cpus: () => { calls++; if (calls === 3) T += pauseMs; return at(); } });
+}
+
+test('hostSnapshot brackets each CPU read: a pause between the timestamp and the read cannot dilute a fully busy window', async () => {
+  const eight = await pausedRead(8000);                               // the reproducer: 20 s busy, then an 8 s idle pause before the read
+  assert.deepEqual(eight.samples.map(x => x.cpu_busy_ppm), [null, null]);   // never 714286
+  assert.deepEqual(admitHost(eight, 'LIGHT', R(0), null).reasons, ['held_load']);
+  const wide = await pausedRead(1500);                                // within the 0.9..1.1 band (ratio 1.075), but the bracket is 1.5 s
+  assert.equal(wide.samples[1].cpu_busy_ppm, null);
+  assert.deepEqual(admitHost(wide, 'LIGHT', R(0), null).reasons, ['held_load']);
+  const edge = await pausedRead(1000);                                // a 1 s bracket is accepted: 20000 / 21000 busy, still >= 75%
+  assert.equal(edge.samples[1].cpu_busy_ppm, 952381);
+  const none = await pausedRead(0);
+  assert.equal(none.samples[1].cpu_busy_ppm, 1000000);
+  // a non-finite or backwards monotonic clock drops the read too
+  for (const mono of [() => NaN, (() => { let m = 1e9; return () => (m -= 10); })()]) {
+    const s = await cpuSnap(seqCpus([core(0, 0, 0, 0, 0)], [core(0, 0, 0, 0, 0)], [core(10000, 0, 0, 10000, 0)]), { mono });
+    assert.equal(s.samples[1].cpu_busy_ppm, null);
+  }
 });
