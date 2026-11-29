@@ -217,6 +217,10 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   // the sweep skips the route check: deadline enforcement of live ops never stops on a route configuration problem
   const routes = checkRoutes ? reviewRoutesCheck(p.manifest) : { ok: true, all: [], second: [] };
   if (!routes.ok) return { ok: false, code: routes.code, problems: [{ code: routes.code, detail: routes.detail }] };
+  // owner Q3 (PR-6b): Automatic Merge merges only what PR-6a published, so without `publication: pull_request` nothing could
+  // ever merge: a configuration error refused up front (the sweep skips it, like the route check), never a wait
+  if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
+    return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
   return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
     publication: publicationOf(p.manifest) };
 }

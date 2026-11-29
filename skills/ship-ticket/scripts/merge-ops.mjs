@@ -208,13 +208,17 @@ export function prFailures(pr, cmp, input, S) {
 export function ciFailures(snapshot, classification, head, ci = {}) {
   if (!isObj(snapshot) || snapshot.state !== 'snapshot_valid' || snapshot.head_sha !== head) return [pending('ci_not_green', `snapshot ${snapshot?.state ?? 'unread'}: ${(snapshot?.reasons ?? []).slice(0, 3).join(', ')}`)];
   const c = classification?.classification;
+  // a run of the head still in progress (a late job, a re-run of a red check) always WAITS first: its outcome is not known yet
+  if ((ci.incomplete ?? []).length) return [pending('ci_runs_in_progress', ci.incomplete.join(', '))];
   if (c === 'no_failure_observed') {
-    if ((ci.incomplete ?? []).length) return [pending('ci_runs_in_progress', ci.incomplete.join(', '))];
     const missing = (ci.required ?? []).filter((r) => !(ci.names ?? []).includes(r));
     return missing.length ? [pending('required_check_missing', missing.join(', '))] : [];
   }
-  if (c === 'failed_code' || c === 'ci_mixed_execution') return [hard('ci_failed', c)];
   if (c === 'billing_blocked') return [pending('ci_billing_blocked', 'AC2: no qualified CI equivalent counts; prevented until valid CI evidence exists')];
+  // owner Q2: a COMPLETED red check (the latest run of that check concluded failure/timed_out/startup_failure, every run of the
+  // head completed) is a real condition, not a wait: prevented, naming the checks. Whatever the advisory class says.
+  const red = ci.failed ?? [];
+  if (red.length || c === 'failed_code' || c === 'ci_mixed_execution') return [hard('ci_failed', red.length ? red.join(', ') : c)];
   return [pending('ci_not_green', c ?? 'unclassified')];
 }
 
@@ -349,6 +353,8 @@ export function worktreeFailures(git, worktree, head, exclusions) {
 }
 
 /** Capture the CI snapshot files of `head` (the commands ci-snapshot.mjs documents) into `dir` and read it. */
+/** Check-run conclusions that are a finished red check (cancelled, skipped, neutral and action_required are not). */
+const RED_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'startup_failure']);
 export function captureCi(gh, repo, head, dir) {
   rmSync(dir, { recursive: true, force: true }); // a re-run of the same op (a wait) reads only THIS capture, never a stale page
   const page = (p, list) => [{ total_count: p.total_count }, ...(p[list] ?? [])].map((x) => JSON.stringify(x)).join('\n');
@@ -374,7 +380,12 @@ export function captureCi(gh, repo, head, dir) {
   const snapshot = readSnapshot({ dir, repo, sha: head, origin: ORIGIN });
   // a check run that does not exist yet (a job behind `needs:`, a late workflow) is not in the snapshot: hold while any run of the head is not completed
   const incomplete = runs.value.flatMap((p) => p.workflow_runs ?? []).filter((r) => r.status !== 'completed').map((r) => String(r.id));
-  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, names: [...new Set(cr.value.flatMap((p) => p.check_runs ?? []).map((c) => c.name))] };
+  const all = cr.value.flatMap((p) => p.check_runs ?? []);
+  // the LATEST run of each check name (the highest id: a re-run supersedes the earlier attempt) that finished red
+  const latest = new Map();
+  for (const x of all) if (typeof x?.name === 'string' && (!latest.has(x.name) || Number(x.id) > Number(latest.get(x.name).id))) latest.set(x.name, x);
+  const failed = [...latest.values()].filter((x) => x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)).map((x) => x.name).sort();
+  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))] };
 }
 
 /**

@@ -200,6 +200,32 @@ function child(t, over = {}) {
   return { dir, worldFile, run: () => runMerge(input, inputFile, { gh: fakeGh(worldFile), git, candidate }), inputFile, input };
 }
 
+test('CI (owner Q2): a COMPLETED red required check is prevented, naming the check; pending/in-progress CI waits; a re-run in progress waits, then green merges', async (t) => {
+  // pure: a finished red check is hard whatever the advisory classification; a run still in progress always waits first
+  const snap = { state: 'snapshot_valid', head_sha: HEAD };
+  for (const c of ['failed_code', 'ci_mixed_execution', 'unavailable'])
+    assert.deepEqual(ciFailures(snap, { classification: c }, HEAD, { failed: ['ext-ci', 'test'] }).map((f) => [f.code, f.kind, f.detail]), [['ci_failed', 'hard', 'ext-ci, test']], c);
+  assert.deepEqual(ciFailures(snap, { classification: 'failed_code' }, HEAD, { failed: ['test'], incomplete: ['901'] }).map((f) => [f.code, f.kind]), [['ci_runs_in_progress', 'pending']], 'a re-run in progress waits');
+  assert.deepEqual(ciFailures(snap, { classification: 'billing_blocked' }, HEAD, { failed: ['test'] }).map((f) => [f.code, f.kind]), [['ci_billing_blocked', 'pending']], 'billing (job not started) stays the AC2 wait');
+  assert.deepEqual(ciFailures(snap, { classification: 'unavailable' }, HEAD, { failed: [] }).map((f) => [f.code, f.kind]), [['ci_not_green', 'pending']], 'skipped/neutral/cancelled, nothing red: a wait');
+  // the child: an external CI check finished red (the advisory classifier says `unavailable`) -> prevented, named, no merge
+  const ext = (status) => (w) => { w.check_runs.push({ ...w.check_runs[0], id: 777, url: w.check_runs[0].url.replace('/501', '/777'), name: 'ext-ci', app: { slug: 'other-ci' }, conclusion: 'failure', output: { annotations_count: 0 } });
+    if (status) w.runs.push({ id: 901, run_attempt: 1, status }); return w; };
+  const red = child(t, { world: ext(null)(greenWorld()) });
+  const r = await red.run();
+  assert.deepEqual([r.acted, r.outcome], [false, 'prevented'], JSON.stringify(r.failures));
+  assert.ok(r.failures.some((f) => f.code === 'ci_failed' && f.kind === 'hard' && /ext-ci/.test(f.detail)), JSON.stringify(r.failures));
+  assert.deepEqual(mergeCalls(red.worldFile), []);
+  // the same red check while another run of the head is still in progress (a re-run): a wait, not prevented
+  const rerun = child(t, { world: ext('in_progress')(greenWorld()) });
+  const rr = await rerun.run();
+  assert.deepEqual([rr.acted, rr.outcome], [false, 'held'], JSON.stringify(rr.failures));
+  // the re-run superseded the red attempt with a green one (a later check run of the same name): merged on that later run
+  const green = child(t, { world: ((w) => { ext(null)(w); w.check_runs.push({ ...w.check_runs.at(-1), id: 778, url: w.check_runs[0].url.replace('/501', '/778'), conclusion: 'success' }); return w; })(greenWorld()) });
+  const rg = await green.run();
+  assert.ok(!rg.failures.some((f) => f.code === 'ci_failed'), 'the latest run of the check is green: not red');
+});
+
 test('child: every condition holds -> exactly one merge command with the exact argv, confirmed by reconcile', async (t) => {
   const c = child(t);
   const r = await c.run();
