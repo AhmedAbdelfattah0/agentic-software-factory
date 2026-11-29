@@ -361,12 +361,9 @@ export async function publishStep(J, ctx, t, S, n, sup) {
       branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target));
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
-  J.doc.ship_ready[t.key] = { at_seq: S.seq ?? null,
-    merge: ctx.strategy === 'owner' ? 'awaiting_owner_merge' : 'prevented: merge executor not implemented (PR-6b); awaiting owner merge',
-    publication: { candidate: pre.candidate, commit, pushed: { remote: target.remote, ref: `refs/heads/${target.branch}`, oid: pushed },
-      pr: { repo: `${target.owner}/${target.repo}`, number: prior.result.number, url: prior.result.url ?? null, base: target.base } } };
-  await J.commit();
-  return { ship_ready: J.doc.ship_ready[t.key] };
+  // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
+  return { published: { candidate: pre.candidate, commit, pushed: { remote: target.remote, ref: `refs/heads/${target.branch}`, oid: pushed },
+    pr: { repo: `${target.owner}/${target.repo}`, number: prior.result.number, url: prior.result.url ?? null, base: target.base } } };
 }
 
 function readOut(file) {

@@ -38,9 +38,11 @@ flowchart TB
   progress and resume record, never an execution authority: plan approvals, digests and engine state
   stay authoritative.
 - **Cap.** Counted separately in tickets and second-reviewer runs. The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
-- **Merge is always opt-in.** The default is that the owner merges, asked once, in the unified plan.
-  Migrations, payments, row-level security and tickets with deploy preconditions always stay owner
-  merge. Deploy is always a separate decision.
+- **Merge is always opt-in.** The merge strategy is selected once at the start of every run, in the
+  unified plan: Owner Merge (the default) or Automatic Merge with an explicit scope that says yes or no
+  for each sensitive class (migrations, payments, RLS, deployment prerequisites). A sensitive class the
+  scope does not name is not covered, and `all` alone never covers one; a ticket outside the scope is
+  parked `needs-owner-authority`. Merge never authorizes deployment. Deploy is always a separate decision.
 - **Owner stops and capability blockers** (security, approval, ownership, a drift, security or base `RETRY`, no reviewer or credentials) park the ticket and its genuine
   dependents. Routine failures are corrected by the Factory inside the approved scope; routine rebasing is Factory work. Independent work continues.
 - **Preflight.** Before the first ticket starts a second reviewer must be able to run and permissions must be
