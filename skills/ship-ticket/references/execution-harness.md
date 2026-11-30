@@ -1018,7 +1018,9 @@ provider facts, not token budgets.
   `spec_not_failing`, because dependents already implement the specs): every later `drive` and
   `status` reports it until `gate red` is accepted, or the spec files and `config.base` are
   restored to the old evidence's bytes (`RED_RESTORED`); otherwise the owner decides. A
-  dependent's own writes never invalidate it.
+  dependent's own writes never invalidate it. On a succession run the same re-validation also runs
+  after a DONE review repair that wrote a RED node's spec, when every node is done and nothing is
+  pending (SCRUM-124; tests P4-16 to P4-16d); a run without `config.succession` is unchanged.
 
 - **`gateReview`** accepts a review only when bound together: the complete primary
   artifact (the `references/review.md` output contract), a reviewer identity
