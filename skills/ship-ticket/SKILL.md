@@ -612,8 +612,11 @@ lint, typecheck, build, regression and database suites, static analysis, range
 secret scans) belongs to the project's own CI, which the Factory requires green on
 the committed candidate before delivery and does not copy into PROVE. A check
 enters PROVE only when the ticket needs it (a database test for a ticket that
-changes the schema or access rules, not for a styling change). The same check on
-the same inputs runs once: in the project's CI, not also in PROVE.
+changes the schema or access rules, not for a styling change). A project-wide
+command that already runs a whole-project check is not repeated in PROVE; this never
+removes the ticket's acceptance, RED/GREEN, abuse-case or named control specs, which
+stay in PROVE even when the project's CI also runs them
+([references/prove.md](references/prove.md)).
 
 Build the PROVE ready set from command inputs and resource locks. Run independent
 repository commands and read-only static-security, test-quality, docs,

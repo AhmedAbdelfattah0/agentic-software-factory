@@ -509,5 +509,5 @@ Passing alone is diagnostic, not proof. Record the incident in the PROVE record.
 remove the dependency (injected clock, barrier, readiness file published after the guarded state is
 installed, unique temp directory).
 
-Run targeted checks during development and the full suite once for final verification. Bind the evidence
+Run targeted checks during development and the ticket's task-specific proof once for final verification (the project's full suite is its CI's job). Bind the evidence
 to the exact `candidate_id`; evidence for another candidate ID is stale. Unavailable hosted CI is never a pass.
