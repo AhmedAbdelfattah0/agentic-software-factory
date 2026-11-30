@@ -683,7 +683,7 @@ export async function drive(ctx) {
     unitDrift(E);
     reconcileReviews(E); // idempotent: also recovers a crash between a unit re-check and its binding
     const work = Object.values(E.S.nodes).some(n => ['pending', 'stale'].includes(n.state)) || E.S.repairs.some(r => r.state === 'pending') || unitWork(E);
-    if (!live && !transient.length && !E.S.judgments.length && work) await refreshRed(E, transient); // may replace E.S
+    if (!live && !transient.length && !E.S.judgments.length && (work || (successionOn(E.S) && E.S.repairs.some(r => r.state === 'done')))) await refreshRed(E, transient); // may replace E.S
     const S = E.S;
     if (!live && !transient.length && !S.judgments.length && work) {
       const auth = S.config.billing === 'subscription'
