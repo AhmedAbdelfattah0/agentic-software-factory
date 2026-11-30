@@ -8,6 +8,31 @@ Two claims, and they are not the same: **the control exists in the code**, and
 registered in the wrong order or a guard whose route matcher misses the new path.
 Establish the first, then test the second.
 
+## What PROVE owns, and what the project's CI owns
+
+PROVE proves the ticket; the project's CI verifies the project. The Factory is
+project-agnostic: it never encodes a stack, and the project names its own commands.
+
+- **In PROVE (`config.testCommands` and the plan's check rows):** the ticket's acceptance
+  checks; RED/GREEN evidence; the tests the change's affected surface needs; and the
+  applicable security evidence (static rows, committed abuse cases, runtime attacks). Choose
+  by the ticket's requirements, dependencies and risk, never from a fixed pipeline: a ticket
+  that changes a schema or an access rule proves its database and authorization behaviour
+  here; a styling ticket does not run database suites.
+- **In the project's CI, run once:** whole-project lint, typecheck, build, regression and
+  database suites, static analysis and secret scans over the range. The Factory enumerates
+  these commands in UNDERSTAND and requires them green on the committed candidate before
+  delivery (SHIP). It does not copy them into `testCommands`; one that a project-wide
+  command already runs on the same inputs is left to that command.
+- **Never a trade for security:** removing a duplicate run is not removing a check. The
+  security evidence and the named specs of every effective control pair (policy 2) stay in
+  PROVE whatever the project's CI also runs.
+- **No repeat inside the Factory:** `gate ship-ready` runs the proof only when none is bound
+  to the current candidate; a proof from `gate prove` is reused while the candidate, base,
+  environment and command identity are unchanged, and re-run otherwise. Under security
+  policy 2 every entry re-runs at each `gate prove` generation, by design (the spec results
+  are computed over one run).
+
 ## The proof DAG and its barriers
 
 Run every check in plan section 3b whose "Runs when" has arrived, including an

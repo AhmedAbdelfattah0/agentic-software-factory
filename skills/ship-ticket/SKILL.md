@@ -86,7 +86,7 @@ and execution continues; measurement must never become a new blocker.
 | **UNDERSTAND** | full tracker specification, startable ticket, detected stack and commands, pinned UI design, review capability preflight |
 | **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate) and Design Contract |
 | **BUILD** | implementation and tests on the ticket branch |
-| **PROVE** | green locally runnable CI commands, applicable static/runtime security evidence, truthful docs and UI evidence |
+| **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
 | **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); at most one repair and targeted confirmation |
 | **SHIP** | one commit, one push, one PR, green CI and completed tracker item |
 
@@ -395,8 +395,8 @@ orchestration. A `RETRY` follows Resume. The finite sequence is:
 
 | Check | Runs | Re-runs only when |
 |---|---|---|
-| Repository checks | all required locally runnable commands in PROVE, before REVIEW | after a consolidated repair, rerun commands whose direct or transitive inputs changed; reuse unchanged evidence |
-| Scope selection | derive affected checks from repository commands and dependency relationships | include shared libraries, config, dependencies/lockfiles, tests/fixtures, generators and base/rebase changes; UI/docs labels alone do not establish scope; if scope cannot be established, run the full required suite |
+| Task-specific checks | the commands the ticket's acceptance, risk and affected surface require, in PROVE, before REVIEW | after a consolidated repair, rerun commands whose direct or transitive inputs changed; reuse unchanged evidence |
+| Scope selection | derive affected checks from repository commands and dependency relationships | include shared libraries, config, dependencies/lockfiles, tests/fixtures, generators and base/rebase changes; UI/docs labels alone do not establish scope; if scope cannot be established, widen the task-specific set (project-wide regression stays with the project's CI) |
 | Confirmation | once after REVIEW repair, or to resolve a material review disagreement; checks findings, dispositions and their dependency-closed affected surface | a new actionable finding or failed check is terminal **FAIL**; no further candidate edits in this execution |
 | Design parity | one complete comparison by REVIEW's independent primary workflow; after UI repair, one dependency-closed impact-slice comparison within confirmation | no later parity dispatch; screenshots supplement evidence for the human approver, they never replace the comparison or prior approval of deviations |
 
@@ -605,6 +605,16 @@ Continue until implementation is complete. Report progress without yielding.
 Load [references/prove.md](references/prove.md) and, for UI,
 [references/design-parity.md](references/design-parity.md).
 
+PROVE is task-specific and risk-based. It proves this ticket: its acceptance
+checks, its RED/GREEN evidence, the checks whose inputs the change touches, and the
+security evidence for its attack surface. Project-wide verification (whole-project
+lint, typecheck, build, regression and database suites, static analysis, range
+secret scans) belongs to the project's own CI, which the Factory requires green on
+the committed candidate before delivery and does not copy into PROVE. A check
+enters PROVE only when the ticket needs it (a database test for a ticket that
+changes the schema or access rules, not for a styling change). The same check on
+the same inputs runs once: in the project's CI, not also in PROVE.
+
 Build the PROVE ready set from command inputs and resource locks. Run independent
 repository commands and read-only static-security, test-quality, docs,
 parity-preparation and attack-design nodes concurrently where
@@ -614,8 +624,9 @@ every affected command.
 
 Leave PROVE only when:
 
-- every locally runnable CI command is green and every non-runnable command is
-  declared;
+- every task-specific proof command is green and every task-specific check that
+  cannot run is declared (the project's CI commands stay enumerated from UNDERSTAND
+  and are required green at SHIP);
 - tests and docs describe final behavior;
 - applicable controls exist statically and engage at runtime;
 - abuse cases are committed in the repository's runner;

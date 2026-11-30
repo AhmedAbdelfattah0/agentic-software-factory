@@ -97,8 +97,8 @@ concurrently, then join once:
   read as evidence.
   **Exit 0 is never a commit or freeze permission.** It proves the path set
   against the approved roots, nothing more, and no gate reads the record;
-- all required locally runnable commands remain green or have unchanged reusable
-  evidence;
+- the task-specific proof commands remain green or have unchanged reusable
+  evidence (the project's own CI is required green at SHIP, below);
 - every applicable security row in plan section 3b has the latest recorded status
   `verified` or `not applicable`. Before this check, run any row whose "Runs
   when" came after PROVE (staging, a read-only external check) automatically when
