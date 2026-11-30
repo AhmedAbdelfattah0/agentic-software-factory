@@ -175,8 +175,9 @@ machine fields:
 
 - `event`: `REVIEW` or `CONFIRM`;
 - `candidate_id`: the candidate the result was graded on;
-- `primary`: the independent reviewer identity string (for example
-  `claude:opus-5-5`); it must differ from the artifact's `Builder:` line;
+- the independent reviewer identity string (for example `claude:opus-5-5`), in `primary`
+  on a `REVIEW` event and in `reviewer` on a `CONFIRM` event; it must differ from the
+  artifact's `Builder:` line;
 - `parity_outcome`: `PASS`, `FAIL` or `NOT_TRIGGERED`;
 - `parity_artifact_digest`: `sha256:<64 hex>`, the sha256 of the parity artifact bytes
   the reviewer graded (the engine holds it as `graded_artifacts.parity`);
@@ -185,7 +186,7 @@ machine fields:
 The check passes only when, in the committed plan, the latest such event wins (a later
 FAIL overrides an earlier PASS; stale or conflicting results are never accepted); its
 `parity_outcome` is `PASS`; its `parity_artifact_digest` equals the sha256 of the
-committed artifact; `primary` differs from the artifact's `Builder`; and its
+committed artifact; the reviewer identity differs from the artifact's `Builder`; and its
 `candidate_id` equals the `candidate_id` of the latest `SHIP_READY` event of the same
 plan. It also validates `persisted ui_required OR the repository's view-layer detector`
 and, when UI changed, the recorded confirmation impact slice.
