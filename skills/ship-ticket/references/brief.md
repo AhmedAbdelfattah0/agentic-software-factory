@@ -66,7 +66,7 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
 - **Tests do not time.** No wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
   dependence on scheduler order: use injected clocks, barriers, readiness files written after the guarded
   state exists, and a unique temp directory per test. See `references/prove.md` (Test reliability and evidence).
-- **Run targeted checks while building** and leave the full suite to final verification.
+- **Run targeted checks while building** and leave the ticket's task-specific proof to final verification; the project's full suite is its CI's job, not the builder's.
 
 ## Base drift
 
