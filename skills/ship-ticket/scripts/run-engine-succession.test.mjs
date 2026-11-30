@@ -1284,3 +1284,59 @@ test('D13-4 a ui run: the artifact plus an in-scope node write is recorded; the 
   ok(g);
   assert.equal(g.out.generation.review_required, true);
 });
+
+// ---------------------------------------------------------------------------
+// Phase 0, recovery path 1 qualification: a CI failure found AFTER SHIP_READY, the commit and the push is repaired by the
+// EXISTING correction generation (no new mechanism): same run, proof renewed, a generation-authorized fresh review, ship-ready
+// again, a follow-up commit pushed without force. Nothing here runs CI (the project's CI is outside the engine): the "CI fix"
+// is the edit an orchestrator makes after reading a red CI result.
+
+test('P4-15 a CI-driven correction after SHIP_READY, the commit and the push: correction generation, renewed proof, fresh review, ship-ready, fast-forward follow-up push; no owner RETRY', { skip: SKIP }, (t) => {
+  const { fx, o } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+    { id: 'impl', deps: ['r'], writes: ['src'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  const before = shipped(fx);
+  // SHIP: one commit, one push (the PR branch)
+  o.git('add', '-A'); o.git('commit', '-q', '-m', 'ticket work');
+  o.git('push', '-q', 'origin', 'HEAD:refs/heads/feat/t-1');
+  const pushed = o.sha('HEAD');
+  // the project's CI is red (a lint rule on a file the ticket owns): the orchestrator fixes it inside the approved writes
+  writeFileSync(join(fx.repo, 'src', 'impl.mjs'), IMPL_V2 + 'export const lintFix = true;\n');
+  const p = succeed(fx, undefined, { plan: 'true' });
+  ok(p, 'plan');
+  assert.deepEqual([p.out.transition.kind, p.out.transition.base_moved, p.out.transition.review_required], ['correction', false, true]);
+  const g = succeed(fx, { kind: 'correction', reason: 'CI lint failure on a ticket-owned file', paths: ['src/impl.mjs'] });
+  ok(g, 'succeed');
+  assert.equal(g.out.code, 'generation_recorded');
+  let S = stateOf(fx);
+  assert.equal(S.run_id, before.run_id, 'same run: 0 restarts');
+  assert.equal(S.succession.generations.length, 1);
+  assert.equal(S.local_proof, null, 'the proof of the predecessor candidate is gone');
+  assert.equal(S.ship_ready, undefined, 'SHIP_READY of the predecessor is gone');
+  assert.deepEqual(g.out.generation.invalidated.red, [], 'the RED spec is untouched: RED stays valid on the same base');
+  // no delivery continues on stale evidence
+  const early = fx.gate('ship-ready', {});
+  assert.notEqual(early.status, 0, 'ship-ready is refused until the fresh review is recorded: ' + early.stdout);
+  // the independent fresh review of exactly the corrected candidate, then ship-ready (the proof is re-run by the engine)
+  ok(fx.gate('review', passReview('rx2', candidate(fx, S), { generation: 1 })), 'fresh generation-authorized review');
+  const ship = fx.gate('ship-ready', {});
+  ok(ship, 'ship-ready');
+  assert.equal(ship.out.code, 'ship_ready');
+  S = stateOf(fx);
+  assert.equal(S.local_proof.candidate_id, candidate(fx, S), 'the proof is bound to the corrected candidate');
+  assert.ok(!/"event":"RETRY"/.test(readFileSync(fx.planFile, 'utf8')), 'no owner RETRY written');
+  // delivery continues: a follow-up commit on the PR branch, pushed fast-forward (never a force push)
+  o.git('add', '-A'); o.git('commit', '-q', '-m', 'fix: CI correction');
+  o.git('push', '-q', 'origin', 'HEAD:refs/heads/feat/t-1');
+  assert.equal(o.git('merge-base', '--is-ancestor', pushed, o.sha('HEAD')).toString().trim(), '', 'the first pushed head is an ancestor: a fast-forward');
+});
+
+test('P4-15b the limit: a CI fix OUTSIDE every node\'s writes is refused (succession_out_of_scope); the repair of a cause outside the ticket is a separate run, never this generation', { skip: SKIP }, (t) => {
+  const { fx, o } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+    { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }] });
+  shipped(fx);
+  o.git('add', '-A'); o.git('commit', '-q', '-m', 'ticket work');
+  mkdirSync(join(fx.repo, 'other'), { recursive: true });
+  writeFileSync(join(fx.repo, 'other', 'broken-elsewhere.mjs'), 'export const fixed = true;\n');
+  refused(succeed(fx, { kind: 'correction', reason: 'CI blocker outside the ticket', paths: ['other/broken-elsewhere.mjs'] }), 'succession_out_of_scope');
+});

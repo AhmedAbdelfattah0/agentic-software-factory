@@ -792,7 +792,10 @@ to its actual completed-category state and report the PR.
 
 Transport or service failures pause only the missing idempotent SHIP operation;
 resume after verifying the same candidate ID. A deterministic red CI result or
-any candidate-byte change is **FAIL** and never silently reopens REVIEW.
+any candidate-byte change is **FAIL** and never silently reopens REVIEW, except the
+documented correction route for a red CI ([references/ship.md](references/ship.md) "CI and
+external failures"): a correction generation with a fresh independent review, on a run with
+`config.succession` (seeded test P4-15 only; not yet live-qualified); without it the outcome stays FAIL.
 
 ## When execution may yield
 
@@ -851,6 +854,44 @@ recorded: for example, a fixable input refusal is corrected and rerun, a Codex
 outage switches to Fable, and on a STANDARD run a degraded harness is recorded
 with SHIP's manual confirmations in the SHIP_READY event and the PR body.
 
+**Standing corrective authority (project level).** In a repository the owner has put the
+Factory to work on (a run exists there under a native plan approval), a routine delivery
+blocker is Factory-owned whatever its origin: a red CI result from this ticket, a failure
+already present on the base branch, another ticket's or a recent merge's regression, a broken
+or fragile test, a dependency or configuration fault, an integration conflict, or a recoverable
+infrastructure failure. "Outside this ticket" is not a reason to stop at the diagnosis: the Factory
+always finds the root cause and prepares the correction itself. A cause inside the ticket's approved
+write set is resolved without a fresh owner approval; a cause outside it is prepared autonomously and
+then needs its own plan approval, as stated below:
+
+- a cause inside the ticket's approved write set: the corrective-iteration rule
+  ([references/ship.md](references/ship.md) "CI and external failures");
+- a cause outside it: a SEPARATE corrective run, with its own plan, branch, proof, independent
+  review and PR, so unrelated changes never enter the ticket's PR. The Factory does everything
+  up to the approval autonomously: diagnosis, the plan (root cause, evidence, minimal write
+  set, proof, `debate_policy: 2` and its Planning Debate) and the branch. **Status: the owner
+  approved this authority in principle, but it is NOT operational: a recorded autonomy
+limitation (one owner approval per corrective plan), not completed autonomous recovery.** It cannot be carried by
+  documentation alone: the qualified-surface rule and SHIP's `contract --verify-quote` need the
+  saved quote of an approved `ExitPlanMode` request ([references/plan.md](references/plan.md),
+  [references/review.md](references/review.md), [references/ship.md](references/ship.md)), and a
+  corrective plan discovered after the batch is not covered by the unified plan
+  ([references/sprint.md](references/sprint.md)). Until the approval-surface verification is
+  changed by an explicit owner decision, a corrective plan is presented through `ExitPlanMode`
+  like any plan; nothing here relaxes that gate. The blocked ticket is `waiting` on the
+  corrective PR and, once it merges, continues through a succession `base` generation (a run
+  with `config.succession`) or the owner's RETRY route (a run without it).
+
+It never authorizes: weakening, skipping or rewriting a failing check or test to pass; fabricating
+evidence; reducing security or VAPT coverage; a merge or a deploy (the corrective run's merge
+follows the run's merge mode, Owner Merge by default). Unchanged and still owner-reserved:
+security findings and any security review class, requirement or business decisions, a Design
+Contract change, destructive or shared-state actions, credentials and permissions only the owner
+has, other high-risk actions, and no meaningful progress (two rounds without it). A corrective
+plan that is ELEVATED or security-sensitive (auth, tenancy, secrets, migrations, shared
+contracts, CI or workflow files, dependency changes) always returns to the owner. The engine
+enforces the corrective plan's write set and independent review exactly as for any plan.
+
 Use **FAIL** for:
 
 - two consecutive correction rounds show no progress, or the second-reviewer cap is spent;
@@ -859,7 +900,9 @@ Use **FAIL** for:
   within the plan's recorded ship threshold is a follow-up, not a failure);
 - a reviewer result overflows with blockers or majors;
 - candidate identity changes unexpectedly during REVIEW or before commit;
-- deterministic CI fails after the reviewed commit;
+- a deterministic CI failure that the corrective-iteration rule cannot resolve (two rounds
+  without progress, or an owner-reserved class; the recovery route is in
+  [references/ship.md](references/ship.md) "CI and external failures");
 - an unfixable correctness or security defect remains inside the approved scope.
 
 All other in-scope work is **CONTINUE** or **AUTO_FIX**.

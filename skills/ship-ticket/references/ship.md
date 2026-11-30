@@ -193,8 +193,22 @@ check is a previously declared degradation, not a check to poll forever.
 
 ## CI and external failures
 
-- A deterministic red CI result is FAIL. Do not mutate the reviewed commit or
-  reopen REVIEW automatically.
+- A deterministic red CI result is a delivery blocker the Factory owns, wherever CI ran
+  (locally or on any hosted provider; the project defines its CI, the Factory consumes its
+  result). Read the failure, find the root cause and correct it under the corrective-iteration
+  rule ([SKILL.md](../SKILL.md)). Never mutate the reviewed commit in place, amend or force-push.
+  On a run with `config.succession` (execution-harness.md "Base and candidate succession"), a
+  cause inside the ticket's approved write set is a `correction` generation: a renewed
+  task-specific proof, one fresh independent review of the corrected candidate, `ship-ready`,
+  then a follow-up commit pushed fast-forward, in the same run and with no owner RETRY.
+  Status: seeded test P4-15 only; a live run is still required before this is operational.
+  Limits: without `config.succession` the candidate is not repaired in place (it is opt-in and
+  not yet live-qualified: use it on approved qualification runs). A cause outside every node's writes (`succession_out_of_scope`),
+  such as a failure already on the base branch, is a separate corrective run
+  ([SKILL.md](../SKILL.md) "Standing corrective authority", not yet operational: its plan still
+  needs `ExitPlanMode` approval), never part of this generation. Without `config.succession`
+  a red CI stays FAIL. A security finding or any other owner-reserved class stays with the owner.
+  The separate-run route has no seeded or live qualification.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
   rerunnable CI infrastructure failure pauses only that external operation.
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
