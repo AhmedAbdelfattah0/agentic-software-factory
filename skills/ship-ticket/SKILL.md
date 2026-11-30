@@ -731,10 +731,11 @@ governed by host resource admission, ownership and dependencies, never by token 
 waves especially:
 
 - **One reviewer.** When REVIEW does not partition a material full-stack diff,
-  one agent does the code review and the UI-parity grade together, and writes
-  the parity artifact. Do not run a separate parity grader as well. When REVIEW
+  one agent does the code review and the UI-parity grade together; it does not
+  write the parity artifact (created in PROVE and frozen), and its result goes to the REVIEW
+  event ([design-parity.md](references/design-parity.md)). Do not run a separate parity grader as well. When REVIEW
   partitions frontend, backend and shared-contract coverage, keep those
-  partitions; the frontend partition owns the parity grade and artifact.
+  partitions; the frontend partition owns the parity grade.
 - **Minor findings** go into the one repair batch and never become a question
   to the human. Every repair, minor included, is covered by the primary
   reviewer's targeted confirmation before SHIP; keep that confirmation scoped to

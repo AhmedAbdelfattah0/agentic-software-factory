@@ -1,7 +1,7 @@
 # PROVE — the barriers, the static proof, and the attacks
 
 Loaded when the PROVE phase starts. Parity lives in
-[design-parity.md](design-parity.md).
+[design-parity.md](design-parity.md). The pre-review parity check (the repository's parity guard in its pre-review mode) belongs in PROVE; the sign-off check belongs at SHIP.
 
 Two claims, and they are not the same: **the control exists in the code**, and
 **the control engages at runtime**. Only the second survives a middleware

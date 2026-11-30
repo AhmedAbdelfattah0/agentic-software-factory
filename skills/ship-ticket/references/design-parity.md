@@ -160,14 +160,36 @@ only the captures of screens the repair changed, not the full set.
 
 ## CI
 
-Where a merge-blocking artifact check exists, it validates:
+The parity check has two phases, never mixed.
 
-- `persisted ui_required OR the repository's view-layer detector`;
-- the artifact and its content digest;
-- a complete primary-review result in the plan's execution block, bound to the
-  initial candidate ID;
-- the recorded confirmation impact slice there when UI changed;
-- `parity_outcome: PASS` there, bound to the final candidate ID.
+**Pre-review (PROVE).** The repository's parity guard in its pre-review mode checks
+only artifact facts: `design_ref` pinned and resolvable, a real `Builder:` line, the
+artifact present and in the diff. It never asks for a review result, because none
+exists yet. Run it as a `config.testCommands`-style underlying command in PROVE.
 
-Missing or unparseable metadata fails closed. If the check is absent, declare
-that once and do not wait for it.
+**Sign-off (SHIP).** The full local CI on the committed head and the merge-blocking
+check are the only checks that need the review result. They read it from the plan's
+execution block, never from the artifact (the artifact is frozen before REVIEW). For a
+`ui` run the `REVIEW` event, and after a repair the `CONFIRM` event, carries these
+machine fields:
+
+- `event`: `REVIEW` or `CONFIRM`;
+- `candidate_id`: the candidate the result was graded on;
+- `primary`: the independent reviewer identity string (for example
+  `claude:opus-5-5`); it must differ from the artifact's `Builder:` line;
+- `parity_outcome`: `PASS`, `FAIL` or `NOT_TRIGGERED`;
+- `parity_artifact_digest`: `sha256:<64 hex>`, the sha256 of the parity artifact bytes
+  the reviewer graded (the engine holds it as `graded_artifacts.parity`);
+- `at`.
+
+The check passes only when, in the committed plan, the latest such event wins (a later
+FAIL overrides an earlier PASS; stale or conflicting results are never accepted); its
+`parity_outcome` is `PASS`; its `parity_artifact_digest` equals the sha256 of the
+committed artifact; `primary` differs from the artifact's `Builder`; and its
+`candidate_id` equals the `candidate_id` of the latest `SHIP_READY` event of the same
+plan. It also validates `persisted ui_required OR the repository's view-layer detector`
+and, when UI changed, the recorded confirmation impact slice.
+
+Missing or unparseable metadata fails closed. If the check is absent, declare that once
+and do not wait for it. A ticket executed outside the Factory has no execution block and
+keeps the repository's in-artifact reviewer and gate lines (the unchanged legacy path).
