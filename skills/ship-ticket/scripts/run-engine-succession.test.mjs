@@ -1361,3 +1361,25 @@ test('P4-16c one repair rewrites the specs of TWO RED nodes: both are re-validat
   ok(ship, 'ship-ready');
   assert.equal(ship.out.code, 'ship_ready');
 });
+
+test('P4-16d idempotence: after the renewal the next drive is a no-op; a done repair that did not touch a RED spec renews nothing', { skip: SKIP }, (t) => {
+  const repaired = spec('// repaired: the finding was about the spec\n');
+  const fx = repairedSpec(t, repaired);
+  assert.equal(fx.cli('drive').out.judgments[0]?.code, 'red_invalidated');
+  const again = fx.cli('drive');
+  assert.deepEqual(again.out.judgments, [], 'the renewed RED binds the repaired spec: nothing left to re-validate: ' + again.stdout);
+  assert.equal(again.out.outcome, 'done');
+  ok(fx.gate('ship-ready', {}));
+  // a repair of the IMPLEMENTATION (no RED spec written): no judgment, no RED re-run, ship-ready follows
+  const { fx: g } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } },
+    fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix\n' } } } });
+  ok(g.cli('init', { dag: g.dagFile })); ok(g.cli('drive')); ok(g.gate('red', { node: 'r', command: 'unit' })); ok(g.cli('drive'));
+  ok(g.gate('review', failReview('rx1', candidate(g, stateOf(g)), 'src/impl.mjs', g.prompt('fix'))));
+  assert.equal(g.cli('drive').out.repairs[0].state, 'done');
+  ok(g.gate('review', confirmReview('rx1', candidate(g, stateOf(g)))));
+  const before = stateOf(g).gates.red.r;
+  const d = g.cli('drive');
+  assert.deepEqual(d.out.judgments, [], d.stdout);
+  assert.deepEqual(stateOf(g).gates.red.r, before, 'RED evidence untouched');
+  ok(g.gate('ship-ready', {}));
+});
