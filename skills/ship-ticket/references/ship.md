@@ -33,7 +33,7 @@ Every event carries run_id, event and timestamp. Use only these event names:
 | **PROVE** | command outcomes, rule/test/docs/parity/VAPT evidence and degradations |
 | **REVIEW** | profile, candidate ID, primary identity, optional identity/degradation, coverage, findings, dispositions and outcome; a `ui` run adds `parity_outcome` and `graded_artifacts.parity` (the sign-off check reads them, design-parity.md CI) |
 | **REPAIR** | finding IDs, changed paths, affected closure, rerun commands and new candidate ID |
-| **CONFIRM** | reviewer, candidate ID, checked findings/closure and outcome; a `ui` run repeats `parity_outcome` and `graded_artifacts.parity` |
+| **CONFIRM** | reviewer, candidate ID, checked findings/closure and outcome; a `ui` run carries `run_id`, the final `parity_outcome` (`PASS` or `FAIL`) and restates the REVIEW's `graded_artifacts.parity` |
 | **WAIT_FOR_USER** | phase, reason and the one action needed |
 | **FAIL** | phase, terminal evidence and remaining work |
 | **SHIP_READY** | reviewed candidate ID and approved-plan digest |

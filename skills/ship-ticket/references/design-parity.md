@@ -184,7 +184,8 @@ machine fields:
 - `graded_artifacts.parity`: `sha256:<64 hex>`, the sha256 of the parity artifact bytes the
   reviewer graded. This is the engine's existing review-input field; the Orchestrator copies
   the object `"graded_artifacts":{"parity":"sha256:..."}` into the event (a `CONFIRM` event
-  restates it);
+  restates it, and carries the FINAL `parity_outcome`: `PASS` or `FAIL`, never the confirmation's own
+  `NOT_TRIGGERED`);
 - `at`.
 
 The check passes only when, in the committed plan, the latest such event wins (a later
