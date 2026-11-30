@@ -143,6 +143,12 @@ function barrierNeeded(S) {
   for (const r of S.repairs) if (r.state === 'pending') {
     for (const n of Object.values(S.nodes)) if (n.writes.some(w => r.writes.some(p => overlap(w, p)))) n.deps.forEach(d => ids.add(d));
   }
+  // A succession run (PR-4b): a DONE review repair that wrote a RED node's spec leaves that RED unbound with no pending work to
+  // renew it (every node done, no pending repair), so ship-ready answers red_renewal_pending and `gate red` dispatched_before_red.
+  // Re-validate it here: redChanges decides whether the bytes really changed, exactly as for any spec edit (SCRUM-124).
+  if (successionOn(S)) for (const r of S.repairs) if (r.state === 'done') {
+    for (const n of Object.values(S.nodes)) if ((n.redSpecs ?? []).some(sp => r.writes.some(p => overlap(sp.file, p)))) ids.add(n.id);
+  }
   return [...ids].filter(d => S.nodes[d].redSpecs.length);
 }
 
