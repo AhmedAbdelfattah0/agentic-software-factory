@@ -424,7 +424,7 @@ obligation as the route for a deferred future-stage row and keeps the waiver rou
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
 instead of a new run. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
 --prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
-paths, all inside some node's writes (`succession_out_of_scope` otherwise); a mode-only change is kind `mode`; no record
+paths, all inside some node's writes (`succession_out_of_scope` otherwise; a `ui` run's own design-parity artifact, exact path, also counts: a correction may cover it for a real content correction, never to record a review result, which goes in the REVIEW event); a mode-only change is kind `mode`; no record
 gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
 transition is first recorded `prepared` and the predecessor head is retained under a run-private ref with a create-only
 `git update-ref` (expected old value: none), so a crash leaves the old run, a prepared transition that the next `succeed`

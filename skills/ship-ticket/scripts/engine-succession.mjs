@@ -38,6 +38,7 @@ import { tmpdir, devNull } from 'node:os';
 import { join, posix } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { coded, note, overlap, isObj, successionOn, estimateMs, judgment } from './engine-dag.mjs';
+import { requiredArtifacts } from './stage-obligations.mjs'; // D-13: a ui run's own design-parity artifact (exact path) is a legitimate correction path
 import { underHardenedGit, hardenedGitEnv, pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { authGit } from './engine-base.mjs';
 import { invalidateRed, redChanges } from './engine-attempts.mjs';
@@ -715,7 +716,8 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   }
   {
     const writes = Object.values(S.nodes).flatMap(n => [...(n.writes ?? []), ...(n.redSpecs ?? []).map(s => (isObj(s) ? s.file : s)).filter(nonEmpty)]);
-    const outside = changed.filter(p => !writes.some(w => overlap(p, w)));
+    const exact = requiredArtifacts(S.risk_labels, S.ticket); // D-13: a ui run's own design-parity artifact, matched by EXACT path (never overlap/prefix); no node may write under .specs
+    const outside = changed.filter(p => !exact.includes(p) && !writes.some(w => overlap(p, w)));
     if (outside.length) return no('succession_out_of_scope', [`changed path(s) outside every node's approved writes: ${outside.join(', ')}: out-of-scope drift is the owner's (unchanged route)`]);
   }
   // C2 (a): any original on the chain (a PASS, a FAIL, a repair or a pending confirmation included) means review evidence to renew

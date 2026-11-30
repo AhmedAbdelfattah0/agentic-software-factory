@@ -490,7 +490,10 @@ single repair batch can fix the class.
 Append one compact `REVIEW` event to the plan's execution block. When repair ran,
 append `REPAIR` and `CONFIRM` events as well. Record identities, candidate IDs,
 review profile, findings, dispositions, command outcomes, degradations and final
-outcome; do not copy source bytes into the plan.
+outcome; do not copy source bytes into the plan. For a `ui` run the `REVIEW` event (and
+the `CONFIRM` event after a repair) also carries the parity machine fields `run_id`, `candidate_id`, the reviewer identity (`primary` on REVIEW, `reviewer` on CONFIRM),
+`parity_outcome`, `graded_artifacts.parity` (the engine's existing field: the sha256 of the parity artifact the reviewer graded) and
+`at`; a `CONFIRM` carries the FINAL outcome (`PASS` or `FAIL`, never the confirmation's own `NOT_TRIGGERED`) and restates the REVIEW's `graded_artifacts.parity`, defined in [design-parity.md](design-parity.md) (CI); the reviewer never edits the artifact.
 
 With the run engine, also evaluate each review artifact through `gate.mjs`
 (`gateReview` for the original and the confirmation, `gateShipReady` before

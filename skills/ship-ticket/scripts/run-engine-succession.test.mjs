@@ -1228,3 +1228,59 @@ for (const [tag, globallyIgnored] of [['IGN', true], ['NOTIGN', false]])
     if (globallyIgnored) { assert.equal(out.code, 'red_input_not_in_candidate', r.stdout); assert.match(out.reasons[0], /ignored and untracked/); }
     else assert.notEqual(out.code, 'red_input_not_in_candidate', r.stdout); // untracked, not ignored: the SHIP commit can contain it
   });
+
+// ------------------------------------------------------------------ D-13 / WP-2b: a ui run's own design-parity artifact is a legitimate correction path
+
+const PARITY_ART = '.specs/design-parity/T-1.md';
+const writeRepo = (fx, p, c) => { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); };
+/** A shipped run whose review is on the chain; `ui` adds the label. The artifact is written before the freeze is irrelevant: succession reads the candidate delta. */
+const parityShipped = (t, ui) => {
+  const { fx } = run(t, { config: { ...SUCCESSION, ...(ui ? { riskLabels: ['ui'] } : {}) } });
+  ok(fx.cli('init', { dag: fx.dagFile }), 'init'); ok(fx.cli('drive'), 'drive r'); ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED');
+  const d = fx.cli('drive'); ok(d, 'drive impl'); assert.equal(d.out.outcome, 'done', JSON.stringify(d.out));
+  ok(fx.gate('review', passReview('rx1', candidate(fx, stateOf(fx)))), 'review');
+  return fx;
+};
+
+test('D13-1 a ui run: a correction covering exactly the parity artifact is recorded; the fresh review still applies', { skip: SKIP }, (t) => {
+  const fx = parityShipped(t, true);
+  writeRepo(fx, PARITY_ART, 'corrected measured values\n');
+  const g = succeed(fx, { kind: 'correction', reason: 'a review finding corrects a measured value', paths: [PARITY_ART] });
+  ok(g);
+  assert.equal(g.out.generation.review_required, true, 'a correction after a review still demands a fresh review');
+  refused(fx.gate('review', passReview('rx2', candidate(fx, stateOf(fx)))), 'retry_unauthorized'); // no bypass: a review without the generation is not a fresh one
+  ok(fx.gate('review', passReview('rx3', candidate(fx, stateOf(fx)), { generation: 1 })), 'the generation-authorized fresh review is accepted');
+});
+
+test('D13-2 the same path in a run WITHOUT the ui label is still succession_out_of_scope', { skip: SKIP }, (t) => {
+  const fx = parityShipped(t, false);
+  writeRepo(fx, PARITY_ART, 'x\n');
+  const r = refused(succeed(fx, { kind: 'correction', reason: 'artifact', paths: [PARITY_ART] }), 'succession_out_of_scope');
+  assert.equal(stateOf(fx).succession.g, 0);
+  assert.match(r.out.reasons[0], /design-parity/);
+});
+
+for (const [name, path] of [
+  ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
+  ['a sibling .mdx', '.specs/design-parity/T-1.mdx'],
+  ['a path below the artifact', `${PARITY_ART}/inner.md`],
+  ['a sibling .json', '.specs/design-parity/T-1.json'],
+  ['another .specs file', '.specs/reviews/T-1.md'],
+]) test(`D13-3 a ui run: ${name} (${path}) stays succession_out_of_scope`, { skip: SKIP }, (t) => {
+  const fx = parityShipped(t, true);
+  writeRepo(fx, path, 'x\n');
+  refused(succeed(fx, { kind: 'correction', reason: 'lookalike', paths: [path] }), 'succession_out_of_scope');
+  assert.equal(stateOf(fx).succession.g, 0);
+});
+
+test('D13-4 a ui run: the artifact plus an in-scope node write is recorded; the artifact plus an outside path is refused', { skip: SKIP }, (t) => {
+  const fx = parityShipped(t, true);
+  writeRepo(fx, PARITY_ART, 'corrected\n');
+  writeRepo(fx, 'src/impl.mjs', 'export const value = () => 3;\n');
+  writeRepo(fx, 'other/x.txt', 'outside\n');
+  refused(succeed(fx, { kind: 'correction', reason: 'mixed with outside', paths: [PARITY_ART, 'src/impl.mjs', 'other/x.txt'] }), 'succession_out_of_scope');
+  rmSync(join(fx.repo, 'other'), { recursive: true });
+  const g = succeed(fx, { kind: 'correction', reason: 'artifact and an in-scope fix', paths: [PARITY_ART, 'src/impl.mjs'] });
+  ok(g);
+  assert.equal(g.out.generation.review_required, true);
+});
