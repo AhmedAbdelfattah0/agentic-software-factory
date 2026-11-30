@@ -59,3 +59,29 @@ test('every conflicting pair is reported, in node order, with no duplicates', ()
   assert.deepEqual(pairs(nodes), ['a<-c:p/1|p', 'a<-c:p/2|p', 'b<-c:q|q/r']);
   assert.deepEqual(pairs([N('a'), N('b', { deps: ['a'] })]), [], 'absent reads and writes');
 });
+
+// Phase 0 G2: widthAdvisory is advisory only, plan-time, and capped by the host's heavy-slot maximum.
+import { widthAdvisory } from './engine-dag.mjs';
+const W = (id, o = {}) => ({ id, deps: [], reads: [], writes: [`${id}.ts`], resources: [], risk: [], complexity: 'low', estimatedMemoryMb: 256, ...o });
+
+test('widthAdvisory: width 1 over two independent nodes is reported, with the host ceiling', () => {
+  const a = widthAdvisory({ width: 1 }, [W('a'), W('b')]);
+  assert.equal(a.code, 'width_serializes_independent_nodes');
+  assert.equal(a.independent_first_wave, 2);
+  assert.equal(a.width, 1);
+  assert.equal(a.host_max_heavy_slots, 2);
+});
+
+test('widthAdvisory: silent when nothing is lost (chain, enough width, overlapping writes, one node)', () => {
+  assert.equal(widthAdvisory({ width: 1 }, [W('a'), W('b', { deps: ['a'] })]), null, 'a chain cannot overlap');
+  assert.equal(widthAdvisory({ width: 2 }, [W('a'), W('b')]), null, 'width already covers the first wave');
+  assert.equal(widthAdvisory({ width: 1 }, [W('a', { writes: ['x.ts'] }), W('b', { writes: ['x.ts'] })]), null, 'colliding writes serialize by design');
+  assert.equal(widthAdvisory({ width: 1 }, [W('a')]), null, 'one node');
+});
+
+test('widthAdvisory: never advises above the host heavy-slot maximum, and an unschedulable DAG is not its business', () => {
+  const many = ['a', 'b', 'c', 'd'].map((i) => W(i));
+  assert.equal(widthAdvisory({ width: 1 }, many).independent_first_wave, 2, 'capped at the host ceiling');
+  assert.equal(widthAdvisory({ width: 2 }, many), null, 'at the ceiling: nothing to add');
+  assert.equal(widthAdvisory({ width: 1 }, [W('a', { deps: ['nope'] }), W('b')]), null, 'invalid DAG: the real validation reports it');
+});
