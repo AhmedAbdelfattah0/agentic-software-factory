@@ -865,7 +865,9 @@ write set is resolved without a fresh owner approval; a cause outside it is prep
 then needs its own plan approval, as stated below:
 
 - a cause inside the ticket's approved write set: the corrective-iteration rule
-  ([references/ship.md](references/ship.md) "CI and external failures");
+  ([references/ship.md](references/ship.md) "CI and external failures"); for a red CI found after
+  the commit this holds only on a `config.succession` run (seeded test P4-15 only; not yet
+  live-qualified), otherwise it is FAIL;
 - a cause outside it: a SEPARATE corrective run, with its own plan, branch, proof, independent
   review and PR, so unrelated changes never enter the ticket's PR. The Factory does everything
   up to the approval autonomously: diagnosis, the plan (root cause, evidence, minimal write
@@ -900,9 +902,11 @@ Use **FAIL** for:
   within the plan's recorded ship threshold is a follow-up, not a failure);
 - a reviewer result overflows with blockers or majors;
 - candidate identity changes unexpectedly during REVIEW or before commit;
-- a deterministic CI failure that the corrective-iteration rule cannot resolve (two rounds
-  without progress, or an owner-reserved class; the recovery route is in
-  [references/ship.md](references/ship.md) "CI and external failures");
+- a deterministic CI failure without a recovery route: on any run without `config.succession`
+  every such failure is FAIL; on a `config.succession` run (seeded test P4-15 only; not yet
+  live-qualified) it is FAIL only when the corrective-iteration rule cannot resolve it (two
+  rounds without progress, or an owner-reserved class); the route is in
+  [references/ship.md](references/ship.md) "CI and external failures";
 - an unfixable correctness or security defect remains inside the approved scope.
 
 All other in-scope work is **CONTINUE** or **AUTO_FIX**.
