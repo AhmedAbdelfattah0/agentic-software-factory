@@ -67,6 +67,16 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
   dependence on scheduler order: use injected clocks, barriers, readiness files written after the guarded
   state exists, and a unique temp directory per test. See `references/prove.md` (Test reliability and evidence).
 - **Run targeted checks while building** and leave the ticket's task-specific proof to final verification; the project's full suite is its CI's job, not the builder's.
+- **Stay inside the plan, with judgment.** Do not add assertions, tests or files the plan does not call for,
+  and do not widen scope speculatively. A test the work genuinely needs (acceptance, quality, security or
+  VAPT) is added and reported with its reason; this never forbids necessary engineering initiative.
+- **An accepted RED spec is edited only with a recorded reason.** The edit voids its RED and re-validates
+  and re-dispatches its dependents ([execution-harness.md](execution-harness.md) "RED"), which is
+  expensive. State why in the report before making it.
+- **Check the base before an expensive proof chain** (`base-drift.mjs check`, "Base drift" below), so a
+  moved base is found before the chain, not after.
+- **Read a reviewer's result only after the reviewer has finished.** A result file can still change while
+  the reviewer is working.
 
 ## Base drift
 
