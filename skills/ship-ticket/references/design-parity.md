@@ -174,6 +174,8 @@ execution block, never from the artifact (the artifact is frozen before REVIEW).
 machine fields:
 
 - `event`: `REVIEW` or `CONFIRM`;
+- `run_id`: the run the event belongs to (the check ignores everything before the plan's latest
+  `START` event and requires the review and the `SHIP_READY` event to carry that run's `run_id`);
 - `candidate_id`: the candidate the result was graded on;
 - the independent reviewer identity string (for example `claude:opus-5-5`), in `primary`
   on a `REVIEW` event and in `reviewer` on a `CONFIRM` event; it must differ from the
@@ -181,7 +183,8 @@ machine fields:
 - `parity_outcome`: `PASS`, `FAIL` or `NOT_TRIGGERED`;
 - `graded_artifacts.parity`: `sha256:<64 hex>`, the sha256 of the parity artifact bytes the
   reviewer graded. This is the engine's existing review-input field; the Orchestrator copies
-  the object `"graded_artifacts":{"parity":"sha256:..."}` into the event;
+  the object `"graded_artifacts":{"parity":"sha256:..."}` into the event (a `CONFIRM` event
+  restates it);
 - `at`.
 
 The check passes only when, in the committed plan, the latest such event wins (a later
