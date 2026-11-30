@@ -61,7 +61,7 @@ Finish these checks before announcing REVIEW or appending its start event:
   Exit 0 proves only the path set, not the behaviour inside a planned file;
 - the Integration Contract digest, generated outputs, provider conformance and
   consumer conformance pass when a producer/consumer seam changed;
-- every CI-equivalent command runnable locally has passed;
+- every task-specific proof command has passed (the project's own CI is verified at SHIP);
 - for security-sensitive work or a bug fix, a `RED` event precedes the first
   non-test write, with behavioral assertion failures (not missing-module or
   compile errors); otherwise the PROVE event declares `red: RETROACTIVE` and the
