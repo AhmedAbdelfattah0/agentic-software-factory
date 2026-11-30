@@ -213,6 +213,24 @@ export function entryAncestors(cmds, name, seen = new Set()) {
 export const hostClaimRequiredOn = (S) => S?.config?.hostClaimRequired?.version === 1;
 /** The host-claim weight of a `drive` of this run: min(config.width, DAG nodes). Every node counts as heavy (no per-node class). */
 export const driveWeight = (config, nodeCount) => Math.max(1, Math.min(config.width, nodeCount));
+/**
+ * Phase 0 G2, plan-time and ADVISORY only (never a refusal, never state): `config.width` (default 1) below the size of the DAG's
+ * first independent wave serializes nodes the DAG allows to overlap. The wave is sized with the host's heavy-slot maximum as the
+ * ceiling (HOST_POLICY.heavy_slots_healthy), so the advice never exceeds what the host can admit. Null when nothing is lost or the
+ * DAG cannot be scheduled (the real validation reports that).
+ */
+export function widthAdvisory(config, nodes) {
+  const width = config?.width ?? 1, cap = Math.min(HOST_POLICY.heavy_slots_healthy, nodes.length);
+  if (width >= cap) return null;
+  try {
+    const plain = nodes.map(n => ({ id: n.id, deps: n.deps, reads: n.reads, writes: n.writes, resources: n.resources, risk: n.risk,
+      complexity: n.complexity, model: n.modelTier, estimatedMemoryMb: n.estimatedMemoryMb }));
+    const first = schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: cap, memoryBudgetMb: config?.memoryBudgetMb ?? null }).waves[0].nodes.length;
+    return first > width ? { code: 'width_serializes_independent_nodes', width, independent_first_wave: first,
+      host_max_heavy_slots: HOST_POLICY.heavy_slots_healthy,
+      note: `config.width ${width} runs ${first} independent nodes one after another; raise it to ${Math.min(first, HOST_POLICY.heavy_slots_healthy)} or record "parallelism: DEGRADED (reason)" in the plan` } : null;
+  } catch { return null; }
+}
 function validateHostClaimRequired(c, nodeCount, bad) {
   if (c.hostClaimRequired === undefined) return;
   if (!(isObj(c.hostClaimRequired) && Object.keys(c.hostClaimRequired).join() === 'version' && c.hostClaimRequired.version === 1))

@@ -36,7 +36,7 @@ Every event carries run_id, event and timestamp. Use only these event names:
 | **CONFIRM** | reviewer, candidate ID, checked findings/closure and outcome; a `ui` run carries `run_id`, the final `parity_outcome` (`PASS` or `FAIL`) and restates the REVIEW's `graded_artifacts.parity` |
 | **WAIT_FOR_USER** | phase, reason and the one action needed |
 | **FAIL** | phase, terminal evidence and remaining work |
-| **SHIP_READY** | reviewed candidate ID and approved-plan digest |
+| **SHIP_READY** | reviewed candidate ID; the engine event carries `run_id`, `event_id`, `candidate_id` and a timestamp (plus `generation` on a succession run and the stage fields on a `stagePolicy` run), and the approved-plan digest is bound by the run's START event |
 | **SECURITY_ADDENDUM** | `run_id`, `addendum_id`, `pairs`, `authorized_by`, `reason`; authority event, add-only; each pair has boundary, control, node, specs |
 | **SECURITY_WAIVER** | `run_id`, `boundary`, `control`, `candidate`, `policy_version`, `authorized_by`, `reason`; authority event, policy_version 2, one candidate |
 | **SECURITY_REASSESSED** | `run_id`, `event`, `event_id`, `candidate_id`, `plan_digest`, `catalog_digest`, `addendum_set`, `outcome`, `timestamp`; engine-recorded, not authority |
@@ -97,8 +97,8 @@ concurrently, then join once:
   read as evidence.
   **Exit 0 is never a commit or freeze permission.** It proves the path set
   against the approved roots, nothing more, and no gate reads the record;
-- all required locally runnable commands remain green or have unchanged reusable
-  evidence;
+- the task-specific proof commands remain green or have unchanged reusable
+  evidence (the project's own CI is required green at SHIP, below);
 - every applicable security row in plan section 3b has the latest recorded status
   `verified` or `not applicable`. Before this check, run any row whose "Runs
   when" came after PROVE (staging, a read-only external check) automatically when
