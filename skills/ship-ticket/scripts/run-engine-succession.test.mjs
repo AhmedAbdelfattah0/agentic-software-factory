@@ -1331,3 +1331,33 @@ test('P4-16b the repaired spec no longer fails on the base: the engine re-run is
   assert.notEqual(ship.status, 0, 'a spec that does not fail on the base never ships as RED evidence: ' + ship.stdout);
   assert.notEqual(ship.out?.code, 'ship_ready');
 });
+
+test('P4-16c one repair rewrites the specs of TWO RED nodes: both are re-validated on the approved base by the next drive, ship-ready follows', { skip: SKIP }, (t) => {
+  const TAPB = { ...TAP, args: ['--test', '--test-reporter=tap', 'spec/red-b.test.mjs'] };
+  const fixed = (tag) => spec(`// repaired ${tag}\n`);
+  const { fx } = run(t, { testCommands: { unit: TAP, unitB: TAPB },
+    nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+      { id: 'rb', writes: ['spec/red-b.test.mjs'], redSpecs: [{ file: 'spec/red-b.test.mjs', name: 'fails on assertion' }] },
+      { id: 'impl', deps: ['r', 'rb'], writes: ['src/impl.mjs'] }],
+    behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, rb: { write: { 'spec/red-b.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } },
+      fix: { write: { 'spec/red.test.mjs': fixed('a'), 'spec/red-b.test.mjs': fixed('b') } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.gate('red', { node: 'rb', command: 'unitB' })); ok(fx.cli('drive'));
+  const rv = failReview('rx1', candidate(fx, stateOf(fx)), 'spec/red.test.mjs', fx.prompt('fix'));
+  rv.primary.findings.push({ id: 'F2', severity: 'major', path: 'spec/red-b.test.mjs' });
+  rv.reconciliation.dispositions.push({ finding_id: 'F2', source: 'primary', disposition: 'fix' });
+  ok(fx.gate('review', rv), 'FAIL naming both RED specs');
+  assert.equal(fx.cli('drive').out.repairs[0].state, 'done');
+  const cf = confirmReview('rx1', candidate(fx, stateOf(fx)));
+  cf.primary.checked_findings = ['F1', 'F2'];
+  ok(fx.gate('review', cf), 'CONFIRM PASS');
+  const d = fx.cli('drive');
+  assert.deepEqual(d.out.judgments.map(j => j.node).sort(), ['r', 'rb'], d.stdout);
+  assert.ok(d.out.judgments.every(j => /red_accepted/.test(j.reason)), d.stdout);
+  const S = stateOf(fx);
+  assert.equal(S.gates.red.r.spec_digests['spec/red.test.mjs'], digestOf(fixed('a')));
+  assert.equal(S.gates.red.rb.spec_digests['spec/red-b.test.mjs'], digestOf(fixed('b')));
+  const ship = fx.gate('ship-ready', {});
+  ok(ship, 'ship-ready');
+  assert.equal(ship.out.code, 'ship_ready');
+});
