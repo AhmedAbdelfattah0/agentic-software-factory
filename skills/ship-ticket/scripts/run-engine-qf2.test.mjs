@@ -32,13 +32,18 @@ test('Q-F2 positive: a worker with no report block keeps the existing behaviour 
   assert.equal((await drive(fx.ctx())).nodes.a.state, 'done');
 });
 
-test('Q-F2 recovery: a blocked node is re-run through the existing failed->pending mark and goes back to pending with the retry counted', { skip: SKIP }, async (t) => {
+test('Q-F2 recovery: a blocked node is re-run through the existing failed->pending mark and re-runs and completes once the blocker is gone', { skip: SKIP }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { write, report: { blockers: ['x'] } } } });
   await init(fx.ctx());
   assert.equal((await drive(fx.ctx())).nodes.a.state, 'failed');
   const m = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'permissions fixed' }));
   assert.equal(m.nodes.a.state, 'pending');
   assert.equal(m.nodes.a.retries, 1);
+  fx.behave({ a: { write: { 'src/a.txt': 'a2' }, report: { tests: [{ cmd: 'npx vitest', result: 'fail' }], red_seen: ['spec one'] } } });
+  const again = await drive(fx.ctx());
+  assert.equal(again.nodes.a.state, 'done');
+  assert.equal(fx.runs('a').length, 2);
+  assert.ok(!again.judgments.some(j => j.code === 'node_failed'));
 });
 
 test('Q-F2 needs_outside_ownership also fails the node (the worker stopped before finishing)', { skip: SKIP }, async (t) => {
