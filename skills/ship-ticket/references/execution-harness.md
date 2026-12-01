@@ -478,7 +478,7 @@ unit re-review that are not counted against the `unitRecheckCeiling` allowance n
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
-- `config`: `provider`, `modelMap`, `permissionMode` (claude default `auto`; never `bypassPermissions`), `billing`, `width`,
+- `config`: `provider`, `modelMap`, `permissionMode` (claude default `auto`; `bypassPermissions` and `plan` are refused), `billing`, `width`,
   `memoryBudgetMb`, `timeoutMs` (optional duration estimate, recorded normalized to
   1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
   `.specs/plans/<TICKET>.md` and `session-log.md`, or absent; anything else is
