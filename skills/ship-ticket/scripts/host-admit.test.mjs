@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run, parseArgs } from './host-admit.mjs';
+// These suites pin the FULL (pre-2026-12-01) enforcement behaviour; the default 'critical' mode is covered by host-enforcement.test.mjs.
+process.env.AI_SKILLS_HOST_ENFORCEMENT = 'full';
 const WIN_UNSUPPORTED = process.platform === 'win32' ? 'host claims are POSIX-only: on win32 the claimer start identity is unrecordable, so the store holds every claim (held_claimer_identity, fail-closed); Windows is NOT SUPPORTED (execution-harness.md N7)' : false;
 
 // Fake clock: each snapshot window is two samples 20 s apart; the next window starts where the previous ended.

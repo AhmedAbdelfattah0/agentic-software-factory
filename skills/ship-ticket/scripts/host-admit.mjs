@@ -26,7 +26,7 @@
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { admitHost, hostSnapshot, isEntrypoint, HOST_POLICY } from './harness.mjs';
+import { admitHost, hostSnapshot, isEntrypoint, HOST_POLICY, hostEnforcement, splitHostReasons } from './harness.mjs';
 import { claim, bindClaim, releaseClaim, inspectClaims, storeDir, groupAlive, peakSampler, boundedOpId, STORE_ENV } from './host-claims.mjs';
 import { engineClaimSpec, CLAIM_OP_ENV } from './engine-host-claim.mjs';
 import { launcherArgs, RELEASE_BYTE } from './launcher.mjs';
@@ -83,6 +83,7 @@ export async function run(argv, deps = {}) {
   const dir = deps.dir ?? storeDir(deps.env ?? process.env);
   const sample = deps.snapshot ?? hostSnapshot;
   let history; let r; let held;
+  const mode = hostEnforcement(deps.env ?? process.env);
   // A cold start is held (held_hysteresis) until two clean samples: take a second window only for that case.
   for (let round = 1; round <= 2; round++) {
     const snap = await sample({ platform });
@@ -90,10 +91,11 @@ export async function run(argv, deps = {}) {
     const running = { total: Math.max(held.live.length + held.unknown.length, held.occupancy), heavy: cls === 'HEAVY' ? held.occupancy : 0 }; // F3
     r = admitHost(snap, cls, running, history);
     history = r.history;
-    if (r.admit || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
+    if (r.admit || mode !== 'full' || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
   }
-  return { line: { admit: r.admit, reason: r.reason, reasons: r.reasons, class: args.cls, occupancy: held.occupancy, unknown: held.unknown.map(u => u.id),
-    claimed: false, signals: r.signals }, code: r.admit ? 0 : 1 };
+  const split = splitHostReasons(r.reasons, mode), admit = split.enforced.length === 0;
+  return { line: { admit, reason: admit ? 'admitted' : split.enforced[0], reasons: split.enforced, would_hold: split.advisory, enforcement: mode, class: args.cls, occupancy: held.occupancy, unknown: held.unknown.map(u => u.id),
+    claimed: false, signals: r.signals }, code: admit ? 0 : 1 };
 }
 
 async function runClaimed(argv, deps, platform, usage) {
@@ -113,16 +115,16 @@ async function runClaimed(argv, deps, platform, usage) {
     log(line); return { line, code: 2 };
   }
   // A weight above the host maximum could never be admitted: a permanent refusal, not an endless hold.
-  if (cls === 'heavy' && weight > HOST_POLICY.heavy_slots_healthy) {
+  if (cls === 'heavy' && weight > HOST_POLICY.heavy_slots_healthy && hostEnforcement(deps.env ?? process.env) === 'full') {
     const line = { admit: false, reason: 'weight_exceeds_host_capacity', op_id: opId, weight, heavy_slots_max: HOST_POLICY.heavy_slots_healthy };
     log(line); return { line, code: 2 };
   }
   const env = deps.env ?? process.env;
   const dir = deps.dir ?? storeDir(env);
-  const c = await claim({ dir, opId, cls, weight, resources: a.resources, containerLabel: a.containerLabel, runState: spec?.runState ?? null, runId: spec?.runId ?? null, runCreatedAt: spec?.runCreatedAt ?? null,
+  const c = await claim({ dir, opId, cls, weight, resources: a.resources, containerLabel: a.containerLabel, runState: spec?.runState ?? null, runId: spec?.runId ?? null, runCreatedAt: spec?.runCreatedAt ?? null, enforcement: hostEnforcement(env),
     snapshot: deps.snapshot ?? hostSnapshot, now: deps.now ?? Date.now, platform });
   const head = { admit: c.admit, reason: c.reason, reasons: c.reasons, op_id: opId, class: cls, weight, occupancy: c.occupancy, heavy_slots: c.heavy_slots,
-    conflicts: c.conflicts, unknown: c.unknown, blocked: c.blocked ? { raised: c.blocked.raised, op_ids: c.blocked.op_ids } : null, claimed: c.admit,
+    would_hold: c.would_hold, conflicts: c.conflicts, unknown: c.unknown, blocked: c.blocked ? { raised: c.blocked.raised, op_ids: c.blocked.op_ids } : null, claimed: c.admit,
     run_state: spec?.runState ?? null };
   log(head);
   if (!c.admit) return { line: head, code: ADMISSION_HELD_EXIT };

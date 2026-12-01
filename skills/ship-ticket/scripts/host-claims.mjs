@@ -46,7 +46,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
-import { admitHost, hostSnapshot, HOST_POLICY } from './harness.mjs';
+import { admitHost, hostSnapshot, HOST_POLICY, hostEnforcement, splitHostReasons } from './harness.mjs';
 import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
 import { createHash } from 'node:crypto';
 
@@ -316,7 +316,7 @@ function resourcesOf(resources, cwd) {
  * sample went stale while waiting for the lock), claim_exists.
  */
 export async function claim({ dir, opId, cls, weight, resources = [], containerLabel = null, runState = null, runId = null, runCreatedAt = null, cwd, snapshot = hostSnapshot, now = Date.now,
-  history, platform = process.platform, ...deps }) {
+  history, platform = process.platform, enforcement = hostEnforcement(), ...deps }) {
   if (typeof dir !== 'string' || !isAbsolute(dir)) throw coded('host_store_invalid', 'dir must be an absolute path');
   if (!SAFE_OP.test(opId ?? '')) throw coded('host_claim_invalid', `op_id ${JSON.stringify(opId)} must be a safe id`);
   if (cls !== 'heavy' && cls !== 'light') throw coded('host_claim_invalid', 'class must be heavy or light');
@@ -336,7 +336,7 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
       snap = await snapshot({ platform });
       const r = admitHost(snap, 'HEAVY', { total: 0, heavy: 0 }, hist);
       hist = r.history;
-      if (r.admit || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
+      if (r.admit || enforcement !== 'full' || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
     }
   }
   const probes = probeOutside(dir, deps);
@@ -350,18 +350,22 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
     const conflicts = holders.filter(h => (h.claim ? h.claim.resources.some(x => mine.some(m => m.resource === x.resource && (m.mode === 'W' || x.mode === 'W'))) : mine.length > 0)).map(h => h.id);
     if (conflicts.length) reasons.push('held_resource');
     const occupancy = holders.reduce((t, h) => t + (h.claim ? h.claim.weight : 1), 0);
-    let v = null;
+    let v = null, wouldHold = [];
     if (w > 0) {
       v = admitHost(snap, 'HEAVY', { total: Math.max(holders.length, occupancy), heavy: occupancy }, before); // F3: total >= heavy for weights > 1
-      for (const x of v.reasons) if (!reasons.includes(x)) reasons.push(x);
+      const hostReasons = [...v.reasons];
       const age = now() - snap?.now_ms;
-      if (!(Number.isFinite(age) && age >= 0 && age <= HOST_POLICY.max_snapshot_age_ms) && !reasons.includes('held_resample')) reasons.push('held_resample');
+      if (!(Number.isFinite(age) && age >= 0 && age <= HOST_POLICY.max_snapshot_age_ms) && !hostReasons.includes('held_resample')) hostReasons.push('held_resample');
       const slots = v.signals?.heavy_slots;
-      if (Number.isInteger(slots) && occupancy + w > slots && !reasons.includes('held_heavy')) reasons.push('held_heavy');
+      if (Number.isInteger(slots) && occupancy + w > slots && !hostReasons.includes('held_heavy')) hostReasons.push('held_heavy');
+      // Enforcement mode: only the critical stops hold; the rest is recorded as would_hold (see harness.mjs HOST_ENFORCEMENT_ENV).
+      const split = splitHostReasons(hostReasons, enforcement);
+      for (const x of split.enforced) if (!reasons.includes(x)) reasons.push(x);
+      wouldHold = split.advisory;
     }
     const admit = reasons.length === 0;
     const heavySlots = v?.signals?.heavy_slots ?? null;
-    appendRow(dir, { kind: 'admission', op_id: opId, at: new Date().toISOString(), class: cls, weight: w, admit, reasons, occupancy, heavy_slots: heavySlots,
+    appendRow(dir, { kind: 'admission', op_id: opId, at: new Date().toISOString(), class: cls, weight: w, admit, reasons, would_hold: wouldHold, enforcement, occupancy, heavy_slots: heavySlots,
       samples: snap?.samples ?? [], signals: v?.signals ?? null, conflicts, unknown: rec.unknown.map(u => u.id) });
     if (admit) {
       await writeStateAtomic(claimFile(dir, opId), { schema: CLAIM_SCHEMA, op_id: opId, class: cls, weight: w, resources: mine,
@@ -369,7 +373,7 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
         claimer: { pid: process.pid, ...self, host: deps.host ?? hostname() }, // S1 identity: process_start_time + start_identity
         run_state: runState, run_id: runId, run_created_at: runCreatedAt, claimed_at: new Date().toISOString(), bound_at: null });
     }
-    return { admit, reason: admit ? 'admitted' : reasons[0], reasons, op_id: opId, class: cls, weight: w, occupancy, heavy_slots: heavySlots,
+    return { admit, reason: admit ? 'admitted' : reasons[0], reasons, would_hold: wouldHold, op_id: opId, class: cls, weight: w, occupancy, heavy_slots: heavySlots,
       conflicts, unknown: rec.unknown.map(u => u.id), blocked: rec.blocked, sampled: snap !== null, history: hist };
   });
 }
