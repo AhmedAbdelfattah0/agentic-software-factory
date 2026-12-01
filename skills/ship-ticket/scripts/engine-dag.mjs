@@ -541,14 +541,17 @@ export function providerOk(provider, out) {
 }
 
 /**
- * Blockers a worker declared in its structured `ship-ticket-report` (worker-report.mjs), or [] when the
- * report is absent, unstructured or lists none. A worker that reports blockers has not finished its
- * node, whatever its exit status (Q-F2).
+ * Why a worker has not finished, from its structured `ship-ticket-report` (worker-report.mjs): its `blockers`, and
+ * `needs_outside_ownership` (the brief tells it to stop and report there). [] when the report is absent,
+ * unstructured or lists neither. Worker text is single-lined and capped before it reaches a reason (Q-F2).
  */
 export function workerBlockers(provider, out) {
   if (out === null) return [];
   const r = parseWorkerReport(finalMessage(provider, out).text);
-  return r.status === 'structured' ? r.report.blockers : [];
+  if (r.status !== 'structured') return [];
+  const clean = (v) => v.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return [...r.report.blockers.slice(0, 10).map(b => 'blocker: ' + clean(b)),
+    ...r.report.needs_outside_ownership.slice(0, 10).map(b => 'needs outside ownership: ' + clean(b))];
 }
 
 // ---- gate CLI inputs ------------------------------------------------------------------------

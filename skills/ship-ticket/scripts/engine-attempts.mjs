@@ -175,15 +175,15 @@ function record(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const blockers = workerBlockers(a.provider, out);
-    if (blockers.length) { // Q-F2: a worker that reports blockers has not finished; failed->pending re-runs it
-      item.state = 'failed'; item.reason = 'worker reported blockers: ' + blockers.join('; ');
-      return;
-    }
     const outside = changed.filter(p => !under(p, a.allowed));
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
+      return;
+    }
+    const blockers = workerBlockers(a.provider, out); // Q-F2: checked after ownership so a blocker never hides a violation
+    if (blockers.length) { // a node is re-run with `mark failed->pending`; a repair fails closed like any failed repair
+      item.state = 'failed'; item.reason = 'worker reported it did not finish: ' + blockers.join('; ');
       return;
     }
     item.state = 'done'; item.reason = null;
@@ -286,7 +286,9 @@ export function opResult(o) {
  * its write set or a verified RUN-STATE append). Read-only (no event).
  */
 export function completedValid(E, a, env) {
-  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  if (!env || env.exit_code !== 0 || env.spawn_error) return false;
+  const out = io.readIfExists(env.stdout_file);
+  if (!providerOk(a.provider, out) || workerBlockers(a.provider, out).length) return false; // record() fails it: not a success (Q-F2)
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
