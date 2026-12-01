@@ -15,6 +15,7 @@ preflight     prove the candidate and required reviewers are ready
 review        one independent checklist-backed review
 second        one mandatory second opinion (Codex; else Fable, same-provider)
 clean         record PASS and continue to SHIP
+challenge     one bounded exchange on findings only one reviewer reported, before repair
 findings      reconcile once, then apply at most one repair batch
 confirmation  check only repaired findings and their affected closure
 PASS          continue to SHIP
@@ -248,7 +249,72 @@ pass or approver. A route falls back only on an actual failure: the Fable
 fallback runs after Codex only when Codex is unavailable, fails, is refused or is
 out of quota. Duration is telemetry only; a slow leg keeps its ticket waiting.
 It is mandatory: when the primary finishes first, wait for it. Follow [cross-model.md](cross-model.md) for carrier,
-cancellation (a launch precondition, never a time limit) and fallback; do not import the PLAN debate into REVIEW.
+cancellation (a launch precondition, never a time limit) and fallback. Both reviews are blind: neither
+sees the other's findings until the challenge exchange below.
+
+## Challenge exchange — before repair, never after
+
+A finding only one reviewer reported is not a dispute; the other reviewer may
+simply not have looked there. It is a finding that has not yet been challenged
+independently. The exchange tests those findings against the other reviewer
+**before any code changes**, so a false positive is dropped before it costs a
+repair and a real one arrives with a second reading behind it. It reuses the
+PLAN debate's protocol shape and carrier ([cross-model.md](cross-model.md)); it
+adds no checker, schema or gate.
+
+**Blind first.** Both reviews finish without seeing each other. Then the host
+deduplicates by defect, not wording (same path, same root cause):
+
+- reported by **both** reviewers: settled as a finding, no exchange;
+- reported by **one** reviewer: **unilateral**, one challenge. There is no cap on
+  how many go to the exchange; a real finding is never left out because of count.
+- no unilateral findings (or a route that cannot answer, such as CodeRabbit):
+  no exchange, no extra call, and the record says so.
+
+**Leg 1 — challenge, in parallel.** Each reviewer receives only the other's
+unilateral findings (id, path, quoted evidence, consequence, fix shape), the same
+frozen candidate ID and read-only access, and returns one verdict per finding:
+
+| Verdict | Meaning | Evidence required |
+|---|---|---|
+| `confirmed` | real as stated | the cited line or a check it ran |
+| `downgraded` | real, severity overstated | `file:line` and the reason |
+| `refuted` | not a defect | `file:line` or quoted code showing why; a refutation without it counts as no objection |
+| `cannot_determine` | not enough to judge | what is missing |
+
+It does not re-review the whole candidate and does not add findings; anything
+new it noticed is a normal finding with a new id, reconciled like any other.
+
+**Leg 2 — one rebuttal, only for `refuted` or `downgraded`.** The author of that
+finding gets the verdict and its evidence once and answers `conceded` or
+`maintained` (with new evidence). Nothing follows leg 2: nobody replies to a
+reply. The exchange is two legs at most by construction, so it needs no round
+counter, and it runs once per review execution. A confirmation never opens an
+exchange.
+
+**Same sessions.** Continue each reviewer's own session so its context is kept:
+`--session` resume for a relay reviewer, `SendMessage` to the primary subagent.
+Use a fresh reviewer on the same candidate ID only when continuation is
+unavailable, and record `exchange_session: fresh`. The brief says nothing about
+the host's leanings.
+
+**The host rules; the exchange does not.** A verdict is evidence, never a
+disposition. For each unilateral finding the host opens the cited code and then
+applies the table below: `confirmed` or `maintained` findings stay `fix`; a
+finding that is `refuted` and `conceded`, or refuted with evidence the host
+verifies in the code, may be `reject — factually wrong`; anything else the host
+could not verify stays `fix`. A security, parity or `[NN]` finding is never
+dropped on a verdict alone, and `security_na_disputed` is unaffected. A rejected
+finding that could affect correctness, security or parity still goes into the
+targeted confirmation, as below.
+
+**Record it with what exists.** Put the verdict and the evidence in the
+disposition row's evidence text, and one line in `reconciliation.summary`:
+`exchange: <n> unilateral · confirmed <a> · downgraded <b> · refuted <c> ·
+conceded <d> · maintained <e> · session <same|fresh>`. Exchange calls are
+reviewer calls: import them with `usage.mjs import-session` / `import-codex`
+like any other review execution, so their cost lands in the existing review
+record. No new field, event or metric exists for this.
 
 ## Output contract
 

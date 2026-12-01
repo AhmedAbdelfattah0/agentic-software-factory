@@ -423,7 +423,8 @@ using a **fresh session**, the frozen candidate ID and the scope packet in
 [review.md](review.md). Give it the approved plan and factual proof evidence;
 omit section 7's debate transcript/dispositions from the review brief and ask
 reviewers to skip that section when reading the plan. Do not supply the primary
-findings to it. It returns at most twelve actionable findings, at most three
+findings to it before its blind review is complete; afterwards only the challenge
+exchange in [review.md](review.md) shares findings. It returns at most twelve actionable findings, at most three
 minors, each with `file:line`, quoted evidence, consequence and fix shape.
 Excess material findings set `overflow: true`.
 
@@ -468,6 +469,11 @@ cancellation route. A carrier that cannot be stopped (no verified cancellation
 route) is a launch precondition failure, not a time rule: treat that route as
 unavailable and run the next one. Duration never makes a route unavailable.
 
-Reconcile under [review.md](review.md). Planning debate does **not** apply to code
-review: retain one repair batch and one targeted primary confirmation. PR-side
-bot findings are follow-up input, never an automatic restart of completed REVIEW.
+Reconcile under [review.md](review.md). REVIEW reuses the PLAN debate's protocol
+shape and this section's carrier (read-only relay, `--session` resume, fresh-session
+fallback) for one bounded challenge exchange on findings only one reviewer reported,
+before repair. It does not reuse the PLAN checker, attestation or digest: the verdicts
+are evidence for the host's dispositions, not an artifact the gate reads. Retain one
+repair batch and one targeted primary confirmation; the exchange never runs after a
+repair. PR-side bot findings are follow-up input, never an automatic restart of
+completed REVIEW.

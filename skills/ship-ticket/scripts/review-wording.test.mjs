@@ -355,3 +355,79 @@ test('P7m: test-kinds.md carries the verbatim L-ran claim, the declaration how-t
   assert.ok(tk.includes('`test_kinds_needs_security_policy` (`scripts/run-engine.mjs:382`) applies only after those pass.'));
   assert.ok(tk.includes('the Linux vector is moot while the evidence channel is darwin-only'));
 });
+
+// Challenge exchange: REVIEW restores a bounded reviewer exchange before repair. The superseded "no debate in REVIEW"
+// sentences are REPLACED, not appended to, and the exchange must fit the existing gate and record with no new schema.
+test('challenge exchange: the superseded no-debate sentences are gone everywhere', () => {
+  const dirs = ['..', '../../../docs', '../../..'];
+  const files = [];
+  const walk = (rel, depth) => {
+    const base = new URL(`${rel}/`, import.meta.url);
+    for (const e of readdirSync(fileURLToPath(base), { withFileTypes: true })) {
+      if (e.isFile() && /\.md$/.test(e.name)) files.push(fileURLToPath(new URL(e.name, base)));
+      else if (e.isDirectory() && depth < 1 && ['references', 'docs'].includes(e.name)) walk(`${rel}/${e.name}`, depth + 1);
+    }
+  };
+  for (const d of dirs) walk(d, 0);
+  assert.ok(files.length >= 5, 'the scan reached the instruction files');
+  for (const f of files) {
+    const t = load(f);
+    assert.ok(!/do not import the PLAN debate into REVIEW/i.test(t), `${f} still forbids a REVIEW exchange`);
+    assert.ok(!/Planning debate does \*\*not\*\* apply to code\s+review/i.test(t), `${f} still says planning debate does not apply to review`);
+  }
+});
+
+test('challenge exchange: review.md pins the shape (blind first, unilateral only, two legs, host rules, existing record)', () => {
+  const r = ref('review.md');
+  for (const s of [
+    '## Challenge exchange — before repair, never after',
+    'A finding only one reviewer reported is not a dispute',
+    'reported by **both** reviewers: settled as a finding, no exchange',
+    'There is no cap on\n  how many go to the exchange',
+    'Each reviewer receives only the other\'s\nunilateral findings',
+    '| `refuted` | not a defect |',
+    'a refutation without it counts as no objection',
+    '**Leg 2 — one rebuttal, only for `refuted` or `downgraded`.**',
+    'nobody replies to a\nreply',
+    'A confirmation never opens an\nexchange.',
+    'Continue each reviewer\'s own session',
+    '`exchange_session: fresh`',
+    '**The host rules; the exchange does not.** A verdict is evidence, never a\ndisposition.',
+    'A security, parity or `[NN]` finding is never\ndropped on a verdict alone',
+    'No new field, event or metric exists for this.',
+    'challenge     one bounded exchange on findings only one reviewer reported, before repair',
+  ]) assert.ok(r.includes(s), `review.md lost: ${s}`);
+  // The exchange sits before the output contract and after the second-opinion section, i.e. before any repair step.
+  assert.ok(r.indexOf('## Challenge exchange') > r.indexOf('## The mandatory second opinion'));
+  assert.ok(r.indexOf('## Challenge exchange') < r.indexOf('## One repair batch'));
+  const x = ref('cross-model.md');
+  assert.ok(x.includes('one bounded challenge exchange on findings only one reviewer reported,\nbefore repair'));
+  assert.ok(x.includes('It does not reuse the PLAN checker, attestation or digest'));
+  assert.ok(/afterwards only the\s+challenge\s+exchange/.test(x));
+});
+
+test('challenge exchange: its outcomes fit the existing review gate and record (no new schema)', () => {
+  // A one-reviewer finding that the other reviewer refuted with evidence is rejected as factually wrong; the gate takes the
+  // disposition row and the free-text summary as they are and records the summary line.
+  const ok = gateReview(input({
+    primary: primary({ outcome: 'PASS' }),
+    second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }),
+    reconciliation: {
+      dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'reject — factually wrong',
+        evidence: 'exchange: primary refuted (a.mjs:3 guards the call); conceded by codex; host verified a.mjs:3' }],
+      summary: 'exchange: 1 unilateral · confirmed 0 · downgraded 0 · refuted 1 · conceded 1 · maintained 0 · session same',
+    },
+  }), { recordVerdicts: true });
+  assert.equal(ok.code, 'review_accepted');
+  assert.ok(ok.record.reconciliation.startsWith('exchange: 1 unilateral'));
+  assert.deepEqual(ok.record.fix_findings, []);
+  // A finding the exchange confirmed and the host disposes fix still cannot sit under a primary PASS.
+  const bad = gateReview(input({
+    second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }),
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix', evidence: 'exchange: confirmed' }] },
+  }));
+  assert.equal(bad.code, 'outcome_inconsistent');
+  // A finding with no disposition is still refused: an exchange verdict never stands in for the host's ruling.
+  const none = gateReview(input({ second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }), reconciliation: { dispositions: [] } }));
+  assert.equal(none.code, 'missing_reconciliation');
+});
