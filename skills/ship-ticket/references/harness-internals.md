@@ -46,7 +46,7 @@ headless agent CLI that this harness relies on.
 - **Verified adapters:** Claude and Codex arguments are built from flags checked
   against Claude Code 2.1.318 and Codex CLI 0.166.0:
   `claude -p --output-format json --no-session-persistence --permission-mode <acceptEdits|auto|dontAsk|manual> [--model <id>]`
-  and `codex exec --json --ephemeral -s <read-only|workspace-write> [-m <id>] -`. Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
+  and `codex exec --json --ephemeral -s <read-only|workspace-write> [-m <id>] -`. `permissionMode` defaults to `auto` (Claude Code's native Auto Mode: a classifier approves routine actions such as running the project's tests, with no per-command allowlist; `acceptEdits` denies them in `claude -p`); the DAG `config.permissionMode` overrides it. Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
   is emitted only when `modelMap` maps the routed tier; otherwise the provider
   default runs (`model: "provider-default"`). Hooks are not disabled (no `--bare`), so
   PostToolUse guards such as nn-guard still run.

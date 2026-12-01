@@ -328,7 +328,7 @@ export function prepareDispatch(config) {
 
   const { tier, model, modelResolution, verified } = resolveRoute(config.phase, config);
   const { executable, args } = adapterArgs(config, model, billing, {
-    permissionMode: config.permissionMode ?? 'acceptEdits', sandbox: config.sandbox ?? 'workspace-write' });
+    permissionMode: config.permissionMode ?? 'auto', sandbox: config.sandbox ?? 'workspace-write' });
   return {
     provider: config.provider, phase: config.phase, node_id: config.nodeId, executable, args, workdir, repoRoot,
     attempt_id: config.attemptId ?? 'att-' + randomUUID(), role: config.role ?? DEFAULT_ROLE[config.phase],
