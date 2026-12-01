@@ -650,8 +650,9 @@ Compute the candidate ID. Dispatch one checklist-backed independent primary
 workflow. For a material full-stack diff, partition frontend, backend and shared
 contract coverage as defined in the review reference; otherwise use one reviewer.
 On every ticket, start the mandatory second opinion (Codex, else Fable)
-concurrently in a fresh session when resources allow. Keep the planning debate
-out of the bounded code review.
+concurrently in a fresh session when resources allow. Both reviews stay blind; findings
+only one reviewer reported then get one bounded challenge exchange before repair
+(review.md "Challenge exchange"), never a repeated review-repair loop.
 
 The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
@@ -663,7 +664,7 @@ units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
-Reconcile once. A clean primary PASS continues directly to SHIP. Accepted
+Reconcile once, after the challenge exchange on one-reviewer findings. A clean primary PASS with every finding settled continues directly to SHIP. Accepted
 findings receive one consolidated repair batch and one targeted confirmation by
 the primary reviewer. A material elevated-review disagreement gets the same
 targeted confirmation without inventing a repair. Confirmation PASS continues;

@@ -265,7 +265,7 @@ records it.
   reads, a dependency unit, the base commit) makes the review `stale`, and a
   fresh unit review is due. The gate refuses a review that names an old evidence
   id. An unrelated unit keeps its review.
-- **FAIL and repair.** Reconcile as in [review.md](review.md). An accepted FAIL with `fix` findings
+- **FAIL and repair.** Reconcile as in [review.md](review.md); the challenge exchange does not run inside a unit review. An accepted FAIL with `fix` findings
   needs `repair_prompt_file` and opens one repair. Its write set (the fixed
   findings' paths plus `repair_ownership`) must lie inside the unit's declared
   writes; anything outside is `repair_outside_unit`, so leave that finding to the
