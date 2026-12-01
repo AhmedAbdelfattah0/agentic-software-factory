@@ -502,7 +502,7 @@
     "pre_snapshot": {
      ".specs/plans/T-1.md": "f:644:<sha#9>",
      "docs/in.txt": "f:644:<sha#10>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#11>",
@@ -548,7 +548,7 @@
      ".specs/plans/T-1.md": "f:644:<sha#9>",
      "docs/in.txt": "f:644:<sha#10>",
      "src/a.txt": "f:644:<sha#12>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#13>",
@@ -595,7 +595,7 @@
      "docs/in.txt": "f:644:<sha#10>",
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#14>",
@@ -643,7 +643,7 @@
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
      "src/c.txt": "f:644:<sha#8>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
@@ -691,7 +691,7 @@
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
      "src/c.txt": "f:644:<sha#8>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
@@ -739,7 +739,7 @@
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
      "src/c.txt": "f:644:<sha#8>",
-     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:HEAD": "<hex#1> refs/heads/<branch>",
      "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
