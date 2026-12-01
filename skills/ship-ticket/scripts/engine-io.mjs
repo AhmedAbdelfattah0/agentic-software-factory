@@ -71,7 +71,13 @@ export function treeFingerprints(root, rel, out = {}) {
 /** Fingerprints of `paths` keyed by path. */
 export const fingerprints = (root, paths) => Object.fromEntries([...new Set(paths)].map(p => [p, fingerprint(root, p)]));
 
-/** Map of every dirty or untracked path (minus `exclude`) to its fingerprint; null without git. A rename records both paths. */
+const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 30000 }); return r.status === 0 ? r.stdout.trim() : ''; };
+
+/**
+ * Map of every dirty or untracked path (minus `exclude`) to its fingerprint; null without git. A rename records both paths.
+ * Two synthetic entries, `.git:HEAD` (commit and branch) and `.git:stash`, make a worker's commit, branch switch or stash show up
+ * as a change outside its write set (the working-tree diff alone would hide them: a commit or stash leaves the tree clean).
+ */
 export function snapshot(root, exclude = []) {
   const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8', timeout: 30000 });
   if (r.status !== 0) return null;
@@ -87,6 +93,8 @@ export function snapshot(root, exclude = []) {
     if (rc) { i++; if (rc === 'R') paths.push(entries[i]); }
     for (const p of paths) if (!exclude.includes(p)) out[p] = fingerprint(root, p);
   }
+  out['.git:HEAD'] = gitOut(root, ['rev-parse', '-q', '--verify', 'HEAD']) + ' ' + gitOut(root, ['symbolic-ref', '-q', 'HEAD']);
+  out['.git:stash'] = gitOut(root, ['rev-parse', '-q', '--verify', 'refs/stash']);
   return out;
 }
 
