@@ -56,10 +56,10 @@ Measured on the Pilot (297 admission decisions, 2026-11-28 to 2026-12-01): 44% w
 memory pressure 0), pressure never reached level 4 in 578 samples, and no hold is shown to have prevented a failure. So admission
 now enforces only the CRITICAL stops by default (`AI_SKILLS_HOST_ENFORCEMENT` unset or any value other than `full`):
 
-- **Still holds:** memory pressure level 4, a provider failure (`held_provider`: 429, quota, timeout), a write/write resource
-  conflict between claims (`held_resource`), a duplicate claim and an unidentifiable claimer.
+- **Still holds:** memory pressure level 4, a provider failure (`held_provider`: 429, quota, timeout), `invalid_args` (admitHost refuses before it reads pressure), a conflicting R/W or W/W
+  resource claim (`held_resource`), a duplicate claim and an unidentifiable claimer.
 - **Recorded, never blocking (`would_hold`):** `held_load`, `held_swap`, `held_heavy`, `held_hysteresis`, `held_resample`,
-  `snapshot_unavailable`. A weight above `heavy_slots_healthy` is no longer refused (`weight_exceeds_host_capacity`).
+  `snapshot_unavailable` (so an unreadable snapshot admits with NO pressure check: fail-open by design). A weight above `heavy_slots_healthy` is no longer refused (`weight_exceeds_host_capacity`).
 - **Unchanged:** the sampler and `samples.jsonl` (passive monitoring for the throughput/stability comparison), the claim store, the
   `config.hostClaimRequired` opt-in (never defaulted; nothing sets it), the quality, security and VAPT gates.
 - **Reverting:** `AI_SKILLS_HOST_ENFORCEMENT=full` restores every previous hold exactly. The implementation is not removed.

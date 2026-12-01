@@ -32,8 +32,8 @@ test('the default mode is critical; only the literal "full" restores the old beh
   assert.equal(hostEnforcement({}), 'critical');
   assert.equal(hostEnforcement({ AI_SKILLS_HOST_ENFORCEMENT: 'full' }), 'full');
   assert.equal(hostEnforcement({ AI_SKILLS_HOST_ENFORCEMENT: 'off' }), 'critical');
-  assert.deepEqual(splitHostReasons(['held_load', 'held_pressure', 'held_swap', 'held_heavy', 'held_provider'], 'critical'),
-    { enforced: ['held_pressure', 'held_provider'], advisory: ['held_load', 'held_swap', 'held_heavy'] });
+  assert.deepEqual(splitHostReasons(['held_load', 'held_pressure', 'held_swap', 'held_heavy', 'held_provider', 'invalid_args'], 'critical'),
+    { enforced: ['held_pressure', 'held_provider', 'invalid_args'], advisory: ['held_load', 'held_swap', 'held_heavy'] });
   assert.deepEqual(splitHostReasons(['held_load', 'held_heavy'], 'full'), { enforced: ['held_load', 'held_heavy'], advisory: [] });
 });
 
@@ -98,4 +98,38 @@ test('host-admit run: a weight above the old host maximum is no longer refused p
   const full = await hostAdmit(['run', '--class', 'heavy', '--weight', '3', '--', process.execPath, '-e', '0'],
     { platform: 'darwin', snapshot: h.snapshot, now: h.now, dir, env: { ...env, AI_SKILLS_HOST_ENFORCEMENT: 'full' }, log: () => {} });
   assert.equal(full.code, 2, 'full mode keeps the old permanent refusal');
+});
+
+test('critical: pressure 4 still holds when the snapshot is replayed or its timestamps are unusable (knownStops path)', { skip: WIN }, async (t) => {
+  const dir = tmp(t), h = fakeHost({ pressure: 4 });
+  const bad = async (p) => { const s = await h.snapshot(p); s.samples = s.samples.map(x => ({ ...x, t_ms: 'x' })); return s; };
+  const r = await claim({ dir, opId: 'ts', cls: 'heavy', snapshot: bad, now: h.now, enforcement: 'critical' });
+  assert.equal(r.admit, false); assert.ok(r.reasons.includes('held_pressure'), `${r.reasons}`);
+  const stale = async (p) => { const s = await h.snapshot(p); s.now_ms += 600000; return s; };
+  const r2 = await claim({ dir, opId: 'st', cls: 'heavy', snapshot: stale, now: () => h.now() + 600000, enforcement: 'critical' });
+  assert.equal(r2.admit, false); assert.ok(r2.reasons.includes('held_pressure'), `stale snapshot keeps the pressure stop: ${r2.reasons}`);
+});
+
+test('critical: invalid_args (admitHost refuses before reading pressure) is NOT advisory', { skip: WIN }, async (t) => {
+  const dir = tmp(t), h = fakeHost({ pressure: 1 });
+  const r = await claim({ dir, opId: 'ia', cls: 'heavy', snapshot: h.snapshot, now: h.now, enforcement: 'critical', history: { state: 'open', clean_streak: 0, last_admit_t_ms: null, last_sample_t_ms: 9e15 } });
+  assert.equal(r.admit, false); assert.ok(r.reasons.includes('invalid_args'), `${r.reasons}`);
+});
+
+test('the DEFAULT path (no enforcement argument, env unset) is critical at claim() level', { skip: WIN }, async (t) => {
+  const saved = process.env.AI_SKILLS_HOST_ENFORCEMENT; delete process.env.AI_SKILLS_HOST_ENFORCEMENT;
+  t.after(() => { if (saved !== undefined) process.env.AI_SKILLS_HOST_ENFORCEMENT = saved; });
+  const dir = tmp(t), h = stressed();
+  const r = await claim({ dir, opId: 'd1', cls: 'heavy', snapshot: h.snapshot, now: h.now });
+  assert.equal(r.admit, true, `${r.reasons}`); assert.ok(r.would_hold.includes('held_load'));
+  assert.equal(rows(dir)[0].enforcement, 'critical');
+});
+
+test('critical: invalid history combined with pressure 4 and a quota error still holds (never admitted as advisory)', { skip: WIN }, async (t) => {
+  const dir = tmp(t), h = stressed({ pressure: 4, providers: 1 });
+  for (const [i, history] of [{}, { state: 'open', clean_streak: 0, last_admit_t_ms: null, last_sample_t_ms: 9e15 }].entries()) {
+    const r = await claim({ dir, opId: `iv${i}`, cls: 'heavy', snapshot: h.snapshot, now: h.now, enforcement: 'critical', history });
+    assert.equal(r.admit, false, `history ${JSON.stringify(history)}: ${r.reasons}`);
+    assert.ok(r.reasons.includes('invalid_args'));
+  }
 });

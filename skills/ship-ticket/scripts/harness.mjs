@@ -359,7 +359,7 @@ export const HOST_POLICY = Object.freeze({
  * the previous behaviour exactly. The sampler and samples.jsonl are unchanged (passive monitoring for the comparison).
  */
 export const HOST_ENFORCEMENT_ENV = 'AI_SKILLS_HOST_ENFORCEMENT';
-export const HOST_CRITICAL_HOLDS = Object.freeze(['held_pressure', 'held_provider']);
+export const HOST_CRITICAL_HOLDS = Object.freeze(['held_pressure', 'held_provider', 'invalid_args']); // invalid_args: admitHost returns it BEFORE looking at pressure, so it must never be advisory
 export const hostEnforcement = (env = process.env) => env?.[HOST_ENFORCEMENT_ENV] === 'full' ? 'full' : 'critical';
 /** Split admitHost's reasons into { enforced, advisory } for `mode`. 'full' enforces everything. */
 export function splitHostReasons(reasons, mode = hostEnforcement()) {
