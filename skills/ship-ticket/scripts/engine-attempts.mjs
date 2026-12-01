@@ -14,7 +14,7 @@ import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -175,6 +175,11 @@ function record(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
+    const blockers = workerBlockers(a.provider, out);
+    if (blockers.length) { // Q-F2: a worker that reports blockers has not finished; failed->pending re-runs it
+      item.state = 'failed'; item.reason = 'worker reported blockers: ' + blockers.join('; ');
+      return;
+    }
     const outside = changed.filter(p => !under(p, a.allowed));
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');

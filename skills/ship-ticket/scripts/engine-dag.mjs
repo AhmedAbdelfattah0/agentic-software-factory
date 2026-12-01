@@ -9,6 +9,7 @@ import { validateNodes, schedule, RISK_EVIDENCE, CONTROL_ID, HOST_POLICY } from 
 import { exactExclusions } from './gate.mjs';
 import { BEGIN, END } from './run-state.mjs';
 import { successionEligible } from './engine-policy.mjs';
+import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 export { BEGIN, END, runStateEvents } from './run-state.mjs';
 /** Digest in the skill's canonical `sha256:<hex>` form (the form real START events carry). */
 export const sha = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
@@ -537,6 +538,17 @@ export function providerOk(provider, out) {
   if (provider === 'claude') { try { return JSON.parse(out).is_error !== true; } catch { return false; } }
   if (provider === 'codex') return out.split(/\r?\n/).some(l => { try { const e = JSON.parse(l); return e.type === 'item.completed' && e.item?.type === 'agent_message'; } catch { return false; } });
   return true;
+}
+
+/**
+ * Blockers a worker declared in its structured `ship-ticket-report` (worker-report.mjs), or [] when the
+ * report is absent, unstructured or lists none. A worker that reports blockers has not finished its
+ * node, whatever its exit status (Q-F2).
+ */
+export function workerBlockers(provider, out) {
+  if (out === null) return [];
+  const r = parseWorkerReport(finalMessage(provider, out).text);
+  return r.status === 'structured' ? r.report.blockers : [];
 }
 
 // ---- gate CLI inputs ------------------------------------------------------------------------
