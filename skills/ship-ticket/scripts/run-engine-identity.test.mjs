@@ -538,9 +538,10 @@ function mainEngine(t) {
   return join(dir, 'skills', 'ship-ticket', 'scripts', 'run-engine.mjs');
 }
 const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'skill_commit', 'at', 'duration_ms', 'event_id']);
+// the NUL-prefixed pre-snapshot entries (HEAD/stash integrity) did not exist on origin/main: not part of the differential
 function normal(v, root) {
   if (Array.isArray(v)) return v.map(x => normal(x, root));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('\0')).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
   return typeof v === 'string' ? v.split(root).join('<root>').replace(/sha256:[0-9a-f]{64}/g, '<sha256>').replace(/att-[0-9a-f-]{36}/g, '<att>').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<ts>') : v;
 }
 
