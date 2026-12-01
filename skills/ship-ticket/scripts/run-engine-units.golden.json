@@ -501,7 +501,9 @@
     "resources": [],
     "pre_snapshot": {
      ".specs/plans/T-1.md": "f:644:<sha#9>",
-     "docs/in.txt": "f:644:<sha#10>"
+     "docs/in.txt": "f:644:<sha#10>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#11>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#1>.plan-before",
@@ -545,7 +547,9 @@
     "pre_snapshot": {
      ".specs/plans/T-1.md": "f:644:<sha#9>",
      "docs/in.txt": "f:644:<sha#10>",
-     "src/a.txt": "f:644:<sha#12>"
+     "src/a.txt": "f:644:<sha#12>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#13>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#2>.plan-before",
@@ -590,7 +594,9 @@
      ".specs/plans/T-1.md": "f:644:<sha#9>",
      "docs/in.txt": "f:644:<sha#10>",
      "src/a.txt": "f:644:<sha#12>",
-     "src/b.txt": "f:644:<sha#7>"
+     "src/b.txt": "f:644:<sha#7>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#14>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#3>.plan-before",
@@ -636,7 +642,9 @@
      "docs/in.txt": "f:644:<sha#5>",
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
-     "src/c.txt": "f:644:<sha#8>"
+     "src/c.txt": "f:644:<sha#8>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#4>.plan-before",
@@ -682,7 +690,9 @@
      "docs/in.txt": "f:644:<sha#5>",
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
-     "src/c.txt": "f:644:<sha#8>"
+     "src/c.txt": "f:644:<sha#8>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#5>.plan-before",
@@ -728,7 +738,9 @@
      "docs/in.txt": "f:644:<sha#5>",
      "src/a.txt": "f:644:<sha#12>",
      "src/b.txt": "f:644:<sha#7>",
-     "src/c.txt": "f:644:<sha#8>"
+     "src/c.txt": "f:644:<sha#8>",
+     "\u0000git:HEAD": "<hex#1> refs/heads/main",
+     "\u0000git:stash": ""
     },
     "pre_snapshot_digest": "<sha#15>",
     "plan_before_file": "<root>/repo/.git/ai-skills/ship-ticket/T-1.attempts/att-<uuid#6>.plan-before",

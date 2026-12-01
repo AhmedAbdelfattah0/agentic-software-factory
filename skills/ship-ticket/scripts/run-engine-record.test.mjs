@@ -348,8 +348,8 @@ function goldenRun(t, config) {
 
 test('[R9] the golden file hash is pinned (main plus the one proof started_at line), and the golden scenario with config.auditRecord false reproduces it (only the bound config names the key)', { skip: WIN_SKIP }, (t) => {
   const text = readFileSync(GOLDEN, 'utf8').replace(/\r\n/g, '\n');
-  assert.equal(createHash('sha256').update(text).digest('hex'), 'd4a6ad070760758cb7bac18a95591b997a335ad3cffec2e81e8a103bcbe56d94',
-    'run-engine-units.golden.json is main@888df9e plus the one proof-attempt started_at line (Phase 0 slice 1 telemetry)');
+  assert.equal(createHash('sha256').update(text).digest('hex'), '90dab2740a2fbd5b0f21244cac8d679581f0330cd3c7228e6f9e93c6caadc79b',
+    'run-engine-units.golden.json is main@888df9e plus the one proof-attempt started_at line (Phase 0 slice 1 telemetry) and the HEAD/stash pre-snapshot entries (worker git integrity)');
   const got = goldenRun(t, { auditRecord: false });
   assert.equal(got.state.config.auditRecord, false, 'the bound config records the explicit false');
   delete got.state.config.auditRecord;

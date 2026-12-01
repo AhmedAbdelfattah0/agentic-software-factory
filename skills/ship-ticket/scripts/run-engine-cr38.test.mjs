@@ -320,7 +320,7 @@ test('4507604537 a work-tree rename (after git add -N) records both paths in the
   git('add', '-N', 'new.txt');
   const st = spawnSync('git', ['status', '--porcelain', '-z'], { cwd: repo, encoding: 'utf8' }).stdout;
   assert.match(st, /^ R new\.txt\0old\.txt\0/, 'git reports a work-tree rename');
-  assert.deepEqual(Object.keys(snapshot(repo)).sort(), ['new.txt', 'old.txt']);
+  assert.deepEqual(Object.keys(snapshot(repo)).filter(k => !k.startsWith('\0')).sort(), ['new.txt', 'old.txt']); // minus the synthetic HEAD/stash entries
   assert.deepEqual([...gitDirty(repo).keys()].sort(), ['new.txt', 'old.txt']);
 });
 
