@@ -358,6 +358,16 @@ test('P7m: test-kinds.md carries the verbatim L-ran claim, the declaration how-t
 
 // Challenge exchange: REVIEW restores a bounded reviewer exchange before repair. The superseded "no debate in REVIEW"
 // sentences are REPLACED, not appended to, and the exchange must fit the existing gate and record with no new schema.
+// Matched over whitespace-normalised text so a line wrap cannot hide the sentence.
+const KEEP_DEBATE_OUT = /planning debate[^.]{0,40}\b(out of|never|not)\b[^.]{0,40}(bounded )?code review/i;
+
+test('the absence guard fires on the superseded sentences as they were written (cc27c8c SKILL.md wrap included)', () => {
+  const wrap = (s) => s.replace(/\s+/g, ' ');
+  assert.ok(KEEP_DEBATE_OUT.test(wrap('concurrently in a fresh session when resources allow. Keep the planning debate\nout of the bounded code review.')));
+  assert.ok(KEEP_DEBATE_OUT.test(wrap('Planning debate does **not** apply to code\nreview: retain one repair batch')));
+  assert.ok(!KEEP_DEBATE_OUT.test(wrap('The exchange never runs after a repair. The planning debate remains a PLAN mechanism.')), 'no false positive on the new wording');
+});
+
 test('challenge exchange: the superseded no-debate sentences are gone everywhere', () => {
   const dirs = ['..', '../../../docs', '../../..'];
   const files = [];
@@ -375,7 +385,7 @@ test('challenge exchange: the superseded no-debate sentences are gone everywhere
     assert.ok(!/do not import the PLAN debate into REVIEW/i.test(t), `${f} still forbids a REVIEW exchange`);
     assert.ok(!/Planning debate does \*\*not\*\* apply to code\s+review/i.test(t), `${f} still says planning debate does not apply to review`);
     // Intent, not one phrasing: no instruction keeps the planning debate out of code review.
-    assert.ok(!/planning debate[^.\n]{0,40}\b(out of|never|not)\b[^.\n]{0,40}(bounded )?code review/i.test(t), `${f} still keeps the planning debate out of code review`);
+    assert.ok(!KEEP_DEBATE_OUT.test(t.replace(/\s+/g, ' ')), `${f} still keeps the planning debate out of code review`);
   }
 });
 
