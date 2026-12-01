@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { init, drive } from './run-engine.mjs';
+import * as io from './engine-io.mjs';
 import { POSIX, fixture } from './engine-test-fixture.mjs';
 
 const SKIP = POSIX ? false : 'known Windows quiescence limit N7: a node never reaches done, so this path cannot run on Windows';
@@ -16,7 +17,7 @@ const run = async (t, git) => {
   return drive(fx.ctx());
 };
 const violated = (s) => s.nodes.a.state === 'failed' && s.judgments.some(j => j.code === 'ownership_violation' && j.node === 'a'
-  && /\.git:(HEAD|stash)/.test(j.reason));
+  && /git:(HEAD|stash)/.test(j.reason));
 
 test('Q-F1 negative: a worker that commits its in-set edit is an ownership violation', { skip: SKIP }, async (t) => {
   assert.ok(violated(await run(t, [['add', '-A'], ['commit', '-q', '-m', 'w']])));
@@ -38,4 +39,10 @@ test('Q-F1 positive: a worker that only writes inside its write set is done, wit
 
 test('Q-F1 positive: read-only git use (status, log) by a worker is not a violation', { skip: SKIP }, async (t) => {
   assert.equal((await run(t, [['status', '-s'], ['log', '--oneline']])).nodes.a.state, 'done');
+});
+
+test('Q-F1 positive: a pre-snapshot taken before the HEAD/stash entries existed is not a violation', () => {
+  const { diffSnapshots } = io;
+  assert.deepEqual(diffSnapshots({ 'src/a.txt': 'x' }, { 'src/a.txt': 'x', '\0git:HEAD': 'abc ref', '\0git:stash': '' }), []);
+  assert.deepEqual(diffSnapshots({ '\0git:HEAD': 'abc ref' }, { '\0git:HEAD': 'def ref' }), ['\0git:HEAD']);
 });

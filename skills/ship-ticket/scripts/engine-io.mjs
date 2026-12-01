@@ -75,7 +75,7 @@ const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, e
 
 /**
  * Map of every dirty or untracked path (minus `exclude`) to its fingerprint; null without git. A rename records both paths.
- * Two synthetic entries, `.git:HEAD` (commit and branch) and `.git:stash`, make a worker's commit, branch switch or stash show up
+ * Two synthetic entries, `\0git:HEAD` (commit and branch) and `\0git:stash` (NUL-prefixed: never a valid write path), make a worker's commit, branch switch or stash show up
  * as a change outside its write set (the working-tree diff alone would hide them: a commit or stash leaves the tree clean).
  */
 export function snapshot(root, exclude = []) {
@@ -93,13 +93,15 @@ export function snapshot(root, exclude = []) {
     if (rc) { i++; if (rc === 'R') paths.push(entries[i]); }
     for (const p of paths) if (!exclude.includes(p)) out[p] = fingerprint(root, p);
   }
-  out['.git:HEAD'] = gitOut(root, ['rev-parse', '-q', '--verify', 'HEAD']) + ' ' + gitOut(root, ['symbolic-ref', '-q', 'HEAD']);
-  out['.git:stash'] = gitOut(root, ['rev-parse', '-q', '--verify', 'refs/stash']);
+  out['\0git:HEAD'] = gitOut(root, ['rev-parse', '-q', '--verify', 'HEAD']) + ' ' + gitOut(root, ['symbolic-ref', '-q', 'HEAD']);
+  out['\0git:stash'] = gitOut(root, ['rev-parse', '-q', '--verify', 'refs/stash']);
   return out;
 }
 
 /** Paths whose fingerprint differs between two snapshots. */
-export const diffSnapshots = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(p => a[p] !== b[p]).sort();
+// A synthetic (NUL-prefixed) key is compared only when the earlier snapshot has it: a snapshot taken before this format is not a violation.
+export const diffSnapshots = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
+  .filter(p => a[p] !== b[p] && !(p.startsWith('\0') && !(p in a))).sort();
 
 
 /**
