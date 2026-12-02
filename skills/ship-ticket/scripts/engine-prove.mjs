@@ -48,6 +48,20 @@ const earlyEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) =>
 const J = JSON.stringify;
 
 /**
+ * B02 (ASTF-125): variables that name one invocation, shell or agent session, never what a proof command computes. They are
+ * removed from the environment the proof runs with AND from its digest (the digest covers exactly what the commands inherit),
+ * so a prove and a review from different calls, directories or sessions still bind one proof. Everything else is bound.
+ */
+const VOLATILE_ENV = new Set(['PWD', 'OLDPWD', '_', 'SHLVL', 'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SECURITYSESSIONID', 'WINDOWID', 'CLAUDECODE']);
+const VOLATILE_PREFIXES = ['CLAUDE_', 'CODEX_'];
+/** The environment a proof command runs with: `env` without the volatile invocation variables. */
+export const proofEnv = (env) => Object.fromEntries(Object.entries(env)
+  .filter(([k]) => !VOLATILE_ENV.has(k) && !VOLATILE_PREFIXES.some(p => k.toUpperCase().startsWith(p))));
+/** Digest of what a proof inherits: platform, architecture, Node version and proofEnv (sorted). */
+export const environmentDigest = (E) => sha(J({ platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version,
+  env: Object.entries(proofEnv(E.ctx.env ?? process.env)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) }));
+
+/**
  * An entry's recorded duration estimate (D10: telemetry, never a limit): its own timeoutMs with config.earlyChecks, else the
  * run-wide config.timeoutMs (normalized as before, so the command digest below and recorded rows stay byte-identical).
  */
@@ -108,12 +122,14 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
   const candidates = cmd.includes('/') ? [resolve(cwd, cmd)] : (env.PATH ?? '').split(delimiter).map(d => resolve(cwd, d || '.', cmd));
   for (const p of candidates) {
+    let st;
     try {
-      const st = statSync(p);
+      st = statSync(p);
       if (!st.isFile()) continue;
       accessSync(p, FS.X_OK);
-      return { path: p, size: st.size, mtime_ms: st.mtimeMs, ...(st.size <= HASH_LIMIT ? { sha256: sha(readFileSync(p)) } : {}) };
-    } catch { /* not this one */ }
+    } catch { continue; } // not this one
+    // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
+    try { return { path: p, size: st.size, mtime_ms: st.mtimeMs, ...(st.size <= HASH_LIMIT ? { sha256: sha(readFileSync(p)) } : {}) }; } catch { return null; }
   }
   return null;
 }
@@ -129,8 +145,6 @@ function baseOf(E) {
  */
 export function proofInputs(E, candidate) {
   const env = E.ctx.env ?? process.env, S = E.S;
-  // B02 (ASTF-125): the whole environment the runner inherits (sorted), not only PATH: any variable can change what a command does
-  const environment = { platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version, env: Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) };
   const commands = {}, resolved = {}, unresolved = [];
   for (const [name, c] of Object.entries(S.config.testCommands ?? {})) {
     const exe = resolveExecutable(c.cmd, env, E.ctx.repoRoot, E.ctx.platform ?? process.platform);
@@ -138,7 +152,7 @@ export function proofInputs(E, candidate) {
     commands[name] = sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
   }
   // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
-  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: sha(J(environment)), commands, resolved, unresolved };
+  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E), commands, resolved, unresolved };
 }
 
 const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && typeof a.merge_base === 'string' && a.candidate_id === b.candidate_id
@@ -226,7 +240,7 @@ async function runEarlyChecks(E, candidate, generation) {
     const failed = checks.some(x => x.result === 'fail');
     rec = { declared: true, result: failed ? 'fail' : 'pass', code: failed ? 't0_failed' : 'ok', checks };
   }
-  S.early_checks = { candidate_id: candidate, base_commit: base, scope: 'working-tree', replaces_final: false, ...rec, generation, seq: S.seq };
+  S.early_checks = { candidate_id: candidate, base_commit: base, environment_digest: environmentDigest(E), scope: 'working-tree', replaces_final: false, ...rec, generation, seq: S.seq };
   note(S, 'EARLY_CHECKS', { candidate_id: candidate, result: rec.result, code: rec.code });
   await E.commit();
   return { record: S.early_checks };
@@ -325,6 +339,11 @@ export function staleProofRefusal(E, candidate) {
   const S = E.S, ec = S.early_checks, g = S.prove_generation;
   if (!(g?.state === 'completed' && g.candidate_id === candidate && ec?.generation === g.id && ec.candidate_id === candidate) || !EARLY_OK.includes(ec.result)) {
     return gateNo('prove_required', [`config.earlyChecks: ship-ready needs passing early checks of candidate ${candidate} from a completed prove generation (run gate prove)`]);
+  }
+  // B02 (ASTF-125): the early checks are declared at, and ran against, a merge base in an environment: a rebase (same delta) or
+  // another environment needs a fresh prove, since ship-ready re-runs only testCommands
+  if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) {
+    return gateNo('prove_required', ['config.earlyChecks: the early checks ran on another merge base or environment (run gate prove)']);
   }
   unbindStaleProof(E, candidate);
   return null;

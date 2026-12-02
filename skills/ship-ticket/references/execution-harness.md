@@ -1035,13 +1035,19 @@ provider facts, not token budgets.
   that tree. The candidate id is a delta digest measured from `merge-base(HEAD, config.base)`, so a
   commit on the base, or a rebase onto it, can leave it unchanged: every proof therefore records the
   inputs it ran with (`local_proof.inputs`: base commit, merge base, a digest of the platform, Node
-  version and the whole inherited environment, and the command identities, as `gate prove` does), and
+  version and the inherited environment, and the command identities, as `gate prove` does), and
   `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
   fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
   and runs the proof again. A proof recorded without inputs is never reused. A proof that moved any of
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
-  an unreadable file) does not stop a fresh proof from binding, it is only never reused. Git-ignored
+  an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
+  from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). The proof
+  runs WITHOUT, and its digest excludes, the variables that name one invocation, shell or agent session
+  (`PWD`, `OLDPWD`, `_`, `SHLVL`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `SECURITYSESSIONID`, `WINDOWID`,
+  `CLAUDECODE`, `CLAUDE_*`, `CODEX_*`); every other variable is bound. With `config.earlyChecks`, early checks
+  that ran on another merge base or environment make ship-ready refuse `prove_required` (a rebase can add
+  a declared check), so `gate prove` runs again. Git-ignored
   inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof

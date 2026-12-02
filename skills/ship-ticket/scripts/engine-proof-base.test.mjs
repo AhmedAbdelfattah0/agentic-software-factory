@@ -17,11 +17,16 @@
  *   B6  a named-branch base: the ticket is rebased (fast-forwarded) onto a base tip that did not move and already broke the
  *       proof; the delta and the tip are unchanged, the merge base moved: the proof runs again and refuses.
  *   B7  the environment the runner inherits: a variable outside PATH that makes the command fail re-runs the proof.
- *   B8  an executable the engine cannot fingerprint (execute-only) is never reused: a fresh run still binds.
+ *   B8  an executable the engine cannot fingerprint (execute-only) is never reused: a fresh run still binds; one found first on
+ *       PATH stays unresolved even when a readable executable of the same name follows it.
+ *   B9  invocation-only variables (PWD, _, SHLVL, CLAUDE_*, CODEX_*) are neither bound nor passed: the proof is reused across
+ *       calls, directories and sessions, and the command never sees them.
+ *   B10 config.earlyChecks: a base commit that adds a failing early-check declaration (delta unchanged) makes ship-ready require
+ *       a fresh prove, which then fails; the old early-check result is never reused on the new merge base.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, copyFileSync, chmodSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
@@ -193,15 +198,51 @@ test('B7 an inherited environment variable outside PATH that breaks the command 
   assert.equal(fx.readState().local_proof.commands[0].result, 'fail');
 });
 
-test('B8 an executable the engine cannot fingerprint (execute-only) is never reused; a fresh run binds', { skip: WIN_SKIP }, (t) => {
-  const { fx } = reviewedRun(t, { command: { cmd: './xtrue' }, before: (fx) => {
-    const exe = join(fx.repo, 'xtrue');
-    copyFileSync('/usr/bin/true', exe); chmodSync(exe, 0o111);
-    writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n');
-  } });
-  const first = fx.gate('ship-ready', {});
-  assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
-  assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['unit'], 'the executable did not resolve (unreadable)');
+for (const viaPath of [false, true]) {
+  test(`B8 an executable the engine cannot fingerprint (execute-only${viaPath ? ', first on PATH before a readable one' : ''}) is never reused; a fresh run binds`, { skip: WIN_SKIP }, (t) => {
+    const { fx } = reviewedRun(t, { command: { cmd: viaPath ? 'xtrue' : './xtrue' }, before: (fx) => {
+      const first = join(fx.root, 'first'), second = join(fx.root, 'second');
+      mkdirSync(first); mkdirSync(second);
+      copyFileSync('/usr/bin/true', join(first, 'xtrue')); chmodSync(join(first, 'xtrue'), 0o111);
+      writeFileSync(join(second, 'xtrue'), '#!/bin/sh\nexit 0\n'); chmodSync(join(second, 'xtrue'), 0o755); // readable: fingerprintable, but never run
+      if (viaPath) fx.env.PATH = first + ':' + second + ':' + fx.env.PATH;
+      else { copyFileSync('/usr/bin/true', join(fx.repo, 'xtrue')); chmodSync(join(fx.repo, 'xtrue'), 0o111); writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n'); }
+    } });
+    const first = fx.gate('ship-ready', {});
+    assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
+    assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['unit'], 'the executable exec runs did not resolve (unreadable)');
+    assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+    assert.equal(proofs(fx), 2, 'an unfingerprinted executable is run again, never reused');
+  });
+}
+
+test('B9 invocation-only variables are neither bound nor passed to the proof: reused across calls, directories and sessions', { skip: WIN_SKIP }, (t) => {
+  const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE'].some(k => k in process.env)";
+  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} ? 1 : 0)`] } });
+  Object.assign(fx.env, { PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1', CLAUDECODE: '1' });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the command never sees them');
+  Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2' });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-  assert.equal(proofs(fx), 2, 'an unfingerprinted executable is run again, never reused');
+  assert.equal(proofs(fx), 1, 'reused: none of them is bound');
+});
+
+test('B10 config.earlyChecks: a base commit declaring a failing early check (delta unchanged) needs a fresh prove, which fails', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: PROOF } },
+    behaviour: { a: { write: { 'src/a.txt': 'token = SECRET-abc123\n' } } } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('prove', {}).out?.ok, true, 'no early check declared at the merge base: prove passes');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  const X = fx.candidate();
+  mkdirSync(join(fx.repo, '.ship-ticket')); mkdirSync(join(fx.repo, 'tools'));
+  writeFileSync(join(fx.repo, 'tools', 'scan.mjs'), "import { readFileSync } from 'node:fs';\nprocess.exit(process.argv.slice(2).some(f => /SECRET-/.test(readFileSync(f, 'utf8'))) ? 1 : 0);\n");
+  writeFileSync(join(fx.repo, '.ship-ticket', 't0.json'), JSON.stringify({ checks: [{ name: 'secrets', kind: 'secrets', cmd: [process.execPath, 'tools/scan.mjs', '{files}'], files: true, timeout_ms: 30000 }] }));
+  git('add', '.ship-ticket', 'tools'); git('commit', '-qm', 'base declares early checks');
+  assert.equal(fx.candidate(), X, 'the delta is unchanged');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
+  assert.equal(fx.gate('prove', {}).out?.code, 'early_check_failed', 'the newly declared check runs and finds the secret');
 });
