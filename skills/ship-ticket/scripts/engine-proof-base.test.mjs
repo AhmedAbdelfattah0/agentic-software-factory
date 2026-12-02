@@ -45,6 +45,8 @@ import * as prove from './engine-prove.mjs';
 import * as SP from './security-plan.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
+/** Execute-only (0o111) files are what make an executable unfingerprintable here; root reads them anyway (e.g. a root container). */
+const NOREAD_SKIP = WIN_SKIP || (process.getuid?.() === 0 ? 'root reads an execute-only file, so it cannot be made unfingerprintable' : false);
 /** The proof command: fails once the base carries poison.txt (a base commit that breaks the build). */
 const PROOF = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').existsSync('poison.txt') ? 1 : 0)"] };
 
@@ -210,7 +212,7 @@ test('B7 an inherited environment variable outside PATH that breaks the command 
 });
 
 for (const viaPath of [false, true]) {
-  test(`B8 an executable the engine cannot fingerprint (execute-only${viaPath ? ', first on PATH before a readable one' : ''}) is never reused; a fresh run binds`, { skip: WIN_SKIP }, (t) => {
+  test(`B8 an executable the engine cannot fingerprint (execute-only${viaPath ? ', first on PATH before a readable one' : ''}) is never reused; a fresh run binds`, { skip: NOREAD_SKIP }, (t) => {
     const { fx } = reviewedRun(t, { command: { cmd: viaPath ? 'xtrue' : './xtrue' }, before: (fx) => {
       const first = join(fx.root, 'first'), second = join(fx.root, 'second');
       mkdirSync(first); mkdirSync(second);
@@ -298,7 +300,7 @@ test('B12 the PATH lookup walks directories as the OS does, and the proof runs t
   assert.equal(proofs(fx), 2);
 });
 
-test('B13 an entry named constructor whose executable is unresolved runs its declared command', { skip: WIN_SKIP }, (t) => {
+test('B13 an entry named constructor whose executable is unresolved runs its declared command', { skip: NOREAD_SKIP }, (t) => {
   const p = { config: {} };
   const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { constructor: { cmd: './xtrue' } } } });
   const git = gitIn(fx.repo);
@@ -346,7 +348,7 @@ test('B15 gate prove: an unresolved entry does not disable the drift check; a ba
   assert.equal(fx.readState().local_proof.candidate_id, null);
 });
 
-test('B16 config.earlyChecks: an entry made unfingerprintable after REVIEW still binds a fresh ship-ready run', { skip: WIN_SKIP }, (t) => {
+test('B16 config.earlyChecks: an entry made unfingerprintable after REVIEW still binds a fresh ship-ready run', { skip: NOREAD_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: { cmd: './xtrue' } } } });
   const git = gitIn(fx.repo);
   copyFileSync('/usr/bin/true', join(fx.repo, 'xtrue')); chmodSync(join(fx.repo, 'xtrue'), 0o755);
