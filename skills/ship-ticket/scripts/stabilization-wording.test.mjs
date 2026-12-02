@@ -152,3 +152,46 @@ test('REVIEW carrier allowlist: only the one exclusion sentence may name the Cod
   }
   assert.equal(allowed, 1);
 });
+
+// ASTF-132 (B09): green CI is never the tracker close condition. One owner of the rule (ship.md "Complete the tracker
+// item"); every other site points at it. Wording pin now; the behavioural test follows B32 (ASTF-155), because no code
+// writes to a tracker today (publish-ops.mjs: "never merges, deploys or touches a tracker").
+test('ASTF-132: the tracker closes only after merge and any required deployment; green manual PR stays awaiting owner', () => {
+  const ship = doc('ship.md');
+  assert.ok(ship.includes('Green CI on an open PR is not completion.'));
+  assert.ok(ship.includes('A tracker item reaches its completed-category state exactly once, and only after every applicable delivery obligation is met: the PR is merged and, where a deployment is required, the deployment is verified.'));
+  assert.ok(ship.includes('| Owner Merge | open, CI green | any | move to the workflow\'s review or awaiting-merge state when one exists, otherwise add a comment; never the completed state | `PR open, CI green, awaiting owner merge` (`awaiting_owner_merge`) |'));
+  assert.ok(ship.includes('| Automatic Merge | merged | none | the one completion transition | `PR merged, tracker closed` |'));
+  assert.ok(ship.includes('| Automatic Merge | merged | required | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |'));
+  assert.ok(ship.includes('| either | not merged (CI red, merge prevented or parked) | any | none | the reason |'));
+  assert.ok(ship.includes('Before any transition, read the item\'s current status: an item already in its completed-category state is never transitioned again.'));
+  assert.ok(ship.includes('a ticket with a required deployment gets a non-closing link'));
+  assert.ok(skill.includes('close the ticket only after its PR is merged and any required deployment is verified, never on green CI alone.'));
+  assert.ok(skill.includes('| **COMPLETE** | PR and CI succeeded and the tracker action the delivery obligations permit was applied ([references/ship.md](references/ship.md) "Complete the tracker item") | yes |'));
+  assert.ok(skill.includes('When CI is green, apply the tracker action the delivery obligations permit ([references/ship.md](references/ship.md) "Complete the tracker item") and report the PR. Under Owner Merge that action is awaiting owner merge, never Done before the merge.'));
+  assert.ok(doc('understand.md').includes('The completion transition runs only when [ship.md](ship.md) "Complete the tracker item" permits it; green CI alone never does.'));
+});
+
+test('ASTF-132: no instruction anywhere closes the tracker on green CI', () => {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'vendor') continue;
+      const p = `${d}${e.name}`;
+      if (e.isDirectory()) walk(`${p}/`);
+      else if (e.name.endsWith('.md')) files.push(p);
+    }
+  };
+  walk(`${root}skills/`);
+  walk(`${root}docs/`);
+  for (const f of ['AGENTS.md', 'README.md', 'KNOWN-ISSUES.md']) files.push(`${root}${f}`);
+  const OLD = [/When CI is green, transition/i, /Transition only after CI is green/i, /close the ticket after CI passes/i,
+    /after CI is green, transition/i, /closes the tracker item after the PR's CI passes/i, /before the tracker item is (closed|completed)/i,
+    /green CI and completed tracker item/i, /PR, CI and tracker completion succeeded/i, /\| Transition to Done \|/];
+  assert.ok(files.length > 20, 'the walk read the docs tree');
+  for (const f of files) {
+    const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));
+    for (const re of OLD) assert.ok(!re.test(text), `${f}: still matches ${re}`);
+  }
+});

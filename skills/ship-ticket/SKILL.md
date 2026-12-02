@@ -5,7 +5,8 @@ description: |
   in the repository. Fetch and triage the tracker specification, obtain human
   approval for a repo-grounded plan, build on a ticket branch, run the repository's
   own checks and applicable security/UI proof, perform a bounded independent
-  review, then create one commit and PR and close the ticket after CI passes.
+  review, then create one commit and PR, and close the ticket only after its PR
+  is merged and any required deployment is verified, never on green CI alone.
 
   Takes one ticket key, work item ID, or URL. Trigger for /ship-ticket,
   /ship.ticket, "ship ticket", "implement ticket", "build ticket", "ship work
@@ -42,7 +43,7 @@ tool or delegated task returns. End the assistant turn only in one of these stat
 | **AUTO_FIX** | a bounded in-scope defect can be repaired under the current contract | no |
 | **WAIT_FOR_USER** | human approval, authority, product choice or unavailable required capability is needed | yes, with one precise request |
 | **FAIL** | the bounded execution ended unshipped | yes, with evidence and what remains |
-| **COMPLETE** | PR, CI and tracker completion succeeded | yes |
+| **COMPLETE** | PR and CI succeeded and the tracker action the delivery obligations permit was applied ([references/ship.md](references/ship.md) "Complete the tracker item") | yes |
 
 The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.
 
@@ -88,7 +89,7 @@ and execution continues; measurement must never become a new blocker.
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
 | **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); one bounded challenge exchange on findings only one reviewer reported, before repair; at most one repair and targeted confirmation |
-| **SHIP** | one commit, one push, one PR, green CI and completed tracker item |
+| **SHIP** | one commit, one push, one PR, green CI and the permitted tracker action (completed only after merge and any required deployment) |
 
 Phases are ordered, but independent work inside every phase is dependency-driven
 and concurrent by default. At each scheduling point, dispatch every material
@@ -795,8 +796,10 @@ reviewed final candidate. Append only the compact **SHIP_READY** execution event
 and predeclared session-log entry, then create one commit and push once.
 
 Open and link the PR on the repository's actual host. Wait for the enumerated CI
-gate, not optional PR review bots. When CI is green, transition the tracker item
-to its actual completed-category state and report the PR.
+gate, not optional PR review bots. When CI is green, apply the tracker action the
+delivery obligations permit ([references/ship.md](references/ship.md) "Complete the
+tracker item") and report the PR. Under Owner Merge that action is awaiting owner
+merge, never Done before the merge.
 
 Transport or service failures pause only the missing idempotent SHIP operation;
 resume after verifying the same candidate ID. A deterministic red CI result or
@@ -1016,7 +1019,8 @@ class, not the cited line). The COMPLETE report carries no untracked
 ship threshold opened; if an in-scope residue is found after merge, ship the fix,
 then report it.
 
-Under Owner Merge the user merges the PR. The user always runs any requested
+Under Owner Merge the user merges the PR, and the tracker item stays open until
+that merge. The user always runs any requested
 context compaction. Under Automatic Merge, selected at the start (see PLAN), the
 Factory merges a covered PR only when every condition in
 [references/sprint.md](references/sprint.md) "Merge mode" holds for the exact
