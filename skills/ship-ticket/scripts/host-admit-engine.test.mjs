@@ -324,12 +324,12 @@ test('R2 (Codex MAJOR-1) the claim check binds to the LOCKED snapshot: a run who
   assert.equal(existsSync(fx.stateFile()), false);
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0); // a concurrent init publishes the flagged state
   const before = readFileSync(fx.stateFile(), 'utf8');
-  await assert.rejects(RE.drive({ ...fx.ctx(), authorize }), { code: 'host_claim_required' });
+  await assert.rejects((await fx.engine()).drive({ ...fx.ctx(), authorize }), { code: 'host_claim_required' }); // ASTF-131: the pinned copy
   assert.equal(readFileSync(fx.stateFile(), 'utf8'), before, 'nothing written');
   assert.deepEqual(fx.runs(), [], 'no worker launched');
   const unflagged = fixture(t);
   assert.equal(unflagged.cli('init', { dag: unflagged.dagFile }).status, 0);
-  const out = await RE.drive({ ...unflagged.ctx(), authorize: RE.hostClaimAuthorizer('drive') });
+  const out = await (await unflagged.engine()).drive({ ...unflagged.ctx(), authorize: RE.hostClaimAuthorizer('drive') });
   assert.equal(unflagged.readState().nodes.a.state, 'done', `an unflagged run is unaffected: ${JSON.stringify(out?.outcome)}`);
 });
 
@@ -456,7 +456,7 @@ test('COMPOSE stage + earlyChecks + hostClaimRequired together record the combin
   // an engine whose table lacks the host-claim twins (stage + early only) refuses the combined run
   const noHost = { current: 1, semantics: POL.withEarlyChecksTwins(POL.PRE_EARLY_CHECKS_SEMANTICS) };
   assert.throws(() => POL.runPolicy({ policy_version: v }, noHost), (e) => e.code === 'policy_version_unsupported');
-  const { status } = await import('./run-engine.mjs');
+  const { status } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   await assert.rejects(status(fx.ctx({ policy: noHost })), { code: 'policy_version_unsupported' });
   // and the combined run's heavy commands still need a claim
   const d = fx.cli('drive');
@@ -478,7 +478,7 @@ test('COMPOSE stage + earlyChecks + hostClaimRequired + succession (PR-4b): the 
   assert.deepEqual({ ...POL.POLICY_SEMANTICS[v] }, { pinnedBase: true, durableRun: true, stageObligations: true, earlyChecks: true, hostClaimRequired: true, succession: true });
   assert.deepEqual({ ...POL.POLICY_SEMANTICS[POL.successionVersion(17)] }, { pinnedBase: true, durableRun: true, succession: true });
   const noSuccession = { current: 1, semantics: POL.withHostClaimTwins(POL.withEarlyChecksTwins(POL.PRE_EARLY_CHECKS_SEMANTICS)) };
-  const { status } = await import('./run-engine.mjs');
+  const { status } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   await assert.rejects(status(fx.ctx({ policy: noSuccession })), { code: 'policy_version_unsupported' });
   const d = fx.cli('drive');
   assert.equal(d.status, 1); assert.match(d.stderr, /host_claim_required/);

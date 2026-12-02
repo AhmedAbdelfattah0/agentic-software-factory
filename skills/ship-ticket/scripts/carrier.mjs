@@ -38,7 +38,9 @@ import { parseRunState, malformedReason, workerRunStateAppend } from './run-stat
 import { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { runPolicy, skillCommit } from './engine-policy.mjs';
-import { commitOf, checkRuntime } from './engine-runtime.mjs';
+import { commitOf, checkRuntime, readRunState } from './engine-runtime.mjs';
+/** ASTF-131: refuses (fail) a dispatch for a pinned run unless this carrier is that run's pinned copy; a run with no state passes. */
+const guardRun = (repoRoot, ticket) => { try { readRunState(repoRoot, ticket, import.meta.url); } catch (e) { fail(`${e.message}; nothing was dispatched`); } };
 /** ASTF-131 (BRD 23.6): the Factory version of this carrier, on every usage row it writes. Computed once per process. */
 let carrierCommit;
 const writerCommit = () => (carrierCommit ??= commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit));
@@ -463,6 +465,7 @@ export async function dispatch(config, deps = {}) {
   if (deps.signal?.aborted) fail('dispatch cancelled before start');
   const plan = prepareDispatch(config);
   const approval = (deps.verifyApproval ?? verifyApproval)(plan.repoRoot, config.approval);
+  guardRun(plan.repoRoot, approval.ticket); // ASTF-131: every phase of a pinned run is dispatched by its pinned copy only
   if (plan.phase === 'REPAIR') verifyReviewExecution(plan.repoRoot, approval, config.reviewExecution, plan.ownership.writes);
   const env = childEnv(plan.provider, plan.billing, deps.env ?? process.env);
   const auth = plan.billing === 'subscription' ? (deps.verifySubscription ?? verifySubscription)(plan.provider, env) : 'api-authorized';
@@ -585,6 +588,7 @@ async function main(argv) {
   if (argv[0] === 'inspect') {
     const plan = prepareDispatch(config);
     const approval = verifyApproval(plan.repoRoot, config.approval);
+    guardRun(plan.repoRoot, approval.ticket);
     if (plan.phase === 'REPAIR') verifyReviewExecution(plan.repoRoot, approval, config.reviewExecution, plan.ownership.writes);
     return { ...plan, approval };
   }

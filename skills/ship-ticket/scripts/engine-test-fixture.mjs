@@ -29,6 +29,8 @@ export const narrativeDigest = (text) => sha(text.slice(0, text.indexOf(BEGIN) +
  */
 export const withoutRunVersion = (state) => Object.fromEntries(Object.entries(state).filter(([k]) => k !== 'runtime')
   .map(([k, v]) => [k, k === 'usage' && Array.isArray(v) ? v.map(({ skill_commit: _c, runtime_digest: _d, ...u }) => u) : v]));
+/** The script modules a test may load from a run's pinned copy (fx.runModule / fx.moduleUrl; git-exec.test.mjs T4a). */
+const RUN_MODULES = Object.freeze(['run-engine.mjs', 'supervisor.mjs', 'carrier.mjs', 'engine-accepted.mjs']);
 export const delay = (ms) => new Promise(r => setTimeout(r, ms));
 export const codes = (s) => (s?.judgments ?? []).map(j => j.code);
 
@@ -243,6 +245,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     runModule: (file, ticket = 'T-1') => import(fx.moduleUrl(file, ticket)),
     /** The file URL of that module (for a driver script written by a test). */
     moduleUrl: (file, ticket = 'T-1') => {
+      if (!RUN_MODULES.includes(file)) throw new Error(`fx.moduleUrl: ${file} is not one of ${RUN_MODULES.join(', ')}`);
       const self = new URL(`./${file}`, import.meta.url).href;
       const found = resolvePinned(repo, ticket, self, { warn: () => {} });
       return found && !isSelf(found.dir, self) ? pathToFileURL(join(found.dir, 'scripts', file)).href : self;

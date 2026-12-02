@@ -87,6 +87,11 @@ function library(t, mode) {
       assert.ok(text.includes(STATUS) && text.includes(RESUME));
       writeFileSync(f, text.replace(STATUS, STATUS + probe('status')).replace(RESUME, RESUME + probe('resume')));
       appendFileSync(join(other, 'skills', 'ship-ticket', 'scripts', 'candidate-id.mjs'), B_SPAWNED);
+      const sup = join(other, 'skills', 'ship-ticket', 'scripts', 'supervisor.mjs');
+      const TICKED = "  if (pinnedRun) return pinnedRun;\n";
+      const st = readFileSync(sup, 'utf8');
+      assert.ok(st.includes(TICKED));
+      writeFileSync(sup, st.replace(TICKED, TICKED + probe('tick').slice(1) + '\n'));
       git(other, ['commit', '-q', '-am', 'B']);
       git(other, ['push', '-q', 'origin', 'main']);
       return git(other, ['rev-parse', 'HEAD']);
@@ -205,7 +210,7 @@ test('[V-10] an interrupted promotion is rolled back by the next update; the old
   assert.deepEqual(evidence(fx), before, 'plan, state and evidence survive the failed promotion and its rollback');
 });
 
-test('a run whose pinned copy is altered: rebuilt when the installed skill is that version, refused (nothing written) when it is not; archive stays open', (t) => {
+test('a run whose pinned copy is altered is refused (never repaired in place); a missing one is rebuilt from an identical install, refused otherwise; archive stays open', (t) => {
   const L = library(t, 'copy');
   const fx = fixture(t, { commit: true });
   const mark = join(fx.root, 'b-ran');
@@ -214,11 +219,19 @@ test('a run whose pinned copy is altered: rebuilt when the installed skill is th
   const pinned = join(runtimeRoot(fx.repo), hex);
   const victim = join(pinned, 'ship-ticket', 'scripts', 'engine-dag.mjs');
 
-  // Same version installed: the altered copy is rebuilt and the command runs.
+  // Altered: refused, naming the directory; the copy is left exactly as found (a run may be executing from it).
   appendFileSync(victim, '\n// tampered\n');
+  const tampered = readFileSync(victim, 'utf8');
+  const altered = engineCli(L.engine, fx, 'status', mark);
+  assert.equal(altered.status, 1, altered.stdout + altered.stderr);
+  assert.match(altered.stderr, /runtime_unavailable: the pinned runtime at .* is never repaired in place/);
+  assert.equal(readFileSync(victim, 'utf8'), tampered, 'not repaired in place');
+
+  // Deleted by the owner: rebuilt from the identical installed skill, and the command runs.
+  rmSync(pinned, { recursive: true, force: true });
   const rebuilt = engineCli(L.engine, fx, 'status', mark);
   assert.equal(rebuilt.status, 0, rebuilt.stdout + rebuilt.stderr);
-  assert.match(rebuilt.stderr, /rebuilt from the identical installed skill/);
+  assert.match(rebuilt.stderr, /was missing; rebuilt from the identical installed skill/);
   assert.equal(pinnedDigest(pinned), hex);
 
   // B installed and the copy gone: refused, naming the commit, nothing written; a gate refuses with exit 2.
@@ -349,20 +362,34 @@ test('the shared CLI entry rule: a run-scoped script run from the installed (B) 
   assert.deepEqual(rows.map((r) => r.skill_commit), [L.headA, L.headA], `written by A's run-log (B is ${headB})`);
 });
 
-test('the supervisor hands a wave whose runs are pinned to the copy they are pinned to (B never ticks it)', async (t) => {
+test('the supervisor runs a wave on the version its runs are pinned to: B hands an A wave to A, ticks a B wave itself, refuses a mixed wave', async (t) => {
   const L = library(t, 'copy');
   const fx = fixture(t, { commit: true });
   const mark = join(fx.root, 'b-ran');
-  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0); // an A run
   L.publishB();
   assert.equal(L.cli(['update']).status, 0);
-  const B = await import(pathToFileURL(join(L.installed, 'scripts', 'supervisor.mjs')).href);
-  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-1', endpoint: 'SHIP_READY', heavy_slots: 1,
-    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }], tickets: [{ key: 'T-1', worktree: fx.repo, run_id: 'run-1', deps: [] }] };
-  const deps = { verifyWave: () => ({ ok: true, digest: 'd' }), readManifest: () => ({ ok: true, digest: 'd', manifest }) };
-  const r = await B.main(['tick', '--wave', join(fx.root, 'wave.json'), '--state-dir', join(fx.root, 'sup')], deps);
-  assert.equal(r.out, null, 'handed to the pinned copy\'s supervisor.mjs (a child), never ticked by B');
-  assert.notEqual(r.code, undefined);
+  const fx2 = fixture(t, { commit: true });
+  assert.equal(engineCli(L.engine, fx2, 'init', join(fx2.root, 'b-ran'), { dag: fx2.dagFile }).status, 0); // a B run
+  const wave = (name, fxs) => {
+    const file = join(fx.root, `${name}.wave.json`);
+    writeFileSync(file, JSON.stringify({ schema: 'ship-ticket-wave-v1', wave_id: name, endpoint: 'SHIP_READY', heavy_slots: 1,
+      review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+      tickets: fxs.map((f) => ({ key: 'T-1', worktree: f.repo, run_id: 'run-1', deps: [] })) }));
+    return file;
+  };
+  const tick = (file) => spawnSync(process.execPath, [join(L.installed, 'scripts', 'supervisor.mjs'), 'tick', '--wave', file, '--state-dir', join(fx.root, 'sup')],
+    { env: { ...fx.env, B_MARK: mark }, encoding: 'utf8', timeout: 120000 });
+  const a = tick(wave('W-A', [fx]));
+  assert.equal(JSON.parse(a.stdout).schema, 'ship-ticket-supervisor-v1', a.stdout + a.stderr);
+  assert.equal(ranB(mark), '', 'the A wave was ticked by A\'s supervisor, never by B');
+  const b = tick(wave('W-B', [fx2]));
+  assert.equal(JSON.parse(b.stdout).schema, 'ship-ticket-supervisor-v1', b.stdout + b.stderr);
+  assert.match(ranB(mark), /B-tick/, 'positive control: B ticks its own wave, so the probe works');
+  const mixed = tick(wave('W-M', [fx, fx2]));
+  assert.equal(mixed.status, 2, mixed.stdout + mixed.stderr);
+  assert.equal(JSON.parse(mixed.stdout).code, 'wave_runtime_mixed');
+  assert.equal(existsSync(join(fx.root, 'sup', 'W-M')), false, 'refused before any journal was written');
 });
 
 test('engine usage rows carry the run\'s skill_commit and runtime digest', { skip: WIN_SKIP }, (t) => {
@@ -397,4 +424,40 @@ test('the pinned copy is closed: with the installed skill and its library delete
   assert.equal(d.status, 0, d.stdout + d.stderr);
   assert.equal(d.out?.nodes?.a?.state, 'done', d.stdout);
   assert.equal(engineCli(pinnedEngine, fx, 'status', mark).status, 0);
+});
+
+/**
+ * ASTF-131: the enumeration behind the guarantee. Every runtime module that resolves a run's engine state itself (rather than
+ * through engine-runtime.mjs readRunState / checkRuntime, or the engine's own guarded load) is listed here with WHY it cannot
+ * act on a pinned run with other code. A module that starts resolving engine state fails this test until it is guarded and
+ * listed; a listed module that stops resolving it fails too, so the list stays the truth.
+ */
+const STATE_RESOLVERS = Object.freeze({
+  'lib/run-placement.mjs': 'defines the resolver',
+  'engine-runtime.mjs': 'the pin resolver and readRunState, the guarded read itself',
+  'run-engine.mjs': 'the engine: every state load is checkRuntime-guarded (E.load); a plain archive copies bytes; --retire is guarded',
+  'engine-accepted.mjs': 'readRun picks the pinned copy first; its reads follow the guarded engine status',
+  'engine-host-claim.mjs': 'the engine CLI entry check, executed by the pinned engine',
+  'carrier.mjs': 'dispatch and REPAIR authorization are guarded (readRunState / checkRuntime)',
+  'check-pr-scope.mjs': 'tests only whether engine state exists (manual-mode evidence); it never reads it',
+  'eval.mjs': 'read-only measurement report across runs of any version; it acts on no run',
+  'supervisor.mjs': 'waveRuntime picks the version before the wave is read; stepTicket is readRunState-guarded',
+  'wave.mjs': 'readTicket: engine status through the pinned engine CLI, ship-ready evidence through the pinned ship-ready-check CLI',
+  'engine-test-fixture.mjs': 'test fixture',
+});
+/** Runtime modules allowed to call the engine's init in-process (a library init is unpinned): none. */
+const INPROCESS_INIT = Object.freeze({});
+
+test('every module that resolves engine state itself is listed with its guarantee; no runtime module inits a run in-process', () => {
+  const files = [];
+  const walk = (dir) => { for (const n of readdirSync(dir, { withFileTypes: true })) { const f = join(dir, n.name);
+    if (n.isDirectory()) { if (!['fixtures', 'vendor', 'node_modules'].includes(n.name)) walk(f); }
+    else if (/\.mjs$/.test(n.name) && !/\.test\.mjs$|\.test-helper\.mjs$/.test(n.name)) files.push(f); } };
+  walk(SCRIPTS);
+  const rel = (f) => f.slice(SCRIPTS.length + 1).split(/[\\/]/).join('/');
+  const resolving = files.filter((f) => /\b(enginePaths|durablePaths|legacyPaths|legacyStatesAnywhere)\(/.test(readFileSync(f, 'utf8'))).map(rel).sort();
+  assert.deepEqual(resolving, Object.keys(STATE_RESOLVERS).sort());
+  const initing = files.filter((f) => /import \{[^}]*\binit\b[^}]*\} from '\.\/run-engine\.mjs'|\binit\(\{ *repoRoot/.test(readFileSync(f, 'utf8'))).map(rel)
+    .filter((r) => r !== 'run-engine.mjs').sort();
+  assert.deepEqual(initing, Object.keys(INPROCESS_INIT).sort());
 });

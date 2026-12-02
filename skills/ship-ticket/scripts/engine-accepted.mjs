@@ -407,13 +407,12 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = st
   if (!SAFE_ID.test(ticket ?? '') || !SAFE_ID.test(runId ?? '') || typeof repoRoot !== 'string') throw new Error('repo, a safe ticket and run id are required');
   // ASTF-131: a pinned run's accepted view (its status, catalog and freshness checks) is computed by its pinned copy, whole.
   // A pin that cannot be resolved falls to the code below, whose status is then refused by the engine's runtime guard.
-  let unpinnable = null;
-  if (statusFn === status) {
-    let pinned = null;
-    try { pinned = resolvePinned(repoRoot, ticket, import.meta.url); } catch (e) { unpinnable = { code: e.code ?? 'runtime_unavailable', message: e.message }; }
-    if (pinned && !isSelf(pinned.dir, import.meta.url))
-      return (await import(pathToFileURL(join(pinned.dir, 'scripts', 'engine-accepted.mjs')).href)).readRun({ repoRoot, ticket, runId, lastFile });
-  }
+  // A caller's statusFn (a test seam) is handed through: the copy still computes the view.
+  let unpinnable = null, pinned = null;
+  try { pinned = resolvePinned(repoRoot, ticket, import.meta.url); } catch (e) { unpinnable = { code: e.code ?? 'runtime_unavailable', message: e.message }; }
+  if (pinned && !isSelf(pinned.dir, import.meta.url))
+    return (await import(pathToFileURL(join(pinned.dir, 'scripts', 'engine-accepted.mjs')).href)).readRun({ repoRoot, ticket, runId, lastFile,
+      ...(statusFn === status ? {} : { statusFn }) });
   // S1: the one placement resolver (legacy per-worktree or durable common-dir run directory); ambiguity is status's refusal
   let placed = null;
   try { placed = enginePaths(repoRoot, ticket, { prefer: 'legacy' }); } catch { /* status refuses state_placement_ambiguous below */ }

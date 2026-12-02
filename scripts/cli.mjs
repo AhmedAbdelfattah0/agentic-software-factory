@@ -449,65 +449,42 @@ function refreshSource({ check }) {
   const before = sourceCommit();
   // `git pull --quiet` prints nothing on success, so '' is success and only
   // null (a thrown non-zero exit) is failure.
-  // The marker attributes a later stale index.lock to THIS pull (rollBackInterruptedPull): written before, removed after.
-  const marker = pullMarker();
-  try { mkdirSync(dirname(marker), { recursive: true }); writeFileSync(marker, JSON.stringify({ pid: process.pid, head: before, upstream })); } catch { /* unattributable: never auto-recovered */ }
-  let pulled;
-  try { pulled = git(['pull', '--ff-only', '--quiet']); } finally { rmSync(marker, { force: true }); }
-  if (pulled === null) return { status: 'pull-failed', branch, upstream };
+  if (git(['pull', '--ff-only', '--quiet']) === null) return { status: 'pull-failed', branch, upstream };
   const after = sourceCommit();
   return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream, ...(interrupted ? { rolledBack: interrupted.rolledBack } : {}) };
 }
 
-const pullMarker = () => join(stateDir(), 'pull-in-progress.json');
-// Whether any process still holds `lock` open. git keeps its lockfile open while it writes under it, and a killed CLI can
-// leave its git child running: the marker's dead pid is not enough. POSIX: lsof names every holder (no lsof: assume held).
-// Windows: an open file cannot be renamed, so a rename there and back is the probe.
-function lockHeld(lock) {
-  if (isWin) {
-    const probe = `${lock}.probe-${process.pid}`;
-    try { renameSync(lock, probe); } catch { return true; }
-    try { renameSync(probe, lock); } catch { /* leave it renamed: still nobody's */ }
-    return false;
-  }
-  try { return execFileSync('lsof', ['-t', '--', lock], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== ''; }
-  catch (e) { return e?.status === 1 && e?.stdout === '' ? false : true; } // lsof exits 1 with no output when nobody holds it
-}
-const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
-
-// ASTF-131: roll back a pull of OURS that was killed mid-checkout. git writes the new files one by one under .git/index.lock
-// and moves HEAD and the index only at the end, so a kill leaves HEAD at the old commit, a stale lock, and a tree in which
-// some files already hold the upstream version: `update` used to call that "uncommitted changes" and never recover.
-// Rolled back ONLY when all of these hold, else nothing is touched and the pull is refused:
-//   - the lock is attributable: this library's pull marker names a dead process and the HEAD it started from;
-//   - nothing is staged (the index the pull never replaced still equals HEAD);
-//   - every difference is provably the pull's: each changed or new file equals its upstream blob, each missing file is
-//     absent upstream; any git read that fails refuses.
-// null: nothing interrupted. { rolledBack: n }: restored to HEAD, the pull goes ahead. { status }: not pulling.
+// ASTF-131: an update must never report success over a half-applied pull, nor remove a lock.
+//   - .git/index.lock present (a git operation running, or one that was killed): refuse, sync nothing, exit 1. The lock is
+//     never removed here: nothing can prove its holder is gone on every platform.
+//   - No lock, but the tree differs from HEAD (a killed pull whose lock was cleared): restored to HEAD, then pulled, ONLY when
+//     nothing is staged and every difference is exactly the upstream tree entry (type, mode and blob; checked with lstat,
+//     so a symlink or a mode change is never taken for the pull's). The pull then writes the same bytes again.
+// null: nothing to do. { rolledBack: n }: restored, the pull goes ahead. { status }: not pulling.
 function rollBackInterruptedPull(upstream) {
   const gitDir = git(['rev-parse', '--absolute-git-dir']);
   if (!gitDir) return null;
-  const lock = join(gitDir, 'index.lock');
-  if (!existsSync(lock)) return null;
-  let mark = null;
-  try { mark = JSON.parse(readFileSync(pullMarker(), 'utf8')); } catch { /* none: not our pull */ }
-  if (!mark || !Number.isSafeInteger(mark.pid) || processAlive(mark.pid) || mark.head !== sourceCommit() || lockHeld(lock)) return { status: 'git-busy' };
-  const list = (args) => { const out = git(['--no-optional-locks', ...args]); return out === null ? null : out.split('\0').filter(Boolean); };
+  if (existsSync(join(gitDir, 'index.lock')) || isLink(join(gitDir, 'index.lock'))) return { status: 'git-busy' };
+  const list = (args) => { const out = git(args); return out === null ? null : out.split('\0').filter(Boolean); };
   const staged = list(['diff', '--cached', '--name-only', '-z', 'HEAD']);
   const changed = list(['diff', '--name-only', '-z', 'HEAD']);
   const added = list(['ls-files', '--others', '--exclude-standard', '-z']);
-  if (staged === null || changed === null || added === null || staged.length) return { status: 'interrupted-unknown' };
+  if (staged === null || changed === null || added === null) return { status: 'interrupted-unknown' };
+  if (!changed.length && !added.length) return null;
+  if (staged.length) return null; // the user's own work: the ordinary "uncommitted changes" path
+  const fileMode = git(['config', '--bool', 'core.fileMode']) !== 'false';
   const fromUpstream = (p) => {
-    // ls-tree of a readable upstream tree: '' proves the path is absent upstream; null (any failure) proves nothing
-    const entry = git(['ls-tree', '--object-only', upstream, '--', p]);
+    const entry = git(['ls-tree', upstream, '--', p]);           // "<mode> <type> <blob>\t<path>", '' when absent upstream
     if (entry === null) return false;
-    if (!existsSync(join(REPO_ROOT, p))) return entry === '';
-    const h = git(['hash-object', '--', p]);
-    return entry !== '' && h !== null && h === entry;
+    let st = null;
+    try { st = lstatSync(join(REPO_ROOT, p)); } catch { /* absent in the work tree */ }
+    if (!st) return entry === '';
+    const m = /^(\d{6}) blob ([0-9a-f]{40,64})\t/.exec(entry);
+    if (!m || !st.isFile()) return false;                         // a directory, a symlink or a submodule is never the pull's
+    if (fileMode && m[1] !== ((st.mode & 0o111) ? '100755' : '100644')) return false;
+    return git(['hash-object', '--', p]) === m[2];
   };
-  if (![...changed, ...added].every(fromUpstream)) return { status: 'interrupted-unknown' };
-  rmSync(lock, { force: true });
-  rmSync(pullMarker(), { force: true });
+  if (![...changed, ...added].every(fromUpstream)) return null;   // not provably the pull's: the "uncommitted changes" path
   if (changed.length && git(['checkout', 'HEAD', '--', ...changed]) === null) return { status: 'interrupted-unknown' };
   for (const p of added) rmSync(join(REPO_ROOT, p), { force: true });
   return { rolledBack: changed.length + added.length };
@@ -591,8 +568,9 @@ function successorCollision(dst, src, record) {
     try { target = resolve(dirname(dst), readlinkSync(dst)); } catch { /* unreadable */ }
     return target && normalizeTarget(target) === normalizeTarget(src) ? null : 'a symlink that is not ours';
   }
-  if (!record?.hash) return 'present but not installed by us';
-  return record.hash === hashSkill(dst) ? null : 'edited after install';
+  if (!record?.hash && !record?.pending) return 'present but not installed by us';
+  const h = hashSkill(dst); // ASTF-131: a promoted-but-unrecorded copy (record.pending) is ours too
+  return record.hash === h || record.pending === h ? null : 'edited after install';
 }
 
 // Move an entry that is not ours into the state directory before anything
@@ -1045,7 +1023,7 @@ function runUpdate(args) {
         // — that is --force's job, and conflating them means adopting one
         // unrelated directory silently authorises losing edits in every skill
         // that happens to have been removed upstream.
-        const stillOurs = record?.hash && record.hash === hashSkill(dst);
+        const stillOurs = (record?.hash || record?.pending) && [record.hash, record.pending].includes(hashSkill(dst));
         const mayRemove = stillOurs || (record ? force : adopt);
         if (!mayRemove) {
           say(`   ! ${name}  removed upstream but edited locally — --force to remove anyway`);
@@ -1179,6 +1157,9 @@ function applySkill(src, dst, mode, manifest, name) {
     // 1b. ASTF-131: record what is about to land BEFORE it lands. A kill after the swap and before the manifest is written
     //     then leaves a record that still recognises the new copy as ours (record.pending), whatever the source does next.
     if (mode === 'copy') {
+      // the record must name this library before it can be trusted on a restart (sameLibrary): a first install has none yet
+      manifest.source ??= REPO_ROOT;
+      manifest.origin ??= originUrl();
       const rec = { ...(manifest.skills[name] ?? {}) };
       // A copy an earlier interrupted update promoted (rec.pending, on disk now) becomes the baseline before the next pending.
       if (rec.pending && existsSync(dst) && hashSkill(dst) === rec.pending) rec.hash = rec.pending;
@@ -1284,9 +1265,9 @@ function reportSource(r, say = console.log) {
     case 'pulled':
       say(`📦 source: pulled ${r.before?.slice(0, 7)} → ${r.after?.slice(0, 7)}${at}.`); break;
     case 'git-busy':
-      say(`📦 source: a git operation holds ${REPO_ROOT}/.git/index.lock and it is not a pull of this library that died — not pulling. When no git command is running there, remove the lock and run update again.`); break;
+      say(`📦 source: ${REPO_ROOT}/.git/index.lock exists — a git operation is running there, or one was interrupted. Not pulling, nothing synced. When no git command is running there, remove the lock and run update again.`); break;
     case 'interrupted-unknown':
-      say(`📦 source: an interrupted git operation left .git/index.lock in ${REPO_ROOT}${at}, and the tree has changes it did not make — not pulling; resolve them and remove the lock by hand.`); break;
+      say(`📦 source: the state of ${REPO_ROOT}${at} could not be read — not pulling, nothing synced.`); break;
     case 'check':
       say(r.behind
         ? `📦 source: ${r.behind} commit(s) behind ${r.upstream}${at} — a real run would fast-forward.`

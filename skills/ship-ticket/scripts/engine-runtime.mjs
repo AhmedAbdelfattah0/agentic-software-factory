@@ -18,7 +18,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { enginePaths } from './lib/run-placement.mjs';
@@ -105,8 +105,8 @@ function verified(dir, hex) {
 
 /**
  * Copies `source`'s tree, with its provenance file, into a fresh directory in `root` and publishes it as `<root>/<hex>` in one
- * rename, under the digest's lock (a concurrent repair never moves aside a copy another process has just verified). Any
- * failure is `runtime_unavailable` (a gate reports it as a refusal).
+ * rename, only into an ABSENT path: a present copy is never moved or repaired (another run's process may be executing from
+ * it). When another process published first, its copy is verified instead. Any failure is `runtime_unavailable`.
  */
 function materialize(source, root, hex, provenance) {
   const final = join(root, hex);
@@ -122,12 +122,11 @@ function materialize(source, root, hex, provenance) {
     // The copy must be what was hashed: an installed file edited between hashing and copying fails here, not later.
     if (pinnedDigest(tmp) !== hex) throw coded('runtime_source_changed', `the skill at ${source} changed while it was being pinned; nothing was recorded`);
     writeFileSync(join(tmp, PROVENANCE), JSON.stringify(provenance, null, 2) + '\n');
-    return withDigestLock(root, hex, () => {
-      if (verified(final, hex) && provenanceOf(final, hex)) return final; // another process published it first
-      if (existsSync(final) || isLink(final)) renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`));
-      renameSync(tmp, final);
-      return final;
-    });
+    if (!existsSync(final) && !isLink(final)) {
+      try { renameSync(tmp, final); } catch { /* another process published first: verified below */ }
+    }
+    if (verified(final, hex) && provenanceOf(final, hex)) return final;
+    throw coded('runtime_unavailable', damaged(final, hex));
   } catch (e) {
     if (e?.code === 'runtime_unavailable') throw e;
     throw coded('runtime_unavailable', `the pinned runtime sha256:${hex} could not be written at ${final}: ${e.message}`);
@@ -136,48 +135,12 @@ function materialize(source, root, hex, provenance) {
   }
 }
 
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** The refusal text for a present copy that fails verification: it is never repaired in place. */
+const damaged = (dir, hex) => `the pinned runtime at ${dir} does not match sha256:${hex} (altered, or its provenance is missing); it is never `
+  + 'repaired in place, because a run may be executing from it. When no run of this version is active, delete that directory and re-run the '
+  + 'command: it is rebuilt from an installed skill of that version';
+
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
-/**
- * Runs `fn` holding `<root>/.lock-<hex>` (mkdir is atomic; the holder's pid and a random token inside). A dead holder's lock
- * is taken over by RENAMING it aside (one taker wins the rename; the others see it gone and retry), never by deleting a
- * directory another taker may have just created. Release removes the lock only while it still carries this holder's token.
- * A live holder is waited for, at most 60 s.
- */
-function withDigestLock(root, hex, fn) {
-  const lock = join(root, `.lock-${hex}`);
-  const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
-  const deadline = Date.now() + 60000;
-  for (;;) {
-    try { mkdirSync(lock); writeFileSync(join(lock, 'owner'), token); break; } catch (e) {
-      if (e?.code !== 'EEXIST') throw e;
-      let owner = null, age = 0;
-      try { owner = readFileSync(join(lock, 'owner'), 'utf8'); } catch { /* a holder between mkdir and its write, or gone */ }
-      try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; }
-      const pid = Number((owner ?? '').split(':')[0]);
-      const stale = Number.isSafeInteger(pid) && pid > 0 ? !pidAlive(pid) : age > 30000;
-      if (stale) {
-        const aside = join(root, `.stale-lock-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`);
-        try {
-          renameSync(lock, aside);
-          // the rename may have taken a NEW holder's lock if the stale one was replaced meanwhile: give that one back
-          let took = null;
-          try { took = readFileSync(join(aside, 'owner'), 'utf8'); } catch { /* none */ }
-          if (took !== owner) { try { renameSync(aside, lock); } catch { /* it re-took the path: leave both */ } continue; }
-          rmSync(aside, { recursive: true, force: true });
-        } catch { /* another taker won the rename */ }
-        continue;
-      }
-      if (Date.now() > deadline) throw coded('runtime_unavailable', `the runtime store lock ${lock} is held by ${owner ?? 'an unknown process'}`);
-      sleep(50);
-    }
-  }
-  try { return fn(); } finally {
-    let still = null;
-    try { still = readFileSync(join(lock, 'owner'), 'utf8'); } catch { /* gone */ }
-    if (still === token) rmSync(lock, { recursive: true, force: true });
-  }
-}
 
 /** The provenance recorded inside the pinned copy `dir` of `hex`, or null when missing or not about this copy. */
 function provenanceOf(dir, hex) {
@@ -290,6 +253,22 @@ export function checkRuntime(S, moduleUrl) {
   if (mine !== hex) throw coded('runtime_mismatch', `the pinned copy at ${where} no longer has the digest sha256:${hex} the run records (it is sha256:${mine}); nothing was run`);
 }
 
+/**
+ * THE guarded read of a run's engine state for a run-scoped component (the allowlist in run-engine-runtime.test.mjs names
+ * every module that may resolve engine state otherwise). Three outcomes: `{ S: null, P: null }` when the run has no state
+ * (no placement yet), `{ S, P }` for a state this code may act on, or a throw: `state_placement_ambiguous`,
+ * `state_unreadable` (unparsable JSON), `runtime_mismatch` / `runtime_unavailable` (a pinned run and this is not its copy).
+ * An absent state is never confused with an unreadable one.
+ */
+export function readRunState(repoRoot, ticket, moduleUrl) {
+  const P = enginePaths(repoRoot, ticket); // throws state_placement_ambiguous, not_a_repo, bad_context
+  if (!P) return { S: null, P: null };
+  let S;
+  try { S = JSON.parse(readFileSync(P.state, 'utf8')); } catch (e) { throw coded('state_unreadable', `the engine state ${P.state} cannot be read (${e.message}); nothing was done`); }
+  checkRuntime(S, moduleUrl);
+  return { S, P };
+}
+
 /** How to get a run's pinned copy back, for an operator: a commit to check out when one is known, else archive the run. */
 const recovery = (commit) => (/^[0-9a-f]{40}/.test(commit)
   ? `Check out that commit in the installed checkout (git -C <checkout> checkout ${commit}) and re-run the command to rebuild the copy, or archive the run`
@@ -319,14 +298,15 @@ export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.std
   const pinned = () => ({ dir: join(dir, SKILL_NAME) });
   // A copy is usable with its provenance; one without (deleted, corrupt) is repaired like an altered copy, never served as is.
   if (verified(dir, hex) && provenanceOf(dir, hex)) return pinned();
-  // Missing or altered: rebuild it when the caller's skill is byte-identical to the pinned version.
+  if (existsSync(dir) || isLink(dir)) throw coded('runtime_unavailable', `${damaged(dir, hex)}; nothing was run`);
+  // Missing: rebuild it when the caller's skill is byte-identical to the pinned version.
   const self = skillDirOf(selfUrl);
   let installed = null;
   try { installed = sourceDigest(self); } catch { /* unreadable installed tree: not a rebuild source */ }
   if (installed === hex) {
     materialize(self, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: commit, source_clean: sourceClean(self),
       pinned_at: new Date().toISOString(), rebuilt: true });
-    warn(`run-engine: the pinned runtime sha256:${hex.slice(0, 12)} was missing or altered; rebuilt from the identical installed skill\n`);
+    warn(`run-engine: the pinned runtime sha256:${hex.slice(0, 12)} was missing; rebuilt from the identical installed skill\n`);
     return pinned();
   }
   throw coded('runtime_unavailable', `this run is pinned to skill_commit ${commit} (runtime sha256:${hex}), whose copy at ${dir} is missing or `
@@ -385,10 +365,10 @@ export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stde
   let found;
   try { found = resolvePinned(repo, ticket, moduleUrl); } catch (e) {
     stderr(`${script.split(/[\\/]/).pop().replace(/\.mjs$/, '')}: ${e.message}\n`);
-    return { code: 1 };
+    return { code: 2 }; // a refusal, as every refused gate and step of this skill (never 1: for some scripts 1 means a finding)
   }
   if (!found || isSelf(found.dir, moduleUrl)) return null;
   const target = join(found.dir, relative(skillDirOf(moduleUrl), script));
   const r = spawnSync(process.execPath, [...process.execArgv, target, ...argv], { stdio: 'inherit', env: process.env });
-  return { code: typeof r.status === 'number' ? r.status : 1 };
+  return { code: typeof r.status === 'number' ? r.status : 2, ...(r.signal ? { signal: r.signal } : {}) };
 }

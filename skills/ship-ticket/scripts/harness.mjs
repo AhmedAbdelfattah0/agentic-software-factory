@@ -22,8 +22,9 @@ const RESOURCE_PREFIXES = ['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'gen
  *
  * ASTF-131: the ONE CLI entry rule of every run-scoped script. Invoked with `--repo <dir> --ticket <key>` for a run pinned to
  * a Factory version (engine-runtime.mjs), from anywhere but that run's pinned copy, the script is executed by the same script
- * of the pinned copy instead: this returns false with process.exitCode set to the copy's exit code (or 1 with the refusal on
+ * of the pinned copy instead: this returns false with process.exitCode set to the copy's exit code (2 with the refusal on
  * stderr when the pin cannot be resolved). `{ pinned: false }`: run-engine.mjs, which hands over in-process itself.
+ * Not a pure predicate: call it only in a script's CLI entry block.
  */
 export function isEntrypoint(moduleUrl, { pinned = true } = {}) {
   const script = process.argv[1];
@@ -34,6 +35,7 @@ export function isEntrypoint(moduleUrl, { pinned = true } = {}) {
   if (!pinned) return true;
   const handed = redirectToPinned(moduleUrl);
   if (handed === null) return true;
+  if (handed.signal) process.kill(process.pid, handed.signal); // the copy was signalled: so is this process (cancellation stays visible)
   process.exitCode = handed.code;
   return false;
 }

@@ -58,7 +58,7 @@ async function clockFor(a) {
 }
 /** Run the sweep, if this engine has one, with `clock` (on the frozen engine nothing exists that bounds the worker). */
 async function sweep(fx, clock, extra = {}) {
-  const { reconcileDeadlines } = await engine();
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
   return reconcileDeadlines?.(fx.ctx({ deadlineClock: clock, ...extra }));
 }
 
@@ -235,7 +235,7 @@ test('Codex 1: recovery never signals a group whose leader is dead while members
 
 test('L5: an injected clock that is not a testClock() is refused (a caller cannot enable the unqualified measurement)', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
-  const { reconcileDeadlines } = await engine();
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
   await assert.rejects(reconcileDeadlines(fx.ctx({ deadlineClock: { bootId: a.deadline.boot_id, nowNs: () => BigInt(a.deadline.start_ns) + 10n ** 15n } })),
     { code: 'deadline_clock_refused' });
   assert.ok(groupAlive(a.pgid));
@@ -259,7 +259,7 @@ test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt p
   assert.equal(cli('init', { dag: fx.dagFile }).status, 0);
   const state = () => (existsSync(durableState(fx.repo)) ? durableState(fx.repo) : join(fx.repo, '.git', 'worktrees', 'feature', 'ai-skills', 'ship-ticket', 'T-1.state.json'));
   const a = await killDriverAfterLaunch(t, fx, wt, state);
-  const { reconcileDeadlines } = await engine();
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
   await reconcileDeadlines?.(fx.ctx({ deadlineClock: (await clockFor(a)).at(LIMIT_MS * 100) })); // from the MAIN checkout
   assert.ok(groupAlive(a.pgid), 'never signalled for its duration');
   let b = readJson(state()).attempts.find(x => x.attempt_id === a.attempt_id);
@@ -367,7 +367,7 @@ test('m8 archive --retire of a durable run: a crash at the state rename never le
   assert.equal(fx.cli('drive').status, 0);
   const attempts = join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'attempts');
   assert.ok(existsSync(attempts));
-  const { archive } = await engine();
+  const { archive } = await fx.engine(); // ASTF-131: the run's own copy
   const hooks = { boundary: async (name, info) => { if (name === 'retire-rename' && info?.name === 'state.json') throw new Error('crash before the state rename'); } };
   await assert.rejects(archive(fx.ctx({ retire: true, hooks })), /crash before the state rename/);
   assert.equal(existsSync(attempts), false, 'the attempts were moved into the archive before any engine file');
