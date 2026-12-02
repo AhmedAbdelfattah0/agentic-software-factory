@@ -286,6 +286,53 @@ test('owner stop on X while Y and Z continue; a Blocked ticket holds only its de
   assert.ok(J2.ship_ready.F);
 });
 
+test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and its stacked base, never for slow A; restarts are idempotent', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'C', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['C'] }]);
+  writeFileSync(join(dir, 'unstacked-B'), '');
+  // every ticket is initialized (resumable), B's `init` run EARLY, before it was stacked: the gate still holds B until its first dispatch
+  const over = { readTicket: () => ({ state: 'pending', reason: 'resumable' }) };
+  const until = async (pred, what) => { // tick until pred(journal) (A's drive never ends, so settleAll's wait-for-quiet cannot be used)
+    for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
+    assert.fail(`never reached: ${what}`);
+  };
+  await until((J) => J.ship_ready.C, 'C ship_ready');
+  const held = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s head missing from its base');
+  assert.deepEqual(held.out.stack_needed, { B: ['C'] }, 'the tick names the rebase B needs');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s committed head');
+  rmSync(join(dir, 'unstacked-B'));
+  const J = await until((x) => x.ship_ready.B, 'B ship_ready');
+  assert.equal(J.ship_ready.A, undefined, 'B finished while slow A (wave W1) is still running');
+  assert.equal(count(dir, (e) => e.ticket === 'A' && e.kind === 'drive'), 1, 'A was launched once and is still live: never re-run');
+  const before = effects(dir).length;
+  await ticks(dir, 2, over); // restarted ticks: nothing re-runs
+  assert.equal(effects(dir).length, before, 'a restarted tick re-runs nothing');
+  // a STARTED dependent is never re-gated: C's head moving (here: reported unstacked again) does not freeze B's run
+  writeFileSync(join(dir, 'unstacked-B'), '');
+  const again = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(again.out.stack_needed, undefined);
+});
+
+test('ASTF-142: a first dispatch interrupted before its release is re-released only after the stacked-base gate admits it', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'C', phase: 'published' }, { key: 'B', deps: ['C'] }]);
+  await tick(opts(dir), worldDeps(dir)); // C: ship-ready record
+  let killed = false;
+  for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-receipt:1 kill').signal === 'SIGKILL';
+  assert.ok(killed, 'a session died after writing B\'s first receipt, before the launcher started');
+  const pending = Object.values(journal(dir).ops).find((o) => o.ticket === 'B' && o.op === 'drive');
+  assert.equal(pending.state, 'intent'); assert.equal(pending.pid ?? null, null);
+  writeFileSync(join(dir, 'unstacked-B'), ''); // meanwhile B's base no longer carries C's head
+  const held = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(held.out.stack_needed, { B: ['C'] });
+  assert.equal(journal(dir).ops[pending.op_id].pid ?? null, null, 'the interrupted first dispatch is not re-released past the gate');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
+  rmSync(join(dir, 'unstacked-B'));
+  const go = await tick(opts(dir), worldDeps(dir));
+  assert.ok(go.out.tickets.B?.released, JSON.stringify(go.out.tickets.B));
+  await waitLive(dir);
+  assert.equal(count(dir, (e) => e.ticket === 'B' && e.kind === 'drive'), 1, 'released once, under the same op id');
+});
+
 test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing SECURITY_WAIVER -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'terminal' },
     { key: 'T2', phase: 'confirmation_fail', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL' }, { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL' }],

@@ -11,7 +11,7 @@
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
  *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'ship_ready'|'merged', resources[],
- *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean }] }
+ *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
  * PR-5 adds two optional keys: `merge_strategy` ('owner' | 'automatic', absent = owner) and `width_reason` (one line).
  * PR-5b (S7 Option A) adds the optional `review_routes`: an ORDERED, owner-configured list of generic review routes
@@ -24,9 +24,14 @@
  * BINDING: each ticket plan's narrative (outside the RUN-STATE block) carries exactly one line `wave: <WAVE-ID> sha256:<digest>`;
  * the ticket's START already binds the narrative (brief.mjs planDigest/startCheck), so no new authority event or START field.
  *
+ * ONE APPROVED BATCH (ASTF-142): a manifest holds the WHOLE approved batch under one digest, so every ticket is bound to the one
+ * approval. A ticket's optional `wave` is a PRESENTATION label (`waveLabels`): dependencies are validated across the whole batch
+ * (an unknown dependency and a cycle are refused wherever the tickets sit) and readiness is computed across the whole batch, so
+ * a planning wave is never an execution barrier: only a ticket's declared dependencies delay it.
+ *
  * READINESS (WA-13/14/15/17), pure and stateless: `evaluateReadiness` recomputes everything from its input on every call
- * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (dep_mode 'ship_ready': ship_ready or
- * merged; 'merged': merged only) and it is not owner_required without `owner_approved`. `prepared` (stacked) is a distinct
+ * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (dep_mode 'ship_ready': merged, or ship_ready
+ * with its committed head already in the dependent's base, `stacked` (stackedDeps; else `dep_not_stacked`); 'merged': merged only) and it is not owner_required without `owner_approved`. `prepared` (stacked) is a distinct
  * state and never satisfies a dep. `planAdmissions` orders ready nodes by priority with a STARVATION BOUND: a node passed over
  * for STARVATION_BOUND admission rounds is promoted ahead of every priority.
  *
@@ -98,7 +103,7 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
   dep_mode: { enum: DEP_MODES }, resources: { arrayOf: 'string' },
-  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA } };
+  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string' } };
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
   schema: { enum: [WAVE_SCHEMA_V1, WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
@@ -189,6 +194,7 @@ export function validateManifest(m) {
     const tk = t.key;
     if (!SAFE_ID.test(tk)) add('wave_key_invalid', 'ticket key must be a safe id', String(tk));
     if (!SAFE_ID.test(t.run_id)) add('wave_run_id_invalid', 'run_id must be a safe id', tk);
+    if (t.wave !== undefined && !SAFE_WAVE_ID.test(t.wave)) add('wave_label_invalid', 'wave (a presentation label) must be a safe id', tk);
     if (!safeRelPath(t.plan) || !t.plan.endsWith('.md')) add('wave_path_unsafe', `plan ${JSON.stringify(t.plan)} must be a safe repo-relative .md path`, tk);
     if (!safeWorktree(t.worktree)) add('wave_path_unsafe', `worktree ${JSON.stringify(t.worktree)} must be an absolute POSIX or drive path with no empty, . or .. segment`, tk);
     if (!safeBranch(t.branch)) add('wave_branch_invalid', `branch ${JSON.stringify(t.branch)} is not a safe branch name`, tk);
@@ -199,7 +205,7 @@ export function validateManifest(m) {
     if (new Set(t.deps).size !== t.deps.length) add('wave_dep_duplicate', 'a dependency is listed twice', tk);
     for (const d of t.deps) {
       if (d === tk) add('wave_cycle', `${tk} depends on itself`, tk);
-      else if (!keys.has(d)) add('wave_dep_unknown', `dependency ${JSON.stringify(d)} is not a ticket of this wave`, tk);
+      else if (!keys.has(d)) add('wave_dep_unknown', `dependency ${JSON.stringify(d)} is not a ticket of this approved batch (one manifest holds the whole batch; a wave is only a ticket's label)`, tk);
     }
     // sharing a branch or worktree is the sibling-stack shape: not supported in an autonomous wave (OD-P3)
     for (const f of ['worktree', 'branch']) {
@@ -214,7 +220,7 @@ export function validateManifest(m) {
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_class_invalid',
-  'wave_publication_invalid', 'wave_delivery_reapproval']);
+  'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {
@@ -329,8 +335,9 @@ function normaliseNodes(nodes) {
     if (!Array.isArray(n.deps) || n.deps.some((d) => typeof d !== 'string')) throw bad(`node ${n.id} deps must be an array of ids`);
     const priority = n.priority ?? 0;
     if (!Number.isSafeInteger(priority)) throw bad(`node ${n.id} priority must be an integer`);
+    if (n.stacked !== undefined && (!Array.isArray(n.stacked) || n.stacked.some((d) => typeof d !== 'string'))) throw bad(`node ${n.id} stacked must be an array of ids`);
     return { id: n.id, deps: n.deps, state: n.state, dep_mode: n.dep_mode === 'merged' ? 'merged' : 'ship_ready', owner_required: n.owner_required === true, owner_approved: n.owner_approved === true,
-      class: n.class === 'light' ? 'light' : 'heavy', priority, owns: Array.isArray(n.owns) ? n.owns : [], order };
+      class: n.class === 'light' ? 'light' : 'heavy', priority, owns: Array.isArray(n.owns) ? n.owns : [], stacked: new Set(n.stacked ?? []), order };
   });
 }
 
@@ -347,10 +354,11 @@ export function evaluateReadiness(rawNodes) {
     const blockers = [];
     for (const d of n.deps) {
       const dep = by.get(d);
-      const ok = dep && (n.dep_mode === 'merged' ? dep.state === 'merged' : dep.state === 'ship_ready' || dep.state === 'merged');
-      if (!ok) blockers.push({ id: d, state: dep ? dep.state : 'unknown' });
+      const held = dep && (dep.state === 'merged' || (n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));
+      if (!held || !n.stacked.has(d)) blockers.push({ id: d, state: dep ? dep.state : 'unknown', ...(held ? { reason: 'dep_not_stacked' } : {}) });
     }
-    if (blockers.length) decisions[n.id] = { state: 'blocked_dep', reason: blockers.some((b) => b.state === 'unknown') ? 'dep_unknown' : 'dep_not_satisfied', blockers };
+    if (blockers.length) decisions[n.id] = { state: 'blocked_dep', reason: blockers.some((b) => b.state === 'unknown') ? 'dep_unknown'
+      : blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked' : 'dep_not_satisfied', blockers };
     else if (n.owner_required && !n.owner_approved) decisions[n.id] = { state: 'waiting_owner', reason: 'owner_required', blockers: [] };
     else { decisions[n.id] = { state: 'ready', reason: 'eligible', blockers: [] }; ready.push(n.id); }
   }
@@ -405,7 +413,10 @@ export function waveVerdict(decisions) {
 }
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
-const git = (cwd, args) => spawnSync('git', ['--no-optional-locks', ...args], { cwd, encoding: 'utf8', timeout: 20000 });
+// ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
+  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 export function worktreeProblems(t) {
@@ -461,6 +472,17 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
+  // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
+  // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
+  // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
+  for (const t of manifest.tickets) for (const o of manifest.tickets) {
+    if (o === t) continue;
+    const copy = resolve(t.worktree, o.plan);
+    if (listed.has(copy)) continue;
+    const text = readText(copy);
+    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+  }
+
   const unlisted = {};
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
@@ -475,10 +497,65 @@ export function verifyWave(manifestPath) {
  * every ticket, which charged a heavy slot for a ticket's whole life, LLM think time included); heavy is a per-OPERATION class,
  * admitted when the operation starts through the host claim store (`host-admit.mjs run`), so a ticket node is `light` here.
  */
-export function waveNodes(manifest, states) {
+export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
+  const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
   return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
-    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [] }));
+    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key], { dispatched: true }) ? stacked(t, byKey, states) : t.deps }));
 }
+
+/**
+ * ASTF-142: the stacked-base check applies until a ticket's first dispatch: before `init`, and after an `init` nobody has yet acted on
+ * (`dispatched` false: the supervisor's journal has no op of it), so an `init` run early cannot skip it. A dispatched ticket is never
+ * re-gated. Without a journal (`wave status`) only a not-started ticket is gated.
+ */
+export function baseGated(state, { dispatched = false } = {}) {
+  return state?.state === 'pending' && (state.reason === 'not_started' || (state.reason === 'resumable' && !dispatched));
+}
+
+/**
+ * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND are in `t`'s base by HISTORY, so a
+ * dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's first dispatch
+ * (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its declared
+ * branch, and the evidence must be an ancestor of that branch:
+ *   merged      the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash alike).
+ *               Nothing else counts: a branch stacked on the dependency's head but not rebased onto the merged base waits.
+ *   ship_ready  the dependency's head: its PUBLISHED commit (`states[dep].head`, the journal's candidate-bound commit) when one is
+ *               recorded, else `refs/heads/<branch>` from its worktree when it exists (then clean, git-ignored files aside: work
+ *               not yet in its one SHIP commit is no head), else from the dependent's repository (a removed worktree; shared refs).
+ * The action that satisfies it is always available: rebase (or merge) the dependent onto that commit. Anything unprovable is not
+ * stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
+ * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a dependency ref reset
+ * before publication, a revert committed onto the dependent's branch, a worktree switched after the check) is a documented
+ * residual, as for the engine's base checks (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is
+ * inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
+ */
+export function stackedDeps(t, byKey, states) {
+  const out = [], mine = `refs/heads/${t.branch}`;
+  const on = git(t.worktree, ['symbolic-ref', '-q', 'HEAD']);
+  if (on.status !== 0 || on.stdout.trim() !== mine) return out;
+  const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;
+  for (const d of t.deps) {
+    const dep = byKey.get(d), st = states[d]?.state;
+    if (!dep) continue;
+    if (st === 'merged') { if (ancestor(states[d].merge)) out.push(d); continue; }
+    if (st !== 'ship_ready' || t.dep_mode === 'merged') continue;
+    let head;
+    if (typeof states[d].head === 'string') head = states[d].head;
+    else {
+      const ref = `refs/heads/${dep.branch}^{commit}`;
+      let r;
+      if (existsSync(dep.worktree)) {
+        const ws = git(dep.worktree, ['status', '--porcelain', '--untracked-files=all']); // never the repo's showUntrackedFiles=no
+        if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
+        r = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
+      } else r = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
+      head = r.status === 0 ? r.stdout.trim() : '';
+    }
+    if (ancestor(head)) out.push(d);
+  }
+  return out;
+}
+const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */
 export function waveStatus(manifestPath, opts = {}) {
@@ -490,7 +567,14 @@ export function waveStatus(manifestPath, opts = {}) {
   const nodes = waveNodes(manifest, states);
   const { decisions, ready } = evaluateReadiness(nodes);
   return { ok: true, code: null, wave_id: manifest.wave_id, digest: v.digest, release_mode: v.release_mode, release: 'manual, pending owner', states, decisions,
-    ready: admissionOrder(nodes, ready), verdict: waveVerdict(decisions) };
+    ready: admissionOrder(nodes, ready), verdict: waveVerdict(decisions), waves: waveLabels(manifest) };
+}
+
+/** ASTF-142: the batch's wave labels for PRESENTATION only ({ label: [ticket keys] }; an unlabelled ticket is under `-`). Readiness never reads them. */
+export function waveLabels(manifest) {
+  const out = Object.create(null); // a label is any safe id, `constructor` and `__proto__` included
+  for (const t of manifest.tickets) (out[t.wave ?? '-'] ??= []).push(t.key);
+  return out;
 }
 
 export function main(argv) {
