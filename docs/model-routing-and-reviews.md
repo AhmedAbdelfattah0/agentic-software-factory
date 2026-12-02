@@ -25,7 +25,10 @@ explicit owner exception recorded in the plan.
    and triggered parity or security outcomes. A material full-stack diff may be partitioned inside
    that one workflow; it is not several full reviews.
 2. One mandatory second opinion on every ticket, run by the orchestrator in a fresh session. The gate requires its record and a distinct recorded identity.
-3. Accepted findings form at most one consolidated repair batch; only the affected surface gets one
+3. Findings only one reviewer reported get one bounded challenge exchange with the other reviewer
+   before any repair (a challenge, at most one rebuttal, then the host rules on verified code). Both
+   reviews stay blind until then; the exchange adds no checker, schema or gate.
+4. Accepted findings form at most one consolidated repair batch; only the affected surface gets one
    targeted confirmation.
 
 CodeRabbit is optional extra coverage and never required.

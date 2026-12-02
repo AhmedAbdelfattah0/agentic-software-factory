@@ -87,7 +87,7 @@ and execution continues; measurement must never become a new blocker.
 | **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate) and Design Contract |
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
-| **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); at most one repair and targeted confirmation |
+| **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); one bounded challenge exchange on findings only one reviewer reported, before repair; at most one repair and targeted confirmation |
 | **SHIP** | one commit, one push, one PR, green CI and completed tracker item |
 
 Phases are ordered, but independent work inside every phase is dependency-driven
@@ -653,8 +653,9 @@ Compute the candidate ID. Dispatch one checklist-backed independent primary
 workflow. For a material full-stack diff, partition frontend, backend and shared
 contract coverage as defined in the review reference; otherwise use one reviewer.
 On every ticket, start the mandatory second opinion (Codex, else Fable)
-concurrently in a fresh session when resources allow. Keep the planning debate
-out of the bounded code review.
+concurrently in a fresh session when resources allow. Both reviews stay blind; findings
+only one reviewer reported then get one bounded challenge exchange before repair
+(review.md "Challenge exchange"), never a repeated review-repair loop.
 
 The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
@@ -666,7 +667,7 @@ units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
-Reconcile once. A clean primary PASS continues directly to SHIP. Accepted
+Reconcile once, after the challenge exchange on one-reviewer findings. A clean primary PASS with every finding settled continues directly to SHIP. Accepted
 findings receive one consolidated repair batch and one targeted confirmation by
 the primary reviewer. A material elevated-review disagreement gets the same
 targeted confirmation without inventing a repair. Confirmation PASS continues;
