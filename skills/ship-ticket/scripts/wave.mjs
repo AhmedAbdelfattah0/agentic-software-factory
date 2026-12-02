@@ -360,8 +360,8 @@ export function evaluateReadiness(rawNodes) {
     const blockers = [];
     for (const d of n.deps) {
       const dep = by.get(d);
-      const ok = dep && (n.dep_mode === 'merged' ? dep.state === 'merged' : dep.state === 'merged' || (dep.state === 'ship_ready' && n.stacked.has(d)));
-      if (!ok) blockers.push({ id: d, state: dep ? dep.state : 'unknown', ...(dep?.state === 'ship_ready' && n.dep_mode === 'ship_ready' ? { reason: 'dep_not_stacked' } : {}) });
+      const held = dep && (dep.state === 'merged' || (n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));
+      if (!held || !n.stacked.has(d)) blockers.push({ id: d, state: dep ? dep.state : 'unknown', ...(held ? { reason: 'dep_not_stacked' } : {}) });
     }
     if (blockers.length) decisions[n.id] = { state: 'blocked_dep', reason: blockers.some((b) => b.state === 'unknown') ? 'dep_unknown'
       : blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked' : 'dep_not_satisfied', blockers };
@@ -506,50 +506,65 @@ export function verifyWave(manifestPath) {
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
   return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
-    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
-}
-
-/** ASTF-142: the stacked-base check applies only before a ticket's `init` (its base is chosen there); a started ticket is never re-gated. */
-export function baseGated(state) {
-  return state?.state === 'pending' && state.reason === 'not_started';
+    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key], { dispatched: true }) ? stacked(t, byKey, states) : t.deps }));
 }
 
 /**
- * ASTF-142: the ship_ready (not yet merged) dependencies of `t` whose committed work is already in `t`'s base, so a ship_ready-mode
- * dependent starts on a correctly stacked or rebased base. The check is made only where the base is chosen: before the dependent's
- * `init` (`not_started`); a started dependent's base is already pinned and is never re-gated (base drift is its own check).
- * The dependency's head is `refs/heads/<branch>` read from its own worktree when that exists (and then it must be clean,
- * git-ignored files aside: work not yet in its one SHIP commit, a new file included, is no head to stack on), else from the
- * dependent's repository (a removed dependency worktree; worktrees share their refs). When the supervisor's journal holds the dependency's PUBLISHED commit (the
- * one publish-ops bound to the reviewed candidate), `states[dep].head` names it and that commit is used instead of the branch.
- * Before publication the local commit is not candidate-bound: whatever the dependent's branch carries beyond the base branch is
- * in its own review range (its candidate is measured from the remote base), so it is reviewed as part of the dependent. It counts when every commit of that head
- * missing from the dependent's HEAD has an equivalent patch there (`git cherry`): an ancestor (stacked), or a rebase or squash
- * merge of it (the dependency merged by the owner and the dependent rebased onto the base). Anything unprovable is not stacked:
- * readiness reports `dep_not_stacked`, the signal for whoever starts the dependent to rebase it onto that head first.
- * Read-only git; `--no-optional-locks`; the ref is a validated branch under `refs/heads/`, the sha is checked before use.
+ * ASTF-142: the stacked-base check applies until a ticket's first dispatch: before `init`, and after an `init` nobody has yet acted on
+ * (`dispatched` false: the supervisor's journal has no op of it), so an `init` run early cannot skip it. A dispatched ticket is never
+ * re-gated. Without a journal (`wave status`) only a not-started ticket is gated.
+ */
+export function baseGated(state, { dispatched = false } = {}) {
+  return state?.state === 'pending' && (state.reason === 'not_started' || (state.reason === 'resumable' && !dispatched));
+}
+
+/**
+ * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND whose committed work is already on `t`'s
+ * declared branch, so a dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's
+ * first dispatch (`baseGated`); after that its base is its own work and is never re-gated.
+ * The dependency's head: `states[dep].head` when the supervisor's journal holds its PUBLISHED commit (the one publish-ops bound to
+ * the reviewed candidate; always present for a merge the supervisor made), else `refs/heads/<branch>` read from the dependency's
+ * worktree when it exists (and then it must be clean, git-ignored files aside: work not yet in its one SHIP commit is no head), else
+ * from the dependent's repository (a removed dependency worktree; worktrees share their refs).
+ * "On the branch" is CONTENT, not history: every path the dependency changed since its merge base with the dependent's branch has
+ * exactly the dependency's bytes on that branch (an ancestor, a rebase, or a squash merge of it all pass; a reverted or edited copy
+ * does not). Anything unprovable is not stacked: readiness reports `dep_not_stacked`, the signal for whoever starts the dependent to
+ * rebase it first. Before publication the local head is not candidate-bound; everything the dependent's branch carries beyond the
+ * remote base is inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches.
  */
 export function stackedDeps(t, byKey, states) {
-  if (t.dep_mode === 'merged') return [];
-  const out = [];
+  const out = [], mine = `refs/heads/${t.branch}`;
   for (const d of t.deps) {
-    const dep = byKey.get(d);
-    if (!dep || states[d]?.state !== 'ship_ready') continue;
+    const dep = byKey.get(d), st = states[d]?.state;
+    if (!dep || !(st === 'merged' || (st === 'ship_ready' && t.dep_mode !== 'merged'))) continue;
     const ref = `refs/heads/${dep.branch}^{commit}`;
     let head;
-    const adopted = states[d].head; // the supervisor's journal: the published commit bound to the reviewed candidate (publish-ops bindContent)
+    const adopted = states[d].head;
     if (typeof adopted === 'string') head = { status: 0, stdout: adopted };
     else if (existsSync(dep.worktree)) {
-      const st = git(dep.worktree, ['status', '--porcelain']);
-      if (st.status !== 0 || st.stdout.trim() !== '') continue;
+      const ws = git(dep.worktree, ['status', '--porcelain']);
+      if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
       head = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
     } else head = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
     const sha = head.status === 0 ? head.stdout.trim() : '';
-    if (!/^[0-9a-f]{40,64}$/.test(sha)) continue;
-    const cherry = git(t.worktree, ['cherry', `refs/heads/${t.branch}`, sha]); // the dependent's declared branch, never whatever is checked out
-    if (cherry.status === 0 && cherry.stdout.split('\n').filter(Boolean).every((l) => l.startsWith('- '))) out.push(d);
+    if (/^[0-9a-f]{40,64}$/.test(sha) && carries(t.worktree, mine, sha)) out.push(d);
   }
   return out;
+}
+
+/** `branch` holds `sha`'s bytes on every path `sha` changed since their merge base. */
+function carries(cwd, branch, sha) {
+  const mb = git(cwd, ['merge-base', sha, branch]);
+  const base = mb.status === 0 ? mb.stdout.trim() : '';
+  if (!/^[0-9a-f]{40,64}$/.test(base)) return false;
+  const names = git(cwd, ['diff', '--name-only', '-z', '--no-renames', base, sha]);
+  if (names.status !== 0) return false;
+  const paths = names.stdout.split('\0').filter(Boolean);
+  for (let i = 0; i < paths.length; i += 500) {
+    const same = git(cwd, ['diff', '--quiet', '--no-renames', sha, branch, '--', ...paths.slice(i, i + 500).map((p) => `:(literal)${p}`)]);
+    if (same.status !== 0) return false;
+  }
+  return true;
 }
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */

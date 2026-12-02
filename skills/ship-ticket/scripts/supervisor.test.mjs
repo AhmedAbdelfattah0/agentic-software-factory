@@ -289,8 +289,8 @@ test('owner stop on X while Y and Z continue; a Blocked ticket holds only its de
 test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and its stacked base, never for slow A; restarts are idempotent', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'C', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['C'] }]);
   writeFileSync(join(dir, 'unstacked-B'), '');
-  // B has no engine state yet (its base is chosen at init); the started tickets are resumable
-  const over = { readTicket: (x) => ({ state: 'pending', reason: x.key === 'B' && !(journal(dir)?.ops && Object.values(journal(dir).ops).some((o) => o.ticket === 'B')) ? 'not_started' : 'resumable' }) };
+  // every ticket is initialized (resumable), B's `init` run EARLY, before it was stacked: the gate still holds B until its first dispatch
+  const over = { readTicket: () => ({ state: 'pending', reason: 'resumable' }) };
   const until = async (pred, what) => { // tick until pred(journal) (A's drive never ends, so settleAll's wait-for-quiet cannot be used)
     for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
     assert.fail(`never reached: ${what}`);

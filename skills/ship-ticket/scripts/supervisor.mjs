@@ -843,14 +843,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
       const nodes = w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
-        if (baseGated(nodeStates[t.key])) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        if (baseGated(nodeStates[t.key], { dispatched: opsOf(J, t.key).length > 0 })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: t.owns ?? [], stacked };
       });
       const { decisions, ready } = evaluateReadiness(nodes);
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
       // ASTF-142: a not-started dependent whose base lacks its ship_ready dependency's committed head: rebase it onto that head
-      const stack = Object.entries(decisions).filter(([, d]) => d.reason === 'dep_not_stacked').map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]);
+      const stack = Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
       if (stack.length) out.stack_needed = Object.fromEntries(stack);
       // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE, so readiness counts
       // it as done for its dependents) is still stepped for publication when the wave authorizes it, until the journal records

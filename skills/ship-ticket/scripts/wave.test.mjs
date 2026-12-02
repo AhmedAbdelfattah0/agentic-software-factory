@@ -246,8 +246,10 @@ const S = {
     assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'] })]).C, 'blocked_dep', 'ASTF-142: an unstacked ship_ready dep is no base');
     // dep_mode merged: ship_ready is not enough
     assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], dep_mode: 'merged', stacked: ['A'] })]).C, 'blocked_dep');
-    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged' })]).C, 'ready');
-    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'] })]).C, 'ready');
+    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged', stacked: ['A'] })]).C, 'ready');
+    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], stacked: ['A'] })]).C, 'ready');
+    // ASTF-142: a merged dependency is no base either until the dependent's branch carries it (a stale pre-merge base waits)
+    assert.equal(m.evaluateReadiness([node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged' })]).decisions.C.reason, 'dep_not_stacked');
     assert.equal(m.evaluateReadiness([node('C', { deps: ['ghost'] })]).decisions.C.reason, 'dep_unknown');
     assert.equal(m.evaluateReadiness([node('C', { deps: ['ghost'] })]).decisions.C.state, 'blocked_dep');
   },
@@ -436,13 +438,13 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
 
 // ---- mutants: each source mutation must die by an AssertionError on a named scenario ---------------------------------------
 const MUTANTS = [
-  ['launch-ignoring-deps', "const ok = dep && (n.dep_mode === 'merged' ? dep.state === 'merged' : dep.state === 'merged' || (dep.state === 'ship_ready' && n.stacked.has(d)));", 'const ok = true;', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
-  ['prepared-counts-as-ship-ready', "(dep.state === 'ship_ready' && n.stacked.has(d)));", "((dep.state === 'ship_ready' || dep.state === 'prepared') && n.stacked.has(d)));", ['ready_only_when_every_dep_is_ship_ready']],
-  ['merged-mode-accepts-ship-ready', "n.dep_mode === 'merged' ? dep.state === 'merged' :", "n.dep_mode === 'merged' ? dep.state === 'ship_ready' :", ['ready_only_when_every_dep_is_ship_ready']],
-  ['unstacked-ship-ready-accepted', "(dep.state === 'ship_ready' && n.stacked.has(d))", "dep.state === 'ship_ready'", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
-  ['stack-ancestry-ignored', ".every((l) => l.startsWith('- '))", '.every(() => true)', ['stacked_base_is_checked']],
-  ['dirty-dependency-trusted', "if (st.status !== 0 || st.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
-  ['started-ticket-regated', "return state?.state === 'pending' && state.reason === 'not_started';", "return state?.state === 'pending';", ['stacked_base_is_checked']],
+  ['launch-ignoring-deps', "if (!held || !n.stacked.has(d)) blockers.push(", 'if (false) blockers.push(', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['prepared-counts-as-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));", "(n.dep_mode === 'ship_ready' && (dep.state === 'ship_ready' || dep.state === 'prepared')));", ['ready_only_when_every_dep_is_ship_ready']],
+  ['merged-mode-accepts-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready')", "(dep.state === 'ship_ready')", ['ready_only_when_every_dep_is_ship_ready']],
+  ['unstacked-dep-accepted', "if (!held || !n.stacked.has(d))", "if (!held)", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['stack-content-ignored', "if (same.status !== 0) return false;", '', ['stacked_base_is_checked']],
+  ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
+  ['started-ticket-regated', "stacked: baseGated(states[t.key], { dispatched: true })", "stacked: (states[t.key]?.state === 'pending')", ['stacked_base_is_checked']],
   ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
   ['priority-ignored', 'return nb.priority - na.priority || na.order - nb.order;', 'return na.order - nb.order;', ['priority_orders_admission', 'admission_holds_and_resumes']],
@@ -621,14 +623,25 @@ test('ASTF-142: a dependency squash-merged by the owner, with the dependent reba
     assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.reason, 'dep_not_stacked');
     git(r.main, 'merge', '-q', '--squash', C.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash C');
     git(B.worktree, 'rebase', '-q', 'main');
-    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.state, 'blocked_dep', 'two commits squashed into one are not patch-equivalent: not provable');
-    // the Factory's SHIP is ONE commit: its squash is patch-equivalent
+    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.state, 'ready', 'a squash of several commits carries the same content');
+    // a squash that the dependent's branch then reverts does not count (content, not history)
+    git(B.worktree, 'revert', '--no-edit', 'HEAD');
+    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.reason, 'dep_not_stacked');
+    // one SHIP commit squashed: the same
     const D = r.ticket('D'), E = r.ticket('E', { deps: ['D'] });
     r.commit(D, 'd.txt');
     git(r.main, 'merge', '-q', '--squash', D.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash D');
     git(E.worktree, 'rebase', '-q', 'main');
     const m2 = manifest([D, E]);
     assert.equal(real.evaluateReadiness(real.waveNodes(m2, { D: { state: 'ship_ready' }, E: { state: 'pending', reason: 'not_started' } })).decisions.E.state, 'ready');
+    // merged mode: D merged (squash) but F not rebased: a stale pre-merge base waits; rebased, it is ready
+    const F = r.ticket('F', { deps: ['D'], dep_mode: 'merged' });
+    git(F.worktree, 'reset', '-q', '--hard', 'main~2');
+    const m3 = manifest([D, F]);
+    const st3 = { D: { state: 'merged' }, F: { state: 'pending', reason: 'not_started' } };
+    assert.equal(real.evaluateReadiness(real.waveNodes(m3, st3)).decisions.F.reason, 'dep_not_stacked');
+    git(F.worktree, 'reset', '-q', '--hard', 'main');
+    assert.equal(real.evaluateReadiness(real.waveNodes(m3, st3)).decisions.F.state, 'ready');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
 
