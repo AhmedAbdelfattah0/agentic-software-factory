@@ -1024,6 +1024,21 @@ test('D11: a migration-order hold (journal-local cause) parks no_progress when n
   assert.equal(runs, before + 1, 'a merge recorded in the journal ends the park');
 });
 
+test('ASTF-154 review: a migration hold on an UNREADABLE earlier ticket is re-derived each tick: when that state reads as no migration, the park clears', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T0', published: false }, { key: 'T1' }]);
+  let runs = 0, hidden = true;
+  const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
+  const base = deps(dir);
+  const over = { ...fakeDeps((input) => { if (input.ticket.key === 'T1') runs += 1; return MIG; }), readState: (tk) => (tk.key === 'T0' && hidden ? null : base.readState(tk)) };
+  for (let i = 0; i < 8; i++) await tick(opts(dir), deps(dir, over));
+  assert.ok(runs >= 1 && runs <= 3, `parked after the repeat (${runs} runs)`);
+  assert.equal((await tick(opts(dir), deps(dir, over))).out.tickets.T1.parked, 'no_progress');
+  hidden = false; // T0's state is readable again and carries no migration label
+  const before = runs;
+  await tick(opts(dir), deps(dir, over));
+  assert.equal(runs, before + 1, 'the re-derived earlier-migration set changed the wait key: the park ends');
+});
+
 test('supervisor: a mid-run change of the delivery choice is refused as a plan change', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1', published: false }]);
   await runWith(dir, 1);

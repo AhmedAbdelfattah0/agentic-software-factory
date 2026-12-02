@@ -902,7 +902,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (isWaiting(cur)) {
     // the existing no-progress rule, for a journal-local cause only: the same cause on the last two runs with the engine seq and
     // the merged set unchanged -> PARKED no_progress (no child, no write) until either moves. Provider causes are never parked.
-    const k = waitKey(cur.wait?.cause, S, J);
+    const k = waitKey(cur.wait?.cause, S, J, ctx, t);
     if (k !== null && cur.wait?.keys?.[0] === k && cur.wait?.keys?.[1] === k) return { parked: 'no_progress', cause: cur.wait.cause, ...telemetry };
     // the SAME op again: its input is rewritten with the current pointers (state digest, merged set) before the re-run
     writeFileSync(cur.files.input, JSON.stringify(childInput(ctx, J, t, S, pub, 'automatic')), { mode: 0o600 });
@@ -921,11 +921,16 @@ const LOCAL_CAUSES = new Set(['migration_order_pending']);
  * before the marker (an unparsable provider page, an outage-shaped reply) stays a wait: a provider condition is never counted.
  */
 const LAUNCH_FAILURES = new Set(['merge_input_invalid']);
-/** The no-progress key of a wait: null unless every cause is journal-local; else cause | engine seq | merged set. */
-function waitKey(cause, S, J) {
+/**
+ * The no-progress key of a wait: null unless every cause is journal-local; else cause | engine seq | merged set | the earlier
+ * migrations as re-derived NOW (ASTF-154 review: an earlier ticket whose state was unreadable, so a potential migration, and
+ * that becomes readable as no migration changes the key, so the park clears instead of holding the later ticket forever).
+ */
+function waitKey(cause, S, J, ctx, t) {
   if (typeof cause !== 'string' || !cause || !cause.split(',').every((c) => LOCAL_CAUSES.has(c))) return null;
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k).sort();
-  return `${cause}|${seqOf(S)}|${merged.join(',')}`;
+  const earlier = ctx?.manifest && t ? earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k))) : [];
+  return `${cause}|${seqOf(S)}|${merged.join(',')}|${earlier.join(',')}`;
 }
 
 /** The child's input: pointers and the journal-derived facts; every condition is re-read by the child itself. */
@@ -994,7 +999,7 @@ async function settleMergeOp(J, ctx, o) {
       const cause = held.failures.map((f) => f?.code).filter((c) => typeof c === 'string').join(',');
       const reason = held.failures.slice(0, 3).map((f) => `${f?.code}: ${typeof f?.detail === 'string' ? f.detail : JSON.stringify(f?.detail ?? null)}`).join('; ').slice(0, 500);
       let key = null;
-      try { key = t ? waitKey(cause, deps.readState(t), J) : null; } catch { /* unreadable: never parks */ }
+      try { key = t ? waitKey(cause, deps.readState(t), J, ctx, t) : null; } catch { /* unreadable: never parks */ }
       return J.rearm(o.op_id, { failures: 0, wait: { kind: 'held', cause, reason, count: (prev?.count ?? 0) + 1, since: prev?.since ?? now, last_at: now,
         keys: [prev?.keys?.[1] ?? null, key] } }, 'after-wait-record');
     }
