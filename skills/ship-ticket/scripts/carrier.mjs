@@ -40,7 +40,7 @@ import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { runPolicy, skillCommit } from './engine-policy.mjs';
 import { commitOf, checkRuntime, readRunState } from './engine-runtime.mjs';
 /** ASTF-131: refuses (fail) a dispatch for a pinned run unless this carrier is that run's pinned copy; a run with no state passes. */
-const guardRun = (repoRoot, ticket) => { try { readRunState(repoRoot, ticket, import.meta.url); } catch (e) { fail(`${e.message}; nothing was dispatched`); } };
+const guardRun = (repoRoot, ticket) => { try { readRunState(repoRoot, ticket, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') fail(`${e.message}; nothing was dispatched`); } };
 /** ASTF-131 (BRD 23.6): the Factory version of this carrier, on every usage row it writes. Computed once per process. */
 let carrierCommit;
 const writerCommit = () => (carrierCommit ??= commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit));

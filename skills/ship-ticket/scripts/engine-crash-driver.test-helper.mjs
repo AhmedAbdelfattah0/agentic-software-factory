@@ -9,9 +9,15 @@
  *   at: { name, nth }, marker }
  */
 import { writeFileSync } from 'node:fs';
-import { drive, gate } from './run-engine.mjs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { resolvePinned, isSelf } from './engine-runtime.mjs';
 
 const job = JSON.parse(process.argv[2]);
+// ASTF-131: the engine that runs this run: its pinned copy when a CLI init pinned it, else this checkout's
+const self = new URL('./run-engine.mjs', import.meta.url).href;
+const found = resolvePinned(job.ctx.repoRoot, job.ctx.ticket, self, { warn: () => {} });
+const { drive, gate } = await import(found && !isSelf(found.dir, self) ? pathToFileURL(join(found.dir, 'scripts', 'run-engine.mjs')).href : self);
 let hits = 0;
 const hooks = {
   boundary: async (name) => {

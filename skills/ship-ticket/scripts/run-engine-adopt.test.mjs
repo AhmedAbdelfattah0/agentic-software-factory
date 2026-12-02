@@ -209,7 +209,7 @@ const { writeFileSync } = await import('node:fs');
 const { adopt } = await import(job.engine);
 const hooks = { boundary: async (name) => { if (name !== job.at) return; writeFileSync(job.marker, name); process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); } };
 await adopt({ repoRoot: job.repo, ticket: 'T-1', runId: 'run-2', from: job.from, env: process.env, handleSignals: false, hooks });`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: ENGINE, repo: fx.repo, from: dir, at, marker })], { env: fx.env, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: fx.moduleUrl('run-engine.mjs'), repo: fx.repo, from: dir, at, marker })], { env: fx.env, encoding: 'utf8' });
   assert.equal(r.signal, 'SIGKILL', r.stderr);
   assert.ok(existsSync(marker), `the crash point ${at} was reached`);
 }
@@ -487,7 +487,7 @@ const { gate } = await import(job.engine);
 let n = 0;
 const hooks = { boundary: async (name) => { if (name !== job.name || ++n !== job.nth) return; writeFileSync(job.marker, name); process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); } };
 await gate({ repoRoot: job.repo, ticket: 'T-1', runId: 'run-1', env: process.env, handleSignals: false, hooks, gate: 'red', input: { node: 'r', command: 'unit' } });`;
-    const k = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: ENGINE, repo: fx.repo, name, nth, marker: join(fx.root, 'killed') })], { env: fx.env, encoding: 'utf8' });
+    const k = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: fx.moduleUrl('run-engine.mjs'), repo: fx.repo, name, nth, marker: join(fx.root, 'killed') })], { env: fx.env, encoding: 'utf8' });
     assert.equal(k.signal, 'SIGKILL', `${name}[${nth}]: ${k.stderr}`);
     // recovery as an orchestrator does it: retire; when an attempt is still unsettled, resume first
     let r = fx.cli('archive', { retire: 'true' });

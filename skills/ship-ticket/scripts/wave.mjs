@@ -43,6 +43,7 @@ import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheck } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { resolvePinned, isSelf, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v1';
 export const ENDPOINT = 'SHIP_READY';
@@ -436,6 +437,19 @@ function enginePath(worktree, key, ext) {
 /** Read one ticket's state through the engine CLI `status` (no lock) and the plan's RUN-STATE; never writes. */
 export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs') } = {}) {
   const plan = join(t.worktree, t.plan);
+  // ASTF-131: a pinned run is read (status, SHIP_READY evidence, derived state) by its pinned copy's readTicket, via its CLI
+  if (existsSync(t.worktree)) {
+    let found = null;
+    // read-only: a missing copy is reported, never rebuilt here
+    try { found = resolvePinned(t.worktree, t.key, import.meta.url, { warn: () => {}, rebuild: false }); } catch (e) {
+      if (e.code !== 'not_a_repo') return { ...deriveTicketState({ statusError: e.code ?? 'runtime_unavailable' }), plan_text: readText(plan) };
+    }
+    if (found && !isSelf(found.dir, import.meta.url)) {
+      const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), 'ticket', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--plan', t.plan],
+        { encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
+      try { return JSON.parse(r.stdout); } catch { return { ...deriveTicketState({ statusError: 'pinned_read_failed' }), plan_text: readText(plan) }; }
+    }
+  }
   const statePath = existsSync(t.worktree) ? enginePath(t.worktree, t.key, 'state.json') : null;
   if (statePath?.ambiguous) return { ...deriveTicketState({ statusError: 'state_placement_ambiguous' }), plan_text: readText(plan) };
   if (!statePath || !existsSync(statePath)) return { ...deriveTicketState({ statusError: 'no_state', workspace: worktreeProblems(t) }), plan_text: readText(plan) };
@@ -503,7 +517,19 @@ export function main(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) { if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined) throw Object.assign(new Error('usage'), { usage: true }); flags[rest[i].slice(2)] = rest[i + 1]; }
+  if (cmd === 'ticket') { // ASTF-131: one ticket's readTicket, run by the copy the shared CLI entry rule (isEntrypoint) chose
+    if (['repo', 'ticket', 'run-id', 'plan'].some((k) => typeof flags[k] !== 'string') || Object.keys(flags).length !== 4) throw Object.assign(new Error('Usage: wave.mjs ticket --repo <worktree> --ticket <key> --run-id <id> --plan <path>'), { usage: true });
+    process.stdout.write(JSON.stringify(readTicket({ worktree: resolve(flags.repo), key: flags.ticket, run_id: flags['run-id'], plan: flags.plan })) + '\n');
+    return 0;
+  }
   if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave')) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest>'), { usage: true });
+  // ASTF-131: a wave whose runs are pinned is verified and reported by their version (the same choice as the supervisor's)
+  let pinned;
+  try { pinned = waveRuntimeChoice(resolve(flags.wave), import.meta.url, { rebuild: false }); } catch (e) { process.stderr.write(`wave: ${e.message}\n`); return 2; }
+  if (pinned) {
+    const r = spawnSync(process.execPath, [join(pinned.dir, 'scripts', 'wave.mjs'), cmd, '--wave', resolve(flags.wave)], { stdio: 'inherit', env: process.env, timeout: 10 * 60 * 1000 });
+    return typeof r.status === 'number' ? r.status : 2;
+  }
   const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave));
   process.stdout.write(JSON.stringify(out, null, 2) + '\n');
   return out.ok ? 0 : 2;

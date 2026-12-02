@@ -269,6 +269,35 @@ export function readRunState(repoRoot, ticket, moduleUrl) {
   return { S, P };
 }
 
+/**
+ * The Factory version a wave command (supervisor tick/sweep, wave verify/status) runs on, chosen from the manifest's raw ticket
+ * locators only, BEFORE the caller's own code reads, validates or acts on the wave. null: run here (no pinned run, the
+ * caller is their copy, or the manifest is not readable raw: the caller's own validation then reports it). `{ dir }`: the
+ * pinned copy to hand the command to. Throws `wave_runtime_mixed` (runs pinned to several versions: a wave runs on one),
+ * `state_unreadable` / `state_placement_ambiguous`, or `runtime_unavailable`.
+ */
+export function waveRuntimeChoice(manifestPath, selfUrl, { rebuild = true } = {}) {
+  let tickets;
+  try { tickets = JSON.parse(readFileSync(manifestPath, 'utf8'))?.tickets; } catch { return null; }
+  if (!Array.isArray(tickets)) return null;
+  const pinned = new Map();
+  for (const t of tickets) {
+    if (typeof t?.worktree !== 'string' || typeof t?.key !== 'string' || !existsSync(t.worktree)) continue;
+    let P;
+    try { P = enginePaths(t.worktree, t.key); } catch (e) { if (e.code === 'not_a_repo') continue; throw Object.assign(new Error(`${t.key}: ${e.message}`), { code: e.code }); }
+    if (!P) continue;
+    let S;
+    try { S = JSON.parse(readFileSync(P.state, 'utf8')); } catch (e) { throw coded('state_unreadable', `${t.key}: the engine state ${P.state} cannot be read (${e.message})`); }
+    if (S && Object.hasOwn(S, 'runtime')) pinned.set(JSON.stringify(S.runtime), t);
+  }
+  if (pinned.size === 0) return null;
+  if (pinned.size > 1) throw coded('wave_runtime_mixed', `the runs of this wave are pinned to ${pinned.size} Factory versions; a wave runs on one. `
+    + 'Finish or archive the runs of the other version(s), or move them to another wave');
+  const [t] = pinned.values();
+  const found = resolvePinned(t.worktree, t.key, selfUrl, { warn: () => {}, rebuild });
+  return !found || isSelf(found.dir, selfUrl) ? null : found;
+}
+
 /** How to get a run's pinned copy back, for an operator: a commit to check out when one is known, else archive the run. */
 const recovery = (commit) => (/^[0-9a-f]{40}/.test(commit)
   ? `Check out that commit in the installed checkout (git -C <checkout> checkout ${commit}) and re-run the command to rebuild the copy, or archive the run`
@@ -280,7 +309,7 @@ const recovery = (commit) => (/^[0-9a-f]{40}/.test(commit)
  * it, as before). Once the state is seen to carry `runtime`, every failure throws `runtime_unavailable`: a pinned run never
  * falls through to other code. A missing or altered copy is rebuilt from `selfUrl`'s skill when it has exactly that digest.
  */
-export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.stderr.write(m) } = {}) {
+export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.stderr.write(m), rebuild = true } = {}) {
   let S, repoRoot;
   try {
     repoRoot = resolve(repo);
@@ -303,7 +332,7 @@ export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.std
   const self = skillDirOf(selfUrl);
   let installed = null;
   try { installed = sourceDigest(self); } catch { /* unreadable installed tree: not a rebuild source */ }
-  if (installed === hex) {
+  if (installed === hex && rebuild) {
     materialize(self, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: commit, source_clean: sourceClean(self),
       pinned_at: new Date().toISOString(), rebuilt: true });
     warn(`run-engine: the pinned runtime sha256:${hex.slice(0, 12)} was missing; rebuilt from the identical installed skill\n`);
@@ -358,13 +387,19 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
  * `{ code: 1 }` with the refusal on stderr: a pinned run never runs on other code.
  */
 export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m) } = {}) {
-  const flag = (name) => { const i = argv.indexOf(name); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
+  const script = fileURLToPath(moduleUrl);
+  const name = script.split(/[\\/]/).pop().replace(/\.mjs$/, '');
+  // a run named twice could be routed by one occurrence and executed by another: refused outright
+  if (argv.filter((a) => a === '--repo').length > 1 || argv.filter((a) => a === '--ticket').length > 1) {
+    stderr(`${name}: --repo and --ticket may be given once each; nothing was run\n`);
+    return { code: 2 };
+  }
+  const flag = (f) => { const i = argv.indexOf(f); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
   const repo = flag('--repo'), ticket = flag('--ticket');
   if (repo === null || ticket === null) return null;
-  const script = fileURLToPath(moduleUrl);
   let found;
   try { found = resolvePinned(repo, ticket, moduleUrl); } catch (e) {
-    stderr(`${script.split(/[\\/]/).pop().replace(/\.mjs$/, '')}: ${e.message}\n`);
+    stderr(`${name}: ${e.message}\n`);
     return { code: 2 }; // a refusal, as every refused gate and step of this skill (never 1: for some scripts 1 means a finding)
   }
   if (!found || isSelf(found.dir, moduleUrl)) return null;

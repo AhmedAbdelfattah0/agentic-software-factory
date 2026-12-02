@@ -80,7 +80,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { readRunState, resolvePinned, isSelf } from './engine-runtime.mjs'; // ASTF-131
+import { readRunState, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
 import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
@@ -975,35 +975,15 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  * are pinned to SEVERAL versions or whose state cannot be read: nothing is settled, admitted or written then.
  */
 function waveRuntime(cmd, manifestPath, stateDir) {
-  let tickets;
-  try { tickets = JSON.parse(readFileSync(manifestPath, 'utf8'))?.tickets; } catch { return null; }
-  if (!Array.isArray(tickets)) return null;
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
-  const pinned = new Map();
-  for (const t of tickets) {
-    if (typeof t?.worktree !== 'string' || typeof t?.key !== 'string' || !existsSync(t.worktree)) continue;
-    let S;
-    try { ({ S } = readRunStateUnchecked(t.worktree, t.key)); } catch (e) { return refused(e.code ?? 'state_unreadable', `${t.key}: ${e.message}`); }
-    if (S && Object.hasOwn(S, 'runtime')) pinned.set(JSON.stringify(S.runtime), t);
-  }
-  if (pinned.size === 0) return null;
-  if (pinned.size > 1) return refused('wave_runtime_mixed', `the runs of this wave are pinned to ${pinned.size} Factory versions; a wave runs on one. `
-    + 'Finish or archive the runs of the other version(s), or split them into another wave');
-  const [t] = pinned.values();
   let found;
-  try { found = resolvePinned(t.worktree, t.key, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
-  if (!found || isSelf(found.dir, import.meta.url)) return null;
+  try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
+  if (!found) return null;
   const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
   return out ? { code: typeof r.status === 'number' ? r.status : 2, out } : refused('handover_failed', `the pinned supervisor at ${found.dir} gave no result (exit ${r.status ?? r.signal})`);
-}
-/** The run's state for the version choice only (no guard: the choice is what routes it to the code the guard accepts). */
-function readRunStateUnchecked(worktree, key) {
-  const P = enginePaths(worktree, key);
-  if (!P) return { S: null };
-  try { return { S: JSON.parse(readFileSync(P.state, 'utf8')) }; } catch (e) { throw Object.assign(new Error(`the engine state ${P.state} cannot be read (${e.message})`), { code: 'state_unreadable' }); }
 }
 
 export async function main(argv, deps = {}) {

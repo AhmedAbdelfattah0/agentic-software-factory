@@ -531,37 +531,50 @@ started on.
   stderr and exit code. `cli(argv)` is the frozen handoff interface between engine versions. An
   explicit `update` therefore never changes what an active run executes, and a new run starts on
   the updated version.
-- **Guard.** Every state load of a run-scoped component (the engine's locked load, the carrier's
-  REPAIR authorization, the supervisor's per-ticket step, `archive --retire`) refuses a run that
-  records `runtime` unless the running code was loaded from that digest's store copy
-  (`.../ai-skills/ship-ticket/runtime/<hex>/ship-ticket`) and had that digest when it loaded
-  (`runtime_mismatch`). The installed skill never executes a pinned run, even at identical bytes:
-  a long-lived process can hold modules of two versions, one imported before an update and one
-  after it, and only code loaded from a content-addressed directory cannot mix them.
-- **One entry rule for every script.** `harness.mjs` `isEntrypoint`, which every script's CLI entry
-  already calls, runs a script invoked with `--repo <dir> --ticket <key>` for a pinned run from
-  that run's copy instead. The same script of the copy runs as a child, with the same argv,
-  environment and stdio, and its exit code is returned. An unresolvable pin exits 1 with the
-  refusal. This covers `run-log.mjs`, `merge-ops.mjs`, `publish-ops.mjs`, `check-pr-scope.mjs`,
-  `gate.mjs`, `fast-checks.mjs` and every other run-scoped CLI. `run-engine.mjs` hands over in
-  process instead (above).
-- **Supervisor.** `supervisor.mjs tick|sweep` hands the whole tick to the copy that the wave's runs
-  are pinned to, when they all record the same runtime (the launchd jobs keep pointing at the
-  installed script). A ticket of another version is parked, with the guard's reason, and never
-  driven, published or merged.
+- **Guard.** A run that records `runtime` is acted on only by code loaded from that digest's store
+  copy (`.../ai-skills/ship-ticket/runtime/<hex>/ship-ticket`) whose bytes had that digest when it
+  loaded (`checkRuntime`; `runtime_mismatch` otherwise). The installed skill never executes a pinned
+  run, even at identical bytes: a long-lived process can hold modules of two versions, one imported
+  before an update and one after it, and only code loaded from a content-addressed directory cannot
+  mix them. The run's identity reaches the guard on every path that acts on a run:
+  - the engine's locked state load and `archive --retire`;
+  - `carrier.mjs` dispatch, every phase, and its REPAIR authorization (`readRunState`);
+  - `merge-ops.mjs`, at the engine state it reads from its input (held, nothing acted on);
+  - `publish-ops.mjs`, at the publication spec, which names its ticket and worktree (`not_applied`);
+  - the supervisor's per-ticket step (parked).
+  `readRunState` is the one guarded read, with three outcomes: no state, a state this code may act
+  on, or a refusal (`state_placement_ambiguous`, `state_unreadable`, `runtime_*`).
+  `run-engine-runtime.test.mjs` lists every module that resolves engine state itself, with the
+  reason it cannot act on a pinned run with other code. A new resolver fails that test until it is
+  guarded and listed.
+- **One CLI entry rule.** `harness.mjs` `isEntrypoint`, which every script's CLI entry already
+  calls, runs a script invoked with `--repo <dir> --ticket <key>` for a pinned run from that run's
+  copy instead. The same script of the copy runs as a child, with the same argv, environment and
+  stdio. Its exit code is returned, and a signal that ended it ends the caller too. An unresolvable
+  pin exits 2 with the refusal on stderr. `run-engine.mjs` hands over in process instead. This is
+  the convenience path; the guard above is the enforcement.
+- **Waves.** `supervisor.mjs tick|sweep` and `wave.mjs verify|status` choose the wave's version
+  from the manifest's raw ticket locators, before their own code reads or validates the wave or
+  touches the journal (`waveRuntimeChoice`). They then run the same command from the copy its runs
+  are pinned to. A wave whose runs are pinned to several versions is refused before anything is
+  settled or written (`wave_runtime_mixed`): a wave runs on one version. `wave.mjs` `readTicket`
+  reads a pinned run through its copy's `wave.mjs ticket`.
 - **Library callers.** `engine-accepted.mjs` `readRun`, which the supervisor uses, hands a pinned
-  run's accepted view to the copy's own `readRun`, so its status, catalog and freshness checks are
-  the copy's. When the copy cannot be resolved, the view is a stop (`runtime_unavailable`), never
-  this code's view.
+  run's accepted view to the copy's own `readRun`, along with any injected `statusFn`. When the
+  copy cannot be resolved, the view is a stop (`runtime_unavailable`), never this code's view. No
+  runtime module inits a run in-process: an in-process library `init` is unpinned, and only CLI
+  `init` pins.
 - **`runtime` command.** `run-engine.mjs runtime --repo --ticket --run-id` prints `pinned`,
   `runtime`, `skill_commit`, `skill_dir` and `scripts_dir` of the code that executes the run.
   References are read from `skill_dir` (SKILL.md).
-- **Missing or altered copy.** It is rebuilt when the installed skill has exactly that digest.
-  Otherwise every command except `archive` is refused with `runtime_unavailable` and nothing is
-  written. A `gate` reports it as a gate refusal, exit 2; other commands exit 1. The message names
-  the commit to check out, or says to archive the run when the install was a copy with no commit.
-  A plain `archive` runs from the copy when it is usable, and on the installed engine otherwise, so
-  a run whose copy is lost, or whose `runtime` is malformed, can still be copied out.
+- **Missing or altered copy.** A missing copy is rebuilt when the installed skill has exactly that
+  digest. A present copy that fails verification, or lacks its provenance, is never repaired or
+  moved: a run may be executing from it. The command is refused with `runtime_unavailable`, naming
+  the directory to delete once no run of that version is active (it is then rebuilt). Nothing is
+  written. A `gate` reports it as a gate refusal, exit 2; other engine commands exit 1. The message
+  names the commit to check out, or says to archive the run when the install was a copy with no
+  commit. A plain `archive` runs from the copy when it is usable and on the installed engine
+  otherwise, so a run whose copy is lost, or whose `runtime` is malformed, can still be copied out.
   `archive --retire true` rewrites the run, so it always needs the run's own version.
 - **Fall-through.** Until a state is seen to carry `runtime` (no repository, no state, an
   ambiguous placement, unparsable JSON), the installed engine runs and reports the problem as
@@ -570,21 +583,22 @@ started on.
 - **Trust.** The bytes are verified when a command starts. Later loads (lazy imports, spawned
   scripts) re-read the files and are not re-verified. The store sits in the same user-writable git
   dir as `state.json` and has the same trust level: a same-user process can rewrite either.
-- **Housekeeping.** Staging directories of killed materializers are swept on the next pin, and a
-  dead holder's digest lock is broken. A
-  damaged copy is moved aside as `.corrupt-*`. Old versions are not removed: about 3.4 MB per
-  version per repository.
+- **Housekeeping.** Staging directories of killed materializers are swept on the next pin. A copy
+  is published only into an absent path (a temporary directory, then one rename); when two
+  processes race, the loser verifies the winner's copy. Old versions are not removed: about 3.4 MB
+  per version per repository.
 - **Install side (`scripts/cli.mjs`).**
-  - A copy promotion records the hash it is about to land (`pending`) in the manifest before the
-    swap. An update killed after the swap and before the final manifest write is then still
-    recognised as this library's install, even if the source moved on before the next update.
-  - A link install's `git pull` killed mid-checkout leaves a stale `.git/index.lock` and some
-    files at the upstream version. The next explicit `update` rolls that back and pulls only when
-    all of these hold: the library's own pull marker (in its state dir) names a dead process and
-    the HEAD the pull started from; no process still holds the lock (`lsof` on POSIX, a rename
-    probe on Windows); nothing is staged; and every difference equals its blob in a readable
-    upstream tree. Otherwise it touches nothing, syncs nothing and exits 1. The manifest is written
-    atomically, and a copy promotion does not start unless its `pending` record was written.
+  - A copy promotion records the hash it is about to land (`pending`) in the manifest, written
+    atomically, before the swap, and does not start if that write fails. An update killed after
+    the swap is then still recognised as this library's install, even if the source moved on
+    before the next update. A copy whose bytes match `pending` becomes the baseline before the next
+    `pending` is written.
+  - A link install's `git pull` killed mid-checkout leaves `.git/index.lock` and some files at the
+    upstream version. While a lock exists, `update` refuses: exit 1, nothing synced. It never
+    removes a lock, because nothing proves on every platform that its holder is gone. Once the
+    lock is gone, a tree whose every difference is exactly the upstream tree entry (type, mode and
+    blob, checked with `lstat`) and nothing staged is restored to HEAD and pulled. Any other
+    difference is the user's and takes the ordinary uncommitted-changes path.
 - **Rollback boundary.** An engine without this change ignores `runtime` and runs a pinned run on
   the installed code, as every engine did before. The pinned copies are inert files. Deleting
   `runtime/` only forces a rebuild, or a `runtime_unavailable` refusal, for runs that need them.

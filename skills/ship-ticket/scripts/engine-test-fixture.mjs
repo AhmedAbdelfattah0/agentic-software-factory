@@ -30,7 +30,7 @@ export const narrativeDigest = (text) => sha(text.slice(0, text.indexOf(BEGIN) +
 export const withoutRunVersion = (state) => Object.fromEntries(Object.entries(state).filter(([k]) => k !== 'runtime')
   .map(([k, v]) => [k, k === 'usage' && Array.isArray(v) ? v.map(({ skill_commit: _c, runtime_digest: _d, ...u }) => u) : v]));
 /** The script modules a test may load from a run's pinned copy (fx.runModule / fx.moduleUrl; git-exec.test.mjs T4a). */
-const RUN_MODULES = Object.freeze(['run-engine.mjs', 'supervisor.mjs', 'carrier.mjs', 'engine-accepted.mjs']);
+const RUN_MODULES = Object.freeze(['run-engine.mjs', 'supervisor.mjs', 'carrier.mjs', 'engine-accepted.mjs', 'lib/deadline.mjs']);
 export const delay = (ms) => new Promise(r => setTimeout(r, ms));
 export const codes = (s) => (s?.judgments ?? []).map(j => j.code);
 

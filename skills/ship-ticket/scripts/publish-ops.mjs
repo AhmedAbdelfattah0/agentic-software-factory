@@ -58,6 +58,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
+import { readRunState } from './engine-runtime.mjs'; // ASTF-131
 import { authGit } from './engine-base.mjs';
 import { remoteIdentity, remoteUrl } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
@@ -312,7 +313,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const telemetry = (o) => ({ ...(o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {}),
     ...(o?.failures ? { launch_failures: { count: o.failures, last: o.last_failure ?? null } } : {}) });
   // the content binding every child re-checks: the engine's candidate inputs (pinned merge base, S.pinned_exclusions only)
-  const bind = { worktree: t.worktree, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
+  const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
@@ -346,7 +347,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   if (!prior || isWaiting(prior)) {
     let title = t.key;
     try { title = publishTitle(readFileSync(join(t.worktree, t.plan), 'utf8'), t.key); } catch { /* the key alone */ }
-    return step('pr', g, prior, { op: 'pr', worktree: t.worktree, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
+    return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
       branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target));
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
@@ -588,6 +589,12 @@ function commitChild(mode, s) {
 
 export function child(mode, spec) {
   if (!['run', 'probe'].includes(mode) || !isObj(spec) || !['commit', 'push', 'pr'].includes(spec.op)) return { outcome: 'not_applied', code: 'bad_spec' };
+  // ASTF-131: a pinned run is published only by its pinned copy (the supervisor of that copy wrote the spec); nothing ran
+  if (typeof spec.ticket === 'string' && typeof spec.worktree === 'string') {
+    try { readRunState(spec.worktree, spec.ticket, import.meta.url); } catch (e) {
+      if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
+    }
+  }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);

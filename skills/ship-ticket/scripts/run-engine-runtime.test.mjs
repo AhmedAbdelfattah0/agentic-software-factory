@@ -18,6 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -390,6 +391,41 @@ test('the supervisor runs a wave on the version its runs are pinned to: B hands 
   assert.equal(mixed.status, 2, mixed.stdout + mixed.stderr);
   assert.equal(JSON.parse(mixed.stdout).code, 'wave_runtime_mixed');
   assert.equal(existsSync(join(fx.root, 'sup', 'W-M')), false, 'refused before any journal was written');
+});
+
+test('every run-scoped operation of the installed (B) skill refuses an A run, acting on nothing: carrier dispatch, merge, publication, wave status', async (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const B = (file) => import(pathToFileURL(join(L.installed, 'scripts', file)).href);
+  const before = evidence(fx);
+  // carrier: a BUILD dispatch (no REPAIR involved) is refused before any worker starts
+  const { dispatch } = await B('carrier.mjs');
+  await assert.rejects(dispatch({ provider: 'claude', phase: 'BUILD', nodeId: 'a', workdir: fx.repo, repoRoot: fx.repo, ownership: { writes: ['src/a.txt'] },
+    promptFile: fx.prompt('a'), approval: {} }, { verifyApproval: () => ({ ticket: 'T-1', run_id: 'run-1' }), verifySubscription: () => true, env: fx.env }),
+  /runtime_mismatch: .*nothing was dispatched/);
+  assert.deepEqual(fx.runs(), [], 'no worker ran');
+  // merge: held at the engine state, nothing merged
+  const { runMerge, INPUT_SCHEMA } = await B('merge-ops.mjs');
+  const stateBytes = readFileSync(fx.stateFile());
+  const merged = await runMerge({ schema: INPUT_SCHEMA, mode: 'automatic', repo: 'o/r', head_sha: 'a'.repeat(40), ticket: { key: 'T-1', worktree: fx.repo, run_id: 'run-1', deps: [] },
+    state_file: fx.stateFile(), state_sha256: createHash('sha256').update(stateBytes).digest('hex'), candidate_id: null, merged: [], earlier_migrations: [] },
+    join(fx.root, 'merge-input.json'), { gh: () => { throw new Error('gh must not run'); }, git: () => { throw new Error('git must not run'); } });
+  assert.equal(merged.acted, false);
+  assert.match(JSON.stringify(merged.failures), /runtime_mismatch/);
+  // publication: not applied, nothing pushed
+  const { child } = await B('publish-ops.mjs');
+  const pub = child('run', { op: 'push', ticket: 'T-1', worktree: fx.repo, branch: 'feature/x', oid: 'b'.repeat(40) });
+  assert.deepEqual([pub.outcome, pub.code], ['not_applied', 'runtime_mismatch']);
+  // wave status of a wave of this run: reported by A (the B probe never fires)
+  const file = join(fx.root, 'W.wave.json');
+  writeFileSync(file, JSON.stringify({ schema: 'ship-ticket-wave-v1', wave_id: 'W', tickets: [{ key: 'T-1', worktree: fx.repo, run_id: 'run-1', plan: '.specs/plans/T-1.md', deps: [] }] }));
+  spawnSync(process.execPath, [join(L.installed, 'scripts', 'wave.mjs'), 'status', '--wave', file], { env: { ...fx.env, B_MARK: mark }, encoding: 'utf8' });
+  assert.equal(ranB(mark), '', 'no B code ran for the A run');
+  assert.deepEqual(evidence(fx), before, 'nothing written');
 });
 
 test('engine usage rows carry the run\'s skill_commit and runtime digest', { skip: WIN_SKIP }, (t) => {

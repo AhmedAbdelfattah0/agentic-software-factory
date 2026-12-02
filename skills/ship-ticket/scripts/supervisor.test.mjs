@@ -43,11 +43,11 @@ function killWorld(dir) {
 const count = (dir, pred) => effects(dir).filter(pred).length;
 const ticks = async (dir, n, over = {}) => { let r; for (let i = 0; i < n; i++) r = await tick(opts(dir), worldDeps(dir, over)); return r; };
 /** Tick until nothing is live and nothing new happens (each tick waits for the detached work it started to finish). */
-async function settleAll(dir, over = {}, max = 40) {
+async function settleAll(dir, over = {}, max = 40, tickFn = tick) { // ASTF-131: tickFn is a pinned run's own supervisor tick
   let last = '';
   for (let i = 0; i < max; i++) {
     await waitLive(dir);
-    await tick(opts(dir), worldDeps(dir, over));
+    await tickFn(opts(dir), worldDeps(dir, over));
     await waitLive(dir);
     const J = journal(dir);
     const sig = JSON.stringify([J?.ops && Object.values(J.ops).map((o) => [o.op_id, o.state, o.probes]), J?.blocked, J?.ship_ready, effects(dir).length]);
@@ -336,7 +336,7 @@ test('PR-4b seam smoke (fake providers): after two failed rounds the RCA path ca
   const M = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   Object.assign(M.tickets[0], { worktree: fx.repo, run_id: 'run-1' });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(M));
-  const J = await settleAll(dir);
+  const J = await settleAll(dir, {}, 40, (await fx.runModule('supervisor.mjs')).tick); // ASTF-131: the run is pinned by its CLI init
   assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
   const op = Object.values(J.ops).find((o) => o.op === 'succeed');
   assert.deepEqual([op.state, op.result.outcome, op.result.detail], ['recorded', 'succeeded', { generation: 1, kind: 'correction' }]);

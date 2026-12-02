@@ -128,6 +128,7 @@ import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -746,6 +747,8 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
+  // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
+  if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));
   failures.push(...migrationFailures(input));
   const tree = worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []);
