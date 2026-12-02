@@ -470,7 +470,7 @@ from UNDERSTAND.
 **Before planning, settle two things with the owner.** Read the repository's
 CLAUDE.md (or AGENTS.md) for the base branch (for example `main` or `qa`); if it
 is unclear, ASK the owner before planning, never guess. At the START of the
-ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE for the merge strategy: Owner Merge (the default: prepare and validate the PR, then wait for the owner's "merge") or Automatic Merge with its explicit scope, including a separate yes or no for each sensitive class (migrations, payments, RLS, deployment prerequisites). The strategy holds for the whole run. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. A ticket outside the scope is `needs-owner-authority`, never a silent Owner Merge. Merge never authorizes deployment; deploy is a separate decision and is never implied.
+ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE for the delivery choice: Manual (Owner Merge, the default: prepare and validate the PR, then wait for the owner's "merge"; it never merges or deploys) or Automatic (Automatic Merge). There is no per-class scope: the repository's native policy (branch protection, required checks, deployment environments) governs. The choice is recorded and holds for the whole run; on resume read the recorded choice and never ask again. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. Automatic is never inferred, never extends a credential and never overrides branch protection.
 
 In an interactive session the orchestrator owns the Plan Mode lifecycle; follow
 the host-specific procedure in the plan reference. On Claude, `EnterPlanMode` and
@@ -1021,6 +1021,7 @@ then report it.
 Under Owner Merge the user merges the PR, and the tracker item stays open until
 that merge and any required deployment are verified. The user always runs any requested
 context compaction. Under Automatic Merge, selected at the start (see PLAN), the
-Factory merges a covered PR only when every condition in
+Factory merges the PR only when every condition in
 [references/sprint.md](references/sprint.md) "Merge mode" holds for the exact
-final head. Deploy is never implied.
+final head, and records the deployment obligations native policy attaches to
+that merge.
