@@ -2,16 +2,16 @@
 
 Mechanism and rationale moved out of [execution-harness.md](execution-harness.md), the operator card. Everything the orchestrator must or must not do stays in the card; open this file when a rule there points here or when a run misbehaves.
 
-## Scheduling and admission
+## Scheduling and memory observation
 
-Memory probes behind `memoryBudgetMb: "auto"` (the `memory_safety` meaning is in the card):
+There is no admission (ASTF-129): the schedule is shaped by width and conflicts only. The memory reading below feeds
+`harness.mjs resources` (observation only) and nothing else:
 
-- `memoryBudgetMb: "auto"` takes OS free memory, capped by Node's cgroup-aware
+- available memory is OS free memory, capped by Node's cgroup-aware
   `availableMemory()` (Node >= 22). On older Node it is capped by the cgroup
   limit minus measured cgroup usage (`memory.current` / `memory.usage_in_bytes`).
-  A reserve of 1 GiB or 15% of total, whichever is larger, is subtracted. If a
-  cgroup limit exists but its usage is unreadable, the estimate is
-  `memory_verified: false`. Node's available/constrained probes are cgroup-aware only on Linux, so they
+  If a cgroup limit exists but its usage is unreadable, the reading is marked
+  unverified. Node's available/constrained probes are cgroup-aware only on Linux, so they
   are consulted only there. On macOS, `os.freemem()` counts only free pages
   (about 0.7 GB of 24 GB on the host where this was found), so the harness reads
   `vm_stat` and counts free, inactive, speculative and purgeable pages instead.
@@ -129,7 +129,7 @@ failed|cancelled|stale`, `attempts`, `retries`, fingerprints), `attempts`, `repa
 `local_proof`, `locks` (durable resource holders), `builders` (`{provider, model,
 node, identity: "<provider>:<model>"}` from every real dispatch), `usage`,
 `telemetry_degraded`, `events[]` (sequenced; includes `RESUME`, `INFRA_RETRY`,
-`ADMISSION_REFUSED`, `RED_INVALIDATED`; with units also `UNIT_CHECKED`, `UNIT_INVALIDATED`,
+`RED_INVALIDATED` (`ADMISSION_REFUSED` only in runs recorded before ASTF-129); with units also `UNIT_CHECKED`, `UNIT_INVALIDATED`,
 `UNIT_CHECK_RETRY`, `UNIT_CHECK_DROPPED`, `UNIT_RECHECK`, `UNIT_CLEARED`; with unit reviews also `UNIT_REVIEWED`,
 `UNIT_REVIEW_CYCLE`, `UNIT_REVIEW_RETRY`, `UNIT_REPAIR_ENQUEUED`, `UNIT_REPAIR_RECORDED`,
 `UNIT_REPAIR_BOUND`, `UNIT_REPAIR_UNBOUND`, `UNIT_REPAIR_CANCELLED`, `UNIT_CEILING_RELEASED`) and an outbox for the run-log and RUN-STATE
@@ -266,7 +266,7 @@ Eval report section, continued:
 Metrics: tokens
 by role and by phase (`phase unknown` for records without one) and the orchestrator share, wall clock per phase, review and repair
 rounds, pre-ship findings by severity (from `gate review` records), resume
-attempts and outcomes, infra retries, admission refusals and `truncated_outputs` when an attempt's output passed
+attempts and outcomes, infra retries, admission refusals (0 since ASTF-129; older runs may carry some) and `truncated_outputs` when an attempt's output passed
 the capture cap.
 
 The thresholds compare the unrounded

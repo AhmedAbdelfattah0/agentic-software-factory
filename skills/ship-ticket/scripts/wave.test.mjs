@@ -137,7 +137,9 @@ const S = {
     assert.deepEqual(codesOf(manifest([tk('T1', { resources: ['db:main', 'port:3000'], owns: ['src/a.mjs'] })]), m), []);
     assert.deepEqual(codesOf({ ...manifest(), extra: 1 }, m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([{ ...tk('T1'), surprise: true }]), m), ['wave_schema_invalid']);
-    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), ['wave_heavy_slots_invalid']);
+    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), [], 'ASTF-129: no host-derived 2-slot ceiling');
+    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 32 }), m), []);
+    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 33 }), m), ['wave_heavy_slots_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 0 }), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([tk('T1', { priority: -1 })]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { endpoint: 'MERGED' }), m), ['wave_schema_invalid']);
@@ -285,11 +287,10 @@ const S = {
   },
   admission_holds_and_resumes(m) {
     const nodes = [node('A'), node('B', { priority: 3 })];
-    const held = m.planAdmissions(nodes, { capacity: { heavy: 2, hold: 'pressure' }, skips: { A: 2 } });
-    assert.deepEqual(held.admit, []);
-    assert.deepEqual(held.held.map((h) => [h.id, h.reason]), [['B', 'held_pressure'], ['A', 'held_pressure']]);
-    assert.deepEqual(held.skips, { A: 2 }, 'a pressure hold does not age a node');
-    assert.deepEqual(m.planAdmissions(nodes, { capacity: { heavy: 2 }, skips: held.skips }).admit, ['B', 'A']);
+    // ASTF-129: a legacy host-pressure hold in `capacity` holds nothing; the agreed slots and priority decide.
+    const legacy = m.planAdmissions(nodes, { capacity: { heavy: 2, hold: 'pressure' }, skips: { A: 2 } });
+    assert.deepEqual([legacy.admit, legacy.held], [['B', 'A'], []]);
+    assert.deepEqual(m.planAdmissions(nodes, { capacity: { heavy: 2 }, skips: {} }).admit, ['B', 'A']);
   },
   heavy_slots_and_reservations(m) {
     const running = node('R', { state: 'running', owns: ['src/a'] });
@@ -437,7 +438,6 @@ const MUTANTS = [
   ['failure-hidden', 'if (failed) return { state: \'failed\', reason: failed };', '', ['ticket_state_from_status']],
   ['heavy-slots-ignored', "if (n.class === 'heavy' && heavyBusy >= slots)", 'if (false)', ['heavy_slots_and_reservations', 'priority_orders_admission']],
   ['reservation-ignored', 'if (n.owns.some((o) => owned.has(o)))', 'if (false)', ['heavy_slots_and_reservations']],
-  ['pressure-hold-ignored', 'if (capacity?.hold) return', 'if (false) return', ['admission_holds_and_resumes']],
 ];
 
 for (const [name, from, to, killers] of MUTANTS) {

@@ -121,7 +121,7 @@ For a sprint or board link, or an explicit ticket list for an extended run, also
 ## Execution harness (outside PLAN)
 
 Bundled Node helpers turn the orchestration rules below into checks at the
-process boundary: `scripts/harness.mjs` (wave schedule, live admission, model
+process boundary: `scripts/harness.mjs` (wave schedule by width and conflicts, model
 tiers), `scripts/carrier.mjs` (approved, subscription-safe writer dispatch with
 ownership checks and provider-reported usage), `scripts/usage.mjs` and
 `scripts/docker-lifecycle.mjs` (label-owned containers only). On top of them,
@@ -136,15 +136,13 @@ unproven subscription billing is **WAIT_FOR_USER** for the user's billing
 decision, and an ownership violation fails that node into bounded repair.
 
 **Before HEAVY work** (full suites, builds, mutation runs) start it through
-`node <SHIP_TICKET_SKILL>/scripts/host-admit.mjs run --class heavy -- <command>` (an engine command,
-`run -- node .../run-engine.mjs drive ...`, derives its own class and weight; keep `config.width` at 1 or 2),
-which takes a host claim
-from the shared claim store before the command starts. **Enforcement is `critical` by default (owner decision 2026-12-01):** only memory
-pressure level 4 and a provider failure (429, quota, timeout) hold (exit 75 for `run`, 1 for the advisory check), plus a resource conflict
-with another claim; load, swap growth, the heavy slot and hysteresis are recorded as `would_hold` in `samples.jsonl` and never block.
-`AI_SKILLS_HOST_ENFORCEMENT=full` restores the previous behaviour (see execution-harness.md "Enforcement mode"); on non-macOS it prints `platform_unsupported`
-(exit 2), which is not an allow: apply the manual rule (check memory and load
-yourself, run one heavy job at a time). Details in execution-harness.md.
+`node <SHIP_TICKET_SKILL>/scripts/host-admit.mjs run --class heavy [--resource <path>:R|W]... -- <command>` (an engine command,
+`run -- node .../run-engine.mjs drive ...`, derives its own class and weight), which records a claim in the shared
+host claim store before the command starts. **There is no host admission (ASTF-129):** nothing samples the host, and
+memory pressure, load, swap, CPU count, memory estimates and heavy slots never hold or delay work. A claim waits
+(exit 75, nothing started) only for a conflicting resource claim (R/W or W/W on the same resource, an unreadable or
+unproven holder included), a duplicate op id, or a claimer whose identity cannot be recorded. On Windows `run` prints
+`platform_unsupported` (exit 2): host claims need POSIX process groups. Details in execution-harness.md.
 
 ## Dependency-driven orchestration
 
@@ -689,7 +687,7 @@ It does not repeat deterministic commands or attacks unless a repair invalidates
 their inputs.
 
 **Models and concurrency.** Token usage never gates anything: concurrency is
-governed by host resource admission, ownership and dependencies, never by token cost:
+governed by the agreed width, ownership and dependencies, never by token cost or host readings:
 
 - **Model.** Set `model` on every subagent call:
   - `haiku` for lookups, survey sweeps, status checks and screenshot capture;
@@ -703,10 +701,10 @@ governed by host resource admission, ownership and dependencies, never by token 
     ([references/cross-model.md](references/cross-model.md)).
 
   Never let a subagent inherit the main model by default.
-- **Concurrency.** Engine runs: the plan's `config.width` (1..32, default 1) plus the engine's
-  `admit` check. Hand-run schedules and non-DAG subagents: `maxConcurrency`, default
-  `min(3, cpu_count)`; `host-admit.mjs` stops heavy work only at critical memory pressure, a provider failure or a claim conflict
-  ([execution-harness.md](references/execution-harness.md)). A hold means reduce parallelism or wait.
+- **Concurrency.** Engine runs: the plan's `config.width` (1..32, default 1) and ownership conflicts; nothing
+  else (no memory, CPU or host-pressure check). Hand-run schedules and non-DAG subagents: `maxConcurrency`, default
+  3 (fixed, never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
+  ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every implementation plan, STANDARD and ELEVATED alike;
   risk classification alone never skips it. `SKIPPED` needs an explicit owner

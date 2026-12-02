@@ -37,7 +37,7 @@ to continue").
 | `confirmation_spent`, `round_limit` | A second confirmation or second review repair was requested, or a `prove`-kind repair item exceeded the engine backstop (no production path enqueues one; routine PROVE correction follows the progress rule in the spine). |
 | `ownership_violation`, `repair_outside_findings` | A worker wrote outside its declared set. |
 | `post_freeze_drift` | The tree changed after the review freeze beyond covered drift. |
-| `ADMISSION_REFUSED` (logged) | The estimate-based admission held extra parallel work. |
+| `ADMISSION_REFUSED` (logged) | Only in runs recorded before ASTF-129, when an estimate-based admission held extra parallel work. Nothing emits it now. |
 
 ## Ownership
 
@@ -62,8 +62,8 @@ timeouts remain and bound no development work: lock acquisition, connection and 
 short git/ps/sysctl reads, the 5 s post-exit result-pipe close and the sweep's bounded bookkeeping subprocess.
 
 Limits (accepted by the owner): a slow attempt and a hung one cannot be told apart, and process existence alone is not
-health. A hung attempt keeps its resource locks and its host claim; a hung heavy command (a drive or gate) holds a
-heavy slot, so other tickets' heavy work is held (`held_heavy`, paced retries; `long_hold` is flagged to the owner after
+health. A hung attempt keeps its resource locks and its host claim; a hung heavy command (a drive or gate) keeps its claimed
+resources, so other work on those resources is held (`held_resource`, paced retries; `long_hold` is flagged to the owner after
 24 h) and a hung supervisor tick holds the journal lock, so later ticks do nothing. Independent work therefore waits
 until a human (or the supervisor's existing recovery, once the process is gone) intervenes; `status` (its
 `live_attempts`: pid, start time) and the supervisor journal show what is still running. Perfect cleanup is not
@@ -77,10 +77,9 @@ keeps `quiescence_unknown` and its locks. A run state holding such a note is ref
 
 - CLI and harness suites run in CI on ubuntu, macOS and Windows (Node 22). Engine property and
   mutation suites run on ubuntu only, and some engine tests are skipped on Windows.
-- Host admission (`host-admit.mjs`) reads macOS kernel signals. On other systems it prints
-  `platform_unsupported`, which is not an allow, and the orchestrator checks memory and load itself.
-  The level 4 memory-pressure threshold is a pragmatic choice, not a proven safety boundary. The CLI
-  does not report provider errors.
+- There is no host admission (ASTF-129): nothing reads memory pressure, load, swap or CPU count before work
+  starts. `host-admit.mjs run` records resource claims on any POSIX host; on Windows it prints
+  `platform_unsupported` (no process groups), which is not an allow.
 
 ## Opt-in features
 

@@ -10,11 +10,11 @@
  *   A2  DIRECT UNCLAIMED CLI INVOCATION (owner acceptance 2): a directly invoked lone-heavy-node drive is refused before
  *       anything is written or launched; gate red / ship-ready likewise; a claim of another process group, of too little
  *       weight or of another run does not satisfy the check.
- *   W   weight = min(config.width, DAG nodes) for drive (derived by host-admit, never caller-supplied); a DAG whose drive
- *       weight exceeds the host's maximum heavy slots is refused at preflight/init.
+ *   W   weight = min(config.width, DAG nodes) for drive (derived by host-admit, never caller-supplied). ASTF-129: the weight
+ *       is recorded occupancy, never a cap, so any width is accepted at init and a held claim means a structural conflict.
  *   P   policy: the hostClaimRequired twin is DERIVED from the merged table (durable rows only); the flag and the config
  *       come together on every load; a run without the flag is byte-for-byte the frozen engine (no claim, no store).
- * Temp git repositories and temp claim stores only (AI_SKILLS_HOST_RESOURCES_DIR); fake host samples; no Docker, no network.
+ * Temp git repositories and temp claim stores only (AI_SKILLS_HOST_RESOURCES_DIR); the store never samples the host; no Docker, no network.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,9 +23,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, withOrigin } from './engine-test-fixture.mjs';
-import { fakeHost } from './host-claims.test-helper.mjs';
-// These suites pin the FULL (pre-2026-12-01) enforcement behaviour; the default 'critical' mode is covered by host-enforcement.test.mjs.
-process.env.AI_SKILLS_HOST_ENFORCEMENT = 'full';
 const WIN_UNSUPPORTED = process.platform === 'win32' ? 'host claims are POSIX-only: on win32 the claimer start identity is unrecordable, so the store holds every claim (held_claimer_identity, fail-closed); Windows is NOT SUPPORTED (execution-harness.md N7)' : false;
 
 const SKIP = POSIX ? false : 'POSIX process groups (Windows: host claims are unsupported, known limit D4)';
@@ -44,13 +41,21 @@ async function waitUntil(pred, ms = 20000) {
   return Boolean(await pred());
 }
 const engineArgv = (fx, ...cmd) => [process.execPath, ENGINE_CLI, ...cmd, '--repo', fx.repo, '--ticket', 'T-1', '--run-id', fx.runId ?? 'run-1'];
-/** `host-admit run` in-process (fake host samples, a temp store) wrapping `argv`; the command itself is a real process. */
-async function admitRun(fx, dir, argv, { pressure = 1, flags = [], log = () => {} } = {}) {
+/** `host-admit run` in-process (a temp store) wrapping `argv`; the command itself is a real process. */
+async function admitRun(fx, dir, argv, { flags = [], log = () => {} } = {}) {
   const { run } = await admitCli();
-  const h = fakeHost({ pressure });
-  return run(['run', ...flags, '--', ...argv], { platform: 'darwin', dir, snapshot: h.snapshot, now: h.now, env: fx.env, log, stdio: ['pipe', 'ignore', 'ignore'] });
+  return run(['run', ...flags, '--', ...argv], { platform: 'darwin', dir, env: fx.env, log, stdio: ['pipe', 'ignore', 'ignore'] });
 }
-const heavyClaim = async (dir, opId, pressure = 2) => { const { claim } = await store(); const h = fakeHost({ pressure }); return claim({ dir, opId, cls: 'heavy', snapshot: h.snapshot, now: h.now }); };
+/**
+ * A foreign heavy claim that reconciles the store and reports what is still charged (`occupancy`, `unknown`), then gives its
+ * own claim back. ASTF-129: a heavy claim is no longer held by capacity, so "still charged" is read from occupancy.
+ */
+const heavyClaim = async (dir, opId) => {
+  const { claim, releaseClaim } = await store();
+  const r = await claim({ dir, opId, cls: 'heavy' });
+  if (r.admit) assert.equal((await releaseClaim({ dir, opId })).released, true, `probe ${opId} released`);
+  return r;
+};
 
 // ------------------------------------------------------------------ P: policy derivation and the frozen path
 
@@ -90,10 +95,11 @@ test('P init records the twin; the flag and config.hostClaimRequired must come t
   assert.match(r.stderr, /host_claims_state_missing/);
 });
 
-test('W a DAG whose drive weight exceeds the host maximum (2 heavy slots) or omits config.width is refused at init; legacy placement too', async (t) => {
+test('W (ASTF-129) a drive weight above the old 2-slot host maximum is accepted at init; a missing config.width or the legacy placement is still refused', async (t) => {
   const three = fixture(t, { config: { ...REQUIRED, width: 3 }, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }, { id: 'c', writes: ['src/c.txt'] }] });
   const r3 = three.cli('init', { dag: three.dagFile });
-  assert.notEqual(r3.status, 0); assert.match(r3.stderr, /width_exceeds_host_capacity/);
+  assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+  assert.doesNotMatch(r3.stdout + r3.stderr, /width_exceeds_host_capacity/);
   const ok3 = fixture(t, { config: { ...REQUIRED, width: 3 } }); // one node: weight min(3, 1) = 1
   assert.equal(ok3.cli('init', { dag: ok3.dagFile }).status, 0, 'a lone node is weight 1 whatever the width');
   const legacy = fixture(t, { config: { ...REQUIRED, durableRun: false } });
@@ -134,9 +140,8 @@ test('A2 the claim must be ACTIVE for this process: another group, too little we
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   // (a) a live claim of ANOTHER process group (a sleeper), its op id handed to a direct drive
   const { run } = await admitCli();
-  const h = fakeHost({ pressure: 1 });
   const sleeper = run(['run', '--class', 'heavy', '--weight', '2', '--op-id', 'other-group', '--', process.execPath, '-e', 'setTimeout(() => {}, 4000)'],
-    { platform: 'darwin', dir, snapshot: h.snapshot, now: h.now, env: fx.env, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
+    { platform: 'darwin', dir, env: fx.env, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
   assert.ok(await waitUntil(() => { try { return JSON.parse(readFileSync(join(dir, 'claims', 'other-group.json'), 'utf8')).pgid !== null; } catch { return false; } }));
   const { spawnSync } = await import('node:child_process');
   const drive = (op) => spawnSync(process.execPath, engineArgv(fx, 'drive').slice(1), { encoding: 'utf8', env: { ...fx.env, AI_SKILLS_HOST_CLAIM_OP: op } });
@@ -198,14 +203,14 @@ test('A1 driver killed -9 while its DETACHED worker group lives: capacity stays 
   assert.equal(done.line.released, false, `the owner did not release: ${JSON.stringify(done.line)}`);
   assert.equal(done.line.release_reason, 'attempt_live');
   const held = await heavyClaim(dir, 'foreign-1');
-  assert.equal(held.admit, false, 'a foreign heavy claim at one slot is held: the capacity is still charged');
-  assert.ok(held.reasons.includes('held_heavy'), `${held.reasons}`);
+  assert.equal(held.admit, true, `a foreign heavy claim is not capped by it (ASTF-129): ${held.reasons}`);
+  assert.equal(held.occupancy, 1, 'the outer claim is still charged as occupancy');
   assert.ok(claimIds(dir).includes(opId), 'the outer claim is NOT reclaimed by the foreign reconcile');
   killGroup(inner);
   assert.ok(await waitUntil(() => !groupAlive(inner)));
   const free = await heavyClaim(dir, 'foreign-2');
-  assert.equal(free.admit, true, `outer group gone AND every attempt's group gone: reclaimed (${free.reasons})`);
-  assert.deepEqual(claimIds(dir), ['foreign-2']);
+  assert.equal(free.occupancy, 0, `outer group gone AND every attempt's group gone: reclaimed (${free.reasons})`);
+  assert.deepEqual(claimIds(dir), []);
   const rec = rows(dir).find(x => x.kind === 'reclaimed' && x.op_id === opId);
   assert.ok(rec, 'the reclaim is recorded');
   assert.equal(rec.peak, 'unobserved', 'the interval after the owner stopped observing is an explicit gap, not a fabricated peak');
@@ -231,7 +236,7 @@ test('A1 unknown identity: an unsettled attempt whose group cannot be attributed
     container_label: null, pgid: gone.pid, leader_start: leaderStart(process.pid), claimer: { pid: 999999, process_start_time: 'x', host: hostname() },
     run_state: stateFile, run_id: RUN.run_id, run_created_at: RUN.created_at, claimed_at: 'x', bound_at: 'x' }));
   const r = await heavyClaim(dir, 'h1');
-  assert.equal(r.admit, false, 'still charged');
+  assert.equal(r.occupancy, 1, 'still charged');
   assert.deepEqual(r.unknown, ['drv'], 'unknown, never reclaimable without proof');
   assert.equal(r.blocked?.raised, true, 'one host-scoped Blocked');
   const { claim } = await store();
@@ -242,7 +247,7 @@ test('A1 unknown identity: an unsettled attempt whose group cannot be attributed
   assert.deepEqual(torn.unknown, ['drv'], 'an unreadable run record proves nothing: still unknown');
   writeFileSync(stateFile, JSON.stringify({ ...RUN, attempts: [{ attempt_id: 'att-x', status: 'exited', quiesced: true, pgid: p.pid, leader_start: 'x' }] }));
   const settled = await heavyClaim(dir, 'h3');
-  assert.equal(settled.admit, true, `every attempt settled and the outer group gone: reclaimed (${settled.reasons})`);
+  assert.equal(settled.occupancy, 0, `every attempt settled and the outer group gone: reclaimed (${settled.reasons})`);
   assert.ok(!claimIds(dir).includes('drv'));
 });
 
@@ -369,12 +374,12 @@ test('R4 (round 2, Codex MAJOR) proofFor keys on the run identity: A retired, B 
   // (1) A still running: the matching LIVE state with a live attempt keeps A charged
   L.writeLive(L.S(A, [liveB]));
   L.claimFor('a', A);
-  let r = await heavyClaim(L.dir, 'h1', 1);
+  let r = await heavyClaim(L.dir, 'h1');
   assert.ok(claimIds(L.dir).includes('a') && !r.unknown.includes('a'), 'a live attempt of A itself: charged as live');
   // (2) A retired (settled final state archived), B published at the same path with a LIVE attempt: B's attempts are not A's
   L.archive(L.S(A, [settledAttempt]));
   L.writeLive(L.S(B, [liveB]));
-  r = await heavyClaim(L.dir, 'h2', 1);
+  r = await heavyClaim(L.dir, 'h2');
   assert.ok(!claimIds(L.dir).includes('a'), `A is reclaimed by proof from A's archive, whatever B does (${JSON.stringify(r.unknown)})`);
 });
 
@@ -382,15 +387,15 @@ test('R4 a stale or unrelated archive cannot release A, B\'s live state alone ne
   const L = await proofLayout(t);
   L.writeLive(L.S(B, [settledAttempt])); // another run's settled state at the path: no evidence about A
   L.claimFor('a', A);
-  let r = await heavyClaim(L.dir, 'h1', 1);
+  let r = await heavyClaim(L.dir, 'h1');
   assert.deepEqual(r.unknown, ['a'], 'B settled does not release A: unknown (charged, Blocked)');
   L.archive(L.S({ run_id: 'run-7', created_at: A.created_at }, [settledAttempt]));           // another run id
   L.archive(L.S({ run_id: 'run-1', created_at: '2026-01-01T00:00:00.000Z' }, [settledAttempt]), 1); // same run id, another run
   L.archive(L.S(A, [settledAttempt]), 2, { digest: 'sha256:' + '0'.repeat(64) });              // A, but the digest does not match
-  r = await heavyClaim(L.dir, 'h2', 1);
+  r = await heavyClaim(L.dir, 'h2');
   assert.deepEqual(r.unknown, ['a'], 'no matching archive: still unknown');
   rmSync(L.live);
-  r = await heavyClaim(L.dir, 'h3', 1);
+  r = await heavyClaim(L.dir, 'h3');
   assert.deepEqual(r.unknown, ['a'], 'absence alone is never proof');
 });
 
@@ -425,7 +430,7 @@ test('R4 end to end: run A finishes, its wrapper\'s claim is left, archive --ret
   fx.behave({ a: { write: { 'src/a.txt': 'a2' } }, b: { write: { 'src/b.txt': 'b2' } } });
   const seen = [];
   const drv = await admitRun(fx, dir, engineArgv(fx, 'drive'), { log: (l) => seen.push(l) });
-  assert.equal(drv.code, 0, `B's weight-2 drive is admitted on a healthy two-slot host: ${JSON.stringify(seen[0])}`);
+  assert.equal(drv.code, 0, `B's weight-2 drive is admitted: ${JSON.stringify(seen[0])}`);
   assert.equal(seen[0].weight, 2);
   assert.deepEqual(Object.values(fx.readState().nodes).map(n => n.state), ['done', 'done']);
   assert.ok(rows(dir).some(x => x.kind === 'reclaimed' && x.op_id === 'drv-a'), 'A\'s claim was reclaimed by proof from A\'s archive');
@@ -488,11 +493,11 @@ test('SEAM (PR-5 supervisor x PR-2): a held `host-admit run` exits ADMISSION_HEL
   assert.deepEqual(spec.args.slice(0, 3), [SUP.HOST_ADMIT, 'run', '--'], 'the supervisor wraps engine commands in host-admit run');
   const dir = tmpStore(t), mark = join(dir, 'ran');
   const { claim } = await store();
-  for (const id of ['h1', 'h2']) { const h = fakeHost({ pressure: 1 }); assert.equal((await claim({ dir, opId: id, cls: 'heavy', snapshot: h.snapshot, now: h.now })).admit, true); }
-  const h = fakeHost({ pressure: 1 });
-  const r = await HA.run(['run', '--class', 'heavy', '--', process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'x')`],
-    { platform: 'darwin', dir, snapshot: h.snapshot, now: h.now, log: () => {} });
-  assert.equal(r.code, 75, JSON.stringify(r.line)); assert.equal(r.line.reason, 'held_heavy');
+  const shared = join(dir, 'shared');
+  assert.equal((await claim({ dir, opId: 'writer', cls: 'heavy', resources: [{ resource: shared, mode: 'W' }] })).admit, true);
+  const r = await HA.run(['run', '--class', 'heavy', '--resource', `${shared}:W`, '--', process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'x')`],
+    { platform: 'darwin', dir, log: () => {} });
+  assert.equal(r.code, 75, JSON.stringify(r.line)); assert.equal(r.line.reason, 'held_resource');
   assert.equal(existsSync(mark), false, 'nothing ran');
 });
 
@@ -502,7 +507,7 @@ test('WIN32: `host-admit run` refuses cleanly on Windows (platform_unsupported, 
   const cmd = ['--', process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'x')`];
   for (const cls of ['heavy', 'light']) {
     const lines = [];
-    const r = await run(['run', '--class', cls, ...cmd], { platform: 'win32', dir, log: (l) => lines.push(l), snapshot: async () => { throw new Error('never sampled'); } });
+    const r = await run(['run', '--class', cls, ...cmd], { platform: 'win32', dir, log: (l) => lines.push(l) });
     assert.equal(r.code, 2, `${cls}: ${JSON.stringify(r.line)}`);
     assert.equal(r.line.reason, 'platform_unsupported');
     assert.equal(lines.length, 1);

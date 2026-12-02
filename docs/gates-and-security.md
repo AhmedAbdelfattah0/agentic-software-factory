@@ -40,15 +40,13 @@ approved against, and each selected boundary and control pair needs a named spec
 | Reviewed code | candidate id: hash of the final state of every changed and untracked path against the merge base |
 | Vendored third-party code | `UPSTREAM.json` hashes checked by a test before import |
 
-## Host admission
+## Shared-resource claims (no host admission)
 
-Before heavy work, the orchestrator runs `host-admit.mjs --class heavy`, which samples memory pressure and load and prints one JSON
-line: exit 0 admit, 1 hold, 2 usage error or unsupported platform. It is macOS only; elsewhere it
-prints `platform_unsupported`, which is not an allow, and the manual rule applies (check memory and
-load, run one heavy job at a time). Memory pressure level 2 is a warning and level 4 holds; the level
-4 threshold is a pragmatic choice, not a proven safety boundary. The CLI does not report provider
-errors itself. Inside the engine, parallel work is separately limited by an estimate-based memory
-and CPU admission.
+Host admission is removed (ASTF-129): nothing samples memory pressure, load or swap, and no memory estimate or CPU
+count limits parallel work. Heavy work starts through `host-admit.mjs run -- <command>`, which records a claim in the
+shared host claim store; it holds (exit 75, nothing started) only for a conflicting resource claim, a duplicate op id or
+a claimer whose identity cannot be recorded. Inside the engine, `config.width` and ownership conflicts are the only
+limits on parallel work. No quality, security or VAPT gate depended on admission.
 
 ## Rules of engagement for attacks
 
