@@ -350,6 +350,23 @@ export const HOST_POLICY = Object.freeze({
   heavy_slots_healthy: 2,
   heavy_slots_default: 1,
 });
+/**
+ * ENFORCEMENT MODE (owner decision 2026-12-01, reversible). Measured on the Pilot (297 admission decisions, 2026-11-28..12-01):
+ * 44% were holds, 0 were pressure holds; load, swap growth and the heavy slot caused them, with no demonstrated stability benefit.
+ * Default 'critical': only the CRITICAL stops hold (memory pressure level 4, provider 429/quota/timeout) plus the structural
+ * claim checks (resource conflict, claimer identity, duplicate claim). Load, swap, heavy slots, hysteresis, resample and an
+ * unavailable snapshot are recorded as `would_hold` in samples.jsonl and never block. AI_SKILLS_HOST_ENFORCEMENT=full restores
+ * the previous behaviour exactly. The sampler and samples.jsonl are unchanged (passive monitoring for the comparison).
+ */
+export const HOST_ENFORCEMENT_ENV = 'AI_SKILLS_HOST_ENFORCEMENT';
+export const HOST_CRITICAL_HOLDS = Object.freeze(['held_pressure', 'held_provider', 'invalid_args']); // invalid_args: admitHost returns it BEFORE looking at pressure, so it must never be advisory
+export const hostEnforcement = (env = process.env) => env?.[HOST_ENFORCEMENT_ENV] === 'full' ? 'full' : 'critical';
+/** Split admitHost's reasons into { enforced, advisory } for `mode`. 'full' enforces everything. */
+export function splitHostReasons(reasons, mode = hostEnforcement()) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (mode === 'full') return { enforced: [...list], advisory: [] };
+  return { enforced: list.filter(r => HOST_CRITICAL_HOLDS.includes(r)), advisory: list.filter(r => !HOST_CRITICAL_HOLDS.includes(r)) };
+}
 export const HOST_SNAPSHOT_SCHEMA = 'ship-ticket-host-snapshot-v2';
 export const HOST_HOLD_REASONS = Object.freeze(['held_pressure', 'held_swap', 'held_load', 'held_provider', 'held_heavy', 'held_hysteresis', 'held_resample', 'snapshot_unavailable', 'invalid_args']);
 const PROVIDER_KINDS = ['429', 'quota', 'timeout'];
