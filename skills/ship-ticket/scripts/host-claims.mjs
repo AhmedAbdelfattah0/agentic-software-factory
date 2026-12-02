@@ -50,6 +50,7 @@ import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
 import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
 import { createHash } from 'node:crypto';
+import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 
 export const STORE_ENV = 'AI_SKILLS_HOST_RESOURCES_DIR';
 export const CLAIM_SCHEMA = 'ship-ticket-host-claim-v1';
@@ -231,6 +232,8 @@ export function holderState(c, deps = {}, docker) {
   if (c.run_state) {
     const proof = proofFor(c);
     if (!proof.S) return { state: 'unknown', why: proof.why };
+    // ASTF-131: a run pinned to a Factory version is judged by its own copy only; any other caller keeps its claim
+    try { checkRuntime(proof.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
     const v = attemptsVerdict(proof.S, { isAlive, info });
     if (v.state !== 'settled') return { state: v.state, why: v.why };
   }

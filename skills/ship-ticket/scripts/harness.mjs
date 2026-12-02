@@ -20,20 +20,20 @@ const RESOURCE_PREFIXES = ['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'gen
 /**
  * True when `moduleUrl` is the script Node was asked to run (POSIX and Windows) and it is to run here.
  *
- * ASTF-131: the ONE CLI entry rule of every run-scoped script. Invoked with `--repo <dir> --ticket <key>` for a run pinned to
- * a Factory version (engine-runtime.mjs), from anywhere but that run's pinned copy, the script is executed by the same script
+ * ASTF-131: the ONE CLI entry rule of every run-scoped script. Invoked for a run pinned to a Factory version (`--repo <dir>
+ * --ticket <key>`, or an approved plan's path: engine-runtime.mjs runLocator), from anywhere but that run's pinned copy, the script is executed by the same script
  * of the pinned copy instead: this returns false with process.exitCode set to the copy's exit code (2 with the refusal on
  * stderr when the pin cannot be resolved). `{ pinned: false }`: run-engine.mjs, which hands over in-process itself.
  * Not a pure predicate: call it only in a script's CLI entry block.
  */
-export function isEntrypoint(moduleUrl, { pinned = true } = {}) {
+export function isEntrypoint(moduleUrl, { pinned = true, rebuild = true } = {}) {
   const script = process.argv[1];
   if (!script) return false;
   let resolved = script;
   try { resolved = realpathSync(script); } catch { /* fall back to the given path */ }
   if (!(pathToFileURL(resolved).href === moduleUrl || pathToFileURL(script).href === moduleUrl)) return false;
   if (!pinned) return true;
-  const handed = redirectToPinned(moduleUrl);
+  const handed = redirectToPinned(moduleUrl, process.argv.slice(2), { rebuild });
   if (handed === null) return true;
   if (handed.signal) process.kill(process.pid, handed.signal); // the copy was signalled: so is this process (cancellation stays visible)
   process.exitCode = handed.code;

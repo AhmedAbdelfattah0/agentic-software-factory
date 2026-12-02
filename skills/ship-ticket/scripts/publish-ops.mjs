@@ -589,11 +589,12 @@ function commitChild(mode, s) {
 
 export function child(mode, spec) {
   if (!['run', 'probe'].includes(mode) || !isObj(spec) || !['commit', 'push', 'pr'].includes(spec.op)) return { outcome: 'not_applied', code: 'bad_spec' };
-  // ASTF-131: a pinned run is published only by its pinned copy (the supervisor of that copy wrote the spec); nothing ran
-  if (typeof spec.ticket === 'string' && typeof spec.worktree === 'string') {
-    try { readRunState(spec.worktree, spec.ticket, import.meta.url); } catch (e) {
-      if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
-    }
+  // ASTF-131: a pinned run is published only by its pinned copy (the supervisor of that copy wrote the spec); nothing ran.
+  // A spec that does not name its run (hand-written, or written before ASTF-131) is never published.
+  if (typeof spec.ticket !== 'string' || typeof spec.worktree !== 'string')
+    return { outcome: 'not_applied', code: 'bad_spec', reason: 'the publication spec names no ticket and worktree (written before ASTF-131, or by hand): publish it again from the supervisor' };
+  try { readRunState(spec.worktree, spec.ticket, import.meta.url); } catch (e) {
+    if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
   }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };

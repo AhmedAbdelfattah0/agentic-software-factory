@@ -802,7 +802,7 @@ const SUP = Object.freeze({ launch, opFiles });
 
 /** One tick. Returns { code, out }. */
 export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
-  const pinnedRun = waveRuntime('tick', manifestPath, stateDir); // ASTF-131: before the wave is read or the journal touched
+  const pinnedRun = waveRuntime('tick', manifestPath, stateDir, depsIn); // ASTF-131: before the wave is read or the journal touched
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps);
@@ -870,7 +870,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
 
 /** One sweep: engine reconcile per run, then the journal's own duration records (lock-free read; D10: telemetry, never a signal). */
 export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
-  const pinnedRun = waveRuntime('sweep', manifestPath, stateDir); // ASTF-131: as tick
+  const pinnedRun = waveRuntime('sweep', manifestPath, stateDir, depsIn); // ASTF-131: as tick
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps, { routes: false });
@@ -974,16 +974,33 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  * command run by the pinned copy's supervisor.mjs as a child (its JSON output), or a refusal (exit 2) for a wave whose runs
  * are pinned to SEVERAL versions or whose state cannot be read: nothing is settled, admitted or written then.
  */
-function waveRuntime(cmd, manifestPath, stateDir) {
+function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
+  // A ticket whose worktree is gone cannot show its version: its unsettled ops are never settled by code that may be another
+  // version's (its durable run outlives the worktree). The owner restores the worktree or removes the ticket from the wave.
+  const orphaned = unsettledWithoutWorktree(manifestPath, stateDir);
+  if (orphaned.length) return refused('ticket_version_unknown', `the worktree of ${orphaned.join(', ')} is gone while ops of it are unsettled; `
+    + 'its run\'s Factory version cannot be established, so nothing is settled. Restore the worktree, or take the ticket out of the wave');
   if (!found) return null;
+  // the copy runs as a child with only the manifest and state dir: a library caller's injected dependencies would be lost
+  if (Object.keys(deps).length) return refused('handover_with_overrides', `this wave runs on the Factory version at ${found.dir}; `
+    + 'a call with injected dependencies is made from that copy (its supervisor.mjs), never handed over without them');
   const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
   return out ? { code: typeof r.status === 'number' ? r.status : 2, out } : refused('handover_failed', `the pinned supervisor at ${found.dir} gave no result (exit ${r.status ?? r.signal})`);
+}
+
+/** Keys of the wave's tickets whose worktree is missing and that have an unsettled op in the journal (raw read only). */
+function unsettledWithoutWorktree(manifestPath, stateDir) {
+  let m, doc;
+  try { m = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch { return []; }
+  try { doc = JSON.parse(readFileSync(journalPaths(stateDir, m?.wave_id).file, 'utf8')); } catch { return []; }
+  const missing = new Set((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.worktree === 'string' && !existsSync(t.worktree)).map((t) => t.key));
+  return [...new Set(Object.values(doc?.ops ?? {}).filter((o) => missing.has(o?.ticket) && o?.state !== 'recorded').map((o) => o.ticket))].sort();
 }
 
 export async function main(argv, deps = {}) {

@@ -466,7 +466,23 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
 /** Full read-only verification of a manifest file: parse + validate + digest + binding + unlisted-plan scan. */
+/**
+ * ASTF-131: a wave whose runs are pinned is verified and reported by their version (supervisor's choice, waveRuntimeChoice):
+ * `cmd` of the pinned copy's wave.mjs, its JSON result, or a refusal result. null: this code is that version (or none is pinned).
+ */
+function pinnedWave(cmd, manifestPath) {
+  let found;
+  try { found = waveRuntimeChoice(manifestPath, import.meta.url, { rebuild: false }); } catch (e) {
+    return { ok: false, code: e.code ?? 'runtime_unavailable', problems: [{ code: e.code ?? 'runtime_unavailable', detail: e.message }] };
+  }
+  if (!found) return null;
+  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), cmd, '--wave', manifestPath], { encoding: 'utf8', env: process.env, timeout: 10 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 });
+  try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
+}
+
 export function verifyWave(manifestPath) {
+  const handed = pinnedWave('verify', manifestPath);
+  if (handed) return handed;
   const text = readText(manifestPath);
   if (text === null) return { ok: false, code: 'wave_manifest_unreadable', problems: [{ code: 'wave_manifest_unreadable', detail: manifestPath }] };
   const parsed = parseManifest(text);
@@ -496,6 +512,8 @@ export function waveNodes(manifest, states) {
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */
 export function waveStatus(manifestPath, opts = {}) {
+  const handed = pinnedWave('status', manifestPath);
+  if (handed) return handed.verdict ? handed : { ...handed, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -517,18 +535,11 @@ export function main(argv) {
     return 0;
   }
   if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave')) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest>'), { usage: true });
-  // ASTF-131: a wave whose runs are pinned is verified and reported by their version (the same choice as the supervisor's)
-  let pinned;
-  try { pinned = waveRuntimeChoice(resolve(flags.wave), import.meta.url, { rebuild: false }); } catch (e) { process.stderr.write(`wave: ${e.message}\n`); return 2; }
-  if (pinned) {
-    const r = spawnSync(process.execPath, [join(pinned.dir, 'scripts', 'wave.mjs'), cmd, '--wave', resolve(flags.wave)], { stdio: 'inherit', env: process.env, timeout: 10 * 60 * 1000 });
-    return typeof r.status === 'number' ? r.status : 2;
-  }
   const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave));
   process.stdout.write(JSON.stringify(out, null, 2) + '\n');
   return out.ok ? 0 : 2;
 }
 
-if (isEntrypoint(import.meta.url)) {
+if (isEntrypoint(import.meta.url, { rebuild: false })) { // ASTF-131: read-only, a missing pinned copy is reported, never rebuilt here
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { process.stderr.write(`wave: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; }
 }

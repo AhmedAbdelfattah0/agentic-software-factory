@@ -1611,55 +1611,37 @@ test('an update killed after promotion, with the source moved on BEFORE the rest
 });
 
 // ASTF-131: a pull killed mid-checkout leaves HEAD at the old commit, .git/index.lock, and some files already at the upstream
-// version. An explicit update never reports success over that and never removes a lock: with the lock it refuses (exit 1,
-// nothing synced); once the lock is gone, a tree whose every difference is exactly the upstream entry is restored and pulled.
+// version. An explicit update never reports success over that, never removes the lock and never restores files itself: with
+// the lock present it refuses on every path that copies from the checkout (pull, --no-pull), exit 1, nothing synced.
 function tornPull(t, mode) {
   const w = cloneBehind(t, mode);
   gitIn(w.lib, ['fetch', '-q']);
-  // what the killed checkout left: the upstream file, written by git itself (its working-tree form: CRLF on a Windows
-  // checkout), with the index untouched
+  // what the killed checkout left: the upstream file written by git itself, the index untouched, the lock held
   gitIn(w.lib, ['checkout', 'origin/main', '--', 'skills/alpha/SKILL.md']);
   gitIn(w.lib, ['reset', '-q', '--', 'skills/alpha/SKILL.md']);
+  writeFileSync(join(w.lib, '.git', 'index.lock'), '');
   return w;
 }
 
 for (const mode of ['copy', 'link']) {
-  test(`an interrupted pull: refused while its index.lock is there (never removed), restored and pulled once it is gone (${mode})`, (t) => {
+  test(`an interrupted pull (index.lock present) is refused on every syncing path: nothing synced, the lock and the tree untouched (${mode})`, (t) => {
     const w = tornPull(t, mode);
     const installed = read(w.claudeDir('alpha', 'SKILL.md'));
-    const lock = join(w.lib, '.git', 'index.lock');
-    writeFileSync(lock, '');
-    const refused = w.run(['update']);
-    assert.equal(refused.status, 1, refused.out);
-    assert.match(refused.out, /index\.lock exists .* Not pulling, nothing synced/);
-    assert.ok(existsSync(lock), 'the lock is never removed by update');
-    assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
-    rmSync(lock); // the owner, once no git command runs there
-    const u = w.run(['update']);
-    assert.equal(u.status, 0, u.out);
-    assert.match(u.out, /rolled back an interrupted update \(1 file\(s\) restored/);
-    assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), w.v2, 'the pull then completed');
-    // the CLI's git checks files out under the system config (autocrlf on a Windows runner); the fixture's git reads with none:
-    // compare content, not line endings
-    assert.equal(gitOut(w.lib, ['diff', '--ignore-cr-at-eol', '--name-only', 'HEAD']), '', 'the tree is HEAD');
-    assert.equal(gitOut(w.lib, ['ls-files', '--others', '--exclude-standard']), '', 'nothing left behind');
-    assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v2\./);
+    const head = gitOut(w.lib, ['rev-parse', 'HEAD']);
+    const torn = read(w.file('alpha', 'SKILL.md'));
+    for (const args of [['update'], ['update', '--no-pull']]) {
+      const r = w.run(args);
+      assert.equal(r.status, 1, `${args.join(' ')}: ${r.out}`);
+      assert.match(r.out, /index\.lock exists .* Nothing synced/);
+      assert.ok(existsSync(join(w.lib, '.git', 'index.lock')), 'the lock is never removed by update');
+      assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), head, 'not pulled');
+      assert.equal(read(w.file('alpha', 'SKILL.md')), torn, 'the tree is not restored or changed by update');
+      if (mode === 'copy') assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
+    }
+    // the dry run copies nothing, so it still reports
+    assert.equal(w.run(['update', '--check']).status, 0);
   });
 }
-
-test('a difference the pull cannot have made (a new file, a staged change, a mode change) is never rolled back', (t) => {
-  for (const variant of ['new file', 'staged', ...(process.platform === 'win32' ? [] : ['mode'])]) {
-    const w = tornPull(t, 'copy');
-    if (variant === 'new file') put(w.file('alpha', 'notes.md'), 'mine');
-    if (variant === 'staged') gitIn(w.lib, ['add', join('skills', 'alpha', 'SKILL.md')]);
-    if (variant === 'mode') chmodSync(w.file('alpha', 'SKILL.md'), 0o755);
-    const u = w.run(['update']);
-    assert.doesNotMatch(u.out, /rolled back/, variant);
-    assert.notEqual(gitOut(w.lib, ['rev-parse', 'HEAD']), w.v2, `${variant}: not pulled over the user's change`);
-    if (variant === 'new file') assert.equal(read(w.file('alpha', 'notes.md')), 'mine');
-    if (variant === 'staged') assert.notEqual(gitOut(w.lib, ['diff', '--cached', '--name-only']), '', 'the staged change is kept');
-  }
-});
 
 test('the SessionStart hook autoupdate writes only notifies, and so does an older shell-string hook', unixOnly, (t) => {
   const w = cloneBehind(t, 'copy');

@@ -443,51 +443,24 @@ function refreshSource({ check }) {
     if (git(['fetch', '--quiet']) === null) return { status: 'fetch-failed', branch, upstream };
     return { status: 'check', branch, upstream, behind: Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0) };
   }
-  const interrupted = rollBackInterruptedPull(upstream);
-  if (interrupted?.status) return { ...interrupted, branch };
   if (git(['status', '--porcelain'])) return { status: 'dirty', branch };
   const before = sourceCommit();
   // `git pull --quiet` prints nothing on success, so '' is success and only
   // null (a thrown non-zero exit) is failure.
   if (git(['pull', '--ff-only', '--quiet']) === null) return { status: 'pull-failed', branch, upstream };
   const after = sourceCommit();
-  return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream, ...(interrupted ? { rolledBack: interrupted.rolledBack } : {}) };
+  return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream };
 }
 
-// ASTF-131: an update must never report success over a half-applied pull, nor remove a lock.
-//   - .git/index.lock present (a git operation running, or one that was killed): refuse, sync nothing, exit 1. The lock is
-//     never removed here: nothing can prove its holder is gone on every platform.
-//   - No lock, but the tree differs from HEAD (a killed pull whose lock was cleared): restored to HEAD, then pulled, ONLY when
-//     nothing is staged and every difference is exactly the upstream tree entry (type, mode and blob; checked with lstat,
-//     so a symlink or a mode change is never taken for the pull's). The pull then writes the same bytes again.
-// null: nothing to do. { rolledBack: n }: restored, the pull goes ahead. { status }: not pulling.
-function rollBackInterruptedPull(upstream) {
+// ASTF-131: an update never copies from a checkout that a git operation is changing, and never reports success over a
+// half-applied pull. A pull killed mid-checkout leaves .git/index.lock and some files at the upstream version: while the lock
+// exists, `update` refuses (exit 1, nothing synced). It never removes the lock and never restores files itself: nothing can
+// prove on every platform that the holder is gone, or that a difference is the pull's and not the user's. Recovery is the
+// owner's (the message says how). Copy installs are protected by their own staged swap and its recovery (applySkill).
+function sourceLocked() {
+  if (sourceIsEphemeral() || !isGitClone()) return false;
   const gitDir = git(['rev-parse', '--absolute-git-dir']);
-  if (!gitDir) return null;
-  if (existsSync(join(gitDir, 'index.lock')) || isLink(join(gitDir, 'index.lock'))) return { status: 'git-busy' };
-  const list = (args) => { const out = git(args); return out === null ? null : out.split('\0').filter(Boolean); };
-  const staged = list(['diff', '--cached', '--name-only', '-z', 'HEAD']);
-  const changed = list(['diff', '--name-only', '-z', 'HEAD']);
-  const added = list(['ls-files', '--others', '--exclude-standard', '-z']);
-  if (staged === null || changed === null || added === null) return { status: 'interrupted-unknown' };
-  if (!changed.length && !added.length) return null;
-  if (staged.length) return null; // the user's own work: the ordinary "uncommitted changes" path
-  const fileMode = git(['config', '--bool', 'core.fileMode']) !== 'false';
-  const fromUpstream = (p) => {
-    const entry = git(['ls-tree', upstream, '--', p]);           // "<mode> <type> <blob>\t<path>", '' when absent upstream
-    if (entry === null) return false;
-    let st = null;
-    try { st = lstatSync(join(REPO_ROOT, p)); } catch { /* absent in the work tree */ }
-    if (!st) return entry === '';
-    const m = /^(\d{6}) blob ([0-9a-f]{40,64})\t/.exec(entry);
-    if (!m || !st.isFile()) return false;                         // a directory, a symlink or a submodule is never the pull's
-    if (fileMode && m[1] !== ((st.mode & 0o111) ? '100755' : '100644')) return false;
-    return git(['hash-object', '--', p]) === m[2];
-  };
-  if (![...changed, ...added].every(fromUpstream)) return null;   // not provably the pull's: the "uncommitted changes" path
-  if (changed.length && git(['checkout', 'HEAD', '--', ...changed]) === null) return { status: 'interrupted-unknown' };
-  for (const p of added) rmSync(join(REPO_ROOT, p), { force: true });
-  return { rolledBack: changed.length + added.length };
+  return !!gitDir && (existsSync(join(gitDir, 'index.lock')) || isLink(join(gitDir, 'index.lock')));
 }
 
 // A user-facing error: reported as a message, not a stack trace, and — unlike
@@ -831,6 +804,11 @@ function runUpdate(args) {
   // 1. Refresh the source. Unlike install, update's default scope is every known
   //    target directory that exists — you install per-tool, but you update "my
   //    skills", wherever they landed.
+  if (!check && sourceLocked()) { // every path below copies from the checkout (pull, --no-pull, no upstream, dirty)
+    reportSource({ status: 'git-busy' }, say);
+    process.exitCode = 1;
+    return;
+  }
   const before = sourceCommit();
   // --no-pull means "re-sync from the checkout as it stands" — so skip the
   // source refresh entirely rather than running it and ignoring the result.
@@ -839,7 +817,6 @@ function runUpdate(args) {
     : refreshSource({ check });
   reportSource(pull, say);
   // A half-done git operation in the source: nothing is synced from a tree that may be torn (ASTF-131).
-  if (pull.status === 'git-busy' || pull.status === 'interrupted-unknown') { process.exitCode = 1; return; }
 
   // Read the library only AFTER the refresh: a skill that arrives with the pull
   // has to be visible to the run that pulled it, or it is adopted one run late.
@@ -1244,7 +1221,6 @@ function isLink(p) {
 // refresh was deliberately declined — a silent skip would read as "up to date".
 function reportSource(r, say = console.log) {
   const at = r.branch ? ` (${r.branch})` : '';
-  if (r.rolledBack !== undefined) say(`♻️  source: rolled back an interrupted update (${r.rolledBack} file(s) restored to ${r.before?.slice(0, 7)}).`);
   switch (r.status) {
     case 'no-pull':
       say(`📦 source: --no-pull — re-syncing from ${REPO_ROOT}${at} as it stands.`); break;
@@ -1265,9 +1241,7 @@ function reportSource(r, say = console.log) {
     case 'pulled':
       say(`📦 source: pulled ${r.before?.slice(0, 7)} → ${r.after?.slice(0, 7)}${at}.`); break;
     case 'git-busy':
-      say(`📦 source: ${REPO_ROOT}/.git/index.lock exists — a git operation is running there, or one was interrupted. Not pulling, nothing synced. When no git command is running there, remove the lock and run update again.`); break;
-    case 'interrupted-unknown':
-      say(`📦 source: the state of ${REPO_ROOT}${at} could not be read — not pulling, nothing synced.`); break;
+      say(`📦 source: ${REPO_ROOT}/.git/index.lock exists — a git operation is running there, or one was interrupted. Nothing synced. When no git command is running there: remove the lock, run \`git -C ${REPO_ROOT} status\`, and \`git -C ${REPO_ROOT} checkout -- .\` if the only changes are an interrupted pull's; then run update again.`); break;
     case 'check':
       say(r.behind
         ? `📦 source: ${r.behind} commit(s) behind ${r.upstream}${at} — a real run would fast-forward.`

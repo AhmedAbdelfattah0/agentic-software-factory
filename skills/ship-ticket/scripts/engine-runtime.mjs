@@ -386,19 +386,42 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
  * (no such flags, no run, a run from before pinning, or this already is the pinned copy). A pin that cannot be resolved is
  * `{ code: 1 }` with the refusal on stderr: a pinned run never runs on other code.
  */
-export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m) } = {}) {
+/**
+ * The run an argv names, for the shared CLI entry rule: `--repo <dir> --ticket <key>`, else an approved plan given by path
+ * (`--plan` or `--run-state`, `<repo>/.specs/plans/<ticket>.md` or `.spec/plans/`: the plan names its ticket, its repository
+ * is the one it is in). null when the argv names no run (a plan-time or wave-level command).
+ */
+export function runLocator(argvIn) {
+  // only this command's own flags: after `--` come a wrapped command's (host-admit.mjs run ... -- node run-engine.mjs ...)
+  const argv = argvIn.includes('--') ? argvIn.slice(0, argvIn.indexOf('--')) : argvIn;
+  const flag = (f) => { const i = argv.indexOf(f); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
+  const repo = flag('--repo'), ticket = flag('--ticket');
+  if (repo !== null && ticket !== null) return { repo, ticket };
+  const plan = flag('--plan') ?? flag('--run-state');
+  const m = plan === null ? null : /(?:^|[\\/])\.specs?[\\/]plans[\\/]([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.md$/.exec(resolve(plan));
+  if (!m) return null;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dirname(resolve(plan)), env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 ? { repo: r.stdout.trim(), ticket: m[1] } : null;
+}
+
+export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m), rebuild = true } = {}) {
   const script = fileURLToPath(moduleUrl);
   const name = script.split(/[\\/]/).pop().replace(/\.mjs$/, '');
   // a run named twice could be routed by one occurrence and executed by another: refused outright
-  if (argv.filter((a) => a === '--repo').length > 1 || argv.filter((a) => a === '--ticket').length > 1) {
+  const own = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
+  if (own.filter((a) => a === '--repo').length > 1 || own.filter((a) => a === '--ticket').length > 1) {
     stderr(`${name}: --repo and --ticket may be given once each; nothing was run\n`);
     return { code: 2 };
   }
-  const flag = (f) => { const i = argv.indexOf(f); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
-  const repo = flag('--repo'), ticket = flag('--ticket');
-  if (repo === null || ticket === null) return null;
+  if (['--plan', '--run-state'].some((f) => own.filter((a) => a === f).length > 1)) {
+    stderr(`${name}: --plan and --run-state may be given once each; nothing was run\n`);
+    return { code: 2 };
+  }
+  const run = runLocator(argv);
+  if (run === null) return null;
   let found;
-  try { found = resolvePinned(repo, ticket, moduleUrl); } catch (e) {
+  try { found = resolvePinned(run.repo, run.ticket, moduleUrl, { rebuild }); } catch (e) {
     stderr(`${name}: ${e.message}\n`);
     return { code: 2 }; // a refusal, as every refused gate and step of this skill (never 1: for some scripts 1 means a finding)
   }

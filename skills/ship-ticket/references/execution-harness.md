@@ -515,10 +515,8 @@ started on.
   digest is sha256 over each file's relative path and sha256, sorted by path.
   `.ship-ticket-runtime.json` inside the copy records its provenance (`skill_commit`,
   `source_clean`, `pinned_at`). It is not part of the digest and is published in the same rename
-  as the copy. Publication and repair hold a per-digest lock (`.lock-<hex>`), so a concurrent
-  repair never moves aside a copy another process has just verified. The first pin of a digest
-  names the commit: a later checkout with identical bytes reuses the copy and its recorded commit,
-  which still rebuilds the same bytes.
+  as the copy. The first pin of a digest names the commit: a later checkout with identical bytes
+  reuses the copy and its recorded commit, which still rebuilds the same bytes.
 - **Init from the copy.** CLI `init` runs inside the copy it just made, so a run is initialized by
   exactly the code it records. Each engine records the digest of its own files when its module is
   evaluated. `init` refuses (`runtime_source_changed`, nothing recorded) to pin bytes that differ
@@ -540,16 +538,23 @@ started on.
   - the engine's locked state load and `archive --retire`;
   - `carrier.mjs` dispatch, every phase, and its REPAIR authorization (`readRunState`);
   - `merge-ops.mjs`, at the engine state it reads from its input (held, nothing acted on);
-  - `publish-ops.mjs`, at the publication spec, which names its ticket and worktree (`not_applied`);
-  - the supervisor's per-ticket step (parked).
+  - `publish-ops.mjs`, at the publication spec, which names its ticket and worktree (`not_applied`;
+    a spec that names no run, written before this change or by hand, is never published: `bad_spec`);
+  - `merge-ops.mjs probe`, whose input names the run (a wait, never a verdict);
+  - the supervisor's per-ticket step (parked), and host-claim reclamation (a claim whose run is pinned
+    to another version is kept, never judged).
   `readRunState` is the one guarded read, with three outcomes: no state, a state this code may act
   on, or a refusal (`state_placement_ambiguous`, `state_unreadable`, `runtime_*`).
   `run-engine-runtime.test.mjs` lists every module that resolves engine state itself, with the
   reason it cannot act on a pinned run with other code. A new resolver fails that test until it is
   guarded and listed.
 - **One CLI entry rule.** `harness.mjs` `isEntrypoint`, which every script's CLI entry already
-  calls, runs a script invoked with `--repo <dir> --ticket <key>` for a pinned run from that run's
-  copy instead. The same script of the copy runs as a child, with the same argv, environment and
+  calls, runs a script whose argv names a pinned run from that run's copy instead. The argv names a
+  run by `--repo <dir> --ticket <key>`, or by an approved plan's path (`--plan` or `--run-state`,
+  `<repo>/.specs/plans/<ticket>.md`): `brief.mjs build`, `ship-ready-check.mjs`, `security-plan.mjs`.
+  Only the script's own flags count: those after `--` belong to a wrapped command.
+  `fast-checks.mjs verify` and `base-drift.mjs` name no run: they evaluate a worker report or the
+  repository, not engine state. The same script of the copy runs as a child, with the same argv, environment and
   stdio. Its exit code is returned, and a signal that ended it ends the caller too. An unresolvable
   pin exits 2 with the refusal on stderr. `run-engine.mjs` hands over in process instead. This is
   the convenience path; the guard above is the enforcement.
@@ -557,8 +562,12 @@ started on.
   from the manifest's raw ticket locators, before their own code reads or validates the wave or
   touches the journal (`waveRuntimeChoice`). They then run the same command from the copy its runs
   are pinned to. A wave whose runs are pinned to several versions is refused before anything is
-  settled or written (`wave_runtime_mixed`): a wave runs on one version. `wave.mjs` `readTicket`
-  reads a pinned run through its copy's `wave.mjs ticket`.
+  settled or written (`wave_runtime_mixed`): a wave runs on one version, and a mixed wave's sweep
+  and status are the owner's, ticket by ticket. A ticket whose worktree is gone while ops of it are
+  unsettled refuses the tick (`ticket_version_unknown`): its version cannot be shown, so nothing of
+  it is settled. `wave.mjs` `readTicket`, `verifyWave` and `waveStatus` follow the same choice,
+  read-only (a missing copy is reported, never rebuilt there). A library call of `tick`/`sweep`
+  with injected dependencies is refused rather than handed over without them.
 - **Library callers.** `engine-accepted.mjs` `readRun`, which the supervisor uses, hands a pinned
   run's accepted view to the copy's own `readRun`, along with any injected `statusFn`. When the
   copy cannot be resolved, the view is a stop (`runtime_unavailable`), never this code's view. No
@@ -580,6 +589,10 @@ started on.
   ambiguous placement, unparsable JSON), the installed engine runs and reports the problem as
   before. A run whose state has no `runtime` (started before this change) runs on the installed
   engine and is never back-filled. `preflight` writes no run and always runs installed.
+- **Boundary.** The guarantee covers the documented invocations (SKILL.md and these references),
+  the launchd jobs and what they spawn. A program that imports this skill's modules in-process (an
+  in-process library `init` is unpinned), or hand-writes their inputs, is outside it, as is a
+  same-user edit of `state.json` (above).
 - **Trust.** The bytes are verified when a command starts. Later loads (lazy imports, spawned
   scripts) re-read the files and are not re-verified. The store sits in the same user-writable git
   dir as `state.json` and has the same trust level: a same-user process can rewrite either.
@@ -594,11 +607,12 @@ started on.
     before the next update. A copy whose bytes match `pending` becomes the baseline before the next
     `pending` is written.
   - A link install's `git pull` killed mid-checkout leaves `.git/index.lock` and some files at the
-    upstream version. While a lock exists, `update` refuses: exit 1, nothing synced. It never
-    removes a lock, because nothing proves on every platform that its holder is gone. Once the
-    lock is gone, a tree whose every difference is exactly the upstream tree entry (type, mode and
-    blob, checked with `lstat`) and nothing staged is restored to HEAD and pulled. Any other
-    difference is the user's and takes the ordinary uncommitted-changes path.
+    upstream version. While the lock exists, every `update` path that copies from the checkout
+    (pull, `--no-pull`, no upstream) refuses: exit 1, nothing synced. `update` never removes the lock
+    and never restores files itself: nothing proves on every platform that the holder is gone, or
+    that a difference is the pull's and not the user's. The message gives the owner the recovery.
+    Copy installs roll back by themselves (the staged swap and `pending`); a link install's killed
+    pull is the owner's to resolve. Active runs are unaffected either way: they run from their copy.
 - **Rollback boundary.** An engine without this change ignores `runtime` and runs a pinned run on
   the installed code, as every engine did before. The pinned copies are inert files. Deleting
   `runtime/` only forces a rebuild, or a `runtime_unavailable` refusal, for runs that need them.

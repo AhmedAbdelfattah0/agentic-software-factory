@@ -24,7 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
 import { skillCommit } from './engine-policy.mjs';
-import { runtimeRoot, pinnedDigest, pinRuntime, sourceDigest } from './engine-runtime.mjs';
+import { runtimeRoot, pinnedDigest, pinRuntime, sourceDigest, runLocator } from './engine-runtime.mjs';
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 const SKILL = join(SCRIPTS, '..');
@@ -420,6 +420,8 @@ test('every run-scoped operation of the installed (B) skill refuses an A run, ac
   const { child } = await B('publish-ops.mjs');
   const pub = child('run', { op: 'push', ticket: 'T-1', worktree: fx.repo, branch: 'feature/x', oid: 'b'.repeat(40) });
   assert.deepEqual([pub.outcome, pub.code], ['not_applied', 'runtime_mismatch']);
+  const ticketless = child('run', { op: 'push', worktree: fx.repo, branch: 'feature/x', oid: 'b'.repeat(40) });
+  assert.deepEqual([ticketless.outcome, ticketless.code], ['not_applied', 'bad_spec'], 'a spec that names no run is never published');
   // wave status of a wave of this run: reported by A (the B probe never fires)
   const file = join(fx.root, 'W.wave.json');
   writeFileSync(file, JSON.stringify({ schema: 'ship-ticket-wave-v1', wave_id: 'W', tickets: [{ key: 'T-1', worktree: fx.repo, run_id: 'run-1', plan: '.specs/plans/T-1.md', deps: [] }] }));
@@ -496,4 +498,55 @@ test('every module that resolves engine state itself is listed with its guarante
   const initing = files.filter((f) => /import \{[^}]*\binit\b[^}]*\} from '\.\/run-engine\.mjs'|\binit\(\{ *repoRoot/.test(readFileSync(f, 'utf8'))).map(rel)
     .filter((r) => r !== 'run-engine.mjs').sort();
   assert.deepEqual(initing, Object.keys(INPROCESS_INIT).sort());
+});
+
+/**
+ * ASTF-131: every script with a CLI entry, how it names a run, and what installed code does for a PINNED run. The rule is in
+ * code (harness.mjs isEntrypoint / engine-runtime.mjs runLocator, and the guarded reads); this list is what keeps it complete:
+ * a new entry file fails here until it is classified.
+ */
+const ENTRY_POINTS = Object.freeze({
+  'run-engine.mjs': 'flags: hands over in-process (cli), every state load guarded',
+  'engine-accepted.mjs': 'flags: entry rule; readRun delegates to the copy',
+  'run-log.mjs': 'flags: entry rule (telemetry rows carry the writer\'s commit)',
+  'check-pr-scope.mjs': 'check: flags, entry rule; lint/contract: plan-time, no run',
+  'brief.mjs': 'build: --plan path, entry rule; lint/plan-digest: plan-time, no run',
+  'ship-ready-check.mjs': '--run-state plan path: entry rule',
+  'security-plan.mjs': '--plan path: entry rule',
+  'carrier.mjs': 'config file: refused in-function (dispatch, inspect, REPAIR) unless the copy',
+  'merge-ops.mjs': 'input file: refused in-function (run: the state file; probe: the named run) unless the copy',
+  'publish-ops.mjs': 'spec file: refused in-function (the spec names its run) unless the copy',
+  'supervisor.mjs': 'wave: tick/sweep handed to the runs\' copy before the wave is read; stepTicket guarded',
+  'wave.mjs': 'wave: verify/status follow the runs\' copy; ticket: flags, entry rule (read-only)',
+  'usage.mjs': 'no run: imports telemetry rows into a ledger file, each stamped with the writer\'s commit',
+  'eval.mjs': 'no run: read-only measurement report across runs of any version',
+  'fast-checks.mjs': 'run: flags when given, entry rule; verify: a worker report, no engine state',
+  'base-drift.mjs': 'no run: compares the repository with a DAG, no engine state',
+  'host-admit.mjs': 'host-wide claim store; a wrapped command after -- is its own entry; claims of a pinned run are judged by its copy only',
+  'harness.mjs': 'host-wide scheduling library entry, no run',
+  'docker-lifecycle.mjs': 'host-wide container labels, no run',
+  'ci-snapshot.mjs': 'no run: a CI snapshot of a commit',
+  'ci-classify.mjs': 'no run: classifies a CI snapshot',
+  'load-record.mjs': 'no run: a measurement record of the skill',
+  'engine-bench.mjs': 'no run: a benchmark in temporary repositories',
+  'test-kinds.mjs': '--plan path: entry rule',
+  'legacy-golden.mjs': 'no run: captures the legacy golden from a git archive of the base',
+});
+
+test('every CLI entry point is classified: how it names a run and what installed code does for a pinned one', () => {
+  const entries = readdirSync(SCRIPTS).filter((f) => /\.mjs$/.test(f) && !/\.test\.mjs$|\.test-helper\.mjs$/.test(f))
+    .filter((f) => /isEntrypoint\(import\.meta\.url|import\.meta\.url === pathToFileURL\(process\.argv\[1\]\)/.test(readFileSync(join(SCRIPTS, f), 'utf8'))).sort();
+  assert.deepEqual(entries, Object.keys(ENTRY_POINTS).sort());
+  const src = (f) => readFileSync(join(SCRIPTS, f), 'utf8');
+  assert.match(src('run-engine.mjs'), /isEntrypoint\(import\.meta\.url, \{ pinned: false \}\)/, 'run-engine hands over in-process');
+  for (const f of ['carrier.mjs', 'merge-ops.mjs', 'publish-ops.mjs', 'supervisor.mjs', 'host-claims.mjs'])
+    assert.match(src(f), /readRunState|checkRuntime/, `${f} guards the run it acts on`);
+});
+
+test('runLocator names a run by flags or by an approved plan path, never by a wrapped command\'s flags', (t) => {
+  const fx = fixture(t, { commit: true });
+  assert.deepEqual(runLocator(['check', '--repo', fx.repo, '--ticket', 'T-1']), { repo: fx.repo, ticket: 'T-1' });
+  assert.deepEqual(runLocator(['build', '--dag', fx.dagFile, '--plan', fx.planFile]), { repo: realpathSync(fx.repo), ticket: 'T-1' });
+  assert.equal(runLocator(['run', '--class', 'heavy', '--', 'node', 'run-engine.mjs', 'drive', '--repo', fx.repo, '--ticket', 'T-1']), null);
+  assert.equal(runLocator(['lint', join(fx.root, 'brief.md')]), null);
 });
