@@ -27,7 +27,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
-import { gateShipReady, redOwed } from './gate.mjs';
+import { gateShipReady } from './gate.mjs';
 import { redPending } from './engine-attempts.mjs';
 import * as SP from './security-plan.mjs';
 
@@ -182,24 +182,35 @@ test('R9 a proof command that rewrites a git-ignored leaf spec (candidate unchan
   const IGN = 'spec-ignored/leaf.test.mjs';
   const tap = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN], format: 'tap' };
   const rewrite = { cmd: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(IGN)}, ${JSON.stringify(PASSING)})`] };
-  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { a_rewrite: rewrite, unit: tap } },
-    nodes: [{ id: 'r', writes: [IGN], redSpecs: [{ file: IGN, name: 'leaf' }] }, { id: 'impl', writes: ['src/impl.txt'] }],
+  shipAfterRewrite(t, IGN, tap, rewrite);
+});
+
+test('R10 a proof command that replaces a git-ignored leaf spec with a directory is refused red_missing (no throw); the proof binds nothing', { skip: WIN_SKIP }, (t) => {
+  const IGN = 'spec-ignored/leaf.test.mjs';
+  const tap = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN], format: 'tap' };
+  const toDir = { cmd: process.execPath, args: ['-e', `const fs = require('fs'); fs.rmSync(${JSON.stringify(IGN)}); fs.mkdirSync(${JSON.stringify(IGN)}); fs.writeFileSync(${JSON.stringify(IGN + '/x.test.mjs')}, ${JSON.stringify(PASSING)})`] };
+  shipAfterRewrite(t, IGN, { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN + '/x.test.mjs'], format: 'tap' }, toDir, tap);
+});
+
+function shipAfterRewrite(t, IGN, tap, rewrite, redTap = tap) {
+  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { a_rewrite: rewrite, unit: tap, red: redTap } },
+    nodes: [{ id: 'r', writes: ['spec-ignored'], redSpecs: [{ file: IGN, name: 'leaf' }] }, { id: 'impl', writes: ['src/impl.txt'] }],
     behaviour: { r: { write: { [IGN]: FAILING } }, impl: { write: { 'src/impl.txt': 'x' } } } });
   writeFileSync(join(fx.repo, '.gitignore'), 'spec-ignored/\n');
   spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', '-A'], { cwd: fx.repo });
   spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'fixture base'], { cwd: fx.repo });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted');
+  assert.equal(fx.gate('red', { node: 'r', command: 'red' }).out?.code, 'red_accepted');
   reviewed(fx, 1);
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'red_missing', JSON.stringify(r.out));
   const S = fx.readState();
-  assert.equal(proofs(fx), 2, 'the proof ran both commands (one moved the spec)');
+  assert.equal(proofs(fx), 3, 'the proof ran every command (one moved the spec)');
   assert.equal(S.local_proof?.candidate_id, null);
   assert.deepEqual(S.local_proof?.dropped, ['red_missing']);
   assert.equal(S.ship_ready ?? null, null);
-});
+}
 
 test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, before missing_local_proof, fail closed', () => {
   const PINNED = ['.specs/plans/AIS-1.md', 'session-log.md'];
@@ -226,6 +237,6 @@ test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, befor
 
   // one definition: status's red_pending and ship-ready's red_missing read the same set
   const S = ship({ nodes: { a: node('done'), b: node('done'), c: node('cancelled'), d: node('done', []) }, gates: { red: { b: {} } } });
-  assert.deepEqual(redOwed(S), ['a']);
-  assert.deepEqual(redPending(S), redOwed(S));
+  assert.deepEqual(redPending(S), ['a']);
+  assert.deepEqual(gateShipReady({ state: S, current: cur }).reasons, ['red_missing'], 'ship-ready refuses on the set status reports');
 });

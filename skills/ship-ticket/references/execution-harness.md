@@ -1083,7 +1083,8 @@ provider facts, not token budgets.
   done node that declares `redSpecs` has accepted RED, leaf nodes included (`red_missing`,
   the same set `status` reports as `red_pending`; a node with no done dependent (which the drive never
   revalidates) whose accepted RED no longer matches its spec bytes is invalidated first; refused before the proof or any evidence
-  runner runs), local
+  runner runs, and checked again after the proof, which then binds nothing:
+  `dropped: ["red_missing"]`), local
   proof is bound to that candidate, and every required risk evidence is present (a `-spec`
   kind needs accepted RED on that file; any other kind must name an existing file inside the
   repository, checked by the engine).

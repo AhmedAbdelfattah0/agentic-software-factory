@@ -388,7 +388,8 @@ function leafRedRefusal(E) {
     if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length) continue;
     const ev = S.gates?.red?.[d];
     if (!ev || typeof ev !== 'object' || !Object.hasOwn(S.gates.red, d)) continue;
-    const what = redChanges(E, ev, readers);
+    let what;
+    try { what = redChanges(E, ev, readers); } catch { what = { changed: Object.keys(ev.spec_digests ?? {}), moved: false }; } // an unreadable spec (a directory now) has changed
     if (what?.changed.length) invalidateRed(E, d, what);
   }
   const owed = redOwed(S);
