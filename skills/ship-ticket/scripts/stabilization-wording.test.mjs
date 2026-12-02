@@ -165,8 +165,11 @@ test('ASTF-132: the tracker closes only after merge and any required deployment;
   assert.ok(ship.includes('| Automatic Merge | merged | required | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |'));
   assert.ok(ship.includes('| either | not merged (CI red, merge prevented or parked) | any | none | the reason |'));
   assert.ok(ship.includes('Before any transition, read the item\'s current status: an item already in its completed-category state is never transitioned again.'));
-  assert.ok(ship.includes('a ticket with a required deployment gets a non-closing link'));
-  assert.ok(ship.includes('Every PR, single-ticket or stack, carries the tracker\'s closing reference only for a ticket with no required deployment; a ticket with a required deployment gets a non-closing link only.'));
+  assert.ok(ship.includes('list every ticket key with a non-closing link ("Complete the tracker item"); the PR never closes a ticket.'));
+  assert.ok(ship.includes('Each ticket has exactly one closer.'));
+  assert.ok(ship.includes('Under Automatic Merge with no required deployment the closer is the Factory\'s one completion transition after the merge; in every other case the closer is the owner, after the merge and any required deployment are verified.'));
+  assert.ok(ship.includes('The not-merged row is never COMPLETE'));
+  assert.ok(ship.includes('read the item first and report the state found'));
   assert.ok(skill.includes('close the ticket only after its PR is merged and any required deployment is verified, never on green CI alone.'));
   assert.ok(skill.includes('| **COMPLETE** | PR and CI succeeded and the tracker action the delivery obligations permit was applied ([references/ship.md](references/ship.md) "Complete the tracker item") | yes |'));
   assert.ok(skill.includes('When CI is green, apply the tracker action the delivery obligations permit ([references/ship.md](references/ship.md) "Complete the tracker item") and report the PR. Under Owner Merge that action is awaiting owner merge, never Done before the merge.'));
@@ -189,7 +192,8 @@ test('ASTF-132: no instruction anywhere closes the tracker on green CI', () => {
   for (const f of ['AGENTS.md', 'README.md', 'KNOWN-ISSUES.md']) files.push(`${root}${f}`);
   const OLD = [/When CI is green, transition/i, /Transition only after CI is green/i, /close the ticket after CI passes/i,
     /after CI is green, transition/i, /closes the tracker item after the PR's CI passes/i, /before the tracker item is (closed|completed)/i,
-    /green CI and completed tracker item/i, /closes every ticket in the stack/i, /PR, CI and tracker completion succeeded/i, /\| Transition to Done \|/];
+    /green CI and completed tracker item/i, /closes every ticket in the stack/i, /closing reference so the PR links and closes/i,
+    /PR CI must pass,<br\/>then tracker close/i, /PR CI must pass before<br\/>tracker close/i, /PR, CI and tracker completion succeeded/i, /\| Transition to Done \|/];
   assert.ok(files.length > 20, 'the walk read the docs tree');
   for (const f of files) {
     const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));

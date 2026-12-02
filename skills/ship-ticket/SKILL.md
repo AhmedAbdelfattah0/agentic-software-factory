@@ -777,7 +777,7 @@ waves especially:
   are all unmerged, are waiting on the same base, and touch shared files
   (registration files, migrations, grants lists), stack them on one branch.
   Rebase once, run the gates once, do one review, and open one PR that
-  lists every ticket in the stack (closing references per
+  lists every ticket in the stack with non-closing links (closers per
   [references/ship.md](references/ship.md) "Complete the tracker item"). Each ticket keeps its own plan and, when
   UI is in scope for it, its own UI parity artifact. SHIP follows the
   multi-ticket contract in [references/ship.md](references/ship.md).
