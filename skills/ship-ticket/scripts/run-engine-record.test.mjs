@@ -97,7 +97,8 @@ function normalizer(root) {
     .replace(/\b[0-9a-f]{64}\b/g, (m) => tag('sha', m))
     .replace(/\b[0-9a-f]{40}\b/g, (m) => tag('hex', m))
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (m) => tag('uuid', m))
-    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, '<ts>');
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, '<ts>')
+    .replace(/(<hex#\d+>|\b[0-9a-f]{40}\b) refs\/heads\/[^\s"]+/g, '$1 refs/heads/<branch>'); // the initial branch name is per-machine
   const VOLATILE = new Set(['pid', 'pgid', 'leader_start', 'nonce', 'process_start_time']);
   const walk = (v, key) => {
     if (VOLATILE.has(key) && v !== null && v !== undefined) return `<${key}>`;
@@ -348,8 +349,8 @@ function goldenRun(t, config) {
 
 test('[R9] the golden file hash is pinned (main plus the one proof started_at line), and the golden scenario with config.auditRecord false reproduces it (only the bound config names the key)', { skip: WIN_SKIP }, (t) => {
   const text = readFileSync(GOLDEN, 'utf8').replace(/\r\n/g, '\n');
-  assert.equal(createHash('sha256').update(text).digest('hex'), 'd4a6ad070760758cb7bac18a95591b997a335ad3cffec2e81e8a103bcbe56d94',
-    'run-engine-units.golden.json is main@888df9e plus the one proof-attempt started_at line (Phase 0 slice 1 telemetry)');
+  assert.equal(createHash('sha256').update(text).digest('hex'), '16541eb08ecca5dd7b6d83739bb42f83517e876eecab515c36fc799b38febd89',
+    'run-engine-units.golden.json is main@888df9e plus the one proof-attempt started_at line (Phase 0 slice 1 telemetry) and the HEAD/stash pre-snapshot entries (worker git integrity)');
   const got = goldenRun(t, { auditRecord: false });
   assert.equal(got.state.config.auditRecord, false, 'the bound config records the explicit false');
   delete got.state.config.auditRecord;

@@ -85,7 +85,8 @@ function normalizer(root) {
     .replace(/\b[0-9a-f]{64}\b/g, (m) => tag('sha', m))
     .replace(/\b[0-9a-f]{40}\b/g, (m) => tag('hex', m))
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (m) => tag('uuid', m))
-    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, '<ts>');
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, '<ts>')
+    .replace(/(<hex#\d+>|\b[0-9a-f]{40}\b) refs\/heads\/[^\s"]+/g, '$1 refs/heads/<branch>'); // the initial branch name is per-machine (git init.defaultBranch)
   const VOLATILE = new Set(['pid', 'pgid', 'leader_start', 'nonce', 'process_start_time']);
   const walk = (v, key) => {
     if (VOLATILE.has(key) && v !== null && v !== undefined) return `<${key}>`;

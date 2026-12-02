@@ -1340,7 +1340,7 @@ function reuseLines(recon) {
 }
 
 const WORKER_RULES = [
-  'Do not commit, switch branches, install dependencies, run a whole-repository formatter or generator, or change an approved integration contract.',
+  'Do not commit, stash, push, merge, rebase, reset, switch branches, install dependencies, run a whole-repository formatter or generator, or change an approved integration contract.',
   'The orchestrator owns shared seams, barriers, reconciliation and all Git operations.',
   'Write the failing test first when a RED spec is listed, and run it to see it fail before you write the code.',
   'Run only the test files listed under Required tests, never the whole suite, unless the brief says so.',

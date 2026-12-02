@@ -102,11 +102,12 @@ test('REPAIR redSpecs require non-empty RED evidence before dispatch', (t) => {
 test('verified adapters build exact verified flags and reject smuggled arguments', (t) => {
   const fx = fixture(t);
   const c = prepareDispatch(config(fx, { modelMap: { strong: 'opus' }, risk: ['auth'] }));
-  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'acceptEdits', '--model', 'opus']);
+  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--model', 'opus']);
   const x = prepareDispatch(config(fx, { provider: 'codex', complexity: 'low', modelMap: { economy: 'gpt-mini' } }));
   assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', '-m', 'gpt-mini', '-']);
   assert.throws(() => prepareDispatch(config(fx, { args: ['--model', 'haiku'] })), /builds its own/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'bypassPermissions' })), /permissionMode/);
+  assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'plan' })), /permissionMode/);
   assert.throws(() => prepareDispatch(config(fx, { provider: 'codex', sandbox: 'danger-full-access' })), /sandbox/);
 });
 
@@ -752,4 +753,12 @@ test('S5 repair 2 (1): authority reads demand the exact ticket and ignore every 
   writeFileSync(join(auth(fx.dirs.wt2), 'T-1.jsonl'), row('T-1'));
   assert.equal(verifyReviewExecution(fx.wt2, approval, 'review-1'), 'run-log', 'the exact record authorises');
   assert.throws(() => verifyReviewExecution(fx.wt2, { ...approval, ticket: '../T-1' }, 'review-1'), /no REVIEW phase start|ticket/, 'an unsafe ticket never builds a path');
+});
+
+test('Q-F1 claude writers default to native auto mode; an explicit DAG permissionMode still wins', (t) => {
+  const fx = fixture(t);
+  const mode = (cfg) => { const a = prepareDispatch(config(fx, cfg)).args; return a[a.indexOf('--permission-mode') + 1]; };
+  assert.equal(mode({}), 'auto');
+  assert.equal(mode({ permissionMode: 'acceptEdits' }), 'acceptEdits');
+  assert.equal(mode({ permissionMode: 'dontAsk' }), 'dontAsk');
 });

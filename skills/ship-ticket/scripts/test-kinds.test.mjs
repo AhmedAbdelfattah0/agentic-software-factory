@@ -311,8 +311,8 @@ const BDAG = { nodes: [{ id: 'api', deps: [], writes: ['src/api.js'], risk: ['au
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const brief = (o = {}) => buildBrief({ dag: BDAG, nodeId: 'api', planText: BPLAN, ...o });
 test('AC8: with nothing declared the brief is stable and byte-identical to its goldens (pre-S-01b output plus the one TAP-name sentence added in the stabilization)', () => {
-  assert.equal(sha(brief()), '9c65b957fe6ea49f3e5cf1cd4131ed19289c0e9b2991d01364db49c610ea5d2a');
-  assert.equal(sha(brief({ t0: { checks: [{ name: 'lint' }] } })), '99e5a76333b451dff9f9018669423c8f2f7d88ca12a922b11e26e83d38c93895');
+  assert.equal(sha(brief()), '1c02050493829db6e607c3420e9cc3c53d97924f1decb79983eed21a633b6a01');
+  assert.equal(sha(brief({ t0: { checks: [{ name: 'lint' }] } })), '406c16f38e9f8c80a5a9f47d5d9d1b11fabfad0cd96ec907b45759cc25f46731');
   assert.equal(brief({ testKinds: req(plan('x')) }), brief(), 'a not_declared requirement adds nothing');
   assert.equal(brief({ testKinds: null }), brief());
 });
