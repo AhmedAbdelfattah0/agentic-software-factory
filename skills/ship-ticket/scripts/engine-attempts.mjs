@@ -32,6 +32,13 @@ const transientOnce = (list, code, node, reason) => { if (!list.some(j => j.code
 
 // ---- usage telemetry ---------------------------------------------------------------------------
 
+/**
+ * ASTF-131 (BRD 23.6): the Factory version an engine usage row was produced by: the run's skill_commit and pinned runtime
+ * digest (the pinned copy is the code that ran). A run from before either field gets none: rows are never back-filled.
+ */
+const versionOf = (S) => ({ ...(Object.hasOwn(S, 'skill_commit') ? { skill_commit: S.skill_commit } : {}),
+  ...(typeof S.runtime?.digest === 'string' ? { runtime_digest: S.runtime.digest } : {}) });
+
 /** Whether `r` passes usage.mjs record validation (provider, run_id, counters, source fields). */
 function validUsage(r) {
   try { addUsageRecords([], [r]); return true; } catch { return false; }
@@ -168,7 +175,7 @@ function record(E, a, item, env) {
   a.envelope = env;
   const out = io.readIfExists(env.stdout_file);
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
-    source: 'engine', source_execution_id: a.attempt_id, ...(out === null ? {} : extractUsage(a.provider, out) ?? {}) });
+    source: 'engine', source_execution_id: a.attempt_id, ...versionOf(S), ...(out === null ? {} : extractUsage(a.provider, out) ?? {}) });
   const changed = changes(E, a);
   if (changed === null) {
     item.state = 'failed'; item.reason = 'ownership check unavailable: git could not snapshot the work tree';
@@ -330,7 +337,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
   // (passive telemetry: it gates nothing).
   S.usage.push({ provider: a.provider, run_id: S.run_id, node_id: a.node, phase: a.phase, role: a.role, attempt_id: a.attempt_id,
-    source: 'engine', source_execution_id: a.attempt_id });
+    source: 'engine', source_execution_id: a.attempt_id, ...versionOf(S) });
   const changed = changes(E, a);
   if (changed === null) {
     a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';

@@ -10,6 +10,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { aggregate, buildRun, SUMMARY_SCHEMA } from './run-summary.mjs';
@@ -22,6 +23,14 @@ import { processInfo } from './engine-quiesce.mjs';
 import { hostname } from 'node:os';
 import { isTimestamp } from './lib/shape.mjs';
 import { isEntrypoint } from './harness.mjs';
+import { skillCommit } from './engine-policy.mjs';
+
+/**
+ * ASTF-131 (BRD 23.6): the commit of the skill checkout this writer runs from, on every start and end row it writes, so a
+ * row is traceable to the Factory version that recorded it ('unknown' for a copy install). Computed once per process.
+ */
+let writerCommit;
+const writerVersion = () => ({ skill_commit: (writerCommit ??= skillCommit(dirname(fileURLToPath(import.meta.url)))) });
 
 const KINDS = new Set(['workflow', 'phase', 'activity', 'wait']);
 /**
@@ -595,6 +604,7 @@ async function start(options, { print = true, loc: given } = {}) {
       event_id: interval.eventId,
       kind: interval.kind,
       name: interval.name,
+      ...writerVersion(),
       timestamp: stamp.at.toISOString(),
       ...suppliedKeys(stamp),
       metrics,
@@ -660,6 +670,7 @@ async function end(options, { print = true, loc: given } = {}) {
       event_id: interval.eventId,
       kind: interval.kind,
       name: interval.name,
+      ...writerVersion(),
       timestamp: timestamp.toISOString(),
       ...suppliedKeys(stamp),
       duration_ms: Math.max(0, timestamp.getTime() - startedAt),

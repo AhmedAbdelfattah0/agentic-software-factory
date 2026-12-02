@@ -53,6 +53,7 @@ import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
+import { pinRuntime, pinnedEngine, skillDirOf } from './engine-runtime.mjs'; // ASTF-131
 import { samePath } from './lib/run-log-paths.mjs';
 import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
@@ -512,8 +513,10 @@ function newRunPolicy(ctx, active = false, obligations = false, pinned = false, 
   // PR-4b: config.succession records the succession twin (engine-policy.mjs SUCCESSION_OFFSET), LAST (the outermost offset)
   const succeeded = succession ? successionVersion(claimed, engine.semantics) : claimed;
   if (succeeded === null) throw coded('policy_version_unsupported', `no succession policy version for policy_version ${claimed} (config.succession needs a pinned, durable run without repoIdentity)`);
-  return { policy_version: runPolicy({ policy_version: succeeded }, engine).version,
-    skill_commit: skillCommit(dirname(fileURLToPath(import.meta.url))) };
+  const commit = skillCommit(dirname(fileURLToPath(import.meta.url)));
+  // ASTF-131: every later command of this run is served by this exact copy of the skill (engine-runtime.mjs)
+  return { policy_version: runPolicy({ policy_version: succeeded }, engine).version, skill_commit: commit,
+    runtime: pinRuntime(ctx.repoRoot, skillDirOf(import.meta.url), commit) };
 }
 
 /**
@@ -1049,7 +1052,7 @@ export function hostClaimAuthorizer(cmd, gateKind) {
   };
 }
 
-async function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
   const gateKind = cmd === 'gate' ? rest.shift() : undefined;
   const flags = {};
@@ -1099,7 +1102,13 @@ async function main(argv) {
 }
 
 if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(r => {
+  const argv = process.argv.slice(2);
+  // ASTF-131: a pinned run is served by its pinned copy of the engine, in this process (engine-runtime.mjs pinnedEngine)
+  // A gate reports runtime_unavailable as every other gate refusal (exit 2, judgment point); other commands exit 1.
+  const gateRefusal = (e) => { if (argv[0] !== 'gate' || e?.code !== 'runtime_unavailable') throw e;
+    return { gate: argv[1], ...gateNo(e.code, [e.message], { judgment_point: true }) }; };
+  Promise.resolve().then(() => pinnedEngine(argv, import.meta.url))
+    .then(url => (url ? import(url).then(m => m.main(argv)) : main(argv)), gateRefusal).then(r => {
     process.stdout.write(JSON.stringify(r, null, 2) + '\n');
     if (r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true))) process.exitCode = 2;
   }).catch(e => { process.stderr.write(`run-engine: ${e.message}\n`); process.exitCode = 1; });
