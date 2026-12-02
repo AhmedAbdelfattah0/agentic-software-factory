@@ -1643,7 +1643,7 @@ function gitShim(w) {
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   const bin = join(w.root, 'shim-bin');
   const count = join(w.root, 'fetch-count');
-  put(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" fetch "*) echo fetch >> '${count}'; [ -n "$STALL" ] && exec sleep 60;; esac\nexec '${realGit}' "$@"\n`);
+  put(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" fetch "*) echo fetch >> '${count}'; [ -n "$STALL" ] && { trap '' TERM; exec sleep 60; };; esac\nexec '${realGit}' "$@"\n`);
   spawnSync('chmod', ['755', join(bin, 'git')]);
   return { PATH: `${bin}:${process.env.PATH}`, fetches: () => (existsSync(count) ? read(count).split('\n').filter(Boolean).length : 0) };
 }
