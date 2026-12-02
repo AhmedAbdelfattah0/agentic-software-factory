@@ -23,7 +23,7 @@ import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -1319,7 +1319,13 @@ const NEW_HTTPS = 'https://github.com/AhmedAbdelfattah0/agentic-software-factory
 const NEW_SCP = 'git@github.com:AhmedAbdelfattah0/agentic-software-factory';
 
 // Fixture git sees no global or system config, so a developer's hooksPath, signing or templates never run.
-const fixtureGitEnv = (dir) => childEnv({ GIT_CEILING_DIRECTORIES: dirname(dir), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull });
+// The global config is an EMPTY FILE, not os.devNull: on Windows that is `\\.\nul`, which git cannot open
+// ("unable to access '\\.\nul': Invalid argument"), so every fixture git call failed there.
+const EMPTY_GIT_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'ais-cli-gitconfig-'));
+const EMPTY_GIT_CONFIG = join(EMPTY_GIT_CONFIG_DIR, 'gitconfig');
+writeFileSync(EMPTY_GIT_CONFIG, '');
+process.on('exit', () => { try { rmSync(EMPTY_GIT_CONFIG_DIR, { recursive: true, force: true }); } catch { /* best effort */ } });
+const fixtureGitEnv = (dir) => childEnv({ GIT_CEILING_DIRECTORIES: dirname(dir), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: EMPTY_GIT_CONFIG });
 function gitIn(dir, args) {
   const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: fixtureGitEnv(dir) });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
