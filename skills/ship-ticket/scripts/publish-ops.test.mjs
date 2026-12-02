@@ -79,6 +79,7 @@ const st = fs.existsSync(sf) ? JSON.parse(fs.readFileSync(sf, 'utf8')) : { prs: 
 const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(st)); fs.renameSync(sf + '.tmp', sf); };
 const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ ...e, pid: process.pid }) + '\\n');
 const [c1, c2] = a;
+if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process.stderr.write('fake gh: merge is never expected here'); process.exit(1); }
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
   // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection
@@ -336,12 +337,18 @@ test('the REAL pinned-base record (pinBaseRecord: remote NAME, lower-cased githu
   assert.deepEqual([T.ok, T.remote, T.identity, T.owner, T.repo, T.base, T.merge_base], [true, 'origin', IDENTITY, 'acme', 'widget', 'main', w.base]);
 });
 
-test('Automatic Merge + publication: published, then the PR-6b merge step (no merge_scope: needs-owner-authority, no merge op); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
+test('Automatic Merge + publication: published, then the PR-6b merge step is armed by the one recorded choice (ASTF-154: no scope); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
   const a = pubWorld(t, { merge_strategy: 'automatic' });
   const Ja = await settleAll(a.dir);
-  assert.equal(Ja.ship_ready.T1.merge, 'needs-owner-authority');
-  assert.ok(!Object.values(Ja.ops).some((o) => o.op.startsWith('merge')), 'outside the AC1 scope nothing is launched');
-  assert.equal(Ja.ship_ready.T1.publication.pr.number, 100);
+  const pubOps = Object.values(Ja.ops).filter((o) => o.ticket === 'T1' && o.spec_kind === 'publish');
+  assert.ok(pubOps.some((o) => o.op === 'pr' && o.result?.outcome === 'published'), JSON.stringify(pubOps.map((o) => [o.op, o.result?.outcome])));
+  assert.ok(Object.values(Ja.ops).some((o) => o.ticket === 'T1' && o.op === 'merge'), 'the explicit Automatic choice alone arms the merge step: no per-class scope');
+  assert.notEqual(Ja.ship_ready.T1?.merge, 'needs-owner-authority', 'no scope park');
+  // this fake gh answers only `pr list|create`: every merge-condition read fails, so the child holds and never reaches the act
+  const mops = Object.values(Ja.ops).filter((o) => o.ticket === 'T1' && o.op === 'merge');
+  assert.ok(mops.length > 0 && mops.every((o) => o.wait?.kind === 'held' && typeof o.wait.cause === 'string' && o.wait.cause), JSON.stringify(mops.map((o) => o.wait)));
+  assert.deepEqual(effects(a.dir).filter((e) => e.kind === 'gh:merge'), [], 'the fake logs every `gh pr merge` on entry: none was attempted');
+  assert.notEqual(Ja.ship_ready.T1?.merge, 'merged');
   const b = pubWorld(t, { publication: null });
   const Jb = await settleAll(b.dir);
   assert.equal(Jb.ship_ready.T1.merge, 'awaiting_owner_merge');

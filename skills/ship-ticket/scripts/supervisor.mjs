@@ -6,7 +6,7 @@
  * launcher (engine-io.mjs startLauncher: own process group, release handshake, atomic completion envelope), the engine's
  * process identity (engine-quiesce.mjs), the persisted deadline record (lib/deadline.mjs) and its durable I/O
  * (supervisor-journal.mjs on lib/durable-io.mjs). It adds no scheduler and no new store beyond the one wave journal. The merge
- * (PR-6b) is merge-ops.mjs: never under Owner Merge; under Automatic Merge only inside the explicit AC1 scope with every
+ * (PR-6b) is merge-ops.mjs: never under Owner Merge; under the explicit Automatic Merge choice (ASTF-154) only with every
  * §7.2 condition re-read at act time, as a launch op of this same protocol (a detached child, never under the journal lock).
  *
  * CLI (exit 0 done, 2 refused, 1 usage):
