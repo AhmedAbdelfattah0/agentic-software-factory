@@ -277,7 +277,7 @@ test('D9 (b) guard: token telemetry has exactly its passive readers, and no engi
   assert.deepEqual(src('engine-attempts.mjs').match(/\bbudgetVerdict\b/g), ['budgetVerdict']);
   const attempts = src('engine-attempts.mjs');
   const dispatch = attempts.slice(attempts.indexOf('export async function dispatchNodes'), attempts.indexOf('/** The round counters'));
-  assert.match(dispatch, /if \(!fits\(E, n, running\.keys\(\)\)\) continue;/, 'host/width/memory admission still gates dispatch');
+  assert.match(dispatch, /if \(!fits\(E, n, running\.keys\(\)\)\) continue;/, 'width and ownership conflicts (fits) still gate dispatch');
   assert.doesNotMatch(dispatch, /budget|usage|token/i);
   const repairs = attempts.slice(attempts.indexOf('export async function runRepairs'));
   assert.match(repairs, /const auth = authorize\(S, r, batchOpen\);/, 'bounded repair authorization still gates repairs');
@@ -332,6 +332,6 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
   assert.match(readFileSync(join(SKILL, 'references', 'prove.md'), 'utf8'), /the round total is reported, and neither it nor\s+token usage ever stops it/);
   assert.match(readFileSync(join(SKILL, 'references', 'sprint.md'), 'utf8'), /So do a security, approval or ownership class,/);
   // Routing and concurrency: no rule lets token cost decide width, routing or redundancy.
-  assert.match(docs.skill, /\*\*Models and concurrency\.\*\* Token usage never gates anything: concurrency is\s+governed by host resource admission, ownership and dependencies, never by token cost/);
+  assert.match(docs.skill, /\*\*Models and concurrency\.\*\* Token usage never gates anything: concurrency is\s+governed by the agreed width, ownership and dependencies, never by token cost/);
   assert.doesNotMatch(docs.skill, /Token budget comes first|capped by cost|request to save tokens|dominate cost|Keep review cheap|costs less than a\s+cheap one/);
 });
