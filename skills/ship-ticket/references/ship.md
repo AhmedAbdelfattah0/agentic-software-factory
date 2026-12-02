@@ -238,9 +238,12 @@ is verified, and the item closed, by the owner.
 | Automatic Merge | merged | required | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |
 | either | not merged (CI red, merge prevented or parked) | any | none | the reason |
 
-Under Owner Merge the item is completed after the owner merges: by the PR's
-closing reference when no deployment is required, otherwise by the owner once the
-deployment is verified. No instruction, PR body or tracker write closes the item
+Every PR, single-ticket or stack, carries the tracker's closing reference only
+for a ticket with no required deployment; a ticket with a required deployment
+gets a non-closing link only. Under Owner Merge the item is completed after the
+owner merges: by that closing reference when no deployment is required and the
+tracker supports one, otherwise by the owner once the merge and any required
+deployment are verified. No instruction, PR body or tracker write closes the item
 earlier. Before any transition, read the item's current status: an item already in its completed-category state is never transitioned again.
 The closing reference and the completion transition are therefore one close, never two.
 

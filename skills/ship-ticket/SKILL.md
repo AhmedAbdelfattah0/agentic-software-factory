@@ -777,7 +777,8 @@ waves especially:
   are all unmerged, are waiting on the same base, and touch shared files
   (registration files, migrations, grants lists), stack them on one branch.
   Rebase once, run the gates once, do one review, and open one PR that
-  closes every ticket in the stack. Each ticket keeps its own plan and, when
+  lists every ticket in the stack (closing references per
+  [references/ship.md](references/ship.md) "Complete the tracker item"). Each ticket keeps its own plan and, when
   UI is in scope for it, its own UI parity artifact. SHIP follows the
   multi-ticket contract in [references/ship.md](references/ship.md).
 - **Evidence.** Screenshots cover owned screens at two widths in the primary
@@ -1020,7 +1021,7 @@ ship threshold opened; if an in-scope residue is found after merge, ship the fix
 then report it.
 
 Under Owner Merge the user merges the PR, and the tracker item stays open until
-that merge. The user always runs any requested
+that merge and any required deployment are verified. The user always runs any requested
 context compaction. Under Automatic Merge, selected at the start (see PLAN), the
 Factory merges a covered PR only when every condition in
 [references/sprint.md](references/sprint.md) "Merge mode" holds for the exact

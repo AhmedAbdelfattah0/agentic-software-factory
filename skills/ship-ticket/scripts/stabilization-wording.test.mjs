@@ -166,6 +166,7 @@ test('ASTF-132: the tracker closes only after merge and any required deployment;
   assert.ok(ship.includes('| either | not merged (CI red, merge prevented or parked) | any | none | the reason |'));
   assert.ok(ship.includes('Before any transition, read the item\'s current status: an item already in its completed-category state is never transitioned again.'));
   assert.ok(ship.includes('a ticket with a required deployment gets a non-closing link'));
+  assert.ok(ship.includes('Every PR, single-ticket or stack, carries the tracker\'s closing reference only for a ticket with no required deployment; a ticket with a required deployment gets a non-closing link only.'));
   assert.ok(skill.includes('close the ticket only after its PR is merged and any required deployment is verified, never on green CI alone.'));
   assert.ok(skill.includes('| **COMPLETE** | PR and CI succeeded and the tracker action the delivery obligations permit was applied ([references/ship.md](references/ship.md) "Complete the tracker item") | yes |'));
   assert.ok(skill.includes('When CI is green, apply the tracker action the delivery obligations permit ([references/ship.md](references/ship.md) "Complete the tracker item") and report the PR. Under Owner Merge that action is awaiting owner merge, never Done before the merge.'));
@@ -188,7 +189,7 @@ test('ASTF-132: no instruction anywhere closes the tracker on green CI', () => {
   for (const f of ['AGENTS.md', 'README.md', 'KNOWN-ISSUES.md']) files.push(`${root}${f}`);
   const OLD = [/When CI is green, transition/i, /Transition only after CI is green/i, /close the ticket after CI passes/i,
     /after CI is green, transition/i, /closes the tracker item after the PR's CI passes/i, /before the tracker item is (closed|completed)/i,
-    /green CI and completed tracker item/i, /PR, CI and tracker completion succeeded/i, /\| Transition to Done \|/];
+    /green CI and completed tracker item/i, /closes every ticket in the stack/i, /PR, CI and tracker completion succeeded/i, /\| Transition to Done \|/];
   assert.ok(files.length > 20, 'the walk read the docs tree');
   for (const f of files) {
     const text = flat(readFileSync(f, 'utf8').replace(/\r\n/g, '\n'));
