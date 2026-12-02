@@ -21,7 +21,7 @@
 //   help                       this message
 
 import {
-  readdirSync, readFileSync, existsSync, lstatSync, rmSync,
+  readdirSync, readFileSync, existsSync, lstatSync, rmSync, statSync,
   symlinkSync, cpSync, mkdirSync, writeFileSync, readlinkSync, renameSync, rmdirSync,
 } from 'node:fs';
 import { homedir, platform } from 'node:os';
@@ -440,13 +440,46 @@ function refreshSource({ check }) {
     if (git(['fetch', '--quiet']) === null) return { status: 'fetch-failed', branch, upstream };
     return { status: 'check', branch, upstream, behind: Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0) };
   }
+  const interrupted = rollBackInterruptedPull(upstream);
+  if (interrupted?.status) return { ...interrupted, branch };
   if (git(['status', '--porcelain'])) return { status: 'dirty', branch };
   const before = sourceCommit();
   // `git pull --quiet` prints nothing on success, so '' is success and only
   // null (a thrown non-zero exit) is failure.
   if (git(['pull', '--ff-only', '--quiet']) === null) return { status: 'pull-failed', branch, upstream };
   const after = sourceCommit();
-  return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream };
+  return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream, ...(interrupted ? { rolledBack: interrupted.rolledBack } : {}) };
+}
+
+// A git operation that holds .git/index.lock longer than this is taken to be dead, not slow.
+const STALE_INDEX_LOCK_MS = 2 * 60 * 1000;
+
+// ASTF-131: roll back a pull that was killed mid-checkout. git writes the new files one by one under .git/index.lock and
+// moves HEAD and the index only at the end, so a kill leaves HEAD at the old commit, a stale lock, and a tree in which some
+// files already hold the upstream version: `update` used to call that "uncommitted changes" and never recover. Rolled back
+// ONLY when every difference is provably the interrupted fast-forward's (each changed or new file equals its upstream
+// blob, each missing file is absent upstream); anything else is somebody's edit, and the pull is refused instead.
+// null: nothing interrupted. { rolledBack: n }: restored to HEAD, the pull goes ahead. { status }: not pulling.
+function rollBackInterruptedPull(upstream) {
+  const gitDir = git(['rev-parse', '--absolute-git-dir']);
+  if (!gitDir) return null;
+  const lock = join(gitDir, 'index.lock');
+  let st;
+  try { st = statSync(lock); } catch { return null; }
+  if (Date.now() - st.mtimeMs < STALE_INDEX_LOCK_MS) return { status: 'git-busy' };
+  const list = (args) => (git(['--no-optional-locks', ...args]) ?? '').split('\0').filter(Boolean);
+  const changed = list(['diff', '--name-only', '-z', 'HEAD']);
+  const added = list(['ls-files', '--others', '--exclude-standard', '-z']);
+  const fromUpstream = (p) => {
+    const blob = git(['rev-parse', '-q', '--verify', `${upstream}:${p}`]);
+    if (!existsSync(join(REPO_ROOT, p))) return !blob;
+    return !!blob && git(['hash-object', '--', p]) === blob;
+  };
+  if (![...changed, ...added].every(fromUpstream)) return { status: 'interrupted-unknown' };
+  rmSync(lock, { force: true });
+  if (changed.length && git(['checkout', 'HEAD', '--', ...changed]) === null) return { status: 'interrupted-unknown' };
+  for (const p of added) rmSync(join(REPO_ROOT, p), { force: true });
+  return { rolledBack: changed.length + added.length };
 }
 
 // A user-facing error: reported as a message, not a stack trace, and — unlike
@@ -796,6 +829,8 @@ function runUpdate(args) {
     ? { status: sourceIsEphemeral() ? 'ephemeral' : 'no-pull', branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) }
     : refreshSource({ check });
   reportSource(pull, say);
+  // A half-done git operation in the source: nothing is synced from a tree that may be torn (ASTF-131).
+  if (pull.status === 'git-busy' || pull.status === 'interrupted-unknown') { process.exitCode = 1; return; }
 
   // Read the library only AFTER the refresh: a skill that arrives with the pull
   // has to be visible to the run that pulled it, or it is adopted one run late.
@@ -862,7 +897,7 @@ function runUpdate(args) {
     }
     const manifest = trusted ? (foundManifest || { version: 1, skills: {} }) : { version: 1, skills: {} };
     manifest.skills ||= {};
-    const tally = { updated: 0, live: 0, current: 0, added: 0, removed: 0, skipped: 0, foreign: 0, failed: 0 };
+    const tally = { updated: 0, live: 0, current: 0, added: 0, removed: 0, skipped: 0, foreign: 0, failed: 0, recorded: 0 };
     const hints = new Set();
     say(`\n[${label}] ${dir}`);
 
@@ -998,6 +1033,13 @@ function runUpdate(args) {
           say(`   ↑ ${name}  (would update — the fast-forward changes it)`);
           tally.updated++; anyChange = true;
         } else tally.current++;
+        // A copy we recorded that now equals the source byte for byte under a different hash: an update was killed after
+        // promoting it and before the manifest recorded it. It is our install; without this the stale record makes the
+        // next upstream change read as a user edit, and the skill is skipped for good.
+        if (!check && record?.hash && record.hash !== dstHash && (record.mode ?? 'copy') === 'copy') {
+          record.hash = dstHash;
+          tally.recorded++;
+        }
         continue;
       }
 
@@ -1023,7 +1065,7 @@ function runUpdate(args) {
       } else tally.failed++;
     }
 
-    if (!check && (tally.updated || tally.added || tally.removed)) {
+    if (!check && (tally.updated || tally.added || tally.removed || tally.recorded)) {
       manifest.version = 1;
       manifest.source = REPO_ROOT;
       manifest.origin = originUrl();
@@ -1178,6 +1220,7 @@ function isLink(p) {
 // refresh was deliberately declined — a silent skip would read as "up to date".
 function reportSource(r, say = console.log) {
   const at = r.branch ? ` (${r.branch})` : '';
+  if (r.rolledBack !== undefined) say(`♻️  source: rolled back an interrupted update (${r.rolledBack} file(s) restored to ${r.before?.slice(0, 7)}).`);
   switch (r.status) {
     case 'no-pull':
       say(`📦 source: --no-pull — re-syncing from ${REPO_ROOT}${at} as it stands.`); break;
@@ -1197,6 +1240,10 @@ function reportSource(r, say = console.log) {
       say(`📦 source: already at ${r.after?.slice(0, 7)}${at}.`); break;
     case 'pulled':
       say(`📦 source: pulled ${r.before?.slice(0, 7)} → ${r.after?.slice(0, 7)}${at}.`); break;
+    case 'git-busy':
+      say(`📦 source: another git operation holds ${REPO_ROOT}/.git/index.lock — not pulling; run update again when it is done.`); break;
+    case 'interrupted-unknown':
+      say(`📦 source: an interrupted git operation left .git/index.lock in ${REPO_ROOT}${at}, and the tree has changes it did not make — not pulling; resolve them and remove the lock by hand.`); break;
     case 'check':
       say(r.behind
         ? `📦 source: ${r.behind} commit(s) behind ${r.upstream}${at} — a real run would fast-forward.`

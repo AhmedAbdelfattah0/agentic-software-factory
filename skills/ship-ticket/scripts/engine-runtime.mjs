@@ -29,7 +29,7 @@ const DIGEST = /^sha256:([0-9a-f]{64})$/;
 const SKIPPED_NAMES = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const isTestFile = (name) => /\.test\.mjs$|\.test-helper\.mjs$/.test(name);
 /** Commands that never read an existing run's state: they are always served by the installed engine. */
-const UNPINNED = new Set(['init', 'preflight']);
+const UNPINNED = new Set(['preflight']);
 
 /** The skill directory of the engine module at `moduleUrl` (scripts/..). */
 export const skillDirOf = (moduleUrl) => resolve(dirname(fileURLToPath(moduleUrl)), '..');
@@ -101,12 +101,16 @@ function verified(dir, hex) {
   try { return lstatSync(dir).isDirectory() && pinnedDigest(dir) === hex; } catch { return false; }
 }
 
-/** Copies `source`'s tree into a fresh directory in `root` and moves it to `<root>/<hex>`; returns that path. */
+/**
+ * Copies `source`'s tree into a fresh directory in `root` and moves it to `<root>/<hex>`; returns that path. Any failure is
+ * `runtime_unavailable` (a gate reports it as a refusal), unless another process left a verified copy in place meanwhile.
+ */
 function materialize(source, root, hex, provenance) {
-  mkdirSync(root, { recursive: true });
   const final = join(root, hex);
   const tmp = join(root, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   try {
+    mkdirSync(root, { recursive: true });
+    sweepStaging(root);
     for (const f of sourceFiles(source)) {
       const to = join(tmp, ...f.rel.split('/'));
       mkdirSync(dirname(to), { recursive: true });
@@ -116,16 +120,28 @@ function materialize(source, root, hex, provenance) {
     if (pinnedDigest(tmp) !== hex) throw coded('runtime_source_changed', `the skill at ${source} changed while it was being pinned; nothing was recorded`);
     if (existsSync(final) || isLink(final)) {
       if (verified(final, hex)) return final; // another process pinned the same version first
-      renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`));
+      // Quarantine the damaged copy. A concurrent repair may have moved it (ENOENT) or replaced it already: re-checked below.
+      try { renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`)); } catch { /* re-checked below */ }
     }
     renameSync(tmp, final);
     writeFileSync(join(root, `${hex}.json`), JSON.stringify(provenance, null, 2) + '\n');
     return final;
   } catch (e) {
-    if (e?.code === 'ENOTEMPTY' || e?.code === 'EEXIST' || e?.code === 'EPERM') { if (verified(final, hex)) return final; }
-    throw e;
+    if (verified(final, hex)) return final; // a concurrent pin or repair won the rename
+    throw coded('runtime_unavailable', `the pinned runtime sha256:${hex} could not be written at ${final}: ${e.message}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Staging directories of materializers that are gone (killed mid-copy): removed; a live owner's is left alone. */
+function sweepStaging(root) {
+  for (const name of readdirSync(root)) {
+    const m = /^\.tmp-(\d+)-[0-9a-f]+$/.exec(name);
+    if (!m || Number(m[1]) === process.pid) continue;
+    let alive = true;
+    try { process.kill(Number(m[1]), 0); } catch (e) { alive = e?.code === 'EPERM'; }
+    if (!alive) rmSync(join(root, name), { recursive: true, force: true });
   }
 }
 
@@ -139,6 +155,23 @@ function sourceClean(skillDir) {
 }
 
 /**
+ * The skill_commit recorded for the pinned copy `skillDir` (`<store>/<hex>/ship-ticket`) in its provenance file, or null when
+ * `skillDir` is not a pinned copy or the file is missing or malformed. Inside a copy git cannot name the commit, so `init`
+ * (run from the copy) and the row writers read it from here.
+ */
+export function pinnedCommit(skillDir) {
+  const hex = dirname(skillDir).split(/[\\/]/).pop();
+  if (!HEX.test(hex ?? '') || skillDir.split(/[\\/]/).pop() !== SKILL_NAME) return null;
+  try {
+    const p = JSON.parse(readFileSync(join(dirname(dirname(skillDir)), `${hex}.json`), 'utf8'));
+    return p?.digest === `sha256:${hex}` && typeof p.skill_commit === 'string' && /^(?:[0-9a-f]{40}([0-9a-f]{24})?|unknown)$/.test(p.skill_commit) ? p.skill_commit : null;
+  } catch { return null; }
+}
+
+/** The Factory version of the code at `scriptsDir`: its pinned copy's recorded commit, else the checkout's HEAD (engine-policy). */
+export const commitOf = (scriptsDir, skillCommit) => pinnedCommit(resolve(scriptsDir, '..')) ?? skillCommit(scriptsDir);
+
+/**
  * `init`: pin the skill this engine runs from for a new run in `repoRoot`. Returns the state field `{ digest }`. The pinned
  * copy is shared by every run of the repository on the same version (content-addressed) and is never modified.
  */
@@ -148,7 +181,7 @@ export function pinRuntime(repoRoot, skillDir, skillCommit) {
   const dir = join(root, hex);
   if (!verified(dir, hex)) materialize(skillDir, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: skillCommit,
     source_clean: sourceClean(skillDir), pinned_at: new Date().toISOString() });
-  return { digest: `sha256:${hex}` };
+  return { digest: `sha256:${hex}`, dir };
 }
 
 /** `--repo` and `--ticket` of a run-engine argv (flag/value pairs after the command and, for `gate`, its kind). */
@@ -160,46 +193,100 @@ function argvContext(argv) {
   return { cmd, repo: flags['--repo'], ticket: flags['--ticket'] };
 }
 
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const ownDigests = new Map();
+/** The digest of the skill the module at `moduleUrl` runs from, computed once per process. */
+export function ownDigest(moduleUrl) {
+  if (!ownDigests.has(moduleUrl)) ownDigests.set(moduleUrl, sourceDigest(skillDirOf(moduleUrl)));
+  return ownDigests.get(moduleUrl);
+}
+
 /**
- * The CLI entry's choice of engine for `argv`: `null` to run the installed engine (this module's caller), else the file URL
- * of the pinned copy's run-engine.mjs to import and run in-process. `selfUrl` is the caller's import.meta.url. Throws
- * `runtime_unavailable` only for a pinned run whose copy is gone or altered and cannot be rebuilt from the installed skill.
+ * The guard in the engine's state load: a run that records `runtime` is executed only by the code with that digest. Any
+ * other engine (the installed one imported in-process by a library caller, a copy run directly, an engine reached after a
+ * failed lookup) is refused with `runtime_mismatch` before it reads or writes anything else. A state without the key passes.
  */
-export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write(m) } = {}) {
-  const { cmd, repo, ticket } = argvContext(argv);
-  if (!cmd || UNPINNED.has(cmd) || typeof repo !== 'string' || typeof ticket !== 'string') return null;
-  let S, root;
+export function checkRuntime(S, moduleUrl) {
+  if (!S || typeof S !== 'object' || !Object.hasOwn(S, 'runtime')) return;
+  const hex = DIGEST.exec(typeof S.runtime?.digest === 'string' ? S.runtime.digest : '')?.[1];
+  if (!hex) throw coded('runtime_unavailable', `the run records a malformed runtime ${JSON.stringify(S.runtime)}; nothing was run (archive it to copy it out)`);
+  let mine;
+  try { mine = ownDigest(moduleUrl); } catch (e) { throw coded('runtime_unavailable', `the engine's own files cannot be read (${e.message}); nothing was run`); }
+  if (mine !== hex) throw coded('runtime_mismatch', `this run is pinned to runtime sha256:${hex} (skill_commit ${S.skill_commit ?? 'unknown'}), `
+    + `but this engine is sha256:${mine}; nothing was run. Run it through the installed run-engine.mjs CLI, which runs the pinned copy`);
+}
+
+/** How to get a run's pinned copy back, for an operator: a commit to check out when one is known, else archive the run. */
+const recovery = (commit) => (/^[0-9a-f]{40}/.test(commit)
+  ? `Check out that commit in the installed checkout (git -C <checkout> checkout ${commit}) and re-run the command to rebuild the copy, or archive the run`
+  : 'The installed skill is a copy with no recorded commit, so archive the run (archive stays open) and start a new one');
+
+/**
+ * The verified pinned copy of `ticket`'s run in `repo`: `{ dir }` (`<store>/<hex>/ship-ticket`), or null when the run has no
+ * pin (no repository, no state, an unreadable state, a state from before pinning: the caller's own code reports or runs
+ * it, as before). Once the state is seen to carry `runtime`, every failure throws `runtime_unavailable`: a pinned run never
+ * falls through to other code. A missing or altered copy is rebuilt from `selfUrl`'s skill when it has exactly that digest.
+ */
+export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.stderr.write(m) } = {}) {
+  let S, repoRoot;
   try {
-    const repoRoot = resolve(repo);
+    repoRoot = resolve(repo);
     const P = enginePaths(repoRoot, ticket);
     if (!P) return null;
     S = JSON.parse(readFileSync(P.state, 'utf8'));
-    if (!S || typeof S !== 'object' || !Object.hasOwn(S, 'runtime')) return null; // a run from before pinning: installed engine
-    root = runtimeRoot(repoRoot);
-  } catch { return null; } // the installed engine reports it exactly as it always has
-  const hex = DIGEST.exec(S.runtime?.digest ?? '')?.[1];
+  } catch { return null; }
+  if (!S || typeof S !== 'object' || !Object.hasOwn(S, 'runtime')) return null; // a run from before pinning: installed engine
+  const hex = DIGEST.exec(typeof S.runtime?.digest === 'string' ? S.runtime.digest : '')?.[1];
   const commit = typeof S.skill_commit === 'string' ? S.skill_commit : 'unknown';
-  if (!hex || !HEX.test(hex)) throw coded('runtime_unavailable', `the run records a malformed runtime ${JSON.stringify(S.runtime)}; nothing was run (archive it to copy it out)`);
+  if (!hex) throw coded('runtime_unavailable', `the run records a malformed runtime ${JSON.stringify(S.runtime)}; nothing was run (archive it to copy it out)`);
+  let root;
+  try { root = runtimeRoot(repoRoot); } catch (e) { throw coded('runtime_unavailable', `the runtime store of ${repoRoot} cannot be located (${e.message}); nothing was run`); }
   const dir = join(root, hex);
+  const pinned = () => ({ dir: join(dir, SKILL_NAME) });
+  if (verified(dir, hex)) return pinned();
+  // Missing or altered: rebuild it when the caller's skill is byte-identical to the pinned version.
   const self = skillDirOf(selfUrl);
-  const entry = (d) => pathToFileURL(join(d, SKILL_NAME, 'scripts', 'run-engine.mjs')).href;
-  const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
-  if (real(self) === real(join(dir, SKILL_NAME))) return null; // already the pinned copy
-  if (verified(dir, hex)) return entry(dir);
-  // Missing or altered: rebuild it when the installed skill is byte-identical to the pinned version.
   let installed = null;
   try { installed = sourceDigest(self); } catch { /* unreadable installed tree: not a rebuild source */ }
   if (installed === hex) {
     materialize(self, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: commit, source_clean: sourceClean(self),
       pinned_at: new Date().toISOString(), rebuilt: true });
     warn(`run-engine: the pinned runtime sha256:${hex.slice(0, 12)} was missing or altered; rebuilt from the identical installed skill\n`);
-    return entry(dir);
-  }
-  if (cmd === 'archive') {
-    warn(`run-engine: the pinned runtime sha256:${hex.slice(0, 12)} of this run is missing or altered; archiving with the installed engine\n`);
-    return null;
+    return pinned();
   }
   throw coded('runtime_unavailable', `this run is pinned to skill_commit ${commit} (runtime sha256:${hex}), whose copy at ${dir} is missing or `
-    + `altered, and the installed skill is a different version; nothing was run. Check out that commit in the installed checkout `
-    + `(git -C <checkout> checkout ${commit}) and re-run the command to rebuild the copy, or archive the run`);
+    + `altered, and the installed skill is a different version; nothing was run. ${recovery(commit)}`);
+}
+
+/** Whether `pinnedDir` is the skill `selfUrl` runs from (compared after verification, never instead of it). */
+export const isSelf = (pinnedDir, selfUrl) => real(pinnedDir) === real(skillDirOf(selfUrl));
+
+/**
+ * The CLI entry's choice of engine for `argv`: `null` to run the caller (the installed engine), else the file URL of the
+ * pinned copy's run-engine.mjs, whose exported `cli(argv)` the caller runs in-process. `init` first pins the caller's skill
+ * and runs initialization from that copy, so a run is initialized by exactly the code it records. `preflight` writes no
+ * run and always runs here. `archive` runs from the pin when it is usable and here otherwise, so a run whose copy is lost
+ * can still be copied out.
+ */
+export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write(m), skillCommit = () => 'unknown' } = {}) {
+  const { cmd, repo, ticket } = argvContext(argv);
+  const entry = (d) => pathToFileURL(join(d, 'scripts', 'run-engine.mjs')).href;
+  if (!cmd || UNPINNED.has(cmd) || typeof repo !== 'string' || typeof ticket !== 'string') return null;
+  if (cmd === 'init') {
+    let pin;
+    try {
+      const self = skillDirOf(selfUrl);
+      pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')));
+    } catch { return null; } // not a repository, unwritable store: this engine's own init reports it (and pins itself if it can)
+    const dir = join(pin.dir, SKILL_NAME);
+    return isSelf(dir, selfUrl) ? null : entry(dir);
+  }
+  let found;
+  try { found = resolvePinned(repo, ticket, selfUrl, { warn }); } catch (e) {
+    if (cmd !== 'archive') throw e;
+    warn(`run-engine: ${e.message.split('; nothing was run')[0]}; archiving with the installed engine\n`);
+    return null;
+  }
+  if (!found || isSelf(found.dir, selfUrl)) return null;
+  return entry(found.dir);
 }

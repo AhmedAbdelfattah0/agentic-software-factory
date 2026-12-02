@@ -20,7 +20,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
 import { skillCommit } from './engine-policy.mjs';
 import { runtimeRoot, pinnedDigest } from './engine-runtime.mjs';
@@ -31,9 +31,14 @@ const REPO_SCRIPTS = join(SKILL, '..', '..', 'scripts');
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
 const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false'];
 const notTest = (src) => !/\.test\.mjs$|\.test-helper\.mjs$/.test(src);
-/** The edit that makes version B observable: B's `status` appends "B" to $B_MARK. */
+/**
+ * The edits that make version B observable: B's `status` and `resume` (a mutating command) and B's candidate-id.mjs (a
+ * sibling script the engine SPAWNS) each append a line naming themselves to $B_MARK.
+ */
 const STATUS = 'export async function status(ctx) {';
-const B_EDIT = `${STATUS}\n  if (process.env.B_MARK) (await import('node:fs')).appendFileSync(process.env.B_MARK, 'B\\n');`;
+const RESUME = 'export async function resume(ctx) {';
+const probe = (who) => `\n  if (process.env.B_MARK) (await import('node:fs')).appendFileSync(process.env.B_MARK, 'B-${who}\\n');`;
+const B_SPAWNED = `\nif (process.env.B_MARK) (await import('node:fs')).appendFileSync(process.env.B_MARK, 'B-candidate-id\\n');\n`;
 
 function cleanEnv(over) {
   const env = {};
@@ -79,8 +84,9 @@ function library(t, mode) {
       git(root, ['clone', '-q', remote, other]);
       const f = join(other, 'skills', 'ship-ticket', 'scripts', 'run-engine.mjs');
       const text = readFileSync(f, 'utf8');
-      assert.ok(text.includes(STATUS));
-      writeFileSync(f, text.replace(STATUS, B_EDIT));
+      assert.ok(text.includes(STATUS) && text.includes(RESUME));
+      writeFileSync(f, text.replace(STATUS, STATUS + probe('status')).replace(RESUME, RESUME + probe('resume')));
+      appendFileSync(join(other, 'skills', 'ship-ticket', 'scripts', 'candidate-id.mjs'), B_SPAWNED);
       git(other, ['commit', '-q', '-am', 'B']);
       git(other, ['push', '-q', 'origin', 'main']);
       return git(other, ['rev-parse', 'HEAD']);
@@ -97,10 +103,17 @@ function engineCli(engine, fx, cmd, mark, flags = {}) {
   return { status: r.status, out, stdout: r.stdout, stderr: r.stderr };
 }
 
+/** `gate ship-ready` with an empty input through `L`'s installed engine (refused or not, it computes the candidate). */
+function gateShipReady(L, fx, mark) {
+  const input = join(fx.root, `ship-ready-${Math.random().toString(36).slice(2)}.json`);
+  writeFileSync(input, '{}');
+  return engineCli(L.engine, fx, 'gate ship-ready', mark, { input });
+}
+
 /** What a failed or successful promotion must never touch: the approved plan, the run's state and its event log. */
 const evidence = (fx) => ({ plan: readFileSync(fx.planFile, 'utf8'), state: readFileSync(fx.stateFile(), 'utf8'),
   log: existsSync(fx.engineLog()) ? readFileSync(fx.engineLog(), 'utf8') : null });
-const ranB = (mark) => existsSync(mark) && readFileSync(mark, 'utf8').includes('B');
+const ranB = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
 
 for (const mode of ['copy', 'link']) {
   test(`[V-10] a run started on A keeps running A after an explicit update to B; a new run starts on B (${mode})`, (t) => {
@@ -127,24 +140,39 @@ for (const mode of ['copy', 'link']) {
     assert.equal(readFileSync(L.engine, 'utf8').includes('B_MARK'), true, 'the explicit update installed B');
     assert.equal(L.git(L.lib, ['rev-parse', 'HEAD']), headB);
 
-    // The old run, driven through the INSTALLED (now B) engine, executes A.
+    // The old run, driven through the INSTALLED (now B) engine, executes A: a read, a mutating command, and (POSIX) a drive
+    // whose worker dispatch and candidate computation spawn sibling scripts.
     const before = evidence(fx);
     const st = engineCli(L.engine, fx, 'status', mark);
     assert.equal(st.status, 0, st.stdout + st.stderr);
-    assert.equal(ranB(mark), false, 'the A run was executed by B');
     assert.equal(engineCli(L.engine, fx, 'resume', mark).status, 0);
-    assert.equal(ranB(mark), false);
+    if (POSIX) {
+      const d = engineCli(L.engine, fx, 'drive', mark);
+      assert.equal(d.status, 0, d.stdout + d.stderr);
+      assert.equal(d.out?.nodes?.a?.state, 'done', d.stdout);
+      assert.match(gateShipReady(L, fx, mark).stdout, /"candidate_id": "[0-9a-f]{64}"/, 'the gate computed the candidate (a spawned sibling)');
+    }
+    assert.equal(ranB(mark), '', 'no B code ran for the A run');
     const S1 = fx.readState();
     assert.deepEqual([S1.runtime, S1.skill_commit, S1.policy_version], [S0.runtime, S0.skill_commit, S0.policy_version], 'never re-pinned');
     assert.equal(readFileSync(fx.planFile, 'utf8'), before.plan, 'the approved plan is untouched');
+    const info = engineCli(L.engine, fx, 'runtime', mark);
+    assert.equal(info.status, 0, info.stdout + info.stderr);
+    assert.deepEqual([info.out.pinned, info.out.runtime, info.out.scripts_dir], [true, S0.runtime, join(pinnedDir, 'ship-ticket', 'scripts')],
+      'runtime names the pinned scripts directory the orchestrator runs this run\'s scripts from');
 
-    // A new run starts on B.
+    // A new run starts on B: the same probes fire (positive control).
     const fx2 = fixture(t, { commit: true });
     const mark2 = join(fx2.root, 'b-ran');
     assert.equal(engineCli(L.engine, fx2, 'init', mark2, { dag: fx2.dagFile }).status, 0);
     assert.notEqual(fx2.readState().runtime.digest, S0.runtime.digest, 'B has its own runtime');
+    assert.equal(fx2.readState().skill_commit, mode === 'link' ? headB : 'unknown', 'init ran from B\'s pinned copy and took its commit from the provenance');
     assert.equal(engineCli(L.engine, fx2, 'status', mark2).status, 0);
-    assert.equal(ranB(mark2), true, 'a run started after the update runs B');
+    assert.equal(engineCli(L.engine, fx2, 'resume', mark2).status, 0);
+    if (POSIX) { assert.equal(engineCli(L.engine, fx2, 'drive', mark2).status, 0); gateShipReady(L, fx2, mark2); }
+    assert.match(ranB(mark2), /B-status/);
+    assert.match(ranB(mark2), /B-resume/);
+    if (POSIX) assert.match(ranB(mark2), /B-candidate-id/, 'the spawned-sibling probe works, so its absence above is meaningful');
   });
 }
 
@@ -172,7 +200,7 @@ test('[V-10] an interrupted promotion is rolled back by the next update; the old
   assert.equal(readFileSync(L.engine, 'utf8').includes('B_MARK'), true, 'B is installed after the restart');
   const st = engineCli(L.engine, fx, 'status', mark);
   assert.equal(st.status, 0, st.stdout + st.stderr);
-  assert.equal(ranB(mark), false, 'the old run continues on A');
+  assert.equal(ranB(mark), '', 'the old run continues on A');
   assert.deepEqual(fx.readState().runtime, S0.runtime);
   assert.deepEqual(evidence(fx), before, 'plan, state and evidence survive the failed promotion and its rollback');
 });
@@ -206,20 +234,77 @@ test('a run whose pinned copy is altered: rebuilt when the installed skill is th
   const gate = engineCli(L.engine, fx, 'gate red', mark, { input });
   assert.equal(gate.status, 2, gate.stdout + gate.stderr);
   assert.deepEqual([gate.out?.gate, gate.out?.ok, gate.out?.code], ['red', false, 'runtime_unavailable']);
-  assert.equal(ranB(mark), false, 'B never ran the A run');
+  assert.equal(ranB(mark), '', 'B never ran the A run');
   assert.deepEqual(evidence(fx), before, 'a refusal writes nothing');
   const arch = engineCli(L.engine, fx, 'archive', mark);
   assert.equal(arch.status, 0, arch.stdout + arch.stderr);
   assert.match(arch.stderr, /archiving with the installed engine/);
 });
 
-test('a run from before pinning (no runtime field) runs on the installed engine and is never back-filled', (t) => {
+test('a run from before pinning (no runtime field) runs on the installed engine after an update, and is never back-filled', (t) => {
+  const L = library(t, 'copy');
   const fx = fixture(t, { commit: true });
-  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  fx.editState((s) => { delete s.runtime; });
-  const r = fx.cli('resume');
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  fx.editState((s) => { delete s.runtime; }); // as an engine before ASTF-131 wrote it
+  L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const r = engineCli(L.engine, fx, 'resume', mark);
   assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(ranB(mark), /B-resume/, 'the installed (B) engine ran it, as before pinning');
   assert.equal(Object.hasOwn(fx.readState(), 'runtime'), false);
+});
+
+test('the runtime guard: B imported in-process refuses an A run (runtime_mismatch, nothing written); the accepted view is computed by A', async (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const before = evidence(fx);
+  const was = process.env.B_MARK;
+  process.env.B_MARK = mark;
+  t.after(() => { if (was === undefined) delete process.env.B_MARK; else process.env.B_MARK = was; });
+  const B = await import(pathToFileURL(L.engine).href);
+  await assert.rejects(B.resume({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1', handleSignals: false }), /runtime_mismatch: this run is pinned to runtime sha256:/);
+  assert.deepEqual(evidence(fx), before, 'refused at the state load: nothing read past it, nothing written');
+  rmSync(mark, { force: true });
+  const accepted = await import(pathToFileURL(join(L.installed, 'scripts', 'engine-accepted.mjs')).href);
+  const view = await accepted.readRun({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1' });
+  assert.equal(JSON.stringify(view).includes('runtime_mismatch'), false, 'readRun went to the pinned copy, not to B\'s guarded status');
+  assert.equal(ranB(mark), '', 'B\'s status never ran for the A run\'s accepted view');
+  assert.deepEqual(evidence(fx), before);
+});
+
+test('a malformed runtime refuses every command but archive, which copies the run out with the installed engine', (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  fx.editState((s) => { s.runtime = { digest: 'sha256:../../etc' }; });
+  const st = engineCli(L.engine, fx, 'status', mark);
+  assert.equal(st.status, 1);
+  assert.match(st.stderr, /runtime_unavailable: the run records a malformed runtime/);
+  const arch = engineCli(L.engine, fx, 'archive', mark);
+  assert.equal(arch.status, 0, arch.stdout + arch.stderr);
+  assert.match(arch.stderr, /archiving with the installed engine/);
+});
+
+test('an altered pinned copy run directly by its own path is refused, never executed', (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  const pinned = join(runtimeRoot(fx.repo), fx.readState().runtime.digest.slice(7), 'ship-ticket');
+  const before = evidence(fx);
+  const file = join(pinned, 'scripts', 'run-engine.mjs');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(RESUME, RESUME + probe('tampered')));
+  const r = engineCli(join(pinned, 'scripts', 'run-engine.mjs'), fx, 'resume', mark);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /runtime_unavailable|runtime_mismatch/);
+  assert.equal(ranB(mark), '', 'the altered code did not run the command');
+  assert.deepEqual(evidence(fx), before);
 });
 
 test('engine usage rows carry the run\'s skill_commit and runtime digest', { skip: WIN_SKIP }, (t) => {

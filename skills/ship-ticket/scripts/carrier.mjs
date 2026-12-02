@@ -27,6 +27,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync as realpathJs, statSync, writeFileSync, appendFileSync, chmodSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 // Native realpath expands Windows 8.3 short names (C:\Users\RUNNER~1) the same way Git does.
 const realpathSync = (p) => realpathJs.native(p);
@@ -36,7 +37,11 @@ import { RELEASE_BYTE, launcherArgs } from './launcher.mjs';
 import { parseRunState, malformedReason, workerRunStateAppend } from './run-state.mjs';
 import { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { runPolicy } from './engine-policy.mjs';
+import { runPolicy, skillCommit } from './engine-policy.mjs';
+import { commitOf } from './engine-runtime.mjs';
+/** ASTF-131 (BRD 23.6): the Factory version of this carrier, on every usage row it writes. Computed once per process. */
+let carrierCommit;
+const writerCommit = () => (carrierCommit ??= commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit));
 import { AUTH_SUBDIR, ownDirIsShared } from './lib/run-log-paths.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 
@@ -535,7 +540,7 @@ export async function dispatch(config, deps = {}) {
       if (existsSync(plan.usageLog)) chmodSync(plan.usageLog, 0o600);
       appendFileSync(plan.usageLog, JSON.stringify({ provider: plan.provider, run_id: approval.run_id, node_id: plan.node_id,
         phase: plan.phase, role: plan.role, attempt_id: plan.attempt_id, source: 'carrier', source_execution_id: plan.attempt_id,
-        model_tier: plan.model_tier, ...(usage ?? {}), timestamp: new Date(ended).toISOString() }) + '\n', { mode: 0o600 });
+        model_tier: plan.model_tier, skill_commit: writerCommit(), ...(usage ?? {}), timestamp: new Date(ended).toISOString() }) + '\n', { mode: 0o600 });
     } catch (e) { telemetryDegraded.push('usage_log:' + (e.code ?? 'error')); }
   }
   const afterState = gitDirty(plan.repoRoot);
