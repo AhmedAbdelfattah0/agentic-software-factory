@@ -1043,7 +1043,8 @@ provider facts, not token budgets.
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
   from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
-  executable is the file the proof runs (its absolute path), so the fingerprinted file is the executed one.
+  executable is the file the proof runs (its path, found by walking PATH as the OS does), so the fingerprinted
+  file is the executed one, and it is fingerprinted by its whole content, whatever its size.
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
   `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,

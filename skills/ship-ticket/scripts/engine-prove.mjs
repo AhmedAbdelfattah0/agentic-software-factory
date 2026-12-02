@@ -24,9 +24,9 @@
  * (path, size, mtime, and sha256 up to 8 MiB). Not covered: scripts or configs a command reads through its arguments, other
  * environment variables, services, container images, network state, Windows PATHEXT resolution.
  */
-import { statSync, readFileSync, accessSync, constants as FS } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { resolve, delimiter } from 'node:path';
+import { statSync, accessSync, openSync, readSync, closeSync, constants as FS } from 'node:fs';
+import { randomUUID, createHash } from 'node:crypto';
+import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment } from './engine-dag.mjs';
@@ -108,21 +108,27 @@ function proofDrift(E, candidate) {
   const after = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions);
   return after.candidate_id !== candidate ? { codes: ['candidate_mismatch'], refusal: gateNo('candidate_mismatch', [`local proof changed the work tree: ${candidate} -> ${after.candidate_id ?? after.reason}`]) } : null;
 }
-const HASH_LIMIT = 8 * 1024 * 1024;
+/** B02 (ASTF-125): the sha256 of a whole file, read in chunks (an executable of any size is fingerprinted by content, never by size and mtime). */
+function fileDigest(p) {
+  const h = createHash('sha256'), buf = Buffer.allocUnsafe(1 << 20), fd = openSync(p, 'r');
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  return 'sha256:' + h.digest('hex');
+}
 const EARLY_OK = ['pass', 'not_declared'];
 
 /**
  * The ONE executable `cmd` names, resolved the way the runner's exec would resolve it, or null (unresolved). POSIX only: a name
  * with a slash is relative to the runner's cwd (the repository); a bare name is searched on PATH in order, each component
  * (an empty one is '.') relative to the repository, and a candidate counts only when it is a regular file with the execute bit
- * for this user. The engine then RUNS this resolved path (runProof `resolved`), so the fingerprinted file is the executed one.
+ * for this user. Paths are joined, never normalized (B02): the OS walks `missing/..` physically, so the lookup does too. The engine then RUNS this resolved path (runProof `resolved`), so the fingerprinted file is the executed one.
  * Windows (PATHEXT, .cmd shims) is not modelled: unresolved there, never reusable.
  * LIMIT (stated): the file can still change between this fingerprint and its exec, and a script's interpreter (#!) and the files
  * it reads through its arguments are not fingerprinted.
  */
 export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
-  const candidates = cmd.includes('/') ? [resolve(cwd, cmd)] : (env.PATH ?? '').split(delimiter).map(d => resolve(cwd, d || '.', cmd));
+  const at = (p) => (isAbsolute(p) ? p : cwd + sep + p);
+  const candidates = cmd.includes('/') ? [at(cmd)] : (env.PATH ?? '').split(delimiter).map(d => at(d || '.') + sep + cmd);
   for (const p of candidates) {
     let st;
     try {
@@ -131,7 +137,7 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
       accessSync(p, FS.X_OK);
     } catch { continue; } // not this one
     // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
-    try { return { path: p, size: st.size, mtime_ms: st.mtimeMs, ...(st.size <= HASH_LIMIT ? { sha256: sha(readFileSync(p)) } : {}) }; } catch { return null; }
+    try { return { path: p, size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; }
   }
   return null;
 }
@@ -286,7 +292,7 @@ export async function proveGate(E, input, candidate, hooks) {
   const drop = (codes) => { S.local_proof = { candidate_id: null, commands, seq: S.seq, phase: 'prove', generation: gen.id, dropped: codes }; };
   const drift = proofDrift(E, candidate);
   if (drift) { drop(drift.codes); return fail(drift.refusal); }
-  if (!sameInputs(before, proofInputs(E, candidate)) && !before.unresolved.length) {
+  if (!sameBinding(before, proofInputs(E, candidate))) { // B02: unconditionally (an unresolved entry is only never reused, rerunSet)
     drop(['proof_inputs_changed']);
     return fail(gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while prove ran']));
   }

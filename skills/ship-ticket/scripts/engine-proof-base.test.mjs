@@ -25,12 +25,15 @@
  *   B10 config.earlyChecks: a base commit that adds a failing early-check declaration (delta unchanged) makes ship-ready require
  *       a fresh prove, which then fails; the old early-check result is never reused on the new merge base.
  *   B11 ASTF-124 kept: with config.earlyChecks, a stale prove and an owed leaf RED are reported together (red_missing not hidden).
- *   B12 the proof runs the file it fingerprinted: a PATH entry the OS cannot traverse (missing/..) never makes the engine bind one
- *       file and launch another.
+ *   B12 the lookup walks PATH as the OS does (missing/.. is not traversable) and the proof runs the file it fingerprinted.
+ *   B13 a testCommands entry named `constructor` whose executable is unresolved runs its declared command (no prototype lookup).
+ *   B14 an executable over 8 MiB is fingerprinted by content: rewritten with the same size and mtime, it is run again.
+ *   B15 gate prove (config.earlyChecks): one unresolved entry does not disable the drift check; a base moved by a later entry
+ *       binds nothing.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, copyFileSync, chmodSync, mkdirSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
@@ -273,20 +276,67 @@ test('B11 ASTF-124 kept: a stale prove (config.earlyChecks) does not hide an owe
   assert.ok(r.out.reasons.some(x => /without accepted RED: r/.test(x)), 'the owed RED is reported too: ' + JSON.stringify(r.out.reasons));
 });
 
-test('B12 the proof runs the file it fingerprinted, not another the OS PATH walk would reach', { skip: WIN_SKIP }, (t) => {
-  let good;
+test('B12 the PATH lookup walks directories as the OS does, and the proof runs the file it fingerprinted', { skip: WIN_SKIP }, (t) => {
+  let other;
   const { fx } = reviewedRun(t, { command: { cmd: 'xtool' }, before: (fx) => {
-    const other = join(fx.root, 'other'), here = join(fx.root, 'here');
+    const here = join(fx.root, 'here');
+    other = join(fx.root, 'other');
     mkdirSync(other); mkdirSync(here);
-    good = join(here, 'xtool');
-    writeFileSync(good, '#!/bin/sh\nexit 0\n'); chmodSync(good, 0o755);
-    writeFileSync(join(other, 'xtool'), '#!/bin/sh\nexit 1\n'); chmodSync(join(other, 'xtool'), 0o755);
-    fx.env.PATH = join(fx.root, 'missing') + '/../here:' + other + ':' + fx.env.PATH; // the OS cannot traverse missing/..; the engine resolves here/
+    writeFileSync(join(here, 'xtool'), '#!/bin/sh\nexit 0\n'); chmodSync(join(here, 'xtool'), 0o755);
+    writeFileSync(join(other, 'xtool'), '#!/bin/sh\nexit 0\n'); chmodSync(join(other, 'xtool'), 0o755);
+    fx.env.PATH = join(fx.root, 'missing') + '/../here:' + other + ':' + fx.env.PATH; // the OS cannot traverse missing/..: it runs other/
   } });
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
-  assert.equal(fx.readState().local_proof.inputs.resolved.unit, good, 'the fingerprinted file');
-  writeFileSync(good, '#!/bin/sh\nexit 1\n');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(fx.readState().local_proof.inputs.resolved.unit, other + '/xtool', 'the file the OS would run, not the lexically normalized here/');
+  writeFileSync(join(other, 'xtool'), '#!/bin/sh\nexit 1\n');
   assert.equal(fx.gate('ship-ready', {}).out?.ok, false, 'the fingerprinted file changed: run again, and it is the one that runs');
   assert.equal(proofs(fx), 2);
+});
+
+test('B13 an entry named constructor whose executable is unresolved runs its declared command', { skip: WIN_SKIP }, (t) => {
+  const p = { config: {} };
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { constructor: { cmd: './xtrue' } } } });
+  const git = gitIn(fx.repo);
+  copyFileSync('/usr/bin/true', join(fx.repo, 'xtrue')); chmodSync(join(fx.repo, 'xtrue'), 0o111);
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n');
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['constructor']);
+});
+
+test('B14 an executable over 8 MiB is fingerprinted by content: the same size and mtime with other bytes runs again', { skip: WIN_SKIP }, (t) => {
+  let big;
+  const { fx } = reviewedRun(t, { command: { cmd: 'big.sh' }, before: (fx) => {
+    const bin = join(fx.root, 'bigbin');
+    mkdirSync(bin);
+    big = join(bin, 'big.sh');
+    writeFileSync(big, '#!/bin/sh\nexit 0\n#' + 'x'.repeat(9 * 1024 * 1024) + '\n'); chmodSync(big, 0o755);
+    utimesSync(big, 1700000000, 1700000000); // a whole-second mtime, so the rewrite below can restore it exactly
+    fx.env.PATH = bin + ':' + fx.env.PATH;
+  } });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  const st = statSync(big);
+  const fd = openSync(big, 'r+'); writeSync(fd, '1', '#!/bin/sh\nexit '.length); closeSync(fd); // exit 0 -> exit 1, same size
+  utimesSync(big, 1700000000, 1700000000);
+  assert.deepEqual([statSync(big).size, statSync(big).mtimeMs], [st.size, st.mtimeMs], 'same size and mtime');
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false, 'the content changed: run again (and it fails)');
+  assert.equal(proofs(fx), 2);
+});
+
+test('B15 gate prove: an unresolved entry does not disable the drift check; a base moved by another entry binds nothing', { skip: WIN_SKIP }, (t) => {
+  const mover = { cmd: 'git', args: ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'prove moves the base'] };
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { opaque: { cmd: './xtrue' }, mover } } });
+  const git = gitIn(fx.repo);
+  copyFileSync('/usr/bin/true', join(fx.repo, 'xtrue')); chmodSync(join(fx.repo, 'xtrue'), 0o111);
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n');
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const r = fx.gate('prove', {});
+  assert.equal(r.out?.code, 'proof_inputs_changed', JSON.stringify(r.out));
+  assert.equal(fx.readState().local_proof.candidate_id, null);
 });
