@@ -1081,8 +1081,8 @@ provider facts, not token budgets.
   no attempt is live, no repair is open, no judgment is unresolved
   (`nodes_unfinished`, `attempts_live`, `repairs_open`, `judgments_unresolved`), every
   done node that declares `redSpecs` has accepted RED, leaf nodes included (`red_missing`,
-  the same set `status` reports as `red_pending`; an accepted RED whose spec bytes changed since
-  is invalidated first, as the drive does for a dependent's RED; refused before the proof or any evidence
+  the same set `status` reports as `red_pending`; a node with no done dependent (which the drive never
+  revalidates) whose accepted RED no longer matches its spec bytes is invalidated first; refused before the proof or any evidence
   runner runs), local
   proof is bound to that candidate, and every required risk evidence is present (a `-spec`
   kind needs accepted RED on that file; any other kind must name an existing file inside the

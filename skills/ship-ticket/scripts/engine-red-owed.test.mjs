@@ -13,6 +13,8 @@
  *   R4  stale evidence on a leaf: a spec rewritten after its RED was accepted is still refused (post_freeze_drift).
  *   R6  stale evidence before the freeze: a leaf's spec rewritten to pass after RED was accepted (the drive never
  *       revalidates a leaf) is invalidated at ship-ready (RED_INVALIDATED, evidence kept) and refused red_missing.
+ *   R7  a non-leaf (its RED checked when its dependent dispatched): a review repair strengthening the spec after the
+ *       implementation still ships; ship-ready re-judges only nodes the drive never revalidates.
  *   R5  gateShipReady (pure): red_missing reads OWN object records of state.gates.red, counts done nodes only, comes
  *       before missing_local_proof, and fails closed on a missing or malformed gates map.
  * R1/R2 also prove nothing ran repository code (no proof and no S1 evidence attempt).
@@ -22,7 +24,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { gateShipReady, redOwed } from './gate.mjs';
 import { redPending } from './engine-attempts.mjs';
 import * as SP from './security-plan.mjs';
@@ -139,6 +141,20 @@ test('R6 stale evidence on a leaf BEFORE the freeze: a spec rewritten to pass af
   assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
   assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'spec_not_failing', 'a passing spec cannot re-establish RED');
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing');
+});
+
+test('R7 a non-leaf: a review repair that strengthens the spec after the implementation still ships (no ship-ready re-judgment)', { skip: WIN_SKIP }, (t) => {
+  const F2 = FAILING_UNTIL_IMPL + `test('leaf2', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
+  const fx = run(t, { policy: 1, nodes: [{ id: 'api', writes: [SPEC], redSpecs: [{ file: SPEC, name: 'leaf' }] }, { id: 'impl', deps: ['api'], writes: ['src/impl.txt'] }],
+    behaviour: { api: { write: { [SPEC]: FAILING_UNTIL_IMPL } }, impl: { write: { 'src/impl.txt': 'done' } }, fix: { write: { [SPEC]: F2 } } } });
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('review', failReview('rx-1', fx.candidate(), SPEC, fx.prompt('fix'))).out?.ok, true, 'the FAIL review opens a repair');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.ok, true);
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.equal(fx.readState().gates.red_invalid?.api, undefined, 'no invalidation');
 });
 
 test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, before missing_local_proof, fail closed', () => {

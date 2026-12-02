@@ -401,13 +401,16 @@ async function shipReadyGate(E, input, candidate) {
     obligations = shipped.obligations;
     if (shipped.refusal) return shipped.refusal;
   }
-  // ASTF-124: a done node's accepted RED must still bind its spec bytes. The drive revalidates RED only from a node's
-  // dependents (barrierNeeded, redReady), so a LEAF's spec rewritten after RED was never caught. A changed spec drops the
-  // evidence (invalidateRed, recorded) and the node owes RED again. A moved config.base alone is not judged here (B02).
+  // ASTF-124: a LEAF's accepted RED must still bind its spec bytes. The drive revalidates RED only when a dependent
+  // dispatches (barrierNeeded, redReady), so a done RED-bearing node with no done dependent had its spec rewritten after
+  // RED unchecked. A changed spec drops the evidence (invalidateRed, recorded) and the node owes RED again. A node with a
+  // done dependent keeps the drive's rules (its RED was checked when the dependent dispatched; a later spec repair is not
+  // re-judged here), and a moved config.base alone is not judged here (B02).
   const readers = new Map();
+  const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
   for (const [d, n] of Object.entries(S.nodes)) {
     const ev = S.gates.red?.[d];
-    if (n.state !== 'done' || !(n.redSpecs ?? []).length || !ev || typeof ev !== 'object') continue;
+    if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length || !ev || typeof ev !== 'object') continue;
     const what = redChanges(E, ev, readers);
     if (what?.changed.length) invalidateRed(E, d, what);
   }
