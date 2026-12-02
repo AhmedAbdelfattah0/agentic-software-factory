@@ -14,6 +14,7 @@ import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
+import { redOwed } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
@@ -144,8 +145,8 @@ function repairRedReady(E, r, transient) {
   return affected.every(n => redReady(E, n, transient));
 }
 
-/** Done RED-bearing nodes without accepted RED (the orchestrator's next `gate red`). */
-export const redPending = (S) => Object.entries(S.nodes).filter(([id, n]) => n.redSpecs.length && n.state === 'done' && !S.gates.red[id]).map(([id]) => id);
+/** Done RED-bearing nodes without accepted RED (the orchestrator's next `gate red`); ship-ready refuses on the same set (red_missing). */
+export const redPending = (S) => redOwed(S);
 
 // ---- attempts ---------------------------------------------------------------------------------
 

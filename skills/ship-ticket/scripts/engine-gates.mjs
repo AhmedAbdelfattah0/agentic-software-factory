@@ -10,7 +10,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { gateRed, gateReview, gateShipReady, specResults } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -372,6 +372,32 @@ export function citationRefusal(sec) {
   return cited.ok ? null : gateNo(cited.code, cited.reasons ?? []);
 }
 
+/**
+ * ASTF-124: ship-ready's RED admission, before anything runs repository code and again after the proof. A LEAF's accepted
+ * RED must still bind its spec bytes: the drive revalidates RED only when a dependent dispatches (barrierNeeded, redReady),
+ * so a done RED-bearing node with no done dependent had a spec rewritten after RED unchecked. A changed spec drops the
+ * evidence (invalidateRed, recorded) and the node owes RED again: `gate red` re-establishes it (a spec restored to failing
+ * bytes is accepted again; one that passes is spec_not_failing). A node with a done dependent keeps the
+ * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here), and a moved
+ * config.base alone is not judged here (B02). -> null | red_missing refusal (every owed node, redOwed). Before the proof
+ * the caller only skips the S1 evidence runner on it (gateShipReady reports red_missing with every other reason); after
+ * the proof it is the refusal.
+ */
+function leafRedRefusal(E) {
+  const S = E.S, readers = new Map();
+  const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
+  for (const [d, n] of Object.entries(S.nodes)) {
+    if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length) continue;
+    const ev = S.gates?.red?.[d];
+    if (!ev || typeof ev !== 'object' || !Object.hasOwn(S.gates.red, d)) continue;
+    let what;
+    try { what = redChanges(E, ev, readers); } catch { what = { changed: Object.keys(ev.spec_digests ?? {}), moved: false }; } // an unreadable spec (a directory now) has changed
+    if (what?.changed.length) invalidateRed(E, d, what);
+  }
+  const owed = redOwed(S);
+  return owed.length ? gateNo('red_missing', [`done RED-bearing node(s) without accepted RED: ${owed.join(', ')} (run gate red)`]) : null;
+}
+
 /** Ship-ready: exclusions pinned, artifact digests and red_accepted derived; local proof run by the engine when it is all that is missing. */
 async function shipReadyGate(E, input, candidate) {
   const S = E.S;
@@ -390,6 +416,7 @@ async function shipReadyGate(E, input, candidate) {
     const list = input.risk_evidence ?? S.risk_evidence;
     if (list !== undefined) S.risk_evidence = boundRiskEvidence(S, list.map(({ kind, path }) => ({ kind, path })), io.evidenceExists(E.ctx.repoRoot));
   };
+  const owed = leafRedRefusal(E); // ASTF-124: before rebind, so red_accepted is derived from what remains accepted
   rebind();
   let sec = null, obligations = null;
   if (securityOn(S)) {
@@ -401,7 +428,9 @@ async function shipReadyGate(E, input, candidate) {
     obligations = shipped.obligations;
     if (shipped.refusal) return shipped.refusal;
   }
-  const tk = await ensureEvidence(E, 'S1');
+  // ASTF-124: owed RED (leafRedRefusal ran before rebind) runs no S1 evidence runner; gateShipReady then reports red_missing among
+  // every other reason, and a verdict that carries it never reaches the proof (only a lone missing_local_proof does)
+  const tk = owed ? null : await ensureEvidence(E, 'S1');
   if (tk && !tk.ok) return tk;
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : null; // S5: passing early checks; a proof with changed inputs is unbound
   if (early) return early;
@@ -460,6 +489,12 @@ async function shipReadyGate(E, input, candidate) {
         S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: [moved.code] };
         return moved;
       }
+    }
+    // ASTF-124: ...and a proof command can rewrite a leaf's (git-ignored) spec without moving the candidate: RED again
+    const redAfter = leafRedRefusal(E);
+    if (redAfter) {
+      S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: [redAfter.code] };
+      return redAfter;
     }
     // S2: the proof ran repository code, so the S1 evidence must still be current on the same identity (no run here)
     const tk2 = tk && await ensureEvidence(E, 'S2', tk.evidence_id);
