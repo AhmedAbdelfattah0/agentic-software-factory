@@ -339,11 +339,11 @@ test('[I9] [I10] R10 load refuses identity_state_missing: flag, semantics and co
   for (const [name, edit] of Object.entries(cases)) {
     writeFileSync(fx.stateFile(), saved);
     fx.editState(edit);
-    await assert.rejects(status(fx.ctx()), (e) => e.code === 'identity_state_missing', name);
+    await assert.rejects((await fx.engine()).status(fx.ctx()), (e) => e.code === 'identity_state_missing', name);
     assert.equal(fx.gate('review', passReview('rx-9', fb.sha)).out?.code, 'identity_state_missing', name);
   }
   writeFileSync(fx.stateFile(), saved);
-  await status(fx.ctx());
+  await (await fx.engine()).status(fx.ctx());
 });
 
 // ------------------------------------------------------------------ policy versions, flag off, the differential
@@ -352,11 +352,11 @@ test('R11 policy: 9-12 are 5-8 plus repoIdentity; an S-12 engine (rows 1-8) refu
   for (const [v, w] of [[5, 9], [6, 10], [7, 11], [8, 12]]) assert.deepEqual(POLICY_SEMANTICS[w], { ...POLICY_SEMANTICS[v], repoIdentity: true });
   const s12 = { current: 1, semantics: Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map(v => [v, POLICY_SEMANTICS[v]])) };
   const { fx } = idFx(t);
-  await assert.rejects(init(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
+  await assert.rejects((await fx.engine()).init(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
   noState(fx);
-  await init(fx.ctx());
-  await assert.rejects(status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
-  assert.equal((await gateCmd(fx.ctx({ policy: s12, gate: 'review', input: passReview('rx-1', 'x') }))).code, 'policy_version_unsupported');
+  await (await fx.engine()).init(fx.ctx());
+  await assert.rejects((await fx.engine()).status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
+  assert.equal((await (await fx.engine()).gate(fx.ctx({ policy: s12, gate: 'review', input: passReview('rx-1', 'x') }))).code, 'policy_version_unsupported');
 });
 
 test('R15 flag off on a GitHub-shaped origin (v5, S.base.identity non-null) runs as today: no freeze or SHIP_READY base, a re-pointed origin passes review', { skip: WIN_SKIP }, (t) => {
@@ -856,15 +856,15 @@ test('R11b every version 9-12 by a REAL init; an S-12 engine (rows 1-8) refuses 
   const s12 = { current: 1, semantics: Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map((v) => [v, POLICY_SEMANTICS[v]])) };
   for (const [v, make] of [[9, () => idFx(t)], [10, () => tkIdFx(t)], [11, () => v11Fx(t)], [12, () => tkIdFx(t, { format3: true })]]) {
     const { fx } = make();
-    await assert.rejects(init(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses at init`);
+    await assert.rejects((await fx.engine()).init(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses at init`);
     noState(fx);
-    await init(fx.ctx());
+    await (await fx.engine()).init(fx.ctx());
     const S = fx.readState();
     assert.equal(S.policy_version, v, `a real init records v${v}`);
     assert.deepEqual(POLICY_SEMANTICS[v].repoIdentity, true);
     assert.equal(S.base.identity, 'github.com/acme/app');
-    await assert.rejects(status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses on load`);
-    await status(fx.ctx());
+    await assert.rejects((await fx.engine()).status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses on load`);
+    await (await fx.engine()).status(fx.ctx());
   }
 });
 

@@ -78,7 +78,7 @@ async function forgeThenRunLong(t, slow) {
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   fx.setRunTimeout(1000);
-  const r = await drive(fx.ctx({ hooks: writeBeforeTimer(t, () => runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'the repair worker appended its forged RETRY') }));
+  const r = await (await fx.engine()).drive(fx.ctx({ hooks: writeBeforeTimer(t, () => runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'the repair worker appended its forged RETRY') }));
   fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
   assert.equal(r.repairs[0].state, 'failed');
   assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['exited'], 'never killed for its duration, never retried');
@@ -204,7 +204,7 @@ const QUIESCE_ROWS = [
 for (const [name, kind, setup] of QUIESCE_ROWS) {
   test(`Q a ${name} exception after its pid commit with unknowable quiescence stays 'unknown' and keeps its locks`, { skip: WIN_SKIP }, async (t) => {
     const { fx, input, lock } = await setup(t);
-    const r = await gate(fx.ctx({ ...input, hooks: crashAtRunningCommit(fx, kind), groupAlive: () => null }));
+    const r = await (await fx.engine()).gate(fx.ctx({ ...input, hooks: crashAtRunningCommit(fx, kind), groupAlive: () => null }));
     const a = fx.readState().attempts.find(x => x.kind === kind);
     t.after(() => { try { process.kill(-a.pgid, 'SIGKILL'); } catch { /* gone */ } });
     assert.equal(r.code, 'quiescence_unknown', JSON.stringify(r));
@@ -215,7 +215,7 @@ for (const [name, kind, setup] of QUIESCE_ROWS) {
 
   test(`Q a ${name} exception after its pid commit kills and awaits the group before 'exited'`, { skip: WIN_SKIP }, async (t) => {
     const { fx, input, lock } = await setup(t);
-    const r = await gate(fx.ctx({ ...input, hooks: crashAtRunningCommit(fx, kind) }));
+    const r = await (await fx.engine()).gate(fx.ctx({ ...input, hooks: crashAtRunningCommit(fx, kind) }));
     const a = fx.readState().attempts.find(x => x.kind === kind);
     t.after(() => { try { process.kill(-a.pgid, 'SIGKILL'); } catch { /* gone */ } });
     assert.ok(a.pgid, 'the pid was recorded before the crash');
@@ -228,8 +228,8 @@ for (const [name, kind, setup] of QUIESCE_ROWS) {
 test('Q (D10) a worker that COMPLETED with a valid result but whose group quiescence is unknowable: leftover_process note, done, lock released', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { drive } = await import('./run-engine.mjs');
-  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  const { drive } = await fx.engine();
+  const r = await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'done', JSON.stringify(r));
   const s = fx.readState(), a = s.attempts[0];
   assert.deepEqual([a.status, a.quiesced, Boolean(a.leftover_process)], ['exited', undefined, true]);
@@ -242,8 +242,8 @@ test('Q (D10) a worker that COMPLETED with a valid result but whose group quiesc
 test('Q a worker WITHOUT a valid result whose group quiescence is unknowable stays unknown with its lock; once proven gone the lock is released', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { exit: 1 } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { drive } = await import('./run-engine.mjs');
-  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  const { drive } = await fx.engine();
+  const r = await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'judgment');
   const a = fx.readState().attempts[0];
   assert.equal(a.status, 'unknown');
@@ -269,8 +269,9 @@ for (const [what, body, code] of [['plan narrative', editNarrativeJs, 'approval_
   test(`T1 a RED runner that edits the ${what} yields no RED evidence, never committed even transiently`, { skip: WIN_SKIP }, async (t) => {
     const fx = redFixture(t, { specBody: body });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+    const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
     const log = commitLog(fx);
-    const r = await gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, hooks: log.hooks }));
+    const r = await (await fx.engine()).gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, hooks: log.hooks }));
     assert.equal(r.code, code, JSON.stringify(r));
     assert.equal(r.judgment_point, true);
     const s = fx.readState();
@@ -284,10 +285,11 @@ for (const [what, body, code] of [['plan narrative', editNarrativeJs, 'approval_
 test('M1 a proof that edits the plan narrative never commits a local proof bound to the candidate', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: proofCmd(editNarrativeJs) } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const cand = fx.candidate();
   ok(fx.gate('review', passReview('rx-1', cand)));
   const log = commitLog(fx);
-  const r = await gate(fx.ctx({ gate: 'ship-ready', input: {}, hooks: log.hooks }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, hooks: log.hooks }));
   assert.equal(r.code, 'approval_mismatch', JSON.stringify(r));
   assert.ok(log.states.length > 0, 'commits were observed');
   assert.ok(log.states.every(x => x.local_proof?.candidate_id !== cand), 'no committed state ever held a proof bound to the candidate');

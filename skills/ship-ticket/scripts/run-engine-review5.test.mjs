@@ -138,7 +138,7 @@ async function unknownWorker(t) {
   // D10: without a valid result (exit 1), so the unprovable group stays `unknown` (a valid one leaves a leftover_process note)
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, sleeper: pidFile, exit: 1 } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  await drive(fx.ctx({ groupAlive: () => null }));
+  await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   const old = fx.readState().attempts.find(a => a.node === 'a');
   t.after(() => { try { process.kill(-old.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.equal(old.status, 'unknown');
@@ -166,7 +166,7 @@ test('m1 (legacy placement) after mark failed->pending, the CLI drive retires th
 
 test('m1 while the predecessor group cannot be proven gone, the node is not re-dispatched', { skip: WIN_SKIP }, async (t) => {
   const { fx, old } = await unknownWorker(t);
-  const out = await drive(fx.ctx({ groupAlive: (g) => (g === old.pgid ? true : groupAlive(g, process.platform)) }));
+  const out = await (await fx.engine()).drive(fx.ctx({ groupAlive: (g) => (g === old.pgid ? true : groupAlive(g, process.platform)) }));
   assert.equal(fx.runs('a').length, 1, 'no second writer beside the unproven one');
   assert.equal(fx.readState().attempts.filter(a => a.node === 'a').length, 1);
   assert.equal(out.outcome, 'waiting', JSON.stringify(out));

@@ -464,7 +464,7 @@ test('directory: a repair that also touches src/b.txt outside its write set is n
   // recorded tree of `src` disagree on src/sub/c.txt only (a change outside the write set).
   const fy = dirUnit(t, { 'src/a.txt': 'a1', 'src/sub/c.txt': 'c1' }, { write: { 'src/a.txt': 'fixed' } }, 'src/a.txt');
   const hooks = { boundary: async (name) => { if (name === 'unit-checked') throw new Error('stop after the re-check'); } };
-  await assert.rejects(drive(fy.ctx({ hooks })), /stop after the re-check/);
+  await assert.rejects((await fy.engine()).drive(fy.ctx({ hooks })), /stop after the re-check/);
   fy.editState((st) => { st.unit_reviews.api.chain.find(r => r.kind === 'original').trees.src['src/sub/c.txt'] = 'f:644:sha256:older'; });
   ok(fy.cli('resume'));
   const r = fy.cli('status').out.units.api.review;
@@ -479,7 +479,7 @@ test('crash: the engine dies after the post-repair re-check is durable but befor
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
   const hooks = { boundary: async (name) => { if (name === 'unit-checked') throw new Error('simulated crash after the re-check'); } };
-  await assert.rejects(drive(fx.ctx({ hooks })), /simulated crash/);
+  await assert.rejects((await fx.engine()).drive(fx.ctx({ hooks })), /simulated crash/);
   const st = fx.readState();
   assert.equal(st.unit_reviews.api.chain.find(r => r.kind === 'repair').new_candidate, null, 'crashed before the binding');
   assert.equal(st.unit_checks.api.evidence.state, 'verified');

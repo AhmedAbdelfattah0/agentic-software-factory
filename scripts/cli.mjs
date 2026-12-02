@@ -174,9 +174,12 @@ function readManifest(dir) {
   try { return JSON.parse(readFileSync(join(dir, MANIFEST), 'utf8')); } catch { return null; }
 }
 
+// Written to a temporary file and renamed over the manifest: a failed or interrupted write never truncates the record that
+// recovery depends on (ASTF-131).
 function writeManifest(dir, data) {
-  try { writeFileSync(join(dir, MANIFEST), JSON.stringify(data, null, 2) + '\n'); return true; }
-  catch (err) { console.error(`⚠️  could not write ${MANIFEST}: ${err.message}`); return false; }
+  const tmp = join(dir, `${MANIFEST}.${process.pid}.tmp`);
+  try { writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n'); renameSync(tmp, join(dir, MANIFEST)); return true; }
+  catch (err) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } console.error(`⚠️  could not write ${MANIFEST}: ${err.message}`); return false; }
 }
 
 // OS and VCS droppings are not part of a skill. Hashing them makes a source that
@@ -457,6 +460,19 @@ function refreshSource({ check }) {
 }
 
 const pullMarker = () => join(stateDir(), 'pull-in-progress.json');
+// Whether any process still holds `lock` open. git keeps its lockfile open while it writes under it, and a killed CLI can
+// leave its git child running: the marker's dead pid is not enough. POSIX: lsof names every holder (no lsof: assume held).
+// Windows: an open file cannot be renamed, so a rename there and back is the probe.
+function lockHeld(lock) {
+  if (isWin) {
+    const probe = `${lock}.probe-${process.pid}`;
+    try { renameSync(lock, probe); } catch { return true; }
+    try { renameSync(probe, lock); } catch { /* leave it renamed: still nobody's */ }
+    return false;
+  }
+  try { return execFileSync('lsof', ['-t', '--', lock], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== ''; }
+  catch (e) { return e?.status === 1 && e?.stdout === '' ? false : true; } // lsof exits 1 with no output when nobody holds it
+}
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
 
 // ASTF-131: roll back a pull of OURS that was killed mid-checkout. git writes the new files one by one under .git/index.lock
@@ -475,17 +491,19 @@ function rollBackInterruptedPull(upstream) {
   if (!existsSync(lock)) return null;
   let mark = null;
   try { mark = JSON.parse(readFileSync(pullMarker(), 'utf8')); } catch { /* none: not our pull */ }
-  if (!mark || !Number.isSafeInteger(mark.pid) || processAlive(mark.pid) || mark.head !== sourceCommit()) return { status: 'git-busy' };
+  if (!mark || !Number.isSafeInteger(mark.pid) || processAlive(mark.pid) || mark.head !== sourceCommit() || lockHeld(lock)) return { status: 'git-busy' };
   const list = (args) => { const out = git(['--no-optional-locks', ...args]); return out === null ? null : out.split('\0').filter(Boolean); };
   const staged = list(['diff', '--cached', '--name-only', '-z', 'HEAD']);
   const changed = list(['diff', '--name-only', '-z', 'HEAD']);
   const added = list(['ls-files', '--others', '--exclude-standard', '-z']);
   if (staged === null || changed === null || added === null || staged.length) return { status: 'interrupted-unknown' };
   const fromUpstream = (p) => {
-    const blob = git(['rev-parse', '-q', '--verify', `${upstream}:${p}`]);
-    if (!existsSync(join(REPO_ROOT, p))) return !blob;
+    // ls-tree of a readable upstream tree: '' proves the path is absent upstream; null (any failure) proves nothing
+    const entry = git(['ls-tree', '--object-only', upstream, '--', p]);
+    if (entry === null) return false;
+    if (!existsSync(join(REPO_ROOT, p))) return entry === '';
     const h = git(['hash-object', '--', p]);
-    return !!blob && h !== null && h === blob;
+    return entry !== '' && h !== null && h === entry;
   };
   if (![...changed, ...added].every(fromUpstream)) return { status: 'interrupted-unknown' };
   rmSync(lock, { force: true });
@@ -1049,7 +1067,7 @@ function runUpdate(args) {
         // A copy we recorded that now equals the source byte for byte under a different hash: an update was killed after
         // promoting it and before the manifest recorded it. It is our install; without this the stale record makes the
         // next upstream change read as a user edit, and the skill is skipped for good.
-        if (!check && record?.hash && (record.hash !== dstHash || record.pending !== undefined) && (record.mode ?? 'copy') === 'copy') {
+        if (!check && (record?.hash || record?.pending) && (record.hash !== dstHash || record.pending !== undefined) && (record.mode ?? 'copy') === 'copy') {
           record.hash = dstHash;
           delete record.pending;
           tally.recorded++;
@@ -1061,7 +1079,7 @@ function runUpdate(args) {
       //   we installed it, unchanged since   -> stale, refresh it, no flag
       //   we installed it, changed since     -> the user edited it,     --force
       //   nobody recorded installing it      -> not ours to replace,    --adopt
-      const ours = !!record?.hash;
+      const ours = !!record?.hash || !!record?.pending;
       // record.pending: a copy an interrupted update promoted but never recorded (applySkill step 1b)
       const untouchedSinceInstall = ours && (record.hash === dstHash || record.pending === dstHash);
       const allowed = untouchedSinceInstall || (ours ? force : adopt);
@@ -1161,8 +1179,11 @@ function applySkill(src, dst, mode, manifest, name) {
     // 1b. ASTF-131: record what is about to land BEFORE it lands. A kill after the swap and before the manifest is written
     //     then leaves a record that still recognises the new copy as ours (record.pending), whatever the source does next.
     if (mode === 'copy') {
-      manifest.skills[name] = { ...(manifest.skills[name] ?? {}), mode, pending: hashSkill(staged) };
-      writeManifest(dirname(dst), manifest);
+      const rec = { ...(manifest.skills[name] ?? {}) };
+      // A copy an earlier interrupted update promoted (rec.pending, on disk now) becomes the baseline before the next pending.
+      if (rec.pending && existsSync(dst) && hashSkill(dst) === rec.pending) rec.hash = rec.pending;
+      manifest.skills[name] = { ...rec, mode, pending: hashSkill(staged) };
+      if (!writeManifest(dirname(dst), manifest)) throw new Error('the manifest could not record the update before it lands; nothing was changed');
     }
 
     // 2. Swap. Both renames are within one directory tree, so each is atomic.

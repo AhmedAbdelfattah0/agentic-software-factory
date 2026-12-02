@@ -369,11 +369,12 @@ test('resume: an engine killed mid-check leaves a runner of unknown quiescence; 
   const fx = fixture(t, { commit: true, config: { testCommands: { slow: waits('go-check') } },
     nodes: [node('a', { unit: 'api', checks: ['slow'] })] });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { resume } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const engine = fx.spawnCli('drive');
   assert.ok(await waitUntil(() => checkRuns(fx, 'api').some(a => a.status === 'running') && existsSync(join(fx.root, 'go-check.pid')), 20000));
   engine.kill('SIGKILL');
   await new Promise(r => engine.on('exit', r));
-  const unknown = await resume(fx.ctx({ groupAlive: () => null }));
+  const unknown = await (await fx.engine()).resume(fx.ctx({ groupAlive: () => null }));
   assert.ok(unknown.judgments.some(j => j.code === 'quiescence_unknown' && j.node === 'api'), J(unknown.judgments));
   assert.equal(unknown.units.api.state, 'pending', 'no evidence from a runner without proven quiescence');
   const live = fx.cli('drive');
@@ -628,7 +629,7 @@ test('2b clear: before the freeze a failed unit is refused (mark is its path); a
   // observed now may come from dispatched code (engine-authority.mjs), so it is never authority.
   s.fx.editState((st) => st.attempts.push({ attempt_id: 'att-unknown', kind: 'unit-check', node: 'u', status: 'unknown', pgid: 2 ** 22 + 7 }));
   s.fx.appendRunState(unitClear('u', s.predecessor));
-  const { clearUnitCmd } = await import('./run-engine.mjs');
+  const { clearUnitCmd } = await fx.engine();
   await assert.rejects(clearUnitCmd(s.fx.ctx({ unit: 'u', groupAlive: () => true })), /unit_clear_unauthorized: a UNIT_CLEAR for u appeared while dispatched work could run/);
   assert.ok(s.fx.readState().authority.untrusted.some(u => JSON.parse(u.line).event === 'UNIT_CLEAR'));
 });

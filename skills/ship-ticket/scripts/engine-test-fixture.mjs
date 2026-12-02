@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSpec } from './provider-env.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { resolvePinned, isSelf } from './engine-runtime.mjs';
 
 export const POSIX = process.platform !== 'win32';
 export const BEGIN = '<!-- RUN-STATE:BEGIN -->';
@@ -232,6 +233,19 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
         { encoding: 'utf8' });
       assert.equal(r.status, 0, r.stderr);
       return JSON.parse(r.stdout).candidate_id;
+    },
+    /**
+     * ASTF-131: the run-engine module that executes this run, for in-process calls: its pinned copy when a CLI `init` pinned
+     * it (the worktree engine refuses a pinned run: runtime_mismatch), else this checkout's engine.
+     */
+    engine: (ticket = 'T-1') => fx.runModule('run-engine.mjs', ticket),
+    /** The same for any script module of the skill (supervisor.mjs, engine-accepted.mjs, ...). */
+    runModule: (file, ticket = 'T-1') => import(fx.moduleUrl(file, ticket)),
+    /** The file URL of that module (for a driver script written by a test). */
+    moduleUrl: (file, ticket = 'T-1') => {
+      const self = new URL(`./${file}`, import.meta.url).href;
+      const found = resolvePinned(repo, ticket, self, { warn: () => {} });
+      return found && !isSelf(found.dir, self) ? pathToFileURL(join(found.dir, 'scripts', file)).href : self;
     },
     appendRunState: (event) => {
       const text = readFileSync(planFile, 'utf8');

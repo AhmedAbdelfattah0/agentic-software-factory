@@ -195,7 +195,7 @@ test('[F-9] preflight refuses a node that reads what a dependent writes (dag_rea
     (e) => e.code === 'dag_read_write_dependency' && /\btests\b/.test(e.message) && /\bfix\b/.test(e.message) && e.message.includes('src/fix.txt'));
   assert.equal(existsSync(fx.stateFile()), false, 'preflight wrote no state');
   assert.equal(validateEngineDag(JSON.parse(readFileSync(fx.dagFile, 'utf8'))).nodes.length, 2, 'validateEngineDag does not run the check');
-  const r = await init(fx.ctx());
+  const r = await (await fx.engine()).init(fx.ctx());
   assert.equal(r.binding, 'plan', 'init on the legacy DAG binds as before');
   // the read-after-write-by-predecessor shape passes the check: preflight reaches its next check (the security policy)
   const ok = fixture(t, { nodes: STAGED });
@@ -204,12 +204,12 @@ test('[F-9] preflight refuses a node that reads what a dependent writes (dag_rea
 
 test('AC1 init binds the approved narrative and a DAG digest listed in the plan', async (t) => {
   const fx = fixture(t, { nodes: STAGED });
-  const r = await init(fx.ctx());
+  const r = await (await fx.engine()).init(fx.ctx());
   assert.equal(r.binding, 'plan');
   assert.equal(r.dag_digest, fx.dagDigest);
   assert.equal(r.plan_digest, narrativeDigest(readFileSync(fx.planFile, 'utf8')));
   assert.equal(realpathSync(r.state_file), realpathSync(fx.stateFile()));
-  const s = await status(fx.ctx());
+  const s = await (await fx.engine()).status(fx.ctx());
   assert.equal(s.schema, 'ship-ticket-engine-status-v1');
   assert.deepEqual(Object.keys(s.nodes).sort(), ['a', 'b', 'c']);
   for (const n of Object.values(s.nodes)) assert.equal(n.state, 'pending');
@@ -218,46 +218,46 @@ test('AC1 init binds the approved narrative and a DAG digest listed in the plan'
 
 test('AC1 init accepts exactly one DAG_BOUND event from the same run', async (t) => {
   const fx = fixture(t, { bind: 'dag_bound' });
-  assert.equal((await init(fx.ctx())).binding, 'dag_bound');
+  assert.equal((await (await fx.engine()).init(fx.ctx())).binding, 'dag_bound');
 });
 
 test('AC1 init refuses a plan narrative that no longer matches START', async (t) => {
   const fx = fixture(t);
   writeFileSync(fx.planFile, readFileSync(fx.planFile, 'utf8').replace('Approved narrative.', 'Edited after approval.'));
-  await assert.rejects(async () => init(fx.ctx()), { code: 'approval_mismatch' });
+  await assert.rejects(async () => (await fx.engine()).init(fx.ctx()), { code: 'approval_mismatch' });
   assert.equal(existsSync(fx.stateFile()), false, 'a refused init creates no state');
 });
 
 test('AC1 init refuses an unbound DAG, a DAG_BOUND from another run and a superseded DAG_BOUND', async (t) => {
   const unbound = fixture(t, { bind: 'none' });
-  await assert.rejects(async () => init(unbound.ctx()), { code: 'dag_unbound' });
+  await assert.rejects(async () => (await unbound.engine()).init(unbound.ctx()), { code: 'dag_unbound' });
   const otherRun = fixture(t, { bind: 'none', extraEvents: (d) => [{ run_id: 'run-0', event: 'DAG_BOUND', dag_digest: d }] });
-  await assert.rejects(async () => init(otherRun.ctx()), { code: 'dag_unbound' });
+  await assert.rejects(async () => (await otherRun.engine()).init(otherRun.ctx()), { code: 'dag_unbound' });
   const superseded = fixture(t, { bind: 'dag_bound', extraEvents: (d) => [{ run_id: 'run-1', event: 'DAG_BOUND', dag_digest: d }] });
-  await assert.rejects(async () => init(superseded.ctx()), { code: 'dag_unbound' }, 'DAG_BOUND cannot be rewritten or superseded');
+  await assert.rejects(async () => (await superseded.engine()).init(superseded.ctx()), { code: 'dag_unbound' }, 'DAG_BOUND cannot be rewritten or superseded');
   const invalid = fixture(t, { bind: 'none' });
   const dag = JSON.parse(readFileSync(invalid.dagFile, 'utf8'));
   dag.nodes[0].unknownField = true;
   writeFileSync(invalid.dagFile, JSON.stringify(dag));
-  await assert.rejects(async () => init(invalid.ctx()), { code: 'dag_invalid' });
+  await assert.rejects(async () => (await invalid.engine()).init(invalid.ctx()), { code: 'dag_invalid' });
 });
 
 test('AC1 drive re-verifies plan and DAG digests before every dispatch', async (t) => {
   const planDrift = fixture(t);
-  await init(planDrift.ctx());
+  await (await planDrift.engine()).init(planDrift.ctx());
   writeFileSync(planDrift.planFile, readFileSync(planDrift.planFile, 'utf8').replace('Approved narrative.', 'Edited.'));
   const spy1 = spawnSpy();
-  const r1 = await drive(planDrift.ctx({ spawn: spy1.fn }));
+  const r1 = await (await planDrift.engine()).drive(planDrift.ctx({ spawn: spy1.fn }));
   assert.equal(r1.outcome, 'judgment');
   assert.ok(codes(r1).includes('approval_mismatch'));
   assert.equal(spy1.calls.length, 0);
   assert.deepEqual(planDrift.runs(), []);
 
   const dagDrift = fixture(t);
-  await init(dagDrift.ctx());
+  await (await dagDrift.engine()).init(dagDrift.ctx());
   writeFileSync(dagDrift.dagFile, readFileSync(dagDrift.dagFile, 'utf8') + '\n');
   const spy2 = spawnSpy();
-  const r2 = await drive(dagDrift.ctx({ spawn: spy2.fn }));
+  const r2 = await (await dagDrift.engine()).drive(dagDrift.ctx({ spawn: spy2.fn }));
   assert.equal(r2.outcome, 'judgment');
   assert.ok(codes(r2).includes('dag_mismatch'));
   assert.equal(spy2.calls.length, 0);
@@ -266,7 +266,7 @@ test('AC1 drive re-verifies plan and DAG digests before every dispatch', async (
 
 test('AC1 mark allows only pending->cancelled and failed->pending, and nothing else', async (t) => {
   const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   const before = readFileSync(fx.stateFile(), 'utf8');
   const refused = [
     { node: 'a', transition: 'pending->done', reason: 'r' },
@@ -280,32 +280,32 @@ test('AC1 mark allows only pending->cancelled and failed->pending, and nothing e
     { node: 'c', transition: 'pending->cancelled', reason: 'r', rounds: { prove_repair_batches: 0 } },
     { node: 'zz', transition: 'pending->cancelled', reason: 'r' },
   ];
-  for (const m of refused) await assert.rejects(async () => mark(fx.ctx(m)), { code: 'mark_refused' }, JSON.stringify(m));
+  for (const m of refused) await assert.rejects(async () => (await fx.engine()).mark(fx.ctx(m)), { code: 'mark_refused' }, JSON.stringify(m));
   assert.equal(readFileSync(fx.stateFile(), 'utf8'), before, 'refused marks leave state untouched');
-  const s = await mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'out of scope' }));
+  const s = await (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'out of scope' }));
   assert.equal(s.nodes.c.state, 'cancelled');
-  await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
+  await assert.rejects(async () => (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
 });
 
 test('AC1 failed->pending counts as an attempt; the count is telemetry and never refuses a later mark (D11)', { skip: N7_SKIP }, async (t) => {
   // D10: no timer fails a worker any more; a provider error after writing is the never-auto-retried failure used here.
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
-  await init(fx.ctx());
-  const first = await drive(fx.ctx({ hooks }));
+  await (await fx.engine()).init(fx.ctx());
+  const first = await (await fx.engine()).drive(fx.ctx({ hooks }));
   assertStarted();
   assert.equal(first.nodes.a.state, 'failed');
   assert.equal(first.nodes.a.retries, 0);
-  const marked = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'retry after fix' }));
+  const marked = await (await fx.engine()).mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'retry after fix' }));
   assert.equal(marked.nodes.a.state, 'pending');
   assert.equal(marked.nodes.a.retries, 1);
-  const second = await drive(fx.ctx({ hooks }));
+  const second = await (await fx.engine()).drive(fx.ctx({ hooks }));
   assertStarted();
   assert.equal(second.nodes.a.state, 'failed');
   assert.equal(fx.runs('a').length, 2);
-  const again = await mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' }));
+  const again = await (await fx.engine()).mark(fx.ctx({ node: 'a', transition: 'failed->pending', reason: 'again' }));
   assert.deepEqual([again.nodes.a.state, again.nodes.a.retries], ['pending', 2], 'a second mark is accepted and counted');
-  await drive(fx.ctx({ hooks }));
+  await (await fx.engine()).drive(fx.ctx({ hooks }));
   assertStarted();
   assert.equal(fx.runs('a').length, 3);
 });
@@ -314,7 +314,7 @@ test('AC1 failed->pending counts as an attempt; the count is telemetry and never
 
 test('AC2 a second mutator is refused while the lock is held', async (t) => {
   const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   const lock = await acquireLock(fx.ctx());
   assert.equal(realpathSync(lock.lockFile), realpathSync(fx.lockFile()));
   const held = JSON.parse(readFileSync(fx.lockFile(), 'utf8'));
@@ -324,8 +324,8 @@ test('AC2 a second mutator is refused while the lock is held', async (t) => {
   assert.equal(typeof held.nonce, 'string');
   assert.ok('process_start_time' in held);
   await assert.rejects(async () => acquireLock(fx.ctx()), { code: 'lock_held' });
-  await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'r' })), { code: 'lock_held' });
-  await assert.rejects(async () => drive(fx.ctx()), { code: 'lock_held' });
+  await assert.rejects(async () => (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'r' })), { code: 'lock_held' });
+  await assert.rejects(async () => (await fx.engine()).drive(fx.ctx()), { code: 'lock_held' });
   await lock.release();
   assert.equal(existsSync(fx.lockFile()), false);
   const again = await acquireLock(fx.ctx());
@@ -447,12 +447,12 @@ test('AC3 Windows rename retries EPERM/EBUSY a bounded number of times', async (
 test('AC3 a crash at each commit/event boundary is reconciled by resume without duplicate events', async (t) => {
   for (const boundary of ['temp-write', 'rename', 'dir-fsync', 'run-log-append', 'run-state-append']) {
     const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-    await init(fx.ctx());
+    await (await fx.engine()).init(fx.ctx());
     const planDigest = narrativeDigest(readFileSync(fx.planFile, 'utf8'));
-    await assert.rejects(async () => mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'scope',
+    await assert.rejects(async () => (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'scope',
       hooks: { boundary: (n) => { if (n === boundary) throw injected(); } } })), { code: 'injected' }, boundary);
-    await resume(fx.ctx());
-    const s = await resume(fx.ctx()); // a replayed resume is a no-op
+    await (await fx.engine()).resume(fx.ctx());
+    const s = await (await fx.engine()).resume(fx.ctx()); // a replayed resume is a no-op
     const committed = !['temp-write', 'rename'].includes(boundary);
     assert.equal(s.nodes.c.state, committed ? 'cancelled' : 'pending', boundary);
     const logMarks = runLogEvents(fx.engineLog()).filter(e => e.event === 'MARK');
@@ -471,8 +471,8 @@ test('AC3 a crash at each commit/event boundary is reconciled by resume without 
 
 test('AC4 drive dispatches ready nodes in dependency order and records each attempt', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.outcome, 'done');
   for (const id of ['a', 'b', 'c']) { assert.equal(r.nodes[id].state, 'done', id); assert.equal(r.nodes[id].attempts, 1, id); }
   const order = fx.runs();
@@ -483,14 +483,14 @@ test('AC4 drive dispatches ready nodes in dependency order and records each atte
 test('AC4 an engine crash before release never runs the worker; resume re-queues it', { skip: POSIX_ONLY }, async (t) => {
   for (const boundary of ['after-intent', 'after-spawn', 'after-pid']) {
     const fx = fixture(t);
-    await init(fx.ctx());
+    await (await fx.engine()).init(fx.ctx());
     crashAt(fx, boundary);
     await delay(300);
     assert.deepEqual(fx.runs(), [], `no worker may run without the release byte (${boundary})`);
-    const s = await resume(fx.ctx());
+    const s = await (await fx.engine()).resume(fx.ctx());
     assert.equal(s.nodes.a.state, 'pending', `dead, no envelope, no writes -> re-queued (${boundary})`);
     assert.deepEqual(codes(s), []);
-    const done = await drive(fx.ctx());
+    const done = await (await fx.engine()).drive(fx.ctx());
     assert.equal(done.nodes.a.state, 'done');
     assert.equal(fx.runs('a').length, 1, boundary);
   }
@@ -500,17 +500,17 @@ test('AC4 a live worker after an engine crash is never duplicated; its envelope 
   const fx = fixture(t);
   const finishFlag = join(fx.root, 'finish');
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: finishFlag } });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   crashAt(fx, 'after-release');
   // Waits on the worker's own markers with a failure bound, not the fixture's 6 s default (#49).
   assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
   const spy = spawnSpy();
-  const live = await resume(fx.ctx({ spawn: spy.fn }));
+  const live = await (await fx.engine()).resume(fx.ctx({ spawn: spy.fn }));
   assert.equal(live.nodes.a.state, 'running', 'a live process group stays running');
   setTimeout(() => writeFileSync(finishFlag, ''), 300);
-  await drive(fx.ctx({ spawn: spy.fn }));
+  await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
   let last;
-  assert.ok(await waitUntil(async () => (last = await resume(fx.ctx({ spawn: spy.fn }))).nodes.a.state !== 'running', HANDSHAKE_BOUND_MS),
+  assert.ok(await waitUntil(async () => (last = await (await fx.engine()).resume(fx.ctx({ spawn: spy.fn }))).nodes.a.state !== 'running', HANDSHAKE_BOUND_MS),
     'handshake: the finished worker\'s envelope was recorded by resume');
   assert.equal(last.nodes.a.state, 'done', 'envelope recorded');
   assert.equal(spy.calls.length, 0, 'no duplicate writer was spawned');
@@ -519,11 +519,11 @@ test('AC4 a live worker after an engine crash is never duplicated; its envelope 
 
 test('AC4 a dead worker with an envelope is recorded, not re-run', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t);
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   crashAt(fx, 'after-release');
   assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'handshake: the released worker logged its run');
   let s;
-  assert.ok(await waitUntil(async () => (s = await resume(fx.ctx())).nodes.a.state !== 'running', HANDSHAKE_BOUND_MS), 'worker and launcher finish and write the envelope');
+  assert.ok(await waitUntil(async () => (s = await (await fx.engine()).resume(fx.ctx())).nodes.a.state !== 'running', HANDSHAKE_BOUND_MS), 'worker and launcher finish and write the envelope');
   assert.equal(s.nodes.a.state, 'done');
   assert.equal(s.nodes.a.attempts, 1);
   assert.equal(fx.runs('a').length, 1);
@@ -531,12 +531,12 @@ test('AC4 a dead worker with an envelope is recorded, not re-run', { skip: POSIX
 
 test('AC4 a dead worker that wrote files without an envelope is a judgment point', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'partial' }, killGroup: true } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.outcome, 'judgment');
   assert.ok(r.judgments.some(j => j.code === 'crash_with_writes' && j.node === 'a'));
   const spy = spawnSpy();
-  const again = await drive(fx.ctx({ spawn: spy.fn }));
+  const again = await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
   assert.ok(codes(again).includes('crash_with_writes'));
   assert.equal(spy.calls.length, 0);
   assert.equal(fx.runs('a').length, 1, 'never retried automatically');
@@ -544,9 +544,9 @@ test('AC4 a dead worker that wrote files without an envelope is a judgment point
 
 test('AC4 unknown process-group quiescence (Windows) is a judgment point', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t);
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   crashAt(fx, 'after-pid');
-  const s = await resume(fx.ctx({ groupAlive: () => null }));
+  const s = await (await fx.engine()).resume(fx.ctx({ groupAlive: () => null }));
   assert.ok(s.judgments.some(j => j.code === 'quiescence_unknown' && j.node === 'a'));
   assert.notEqual(s.nodes.a.state, 'pending', 'never re-queued without proven quiescence');
 });
@@ -554,8 +554,8 @@ test('AC4 unknown process-group quiescence (Windows) is a judgment point', { ski
 test('AC4 (D10) a worker running past its duration estimate is never killed, failed or retried: it completes once', { skip: N7_SKIP }, async (t) => {
   const fx = fixture(t, { config: { timeoutMs: HANG_TIMEOUT_MS }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 2 * HANG_TIMEOUT_MS } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
-  await init(fx.ctx());
-  const r = await drive(fx.ctx({ hooks }));
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx({ hooks }));
   assertStarted();
   assert.equal(r.nodes.a.state, 'done');
   assert.equal(r.nodes.a.retries ?? 0, 0);
@@ -564,8 +564,8 @@ test('AC4 (D10) a worker running past its duration estimate is never killed, fai
 
 test('AC4 a provider error with proven quiescence and no writes retries once, then fails', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { exit: 1 } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.nodes.a.state, 'failed');
   assert.equal(r.nodes.a.retries, 1);
   assert.equal(r.nodes.a.attempts, 2);
@@ -576,8 +576,8 @@ test('AC4 a provider error with proven quiescence and no writes retries once, th
 
 async function stagedDone(t) {
   const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.outcome, 'done');
   return fx;
 }
@@ -586,8 +586,8 @@ const states = (s) => Object.fromEntries(Object.entries(s.nodes).map(([k, v]) =>
 test('AC5 a changed read input invalidates the node and its dependency closure, then re-runs it', { skip: POSIX_ONLY }, async (t) => {
   const fx = await stagedDone(t);
   writeFileSync(join(fx.repo, 'docs', 'in.txt'), 'input v2');
-  assert.deepEqual(states(await resume(fx.ctx())), { a: 'stale', b: 'stale', c: 'done' });
-  const r = await drive(fx.ctx());
+  assert.deepEqual(states(await (await fx.engine()).resume(fx.ctx())), { a: 'stale', b: 'stale', c: 'done' });
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.deepEqual(states(r), { a: 'done', b: 'done', c: 'done' });
   assert.deepEqual([fx.runs('a').length, fx.runs('b').length, fx.runs('c').length], [2, 2, 1]);
 });
@@ -597,19 +597,19 @@ test('AC5 a timestamp-only change is not staleness', { skip: POSIX_ONLY }, async
   const future = new Date(Date.now() + 3600_000);
   utimesSync(join(fx.repo, 'docs', 'in.txt'), future, future);
   utimesSync(join(fx.repo, 'src', 'a.txt'), future, future);
-  assert.deepEqual(states(await resume(fx.ctx())), { a: 'done', b: 'done', c: 'done' });
+  assert.deepEqual(states(await (await fx.engine()).resume(fx.ctx())), { a: 'done', b: 'done', c: 'done' });
   const spy = spawnSpy();
-  await drive(fx.ctx({ spawn: spy.fn }));
+  await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
   assert.equal(spy.calls.length, 0);
 });
 
 test('AC5 a deleted or changed output invalidates its dependency closure', { skip: POSIX_ONLY }, async (t) => {
   const fx = await stagedDone(t);
   rmSync(join(fx.repo, 'src', 'b.txt'));
-  assert.deepEqual(states(await resume(fx.ctx())), { a: 'done', b: 'stale', c: 'done' });
-  await drive(fx.ctx());
+  assert.deepEqual(states(await (await fx.engine()).resume(fx.ctx())), { a: 'done', b: 'stale', c: 'done' });
+  await (await fx.engine()).drive(fx.ctx());
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'hand edit');
-  assert.deepEqual(states(await resume(fx.ctx())), { a: 'stale', b: 'stale', c: 'done' });
+  assert.deepEqual(states(await (await fx.engine()).resume(fx.ctx())), { a: 'stale', b: 'stale', c: 'done' });
 });
 
 /** STAGED run on a committed repo (candidate ids computable), driven to done through the CLI. */
@@ -625,10 +625,10 @@ test('AC5 drift after the REVIEW freeze is a judgment point, not an automatic re
   const fx = stagedCommitted(t);
   assert.equal(fx.gate('review', passReview('review-1', fx.candidate())).status, 0, 'the accepted review freezes the candidate');
   writeFileSync(join(fx.repo, 'docs', 'in.txt'), 'input v2');
-  const s = await resume(fx.ctx());
+  const s = await (await fx.engine()).resume(fx.ctx());
   assert.ok(codes(s).includes('post_freeze_drift'));
   const spy = spawnSpy();
-  const r = await drive(fx.ctx({ spawn: spy.fn }));
+  const r = await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
   assert.equal(r.outcome, 'judgment');
   assert.equal(spy.calls.length, 0);
   assert.equal(fx.runs('a').length, 1);
@@ -662,7 +662,7 @@ test('a PASS review opens no REPAIR, even when the run log has a REVIEW start', 
   writeFileSync(fx.runLog(), JSON.stringify({ event: 'start', kind: 'phase', name: 'REVIEW', run_id: 'run-1',
     metrics: { review_execution: 'review-1' } }) + '\n');
   const spy = spawnSpy();
-  const r = await drive(fx.ctx({ spawn: spy.fn }));
+  const r = await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
   assert.deepEqual(r.repairs, []);
   assert.equal(spy.calls.length, 0);
 });
@@ -676,12 +676,12 @@ test('a PASS review opens no REPAIR, even when the run log has a REVIEW start', 
 test('defensive: a legacy record, a spent REVIEW repair and a third PROVE batch are refused before any spawn', async (t) => {
   const seeded = async (chain, rounds, repairs) => {
     const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-    await init(fx.ctx());
-    for (const node of ['a', 'b', 'c']) await mark(fx.ctx({ node, transition: 'pending->cancelled', reason: 'repair-only run' }));
+    await (await fx.engine()).init(fx.ctx());
+    for (const node of ['a', 'b', 'c']) await (await fx.engine()).mark(fx.ctx({ node, transition: 'pending->cancelled', reason: 'repair-only run' }));
     const promptFile = fx.prompt('repair-1');
     fx.editState(s => { s.review_chain = chain; s.rounds = rounds; s.repairs = repairs(promptFile); });
     const spy = spawnSpy();
-    const r = await drive(fx.ctx({ spawn: spy.fn }));
+    const r = await (await fx.engine()).drive(fx.ctx({ spawn: spy.fn }));
     return { r, spy };
   };
   const review = (pf) => [{ id: 'repair-1', kind: 'review', review_execution: 'review-1', writes: ['src/a.txt'], promptFile: pf, state: 'pending' }];
@@ -707,8 +707,8 @@ const runLogCli = (fx, verb, extra = []) => spawnSync(process.execPath, [fileURL
 
 test('seam: engine events go to <ticket>.engine.jsonl; run-log.mjs start/end still work after a mark', async (t) => {
   const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
-  await init(fx.ctx());
-  await mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'scope' }));
+  await (await fx.engine()).init(fx.ctx());
+  await (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'scope' }));
   assert.equal(runLogEvents(fx.engineLog()).filter(e => e.event === 'MARK').length, 1, 'MARK is in the engine event file');
   assert.equal(runLogEvents(fx.runLog()).length, 0, 'the timing log holds no engine rows');
   const started = runLogCli(fx, 'start');
@@ -726,7 +726,7 @@ test('seam: config.riskLabels (incl. ui) is validated, stored and enforced by sh
   assert.throws(() => validateEngineDag({ ...base, nodes: [{ id: 'a', promptFile: 'p.txt', risk: ['ui'] }] }), { code: 'dag_invalid' });
 
   const fx = fixture(t, { config: { riskLabels: ['ui'] }, nodes: [{ id: 'a', writes: ['src/a.txt'], risk: ['concurrency'] }] });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   const state = fx.readState();
   assert.deepEqual([...state.risk_labels].sort(), ['concurrency', 'ui']);
   const verdict = gateShipReady({ state, current: {} });
@@ -738,11 +738,11 @@ test('seam: config.riskLabels (incl. ui) is validated, stored and enforced by sh
 test('seam: an engine fixture run feeds eval: resumes, infra retries, admission refusals (0) and severities are not unknown', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }],
     behaviour: { a: { exit: 1 }, b: { write: { 'src/b.txt': 'b1' } } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.nodes.a.retries, 1, 'provider error with proven quiescence retried once');
   assert.equal(r.nodes.b.state, 'done');
-  await resume(fx.ctx());
+  await (await fx.engine()).resume(fx.ctx());
   const state = fx.readState();
   const types = state.events.map(e => e.type);
   assert.ok(types.includes('INFRA_RETRY'), JSON.stringify(types));

@@ -197,10 +197,10 @@ test('[S40] init refuses an approved §3a block that reassess refuses (fail clos
 
 test('[S13] init: a missing catalog is catalog_unavailable (in-process seam); the installed catalog digest is computed from the file', { skip: WIN_SKIP }, async (t) => {
   const fx = secFx(t);
-  await assert.rejects(init(fx.ctx({ catalogFile: join(fx.root, 'no-catalog.json') })), (e) => e.code === 'catalog_unavailable');
+  await assert.rejects((await fx.engine()).init(fx.ctx({ catalogFile: join(fx.root, 'no-catalog.json') })), (e) => e.code === 'catalog_unavailable');
   const bytes = readFileSync(new URL('../../vapt/controls.json', import.meta.url));
   assert.equal(CATALOG.digest, SP.catalogDigest(bytes));
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
 });
 
 // ------------------------------------------------------------------ happy path, C8, C10, C11

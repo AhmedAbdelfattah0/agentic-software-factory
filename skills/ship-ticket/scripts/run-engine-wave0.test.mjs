@@ -166,8 +166,9 @@ test('N1 (D10) a proof runner that completed with a valid result but whose group
   // now leaves at once (the spent-judgment clearing stays covered by the mark test below and run-engine-review3 B).
   const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await gate(fx.ctx({ groupAlive: () => null, gate: 'ship-ready', input: {} }));
+  const r = await (await fx.engine()).gate(fx.ctx({ groupAlive: () => null, gate: 'ship-ready', input: {} }));
   assert.equal(r.ok, true, J(r));
   assert.deepEqual(fx.readState().judgments, []);
   assert.ok(fx.readState().attempts.some(a => a.kind === 'proof' && a.status === 'exited' && a.leftover_process));
@@ -256,7 +257,8 @@ test('N2 a spec edit before build: the engine re-run re-establishes RED; the jud
 test('pgid reuse: an unknown attempt whose recorded leader pid now belongs to another process is never signalled', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, behaviour: { a: { exit: 1 } } }); // D10: without a valid result it stays unknown
   ok(fx.cli('init', { dag: fx.dagFile }));
-  await drive(fx.ctx({ groupAlive: () => null }));
+  const { drive } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
+  await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   const old = fx.readState().attempts.find(a => a.node === 'a');
   assert.equal(old.status, 'unknown');
   assert.equal(typeof old.leader_start, 'string', 'the leader start time is recorded at launch');

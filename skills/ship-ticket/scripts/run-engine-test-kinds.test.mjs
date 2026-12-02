@@ -530,5 +530,5 @@ test('[V] status never runs the runner and reports not_computed while an attempt
   assert.deepEqual(ok(fx.cli('status')).out.test_kinds.state, 'none');
   assert.equal(fx.runnerRuns().length, 0);
   fx.editState((s) => { s.attempts.push({ attempt_id: 'att-x', kind: 'evidence', node: 'unit', status: 'running', pgid: 999999 }); });
-  assert.equal((await statusCmd(fx.ctx())).test_kinds.state, 'not_computed');
+  assert.equal((await (await fx.engine()).status(fx.ctx())).test_kinds.state, 'not_computed');
 });

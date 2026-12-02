@@ -337,11 +337,11 @@ test('policy: versions 5-8 are 1-4 plus pinnedBase, and an engine without S-12 r
   const old = { current: 1, semantics: Object.fromEntries([1, 2, 3, 4].map(v => [v, POLICY_SEMANTICS[v]])) };
   const { fx, o } = baseFx(t, { config: PIN });
   o.feature();
-  await assert.rejects(init(fx.ctx({ policy: old })), (e) => e.code === 'policy_version_unsupported');
+  await assert.rejects((await fx.engine()).init(fx.ctx({ policy: old })), (e) => e.code === 'policy_version_unsupported');
   noState(fx);
-  await init(fx.ctx());
-  await assert.rejects(status(fx.ctx({ policy: old })), (e) => e.code === 'policy_version_unsupported');
-  const g = await gateCmd(fx.ctx({ policy: old, gate: 'reassess', input: {} }));
+  await (await fx.engine()).init(fx.ctx());
+  await assert.rejects((await fx.engine()).status(fx.ctx({ policy: old })), (e) => e.code === 'policy_version_unsupported');
+  const g = await (await fx.engine()).gate(fx.ctx({ policy: old, gate: 'reassess', input: {} }));
   assert.equal(g.code, 'policy_version_unsupported');
 });
 
@@ -351,11 +351,11 @@ test('[B5] a partial pin is never resumed: a pinned state without S.base, or a p
   ok(fx.cli('init', { dag: fx.dagFile }));
   const saved = readFileSync(fx.stateFile(), 'utf8');
   fx.editState((s) => { delete s.base; });
-  await assert.rejects(status(fx.ctx()), (e) => e.code === 'base_state_missing');
+  await assert.rejects((await fx.engine()).status(fx.ctx()), (e) => e.code === 'base_state_missing');
   assert.equal(fx.gate('reassess', {}).out?.code, 'base_state_missing');
   writeFileSync(fx.stateFile(), saved);
   fx.editState((s) => { s.policy_version = 1; });
-  await assert.rejects(status(fx.ctx()), (e) => e.code === 'base_state_missing');
+  await assert.rejects((await fx.engine()).status(fx.ctx()), (e) => e.code === 'base_state_missing');
 });
 
 test('DAG: config.pinnedBase is exactly { remote: <name> } and needs config.base absent, HEAD or a branch name', async () => {
@@ -438,7 +438,7 @@ test('[B10] a pinned state whose S.base is malformed (null, false, 0, \'\', [], 
   const { sha: _s, ...noSha } = good;
   for (const bad of [null, false, 0, '', [], {}, noSha, { ...good, merge_base: 'main' }, { ...good, sha: 'HEAD' }, { ...good, pinned_at_seq: '1' }, { ...good, extra: 1 }]) {
     fx.editState((s) => { s.base = bad; });
-    await assert.rejects(status(fx.ctx()), (e) => e.code === 'base_state_missing', JSON.stringify(bad));
+    await assert.rejects((await fx.engine()).status(fx.ctx()), (e) => e.code === 'base_state_missing', JSON.stringify(bad));
     assert.equal(fx.gate('reassess', {}).out?.code, 'base_state_missing', JSON.stringify(bad));
   }
 });
@@ -452,7 +452,7 @@ async function strictStringField(t, field) {
   assert.equal(wellFormedBase(good), true, 'the recorded pin is well formed (the control)');
   for (const bad of [[v], [[v]]]) { // what state.json can carry
     fx.editState((s) => { s.base = { ...good, [field]: bad }; });
-    await assert.rejects(status(fx.ctx()), (e) => e.code === 'base_state_missing', JSON.stringify(bad));
+    await assert.rejects((await fx.engine()).status(fx.ctx()), (e) => e.code === 'base_state_missing', JSON.stringify(bad));
     assert.equal(fx.gate('reassess', {}).out?.code, 'base_state_missing', JSON.stringify(bad));
   }
   const nullProto = Object.assign(Object.create(null), { toString: () => v });

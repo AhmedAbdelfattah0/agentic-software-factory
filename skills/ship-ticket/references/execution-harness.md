@@ -505,7 +505,8 @@ installed engine can resume can still be copied out.
 **Runtime pinning (ASTF-131).** A run started by an engine with this change also keeps the code it
 started on.
 
-- **Pin.** CLI `init` copies the skill directory the installed engine runs from into a
+- **Pin.** CLI `init` (never an in-process library `init`, whose runs stay unpinned like every run
+  before this change) copies the skill directory the installed engine runs from into a
   content-addressed store in the repository's git common dir,
   `<git-common-dir>/ai-skills/ship-ticket/runtime/<hex>/`. The copy holds every file except
   `*.test.mjs` and `*.test-helper.mjs` (only `scripts/` when no `SKILL.md` sits beside it), laid
@@ -530,21 +531,31 @@ started on.
   stderr and exit code. `cli(argv)` is the frozen handoff interface between engine versions. An
   explicit `update` therefore never changes what an active run executes, and a new run starts on
   the updated version.
-- **Guard.** The engine's locked state load refuses a run that records `runtime` unless the
-  running code has exactly that digest (`runtime_mismatch`). That covers a library caller that
-  imports the installed engine in-process, a copy run directly by its path after it was altered,
-  code loaded before an update and called afterwards (its identity is fixed when it loads), and
-  any lookup failure. `engine-accepted.mjs` `readRun`, which the supervisor uses, hands a
-  pinned run's accepted view to the copy's own `readRun`, so its status, catalog and freshness
-  checks are the copy's. When the copy cannot be resolved, the view is a stop
-  (`runtime_unavailable`), never this code's view.
+- **Guard.** Every state load of a run-scoped component (the engine's locked load, the carrier's
+  REPAIR authorization, the supervisor's per-ticket step, `archive --retire`) refuses a run that
+  records `runtime` unless the running code was loaded from that digest's store copy
+  (`.../ai-skills/ship-ticket/runtime/<hex>/ship-ticket`) and had that digest when it loaded
+  (`runtime_mismatch`). The installed skill never executes a pinned run, even at identical bytes:
+  a long-lived process can hold modules of two versions, one imported before an update and one
+  after it, and only code loaded from a content-addressed directory cannot mix them.
+- **One entry rule for every script.** `harness.mjs` `isEntrypoint`, which every script's CLI entry
+  already calls, runs a script invoked with `--repo <dir> --ticket <key>` for a pinned run from
+  that run's copy instead. The same script of the copy runs as a child, with the same argv,
+  environment and stdio, and its exit code is returned. An unresolvable pin exits 1 with the
+  refusal. This covers `run-log.mjs`, `merge-ops.mjs`, `publish-ops.mjs`, `check-pr-scope.mjs`,
+  `gate.mjs`, `fast-checks.mjs` and every other run-scoped CLI. `run-engine.mjs` hands over in
+  process instead (above).
+- **Supervisor.** `supervisor.mjs tick|sweep` hands the whole tick to the copy that the wave's runs
+  are pinned to, when they all record the same runtime (the launchd jobs keep pointing at the
+  installed script). A ticket of another version is parked, with the guard's reason, and never
+  driven, published or merged.
+- **Library callers.** `engine-accepted.mjs` `readRun`, which the supervisor uses, hands a pinned
+  run's accepted view to the copy's own `readRun`, so its status, catalog and freshness checks are
+  the copy's. When the copy cannot be resolved, the view is a stop (`runtime_unavailable`), never
+  this code's view.
 - **`runtime` command.** `run-engine.mjs runtime --repo --ticket --run-id` prints `pinned`,
-  `runtime`, `skill_commit`, `skill_dir` and `scripts_dir` of the code that executes the run. The
-  orchestrator runs every other script of the run (`carrier.mjs`, `run-log.mjs`, `usage.mjs`,
-  `merge-ops.mjs`, `publish-ops.mjs`, `stage-obligations.mjs`, `wave.mjs`, `supervisor.mjs`,
-  `eval.mjs` and the others) from `scripts_dir` and reads references from `skill_dir`
-  (SKILL.md). Those scripts are not guarded themselves: run from the installed skill, they apply
-  the installed version to the run.
+  `runtime`, `skill_commit`, `skill_dir` and `scripts_dir` of the code that executes the run.
+  References are read from `skill_dir` (SKILL.md).
 - **Missing or altered copy.** It is rebuilt when the installed skill has exactly that digest.
   Otherwise every command except `archive` is refused with `runtime_unavailable` and nothing is
   written. A `gate` reports it as a gate refusal, exit 2; other commands exit 1. The message names
@@ -570,8 +581,10 @@ started on.
   - A link install's `git pull` killed mid-checkout leaves a stale `.git/index.lock` and some
     files at the upstream version. The next explicit `update` rolls that back and pulls only when
     all of these hold: the library's own pull marker (in its state dir) names a dead process and
-    the HEAD the pull started from; nothing is staged; and every difference equals its upstream
-    blob. Otherwise it touches nothing, syncs nothing and exits 1.
+    the HEAD the pull started from; no process still holds the lock (`lsof` on POSIX, a rename
+    probe on Windows); nothing is staged; and every difference equals its blob in a readable
+    upstream tree. Otherwise it touches nothing, syncs nothing and exits 1. The manifest is written
+    atomically, and a copy promotion does not start unless its `pending` record was written.
 - **Rollback boundary.** An engine without this change ignores `runtime` and runs a pinned run on
   the installed code, as every engine did before. The pinned copies are inert files. Deleting
   `runtime/` only forces a rebuild, or a `runtime_unavailable` refusal, for runs that need them.

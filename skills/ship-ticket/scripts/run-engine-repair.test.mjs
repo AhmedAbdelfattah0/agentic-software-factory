@@ -133,8 +133,8 @@ test('R2 a node is done only after its whole process group is gone (a background
 
 test('R2 (D10) unknown quiescence after a clean exit with a valid result: a leftover_process note, the node is done, no judgment', async (t) => {
   const fx = fixture(t);
-  await init(fx.ctx());
-  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'done', JSON.stringify(r));
   assert.equal(r.nodes.a.state, 'done');
   assert.deepEqual(codes(r), []);
@@ -144,8 +144,8 @@ test('R2 (D10) unknown quiescence after a clean exit with a valid result: a left
 
 test('R2 unknown quiescence after an exit WITHOUT a valid result is a judgment point and the node is not done', async (t) => {
   const fx = fixture(t, { behaviour: { a: { exit: 1 } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx({ groupAlive: () => null }));
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'judgment');
   assert.ok(codes(r).includes('quiescence_unknown'), JSON.stringify(r.judgments));
   assert.notEqual(r.nodes.a.state, 'done');
@@ -169,7 +169,7 @@ async function lockBarrier(t) {
   const fx = fixture(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }] });
   const flag = join(fx.root, 'release-a');
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, b: { write: { 'src/b.txt': 'b1' } } });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   const nodeOf = new Map();
   let thrown = false, lockBeforeRelease = null, lockAtSettle = null;
   // No timer: the lock is observed at the throw point (a still blocked on its flag), then the test releases a, and the
@@ -186,7 +186,7 @@ async function lockBarrier(t) {
       throw injected();
     }
   } };
-  await assert.rejects(async () => drive(fx.ctx({ hooks })), { code: 'injected' });
+  await assert.rejects(async () => (await fx.engine()).drive(fx.ctx({ hooks })), { code: 'injected' });
   assert.equal(thrown, true);
   assert.equal(lockBeforeRelease, true, 'the lock is held while sibling a is still blocked');
   assert.equal(lockAtSettle, true, 'the lock is still held at the commit that records a settled');
@@ -429,13 +429,14 @@ test('R10 ship-ready refuses unfinished nodes and unresolved judgments, and neve
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }],
     config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } }, behaviour: { a: { exit: 1 } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { drive } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const cand = fx.candidate();
   ok(fx.gate('review', passReview('rx-1', cand)));
   const unfinished = fx.gate('ship-ready', {});
   refused(unfinished, 'nodes_unfinished');
   assert.equal(fx.gate('ship-ready', { local_proof: { candidate_id: cand, commands: [{ cmd: 'echo pass', result: 'pass' }] } }).status, 1,
     'local proof is never self-attested');
-  await drive(fx.ctx({ groupAlive: () => null })); // a ends with a quiescence_unknown judgment
+  await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null })); // a ends with a quiescence_unknown judgment
   const judged = fx.gate('ship-ready', {});
   assert.equal(judged.status, 2);
   assert.ok(judged.out.reasons.includes('judgments_unresolved'), judged.stdout);
@@ -533,6 +534,7 @@ test('R12 carrier REPAIR authorization comes from engine state whenever it exist
   ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const approval = { ticket: 'T-1', run_id: 'run-1' };
+  const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes
   assert.equal(existsSync(fx.runLog()), false);
   verifyReviewExecution(fx.repo, approval, 'rx-1'); // no run log: engine state authorizes
   writeFileSync(fx.runLog(), JSON.stringify({ event: 'start', kind: 'phase', name: 'REVIEW', run_id: 'run-1', metrics: { review_execution: 'rx-9' } }) + '\n');
@@ -572,9 +574,9 @@ test('R14 worker snapshots include the plan file: a RUN-STATE append is allowed,
 
 test('R14 a snapshot git cannot produce is ownership_unavailable, never clean', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, breakGit: true } } });
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   t.after(() => rmSync(join(fx.repo, '.git', 'index'), { recursive: true, force: true }));
-  const r = await drive(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.outcome, 'judgment');
   assert.ok(codes(r).includes('ownership_unavailable'), JSON.stringify(r.judgments));
   assert.notEqual(r.nodes.a.state, 'done');
@@ -619,8 +621,8 @@ test('R17 every ship-ticket test file runs in the CI harness matrix', () => {
 
 test('X mark failed->pending that clears quiescence_unknown records the authorization on its MARK event', async (t) => {
   const fx = fixture(t, { behaviour: { a: { exit: 1 } } }); // D10: only an attempt without a valid result stays unknown
-  await init(fx.ctx());
-  const judged = await drive(fx.ctx({ groupAlive: () => null }));
+  await (await fx.engine()).init(fx.ctx());
+  const judged = await (await fx.engine()).drive(fx.ctx({ groupAlive: () => null }));
   assert.ok(codes(judged).includes('quiescence_unknown'));
   ok(fx.cli('mark', { node: 'a', transition: 'failed->pending', reason: 'owner confirmed the worker tree is gone' }));
   const ev = runStateEvents(fx.planFile).find(e => e.event === 'MARK');
@@ -630,8 +632,8 @@ test('X mark failed->pending that clears quiescence_unknown records the authoriz
 
 test('X (D10) a DAG timeoutMs below 1 s is recorded as the normalized 1000 ms estimate; a worker past it is never killed', async (t) => {
   const fx = fixture(t, { config: { timeoutMs: 1 }, behaviour: { a: { write: { 'src/a.txt': 'a1' }, delayMs: 1500 } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.nodes.a.state, 'done');
   const a = fx.readState().attempts.find(x => x.node === 'a');
   if (a.deadline) assert.equal(a.deadline.limit_ms, 1000, 'the estimate is the normalized value');

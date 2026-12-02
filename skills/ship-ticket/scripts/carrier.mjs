@@ -38,7 +38,7 @@ import { parseRunState, malformedReason, workerRunStateAppend } from './run-stat
 import { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { runPolicy, skillCommit } from './engine-policy.mjs';
-import { commitOf } from './engine-runtime.mjs';
+import { commitOf, checkRuntime } from './engine-runtime.mjs';
 /** ASTF-131 (BRD 23.6): the Factory version of this carrier, on every usage row it writes. Computed once per process. */
 let carrierCommit;
 const writerCommit = () => (carrierCommit ??= commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit));
@@ -162,6 +162,7 @@ export function verifyReviewExecution(repoRoot, approval, reviewExecution, write
     let state;
     try { state = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { fail('engine state ' + stateFile + ' is unreadable; REPAIR is not authorized'); }
     try { runPolicy(state); } catch (e) { fail(e.message + '; REPAIR is not authorized'); } // S-27-min: never read a run this install cannot interpret
+    try { checkRuntime(state, import.meta.url); } catch (e) { fail(e.message + '; REPAIR is not authorized'); } // ASTF-131: only the run's pinned copy acts on it
     if (state?.run_id !== approval.run_id) fail('engine state belongs to run ' + state?.run_id + ', not ' + approval.run_id + '; REPAIR is not authorized');
     // The final review chain, and with config.unitReview each unit's review chain (engine-unit-review.mjs).
     // A unit FAIL authorizes only the repair the engine opened for it (repair_opened), never a terminal FAIL.

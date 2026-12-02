@@ -80,6 +80,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
+import { checkRuntime, resolvePinned, isSelf } from './engine-runtime.mjs'; // ASTF-131
 import { parseManifest, verifyWave, readTicket, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
@@ -742,6 +743,9 @@ async function stepTicket(J, ctx, t) {
   const busy = (o) => live(o) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
+  // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
+  // a ticket of another version is parked, never driven, published or merged by this code
+  try { checkRuntime(S, import.meta.url); } catch (e) { return { parked: e.code, reason: e.message }; }
   const rounds = failedRounds(S);
   if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
@@ -959,6 +963,27 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
 
 // ---------------------------------------------------------------------------------------------------- CLI
 
+/**
+ * ASTF-131: the wave's tick and sweep are run by the Factory version its runs are pinned to. When every pinned run of the wave
+ * records the same runtime, and this is not that pinned copy, the same command runs as a child of the copy's supervisor.mjs
+ * (inherited stdio; `{ code, out: null }`: the child printed its own output). Runs of several versions are not handed over:
+ * each ticket of another version is then parked by stepTicket. An unresolvable pin refuses the tick (code 2).
+ */
+function handToWaveRuntime(manifestPath, argv, deps) {
+  const w = loadWave(manifestPath, deps, { routes: false });
+  if (!w.ok) return null; // the tick reports it
+  const pinned = w.manifest.tickets.map((t) => ({ t, S: deps.readState(t) })).filter(({ S }) => S && Object.hasOwn(S, 'runtime'));
+  const digests = new Set(pinned.map(({ S }) => JSON.stringify(S.runtime)));
+  if (digests.size !== 1) return null;
+  let found;
+  try { found = resolvePinned(pinned[0].t.worktree, pinned[0].t.key, import.meta.url); } catch (e) {
+    return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: e.code ?? 'runtime_unavailable', reason: e.message } };
+  }
+  if (!found || isSelf(found.dir, import.meta.url)) return null;
+  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'supervisor.mjs'), ...argv], { stdio: 'inherit', env: process.env });
+  return { code: typeof r.status === 'number' ? r.status : 2, out: null };
+}
+
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;
   const flags = {};
@@ -972,6 +997,10 @@ export async function main(argv, deps = {}) {
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
+  if ((cmd === 'tick' || cmd === 'sweep') && deps.handOver !== false) { // ASTF-131: the wave's runs' pinned version runs the tick
+    const handed = handToWaveRuntime(manifestPath, [cmd, ...rest], withDefaults(deps));
+    if (handed) return handed;
+  }
   if (cmd === 'tick' || cmd === 'sweep') { // decorrelated start (START_JITTER_MS): launchd fires both jobs together at load
     const J = START_JITTER_MS[cmd];
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
@@ -982,6 +1011,6 @@ export async function main(argv, deps = {}) {
 }
 
 if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write(JSON.stringify(out, null, 2) + '\n'); process.exitCode = code; },
+  main(process.argv.slice(2)).then(({ code, out }) => { if (out !== null) process.stdout.write(JSON.stringify(out, null, 2) + '\n'); process.exitCode = code; },
     (e) => { process.stderr.write(`supervisor: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; });
 }

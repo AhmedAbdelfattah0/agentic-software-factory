@@ -9,6 +9,7 @@ import { cpus, freemem, totalmem } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { redirectToPinned } from './engine-runtime.mjs'; // ASTF-131
 
 export const PHASES = Object.freeze(['UNDERSTAND', 'BUILD', 'PROVE', 'REVIEW', 'SHIP', 'REPAIR']);
 const VALID_MODELS = new Set(['economy', 'balanced', 'strong', 'inherit']);
@@ -16,13 +17,25 @@ const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const HIGH_RISK = new Set(['security', 'auth', 'tenancy', 'payments', 'migration', 'schema', 'shared-contract', 'concurrency']);
 const RESOURCE_PREFIXES = ['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'generator:', 'lock:'];
 
-/** True when `moduleUrl` is the script Node was asked to run (POSIX and Windows). */
-export function isEntrypoint(moduleUrl) {
+/**
+ * True when `moduleUrl` is the script Node was asked to run (POSIX and Windows) and it is to run here.
+ *
+ * ASTF-131: the ONE CLI entry rule of every run-scoped script. Invoked with `--repo <dir> --ticket <key>` for a run pinned to
+ * a Factory version (engine-runtime.mjs), from anywhere but that run's pinned copy, the script is executed by the same script
+ * of the pinned copy instead: this returns false with process.exitCode set to the copy's exit code (or 1 with the refusal on
+ * stderr when the pin cannot be resolved). `{ pinned: false }`: run-engine.mjs, which hands over in-process itself.
+ */
+export function isEntrypoint(moduleUrl, { pinned = true } = {}) {
   const script = process.argv[1];
   if (!script) return false;
   let resolved = script;
   try { resolved = realpathSync(script); } catch { /* fall back to the given path */ }
-  return pathToFileURL(resolved).href === moduleUrl || pathToFileURL(script).href === moduleUrl;
+  if (!(pathToFileURL(resolved).href === moduleUrl || pathToFileURL(script).href === moduleUrl)) return false;
+  if (!pinned) return true;
+  const handed = redirectToPinned(moduleUrl);
+  if (handed === null) return true;
+  process.exitCode = handed.code;
+  return false;
 }
 
 function assert(condition, message) {

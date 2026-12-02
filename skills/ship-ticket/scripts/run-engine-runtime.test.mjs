@@ -335,6 +335,36 @@ test('an altered pinned copy run directly by its own path is refused, never exec
   assert.deepEqual(evidence(fx), before);
 });
 
+test('the shared CLI entry rule: a run-scoped script run from the installed (B) skill for an A run is executed by A\'s copy', (t) => {
+  const L = library(t, 'link');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  const headB = L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const log = (op) => spawnSync(process.execPath, [join(L.installed, 'scripts', 'run-log.mjs'), op, '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1',
+    '--kind', 'phase', '--name', 'BUILD', '--event-id', 'e-1'], { env: fx.env, encoding: 'utf8' });
+  for (const op of ['start', 'end']) { const r = log(op); assert.equal(r.status, 0, r.stderr); }
+  const rows = readFileSync(fx.runLog(), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.name === 'BUILD');
+  assert.deepEqual(rows.map((r) => r.skill_commit), [L.headA, L.headA], `written by A's run-log (B is ${headB})`);
+});
+
+test('the supervisor hands a wave whose runs are pinned to the copy they are pinned to (B never ticks it)', async (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0);
+  L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const B = await import(pathToFileURL(join(L.installed, 'scripts', 'supervisor.mjs')).href);
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-1', endpoint: 'SHIP_READY', heavy_slots: 1,
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }], tickets: [{ key: 'T-1', worktree: fx.repo, run_id: 'run-1', deps: [] }] };
+  const deps = { verifyWave: () => ({ ok: true, digest: 'd' }), readManifest: () => ({ ok: true, digest: 'd', manifest }) };
+  const r = await B.main(['tick', '--wave', join(fx.root, 'wave.json'), '--state-dir', join(fx.root, 'sup')], deps);
+  assert.equal(r.out, null, 'handed to the pinned copy\'s supervisor.mjs (a child), never ticked by B');
+  assert.notEqual(r.code, undefined);
+});
+
 test('engine usage rows carry the run\'s skill_commit and runtime digest', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);

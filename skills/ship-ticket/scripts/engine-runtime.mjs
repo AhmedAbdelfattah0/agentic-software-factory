@@ -138,23 +138,45 @@ function materialize(source, root, hex, provenance) {
 
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
-/** Runs `fn` holding `<root>/.lock-<hex>` (mkdir is atomic); a dead holder's lock is broken, a live one waited for (60 s). */
+/**
+ * Runs `fn` holding `<root>/.lock-<hex>` (mkdir is atomic; the holder's pid and a random token inside). A dead holder's lock
+ * is taken over by RENAMING it aside (one taker wins the rename; the others see it gone and retry), never by deleting a
+ * directory another taker may have just created. Release removes the lock only while it still carries this holder's token.
+ * A live holder is waited for, at most 60 s.
+ */
 function withDigestLock(root, hex, fn) {
   const lock = join(root, `.lock-${hex}`);
+  const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
   const deadline = Date.now() + 60000;
   for (;;) {
-    try { mkdirSync(lock); writeFileSync(join(lock, 'pid'), String(process.pid)); break; } catch (e) {
+    try { mkdirSync(lock); writeFileSync(join(lock, 'owner'), token); break; } catch (e) {
       if (e?.code !== 'EEXIST') throw e;
-      let pid = NaN, age = 0;
-      try { pid = Number(readFileSync(join(lock, 'pid'), 'utf8')); } catch { /* holder between mkdir and its pid write, or gone */ }
+      let owner = null, age = 0;
+      try { owner = readFileSync(join(lock, 'owner'), 'utf8'); } catch { /* a holder between mkdir and its write, or gone */ }
       try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; }
+      const pid = Number((owner ?? '').split(':')[0]);
       const stale = Number.isSafeInteger(pid) && pid > 0 ? !pidAlive(pid) : age > 30000;
-      if (stale) { rmSync(lock, { recursive: true, force: true }); continue; }
-      if (Date.now() > deadline) throw coded('runtime_unavailable', `the runtime store lock ${lock} is held by process ${pid}`);
+      if (stale) {
+        const aside = join(root, `.stale-lock-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`);
+        try {
+          renameSync(lock, aside);
+          // the rename may have taken a NEW holder's lock if the stale one was replaced meanwhile: give that one back
+          let took = null;
+          try { took = readFileSync(join(aside, 'owner'), 'utf8'); } catch { /* none */ }
+          if (took !== owner) { try { renameSync(aside, lock); } catch { /* it re-took the path: leave both */ } continue; }
+          rmSync(aside, { recursive: true, force: true });
+        } catch { /* another taker won the rename */ }
+        continue;
+      }
+      if (Date.now() > deadline) throw coded('runtime_unavailable', `the runtime store lock ${lock} is held by ${owner ?? 'an unknown process'}`);
       sleep(50);
     }
   }
-  try { return fn(); } finally { rmSync(lock, { recursive: true, force: true }); }
+  try { return fn(); } finally {
+    let still = null;
+    try { still = readFileSync(join(lock, 'owner'), 'utf8'); } catch { /* gone */ }
+    if (still === token) rmSync(lock, { recursive: true, force: true });
+  }
 }
 
 /** The provenance recorded inside the pinned copy `dir` of `hex`, or null when missing or not about this copy. */
@@ -241,19 +263,31 @@ export function ownDigest(moduleUrl) {
   return r.hex;
 }
 
+/** Whether `skillDir` is a pinned copy of `hex` in a runtime store (`.../ai-skills/ship-ticket/runtime/<hex>/ship-ticket`). */
+export function isStoreCopy(skillDir, hex) {
+  const parts = real(skillDir).split(/[\\/]/);
+  const at = (k) => parts[parts.length - 1 - k];
+  return at(0) === SKILL_NAME && at(1) === hex && at(2) === 'runtime' && at(3) === 'ship-ticket' && at(4) === 'ai-skills';
+}
+
 /**
- * The guard in the engine's state load: a run that records `runtime` is executed only by the code with that digest. Any
- * other engine (the installed one imported in-process by a library caller, a copy run directly, an engine reached after a
- * failed lookup) is refused with `runtime_mismatch` before it reads or writes anything else. A state without the key passes.
+ * The guard in every state load of a run-scoped component: a run that records `runtime` is executed only by its pinned copy,
+ * that is, by code loaded from the immutable store directory of that digest whose bytes had that digest when it loaded. The
+ * installed skill never executes a pinned run, even at identical bytes: a long-lived process can hold modules of two versions
+ * (one imported before an update, another after it), and only code loaded from a content-addressed directory cannot mix.
+ * Refused with `runtime_mismatch` before anything else reads or writes the run. A state without the key passes.
  */
 export function checkRuntime(S, moduleUrl) {
   if (!S || typeof S !== 'object' || !Object.hasOwn(S, 'runtime')) return;
   const hex = DIGEST.exec(typeof S.runtime?.digest === 'string' ? S.runtime.digest : '')?.[1];
   if (!hex) throw coded('runtime_unavailable', `the run records a malformed runtime ${JSON.stringify(S.runtime)}; nothing was run (archive it to copy it out)`);
+  const where = skillDirOf(moduleUrl);
+  if (!isStoreCopy(where, hex)) throw coded('runtime_mismatch', `this run is pinned to runtime sha256:${hex} (skill_commit ${S.skill_commit ?? 'unknown'}) `
+    + `and runs only from its pinned copy, not from ${where}; nothing was run. Run the command through the installed CLI, which `
+    + `runs the pinned copy, or from the scripts_dir that \`run-engine.mjs runtime\` prints`);
   let mine;
-  try { mine = ownDigest(moduleUrl); } catch (e) { throw coded('runtime_unavailable', `the engine's own files cannot be read (${e.message}); nothing was run`); }
-  if (mine !== hex) throw coded('runtime_mismatch', `this run is pinned to runtime sha256:${hex} (skill_commit ${S.skill_commit ?? 'unknown'}), `
-    + `but this engine is sha256:${mine}; nothing was run. Run it through the installed run-engine.mjs CLI, which runs the pinned copy`);
+  try { mine = ownDigest(moduleUrl); } catch (e) { throw coded('runtime_unavailable', `the pinned copy's files cannot be read (${e.message}); nothing was run`); }
+  if (mine !== hex) throw coded('runtime_mismatch', `the pinned copy at ${where} no longer has the digest sha256:${hex} the run records (it is sha256:${mine}); nothing was run`);
 }
 
 /** How to get a run's pinned copy back, for an operator: a commit to check out when one is known, else archive the run. */
@@ -283,7 +317,8 @@ export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.std
   try { root = runtimeRoot(repoRoot); } catch (e) { throw coded('runtime_unavailable', `the runtime store of ${repoRoot} cannot be located (${e.message}); nothing was run`); }
   const dir = join(root, hex);
   const pinned = () => ({ dir: join(dir, SKILL_NAME) });
-  if (verified(dir, hex)) return pinned();
+  // A copy is usable with its provenance; one without (deleted, corrupt) is repaired like an altered copy, never served as is.
+  if (verified(dir, hex) && provenanceOf(dir, hex)) return pinned();
   // Missing or altered: rebuild it when the caller's skill is byte-identical to the pinned version.
   const self = skillDirOf(selfUrl);
   let installed = null;
@@ -333,4 +368,27 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
   }
   if (!found || isSelf(found.dir, selfUrl)) return null;
   return entry(found.dir);
+}
+
+/**
+ * The shared CLI entry rule for every run-scoped script (harness.mjs isEntrypoint): a script invoked with `--repo <dir>
+ * --ticket <key>` for a PINNED run, from anywhere but that run's pinned copy, is executed by the same script of the pinned
+ * copy instead (a child with this argv, this environment and inherited stdio; its exit code is returned). null: run here
+ * (no such flags, no run, a run from before pinning, or this already is the pinned copy). A pin that cannot be resolved is
+ * `{ code: 1 }` with the refusal on stderr: a pinned run never runs on other code.
+ */
+export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m) } = {}) {
+  const flag = (name) => { const i = argv.indexOf(name); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
+  const repo = flag('--repo'), ticket = flag('--ticket');
+  if (repo === null || ticket === null) return null;
+  const script = fileURLToPath(moduleUrl);
+  let found;
+  try { found = resolvePinned(repo, ticket, moduleUrl); } catch (e) {
+    stderr(`${script.split(/[\\/]/).pop().replace(/\.mjs$/, '')}: ${e.message}\n`);
+    return { code: 1 };
+  }
+  if (!found || isSelf(found.dir, moduleUrl)) return null;
+  const target = join(found.dir, relative(skillDirOf(moduleUrl), script));
+  const r = spawnSync(process.execPath, [...process.execArgv, target, ...argv], { stdio: 'inherit', env: process.env });
+  return { code: typeof r.status === 'number' ? r.status : 1 };
 }
