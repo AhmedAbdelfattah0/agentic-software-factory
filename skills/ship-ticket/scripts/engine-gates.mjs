@@ -10,7 +10,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { gateRed, gateReview, gateShipReady, specResults } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -401,6 +401,9 @@ async function shipReadyGate(E, input, candidate) {
     obligations = shipped.obligations;
     if (shipped.refusal) return shipped.refusal;
   }
+  // ASTF-124: owed RED refuses before anything runs repository code (the S1 evidence runner, the proof); gateShipReady checks it again
+  const owed = redOwed(S);
+  if (owed.length) return gateNo('red_missing', [`done RED-bearing node(s) without accepted RED: ${owed.join(', ')} (run gate red)`]);
   const tk = await ensureEvidence(E, 'S1');
   if (tk && !tk.ok) return tk;
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : null; // S5: passing early checks; a proof with changed inputs is unbound

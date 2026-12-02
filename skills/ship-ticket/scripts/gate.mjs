@@ -614,8 +614,10 @@ function riskLabels(state) {
  */
 export function redOwed(state = {}) {
   const red = isObj(state.gates?.red) ? state.gates.red : {};
+  // an own, object-valued record only: a node id such as `constructor` must not resolve through the prototype
+  const accepted = (id) => Object.hasOwn(red, id) && isObj(red[id]);
   return Object.entries(isObj(state.nodes) ? state.nodes : {})
-    .filter(([id, n]) => Array.isArray(n?.redSpecs) && n.redSpecs.length && n.state === 'done' && !red[id]).map(([id]) => id);
+    .filter(([id, n]) => Array.isArray(n?.redSpecs) && n.redSpecs.length && n.state === 'done' && !accepted(id)).map(([id]) => id);
 }
 
 /**

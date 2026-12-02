@@ -11,8 +11,9 @@
  *   R2  a leaf whose RED was never run at all (missing evidence) is refused red_missing.
  *   R3  the P1 control: failing-first spec, RED accepted, then the implementation node -> ship_ready (policy 1 and 2).
  *   R4  stale evidence on a leaf: a spec rewritten after its RED was accepted is still refused (post_freeze_drift).
- *   R5  gateShipReady (pure): red_missing reads state.gates.red, counts done nodes only, comes before
- *       missing_local_proof, and fails closed on a missing gates map.
+ *   R5  gateShipReady (pure): red_missing reads OWN object records of state.gates.red, counts done nodes only, comes
+ *       before missing_local_proof, and fails closed on a missing or malformed gates map.
+ * R1/R2 also prove nothing ran repository code (no proof and no S1 evidence attempt).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -53,6 +54,8 @@ function run(t, { policy, nodes, behaviour }) {
   return fx;
 }
 const proofs = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+/** Attempts that ran repository code at ship-ready (the proof or the S1 evidence runner). */
+const repoRuns = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof' || a.kind === 'evidence').length;
 /** reassess (policy 2 only), then an accepted original review of the current candidate. */
 function reviewed(fx, policy) {
   if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
@@ -71,7 +74,8 @@ for (const policy of [1, 2]) {
     assert.equal(r.out?.code, 'red_missing');
     assert.equal(r.out?.ok, false);
     const S = fx.readState();
-    assert.equal(proofs(fx), 0, 'refused before the proof runs repository commands');
+    assert.match(r.out?.reasons?.[0] ?? '', /\br\b.*gate red/, 'names the owed node');
+    assert.equal(repoRuns(fx), 0, 'refused before the proof or any evidence runner runs repository commands');
     assert.equal(S.ship_ready ?? null, null, 'no SHIP_READY bound');
     assert.equal(S.events.filter(e => e.type === 'SHIP_READY').length, 0);
     assert.deepEqual(fx.cli('status').out.red_pending, ['r'], 'still owed');
@@ -97,7 +101,7 @@ test('R2 a leaf whose RED never ran (missing evidence) is refused red_missing', 
   reviewed(fx, 1);
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'red_missing');
-  assert.equal(proofs(fx), 0);
+  assert.equal(repoRuns(fx), 0);
 });
 
 test('R4 stale evidence on a leaf: the spec rewritten to pass after its RED was accepted is refused', { skip: WIN_SKIP }, (t) => {
@@ -123,7 +127,10 @@ test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, befor
   const v = (over) => gateShipReady({ state: ship(over), current: cur });
 
   assert.deepEqual([v().ok, v().code, v().reasons], [false, 'red_missing', ['red_missing']]);
-  assert.equal(v({ gates: { red: { r: { command: 'unit' } } } }).code, 'ship_ready', 'accepted RED discharges it');
+  assert.equal(v({ gates: { red: { r: { command: 'unit', attempt_id: 'a-1', spec_digests: { s: 'sha256:x' } } } } }).code, 'ship_ready', 'accepted RED discharges it');
+  assert.equal(v({ gates: { red: { r: true } } }).code, 'red_missing', 'a non-object record is not accepted RED');
+  assert.equal(v({ nodes: { constructor: node('done') } }).code, 'red_missing', 'a node id on Object.prototype does not resolve through it');
+  assert.equal(v({ nodes: { constructor: node('done') }, gates: { red: { constructor: {} } } }).code, 'ship_ready');
   assert.equal(v({ gates: undefined }).code, 'red_missing', 'no gates map: fail closed');
   assert.equal(v({ gates: { red: null } }).code, 'red_missing', 'a malformed gates.red: fail closed');
   assert.equal(v({ nodes: { r: node('cancelled') } }).code, 'ship_ready', 'a cancelled node owes no RED');
