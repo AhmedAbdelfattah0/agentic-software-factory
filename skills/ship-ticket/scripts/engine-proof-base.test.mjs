@@ -32,7 +32,8 @@
  *       binds nothing.
  *   B16 config.earlyChecks: a proof entry that became unfingerprintable after REVIEW still binds a fresh ship-ready run.
  *   B17 resolveExecutable (pure): no PATH leaves a bare name unresolved (exec searches nothing); a symlink is fingerprinted by
- *       its physical target, so retargeting it to byte-identical content elsewhere changes the identity.
+ *       its physical target (link/.. included), so retargeting it to byte-identical content elsewhere changes the identity; a
+ *       symlink loop on PATH leaves the command unresolved (execvp stops there), never a later entry.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -374,4 +375,20 @@ test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is
   const two = prove.resolveExecutable('./tool', {}, fx.repo, 'darwin');
   assert.deepEqual([one.sha256, one.size, one.mtime_ms, one.path], [two.sha256, two.size, two.mtime_ms, two.path], 'byte-identical targets, same lookup path');
   assert.notEqual(one.real, two.real, 'the physical target differs, so the command identity does');
+  // link/..: the physical walk follows the symlink before `..` (realpath.native), as exec does
+  mkdirSync(join(fx.root, 'd1')); mkdirSync(join(fx.root, 'd2')); mkdirSync(join(fx.root, 'd1', 'x')); mkdirSync(join(fx.root, 'd2', 'x'));
+  for (const d of ['d1', 'd2']) { const f = join(fx.root, d, 'tool'); writeFileSync(f, '#!/bin/sh\nexit 0\n'); chmodSync(f, 0o755); utimesSync(f, 1700000000, 1700000000); }
+  const ln = join(fx.repo, 'ln');
+  symlinkSync(join(fx.root, 'd1', 'x'), ln);
+  const via1 = prove.resolveExecutable('./ln/../tool', {}, fx.repo, 'darwin');
+  unlinkSync(ln); symlinkSync(join(fx.root, 'd2', 'x'), ln);
+  const via2 = prove.resolveExecutable('./ln/../tool', {}, fx.repo, 'darwin');
+  assert.notEqual(via1.real, via2.real, 'link/.. resolves through the symlink target');
+  // a symlink loop on PATH stops the lookup (execvp stops on ELOOP): unresolved, never a later entry
+  const loop = join(fx.root, 'loopdir'), later = join(fx.root, 'later');
+  mkdirSync(loop); mkdirSync(later);
+  symlinkSync(join(loop, 'cmdx'), join(loop, 'cmdx'));
+  writeFileSync(join(later, 'cmdx'), '#!/bin/sh\nexit 0\n'); chmodSync(join(later, 'cmdx'), 0o755);
+  assert.equal(prove.resolveExecutable('cmdx', { PATH: loop + ':' + later }, fx.repo, 'darwin'), null);
+  assert.equal(prove.resolveExecutable('cmdx', { PATH: later }, fx.repo, 'darwin')?.path, later + '/cmdx', 'control');
 });

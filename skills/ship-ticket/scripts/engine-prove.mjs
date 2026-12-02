@@ -136,9 +136,12 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
       st = statSync(p);
       if (!st.isFile()) continue;
       accessSync(p, FS.X_OK);
-    } catch { continue; } // not this one
+    } catch (e) { // not this one, as execvp skips a missing, non-directory or inaccessible entry; any other lookup error (ELOOP, ...)
+      if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(e?.code)) continue; // stops execvp, so the command is left unresolved (never reused)
+      return null;
+    }
     // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
-    try { return { path: p, real: realpathSync(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
+    try { return { path: p, real: realpathSync.native(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
   }
   return null;
 }
