@@ -240,6 +240,7 @@ function stateDir() {
 // where a PID has been recycled by an unrelated process.
 const LOCK_MAX_MS = 6 * 60 * 60 * 1000;    // beyond this, assume PID reuse, not a 6h pull
 const THROTTLE_MS = 60 * 60 * 1000;        // three sessions in a row = one fetch
+const FETCH_DEADLINE_MS = 60 * 1000;       // the unattended fetch gives up after this
 
 const lockPath = () => join(stateDir(), 'update.lock');
 
@@ -328,8 +329,10 @@ function releaser(token) {
 // True when the last unattended run was recent enough to skip this one.
 function throttled() {
   try {
-    const at = Number(readFileSync(join(stateDir(), 'last-run'), 'utf8').trim());
-    return Number.isFinite(at) && Date.now() - at < THROTTLE_MS;
+    const age = Date.now() - Number(readFileSync(join(stateDir(), 'last-run'), 'utf8').trim());
+    // A stamp in the future (a clock that was corrected backwards) is not "recent":
+    // trusting it would suppress every check until that date.
+    return Number.isFinite(age) && age >= 0 && age < THROTTLE_MS;
   } catch { return false; }
 }
 
@@ -355,9 +358,9 @@ function stampRun() {
 
 // Never throws and never inherits stdio — a missing git, or a repo-less source
 // (an npx cache is a plain folder), returns null instead of killing the run.
-function git(args, cwd = REPO_ROOT) {
+function git(args, cwd = REPO_ROOT, { timeout, env } = {}) {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout, env }).trim();
   } catch { return null; }
 }
 
@@ -732,16 +735,30 @@ function autoCheckInto(log) {
     let release = null;
     try { release = acquireLock(); }
     catch (err) { log.push(`📦 update check: no state dir (${err.message}) — fetching unlocked.`); release = () => {}; }
+    // Recheck under the lock: two checks can both read an expired stamp, and the
+    // second to get the lock would otherwise fetch again right after the first.
+    if (release && throttled()) { release(); release = null; }
     if (release) {
       try {
-        if (git(['fetch', '--quiet']) === null) log.push(`📦 update check: git fetch (${branch}) failed — nothing changed; will try again later.`);
+        // A deadline and no interactive auth: a stalled transport or a credential
+        // prompt must not leave a background check running with the lock held.
+        const fetched = git(['fetch', '--quiet'], REPO_ROOT, {
+          timeout: Number(process.env.AI_SKILLS_CHECK_TIMEOUT_MS) || FETCH_DEADLINE_MS,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        });
+        if (fetched === null) log.push(`📦 update check: git fetch (${branch}) failed or timed out — nothing changed; will try again later.`);
       } finally { stampRun(); release(); }
     }
   }
   const behind = Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0);
   if (behind > 0) {
-    const notice = `🔔 AI-Skills: ${behind} new commit(s) on ${upstream} — not installed. `
-      + `To install: node "${fileURLToPath(import.meta.url)}" update`;
+    // One line, and nothing that could change meaning when pasted into a shell:
+    // the path is shown only when it is plain (no quote, $, backtick, backslash or
+    // control character); git already forbids those in a ref name.
+    const cli = fileURLToPath(import.meta.url);
+    const plain = process.platform === 'win32' ? /^[^"'$`\x00-\x1f\x7f]+$/ : /^[^"'$`\\\x00-\x1f\x7f]+$/;
+    const how = plain.test(cli) ? `node "${cli}" update` : 'the CLI\'s `update` command';
+    const notice = `🔔 AI-Skills: ${behind} new commit(s) on ${upstream} — not installed. To install: ${how}`;
     // stdout on purpose: this one line is the notification. Nothing else is printed.
     console.log(notice);
     log.push(notice);
@@ -749,8 +766,10 @@ function autoCheckInto(log) {
 }
 
 function runUpdate(args) {
+  // On the RAW argv, before any option parsing: `--target --auto` would otherwise
+  // hand `--auto` to --target as its value and fall through to a real pull.
+  if (args.includes('--auto')) { autoCheck(); return; }
   const { names, flags, targetSpec, destOverride } = parseFlags(args);
-  if (flags.has('--auto')) { autoCheck(); return; }
   const check = flags.has('--check') || flags.has('-n') || flags.has('--dry-run');
   // --force overrides an edit to a skill THIS library installed. It does not
   // claim content nobody recorded installing — a directory that merely shares a

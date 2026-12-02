@@ -86,7 +86,7 @@ function jobEnv() {
 // no error anyone sees.
 const xml = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-function plistXml(cliPath) {
+export function plistXml(cliPath) {
   const { nodeBin, path } = jobEnv();
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -116,7 +116,7 @@ function plistXml(cliPath) {
 // for the same reason as launchd's: it is opened before the process starts.
 const sdQuote = (v) => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 
-function systemdUnits(cliPath) {
+export function systemdUnits(cliPath) {
   const { nodeBin, path } = jobEnv();
   return {
     service: `[Unit]

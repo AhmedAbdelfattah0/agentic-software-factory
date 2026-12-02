@@ -110,8 +110,10 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   the installed bytes cannot change; every other flag is ignored with it. The throttle covers the fetch,
   not the notice, so the session after the daily tick still hears about it. A check that cannot run
   (offline, no upstream, not a clone, an npx cache) logs why and exits 0 — it never blocks a session
-  (23.7). Installing is always an explicit `update`. Hooks and jobs written by older versions run the
-  same argv, so they became notify-only without any migration; the first version's shell-string hook
+  (23.7); the fetch has a 60-second deadline and never prompts for credentials. `--auto` is matched on
+  the raw argv, so `--target --auto` cannot fall through to a real update. Installing is always an
+  explicit `update`. Hooks and jobs written by older versions run the
+  same argv, so once the clone itself carries this version they are notify-only without any migration; the first version's shell-string hook
   redirects to a log, so its notice lands there until `autoupdate --install` rewrites the hook. There
   are no release channels: "newer" means the branch the clone tracks, so a detached or tag install
   (`AI_SKILLS_REF=<tag>`) is not checked.
@@ -139,7 +141,7 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   refused outright from an `npx` cache — that directory is deleted between runs, so a job pointing at
   it would break.
 - **For the author of this repo, none of the above is needed to see an edit.** Symlinked skills are live
-  the moment a file changes; the scheduler exists only to run the `git pull`. That is also why the curl
+  the moment a file changes; the scheduler exists only to say that a newer version exists. That is also why the curl
   bootstrap clones to a stable `~/.ai-skills` and symlinks from there.
 - **Install mode is auto-chosen:** from a clone the CLI **symlinks** (edits/`git pull` go live with no
   re-install); from an ephemeral `npx` cache it **copies** (a symlink into a temp cache would dangle).
