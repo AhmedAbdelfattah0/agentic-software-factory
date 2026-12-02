@@ -313,6 +313,26 @@ test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and i
   assert.equal(again.out.stack_needed, undefined);
 });
 
+test('ASTF-142: a first dispatch interrupted before its release is re-released only after the stacked-base gate admits it', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'C', phase: 'published' }, { key: 'B', deps: ['C'] }]);
+  await tick(opts(dir), worldDeps(dir)); // C: ship-ready record
+  let killed = false;
+  for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-receipt:1 kill').signal === 'SIGKILL';
+  assert.ok(killed, 'a session died after writing B\'s first receipt, before the launcher started');
+  const pending = Object.values(journal(dir).ops).find((o) => o.ticket === 'B' && o.op === 'drive');
+  assert.equal(pending.state, 'intent'); assert.equal(pending.pid ?? null, null);
+  writeFileSync(join(dir, 'unstacked-B'), ''); // meanwhile B's base no longer carries C's head
+  const held = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(held.out.stack_needed, { B: ['C'] });
+  assert.equal(journal(dir).ops[pending.op_id].pid ?? null, null, 'the interrupted first dispatch is not re-released past the gate');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
+  rmSync(join(dir, 'unstacked-B'));
+  const go = await tick(opts(dir), worldDeps(dir));
+  assert.ok(go.out.tickets.B?.released, JSON.stringify(go.out.tickets.B));
+  await waitLive(dir);
+  assert.equal(count(dir, (e) => e.ticket === 'B' && e.kind === 'drive'), 1, 'released once, under the same op id');
+});
+
 test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing SECURITY_WAIVER -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'terminal' },
     { key: 'T2', phase: 'confirmation_fail', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL' }, { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL' }],

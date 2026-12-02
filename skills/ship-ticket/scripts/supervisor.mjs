@@ -279,6 +279,8 @@ function reviewRoutesCheck(m) {
 
 const live = (o) => o.state !== 'recorded';
 const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === key);
+/** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
+const dispatchedOf = (J, key) => opsOf(J, key).some((o) => o.pid && o.result?.outcome !== 'nothing_ran');
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
 /** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). */
 export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
@@ -444,7 +446,7 @@ function classify(ctx, o, env) {
 }
 
 /** Settle one unsettled op (every tick, before any new effect). */
-async function settle(J, ctx, o) {
+async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
@@ -460,6 +462,8 @@ async function settle(J, ctx, o) {
     // never released: re-act under the same id, unless the engine state moved past the generation it was decided at
     if (t && !o.collect && (o.op === 'drive' || o.op.startsWith('gate.')) && genSeq(o.gen) !== seqOf(deps.readState(t)))
       return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the engine state moved since' } });
+    // ASTF-142: a never-released FIRST dispatch is re-acted only after this tick's readiness (the stacked-base gate) admits it
+    if (t && !gateChecked && (o.op === 'drive' || o.op.startsWith('gate.')) && !dispatchedOf(J, o.ticket)) return o;
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
@@ -844,9 +848,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
       const nodes = w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
-        // dispatched = an op of it actually launched (a pid) and did not end nothing_ran (a failed first launch keeps the gate)
-        const dispatched = opsOf(J, t.key).some((o) => o.pid && o.result?.outcome !== 'nothing_ran');
-        if (baseGated(nodeStates[t.key], { dispatched })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: t.owns ?? [], stacked };
       });
@@ -861,6 +863,13 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const publishable = ctx.publication === 'pull_request'
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
       for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
+        // ASTF-142: a first dispatch left at intent by an interrupted tick is released now, after the gate admitted the ticket
+        const deferred = opsOf(J, key).find((o) => o.state === 'intent' && !o.pid && (o.op === 'drive' || o.op.startsWith('gate.')));
+        if (deferred && !dispatchedOf(J, key)) {
+          try { out.tickets[key] = { released: (await settle(J, ctx, deferred, { gateChecked: true }))?.state ?? null }; }
+          catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: deferred.op_id }) }; }
+          continue;
+        }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
       }

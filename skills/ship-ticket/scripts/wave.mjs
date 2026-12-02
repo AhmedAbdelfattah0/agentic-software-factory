@@ -551,7 +551,7 @@ export function stackedDeps(t, byKey, states) {
       const ref = `refs/heads/${dep.branch}^{commit}`;
       let r;
       if (existsSync(dep.worktree)) {
-        const ws = git(dep.worktree, ['status', '--porcelain']);
+        const ws = git(dep.worktree, ['status', '--porcelain', '--untracked-files=all']); // never the repo's showUntrackedFiles=no
         if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
         r = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
       } else r = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);

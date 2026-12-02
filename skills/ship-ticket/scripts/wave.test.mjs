@@ -283,7 +283,9 @@ const S = {
       assert.equal(dec().reason, 'dep_not_stacked', 'uncommitted dependency work is no head');
       git(C.worktree, 'checkout', '-q', '--', 'c.txt');
       // history, not content: a cherry-picked copy is not C's commit; stacking on C's head is the action that satisfies it
-      git(B.worktree, 'reset', '-q', '--hard', 'main'); git(B.worktree, 'cherry-pick', C.branch);
+      // B gets its own commit first, so the cherry-pick never recreates C's exact commit (same parent, identity and second)
+      git(B.worktree, 'reset', '-q', '--hard', 'main'); r.commit(B, 'b-own.txt');
+      git(B.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', C.branch);
       assert.equal(dec().reason, 'dep_not_stacked');
       git(B.worktree, 'merge', '-q', '--no-edit', C.branch);
       assert.equal(dec().state, 'ready');
@@ -291,6 +293,10 @@ const S = {
       git(B.worktree, 'checkout', '-q', '-b', 'elsewhere');
       assert.equal(dec().reason, 'dep_not_stacked', 'a worktree off its declared branch proves nothing');
       git(B.worktree, 'checkout', '-q', B.branch);
+      // merged: only the recorded merge result counts, never the dependency's head (stacked on the PR head is not rebased)
+      const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
+      assert.equal(dec({ ...st, C: { state: 'merged', head: cHead } }).reason, 'dep_not_stacked');
+      assert.equal(dec({ ...st, C: { state: 'merged', head: cHead, merge: cHead } }).state, 'ready');
       assert.equal(dec(st, manifest([C, { ...B, dep_mode: 'merged' }])).state, 'blocked_dep', 'merged mode needs the merge');
     } finally { rmSync(r.root, { recursive: true, force: true }); }
   },
@@ -451,6 +457,8 @@ const MUTANTS = [
   ['prepared-counts-as-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));", "(n.dep_mode === 'ship_ready' && (dep.state === 'ship_ready' || dep.state === 'prepared')));", ['ready_only_when_every_dep_is_ship_ready']],
   ['merged-mode-accepts-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready')", "(dep.state === 'ship_ready')", ['ready_only_when_every_dep_is_ship_ready']],
   ['unstacked-dep-accepted', "if (!held || !n.stacked.has(d))", "if (!held)", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['ancestry-unchecked', "const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;", "const ancestor = (sha) => OID.test(sha ?? '');", ['stacked_base_is_checked']],
+  ['merged-reads-head', "if (ancestor(states[d].merge)) out.push(d); continue; }", "if (ancestor(states[d].merge ?? states[d].head)) out.push(d); continue; }", ['stacked_base_is_checked']],
   ['worktree-branch-unchecked', "if (on.status !== 0 || on.stdout.trim() !== mine) return out;", '', ['stacked_base_is_checked']],
   ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
   ['started-ticket-regated', "stacked: baseGated(states[t.key], { dispatched: true })", "stacked: (states[t.key]?.state === 'pending')", ['stacked_base_is_checked']],
