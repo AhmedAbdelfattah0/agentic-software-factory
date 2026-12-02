@@ -13,8 +13,8 @@ const SKIP = POSIX ? false : 'known Windows quiescence limit N7: a node never re
 const write = { 'src/a.txt': 'a1' };
 const run = async (t, git) => {
   const fx = fixture(t, { commit: true, behaviour: { a: { write, ...(git ? { git } : {}) } } });
-  await init(fx.ctx());
-  return drive(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
+  return (await fx.engine()).drive(fx.ctx());
 };
 const violated = (s) => s.nodes.a.state === 'failed' && s.judgments.some(j => j.code === 'ownership_violation' && j.node === 'a'
   && /git:(HEAD|stash)/.test(j.reason));

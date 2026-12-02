@@ -100,7 +100,7 @@ test('gap A: the integration node\'s attempt of unknown quiescence WITHOUT a val
   d.setBehaviour('i', { exit: 1 }); // D10: no valid result, so the strict quiescence_unknown path applies
   // The same engine with a liveness probe that cannot tell (Windows-like) for this one command.
   const pre = d.oracle.facts();
-  const out = await drive(d.fx.ctx({ groupAlive: () => null, verifySubscription: () => true }));
+  const out = await (await d.fx.engine()).drive(d.fx.ctx({ groupAlive: () => null, verifySubscription: () => true })); // ASTF-131: the run's own copy
   const v = await d.oracle.check({ kind: 'drive-unknown', cmd: 'drive' }, { status: 2, out, stdout: J(out), stderr: '' }, pre);
   assert.deepEqual(v, [], shown(v.map(x => ({ ...x, trace: ['drive(groupAlive null)'] }))));
   assert.equal(out.nodes.i.state, 'failed');

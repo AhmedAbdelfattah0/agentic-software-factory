@@ -89,10 +89,10 @@ function library(t, mode) {
       writeFileSync(f, text.replace(STATUS, STATUS + probe('status')).replace(RESUME, RESUME + probe('resume')));
       appendFileSync(join(other, 'skills', 'ship-ticket', 'scripts', 'candidate-id.mjs'), B_SPAWNED);
       const sup = join(other, 'skills', 'ship-ticket', 'scripts', 'supervisor.mjs');
-      const TICKED = "  if (pinnedRun) return pinnedRun;\n";
+      const TICKED = /( {2}if \(pinnedRun\) return pinnedRun;)(\r?\n)/; // a Windows checkout has CRLF
       const st = readFileSync(sup, 'utf8');
-      assert.ok(st.includes(TICKED));
-      writeFileSync(sup, st.replace(TICKED, TICKED + probe('tick').slice(1) + '\n'));
+      assert.ok(TICKED.test(st));
+      writeFileSync(sup, st.replace(TICKED, (_, line, eol) => line + eol + probe('tick').slice(1) + eol));
       git(other, ['commit', '-q', '-am', 'B']);
       git(other, ['push', '-q', 'origin', 'main']);
       return git(other, ['rev-parse', 'HEAD']);

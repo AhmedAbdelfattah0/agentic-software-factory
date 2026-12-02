@@ -1616,7 +1616,10 @@ test('an update killed after promotion, with the source moved on BEFORE the rest
 function tornPull(t, mode) {
   const w = cloneBehind(t, mode);
   gitIn(w.lib, ['fetch', '-q']);
-  writeFileSync(w.file('alpha', 'SKILL.md'), gitOut(w.lib, ['show', 'origin/main:skills/alpha/SKILL.md']) + '\n');
+  // what the killed checkout left: the upstream file, written by git itself (its working-tree form: CRLF on a Windows
+  // checkout), with the index untouched
+  gitIn(w.lib, ['checkout', 'origin/main', '--', 'skills/alpha/SKILL.md']);
+  gitIn(w.lib, ['reset', '-q', '--', 'skills/alpha/SKILL.md']);
   return w;
 }
 

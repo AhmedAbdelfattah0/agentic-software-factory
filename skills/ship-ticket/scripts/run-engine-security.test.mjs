@@ -333,7 +333,7 @@ test('[S38] a proof command that rewrites the catalog the engine loads is not sh
   const fx = built(secFx(t, { testCommands: { unit: UNIT, rewrite } }));
   ok(fx.gate('review', secReview(fx, 'rx-1')));
   const cand = fx.candidate();
-  const r = await gateCmd({ ...fx.ctx({ catalogFile: copy }), gate: 'ship-ready', input: {} });
+  const r = await (await fx.engine()).gate({ ...fx.ctx({ catalogFile: copy }), gate: 'ship-ready', input: {} });
   assert.notEqual(SP.catalogDigest(readFileSync(copy)), CATALOG.digest, 'the proof rewrote the catalog');
   assert.equal(proofRuns(fx), 2, 'the proof ran (both commands)');
   assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
@@ -489,7 +489,7 @@ test('[S15] C6 each freshness part alone makes the reassessment stale; all uncha
   const fx = built(secFx(t));
   ok(fx.gate('review', secReview(fx, 'rx-1')));
   const base = fx.readState();
-  const ship = async (extra = {}) => (await gateCmd({ ...fx.ctx(extra), gate: 'ship-ready', input: {} }));
+  const ship = async (extra = {}) => (await (await fx.engine()).gate({ ...fx.ctx(extra), gate: 'ship-ready', input: {} }));
   const restore = () => writeFileSync(fx.stateFile(), J(base));
   for (const part of ['candidate_id', 'plan_digest', 'catalog_digest']) {
     fx.editState((S) => { S.security.reassessed[part] = 'other'; });

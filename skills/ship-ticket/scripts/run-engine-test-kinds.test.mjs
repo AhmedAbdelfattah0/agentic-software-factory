@@ -502,7 +502,7 @@ test('[R4] a detached survivor holding the report channel: runner_survivor reach
 
 test('[R4] non-darwin: channel_unsupported is a typed, stored refusal (native on Linux, ctx.platform linux on darwin); nothing is accepted and nothing re-runs', { skip: WIN_SKIP }, async (t) => {
   const fx = ready(tkFx(t));
-  const call = () => gateCmd({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate: 'review', input: passReview('rx-1', fx.candidate()) });
+  const call = async () => (await fx.engine()).gate({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate: 'review', input: passReview('rx-1', fx.candidate()) });
   const r = await call();
   assert.deepEqual([r.ok, r.code, r.judgment_point], [false, 'channel_unsupported', true]);
   const S = fx.readState();
