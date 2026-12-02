@@ -137,7 +137,7 @@ export const MERGE_OP = 'merge';
 export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
-export const INPUT_SCHEMA = 'ship-ticket-merge-input-v1';
+export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
 export const ORIGIN = 'https://api.github.com';
 export const GH_READ_TIMEOUT_MS = 60 * 1000;
@@ -150,7 +150,7 @@ const SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
-// ------------------------------------------------------------------------------------------------- AC1 scope (pure)
+// ------------------------------------------------------------------------------------------------- AC1 choice (pure)
 
 /**
  * The engine's risk labels of a run: the same union gate.mjs riskLabels reads (the recorded `risk_labels`, the ticket-level
@@ -298,6 +298,7 @@ export function earlierMigrations(manifest, key, stateOf) {
   return manifest.tickets.slice(0, Math.max(order.indexOf(key), 0)).filter((x) => {
     let S;
     try { S = stateOf(x.key); } catch { return true; }
+    if (!isObj(S)) return true; // the production reader returns null on a failed read: unknown is a potential migration
     return ticketClasses(x, S).classes.includes('migrations');
   }).map((x) => x.key);
 }
@@ -354,8 +355,8 @@ export function workflowCoupling(text) {
       } else if (value.startsWith('{')) value = clean(/name\s*:\s*([^,}]+)/.exec(value)?.[1] ?? '');
       if (!value || value.includes('${{')) unknown.push(`environment_unresolved@${i + 1}`); else envs.add(value);
     }
-    const u = /^\s*(?:-\s+)?uses\s*:(.*)$/.exec(lines[i]);
-    if (u) { const v = clean(u[1]); if (v.includes('.github/workflows/') && !v.startsWith('./')) unknown.push(`remote_reusable_workflow:${v}`); }
+    const u = /^\s*(?:-\s+)?(["']?)uses\1\s*:(.*)$/.exec(lines[i]); // a quoted key too (ASTF-154 Codex #2)
+    if (u) { const v = clean(u[2]); if (v.includes('.github/workflows/') && !v.startsWith('./')) unknown.push(`remote_reusable_workflow:${v}`); }
   }
   return { environments: [...envs].sort(), unknown };
 }
@@ -365,6 +366,9 @@ export function workflowCoupling(text) {
  * -> { determined, obligations, unknown }. `obligations`: every environment the merge can deploy to (repository environments and
  * those the base tip's or head's workflows name); GitHub enforces each environment's own protection rules, the Factory runs no
  * deployment. `determined` is false when any coupling is unknown: an undeterminable obligation is never assumed absent.
+ * OVER-APPROXIMATION (accepted, ASTF-154 review): every repository environment and every named one counts, even one only a
+ * manual `workflow_dispatch` deploys to; that only routes tracker closure to the owner, never closes early. Deriving the exact
+ * merge-triggered deployment (trigger and target branch) is deployment discovery, ASTF-158 (B35).
  */
 export function deployCoupling({ environments, workflowTexts, rules }) {
   const coupled = new Set(environments);
@@ -882,7 +886,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     if (!pub.ok) return write(published === null ? { merge: 'awaiting_owner_merge' } : { merge: 'awaiting_owner_merge', validation: `not validated: ${pub.reason}` });
     const v = J.op(opId(repoKey, key, VALIDATE_OP, `h${pub.head_sha}.v`));
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
-    return write({ merge: 'awaiting_owner_merge', validation: v.result?.outcome === 'validated' ? { failures: v.result.failures } : `not validated: ${v.result?.outcome ?? 'unknown'}` });
+    return write({ merge: 'awaiting_owner_merge', validation: v.result?.outcome === 'validated' ? { failures: v.result.failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
+      ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
   }
   const cov = coverage(ctx.manifest, t, S);
   if (!cov.ok) return write({ merge: 'needs-owner-authority', reasons: cov.reasons }); // parked; the run's strategy is unchanged
@@ -998,7 +1003,7 @@ async function settleMergeOp(J, ctx, o) {
   if (final) return J.move(o.op_id, 'recorded', { result: res.outcome === 'head_moved' ? { ...res, outcome: 'prevented' } : res });
   // the merge command may have been invoked and its outcome is not confirmed: ambiguous, never replayed
   if (o.state !== 'ambiguous') o = await J.move(o.op_id, 'ambiguous', { why: 'merge invoked, outcome unconfirmed', result_why: 'unconfirmed', child: res ?? null });
-  else o = await J.update(o.op_id, { result_why: 'unconfirmed', child: res ?? null });
+  else o = await J.update(o.op_id, { result_why: 'unconfirmed', child: res ?? o.child ?? null }); // a missing re-read never erases the child's reading
   return probeStep(J, ctx, o);
 }
 
@@ -1008,7 +1013,9 @@ async function probeStep(J, ctx, o) {
   const probes = Object.values(J.doc.ops).filter((p) => p.op === PROBE_OP && p.probe_of === o.op_id);
   if (probes.some((p) => p.state !== 'recorded')) return o; // a probe is running; it settles on its own
   const last = probes.at(-1)?.result;
-  if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile' } });
+  // the child's own reading of the deploy obligations survives reconciliation (ASTF-154); none read -> 'unknown' downstream
+  const read = Array.isArray(o.child?.deploy_obligations) ? { deploy_obligations: o.child.deploy_obligations } : {};
+  if (last?.outcome === 'merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'merged', merge_commit_sha: last.merge_commit_sha, via: 'reconcile', ...read } });
   if (last?.outcome === 'not_merged') return J.move(o.op_id, 'recorded', { result: { acted: true, outcome: 'prevented', failures: [hard('head_moved', last.head)] } });
   if (!t) { // the ticket left the manifest: no probe can be launched for it
     await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id}: the merge outcome stayed indeterminate after ${probes.length} probes and the ticket is not in the manifest; never retried`, { op_id: o.op_id });

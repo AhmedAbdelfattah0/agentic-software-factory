@@ -8,7 +8,7 @@
  * DAG is its first instance; a later roadmap graph reuses it). It writes nothing, takes no lock, launches nothing (W-2/W-3/W-4
  * are later units), and imports no engine/gate/carrier module: the CLI reads state only through `run-engine.mjs status`.
  *
- * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v1`, closed keys:
+ * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
  *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'ship_ready'|'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean }] }
@@ -44,7 +44,9 @@ import { planDigest, startCheck } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 
-export const WAVE_SCHEMA = 'ship-ticket-wave-v1';
+export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
+/** ASTF-154: v1 manifests were approved under the retired per-class scope; they stay valid for Manual only (see validateManifest). */
+export const WAVE_SCHEMA_V1 = 'ship-ticket-wave-v1';
 export const ENDPOINT = 'SHIP_READY';
 export const RELEASE_MODES = Object.freeze(['manual']); // the ONLY accepted value in v1 (addendum 2026-11-23e)
 export const DEFAULT_RELEASE_MODE = 'manual';
@@ -99,7 +101,7 @@ const TICKET_SCHEMA = { object: {
   priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA } };
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
-  schema: { enum: [WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
+  schema: { enum: [WAVE_SCHEMA_V1, WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
   heavy_slots: 'posint', merge_strategy: '?string', width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
   publication: '?string', tickets: { arrayOf: TICKET_SCHEMA } } };
 
@@ -171,6 +173,9 @@ export function validateManifest(m) {
   if (!SAFE_WAVE_ID.test(m.wave_id)) add('wave_id_invalid', 'wave_id must be a safe id');
   if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode)) add('release_mode_unsupported', `release_mode ${JSON.stringify(m.release_mode)} is reserved; only ${RELEASE_MODES.join(', ')} is accepted in v1`);
   if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy)) add('wave_merge_strategy_invalid', `merge_strategy must be one of ${MERGE_STRATEGIES.join(', ')}`);
+  // ASTF-154: under v1, `automatic` without a scope covered nothing; the same bytes must never gain merge authority on resume, so
+  // Automatic needs a v2 manifest (new bytes, new digest, a fresh approval). A v1 Manual manifest keeps its bytes and digest.
+  if (m.merge_strategy === 'automatic' && m.schema !== WAVE_SCHEMA) add('wave_delivery_reapproval', `merge_strategy automatic was approved under the retired per-class scope of ${WAVE_SCHEMA_V1}: re-approve it as a ${WAVE_SCHEMA} manifest`);
   if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication)) add('wave_publication_invalid', `publication must be one of ${PUBLICATIONS.join(', ')}`);
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
   for (const p of routeProblems(m.review_routes)) add('wave_review_routes_invalid', p);
@@ -209,7 +214,7 @@ export function validateManifest(m) {
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_class_invalid',
-  'wave_publication_invalid']);
+  'wave_publication_invalid', 'wave_delivery_reapproval']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {

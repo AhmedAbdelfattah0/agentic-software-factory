@@ -79,6 +79,7 @@ const st = fs.existsSync(sf) ? JSON.parse(fs.readFileSync(sf, 'utf8')) : { prs: 
 const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(st)); fs.renameSync(sf + '.tmp', sf); };
 const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ ...e, pid: process.pid }) + '\\n');
 const [c1, c2] = a;
+if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process.stderr.write('fake gh: merge is never expected here'); process.exit(1); }
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
   // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection
@@ -345,7 +346,8 @@ test('Automatic Merge + publication: published, then the PR-6b merge step is arm
   assert.notEqual(Ja.ship_ready.T1?.merge, 'needs-owner-authority', 'no scope park');
   // this fake gh answers only `pr list|create`: every merge-condition read fails, so the child holds and never reaches the act
   const mops = Object.values(Ja.ops).filter((o) => o.ticket === 'T1' && o.op === 'merge');
-  assert.ok(mops.every((o) => o.files?.input && !existsSync(`${o.files.input}.acting`)), 'no act marker: the merge command was never invoked');
+  assert.ok(mops.length > 0 && mops.every((o) => o.wait?.kind === 'held' && typeof o.wait.cause === 'string' && o.wait.cause), JSON.stringify(mops.map((o) => o.wait)));
+  assert.deepEqual(effects(a.dir).filter((e) => e.kind === 'gh:merge'), [], 'the fake logs every `gh pr merge` on entry: none was attempted');
   assert.notEqual(Ja.ship_ready.T1?.merge, 'merged');
   const b = pubWorld(t, { publication: null });
   const Jb = await settleAll(b.dir);

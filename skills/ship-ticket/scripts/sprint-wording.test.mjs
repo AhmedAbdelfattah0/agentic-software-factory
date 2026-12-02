@@ -129,7 +129,7 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
   has(sprint, 'States: `pending`, `planned`, `approved`, `running`, `ship_ready`, `merged`, `waiting`, `excluded`, `parked`.');
   has(sprint, '`excluded` means not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`.');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
-  has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), merge mode and scope, ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
+  has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), the delivery choice (Manual or Automatic), ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
   has(sprint, 'Two units, counted separately: tickets and second-reviewer runs (the Fable exception budget is counted in runs). Wall-clock duration is not a cap unit (owner decision D10)');
   assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
     has(sprint, 'A `merged` or `ship_ready` entry records the PR number, the merge commit and the date it was verified.');
@@ -137,7 +137,7 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
 
 test('one consolidated question list before any plan approval', () => {
   has(sprint, 'Before any plan approval, send the owner ONE list');
-  has(sprint, 'the merge-mode question, the cap, and the second-reviewer check');
+  has(sprint, 'the delivery-choice question (Manual or Automatic), the cap, and the second-reviewer check');
 });
 
 test('queue file: location, never committed, header, columns, states', () => {
@@ -163,7 +163,7 @@ test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, M
   has(sprint, 'every check and rule the base branch\'s native protection requires; and the effective merge-to-deploy coupling, read before the merge, is determined.');
   has(sprint, 'Each environment the merge deploys to under native policy is recorded as a deployment obligation of the ticket');
   has(sprint, 'the Factory never extends a credential or overrides branch protection.');
-  has(sprint, 'A ticket whose deploy coupling cannot be determined is parked with reason `needs-owner-authority`. The run is never switched to Manual.');
+  has(sprint, 'An unreadable provider response is a wait; a readable coupling that cannot be determined parks the ticket with reason `needs-owner-authority`. The run is never switched to Manual.');
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {

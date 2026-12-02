@@ -708,6 +708,9 @@ test('supervisor: lost response after the merge -> ambiguous -> a read-only prob
   assert.equal(J.ship_ready.T1.merge, 'merged');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'merge.probe').length, 1);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 });
+  assert.deepEqual(J.ship_ready.T1.deploy_obligations, [], 'ASTF-154: the child\'s determined reading survives reconciliation (never turned into unknown)');
+  const s = await wave(t, [{ key: 'T1', world: { merge: 'lost', environments: ['staging'] } }]);
+  assert.deepEqual((await runWith(s.dir)).ship_ready.T1.deploy_obligations, ['staging']);
 });
 
 /** A wave whose tickets marked `shared` read ONE base tip (an applied merge advances it, as on GitHub). */
@@ -1182,4 +1185,38 @@ test('supervisor ASTF-154: explicit Automatic (no scope, no class) merges once a
   const Jm = await runWith(m.dir);
   assert.equal(Jm.ship_ready.T1.merge, 'awaiting_owner_merge');
   assert.deepEqual(perTicketMerges(m.dir), {}, 'Manual never merges (and so never triggers a merge-coupled deployment)');
+});
+
+test('ASTF-154 repairs: a legacy v1 child input is refused; a quoted reusable-workflow key is unknown; an unreadable earlier state is a potential migration', async (t) => {
+  const legacy = child(t, { input: { schema: 'ship-ticket-merge-input-v1', scope: { tickets: 'all', deploy_environments: [] } } });
+  const r = await legacy.run();
+  assert.deepEqual([r.acted, r.outcome, codes(r.failures)], [false, 'held', ['merge_input_invalid']]);
+  assert.deepEqual(mergeCalls(legacy.worldFile), [], 'an input built under the retired scope never merges');
+  for (const q of ['"uses"', "'uses'"]) {
+    const w = workflowCoupling(`on: push\njobs:\n  d:\n    ${q}: org/infra/.github/workflows/deploy.yml@v1\n`);
+    assert.deepEqual(w.unknown, ['remote_reusable_workflow:org/infra/.github/workflows/deploy.yml@v1'], q);
+  }
+  const { earlierMigrations } = await import('./merge-ops.mjs');
+  const manifest = { tickets: [{ key: 'T0' }, { key: 'T1' }, { key: 'T2' }] };
+  assert.deepEqual(earlierMigrations(manifest, 'T2', (k) => (k === 'T0' ? null : {})), ['T0'], 'the production reader returns null on a failed read');
+  assert.deepEqual(earlierMigrations(manifest, 'T2', () => ({})), []);
+});
+
+test('supervisor ASTF-154: a v1 manifest whose Automatic choice predates the change is refused (re-approval), never merged; Manual handoff keeps the obligations', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', merge_class: null }]);
+  const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, schema: 'ship-ticket-wave-v1' }));
+  const { parseManifest } = await import('./wave.mjs');
+  const r = await tick(opts(dir), deps(dir, { readManifest: () => parseManifest(readFileSync(join(dir, 'manifest.json'), 'utf8')), verifyWave: () => ({ ok: true, digest: parseManifest(readFileSync(join(dir, 'manifest.json'), 'utf8')).digest }) }));
+  assert.deepEqual([r.code, r.out.code], [2, 'wave_delivery_reapproval']);
+  assert.deepEqual(perTicketMerges(dir), {});
+  const o = await wave(t, [{ key: 'T1', merge_class: null, world: { environments: ['production'] } }], { strategy: 'owner' });
+  const J = await runWith(o.dir);
+  assert.deepEqual([J.ship_ready.T1.merge, J.ship_ready.T1.deploy_obligations], ['awaiting_owner_merge', ['production']]);
+  assert.deepEqual(perTicketMerges(o.dir), {});
+  // merged outside the Factory: no coupling was read, so the obligation is `unknown` (ship.md counts it as required), never []
+  const x = await wave(t, [{ key: 'T1', merge_class: null, world: { pr: { ...greenWorld().pr, merged: true, state: 'closed', merge_commit_sha: MERGED } } }]);
+  const Jx = await runWith(x.dir);
+  assert.deepEqual([Jx.ship_ready.T1.merge, Jx.ship_ready.T1.deploy_obligations], ['merged', 'unknown']);
+  assert.deepEqual(perTicketMerges(x.dir), {});
 });

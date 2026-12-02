@@ -20,7 +20,7 @@ const B = '<!-- RUN-STATE:BEGIN -->', E = '<!-- RUN-STATE:END -->';
 
 // ---- fixtures ----------------------------------------------------------------------------------------------------------
 const tk = (key, over = {}) => ({ key, plan: `.specs/plans/${key}.md`, run_id: `run-${key}`, worktree: `/work/${key}`, branch: `feat/${key}`, deps: [], dep_mode: 'ship_ready', resources: [], ...over });
-const manifest = (tickets = [tk('T1'), tk('T2'), tk('T3', { deps: ['T1'] })], over = {}) => ({ schema: 'ship-ticket-wave-v1', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets, ...over });
+const manifest = (tickets = [tk('T1'), tk('T2'), tk('T3', { deps: ['T1'] })], over = {}) => ({ schema: 'ship-ticket-wave-v2', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets, ...over });
 const codesOf = (m, mod = real) => mod.validateManifest(m).problems.map((p) => p.code);
 const plan = (narrative, events = []) => `${narrative}${[B, ...events.map((e) => JSON.stringify(e)), E, ''].join('\n')}`;
 const planFor = (t, line, over = {}) => {
@@ -86,6 +86,13 @@ const S = {
     for (const merge_strategy of ['automatic', 'owner', undefined])
       assert.deepEqual(codesOf(manifest(undefined, { ...(merge_strategy ? { merge_strategy } : {}), merge_scope: scope }), m), ['wave_schema_invalid'], String(merge_strategy));
     assert.ok(!m.MANIFEST_CODES.includes('wave_merge_scope_invalid'), 'no scope validation remains');
+    // a v1 manifest was approved under the per-class scope (automatic without a scope covered nothing): its bytes never gain
+    // merge authority; Automatic needs a re-approved v2 manifest. v1 Manual keeps its bytes, digest and meaning.
+    const v1 = (over) => manifest(undefined, { schema: 'ship-ticket-wave-v1', ...over });
+    assert.deepEqual(codesOf(v1({ merge_strategy: 'automatic' }), m), ['wave_delivery_reapproval']);
+    assert.deepEqual(codesOf(v1({ merge_strategy: 'owner' }), m), []);
+    assert.deepEqual(codesOf(v1({}), m), []);
+    assert.deepEqual(codesOf(manifest(undefined, { schema: 'ship-ticket-wave-v3' }), m), ['wave_schema_invalid']);
     // `merge_class` stays an optional description (the migration merge order reads it); it never gates a merge
     const cls = (merge_class) => codesOf(manifest([tk('T1', { merge_class })], { merge_strategy: 'automatic' }), m);
     assert.deepEqual(cls({ profile: 'STANDARD', sensitive: [] }), []);
