@@ -24,7 +24,7 @@ and `sprint.md` are opened only when named.
 
 | Script | Responsibility |
 |---|---|
-| `harness.mjs` | Wave schedule, estimate-based admission used by the engine, host-admission functions used by `host-admit.mjs`, model tiers. |
+| `harness.mjs` | Wave schedule (width and conflicts), an observation-only resource report, model tiers. |
 | `carrier.mjs` | Dispatches approved writers with ownership checks and provider-reported usage. Refuses PLAN and REVIEW. |
 | `run-engine.mjs` | Drives the approved task graph and keeps durable, resumable state. |
 | `gate.mjs`, `ship-ready-check.mjs` | Verify the RED, review and ship-ready gates. |
@@ -32,7 +32,7 @@ and `sprint.md` are opened only when named.
 | `brief.mjs` | Builds and lints the worker brief; computes the plan digest; checks the planning-debate attestation. |
 | `base-drift.mjs`, `ci-classify.mjs`, `check-pr-scope.mjs` | Detect base drift, classify CI results, check pull request scope. |
 | `run-log.mjs`, `run-summary.mjs` | Timing telemetry stored under the repository's Git metadata, never in the worktree. |
-| `host-admit.mjs` | Admission before heavy work (macOS): an advisory check, or `run -- <command>`, which claims host capacity in the shared claim store before the command starts and releases it on proof. Run by the orchestrator; the engine does not call it. |
+| `host-admit.mjs` | `run -- <command>`: records a shared-resource claim in the host claim store before the command starts and releases it on proof; no host sampling (ASTF-129). Run by the orchestrator; the engine does not call it. |
 | `host-claims.mjs`, `engine-host-claim.mjs` | The host-wide claim store (`~/.ai-skills-state/host-resources/`), and the engine-command boundary: the weight an engine command needs, and the run-engine CLI-entry check that refuses an unclaimed heavy command of a `config.hostClaimRequired` run. |
 | `wave.mjs` | Wave manifest verification and status. |
 

@@ -21,7 +21,7 @@
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
  * dependents hold and independent tickets continue): readRun + nextStep and at most one effect:
- *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-admission adapter (admittedCommand)
+ *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-claim adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
  *                                              (second opinion: the approved manifest routes, see SECOND OPINION below)
@@ -67,7 +67,7 @@
  * (a refusal, never a pass and never a fallback). The artifact's route and reviewer_identity are stamped `<provider>:<model>`
  * from the launch; the collect op records `second_opinion: <provider:model>` and `same_provider` (vs the primary's provider).
  *
- * PR-2 SEAM: real host admission is `host-admit.mjs run -- <cmd>` (merged with PR-2: claim, derived weight, stdout passed
+ * PR-2 SEAM: the host claim (no host sampling since ASTF-129) is `host-admit.mjs run -- <cmd>` (merged with PR-2: claim, derived weight, stdout passed
  * through, a hold exits ADMISSION_HELD_EXIT 75; a permanent refusal exits 2 and reads as nothing_ran). Every heavy command goes
  * through `admittedCommand` only, so it is re-pointed in one place; exit ADMISSION_HELD_EXIT is read as "held, nothing ran".
  * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
@@ -146,7 +146,7 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // ---------------------------------------------------------------------------------------------------- seams (re-pointable)
 
-/** PR-2 adapter: the command that runs `argv` under host admission. The ONE place heavy commands are admitted. */
+/** PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. */
 export const admittedCommand = (argv) => ({ file: process.execPath, args: [HOST_ADMIT, 'run', '--', ...argv], shell: false });
 
 /** The argv of an allowed engine command for ticket `t` (anything else is refused). */

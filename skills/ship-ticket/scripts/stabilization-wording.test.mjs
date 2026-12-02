@@ -71,9 +71,12 @@ test('F-14: the turn may end while waiting on a host-tracked background command,
   assert.ok(skill.includes('The turn may also end while waiting on a background command the host tracks and will resume on exit, provided the next action is recorded; that is the CONTINUE row under that condition, not a new state.'));
 });
 
-test('admission anti-loop: re-sample only while the reasons change; stop after 2 identical unsafe holds', () => {
+test('ASTF-129: the host-admission anti-loop rule is gone with host admission; the card states there is none', () => {
   const t = doc('execution-harness.md');
-  assert.ok(t.includes('Anti-loop rule: re-sample only while the set of hold reasons changes; after 2 identical unsafe holds in a row stop, report `host_hold_stable`, and either re-check at most once every 5 minutes or ask the owner.'));
+  assert.ok(!t.includes('Anti-loop rule: re-sample only while the set of hold reasons changes'), 'no re-sampling rule: nothing samples the host');
+  assert.ok(!t.includes('host_hold_stable'));
+  assert.ok(t.includes('## No host admission (ASTF-129)'));
+  assert.ok(t.includes('Nothing samples the host before work starts'));
 });
 
 test('STAB-410 F-8: debate cost and timing are not narrated in the digest-bound section 7', () => {

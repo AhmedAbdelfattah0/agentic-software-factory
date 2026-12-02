@@ -48,7 +48,7 @@ give the same answer every time are code.
 | Adaptive planning and risk/complexity classification | The planner labels each task's risk and complexity; the person approves the labels with the plan; the engine enforces the consequences. |
 | Risk-based model routing | Tasks carry a tier label (`economy`, `balanced`, `strong`, `inherit`) that the host maps to real models. For engine-dispatched writers, risky and complex work is always `strong`, and an unmapped `strong` tier is refused rather than downgraded. Review is run by the orchestrator, which uses a strong model by policy. |
 | Dependency-aware parallel execution | Independent tasks run in parallel; conflicting writes, reads and named resources (a port, a database) are serialized. |
-| Resource-aware execution | The engine holds extra parallel work when the plan's memory estimates exceed an estimated budget. Before heavy work the orchestrator runs a macOS host check that holds under memory pressure, swap growth or high load. |
+| Conflict-aware execution | The engine runs as many tasks at once as the plan's agreed width allows, holding back only tasks whose files or named resources conflict. Heavy commands record shared-resource claims so two writers of one resource never overlap; host memory and load never hold work. |
 | File ownership detection | The plan names the files each worker may change. After a worker exits, the engine detects any write outside that list and fails the task. |
 | Durable state and crash recovery | Engine state is atomic and resumable after a crash or a killed session (POSIX). |
 | Incremental execution and evidence reuse | Work is fingerprinted by content; when an input changes, only the affected tasks and their dependents are re-run. |
@@ -114,11 +114,11 @@ Details: [docs/lifecycle.md](docs/lifecycle.md).
 
 ```mermaid
 flowchart TB
-  ORCH["Orchestrator (agent)"] -. "before heavy work" .-> HOST["host-admit:<br/>memory and load check"]
+  ORCH["Orchestrator (agent)"] -. "heavy work" .-> HOST["host-admit run:<br/>resource claim"]
   ORCH --> RUN
   subgraph Engine["Execution engine (Node scripts)"]
     DAG["Approved plan as a task graph"] --> RUN["run-engine: durable,<br/>resumable state"]
-    RUN --> ADM["estimate-based<br/>admission"]
+    RUN --> ADM["schedule:<br/>width and conflicts"]
     ADM --> CAR["carrier: dispatch workers;<br/>writes outside owned paths<br/>fail the task"]
   end
   RUN --> G1{"RED gate:<br/>failing test first where<br/>risk labels require it"}
@@ -221,7 +221,7 @@ The evidence status of each area. File pointers: [docs/evidence.md](docs/evidenc
 ## Known limits
 
 - The engine's controls apply to runs the orchestrator drives through `run-engine.mjs`; the engine is
-  POSIX and host admission is macOS.
+  POSIX, and host resource claims need POSIX process groups.
 - Workers share one working tree, so ownership is detected after a worker exits rather than prevented.
 - Sprint and extended runs are a supervised procedure; there is no unattended driver.
 - Telemetry is best effort.

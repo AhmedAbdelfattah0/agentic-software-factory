@@ -10,7 +10,7 @@ asserts the behaviour and `validate.yml` runs it. The CI workflow is
 |---|---|
 | Skill validator and rule-ID ownership | `node scripts/cli.mjs validate`, job `validate`, ubuntu |
 | Library CLI and installer, including collision, backup and `--replace-foreign` | `scripts/cli.test.mjs`, job `cli`, ubuntu, macOS and Windows on Node 22 |
-| Engine harness suites (gates, run engine, carrier, brief, candidate id, host admission, wording tests) | Job `harness`, ubuntu, macOS and Windows on Node 22; some engine tests are skipped on Windows |
+| Engine harness suites (gates, run engine, carrier, brief, candidate id, host claims, wording tests) | Job `harness`, ubuntu, macOS and Windows on Node 22; some engine tests are skipped on Windows |
 | Engine property, seeded and mutation suites | Job `engine-properties`, ubuntu only |
 | `vapt` control catalog consistency | `skills/vapt/controls.test.mjs` |
 | Review-rounds ledger for this repository's pull requests | `scripts/review-rounds.test.mjs` |

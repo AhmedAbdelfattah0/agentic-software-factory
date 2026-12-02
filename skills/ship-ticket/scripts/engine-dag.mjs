@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { posix, isAbsolute } from 'node:path';
-import { validateNodes, schedule, RISK_EVIDENCE, CONTROL_ID, HOST_POLICY } from './harness.mjs';
+import { validateNodes, schedule, RISK_EVIDENCE, CONTROL_ID } from './harness.mjs';
 import { exactExclusions } from './gate.mjs';
 import { BEGIN, END } from './run-state.mjs';
 import { successionEligible } from './engine-policy.mjs';
@@ -208,28 +208,28 @@ export function entryAncestors(cmds, name, seen = new Set()) {
  * digest) makes the run-engine CLI ENTRY refuse a heavy command (drive, gate red|prove|ship-ready) that runs without an active
  * host claim (`host-admit.mjs run -- <engine command>`, engine-host-claim.mjs). Nothing inside the engine changes: no await,
  * no hold, no counter. It needs the durable placement (the claim is bound to the run's durable state file) and an explicit
- * `config.width` (the drive's claim weight is min(width, nodes): never a CPU-dependent default), and that weight must fit the
- * host's maximum heavy slots, or the drive could never be admitted (`width_exceeds_host_capacity`).
+ * `config.width` (the drive's claim weight is min(width, nodes): never a CPU-dependent default). The weight is recorded
+ * occupancy, never a cap (ASTF-129: no heavy-slot maximum).
  */
 export const hostClaimRequiredOn = (S) => S?.config?.hostClaimRequired?.version === 1;
 /** The host-claim weight of a `drive` of this run: min(config.width, DAG nodes). Every node counts as heavy (no per-node class). */
 export const driveWeight = (config, nodeCount) => Math.max(1, Math.min(config.width, nodeCount));
 /**
  * Phase 0 G2, plan-time and ADVISORY only (never a refusal, never state): `config.width` (default 1) below the size of the DAG's
- * first independent wave serializes nodes the DAG allows to overlap. The wave is sized with the host's heavy-slot maximum as the
- * ceiling (HOST_POLICY.heavy_slots_healthy), so the advice never exceeds what the host can admit. Null when nothing is lost or the
- * DAG cannot be scheduled (the real validation reports that).
+ * first independent wave serializes nodes the DAG allows to overlap. No host ceiling (ASTF-129): the wave is sized by the DAG's
+ * conflicts alone, up to the scheduler's maximum width (32). Null when nothing is lost or the DAG cannot be scheduled (the real
+ * validation reports that).
  */
+const MAX_WIDTH = 32; // harness.mjs schedule maxConcurrency range 1..32
 export function widthAdvisory(config, nodes) {
-  const width = config?.width ?? 1, cap = Math.min(HOST_POLICY.heavy_slots_healthy, nodes.length);
+  const width = config?.width ?? 1, cap = Math.min(MAX_WIDTH, nodes.length);
   if (width >= cap) return null;
   try {
     const plain = nodes.map(n => ({ id: n.id, deps: n.deps, reads: n.reads, writes: n.writes, resources: n.resources, risk: n.risk,
       complexity: n.complexity, model: n.modelTier, estimatedMemoryMb: n.estimatedMemoryMb }));
-    const first = schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: cap, memoryBudgetMb: config?.memoryBudgetMb ?? null }).waves[0].nodes.length;
+    const first = schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: cap }).waves[0].nodes.length;
     return first > width ? { code: 'width_serializes_independent_nodes', width, independent_first_wave: first,
-      host_max_heavy_slots: HOST_POLICY.heavy_slots_healthy,
-      note: `config.width ${width} runs ${first} independent nodes one after another; raise it to ${Math.min(first, HOST_POLICY.heavy_slots_healthy)} or record "parallelism: DEGRADED (reason)" in the plan` } : null;
+      note: `config.width ${width} runs ${first} independent nodes one after another; raise it to ${first} or record "parallelism: DEGRADED (reason)" in the plan` } : null;
   } catch { return null; }
 }
 function validateHostClaimRequired(c, nodeCount, bad) {
@@ -238,8 +238,6 @@ function validateHostClaimRequired(c, nodeCount, bad) {
     bad('config.hostClaimRequired must be exactly { version: 1 }');
   if (c.durableRun === false) bad('config.hostClaimRequired needs the durable placement (config.durableRun false is the legacy one)');
   if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes))');
-  const w = driveWeight(c, nodeCount);
-  if (w > HOST_POLICY.heavy_slots_healthy) bad(`width_exceeds_host_capacity: config.hostClaimRequired: the drive weight min(config.width ${c.width}, nodes ${nodeCount}) = ${w} exceeds the host maximum of ${HOST_POLICY.heavy_slots_healthy} heavy slots, so it could never be admitted; lower config.width`);
 }
 /**
  * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) records
@@ -324,6 +322,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
   if (!Number.isInteger(c.width ?? 1) || (c.width ?? 1) < 1 || (c.width ?? 1) > 32) bad('config.width must be 1..32');
   // D10: config.timeoutMs is an optional duration estimate (telemetry), never a limit; a present value is a positive integer.
   if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1)) bad('config.timeoutMs must be a positive integer');
+  // ASTF-129: config.memoryBudgetMb is legacy, accepted for existing DAGs and ignored (no memory veto); its old shape is still checked.
+  if (c.memoryBudgetMb !== undefined && c.memoryBudgetMb !== 'auto' && !(Number.isSafeInteger(c.memoryBudgetMb) && c.memoryBudgetMb > 0)) bad('config.memoryBudgetMb must be a positive integer or "auto" (legacy, ignored)');
   const ex = c.candidateExclusions;
   const pinned = ticket ? [`.specs/plans/${ticket}.md`, 'session-log.md'] : null;
   if (ex !== undefined && !(strings(ex) && (ticket ? exactExclusions(ex, ticket)
@@ -384,7 +384,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
     const plain = nodes.map(n => ({ id: n.id, deps: n.deps, reads: n.reads, writes: n.writes, resources: n.resources, risk: n.risk,
       complexity: n.complexity, model: n.modelTier, estimatedMemoryMb: n.estimatedMemoryMb }));
     validateNodes({ phase: 'BUILD', nodes: plain });
-    schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: c.width ?? 1, memoryBudgetMb: c.memoryBudgetMb ?? null }); // cycles, budget
+    schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: c.width ?? 1 }); // cycles, width range
   } catch (e) { bad(e.message); }
   validateUnits(nodes, c, bad);
   validateSecurity(nodes, c, bad);

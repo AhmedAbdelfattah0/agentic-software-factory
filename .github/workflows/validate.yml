@@ -84,7 +84,6 @@ jobs:
         run: >-
           node --test
           skills/ship-ticket/scripts/harness.test.mjs
-          skills/ship-ticket/scripts/harness-host.test.mjs
           skills/ship-ticket/scripts/host-admit.test.mjs
           skills/ship-ticket/scripts/host-claims.test.mjs
           skills/ship-ticket/scripts/host-admit-engine.test.mjs
