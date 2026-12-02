@@ -148,6 +148,7 @@ jobs:
           skills/ship-ticket/scripts/engine-crash.test.mjs
           skills/ship-ticket/scripts/fast-checks.test.mjs
           skills/ship-ticket/scripts/duration-telemetry.test.mjs
+          skills/ship-ticket/scripts/run-engine-qf2.test.mjs
           skills/ship-ticket/scripts/run-engine-qf1.test.mjs
           skills/ship-ticket/scripts/lib/git-capability.test.mjs
           skills/ship-ticket/scripts/lib/git-exec.test.mjs

@@ -76,7 +76,9 @@ function finish() {
   if (b.appendLate) writeFileSync(PLAN, readFileSync(PLAN, 'utf8').replace('${END}', JSON.stringify(b.appendLate) + '\\n${END}'));
   if (b.killGroup) process.kill(0, 'SIGKILL');
   if (b.exit) { process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'provider error' })); process.exit(b.exit); }
-  process.stdout.write(b.apiMs === undefined ? ${JSON.stringify(CLAUDE_OUT)} : JSON.stringify({ ...JSON.parse(${JSON.stringify(CLAUDE_OUT)}), duration_api_ms: b.apiMs, num_turns: 3 }));
+  const out = JSON.parse(${JSON.stringify(CLAUDE_OUT)});
+  if (b.report !== undefined) out.result = 'done\\n\\n\\u0060\\u0060\\u0060ship-ticket-report\\n' + JSON.stringify({ tests: [], red_seen: [], blockers: [], needs_outside_ownership: [], ...b.report }) + '\\n\\u0060\\u0060\\u0060';
+  process.stdout.write(JSON.stringify(b.apiMs === undefined ? out : { ...out, duration_api_ms: b.apiMs, num_turns: 3 }));
 }
 if (b.hang) setInterval(() => {}, 1000);
 else if (b.delayMs) setTimeout(finish, b.delayMs);
