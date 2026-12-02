@@ -1639,7 +1639,10 @@ for (const mode of ['copy', 'link']) {
     assert.equal(u.status, 0, u.out);
     assert.match(u.out, /rolled back an interrupted update \(1 file\(s\) restored/);
     assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), w.v2, 'the pull then completed');
-    assert.equal(gitOut(w.lib, ['status', '--porcelain']), '');
+    // the CLI's git checks files out under the system config (autocrlf on a Windows runner); the fixture's git reads with none:
+    // compare content, not line endings
+    assert.equal(gitOut(w.lib, ['diff', '--ignore-cr-at-eol', '--name-only', 'HEAD']), '', 'the tree is HEAD');
+    assert.equal(gitOut(w.lib, ['ls-files', '--others', '--exclude-standard']), '', 'nothing left behind');
     assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v2\./);
   });
 }
