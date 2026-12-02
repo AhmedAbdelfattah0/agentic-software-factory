@@ -279,15 +279,17 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   (D10); a failing runner (a non-zero exit is a failed check) or one without a valid result whose group cannot be proven
   gone stays `unknown` (`quiescence_unknown`), as before.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
-  relative to the repository, the first regular file with the execute bit), that file is fingerprinted, and the engine
-  runs that resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
+  relative to the repository, walked physically, the first regular file with the execute bit; no PATH: unresolved), that
+  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content), and the engine runs that
+  resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
   is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: a script's interpreter and files reached
   through its arguments; the file can still change between the fingerprint and the exec.
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs
-  fresh. The environment identity is UNQUALIFIED: platform, architecture, Node version, PATH and each command's
-  resolved executable. It does not cover files a command reads through its arguments, other variables, services or
-  images. There are no gate-row keys and no reuse across a rebase here.
+  fresh. The environment identity is UNQUALIFIED: platform, architecture, Node version, the inherited environment minus
+  the variables that only identify an invocation (the list is in execution-harness.md; the commands run without them)
+  and each command's resolved executable. It does not cover files a command reads through its arguments, services or
+  images. The merge base is bound too, so there is no reuse across a rebase here.
 - **Policy version.** An opted-in run records the early-checks twin of its version (core version + 100,
   [execution-harness.md](execution-harness.md) "Policy version"), so an engine without this step refuses to resume it.
   Unit reviews (`gate unit-review`) are not gated by prove; the final review is.

@@ -20,11 +20,11 @@
  * `gitleaks git base..HEAD`) see nothing before the single SHIP commit, so the repository's final committed/range run is kept: no
  * record here satisfies it, and SHIP_READY of such a run says `final_gates: 'required'`.
  *
- * UNQUALIFIED environment identity: platform, arch, the engine's Node version and PATH, plus each command's resolved executable
- * (path, size, mtime, and sha256 up to 8 MiB). Not covered: scripts or configs a command reads through its arguments, other
- * environment variables, services, container images, network state, Windows PATHEXT resolution.
+ * UNQUALIFIED environment identity: platform, arch, the engine's Node version and the inherited environment minus invocation
+ * identifiers (proofEnv), plus each command's resolved executable (path, physical path, size, mtime, whole-file sha256). Not
+ * covered: scripts or configs a command reads through its arguments, services, container images, network state, Windows PATHEXT.
  */
-import { statSync, accessSync, openSync, readSync, closeSync, constants as FS } from 'node:fs';
+import { statSync, accessSync, openSync, readSync, closeSync, realpathSync, constants as FS } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -55,7 +55,7 @@ const J = JSON.stringify;
  * An identifier this list misses only costs a re-run (default path) or a fresh `gate prove` (config.earlyChecks): fail closed.
  */
 const VOLATILE_ENV = new Set(['PWD', 'OLDPWD', '_', 'SHLVL', 'WINDOWID', 'TMUX_PANE', 'SECURITYSESSIONID', 'CLAUDECODE', 'CLAUDE_EFFORT',
-  'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_MESSAGING_TOKEN']);
+  'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_MESSAGING_TOKEN', 'AI_SKILLS_HOST_CLAIM_OP']); // the last: host-admit's per-invocation claim op id
 const VOLATILE_ID = /(?:SESSION_ID|SESSIONID|CALL_ID|PANEL_ID|SURFACE_ID|TAB_ID|LIFECYCLE_ID|THREAD_ID|_PID)$/;
 /** The environment a proof command (and an early check) runs with: `env` without the invocation identifiers. */
 export const proofEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !VOLATILE_ENV.has(k.toUpperCase()) && !VOLATILE_ID.test(k.toUpperCase())));
@@ -128,7 +128,8 @@ const EARLY_OK = ['pass', 'not_declared'];
 export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
   const at = (p) => (isAbsolute(p) ? p : cwd + sep + p);
-  const candidates = cmd.includes('/') ? [at(cmd)] : (env.PATH ?? '').split(delimiter).map(d => at(d || '.') + sep + cmd);
+  if (!cmd.includes('/') && typeof env.PATH !== 'string') return null; // no PATH: exec does not search the repository; unresolved, never reused
+  const candidates = cmd.includes('/') ? [at(cmd)] : env.PATH.split(delimiter).map(d => at(d || '.') + sep + cmd);
   for (const p of candidates) {
     let st;
     try {
@@ -137,7 +138,7 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
       accessSync(p, FS.X_OK);
     } catch { continue; } // not this one
     // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
-    try { return { path: p, size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; }
+    try { return { path: p, real: realpathSync(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
   }
   return null;
 }

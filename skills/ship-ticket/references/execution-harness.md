@@ -1043,11 +1043,13 @@ provider facts, not token budgets.
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
   from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
-  executable is the file the proof runs (its path, found by walking PATH as the OS does), so the fingerprinted
-  file is the executed one, and it is fingerprinted by its whole content, whatever its size.
+  executable is found by walking PATH as the OS does (no PATH: unresolved) and fingerprinted by its path, physical
+  path and whole content, whatever its size; the default path runs the declared command (argv[0] unchanged), which
+  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit).
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
   `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,
+  `AI_SKILLS_HOST_CLAIM_OP` (host-admit's per-invocation claim),
   and any name ending in `SESSION_ID`, `CALL_ID`, `PANEL_ID`, `SURFACE_ID`, `TAB_ID`, `LIFECYCLE_ID`,
   `THREAD_ID` or `_PID`); every other variable, provider and tool configuration included, is passed and
   bound. An identifier the list misses costs a re-run (or, with `config.earlyChecks`, a `gate prove` from the

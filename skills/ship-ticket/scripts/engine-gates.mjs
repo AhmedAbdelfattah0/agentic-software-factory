@@ -442,7 +442,9 @@ async function shipReadyGate(E, input, candidate) {
   let v = gateShipReady({ state: S, current });
   if (!v.ok && v.reasons.every(r => r === 'missing_local_proof') && !proven(S, candidate)) {
     const inputsBefore = proofInputs(E, candidate); // S5; B02: every proof records the inputs it ran with
-    const { refusal, commands, spec_results } = await runProof(E, { resolved: inputsBefore.resolved }); // B02: run the fingerprinted file
+    // S5 runs the fingerprinted file; the default path runs the declared command (argv[0] unchanged), which the OS-faithful lookup
+    // resolves to the fingerprinted file (B02; a change between the fingerprint and the exec is the stated limit)
+    const { refusal, commands, spec_results } = await runProof(E, { resolved: earlyChecksOn(S) ? inputsBefore.resolved : undefined });
     if (refusal) return refusal;
     // The proof ran repository commands, which can move config.base (an empty commit): forget the base
     // redChanges cached for the pre-proof derivation, so the post-proof control_pairs re-resolve it.
@@ -469,7 +471,7 @@ async function shipReadyGate(E, input, candidate) {
       return gateNo('candidate_mismatch', [`local proof changed the work tree: ${candidate} -> ${after.candidate_id ?? after.reason}`]);
     }
     // S5: ...and the proof inputs (base, environment, command identities) must be the ones it ran with.
-    if (earlyChecksOn(S) && !sameInputs(inputsBefore, proofInputs(E, candidate))) {
+    if (earlyChecksOn(S) && !sameBinding(inputsBefore, proofInputs(E, candidate))) { // a fresh run binds; only REUSE needs sameInputs
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
       return gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while the proof ran']);
     }

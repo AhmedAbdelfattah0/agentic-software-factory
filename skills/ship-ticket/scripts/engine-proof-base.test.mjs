@@ -30,10 +30,13 @@
  *   B14 an executable over 8 MiB is fingerprinted by content: rewritten with the same size and mtime, it is run again.
  *   B15 gate prove (config.earlyChecks): one unresolved entry does not disable the drift check; a base moved by a later entry
  *       binds nothing.
+ *   B16 config.earlyChecks: a proof entry that became unfingerprintable after REVIEW still binds a fresh ship-ready run.
+ *   B17 resolveExecutable (pure): no PATH leaves a bare name unresolved (exec searches nothing); a symlink is fingerprinted by
+ *       its physical target, so retargeting it to byte-identical content elsewhere changes the identity.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
@@ -224,12 +227,13 @@ for (const viaPath of [false, true]) {
 }
 
 test('B9 invocation identifiers are neither bound nor passed to the proof; configuration is passed and bound', { skip: WIN_SKIP }, (t) => {
-  const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE','TERM_SESSION_ID','CMUX_PANEL_ID'].some(k => k in process.env)";
+  const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE','TERM_SESSION_ID','CMUX_PANEL_ID','AI_SKILLS_HOST_CLAIM_OP'].some(k => k in process.env)";
   const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} || process.env.CLAUDE_CODE_USE_BEDROCK !== '1' ? 1 : 0)`] } });
   Object.assign(fx.env, { CLAUDE_CODE_USE_BEDROCK: '1', PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1',
-    CLAUDECODE: '1', TERM_SESSION_ID: 't1', CMUX_PANEL_ID: 'p1' });
+    CLAUDECODE: '1', TERM_SESSION_ID: 't1', CMUX_PANEL_ID: 'p1', AI_SKILLS_HOST_CLAIM_OP: 'op-1' });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the identifiers never reach the command; the configuration does');
-  Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2', TERM_SESSION_ID: 't2', CMUX_PANEL_ID: 'p2' });
+  Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2', TERM_SESSION_ID: 't2', CMUX_PANEL_ID: 'p2',
+    AI_SKILLS_HOST_CLAIM_OP: 'op-2' }); // host-admit gives every invocation its own claim op id
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
   assert.equal(proofs(fx), 1, 'reused: no identifier is bound');
   fx.env.CLAUDE_CODE_USE_BEDROCK = '0';
@@ -339,4 +343,35 @@ test('B15 gate prove: an unresolved entry does not disable the drift check; a ba
   const r = fx.gate('prove', {});
   assert.equal(r.out?.code, 'proof_inputs_changed', JSON.stringify(r.out));
   assert.equal(fx.readState().local_proof.candidate_id, null);
+});
+
+test('B16 config.earlyChecks: an entry made unfingerprintable after REVIEW still binds a fresh ship-ready run', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: { cmd: './xtrue' } } } });
+  const git = gitIn(fx.repo);
+  copyFileSync('/usr/bin/true', join(fx.repo, 'xtrue')); chmodSync(join(fx.repo, 'xtrue'), 0o755);
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n');
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('prove', {}).out?.ok, true);
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  chmodSync(join(fx.repo, 'xtrue'), 0o111); // execute-only now: it still runs, but cannot be fingerprinted
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['unit']);
+});
+
+test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is bound to its physical target', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, {});
+  writeFileSync(join(fx.repo, 'node'), '#!/bin/sh\nexit 0\n'); chmodSync(join(fx.repo, 'node'), 0o755);
+  assert.equal(prove.resolveExecutable('node', {}, fx.repo, 'darwin'), null, 'no PATH: the repository is never searched');
+  assert.equal(prove.resolveExecutable('node', { PATH: '' }, fx.repo, 'darwin')?.path, fx.repo + '/./node', 'an empty PATH component is the current directory');
+  const a = join(fx.root, 'a.sh'), b = join(fx.root, 'b.sh'), link = join(fx.repo, 'tool');
+  for (const f of [a, b]) { writeFileSync(f, '#!/bin/sh\nexit 0\n'); chmodSync(f, 0o755); utimesSync(f, 1700000000, 1700000000); }
+  symlinkSync(a, link);
+  const one = prove.resolveExecutable('./tool', {}, fx.repo, 'darwin');
+  unlinkSync(link); symlinkSync(b, link);
+  const two = prove.resolveExecutable('./tool', {}, fx.repo, 'darwin');
+  assert.deepEqual([one.sha256, one.size, one.mtime_ms, one.path], [two.sha256, two.size, two.mtime_ms, two.path], 'byte-identical targets, same lookup path');
+  assert.notEqual(one.real, two.real, 'the physical target differs, so the command identity does');
 });
