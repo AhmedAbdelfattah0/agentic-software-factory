@@ -257,6 +257,10 @@ table, and an in-flight worker is not one of them.
   second opinion, not a second rule catalogue.
 - Runtime attacks target only a local disposable instance. Never production or
   shared staging.
+- Provision, test and clean up through the repository's own commands (its
+  database-slot, test and teardown scripts), not a replacement script of your
+  own. When a temporary directory is needed, create it with `mktemp -d` and
+  remove only what you created; never `rm -rf` a path built from variables.
 - One ticket produces one branch, one final commit and one PR. The only
   exception is the waiting-sibling stack in REVIEW ("Batch siblings that are
   still waiting"), which follows the multi-ticket contract in
