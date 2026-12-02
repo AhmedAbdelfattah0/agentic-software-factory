@@ -12,7 +12,7 @@ maintainer will reply with a private channel. Please do not put vulnerability de
 
 ## Scope
 
-In scope: the installer and library CLI (`install.sh`, `scripts/cli.mjs`), automatic updates
+In scope: the installer and library CLI (`install.sh`, `scripts/cli.mjs`), update notifications
 (`scripts/autoupdate.mjs`), the `ship-ticket` engine scripts, and the hooks and CI jobs the skills
 generate (for example `nn-guard`).
 
@@ -21,9 +21,11 @@ skills at.
 
 ## Trust notes
 
-- **Auto-update executes upstream code.** The one-line installer schedules a daily job and a session
-  hook that run `update --auto` (`git pull --ff-only` of the default branch). Skip it with
-  `AI_SKILLS_NO_AUTOUPDATE=1` and run `update` yourself when you have read what changed.
+- **Updating executes upstream code, so it is never unattended.** The one-line installer schedules a
+  daily job and a session hook that run `update --auto`, which only fetches and prints a notice when the
+  tracked branch has new commits; it changes no installed file. `update` (a `git pull --ff-only`, then a
+  re-sync) runs only when you run it, after you have read what changed. Skip the check with
+  `AI_SKILLS_NO_AUTOUPDATE=1`.
 - **Skills direct an agent that has write tools.** Review the plan before approving it; the approval is
   the boundary.
 - **Attack rules of engagement are agent rules.** `vapt` is instructed to attack only a local
