@@ -23,7 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
 import { skillCommit } from './engine-policy.mjs';
-import { runtimeRoot, pinnedDigest } from './engine-runtime.mjs';
+import { runtimeRoot, pinnedDigest, pinRuntime, sourceDigest } from './engine-runtime.mjs';
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 const SKILL = join(SCRIPTS, '..');
@@ -277,7 +277,7 @@ test('the runtime guard: B imported in-process refuses an A run (runtime_mismatc
   assert.deepEqual(evidence(fx), before);
 });
 
-test('a malformed runtime refuses every command but archive, which copies the run out with the installed engine', (t) => {
+test('a malformed runtime refuses every command but a plain archive, which copies the run out with the installed engine', async (t) => {
   const L = library(t, 'copy');
   const fx = fixture(t, { commit: true });
   const mark = join(fx.root, 'b-ran');
@@ -286,9 +286,37 @@ test('a malformed runtime refuses every command but archive, which copies the ru
   const st = engineCli(L.engine, fx, 'status', mark);
   assert.equal(st.status, 1);
   assert.match(st.stderr, /runtime_unavailable: the run records a malformed runtime/);
+  const retire = engineCli(L.engine, fx, 'archive', mark, { retire: 'true' });
+  assert.equal(retire.status, 1, 'retirement rewrites the run: it needs the run\'s own version, never the fallback');
+  assert.match(retire.stderr, /runtime_unavailable/);
+  const accepted = await import(pathToFileURL(join(L.installed, 'scripts', 'engine-accepted.mjs')).href);
+  const view = await accepted.readRun({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1' });
+  assert.match(JSON.stringify(view), /runtime_unavailable/, 'the accepted view stops, as the CLI refuses');
   const arch = engineCli(L.engine, fx, 'archive', mark);
   assert.equal(arch.status, 0, arch.stdout + arch.stderr);
   assert.match(arch.stderr, /archiving with the installed engine/);
+});
+
+test('code loaded before an update keeps its own identity: it refuses a run pinned to the newer version', async (t) => {
+  const L = library(t, 'copy');
+  const A = await import(pathToFileURL(L.engine).href); // this process now runs A
+  L.publishB();
+  assert.equal(L.cli(['update']).status, 0);              // the files on disk are B
+  const fx = fixture(t, { commit: true });
+  const mark = join(fx.root, 'b-ran');
+  assert.equal(engineCli(L.engine, fx, 'init', mark, { dag: fx.dagFile }).status, 0); // a B run
+  assert.equal(fx.readState().runtime.digest, `sha256:${sourceDigest(L.installed)}`);
+  await assert.rejects(A.status({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1' }), /runtime_mismatch/, 'A never passes for B');
+});
+
+test('pinRuntime refuses to record a version other than the code that asks (an update between load and pin)', (t) => {
+  const fx = fixture(t, { commit: true });
+  assert.throws(() => pinRuntime(fx.repo, SKILL, 'unknown', '0'.repeat(64)), /runtime_source_changed/);
+  const ok = pinRuntime(fx.repo, SKILL, 'unknown', sourceDigest(SKILL));
+  const dir = join(runtimeRoot(fx.repo), ok.digest.slice(7));
+  const prov = JSON.parse(readFileSync(join(dir, '.ship-ticket-runtime.json'), 'utf8'));
+  assert.deepEqual([prov.digest, prov.skill_commit], [ok.digest, 'unknown'], 'provenance is published inside the copy, with it');
+  assert.equal(pinnedDigest(dir), ok.digest.slice(7), 'and is not part of the digest');
 });
 
 test('an altered pinned copy run directly by its own path is refused, never executed', (t) => {

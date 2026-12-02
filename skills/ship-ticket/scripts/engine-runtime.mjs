@@ -18,7 +18,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { enginePaths } from './lib/run-placement.mjs';
@@ -26,7 +26,9 @@ import { enginePaths } from './lib/run-placement.mjs';
 const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const HEX = /^[0-9a-f]{64}$/;
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
-const SKIPPED_NAMES = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** The provenance file inside a pinned copy: published with it in the same rename, never part of its digest. */
+const PROVENANCE = '.ship-ticket-runtime.json';
+const SKIPPED_NAMES = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db', 'desktop.ini', PROVENANCE]);
 const isTestFile = (name) => /\.test\.mjs$|\.test-helper\.mjs$/.test(name);
 /** Commands that never read an existing run's state: they are always served by the installed engine. */
 const UNPINNED = new Set(['preflight']);
@@ -102,8 +104,9 @@ function verified(dir, hex) {
 }
 
 /**
- * Copies `source`'s tree into a fresh directory in `root` and moves it to `<root>/<hex>`; returns that path. Any failure is
- * `runtime_unavailable` (a gate reports it as a refusal), unless another process left a verified copy in place meanwhile.
+ * Copies `source`'s tree, with its provenance file, into a fresh directory in `root` and publishes it as `<root>/<hex>` in one
+ * rename, under the digest's lock (a concurrent repair never moves aside a copy another process has just verified). Any
+ * failure is `runtime_unavailable` (a gate reports it as a refusal).
  */
 function materialize(source, root, hex, provenance) {
   const final = join(root, hex);
@@ -118,20 +121,48 @@ function materialize(source, root, hex, provenance) {
     }
     // The copy must be what was hashed: an installed file edited between hashing and copying fails here, not later.
     if (pinnedDigest(tmp) !== hex) throw coded('runtime_source_changed', `the skill at ${source} changed while it was being pinned; nothing was recorded`);
-    if (existsSync(final) || isLink(final)) {
-      if (verified(final, hex)) return final; // another process pinned the same version first
-      // Quarantine the damaged copy. A concurrent repair may have moved it (ENOENT) or replaced it already: re-checked below.
-      try { renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`)); } catch { /* re-checked below */ }
-    }
-    renameSync(tmp, final);
-    writeFileSync(join(root, `${hex}.json`), JSON.stringify(provenance, null, 2) + '\n');
-    return final;
+    writeFileSync(join(tmp, PROVENANCE), JSON.stringify(provenance, null, 2) + '\n');
+    return withDigestLock(root, hex, () => {
+      if (verified(final, hex) && provenanceOf(final, hex)) return final; // another process published it first
+      if (existsSync(final) || isLink(final)) renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`));
+      renameSync(tmp, final);
+      return final;
+    });
   } catch (e) {
-    if (verified(final, hex)) return final; // a concurrent pin or repair won the rename
+    if (e?.code === 'runtime_unavailable') throw e;
     throw coded('runtime_unavailable', `the pinned runtime sha256:${hex} could not be written at ${final}: ${e.message}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
+/** Runs `fn` holding `<root>/.lock-<hex>` (mkdir is atomic); a dead holder's lock is broken, a live one waited for (60 s). */
+function withDigestLock(root, hex, fn) {
+  const lock = join(root, `.lock-${hex}`);
+  const deadline = Date.now() + 60000;
+  for (;;) {
+    try { mkdirSync(lock); writeFileSync(join(lock, 'pid'), String(process.pid)); break; } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      let pid = NaN, age = 0;
+      try { pid = Number(readFileSync(join(lock, 'pid'), 'utf8')); } catch { /* holder between mkdir and its pid write, or gone */ }
+      try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; }
+      const stale = Number.isSafeInteger(pid) && pid > 0 ? !pidAlive(pid) : age > 30000;
+      if (stale) { rmSync(lock, { recursive: true, force: true }); continue; }
+      if (Date.now() > deadline) throw coded('runtime_unavailable', `the runtime store lock ${lock} is held by process ${pid}`);
+      sleep(50);
+    }
+  }
+  try { return fn(); } finally { rmSync(lock, { recursive: true, force: true }); }
+}
+
+/** The provenance recorded inside the pinned copy `dir` of `hex`, or null when missing or not about this copy. */
+function provenanceOf(dir, hex) {
+  try {
+    const p = JSON.parse(readFileSync(join(dir, PROVENANCE), 'utf8'));
+    return p?.digest === `sha256:${hex}` && typeof p.skill_commit === 'string' && /^(?:[0-9a-f]{40}([0-9a-f]{24})?|unknown)$/.test(p.skill_commit) ? p : null;
+  } catch { return null; }
 }
 
 /** Staging directories of materializers that are gone (killed mid-copy): removed; a live owner's is left alone. */
@@ -139,9 +170,7 @@ function sweepStaging(root) {
   for (const name of readdirSync(root)) {
     const m = /^\.tmp-(\d+)-[0-9a-f]+$/.exec(name);
     if (!m || Number(m[1]) === process.pid) continue;
-    let alive = true;
-    try { process.kill(Number(m[1]), 0); } catch (e) { alive = e?.code === 'EPERM'; }
-    if (!alive) rmSync(join(root, name), { recursive: true, force: true });
+    if (!pidAlive(Number(m[1]))) rmSync(join(root, name), { recursive: true, force: true });
   }
 }
 
@@ -162,10 +191,7 @@ function sourceClean(skillDir) {
 export function pinnedCommit(skillDir) {
   const hex = dirname(skillDir).split(/[\\/]/).pop();
   if (!HEX.test(hex ?? '') || skillDir.split(/[\\/]/).pop() !== SKILL_NAME) return null;
-  try {
-    const p = JSON.parse(readFileSync(join(dirname(dirname(skillDir)), `${hex}.json`), 'utf8'));
-    return p?.digest === `sha256:${hex}` && typeof p.skill_commit === 'string' && /^(?:[0-9a-f]{40}([0-9a-f]{24})?|unknown)$/.test(p.skill_commit) ? p.skill_commit : null;
-  } catch { return null; }
+  return provenanceOf(dirname(skillDir), hex)?.skill_commit ?? null;
 }
 
 /** The Factory version of the code at `scriptsDir`: its pinned copy's recorded commit, else the checkout's HEAD (engine-policy). */
@@ -175,11 +201,14 @@ export const commitOf = (scriptsDir, skillCommit) => pinnedCommit(resolve(script
  * `init`: pin the skill this engine runs from for a new run in `repoRoot`. Returns the state field `{ digest }`. The pinned
  * copy is shared by every run of the repository on the same version (content-addressed) and is never modified.
  */
-export function pinRuntime(repoRoot, skillDir, skillCommit) {
+export function pinRuntime(repoRoot, skillDir, skillCommit, expected = null) {
   const hex = sourceDigest(skillDir);
+  // The code that initializes the run must be the code it pins: an update between this process loading its modules and
+  // pinning would otherwise record B for a run A initialized.
+  if (expected !== null && hex !== expected) throw coded('runtime_source_changed', `the installed skill at ${skillDir} changed after this engine loaded it; nothing was recorded, run init again`);
   const root = runtimeRoot(repoRoot);
   const dir = join(root, hex);
-  if (!verified(dir, hex)) materialize(skillDir, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: skillCommit,
+  if (!(verified(dir, hex) && provenanceOf(dir, hex))) materialize(skillDir, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: skillCommit,
     source_clean: sourceClean(skillDir), pinned_at: new Date().toISOString() });
   return { digest: `sha256:${hex}`, dir };
 }
@@ -195,10 +224,21 @@ function argvContext(argv) {
 
 const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const ownDigests = new Map();
-/** The digest of the skill the module at `moduleUrl` runs from, computed once per process. */
+/**
+ * Records the digest of the skill the module at `moduleUrl` runs from, as it is on disk when that module is evaluated (call
+ * it at module top level, right after Node has read the files): a later update of the files can then never pass for the
+ * code this process already runs. An unreadable tree records its error, rethrown by ownDigest.
+ */
+export function registerOwn(moduleUrl) {
+  if (ownDigests.has(moduleUrl)) return;
+  try { ownDigests.set(moduleUrl, { hex: sourceDigest(skillDirOf(moduleUrl)) }); } catch (e) { ownDigests.set(moduleUrl, { error: e }); }
+}
+/** The digest registered for `moduleUrl` (computed now when the module never registered). */
 export function ownDigest(moduleUrl) {
-  if (!ownDigests.has(moduleUrl)) ownDigests.set(moduleUrl, sourceDigest(skillDirOf(moduleUrl)));
-  return ownDigests.get(moduleUrl);
+  registerOwn(moduleUrl);
+  const r = ownDigests.get(moduleUrl);
+  if (r.error) throw r.error;
+  return r.hex;
 }
 
 /**
@@ -276,14 +316,18 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
     let pin;
     try {
       const self = skillDirOf(selfUrl);
-      pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')));
-    } catch { return null; } // not a repository, unwritable store: this engine's own init reports it (and pins itself if it can)
+      pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')), ownDigest(selfUrl));
+    } catch (e) {
+      if (e?.code === 'runtime_source_changed') throw e;
+      return null; // not a repository, unwritable store: this engine's own init reports it (its pin checks the same digest)
+    }
     const dir = join(pin.dir, SKILL_NAME);
     return isSelf(dir, selfUrl) ? null : entry(dir);
   }
   let found;
   try { found = resolvePinned(repo, ticket, selfUrl, { warn }); } catch (e) {
-    if (cmd !== 'archive') throw e;
+    // Only a plain archive (a copy-out) runs on other code; retirement rewrites the run and needs its own version.
+    if (cmd !== 'archive' || argv.includes('--retire')) throw e;
     warn(`run-engine: ${e.message.split('; nothing was run')[0]}; archiving with the installed engine\n`);
     return null;
   }

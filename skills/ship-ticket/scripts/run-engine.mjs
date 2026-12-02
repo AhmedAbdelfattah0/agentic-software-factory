@@ -53,7 +53,10 @@ import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf } from './engine-runtime.mjs'; // ASTF-131
+import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
+// ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
+// point can never pass the runtime guard or be pinned for a run this code initializes.
+registerOwn(import.meta.url);
 import { samePath } from './lib/run-log-paths.mjs';
 import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
@@ -484,6 +487,9 @@ export async function preflight(ctx) {
       artifacts: stage.policy.artifacts, signal_prescan: stage.signal_prescan } } : {}) };
 }
 
+/** This engine's registered digest; null when its tree was unreadable at load (pinRuntime then fails on the same read). */
+const ownDigestOrNull = () => { try { return ownDigest(import.meta.url); } catch { return null; } };
+
 /**
  * S-27-min: the policy version a new run is pinned to (this engine's, or the injected ctx.policy of a
  * test simulating another engine) and the commit of the skill checkout this module runs from.
@@ -519,7 +525,7 @@ function newRunPolicy(ctx, active = false, obligations = false, pinned = false, 
   const commit = commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit);
   // ASTF-131: every later command of this run is served by this exact copy of the skill (engine-runtime.mjs)
   return { policy_version: runPolicy({ policy_version: succeeded }, engine).version, skill_commit: commit,
-    runtime: { digest: pinRuntime(ctx.repoRoot, skillDirOf(import.meta.url), commit).digest } };
+    runtime: { digest: pinRuntime(ctx.repoRoot, skillDirOf(import.meta.url), commit, ownDigestOrNull()).digest } };
 }
 
 /**

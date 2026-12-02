@@ -446,37 +446,50 @@ function refreshSource({ check }) {
   const before = sourceCommit();
   // `git pull --quiet` prints nothing on success, so '' is success and only
   // null (a thrown non-zero exit) is failure.
-  if (git(['pull', '--ff-only', '--quiet']) === null) return { status: 'pull-failed', branch, upstream };
+  // The marker attributes a later stale index.lock to THIS pull (rollBackInterruptedPull): written before, removed after.
+  const marker = pullMarker();
+  try { mkdirSync(dirname(marker), { recursive: true }); writeFileSync(marker, JSON.stringify({ pid: process.pid, head: before, upstream })); } catch { /* unattributable: never auto-recovered */ }
+  let pulled;
+  try { pulled = git(['pull', '--ff-only', '--quiet']); } finally { rmSync(marker, { force: true }); }
+  if (pulled === null) return { status: 'pull-failed', branch, upstream };
   const after = sourceCommit();
   return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream, ...(interrupted ? { rolledBack: interrupted.rolledBack } : {}) };
 }
 
-// A git operation that holds .git/index.lock longer than this is taken to be dead, not slow.
-const STALE_INDEX_LOCK_MS = 2 * 60 * 1000;
+const pullMarker = () => join(stateDir(), 'pull-in-progress.json');
+const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
 
-// ASTF-131: roll back a pull that was killed mid-checkout. git writes the new files one by one under .git/index.lock and
-// moves HEAD and the index only at the end, so a kill leaves HEAD at the old commit, a stale lock, and a tree in which some
-// files already hold the upstream version: `update` used to call that "uncommitted changes" and never recover. Rolled back
-// ONLY when every difference is provably the interrupted fast-forward's (each changed or new file equals its upstream
-// blob, each missing file is absent upstream); anything else is somebody's edit, and the pull is refused instead.
+// ASTF-131: roll back a pull of OURS that was killed mid-checkout. git writes the new files one by one under .git/index.lock
+// and moves HEAD and the index only at the end, so a kill leaves HEAD at the old commit, a stale lock, and a tree in which
+// some files already hold the upstream version: `update` used to call that "uncommitted changes" and never recover.
+// Rolled back ONLY when all of these hold, else nothing is touched and the pull is refused:
+//   - the lock is attributable: this library's pull marker names a dead process and the HEAD it started from;
+//   - nothing is staged (the index the pull never replaced still equals HEAD);
+//   - every difference is provably the pull's: each changed or new file equals its upstream blob, each missing file is
+//     absent upstream; any git read that fails refuses.
 // null: nothing interrupted. { rolledBack: n }: restored to HEAD, the pull goes ahead. { status }: not pulling.
 function rollBackInterruptedPull(upstream) {
   const gitDir = git(['rev-parse', '--absolute-git-dir']);
   if (!gitDir) return null;
   const lock = join(gitDir, 'index.lock');
-  let st;
-  try { st = statSync(lock); } catch { return null; }
-  if (Date.now() - st.mtimeMs < STALE_INDEX_LOCK_MS) return { status: 'git-busy' };
-  const list = (args) => (git(['--no-optional-locks', ...args]) ?? '').split('\0').filter(Boolean);
+  if (!existsSync(lock)) return null;
+  let mark = null;
+  try { mark = JSON.parse(readFileSync(pullMarker(), 'utf8')); } catch { /* none: not our pull */ }
+  if (!mark || !Number.isSafeInteger(mark.pid) || processAlive(mark.pid) || mark.head !== sourceCommit()) return { status: 'git-busy' };
+  const list = (args) => { const out = git(['--no-optional-locks', ...args]); return out === null ? null : out.split('\0').filter(Boolean); };
+  const staged = list(['diff', '--cached', '--name-only', '-z', 'HEAD']);
   const changed = list(['diff', '--name-only', '-z', 'HEAD']);
   const added = list(['ls-files', '--others', '--exclude-standard', '-z']);
+  if (staged === null || changed === null || added === null || staged.length) return { status: 'interrupted-unknown' };
   const fromUpstream = (p) => {
     const blob = git(['rev-parse', '-q', '--verify', `${upstream}:${p}`]);
     if (!existsSync(join(REPO_ROOT, p))) return !blob;
-    return !!blob && git(['hash-object', '--', p]) === blob;
+    const h = git(['hash-object', '--', p]);
+    return !!blob && h !== null && h === blob;
   };
   if (![...changed, ...added].every(fromUpstream)) return { status: 'interrupted-unknown' };
   rmSync(lock, { force: true });
+  rmSync(pullMarker(), { force: true });
   if (changed.length && git(['checkout', 'HEAD', '--', ...changed]) === null) return { status: 'interrupted-unknown' };
   for (const p of added) rmSync(join(REPO_ROOT, p), { force: true });
   return { rolledBack: changed.length + added.length };
@@ -1036,8 +1049,9 @@ function runUpdate(args) {
         // A copy we recorded that now equals the source byte for byte under a different hash: an update was killed after
         // promoting it and before the manifest recorded it. It is our install; without this the stale record makes the
         // next upstream change read as a user edit, and the skill is skipped for good.
-        if (!check && record?.hash && record.hash !== dstHash && (record.mode ?? 'copy') === 'copy') {
+        if (!check && record?.hash && (record.hash !== dstHash || record.pending !== undefined) && (record.mode ?? 'copy') === 'copy') {
           record.hash = dstHash;
+          delete record.pending;
           tally.recorded++;
         }
         continue;
@@ -1048,7 +1062,8 @@ function runUpdate(args) {
       //   we installed it, changed since     -> the user edited it,     --force
       //   nobody recorded installing it      -> not ours to replace,    --adopt
       const ours = !!record?.hash;
-      const untouchedSinceInstall = ours && record.hash === dstHash;
+      // record.pending: a copy an interrupted update promoted but never recorded (applySkill step 1b)
+      const untouchedSinceInstall = ours && (record.hash === dstHash || record.pending === dstHash);
       const allowed = untouchedSinceInstall || (ours ? force : adopt);
       if (!allowed) {
         if (ours) { say(`   ! ${name}  edited after install — left alone (--force to overwrite)`); hints.add('--force'); }
@@ -1142,6 +1157,13 @@ function applySkill(src, dst, mode, manifest, name) {
     // 1. Build the replacement in full, off to one side.
     if (mode === 'link') symlinkSync(src, staged, isWin ? 'junction' : 'dir');
     else cpSync(src, staged, { recursive: true, filter: copyFilter });
+
+    // 1b. ASTF-131: record what is about to land BEFORE it lands. A kill after the swap and before the manifest is written
+    //     then leaves a record that still recognises the new copy as ours (record.pending), whatever the source does next.
+    if (mode === 'copy') {
+      manifest.skills[name] = { ...(manifest.skills[name] ?? {}), mode, pending: hashSkill(staged) };
+      writeManifest(dirname(dst), manifest);
+    }
 
     // 2. Swap. Both renames are within one directory tree, so each is atomic.
     if (existsSync(dst) || isLink(dst)) { renameSync(dst, backup); movedAside = true; }
@@ -1241,7 +1263,7 @@ function reportSource(r, say = console.log) {
     case 'pulled':
       say(`📦 source: pulled ${r.before?.slice(0, 7)} → ${r.after?.slice(0, 7)}${at}.`); break;
     case 'git-busy':
-      say(`📦 source: another git operation holds ${REPO_ROOT}/.git/index.lock — not pulling; run update again when it is done.`); break;
+      say(`📦 source: a git operation holds ${REPO_ROOT}/.git/index.lock and it is not a pull of this library that died — not pulling. When no git command is running there, remove the lock and run update again.`); break;
     case 'interrupted-unknown':
       say(`📦 source: an interrupted git operation left .git/index.lock in ${REPO_ROOT}${at}, and the tree has changes it did not make — not pulling; resolve them and remove the lock by hand.`); break;
     case 'check':

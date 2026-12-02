@@ -407,9 +407,10 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = st
   if (!SAFE_ID.test(ticket ?? '') || !SAFE_ID.test(runId ?? '') || typeof repoRoot !== 'string') throw new Error('repo, a safe ticket and run id are required');
   // ASTF-131: a pinned run's accepted view (its status, catalog and freshness checks) is computed by its pinned copy, whole.
   // A pin that cannot be resolved falls to the code below, whose status is then refused by the engine's runtime guard.
+  let unpinnable = null;
   if (statusFn === status) {
     let pinned = null;
-    try { pinned = resolvePinned(repoRoot, ticket, import.meta.url); } catch { /* reported by status below */ }
+    try { pinned = resolvePinned(repoRoot, ticket, import.meta.url); } catch (e) { unpinnable = { code: e.code ?? 'runtime_unavailable', message: e.message }; }
     if (pinned && !isSelf(pinned.dir, import.meta.url))
       return (await import(pathToFileURL(join(pinned.dir, 'scripts', 'engine-accepted.mjs')).href)).readRun({ repoRoot, ticket, runId, lastFile });
   }
@@ -420,6 +421,8 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = st
     : { state: gitPath(repoRoot, `ai-skills/ship-ticket/${ticket}.state.json`), log: gitPath(repoRoot, `ai-skills/ship-ticket/${ticket}.engine.jsonl`) };
   const input = { ticket, runId, files, S: null, raw: null, statusOut: null, logText: '', candidate: null, last: null };
   const before = existsSync(files.state) ? readFileSync(files.state, 'utf8') : null;
+  // ASTF-131: a pinned run whose copy cannot be resolved is a stop, as the engine CLI refuses it: never this code's view
+  if (unpinnable) return acceptedView({ ...input, statusError: unpinnable });
   try { input.statusOut = await statusFn({ repoRoot, ticket, runId }); } catch (e) { input.statusError = { code: e.code ?? 'status_failed', message: e.message }; }
   if (input.statusError) return acceptedView(input);
   input.raw = readFileSync(files.state, 'utf8');
