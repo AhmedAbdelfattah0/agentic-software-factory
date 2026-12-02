@@ -27,26 +27,15 @@ const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
 const tmp = (t, p) => { const d = realpathSync(mkdtempSync(join(tmpdir(), p))); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 const codes = (fs) => fs.map((f) => f.code);
-const SCOPE = { tickets: 'all', migrations: false, payments: false, rls: false, deployment_prerequisites: false, deploy_environments: [] };
 const STD = { profile: 'STANDARD', sensitive: [] };
 
-// ------------------------------------------------------------------------------------------------- AC1 scope
+// ------------------------------------------------------------------------------------------------- AC1: the one delivery choice (ASTF-154)
 
-test('AC1: only an explicit scope covers a ticket; `all` never covers a sensitive class; risk labels raise; unknown = uncovered', () => {
-  const m = (scope, strategy = 'automatic') => ({ merge_strategy: strategy, ...(scope ? { merge_scope: scope } : {}) });
-  assert.deepEqual(coverage(m(SCOPE), { merge_class: STD }, {}), { ok: true, reasons: [], classes: [] });
-  assert.deepEqual(coverage(m(SCOPE, 'owner'), { merge_class: STD }, {}).reasons, ['strategy_not_automatic']);
-  assert.deepEqual(coverage(m(null), { merge_class: STD }, {}).reasons, ['merge_scope_unstated']);
-  assert.deepEqual(coverage(m(SCOPE), {}, {}).reasons, ['merge_class_undeclared']);
-  assert.deepEqual(coverage(m(SCOPE), { merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }, {}).reasons, ['sensitive_class_not_covered:migrations']);
-  assert.deepEqual(coverage(m({ ...SCOPE, migrations: true }), { merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }, {}).ok, true);
-  for (const [label, cls] of Object.entries(RISK_LABEL_CLASSES)) // an engine risk label the manifest did not declare still raises the class
-    assert.deepEqual(coverage(m(SCOPE), { merge_class: STD }, { risk_labels: [label] }).reasons, [`sensitive_class_not_covered:${cls}`], label);
-  assert.equal(coverage(m(SCOPE), { merge_class: STD }, { risk_labels: ['ui'] }).ok, true, 'a label with no class mapping raises none');
-  const so = { ...SCOPE, tickets: 'STANDARD-only' };
-  assert.equal(coverage(m(so), { merge_class: STD }, {}).ok, true);
-  assert.deepEqual(coverage(m(so), { merge_class: { profile: 'ELEVATED', sensitive: [] } }, {}).reasons, ['profile_outside_scope']);
-  assert.deepEqual(coverage(m(so), { merge_class: STD }, { risk_labels: ['ui'] }).reasons, ['profile_outside_scope'], 'any risk label is not STANDARD');
+test('AC1 (ASTF-154): only the recorded `automatic` choice covers a ticket; classes are derived for migration order only; node states', () => {
+  for (const [label, cls] of Object.entries(RISK_LABEL_CLASSES)) // an engine risk label still raises its class (for the migration order)...
+    assert.deepEqual(coverage({ merge_strategy: 'automatic' }, { merge_class: STD }, { risk_labels: [label] }), { ok: true, reasons: [], classes: [cls] }, label); // ...but never a park
+  assert.deepEqual(coverage({ merge_strategy: 'automatic' }, { merge_class: STD }, { risk_labels: ['ui'] }).classes, [], 'a label with no class mapping raises none');
+  assert.deepEqual(coverage({ merge_strategy: 'owner', merge_scope: { tickets: 'all' } }, { merge_class: STD }, {}).reasons, ['strategy_not_automatic'], 'no scope key can turn Manual into Automatic');
   assert.equal(nodeStateOf({ merge: 'needs-owner-authority' }), 'waiting_owner');
   assert.equal(nodeStateOf({ merge: 'merged' }), 'merged');
   assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
@@ -54,10 +43,8 @@ test('AC1: only an explicit scope covers a ticket; `all` never covers a sensitiv
 
 test('R1 #1: the sensitive classes come from the engine\'s REAL label fields (config.riskLabels + every node\'s risk), not a made-up top-level field', async () => {
   const { earlierMigrations } = await import('./merge-ops.mjs');
-  const m = { merge_strategy: 'automatic', merge_scope: SCOPE };
   const S = { config: { riskLabels: ['payments'] }, nodes: { n1: { risk: [] }, n2: { risk: ['migration', 'tenancy'] } } }; // the engine state shape (run-engine.mjs)
-  assert.deepEqual(coverage(m, { merge_class: STD }, S).reasons, ['sensitive_class_not_covered:migrations', 'sensitive_class_not_covered:payments', 'sensitive_class_not_covered:rls']);
-  assert.deepEqual(coverage({ ...m, merge_scope: { ...SCOPE, tickets: 'STANDARD-only', payments: true } }, { merge_class: STD }, { config: { riskLabels: ['payments'] } }).reasons, ['profile_outside_scope'], 'a labelled ticket is not STANDARD-only');
+  assert.deepEqual(coverage({ merge_strategy: 'automatic' }, { merge_class: STD }, S).classes, ['migrations', 'payments', 'rls']);
   // migration order: an earlier ticket that is a migration only through its engine labels is ordered ahead too (Opus MINOR 6)
   const manifest = { tickets: [{ key: 'T0' }, { key: 'T1', merge_class: STD }, { key: 'T2', merge_class: { profile: 'STANDARD', sensitive: ['migrations'] } }] };
   const states = { T0: { nodes: { a: { risk: ['schema'] } } }, T1: {}, T2: {} };
@@ -80,7 +67,7 @@ test('R1 #2: AC4 fails closed on YAML the line scan cannot read: flow mappings, 
   assert.ok(unk('%YAML 1.2\n---\njobs: x\n').length, 'a YAML directive');
   const plain = workflowCoupling('name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo "${{ github.sha }}"\n');
   assert.deepEqual(plain, { environments: [], unknown: [] }, 'a plain CI workflow stays readable (flow sequences of scalars, expressions)');
-  assert.equal(deployCoupling({ environments: [], workflowTexts: { 'x:.github/workflows/d.yml': 'jobs:\n  deploy: {environment: production}\n' }, rules: [], authorized: [] }).covered, false);
+  assert.equal(deployCoupling({ environments: [], workflowTexts: { 'x:.github/workflows/d.yml': 'jobs:\n  deploy: {environment: production}\n' }, rules: [] }).determined, false);
   assert.match(readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8'), /secrets[^\n]*without a GitHub environment[^\n]*invisible|invisible[^\n]*secrets[^\n]*without a GitHub environment/, 'the UNQUALIFIED header names the secrets-only deploy blind spot');
 });
 
@@ -200,21 +187,20 @@ jobs:
       name: production
       url: https://example.invalid
 `;
-test('AC4: environments and every environment a workflow names are coupled (consumer-shaped workflow_run deploy); unknowns are uncovered', () => {
+test('AC4: environments and every environment a workflow names are coupled (consumer-shaped workflow_run deploy); unknowns leave it undetermined', () => {
   const w = workflowCoupling(DEPLOY_YML);
   assert.deepEqual(w.environments, ['not-a-key', 'production', 'staging'], 'over-approximates (a block-scalar line raises too), never under');
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: ${{ inputs.env }}\n').unknown, ['environment_unresolved@3']);
   // a workflow_dispatch input NAMED environment (a block mapping with no name: before the indentation returns) never throws
   const dispatch = workflowCoupling('on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        options: [a, b]\njobs:\n  x:\n    runs-on: u\n');
-  assert.deepEqual([dispatch.environments, dispatch.unknown], [[], ['environment_unresolved@4']], 'unresolved, hence uncovered: fail safe');
+  assert.deepEqual([dispatch.environments, dispatch.unknown], [[], ['environment_unresolved@4']], 'unresolved, hence undetermined: fail safe');
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    environment: { name: prod, url: x }\n').environments, ['prod']);
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: org/infra/.github/workflows/deploy.yml@v1\n').unknown, ['remote_reusable_workflow:org/infra/.github/workflows/deploy.yml@v1']);
   assert.deepEqual(workflowCoupling('jobs:\n  a:\n    uses: ./.github/workflows/local.yml\n  b:\n    steps:\n      - uses: actions/checkout@v4\n').unknown, []);
-  const d = (over) => deployCoupling({ environments: [], workflowTexts: {}, rules: [], authorized: [], ...over });
-  assert.equal(d({}).covered, true);
-  assert.deepEqual(d({ workflowTexts: { 'deploy.yml': DEPLOY_YML } }).uncovered, ['not-a-key', 'production', 'staging']);
-  assert.equal(d({ workflowTexts: { 'deploy.yml': DEPLOY_YML }, authorized: ['staging', 'production', 'not-a-key'] }).covered, true);
-  assert.deepEqual(d({ environments: ['github-pages'] }).uncovered, ['github-pages'], 'an environment with no workflow (a Git-integration CD) is coupled');
+  const d = (over) => deployCoupling({ environments: [], workflowTexts: {}, rules: [], ...over });
+  assert.deepEqual(d({}), { determined: true, obligations: [], unknown: [] });
+  assert.deepEqual(d({ workflowTexts: { 'deploy.yml': DEPLOY_YML } }).obligations, ['not-a-key', 'production', 'staging']);
+  assert.deepEqual(d({ environments: ['github-pages'] }).obligations, ['github-pages'], 'an environment with no workflow (a Git-integration CD) is coupled');
   assert.deepEqual(d({ rules: [{ type: 'workflows' }] }).unknown, ['org_required_workflows']);
 });
 
@@ -252,7 +238,7 @@ function child(t, over = {}) {
   const state = join(dir, 'state.json');
   const S = Buffer.from(JSON.stringify(greenState(over.state)));
   writeFileSync(state, S);
-  const input = { schema: INPUT_SCHEMA, mode: 'automatic', ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: [] }, classes: [], scope: SCOPE, repo: REPO, number: 7, head_sha: HEAD,
+  const input = { schema: INPUT_SCHEMA, mode: 'automatic', ticket: { key: 'T1', worktree: '/wt', run_id: 'r', deps: [] }, classes: [], repo: REPO, number: 7, head_sha: HEAD,
     state_file: state, state_sha256: createHash('sha256').update(S).digest('hex'), candidate_id: X, merged: [], earlier_migrations: [], claim: join(dir, 'claims', 'c.claim'), ...over.input };
   const git = over.git ?? ((cwd, args) => (args[0] === 'rev-parse' ? { status: 0, stdout: `${HEAD}\n` } : { status: 0, stdout: '' }));
   const inputFile = join(dir, 'in.json');
@@ -450,7 +436,7 @@ test('deploy coupling stays fail-closed beside the best-effort rules read: envir
   assert.equal(real.r.outcome, 'merged', JSON.stringify(real.r.failures));
   const wf = await run({ world: { rules: [{ type: 'workflows' }] } });
   assert.equal(wf.r.outcome, 'needs_owner_authority');
-  assert.deepEqual(wf.r.failures.find((f) => f.code === 'deploy_coupling_not_covered')?.detail?.unknown, ['org_required_workflows']);
+  assert.deepEqual(wf.r.failures.find((f) => f.code === 'deploy_coupling_undetermined')?.detail?.unknown, ['org_required_workflows']);
   assert.equal(mergeCalls(wf.c.worldFile).length, 0);
 });
 
@@ -582,7 +568,7 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['CI neither green nor a qualified equivalent (billing)', { world: billing(greenWorld()) }, 'ci_billing_blocked', 'held'],
     ['stale evidence (engine state moved)', { input: { state_sha256: '0'.repeat(64) } }, 'engine_state_moved', 'held'],
     ['open current-stage obligation', { state: { stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage: 'merge', status: 'open' }] } } }, 'current_stage_obligation_open', 'prevented'],
-    ['deploy coupling not covered', { world: { environments: ['staging'] } }, 'deploy_coupling_not_covered', 'needs_owner_authority'],
+    ['deploy coupling undetermined (org required workflows)', { world: { rules: [{ type: 'workflows' }] } }, 'deploy_coupling_undetermined', 'needs_owner_authority'],
     ['deploy coupling unreadable (fail closed)', { world: { fail: { [`repos/${REPO}/environments`]: true } } }, 'deploy_coupling_unreadable', 'held'],
     ['worktree head is not the PR head', { git: (cwd, args) => ({ status: 0, stdout: args[0] === 'rev-parse' ? 'f'.repeat(40) : '' }) }, 'worktree_head_mismatch', 'prevented'],
     ['worktree dirty outside the exclusions', { git: (cwd, args) => ({ status: 0, stdout: args[0] === 'rev-parse' ? HEAD : ' M src/a.js\0?? .specs/x.md\0' }) }, 'worktree_not_clean', 'prevented'],
@@ -634,11 +620,10 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 // ------------------------------------------------------------------------------------------------- the supervisor (real children)
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
-async function wave(t, tickets, { strategy = 'automatic', scope = SCOPE, world = {}, publication = 'pull_request' } = {}) {
+async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request' } = {}) {
   const dir = tmp(t, 'mo-sup-');
   makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
-  if (strategy === 'automatic' && scope) manifest.merge_scope = scope;
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   const bin = installFakeGh(dir);
@@ -675,11 +660,11 @@ const deps = (dir, over = {}) => worldDeps(dir, { readManifest: () => ({ ok: tru
   stateFile: (t) => join(dir, 'state', `${t.key}.json`),
   env: { ...process.env, SUP_WORLD: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}` }, ...over });
 
-test('supervisor, Automatic Merge: only the covered, all-green ticket merges; each other ticket is prevented or parked alone; no publication -> not armed', { skip: SKIP }, async (t) => {
+test('supervisor, Automatic Merge: only the all-green ticket merges; each other ticket is prevented or parked alone; no publication -> not armed', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [
-    { key: 'T1' },                                                        // covered and green -> merged
-    { key: 'T2', merge_class: { profile: 'STANDARD', sensitive: ['payments'] } }, // outside the scope -> needs-owner-authority
-    { key: 'T3', world: { environments: ['staging'] } },                 // deploy coupling not covered -> needs-owner-authority
+    { key: 'T1' },                                                        // green -> merged
+    { key: 'T2', world: { rules: [{ type: 'workflows' }] } },            // deploy coupling undetermined -> needs-owner-authority
+    { key: 'T3', world: { rules: [{ type: 'workflows' }] } },            // the same, independently
     { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // gate red -> prevented
     { key: 'T5', published: false },                                     // PR-6a has not recorded push + PR -> never armed
   ]);
@@ -687,7 +672,7 @@ test('supervisor, Automatic Merge: only the covered, all-green ticket merges; ea
   assert.equal(J.ship_ready.T1?.merge, 'merged', JSON.stringify(J.ship_ready));
   assert.equal(J.ship_ready.T1.merge_commit_sha, MERGED);
   assert.equal(J.ship_ready.T2.merge, 'needs-owner-authority');
-  assert.deepEqual(J.ship_ready.T2.reasons, ['sensitive_class_not_covered:payments']);
+  assert.deepEqual(J.ship_ready.T2.reasons, ['deploy_coupling_undetermined']);
   assert.equal(J.ship_ready.T3.merge, 'needs-owner-authority');
   assert.equal(J.ship_ready.T4.merge, 'prevented');
   assert.ok(J.ship_ready.T4.failures.some((f) => f.code === 'local_gates_not_green'));
@@ -1036,11 +1021,11 @@ test('D11: a migration-order hold (journal-local cause) parks no_progress when n
   assert.equal(runs, before + 1, 'a merge recorded in the journal ends the park');
 });
 
-test('supervisor: a mid-run change of the merge scope is refused as a plan change', { skip: SKIP }, async (t) => {
+test('supervisor: a mid-run change of the delivery choice is refused as a plan change', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1', published: false }]);
   await runWith(dir, 1);
   const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
-  const r = await tick(opts(dir), deps(dir, { readManifest: () => ({ ok: true, manifest: { ...m, merge_scope: { ...SCOPE, payments: true } }, digest: 'sha256:' + '9'.repeat(64), problems: [] }),
+  const r = await tick(opts(dir), deps(dir, { readManifest: () => ({ ok: true, manifest: { ...m, merge_strategy: 'owner' }, digest: 'sha256:' + '9'.repeat(64), problems: [] }),
     verifyWave: () => ({ ok: true, digest: 'sha256:' + '9'.repeat(64) }) }));
   assert.equal(r.code, 2);
   assert.equal(r.out.code, 'wave_plan_changed');
@@ -1133,4 +1118,68 @@ test('settleMerge: the marker decides; nothing-ran is retryable, a possibly-invo
     assert.match(rk.wait.reason, /Head branch is not up to date/, 'the provider message is in the wait record for the owner');
     assert.deepEqual([rk.state, rk.pid, rk.wait?.cause, existsSync(`${files('t8').input}.acting`), launched.length, J.doc.blocked.T8], ['intent', undefined, 'provider_refused', false, before, undefined]);
   });
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-154 (B31): one delivery choice
+
+test('ASTF-154: one Automatic/Manual choice; no per-class scope; Automatic is never inferred', () => {
+  const auto = { merge_strategy: 'automatic' };
+  assert.deepEqual(coverage(auto, {}, {}), { ok: true, reasons: [], classes: [] }, 'explicit Automatic alone covers the ticket: no scope, no declared class');
+  const payments = coverage(auto, { merge_class: { profile: 'ELEVATED', sensitive: ['payments', 'migrations'] } }, { config: { riskLabels: ['tenancy'] } });
+  assert.equal(payments.ok, true, 'a sensitive class is governed by native policy, never a per-class re-approval');
+  assert.deepEqual(payments.classes, ['migrations', 'payments', 'rls'], 'classes are still derived (migration order reads them)');
+  assert.deepEqual(coverage({ merge_strategy: 'owner' }, {}, {}).reasons, ['strategy_not_automatic']);
+  assert.deepEqual(coverage({}, {}, {}).reasons, ['strategy_not_automatic'], 'absent = Manual: Automatic is never inferred');
+  assert.deepEqual(coverage(null, {}, {}).reasons, ['strategy_not_automatic']);
+  // native deployment policy derives the obligations; it no longer needs an allow-list of environments
+  const d = deployCoupling({ environments: ['production'], workflowTexts: { 'w.yml': 'jobs:\n  ship:\n    environment: staging\n' }, rules: [] });
+  assert.deepEqual([d.determined, d.obligations, d.unknown], [true, ['production', 'staging'], []]);
+  const u = deployCoupling({ environments: [], workflowTexts: {}, rules: [{ type: 'workflows' }] });
+  assert.deepEqual([u.determined, u.unknown], [false, ['org_required_workflows']], 'an undeterminable coupling is never assumed to have no obligation');
+});
+
+test('ASTF-154 child: Automatic merges a deploy-coupled PR and records its deployment obligations; undeterminable coupling parks; Manual never merges', async (t) => {
+  const coupled = child(t, { world: { environments: ['staging'] } });
+  const r = await coupled.run();
+  assert.equal(r.outcome, 'merged', JSON.stringify(r.failures));
+  assert.deepEqual(r.deploy_obligations, ['staging'], 'the merge result names the deployment native policy will run');
+  assert.equal(mergeCalls(coupled.worldFile).length, 1);
+  for (const a of mergeCalls(coupled.worldFile)) for (const f of ['--admin', '--auto', '--force']) assert.ok(!a.includes(f), `${f} is never sent`);
+  const unknown = child(t, { world: { rules: [{ type: 'workflows' }] } });
+  const ru = await unknown.run();
+  assert.deepEqual([ru.outcome, codes(ru.failures)], ['needs_owner_authority', ['deploy_coupling_undetermined']]);
+  assert.equal(mergeCalls(unknown.worldFile).length, 0);
+  const manual = child(t, { world: { environments: ['staging'] }, input: { mode: 'validate' } });
+  const rm = await manual.run();
+  assert.deepEqual([rm.acted, rm.outcome, rm.failures, rm.deploy_obligations], [false, 'validated', [], ['staging']]);
+  assert.deepEqual(mergeCalls(manual.worldFile), [], 'Manual never merges');
+});
+
+test('supervisor ASTF-154: explicit Automatic (no scope, no class) merges once and records obligations; resume keeps the choice; Manual never merges; dirty work is retained', { skip: SKIP }, async (t) => {
+  const { dir } = await wave(t, [
+    { key: 'T1', merge_class: null },                                               // undeclared: covered by the one choice
+    { key: 'T2', state: { config: { riskLabels: ['payments'] } } },                 // a sensitive class: native policy governs
+    { key: 'T3', merge_class: null, world: { environments: ['production'] } },      // deploy-coupled: merged, obligation recorded
+    { key: 'T4', merge_class: null },                                               // dirty user work in the worktree
+  ]);
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.merge_scope, undefined);
+  const dirty = join(manifest.tickets[3].worktree, 'user-work.txt');
+  writeFileSync(dirty, 'unsaved owner edit');
+  const J = await runWith(dir);
+  assert.deepEqual([J.ship_ready.T1?.merge, J.ship_ready.T2?.merge, J.ship_ready.T3?.merge], ['merged', 'merged', 'merged'], JSON.stringify(J.ship_ready));
+  assert.deepEqual(J.ship_ready.T1.deploy_obligations, []);
+  assert.deepEqual(J.ship_ready.T3.deploy_obligations, ['production'], 'the tracker rule (ship.md) reads this: a required deployment keeps the item open');
+  assert.equal(J.ship_ready.T4.merge, 'prevented');
+  assert.ok(J.ship_ready.T4.failures.some((f) => f.code === 'worktree_not_clean'));
+  assert.equal(readFileSync(dirty, 'utf8'), 'unsaved owner edit', 'dirty user work is never discarded');
+  assert.equal(J.binding.merge_strategy, 'automatic');
+  assert.deepEqual(perTicketMerges(dir), { T1: 1, T2: 1, T3: 1 });
+  const again = await runWith(dir, 3); // a resumed supervisor reads the recorded choice: no new question, no second merge
+  assert.equal(again.binding.merge_strategy, 'automatic');
+  assert.deepEqual(perTicketMerges(dir), { T1: 1, T2: 1, T3: 1 });
+  const m = await wave(t, [{ key: 'T1', merge_class: null, world: { environments: ['production'] } }], { strategy: 'owner' });
+  const Jm = await runWith(m.dir);
+  assert.equal(Jm.ship_ready.T1.merge, 'awaiting_owner_merge');
+  assert.deepEqual(perTicketMerges(m.dir), {}, 'Manual never merges (and so never triggers a merge-coupled deployment)');
 });

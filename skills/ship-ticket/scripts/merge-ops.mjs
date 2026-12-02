@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * PR-6b (S7b; CONSOLIDATED §7.2 merge-strategy contract, rulings AC1-AC4, G6; TRACK-A Q/A; DEBATE D-g): the MERGE operation
- * of the supervisor and its mandatory conditions. DISABLED BY DEFAULT: nothing merges unless the wave manifest persisted
- * `merge_strategy: automatic` AND the ticket is inside the explicit AC1 `merge_scope` (wave.mjs). Under Owner Merge (the
+ * of the supervisor and its mandatory conditions. DISABLED BY DEFAULT: nothing merges unless the wave manifest persisted the
+ * one explicit delivery choice `merge_strategy: automatic` (ASTF-154: no per-class scope; wave.mjs). Under Owner Merge (the
  * default, absent = owner, approved M1/M2) the Factory validates a published PR (one read-only child) and records
- * `awaiting_owner_merge`; it never merges. A wave without publication keeps the pre-PR-6b record (nothing to validate). A ticket outside the scope is parked
- * `needs-owner-authority` (a parked reason, never a silent switch of the run to Owner Merge). A mid-run change of the
- * strategy or scope changes the manifest digest and the supervisor refuses it as a plan change (`wave_plan_changed`).
+ * `awaiting_owner_merge`; it never merges. A wave without publication keeps the pre-PR-6b record (nothing to validate). A ticket whose
+ * deploy coupling cannot be determined is parked `needs-owner-authority` (a parked reason, never a silent switch of the run to
+ * Owner Merge). The choice is recorded once: a mid-run change of the strategy changes the manifest digest and the supervisor
+ * refuses it as a plan change (`wave_plan_changed`); a resumed supervisor reads the recorded choice and never asks again.
  *
  * ONE LIFECYCLE OWNER: the supervisor's launch-op protocol (supervisor.mjs launch/act: intent -> receipt -> detached launcher
  * in its own group -> pid/pgid/leader_start/deadline committed at intent -> release byte -> acted). Every `gh` call runs in a
@@ -23,8 +24,8 @@
  *                Block); a Blocked ticket is never probed. A CLI exit or error alone never decides applied/not-applied.
  *
  * Mandatory conditions (§7.2), each evaluated in the child, at act time, for the exact final head:
- *   AC1 scope       manifest scope covers the ticket's declared class (merge_class) plus the classes its engine risk labels
- *                   map to (RISK_LABEL_CLASSES; unknown = uncovered). Outside -> needs-owner-authority.
+ *   AC1 choice      the manifest recorded `merge_strategy: automatic` (ASTF-154). No per-class matrix: a sensitive class is
+ *                   governed by native policy (required checks, reviews, environments) and the conditions below.
  *   publication     PR-6a's publication record of the reviewed candidate (its recorded commit, push and pr ops: the
  *                   pushed OID is the adopted commit and the PR's head OID; see publicationOf).
  *   engine state    byte-identical to the state the tick read `owner_publish` from (so its accepted view still holds: every
@@ -41,7 +42,9 @@
  *   migration order a migrations ticket merges only after its wave deps and every earlier migrations ticket merged.
  *   deploy coupling (AC4) verified BEFORE merge from the effective configuration: every repository environment, every
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
- *                   workflows. Covered only when each is in `merge_scope.deploy_environments`; else needs-owner-authority;
+ *                   workflows. Each coupled environment is a deployment OBLIGATION recorded on the result (`deploy_obligations`,
+ *                   ASTF-154; GitHub enforces the environment's own protection rules, the Factory deploys nothing); a coupling
+ *                   it cannot determine is needs-owner-authority (`deploy_coupling_undetermined`, never assumed none);
  *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe. The one exception
  *                   (owner 2026-11-29): a DEFINITE refusal (ghJson `refused`: HTTP 404 or a feature-unavailable 403) of the rules endpoint means no
  *                   ruleset, so no org required workflow rule to detect (recorded in the protection note), not a wait; any
@@ -124,7 +127,6 @@ import { readSnapshot } from './ci-snapshot.mjs';
 import { classifySnapshot } from './ci-classify.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
-import { SENSITIVE_CLASSES } from './wave.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -167,19 +169,16 @@ export function ticketClasses(t, S) {
   return { declared, classes: [...new Set([...(declared?.sensitive ?? []), ...mapped])].sort() };
 }
 
-/** AC1: is ticket `t` inside the run-start Automatic Merge scope? { ok, reasons, classes }. `all` alone never covers a class. */
+/**
+ * AC1 (ASTF-154, B31): ONE delivery choice. A ticket is covered exactly when the run-start manifest recorded the explicit
+ * `merge_strategy: automatic`; absent or `owner` is Manual (Automatic is never inferred). There is no per-class scope or
+ * re-approval matrix: a sensitive change (migrations, payments, RLS) is governed by the repository's native policy (its required
+ * checks and reviews, enforced by GitHub at the merge) and by every §7.2 condition below. The classes are still derived, for
+ * the migration merge order only. -> { ok, reasons, classes }.
+ */
 export function coverage(manifest, t, S) {
-  const reasons = [];
-  const scope = isObj(manifest?.merge_scope) ? manifest.merge_scope : null;
-  if (manifest?.merge_strategy !== 'automatic') reasons.push('strategy_not_automatic');
-  if (!scope) reasons.push('merge_scope_unstated');
-  const c = ticketClasses(t, S);
-  if (!c.declared) reasons.push('merge_class_undeclared');
-  if (scope && c.declared) {
-    if (scope.tickets !== 'all' && !(scope.tickets === 'STANDARD-only' && c.declared.profile === 'STANDARD' && !riskLabelsOf(S).length)) reasons.push('profile_outside_scope');
-    for (const k of c.classes) if (!SENSITIVE_CLASSES.includes(k) || scope[k] !== true) reasons.push(`sensitive_class_not_covered:${k}`);
-  }
-  return { ok: reasons.length === 0, reasons, classes: c.classes };
+  const reasons = manifest?.merge_strategy === 'automatic' ? [] : ['strategy_not_automatic'];
+  return { ok: reasons.length === 0, reasons, classes: ticketClasses(t, S).classes };
 }
 
 // ------------------------------------------------------------------------------------------------- PR-6a publication seam
@@ -361,8 +360,13 @@ export function workflowCoupling(text) {
   return { environments: [...envs].sort(), unknown };
 }
 
-/** AC4 decision over the effective configuration reads. -> { covered, coupled, uncovered, unknown }. */
-export function deployCoupling({ environments, workflowTexts, rules, authorized }) {
+/**
+ * AC4 (ASTF-154) over the effective configuration reads: the deployment obligations native policy attaches to the merge.
+ * -> { determined, obligations, unknown }. `obligations`: every environment the merge can deploy to (repository environments and
+ * those the base tip's or head's workflows name); GitHub enforces each environment's own protection rules, the Factory runs no
+ * deployment. `determined` is false when any coupling is unknown: an undeterminable obligation is never assumed absent.
+ */
+export function deployCoupling({ environments, workflowTexts, rules }) {
   const coupled = new Set(environments);
   const unknown = [];
   for (const [path, text] of Object.entries(workflowTexts)) {
@@ -371,8 +375,7 @@ export function deployCoupling({ environments, workflowTexts, rules, authorized 
     unknown.push(...w.unknown.map((u) => `${path}:${u}`));
   }
   if (rules.some((r) => r?.type === 'workflows')) unknown.push('org_required_workflows');
-  const uncovered = [...coupled].filter((e) => !authorized.includes(e)).sort();
-  return { covered: uncovered.length === 0 && unknown.length === 0, coupled: [...coupled].sort(), uncovered, unknown };
+  return { determined: unknown.length === 0, obligations: [...coupled].sort(), unknown };
 }
 
 // ------------------------------------------------------------------------------------------------- gh client
@@ -660,7 +663,7 @@ export function requiredChecks(gh, repo, ref) {
  * workflow rule exists to detect (recorded in the protection note), never a wait (owner 2026-11-29); null (any other failure)
  * is already the caller's `rules_unreadable` wait.
  */
-export function readCoupling(gh, repo, rules, trees, authorized) {
+export function readCoupling(gh, repo, rules, trees) {
   // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
   const str = (v) => typeof v === 'string' && v !== '';
   const env = readValidated(gh, 'environments', `repos/${repo}/environments?per_page=100`);
@@ -679,7 +682,7 @@ export function readCoupling(gh, repo, rules, trees, authorized) {
       workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = bytes.toString('utf8');
     }
   }
-  return deployCoupling({ environments: env.items.map((x) => x.name), workflowTexts, rules: rules ?? [], authorized });
+  return deployCoupling({ environments: env.items.map((x) => x.name), workflowTexts, rules: rules ?? [] });
 }
 
 // ------------------------------------------------------------------------------------------------- the child: run
@@ -774,7 +777,8 @@ export async function runMerge(input, inputFile, io = {}) {
   // Branch Protection is optional: its reads are recorded (protection note) and an enforced merge queue is respected; an absent
   // protection or a definite refusal (404, feature-unavailable 403) is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
-  const res = (o) => out({ ...o, protection: req?.protection ?? null });
+  let obligations; // the deploy coupling's obligations once read and determined (ASTF-154), recorded on every later result
+  const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}) });
   if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S) : null;
@@ -799,9 +803,10 @@ export async function runMerge(input, inputFile, io = {}) {
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req?.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
   const B = S ? recordedBase(S) : null;
   if (pr && B) {
-    const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.scope?.deploy_environments ?? []);
+    const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))]);
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
-    else if (!c.covered) failures.push(authority('deploy_coupling_not_covered', { uncovered: c.uncovered, unknown: c.unknown, coupled: c.coupled }));
+    else if (!c.determined) failures.push(authority('deploy_coupling_undetermined', { unknown: c.unknown, coupled: c.obligations })); // never assumed obligation-free
+    else obligations = c.obligations;
   }
   const repoR = readValidated(gh, 'repo', `repos/${input.repo}`);
   const method = repoR.ok ? (repoR.value.allow_merge_commit === true ? 'merge' : repoR.value.allow_squash_merge === true ? 'squash' : null) : null;
@@ -866,7 +871,9 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const ops = Object.values(J.doc.ops).filter((o) => o.ticket === key && OPS.has(o.op));
   const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...rec, ...(published ? { publication: published } : {}) }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
-  if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha }); // never a second merge
+  // never a second merge. ASTF-154: the deployment obligations native policy attaches to it (ship.md "Complete the tracker
+  // item"); a merge recorded without that reading (merged externally) is `unknown`, never "none"
+  if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
   const pub = publicationOf(published);
   const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: childInput(ctx, J, t, S, pub, mode) });
@@ -928,7 +935,7 @@ function childInput(ctx, J, t, S, pub, mode) {
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
   return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
-    classes: coverage(ctx.manifest, t, S).classes, scope: ctx.manifest.merge_scope ?? null, repo: pub.repo, base: pub.base, claim: J.paths?.dir ? claimOf(J.paths.dir, pub.repo, pub.base) : null, number: pub.number, head_sha: pub.head_sha,
+    classes: coverage(ctx.manifest, t, S).classes, repo: pub.repo, base: pub.base, claim: J.paths?.dir ? claimOf(J.paths.dir, pub.repo, pub.base) : null, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
 }
 

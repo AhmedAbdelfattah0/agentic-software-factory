@@ -336,12 +336,17 @@ test('the REAL pinned-base record (pinBaseRecord: remote NAME, lower-cased githu
   assert.deepEqual([T.ok, T.remote, T.identity, T.owner, T.repo, T.base, T.merge_base], [true, 'origin', IDENTITY, 'acme', 'widget', 'main', w.base]);
 });
 
-test('Automatic Merge + publication: published, then the PR-6b merge step (no merge_scope: needs-owner-authority, no merge op); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
+test('Automatic Merge + publication: published, then the PR-6b merge step is armed by the one recorded choice (ASTF-154: no scope); publication absent: the PR-5 handoff, zero git/gh effects', { skip: SKIP }, async (t) => {
   const a = pubWorld(t, { merge_strategy: 'automatic' });
   const Ja = await settleAll(a.dir);
-  assert.equal(Ja.ship_ready.T1.merge, 'needs-owner-authority');
-  assert.ok(!Object.values(Ja.ops).some((o) => o.op.startsWith('merge')), 'outside the AC1 scope nothing is launched');
-  assert.equal(Ja.ship_ready.T1.publication.pr.number, 100);
+  const pubOps = Object.values(Ja.ops).filter((o) => o.ticket === 'T1' && o.spec_kind === 'publish');
+  assert.ok(pubOps.some((o) => o.op === 'pr' && o.result?.outcome === 'published'), JSON.stringify(pubOps.map((o) => [o.op, o.result?.outcome])));
+  assert.ok(Object.values(Ja.ops).some((o) => o.ticket === 'T1' && o.op === 'merge'), 'the explicit Automatic choice alone arms the merge step: no per-class scope');
+  assert.notEqual(Ja.ship_ready.T1?.merge, 'needs-owner-authority', 'no scope park');
+  // this fake gh answers only `pr list|create`: every merge-condition read fails, so the child holds and never reaches the act
+  const mops = Object.values(Ja.ops).filter((o) => o.ticket === 'T1' && o.op === 'merge');
+  assert.ok(mops.every((o) => o.files?.input && !existsSync(`${o.files.input}.acting`)), 'no act marker: the merge command was never invoked');
+  assert.notEqual(Ja.ship_ready.T1?.merge, 'merged');
   const b = pubWorld(t, { publication: null });
   const Jb = await settleAll(b.dir);
   assert.equal(Jb.ship_ready.T1.merge, 'awaiting_owner_merge');
