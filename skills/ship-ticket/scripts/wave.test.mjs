@@ -656,6 +656,13 @@ test('ASTF-142: a dependent stacked on its dependency carries that plan file: ve
     const v = cli('verify', '--wave', w.manifestPath);
     assert.equal(v.code, 0, v.out + v.err);
     assert.deepEqual(v.json.unlisted, []);
+    // a copy that differs from the dependency's plan, or one in the dependency's worktree of its dependent's plan, is still a claim
+    writeFileSync(join(t2.worktree, t1.plan), readFileSync(join(t1.worktree, t1.plan), 'utf8') + 'edited\n');
+    assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved');
+    writeFileSync(join(t2.worktree, t1.plan), readFileSync(join(t1.worktree, t1.plan), 'utf8'));
+    writeFileSync(join(t1.worktree, t2.plan), readFileSync(join(t2.worktree, t2.plan), 'utf8'));
+    assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved', 'T1 does not depend on T2');
+    rmSync(join(t1.worktree, t2.plan));
     // a plan at a path NO ticket lists still claims the wave and is refused
     writeFileSync(join(t2.worktree, '.specs/plans/T9.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8'));
     assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved');

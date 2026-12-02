@@ -477,9 +477,18 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
-  // ASTF-142: a dependent stacked on a dependency carries that dependency's committed plan at the same repo-relative path: it is the
-  // listed ticket's inherited copy, not a plan claiming the wave (each ticket's own binding is still read from its own worktree)
-  for (const t of manifest.tickets) for (const o of manifest.tickets) if (o !== t) listed.add(resolve(t.worktree, o.plan));
+  // ASTF-142: a dependent stacked on a dependency carries that dependency's committed plan at the same repo-relative path: a
+  // byte-identical copy of a (transitive) dependency's plan is that ticket's inherited copy, not a plan claiming the wave; any other
+  // file there is still scanned (each ticket's own binding is read from its own worktree)
+  const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
+  for (const t of manifest.tickets) {
+    const seen = new Set(), todo = [...t.deps];
+    while (todo.length) { const d = todo.pop(); if (seen.has(d) || !byKey.has(d)) continue; seen.add(d); todo.push(...byKey.get(d).deps); }
+    for (const d of seen) { // only a dependency's plan, byte-identical to that dependency's own copy
+      const o = byKey.get(d), copy = resolve(t.worktree, o.plan);
+      if (copy !== resolve(o.worktree, o.plan) && plans[d] !== null && readText(copy) === plans[d]) listed.add(copy);
+    }
+  }
   const unlisted = {};
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
