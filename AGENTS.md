@@ -111,15 +111,19 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   not the notice, so the session after the daily tick still hears about it. A check that cannot run
   (offline, no upstream, not a clone, an npx cache) logs why and exits 0 — it never blocks a session
   (23.7). Installing is always an explicit `update`. Hooks and jobs written by older versions run the
-  same argv, so they became notify-only without any migration. There are no release channels: "newer"
-  means the branch the clone tracks.
+  same argv, so they became notify-only without any migration; the first version's shell-string hook
+  redirects to a log, so its notice lands there until `autoupdate --install` rewrites the hook. There
+  are no release channels: "newer" means the branch the clone tracks, so a detached or tag install
+  (`AI_SKILLS_REF=<tag>`) is not checked.
 - **The hook is EXEC form — `command` plus `args`, no shell — and nothing redirects.** A shell string
   was three latent bugs at once: `&&`/`||` are syntax errors in Windows PowerShell 5.1, so SessionStart
   never reached node there; a home or repo path containing a quote or `$(...)` broke the quoting or
   executed a substitution; and a `>>` redirect is opened *before* node starts, so an absent state
   directory killed the hook before it could recreate it. `update --auto` now opens its own log after
-  creating the directory. Its only stdout is the one-line update notice — deliberately, since
-  `SessionStart` stdout reaches the session and that notice is the notification. For the same open-before-start reason, launchd
+  creating the directory. Its only stdout is the one-line update notice, which is also logged.
+  The hook is `async`, and Claude Code documents plain stdout as session context only for a
+  synchronous `SessionStart` hook, so in a session the notice is not guaranteed to be shown; the log
+  and a terminal run always have it. For the same open-before-start reason, launchd
   gets no `StandardOutPath` and systemd no `StandardOutput`.
 - **systemd values are quoted and `%`-escaped.** `ExecStart` splits on whitespace, so an unquoted
   `AI_SKILLS_HOME="/home/me/AI Skills"` installs a timer that can never run the CLI.

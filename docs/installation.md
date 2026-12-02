@@ -91,9 +91,10 @@ skill in place.
 `SessionStart` hook. Both run `update --auto`, which only checks: it fetches at most once an hour,
 prints one line when the branch your clone tracks has new commits, and logs to its own file. It never
 pulls, never copies or removes a skill and never writes the manifest, so the installed bytes do not
-change. A failed check (offline, no upstream) is logged and never blocks a session. Installing the new
-version is your explicit `update`. Hooks and jobs installed by older versions run the same command, so
-they notify only too. `autoupdate --remove` takes both back out.
+change. A check that cannot run (offline, no upstream, a tag install, an unwritable state directory) is
+logged and never blocks a session. Installing the new version is your explicit `update`. Hooks and
+jobs installed by older versions run the same command, so they notify only too; a very old
+shell-string hook writes the notice to its log, so re-run `autoupdate --install` to see it in sessions. `autoupdate --remove` takes both back out.
 
 ## Verify
 

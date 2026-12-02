@@ -217,10 +217,10 @@ function hashSkill(dir) {
 
 // ---- unattended-run state --------------------------------------------------
 //
-// A scheduled job and a session hook can fire at the same second. Two cpSync
-// calls racing on one destination leave a half-written skill, and git's own
-// index lock only covers the pull — so the whole run takes a lock. State is
-// keyed by source path: two clones on one machine must not share a lock.
+// A scheduled job and a session hook can fire at the same second, and two
+// fetches racing in one clone fail on git's ref locks — so the unattended check
+// fetches under a lock. It copies nothing. State is keyed by source path: two
+// clones on one machine must not share a lock.
 function stateDir() {
   // STATE, not cache. The lock, the last-run stamp and the log are none of them
   // regenerable, and ~/.cache is what `brew cleanup`, macOS storage tools and
@@ -707,19 +707,31 @@ function cmdUpdate(args) {
 // tracked upstream is ahead, but it never pulls, never copies or removes a skill,
 // never restores an interrupted swap and never writes a manifest. Installing an
 // update is an explicit `update`. A check that cannot run — offline, no upstream,
-// not a clone — logs why and exits 0: it must never hold up a session (23.7).
-// There are no release channels: "newer" means the branch this clone tracks.
+// not a clone, an unwritable state dir — logs why (best effort) and exits 0: it
+// must never hold up a session (23.7). There are no release channels: "newer"
+// means the branch this clone tracks, so a detached or tag install is not checked.
 function autoCheck() {
-  if (sourceIsEphemeral() || !isGitClone()) return;
+  const log = [];
+  try { autoCheckInto(log); }
+  catch (err) { log.push(`📦 update check: skipped — ${err.message}`); }
+  appendLog(log);
+}
+
+function autoCheckInto(log) {
+  if (sourceIsEphemeral()) { log.push('📦 update check: npx cache source — nothing to check.'); return; }
+  if (!isGitClone()) { log.push(`📦 update check: ${REPO_ROOT} is not a git clone — nothing to check.`); return; }
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
   const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-  if (!upstream) return;
-  const log = [];
+  if (!upstream) { log.push(`📦 update check: ${branch} has no upstream (detached or a tag install) — nothing to check.`); return; }
   // Throttle the FETCH, not the notice: the session after the daily tick must
   // still hear about what that tick fetched. One fetcher at a time; a busy lock
   // means another check is fetching, so compare against what is already here.
+  // A state dir that cannot be created means no lock and no throttle: fetch anyway
+  // (there is nothing to serialise against that could have recorded itself).
   if (!throttled()) {
-    const release = acquireLock();
+    let release = null;
+    try { release = acquireLock(); }
+    catch (err) { log.push(`📦 update check: no state dir (${err.message}) — fetching unlocked.`); release = () => {}; }
     if (release) {
       try {
         if (git(['fetch', '--quiet']) === null) log.push(`📦 update check: git fetch (${branch}) failed — nothing changed; will try again later.`);
@@ -734,7 +746,6 @@ function autoCheck() {
     console.log(notice);
     log.push(notice);
   }
-  appendLog(log);
 }
 
 function runUpdate(args) {

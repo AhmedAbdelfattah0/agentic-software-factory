@@ -1527,6 +1527,21 @@ test('a throttled update --auto still notifies from what was fetched, and change
   assert.deepEqual(installedState(w), before);
 });
 
+test('update --auto with an uncreatable state dir still notifies, exits 0 and changes nothing', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  put(join(w.root, 'state-is-a-file'), 'x\n');
+  const before = installedState(w);
+  const env = childEnv({
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state-is-a-file', 'x'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
+  const r = spawnSync(process.execPath, [w.cli, 'update', '--auto'], { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '', 'no stack trace');
+  assert.match(r.stdout, /1 new commit\(s\)/, r.stdout);
+  assert.deepEqual(installedState(w), before);
+});
+
 test('update --auto leaves a stale copy and an interrupted swap alone; an explicit update acts on both', (t) => {
   const w = world(t);
   assert.equal(w.run(['install', '--copy', 'alpha']).status, 0);
@@ -1562,10 +1577,13 @@ test('the SessionStart hook autoupdate writes only notifies, and so does an olde
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /1 new commit\(s\)/, run.stdout + run.stderr);
   assert.deepEqual(installedState(w), before);
-  // The shell form an older version wrote: same command, still recognised and removable.
-  const legacy = `"${process.execPath}" "${w.cli}" update --auto`;
+  // The shell form the first version wrote, redirect included: it runs the same command, so it only
+  // notifies too (into its log), and it is still recognised and removable.
+  const oldLog = join(w.root, 'old-hook.log');
+  const legacy = `"${process.execPath}" "${w.cli}" update --auto >> "${oldLog}" 2>&1 || true`;
   const old = spawnSync('sh', ['-c', legacy], { cwd: w.root, env, encoding: 'utf8' });
   assert.equal(old.status, 0, old.stderr);
+  assert.match(read(oldLog), /1 new commit\(s\)/, 'the notice lands in the old hook\'s log');
   assert.deepEqual(installedState(w), before);
   settings.hooks.SessionStart = [{ hooks: [{ type: 'command', command: legacy }] }];
   writeFileSync(join(w.home, '.claude', 'settings.json'), JSON.stringify(settings));
@@ -1574,7 +1592,9 @@ test('the SessionStart hook autoupdate writes only notifies, and so does an olde
   assert.equal(JSON.parse(read(join(w.home, '.claude', 'settings.json'))).hooks, undefined, 'the legacy hook is removed');
 });
 
-test('every scheduled job autoupdate can install runs the notify-only `update --auto`', () => {
+// A guard, not ASTF-130 evidence (the argv did not change): every job must keep calling the
+// notify-only command and never an installing flag.
+test('guard: every scheduled job autoupdate can install runs the notify-only `update --auto`', () => {
   const src = read(join(SCRIPTS, 'autoupdate.mjs'));
   assert.match(src, /<string>update<\/string>\s*<string>--auto<\/string>/, 'launchd');
   assert.match(src, /ExecStart=.*update --auto/, 'systemd');
