@@ -308,6 +308,18 @@ test('[R1] unit review chains stay byte-identical while the host reports memory 
   assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), 'unit cli chain under host memory pressure');
 });
 
+/** ASTF-125 (B02): every proof records the inputs it ran with (base, merge base, environment, commands); the golden predates the
+ * field, so it is asserted here and removed before the comparison (the only intentional addition). */
+function dropProofInputs(state) {
+  const i = state.local_proof?.inputs;
+  assert.match(i?.base_commit ?? '', /^[0-9a-f]{40}$/, 'the proof records its base commit');
+  assert.match(i.merge_base ?? '', /^[0-9a-f]{40}$/, 'and its merge base');
+  assert.match(i.environment_digest ?? '', /^sha256:[0-9a-f]{64}$/, 'and its environment digest');
+  assert.deepEqual(Object.keys(i.commands), Object.keys(state.config.testCommands), 'and every command identity');
+  delete state.local_proof.inputs;
+  return state;
+}
+
 /** The golden scenario of run-engine-units.test.mjs (goldenRun), with extra DAG config. */
 function goldenRun(t, config) {
   const fx = baseFixture(t, { commit: true,
@@ -334,6 +346,7 @@ function goldenRun(t, config) {
   assert.equal(state.policy_version, 1);
   assert.match(state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete state.policy_version; delete state.skill_commit;
+  dropProofInputs(state);
   return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 

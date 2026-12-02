@@ -576,7 +576,8 @@ test('R15 flag off, byte replay: v1 and v5 (pinned, GitHub origin) runs give the
       const commits = o.git('rev-list', '--all', '--topo-order', '--reverse').split('\n').filter(Boolean);
       const label = (v) => commits.reduce((x, c, i) => x.split(c).join(`<commit-${i}>`), v);
       const N = (v) => JSON.parse(label(JSON.stringify(normal(v, fx.root))));
-      return { outs: N(outs), state: N(fx.readState()), log: N(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))) };
+      const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } // ASTF-125: the base engine may predate local_proof.inputs
+      return { outs: N(outs), state: N(st), log: N(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))) };
     };
     const before = scenario(mainCli), after = scenario(join(SCRIPTS, 'run-engine.mjs'));
     assert.equal(after.outs.at(-2).code, 'ship_ready', `the replay reaches SHIP_READY (pinned ${pinned})`);

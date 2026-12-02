@@ -20,13 +20,13 @@
  * `gitleaks git base..HEAD`) see nothing before the single SHIP commit, so the repository's final committed/range run is kept: no
  * record here satisfies it, and SHIP_READY of such a run says `final_gates: 'required'`.
  *
- * UNQUALIFIED environment identity: platform, arch, the engine's Node version and PATH, plus each command's resolved executable
- * (path, size, mtime, and sha256 up to 8 MiB). Not covered: scripts or configs a command reads through its arguments, other
- * environment variables, services, container images, network state, Windows PATHEXT resolution.
+ * UNQUALIFIED environment identity: platform, arch, the engine's Node version and the inherited environment minus invocation
+ * identifiers (proofEnv), plus each command's resolved executable (path, physical path, size, mtime, whole-file sha256). Not
+ * covered: scripts or configs a command reads through its arguments, services, container images, network state, Windows PATHEXT.
  */
-import { statSync, readFileSync, accessSync, constants as FS } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { resolve, delimiter } from 'node:path';
+import { statSync, accessSync, openSync, readSync, closeSync, realpathSync, constants as FS } from 'node:fs';
+import { randomUUID, createHash } from 'node:crypto';
+import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment } from './engine-dag.mjs';
@@ -48,6 +48,22 @@ const earlyEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) =>
 const J = JSON.stringify;
 
 /**
+ * B02 (ASTF-125): variables that only IDENTIFY one invocation, shell, terminal or agent session (never configuration). They are
+ * removed from the environment the proof AND the early checks run with, and so from its digest (the digest covers exactly what
+ * the commands inherit), so a prove and a review from different calls, directories or sessions still bind one proof. Every
+ * other variable, provider and tool configuration included (CLAUDE_CODE_USE_BEDROCK, CODEX_HOME, API keys), is passed and bound.
+ * An identifier this list misses only costs a re-run (default path) or a fresh `gate prove` (config.earlyChecks): fail closed.
+ */
+const VOLATILE_ENV = new Set(['PWD', 'OLDPWD', '_', 'SHLVL', 'WINDOWID', 'TMUX_PANE', 'SECURITYSESSIONID', 'CLAUDECODE', 'CLAUDE_EFFORT',
+  'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_MESSAGING_TOKEN', 'AI_SKILLS_HOST_CLAIM_OP']); // the last: host-admit's per-invocation claim op id
+const VOLATILE_ID = /(?:SESSION_ID|SESSIONID|CALL_ID|PANEL_ID|SURFACE_ID|TAB_ID|LIFECYCLE_ID|THREAD_ID|_PID)$/;
+/** The environment a proof command (and an early check) runs with: `env` without the invocation identifiers. */
+export const proofEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !VOLATILE_ENV.has(k.toUpperCase()) && !VOLATILE_ID.test(k.toUpperCase())));
+/** Digest of what a proof inherits: platform, architecture, Node version and proofEnv (sorted). */
+export const environmentDigest = (E) => sha(J({ platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version,
+  env: Object.entries(proofEnv(E.ctx.env ?? process.env)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) }));
+
+/**
  * An entry's recorded duration estimate (D10: telemetry, never a limit): its own timeoutMs with config.earlyChecks, else the
  * run-wide config.timeoutMs (normalized as before, so the command digest below and recorded rows stay byte-identical).
  */
@@ -66,7 +82,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs) {
   try {
     // forensic: false -> the launcher never writes the `.out` copy (a secrets scanner echoes the secret), so no refusal,
     // crash or interruption can leave scanner output on disk; the decision reads only the in-memory frame.
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(E.ctx.env ?? process.env) });
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
     await E.commit();
@@ -92,28 +108,40 @@ function proofDrift(E, candidate) {
   const after = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions);
   return after.candidate_id !== candidate ? { codes: ['candidate_mismatch'], refusal: gateNo('candidate_mismatch', [`local proof changed the work tree: ${candidate} -> ${after.candidate_id ?? after.reason}`]) } : null;
 }
-const HASH_LIMIT = 8 * 1024 * 1024;
+/** B02 (ASTF-125): the sha256 of a whole file, read in chunks (an executable of any size is fingerprinted by content, never by size and mtime). */
+function fileDigest(p) {
+  const h = createHash('sha256'), buf = Buffer.allocUnsafe(1 << 20), fd = openSync(p, 'r');
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  return 'sha256:' + h.digest('hex');
+}
 const EARLY_OK = ['pass', 'not_declared'];
 
 /**
  * The ONE executable `cmd` names, resolved the way the runner's exec would resolve it, or null (unresolved). POSIX only: a name
  * with a slash is relative to the runner's cwd (the repository); a bare name is searched on PATH in order, each component
  * (an empty one is '.') relative to the repository, and a candidate counts only when it is a regular file with the execute bit
- * for this user. The engine then RUNS this resolved path (runProof `resolved`), so the fingerprinted file is the executed one.
+ * for this user. Paths are joined, never normalized (B02): the OS walks `missing/..` physically, so the lookup does too. The engine then RUNS this resolved path (runProof `resolved`), so the fingerprinted file is the executed one.
  * Windows (PATHEXT, .cmd shims) is not modelled: unresolved there, never reusable.
  * LIMIT (stated): the file can still change between this fingerprint and its exec, and a script's interpreter (#!) and the files
  * it reads through its arguments are not fingerprinted.
  */
 export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
-  const candidates = cmd.includes('/') ? [resolve(cwd, cmd)] : (env.PATH ?? '').split(delimiter).map(d => resolve(cwd, d || '.', cmd));
+  const at = (p) => (isAbsolute(p) ? p : cwd + sep + p);
+  if (!cmd.includes('/') && typeof env.PATH !== 'string') return null; // no PATH: exec does not search the repository; unresolved, never reused
+  const candidates = cmd.includes('/') ? [at(cmd)] : env.PATH.split(delimiter).map(d => at(d || '.') + sep + cmd);
   for (const p of candidates) {
+    let st;
     try {
-      const st = statSync(p);
+      st = statSync(p);
       if (!st.isFile()) continue;
       accessSync(p, FS.X_OK);
-      return { path: p, size: st.size, mtime_ms: st.mtimeMs, ...(st.size <= HASH_LIMIT ? { sha256: sha(readFileSync(p)) } : {}) };
-    } catch { /* not this one */ }
+    } catch (e) { // not this one, as execvp skips a missing, non-directory or inaccessible entry; any other lookup error (ELOOP, ...)
+      if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(e?.code)) continue; // stops execvp, so the command is left unresolved (never reused)
+      return null;
+    }
+    // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
+    try { return { path: p, real: realpathSync.native(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
   }
   return null;
 }
@@ -129,21 +157,41 @@ function baseOf(E) {
  */
 export function proofInputs(E, candidate) {
   const env = E.ctx.env ?? process.env, S = E.S;
-  const environment = { platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version, path: env.PATH ?? env.Path ?? null };
   const commands = {}, resolved = {}, unresolved = [];
   for (const [name, c] of Object.entries(S.config.testCommands ?? {})) {
     const exe = resolveExecutable(c.cmd, env, E.ctx.repoRoot, E.ctx.platform ?? process.platform);
     if (exe) resolved[name] = exe.path; else unresolved.push(name);
     commands[name] = sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
   }
-  return { candidate_id: candidate, base_commit: baseOf(E), environment_digest: sha(J(environment)), commands, resolved, unresolved };
+  // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
+  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E), commands, resolved, unresolved };
 }
 
-const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && a.candidate_id === b.candidate_id
-  && a.base_commit === b.base_commit && a.environment_digest === b.environment_digest;
+const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && typeof a.merge_base === 'string' && a.candidate_id === b.candidate_id
+  && a.base_commit === b.base_commit && a.merge_base === b.merge_base && a.environment_digest === b.environment_digest;
 /** Whether two proof input records are equal (every global input and every command identity). */
 export const sameInputs = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}))
   && Array.isArray(a.unresolved) && Array.isArray(b.unresolved) && !a.unresolved.length && !b.unresolved.length; // unresolved identity: never equal
+
+/**
+ * B02 (ASTF-125): whether nothing a proof ran with moved WHILE it ran (outside config.earlyChecks, after the proof): the run
+ * context (candidate, base commit, merge base, environment) and every command identity. Unlike sameInputs it does not refuse an
+ * unresolved executable (its digest carries no fingerprint), so a proof that ran fresh can bind (Windows); REUSE of a recorded
+ * proof still needs sameInputs (unbindStaleProof), so an unfingerprinted executable is never reused. A null base never binds.
+ */
+export const sameBinding = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}));
+
+/**
+ * Unbind the candidate-bound proof whose recorded inputs no longer hold under `same` (or that recorded none: a proof from before
+ * the binding is never reused), so ship-ready runs it again. Recorded PROOF_INPUTS_CHANGED; the commands are kept.
+ */
+export function unbindStaleProof(E, candidate, same = sameInputs) {
+  const S = E.S, lp = S.local_proof;
+  if (lp?.candidate_id === candidate && !same(lp.inputs, proofInputs(E, candidate))) {
+    S.local_proof = { ...lp, candidate_id: null, dropped: ['proof_inputs_changed'] };
+    note(S, 'PROOF_INPUTS_CHANGED', { candidate_id: candidate });
+  }
+}
 
 /** The S5 fields of a proof record run with `inputs`: the inputs and one entry row per command. */
 export const proofExtras = (commands, inputs, reused = new Set()) => ({ inputs, entries: Object.fromEntries(commands.map(c => [c.name,
@@ -204,7 +252,7 @@ async function runEarlyChecks(E, candidate, generation) {
     const failed = checks.some(x => x.result === 'fail');
     rec = { declared: true, result: failed ? 'fail' : 'pass', code: failed ? 't0_failed' : 'ok', checks };
   }
-  S.early_checks = { candidate_id: candidate, base_commit: base, scope: 'working-tree', replaces_final: false, ...rec, generation, seq: S.seq };
+  S.early_checks = { candidate_id: candidate, base_commit: base, environment_digest: environmentDigest(E), scope: 'working-tree', replaces_final: false, ...rec, generation, seq: S.seq };
   note(S, 'EARLY_CHECKS', { candidate_id: candidate, result: rec.result, code: rec.code });
   await E.commit();
   return { record: S.early_checks };
@@ -248,7 +296,7 @@ export async function proveGate(E, input, candidate, hooks) {
   const drop = (codes) => { S.local_proof = { candidate_id: null, commands, seq: S.seq, phase: 'prove', generation: gen.id, dropped: codes }; };
   const drift = proofDrift(E, candidate);
   if (drift) { drop(drift.codes); return fail(drift.refusal); }
-  if (!sameInputs(before, proofInputs(E, candidate)) && !before.unresolved.length) {
+  if (!sameBinding(before, proofInputs(E, candidate))) { // B02: unconditionally (an unresolved entry is only never reused, rerunSet)
     drop(['proof_inputs_changed']);
     return fail(gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while prove ran']));
   }
@@ -304,10 +352,11 @@ export function staleProofRefusal(E, candidate) {
   if (!(g?.state === 'completed' && g.candidate_id === candidate && ec?.generation === g.id && ec.candidate_id === candidate) || !EARLY_OK.includes(ec.result)) {
     return gateNo('prove_required', [`config.earlyChecks: ship-ready needs passing early checks of candidate ${candidate} from a completed prove generation (run gate prove)`]);
   }
-  const lp = S.local_proof;
-  if (lp?.candidate_id === candidate && !sameInputs(lp.inputs, proofInputs(E, candidate))) {
-    S.local_proof = { ...lp, candidate_id: null, dropped: ['proof_inputs_changed'] };
-    note(S, 'PROOF_INPUTS_CHANGED', { candidate_id: candidate });
+  // B02 (ASTF-125): the early checks are declared at, and ran against, a merge base in an environment: a rebase (same delta) or
+  // another environment needs a fresh prove, since ship-ready re-runs only testCommands
+  if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) {
+    return gateNo('prove_required', ['config.earlyChecks: the early checks ran on another merge base or environment (run gate prove)']);
   }
+  unbindStaleProof(E, candidate);
   return null;
 }

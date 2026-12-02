@@ -1125,7 +1125,31 @@ provider facts, not token budgets.
   error. A proof command that changes the work tree is refused as
   `candidate_mismatch` and its proof is bound to no tree (`local_proof.candidate_id: null`,
   `dropped: ["candidate_mismatch"]`), so a RETRY review of the tree it left still needs a proof of
-  that tree; one that changes the approval binding (the excluded plan
+  that tree. The candidate id is a delta digest measured from `merge-base(HEAD, config.base)`, so a
+  commit on the base, or a rebase onto it, can leave it unchanged: every proof therefore records the
+  inputs it ran with (`local_proof.inputs`: base commit, merge base, a digest of the platform, Node
+  version and the inherited environment, and the command identities, as `gate prove` does), and
+  `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
+  fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
+  and runs the proof again. A proof recorded without inputs is never reused. A proof that moved any of
+  these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
+  so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
+  an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
+  from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
+  executable is found by walking PATH as the OS does (no PATH: unresolved) and fingerprinted by its path, physical
+  path and whole content, whatever its size; the default path runs the declared command (argv[0] unchanged), which
+  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit).
+  The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
+  invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
+  `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,
+  `AI_SKILLS_HOST_CLAIM_OP` (host-admit's per-invocation claim),
+  and any name ending in `SESSION_ID`, `CALL_ID`, `PANEL_ID`, `SURFACE_ID`, `TAB_ID`, `LIFECYCLE_ID`,
+  `THREAD_ID` or `_PID`); every other variable, provider and tool configuration included, is passed and
+  bound. An identifier the list misses costs a re-run (or, with `config.earlyChecks`, a `gate prove` from the
+  same session as ship-ready); it never lets a stale proof through. With `config.earlyChecks`, early checks
+  that ran on another merge base or environment make ship-ready refuse `prove_required` (a rebase can add
+  a declared check), so `gate prove` runs again. Git-ignored
+  inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof
   and leaves a durable `quiescence_unknown`. Overflow on either reviewer makes PASS

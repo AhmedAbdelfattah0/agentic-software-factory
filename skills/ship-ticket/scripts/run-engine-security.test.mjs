@@ -286,7 +286,7 @@ test('[S21] a formatted proof whose output was truncated proves no pair spec (un
   assert.ok(S.local_proof.spec_results.every(x => x.status === 'unparsed'), J(S.local_proof.spec_results));
 });
 
-test('[S28] a proof command that moves config.base (an empty commit, candidate unchanged) leaves every pair unproven: control_unproven', { skip: WIN_SKIP }, (t) => {
+test('[S28] a proof command that moves config.base (an empty commit, candidate unchanged) binds nothing: proof_inputs_changed (ASTF-125)', { skip: WIN_SKIP }, (t) => {
   // The proof's last command commits nothing on HEAD (config.base): the work tree, so the candidate, is unchanged.
   const move = { cmd: process.execPath, args: ['-e', "require('child_process').execFileSync('git',"
     + "['-c','user.name=t','-c','user.email=t@example.com','commit','-q','--allow-empty','-m','moved'])"] };
@@ -295,14 +295,31 @@ test('[S28] a proof command that moves config.base (an empty commit, candidate u
   const head = () => spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim();
   const [before, cand] = [head(), fx.candidate()];
   assert.equal(fx.readState().gates.red.api.base_commit, before, 'RED was accepted against the current base');
-  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
+  refused(fx.gate('ship-ready', {}), 'proof_inputs_changed');
   assert.notEqual(head(), before, 'the proof moved the base');
   assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
   const S = fx.readState();
-  assert.equal(S.local_proof.candidate_id, cand, 'the proof is bound to the candidate');
-  assert.ok(S.local_proof.spec_results.every(x => x.status === 'pass'), 'every pair spec passed: only the RED binding is unproven');
-  assert.deepEqual([...r.out.missing].sort(), fx.ids.map(id => `${id}-spec`).sort());
+  assert.equal(S.local_proof.candidate_id, null, 'a proof whose base moved while it ran is bound to nothing (before ASTF-125: bound, then control_unproven)');
+  assert.deepEqual(S.local_proof.dropped, ['proof_inputs_changed']);
   assert.equal(S.ship_ready, undefined);
+});
+
+test('[S28] ASTF-125: a base commit AFTER SHIP_READY (candidate unchanged) re-runs the proof; its old spec_results prove no pair', { skip: WIN_SKIP }, (t) => {
+  const fx = built(secFx(t, { testCommands: { unit: UNIT } }));
+  ok(fx.gate('review', secReview(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  const S0 = fx.readState();
+  assert.ok(fx.ids.length > 0 && S0.local_proof.spec_results.length > 0, 'a nonempty control selection, proven by the proof');
+  const runs = proofRuns(fx);
+  ok(fx.gate('ship-ready', {}));
+  assert.equal(proofRuns(fx), runs, 'an unchanged tuple reuses the proof');
+  const cand = fx.candidate();
+  spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base moves'], { cwd: fx.repo });
+  assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
+  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
+  assert.ok(proofRuns(fx) > runs, 'the proof ran again: the recorded spec_results were not reused');
+  assert.deepEqual([...r.out.missing].sort(), fx.ids.map(id => `${id}-spec`).sort(), 'RED is bound to the old base: every pair unproven');
+  assert.equal(fx.readState().events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
 });
 
 test('[S38] a proof command that rewrites the catalog the engine loads is not shipped on the stale reassessment: reassess_stale, no ship_ready', { skip: WIN_SKIP }, async (t) => {

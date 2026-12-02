@@ -99,6 +99,18 @@ function normalizer(root) {
   return (v) => walk(v);
 }
 
+/** ASTF-125 (B02): every proof records the inputs it ran with (base, merge base, environment, commands); the golden predates the
+ * field, so it is asserted here and removed before the comparison (the only intentional addition). */
+function dropProofInputs(state) {
+  const i = state.local_proof?.inputs;
+  assert.match(i?.base_commit ?? '', /^[0-9a-f]{40}$/, 'the proof records its base commit');
+  assert.match(i.merge_base ?? '', /^[0-9a-f]{40}$/, 'and its merge base');
+  assert.match(i.environment_digest ?? '', /^sha256:[0-9a-f]{64}$/, 'and its environment digest');
+  assert.deepEqual(Object.keys(i.commands), Object.keys(state.config.testCommands), 'and every command identity');
+  delete state.local_proof.inputs;
+  return state;
+}
+
 /** A fixed v1 run with no unit fields: build, stale rebuild, FAIL review, repair, confirmation, ship-ready, resume. */
 function goldenRun(t, { legacy = false } = {}) {
   const fx = fixture(t, { commit: true,
@@ -132,6 +144,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.match(record.state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete record.state.policy_version; delete record.state.skill_commit;
   record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
+  dropProofInputs(record.state);
   const got = normalizer(fx.root)(record);
   assert.equal(got.outputs.find(o => o.name === 'ship-ready').status, 0, J(got.outputs.at(-3)));
   if (process.env.UPDATE_GOLDEN === '1') { writeFileSync(GOLDEN, J(got, null, 1) + '\n'); return; }
@@ -146,7 +159,8 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   assert.equal(Object.hasOwn(record.state, 'policy_version'), false, 'policy_version is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'skill_commit'), false, 'skill_commit is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'runtime'), false, 'runtime is not back-filled');
-  const got = normalizer(fx.root)(record); // nothing stripped: the legacy run must equal the golden as it stands
+  dropProofInputs(record.state); // ASTF-125's proof inputs only: the legacy run must otherwise equal the golden as it stands
+  const got = normalizer(fx.root)(record);
   const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
   assert.equal(J(got, null, 1), J(want, null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');
 });
