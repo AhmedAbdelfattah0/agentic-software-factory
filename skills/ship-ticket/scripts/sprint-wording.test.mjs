@@ -48,10 +48,15 @@ test('analysis: every inference is a GUESS shown for approval', () => {
 
 test('wave split rules', () => {
   has(sprint, '3-4 tickets per wave is a target; 2 for a large ticket. A single-ticket wave is allowed when a dependency forces it.');
-  has(sprint, 'At most 2 ELEVATED tickets per wave, and only when they share no file, function, table or migration object, verified from the code and not guessed.');
+  // ASTF-142: waves are presentation labels over one approved batch graph; the per-wave ELEVATED count is gone
+  has(sprint, 'Waves are presentation labels over ONE approved batch graph, never execution barriers.');
+  has(sprint, 'a ticket\'s wave label never delays it, only its declared dependencies do.');
+  has(sprint, 'There is no per-wave count of ELEVATED tickets.');
+  assert.ok(!sprint.includes('At most 2 ELEVATED tickets per wave'), 'the per-wave ELEVATED rule is removed');
+  assert.ok(!sprint.includes('go in different waves'), 'sharing is a dependency, not a wave placement');
   has(sprint, 'only when the objects differ, the migration timestamps are pre-assigned in merge order after the latest on the base, and the wave plan says so.');
   has(sprint, 'A ticket with an unanswered product question is `parked` with reason Qn; its wave label is the proposed placement only and no plan is written for it until it is answered; it then becomes `pending`. An open question (`parked`) takes precedence over `waiting`.');
-  has(sprint, 'Tickets that share a file, service, function or table go in different waves in dependency order, and the later one rebases on the earlier one\'s merged body. The only exception is a hot shared file with additive-only edits (route mount, bindings, vars, docs): list it in the wave plan as rebase work; it does not count as a shared object.');
+  has(sprint, 'Tickets that share a file, service, function or table are ordered by a declared dependency, and the later one rebases on the earlier one\'s body (its merged body under `dep_mode: merged`, its committed SHIP head under `dep_mode: ship_ready`). The only exception is a hot shared file with additive-only edits (route mount, bindings, vars, docs): list it in the wave plan as rebase work; it does not count as a shared object.');
   has(sprint, 'Indirect coupling counts as sharing: a ticket that rewrites a shared helper or function consumed by another ticket\'s objects shares with that ticket.');
   has(sprint, 'Additive edits alone are not evidence of safety: the exception requires verified semantic independence of the tickets sharing the file, and the wave plan states why the changes are semantically independent (different routes, bindings, vars or queue types; no ordering or behavioural coupling). That check is part of the code reality and dependency analysis.');
   has(sprint, 'Multiple independent migrations in one wave need reserved migration identifiers and an explicit merge ordering, and the wave plan states the REQUIRED MERGE ORDER. If the order changes or an earlier ticket is parked or dropped, revalidate: re-timestamp and re-run the affected gates');
@@ -70,7 +75,7 @@ test('code reality check classifies tickets before the split', () => {
 
 test('M1: a dependent ticket is planned up front and approved once; waiting is an execution state, not an approval state', () => {
   has(sprint, 'A dependent ticket is planned up front in the same unified plan and approved in the same single approval, with its START written like the others.');
-  has(sprint, 'Its queue state is `waiting` until its dependency has merged; it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
+  has(sprint, 'Its queue state is `waiting` until its dependency holds (`dep_mode`); it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
   has(sprint, 'the ticket returns to the owner for reapproval.');
   has(sprint, 'A ticket whose plan cannot be written before its dependency exists is not plannable in the batch and needs its own plan approval later.');
   has(plan, 'A dependent ticket is planned UP FRONT, in the same unified plan and the same single approval, with its START written like the others.');
@@ -114,7 +119,7 @@ test('negative pins: no primary-review-alone path, no Factory merge of migration
 
 test('final micro-commit rules', () => {
   has(sprint, 'It may apply to an ELEVATED pair only when that semantic independence is verified in the plans.');
-  has(sprint, 'After the owner answers, re-run the wave split rules: an answer can change a ticket\'s tier or dependencies (an ELEVATED upgrade may force a re-split).');
+  has(sprint, 'After the owner answers, re-run the wave split rules: an answer can change a ticket\'s tier or dependencies (an ELEVATED upgrade may add a dependency).');
   has(sprint, 'A ticket that might add a migration reserves an identifier too, released if unused. If the ticket it must follow is parked, it may run alone; the later ticket rebases on whatever merges first and the reserved identifiers are re-assigned.');
   has(sprint, 'one independent second opinion per ticket plus one targeted confirmation per ticket that needs a repair; repairs beyond that, and every Factory `RETRY` (each spends one second-reviewer run), are counted when they happen.');
   const row = read('../references/sprint.md').split('\n').find((l) => l.includes('| parked '));
@@ -151,7 +156,7 @@ test('queue authority: a progress record, never an execution authority', () => {
 
 test('unified plan: ONE approval; ticket plan files, digests and STARTs are internal Factory artifacts', () => {
   has(sprint, 'Each ticket keeps its own plan file, digest and START as internal Factory artifacts, derived from the unified plan after the approval');
-  has(sprint, 'Waves are the proposed execution order, not an approval boundary');
+  has(sprint, 'Waves are presentation labels, not an approval boundary and not an execution barrier');
 });
 
 test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, Manual default, no per-class scope, native policy governs, gates', () => {
@@ -167,7 +172,14 @@ test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, M
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
-  has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`). A dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
+  has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`), whatever its wave label. Under `dep_mode: merged` a dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
+  has(sprint, 'until then readiness reports `dep_not_stacked` and its `init` is deferred.');
+  has(sprint, 'first rebases its branch onto that committed head: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
+  // the entry and the PLAN reference give the same dep_mode rule (no merged-only instruction left)
+  const skillFlat = flat(read('../SKILL.md'));
+  assert.ok(skillFlat.includes(flat('DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized')));
+  assert.ok(!skillFlat.includes('until its dependency has MERGED (not merely reached SHIP_READY)'));
+  has(plan, 'Its queue state is `waiting` until the dependency holds for its `dep_mode` (merged, or SHIP_READY with its branch stacked on the dependency\'s committed head)');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
   has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
@@ -189,7 +201,7 @@ test('SKILL.md additions', () => {
 });
 
 test('plan.md, understand.md and cross-model.md additions', () => {
-  has(plan, 'the owner approves ONE unified plan through ONE `ExitPlanMode`. A wave is an execution strategy, never an approval boundary: there is no per-wave approval and no per-ticket approval.');
+  has(plan, 'the owner approves ONE unified plan through ONE `ExitPlanMode`. A wave is a presentation label, never an approval boundary or an execution barrier: there is no per-wave approval and no per-ticket approval.');
   has(understand, 'A sprint, board or iteration link, or an explicit ticket list for an extended run, is read through [sprint.md](sprint.md) (intake), not as one ticket.');
   has(cross, 'Before an extended run, check this availability for the whole run; if neither route can run, do not start');
 });

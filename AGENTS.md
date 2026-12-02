@@ -422,7 +422,7 @@ same turn. Only `WAIT_FOR_USER`, `FAIL` and final `COMPLETE` end the assistant t
 A phase announcement, finding, tool result, timeout fallback or degradation report
 is not a stopping condition. Required capability is preflighted before REVIEW;
 Codex loss falls back to Fable and concurrency loss serializes, neither ends the run.
-The approved plan is scoped authorization for that ticket or batch (one unified plan, one native approval; a wave is an execution strategy, not an approval boundary): routine
+The approved plan is scoped authorization for that ticket or batch (one unified plan, one native approval; a wave is a presentation label, not an approval boundary or an execution barrier): routine
 decisions inside it take the recommended default and are recorded, and the spine's
 "When execution may yield" list is the single owner of the stop points.
 
