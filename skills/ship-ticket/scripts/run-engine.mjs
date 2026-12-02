@@ -168,10 +168,10 @@ function open(ctx, prefer) {
     load() {
       if (!existsSync(P.state)) throw coded('no_state', `no engine state for ${ctx.ticket}; run init`);
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
-      // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
-      checkRuntime(E.S, import.meta.url);
       // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
       if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
+      // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
+      checkRuntime(E.S, import.meta.url);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
       E.policy = runPolicy(E.S, ctx.policy);
       // S-01b2 P5r: the version 2 flag, S.test_kinds and config.testKinds come together or not at all (rev 5 section 6 row 8)
