@@ -24,7 +24,7 @@ import { runnerDeps, unverified, truncation } from './engine-units.mjs';
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv } from './engine-prove.mjs'; // S5, B02
+import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 
@@ -442,10 +442,15 @@ async function shipReadyGate(E, input, candidate) {
   let v = gateShipReady({ state: S, current });
   if (!v.ok && v.reasons.every(r => r === 'missing_local_proof') && !proven(S, candidate)) {
     const inputsBefore = proofInputs(E, candidate); // S5; B02: every proof records the inputs it ran with
+    // B59 (ASTF-183): a failing proof of this code is not re-run until it is remediated (the code changes) or diagnosed transient
+    const held = proofHoldRefusal(E, inputsBefore, input);
+    if (held) return held; // (an owed RED never reaches here: red_missing is among v.reasons)
     // S5 runs the fingerprinted file; the default path runs the declared command (argv[0] unchanged), which the OS-faithful lookup
     // resolves to the fingerprinted file (B02; a change between the fingerprint and the exec is the stated limit)
     const { refusal, commands, spec_results } = await runProof(E, { resolved: earlyChecksOn(S) ? inputsBefore.resolved : undefined });
     if (refusal) return refusal;
+    // B59: the failure is kept whatever follows (a re-run, an unbind or a drift drop never erases it), bound to the inputs it ran with
+    if (recordProofFailure(E, commands, inputsBefore, 'ship-ready')) await E.commit();
     // The proof ran repository commands, which can move config.base (an empty commit): forget the base
     // redChanges cached for the pre-proof derivation, so the post-proof control_pairs re-resolve it.
     E.baseCommit = undefined;
@@ -522,6 +527,8 @@ async function shipReadyGate(E, input, candidate) {
     current.artifact_digests = io.artifactDigests(E.ctx.repoRoot, input.artifacts);
     note(S, 'LOCAL_PROOF', { candidate_id: candidate, passed: commands.length > 0 && commands.every(c => c.result === 'pass') });
     v = gateShipReady({ state: E.S, current });
+  } else if (input.proof_diagnosis !== undefined) { // B59: a diagnosis applies only to the proof run it unblocks (never stored ahead of a failure)
+    return gateNo('proof_diagnosis_invalid', [`proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : v.reasons.join(', ')})`], { judgment_point: true });
   }
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;

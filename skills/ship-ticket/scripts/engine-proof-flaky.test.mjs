@@ -1,0 +1,193 @@
+/**
+ * ASTF-183 (B59, reconciliation C05 / Claude F-05, U-06b, probe H1): a flaky proof is not accepted through repeated execution.
+ *
+ * Before: `gate ship-ready` re-ran an unproven proof on every call and overwrote S.local_proof, so a command that failed and then
+ * passed on the unchanged candidate reached ship_ready, and the failure survived only as a LOCAL_PROOF event. Now every failed run
+ * is kept in S.proof_failures, and a verification failure holds the proof of that code (candidate, base commit, merge base) until
+ * the code changes or a transient-infrastructure diagnosis is recorded for it (consumed by one re-run).
+ *
+ *   F1  probe H1, policy 1 and 2: fail-then-pass on the unchanged candidate. The second call does not run the proof
+ *       (proof_failure_unresolved, a judgment point); a flaky_test diagnosis is recorded and still refused; a
+ *       transient_infrastructure diagnosis re-runs it once, which passes and ships; the failure record is kept; a second use of
+ *       the consumed diagnosis is refused.
+ *   F2  a genuine infrastructure failure (the runner could not start the command: spawn ENOENT) holds nothing: the next call
+ *       re-runs it without a diagnosis and ships.
+ *   F3  remediation by code: a base commit that fixes the proof (the code under test moved) releases the hold; the old record stays.
+ *   F4  an environment change alone does not release the hold (it is not the code under test).
+ *   F5  gate prove (config.earlyChecks): a failed entry is not re-run by the next prove until diagnosed; then once.
+ *   F6  a diagnosis that names no unresolved failure of this code, or is malformed, is refused (no pre-authorization).
+ *   F7  a diagnosed re-run that fails again is a new record that needs a new diagnosis (no count or duration bound anywhere).
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, chmodSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
+import * as SP from './security-plan.mjs';
+
+const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
+
+function policy2() {
+  const cat = SP.loadCatalog();
+  assert.ok(cat.ok, 'catalog loads');
+  const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map(k => [k, false])),
+    evidence: Object.fromEntries(bools.map(k => [k, 'docs/in.txt:1'])) });
+  assert.ok(sel.ok, 'empty selection');
+  return { startAt: '2026-12-02T00:00:00Z', narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } };
+}
+const gitIn = (repo) => (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' });
+/** This test's own scratch directory, outside every repository (never part of a candidate; no path shared with concurrent runs). */
+function scratch(t) {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'proof-flaky-')));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  return d;
+}
+/** Fails on its first run, passes on every later one (the counter lives in `dir`). */
+const flaky = (dir) => ({ cmd: process.execPath, args: ['-e',
+  `const fs=require('fs'),f=${JSON.stringify(join(dir, 'count'))};const n=(fs.existsSync(f)?+fs.readFileSync(f,'utf8'):0)+1;fs.writeFileSync(f,String(n));process.exit(n>=2?0:1)`] });
+const node = (code) => ({ cmd: process.execPath, args: ['-e', code] });
+
+/** A driven run whose base is the committed fixture; reviewed unless config.earlyChecks (prove comes before REVIEW there). */
+function run(t, { policy = 1, command, config = {} }) {
+  const p = policy === 2 ? policy2() : { config: {} };
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: command }, ...config, ...p.config } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
+  if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
+  if (!config.earlyChecks) assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  return { fx, git };
+}
+const proofs = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+const diag = (failure, classification, extra = {}) => ({ proof_diagnosis: { failure, classification,
+  diagnosis: 'the local database socket was dropped by the host during the run', remediation: 'restarted the local database service', ...extra } });
+
+for (const policy of [1, 2]) {
+  test(`F1 policy ${policy} (H1): a fail-then-pass proof on the unchanged candidate does not ship without a diagnosis; the failure is kept`, { skip: WIN_SKIP }, (t) => {
+    const { fx } = run(t, { policy, command: flaky(scratch(t)) });
+    const X = fx.candidate();
+    const first = fx.gate('ship-ready', {});
+    assert.equal(first.out?.ok, false, JSON.stringify(first.out));
+    assert.equal(proofs(fx), 1);
+    let S = fx.readState();
+    assert.equal(S.proof_failures.length, 1);
+    assert.equal(S.proof_failures[0].failed[0].class, 'verification');
+    assert.equal(S.proof_failures[0].candidate_id, X);
+
+    const second = fx.gate('ship-ready', {});
+    assert.equal(second.status, 2, second.stdout + second.stderr);
+    assert.equal(second.out?.code, 'proof_failure_unresolved', JSON.stringify(second.out));
+    assert.equal(second.out?.judgment_point, true);
+    assert.equal(proofs(fx), 1, 'the failing proof is not re-run on the unchanged candidate');
+    assert.equal(fx.candidate(), X);
+    assert.equal(fx.readState().ship_ready ?? null, null);
+
+    const flakyDiag = fx.gate('ship-ready', diag('proof-failure-1', 'flaky_test'));
+    assert.equal(flakyDiag.out?.code, 'proof_remediation_required', JSON.stringify(flakyDiag.out));
+    assert.equal(proofs(fx), 1, 'a flaky_test diagnosis does not re-run the unchanged code');
+    assert.equal(fx.readState().proof_failures[0].diagnoses[0].classification, 'flaky_test', 'the diagnosis is recorded');
+
+    const rerun = fx.gate('ship-ready', diag('proof-failure-1', 'transient_infrastructure'));
+    assert.equal(rerun.out?.code, 'ship_ready', JSON.stringify(rerun.out));
+    assert.equal(proofs(fx), 2, 'the diagnosed re-run ran once');
+    S = fx.readState();
+    assert.equal(S.proof_failures.length, 1, 'the failed record is retained after the passing re-run');
+    assert.equal(S.proof_failures[0].failed[0].exit_code, 1);
+    assert.deepEqual(S.proof_failures[0].diagnoses.map(d => d.classification), ['flaky_test', 'transient_infrastructure']);
+    assert.ok(S.proof_failures[0].rerun, 'the diagnosis was consumed by that run');
+    assert.ok(S.events.some(e => e.type === 'PROOF_FAILED') && S.events.some(e => e.type === 'PROOF_DIAGNOSED'));
+
+    const reuse = fx.gate('ship-ready', diag('proof-failure-1', 'transient_infrastructure'));
+    assert.equal(reuse.out?.code, 'proof_diagnosis_invalid', 'a consumed diagnosis authorizes nothing more: ' + JSON.stringify(reuse.out));
+    assert.equal(proofs(fx), 2);
+  });
+}
+
+test('F2 a command the runner could not start (spawn ENOENT) is infrastructure: the next call re-runs it without a diagnosis', { skip: WIN_SKIP }, (t) => {
+  const tool = join(scratch(t), 'tool');
+  const { fx } = run(t, { command: { cmd: tool } });
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  const S = fx.readState();
+  assert.equal(S.proof_failures[0].failed[0].class, 'infrastructure', JSON.stringify(S.proof_failures));
+  assert.match(S.proof_failures[0].failed[0].error, /failed to start/);
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2, 'recovered automatically');
+  assert.equal(fx.readState().proof_failures.length, 1, 'the infrastructure failure is kept too');
+});
+
+test('F3 remediation that moves the code under test (a base commit that fixes the proof) releases the hold; the record stays', { skip: WIN_SKIP }, (t) => {
+  const { fx, git } = run(t, { command: node("process.exit(require('fs').existsSync('fixed.txt') ? 0 : 1)") });
+  const X = fx.candidate();
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failure_unresolved');
+  writeFileSync(join(fx.repo, 'fixed.txt'), 'fix\n');
+  git('add', 'fixed.txt'); git('commit', '-qm', 'base fixes the build');
+  assert.equal(fx.candidate(), X, 'the delta is unchanged; the base moved');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2);
+  assert.equal(fx.readState().proof_failures.length, 1);
+});
+
+test('F4 an environment change alone does not release the hold (it is not the code under test)', { skip: WIN_SKIP }, (t) => {
+  const { fx } = run(t, { command: node("process.exit(process.env.FLAKE_MODE === 'bad' ? 1 : 0)") });
+  fx.env.FLAKE_MODE = 'bad';
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  delete fx.env.FLAKE_MODE;
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'proof_failure_unresolved', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 1);
+});
+
+test('F5 gate prove (config.earlyChecks): a failed entry is not re-run by the next prove until diagnosed, then once', { skip: WIN_SKIP }, (t) => {
+  const { fx } = run(t, { command: flaky(scratch(t)), config: { earlyChecks: { version: 1 } } });
+  assert.equal(fx.gate('prove', {}).out?.code, 'proof_failed');
+  const again = fx.gate('prove', {});
+  assert.equal(again.out?.code, 'proof_failure_unresolved', JSON.stringify(again.out));
+  assert.equal(proofs(fx), 1, 'prove did not re-run the failed entry');
+  assert.equal(fx.readState().prove_generation.state, 'completed', 'a refused prove opens no generation');
+  const r = fx.gate('prove', diag('proof-failure-1', 'transient_infrastructure'));
+  assert.equal(r.out?.code, 'proved', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2);
+  assert.equal(fx.readState().proof_failures[0].phase, 'prove');
+});
+
+test('F6 a diagnosis naming no unresolved failure of this code, or malformed, is refused (no pre-authorization)', { skip: WIN_SKIP }, (t) => {
+  const { fx } = run(t, { command: node('process.exit(1)') });
+  const early = fx.gate('ship-ready', diag('proof-failure-1', 'transient_infrastructure'));
+  assert.equal(early.out?.code, 'proof_diagnosis_invalid', JSON.stringify(early.out));
+  assert.equal(proofs(fx), 0, 'nothing ran on a diagnosis given ahead of any failure');
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  const wrong = fx.gate('ship-ready', diag('proof-failure-9', 'transient_infrastructure'));
+  assert.equal(wrong.out?.code, 'proof_diagnosis_invalid', JSON.stringify(wrong.out));
+  for (const bad of [diag('proof-failure-1', 'cosmic_rays'), diag('proof-failure-1', 'transient_infrastructure', { diagnosis: ' ' }),
+    diag('proof-failure-1', 'transient_infrastructure', { remediation: 'x'.repeat(4001) }), diag('proof-failure-1', 'transient_infrastructure', { approved_by: 'me' }),
+    { proof_diagnosis: 'transient' }, { proof_diagnosis: null }]) {
+    const r = fx.gate('ship-ready', bad);
+    assert.equal(r.status, 1, JSON.stringify(bad) + ' is a usage error: ' + r.stdout + r.stderr);
+    assert.match(r.stderr, /bad_input: gate ship-ready: proof_diagnosis/);
+  }
+  assert.equal(proofs(fx), 1);
+  assert.equal(fx.readState().proof_failures[0].diagnoses, undefined, 'nothing invalid was recorded');
+});
+
+test('F7 a diagnosed re-run that fails again is a new record needing a new diagnosis (no count bound)', { skip: WIN_SKIP }, (t) => {
+  const { fx } = run(t, { command: node('process.exit(3)') });
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  for (let i = 1; i <= 3; i++) {
+    const r = fx.gate('ship-ready', diag(`proof-failure-${i}`, 'transient_infrastructure'));
+    assert.equal(r.out?.ok, false, JSON.stringify(r.out));
+    assert.equal(proofs(fx), i + 1);
+    const held = fx.gate('ship-ready', {});
+    assert.equal(held.out?.code, 'proof_failure_unresolved');
+    assert.ok(held.out.reasons[0].includes(`proof-failure-${i + 1}`), held.out.reasons[0]);
+    assert.equal(fx.gate('ship-ready', diag(`proof-failure-${i}`, 'transient_infrastructure')).out?.code, 'proof_diagnosis_invalid', 'the consumed record authorizes nothing');
+  }
+  assert.equal(fx.readState().proof_failures.length, 4);
+});

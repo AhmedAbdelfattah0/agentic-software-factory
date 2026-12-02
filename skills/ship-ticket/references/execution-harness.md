@@ -1032,7 +1032,8 @@ the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
 `repair_outside_findings`, `repair_unauthorized`, `round_limit`,
-`red_invalidated`, `red_required`, `candidate_unavailable` and `repair_failed` (computed: a final-review
+`red_invalidated`, `red_required`, `candidate_unavailable`, `proof_failure_unresolved`, `proof_remediation_required`,
+`proof_diagnosis_invalid` (B59: a failing proof held on unchanged code) and `repair_failed` (computed: a final-review
 repair that failed; it is terminal for its review execution, and a RETRY of that review (see the table below for whose)
 cancels it as `superseded by retry`). The gate adds
 unsupported RED runner output, `dispatched_before_red` and a terminal overflow FAIL
@@ -1161,7 +1162,21 @@ provider facts, not token budgets.
   version and the inherited environment, and the command identities, as `gate prove` does), and
   `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
   fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
-  and runs the proof again. A proof recorded without inputs is never reused. A proof that moved any of
+  and runs the proof again. A proof recorded without inputs is never reused. A failing proof is not run again on
+  unchanged code until it passes (B59, ASTF-183): every run with a failed command appends a record to
+  `S.proof_failures` (append-only; never overwritten by a re-run, an unbind or a drop; event `PROOF_FAILED`), bound to
+  the code it ran on (candidate, base commit, merge base). A command the runner could not start (a spawn failure: an
+  error with no exit code, no typed refusal and no timeout) is `infrastructure`, and the next gate simply runs it again;
+  any other failure is `verification`. While a verification failure of the current code is unresolved, `gate ship-ready`
+  and `gate prove` refuse `proof_failure_unresolved` (a judgment point) without running anything. It resolves when the
+  code changes (a fixed defect or flaky test: a new candidate, or a moved base) or with the input `proof_diagnosis:
+  { failure, classification, diagnosis, remediation }` naming that record (`PROOF_DIAGNOSED`). Only `classification:
+  "transient_infrastructure"` re-runs the unchanged code, once (a failure of that run is a new record needing a new
+  diagnosis); `flaky_test` and `implementation_defect` are recorded and refused `proof_remediation_required`, since their
+  remediation changes the code. A diagnosis that names no unresolved failure of the current code is refused
+  `proof_diagnosis_invalid`; a malformed one is a usage error. An environment or executable change alone does not
+  release the hold. No count or duration limits any of this; the engine records a diagnosis but cannot verify it (stated
+  limit). A proof that moved any of
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
