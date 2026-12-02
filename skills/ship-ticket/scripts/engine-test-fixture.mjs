@@ -22,6 +22,12 @@ export const CLAUDE_OUT = JSON.stringify({ type: 'result', subtype: 'success', i
 /** Digest in the skill's canonical `sha256:<hex>` form (the form real START events use). */
 export const sha = (s) => 'sha256:' + createHash('sha256').update(s).digest('hex');
 export const narrativeDigest = (text) => sha(text.slice(0, text.indexOf(BEGIN) + BEGIN.length) + text.slice(text.indexOf(END)));
+/**
+ * ASTF-131: the per-run version fields a golden or an origin/main differential predates: `state.runtime` and the usage rows'
+ * `skill_commit` / `runtime_digest`. Key order is kept (byte-compared goldens).
+ */
+export const withoutRunVersion = (state) => Object.fromEntries(Object.entries(state).filter(([k]) => k !== 'runtime')
+  .map(([k, v]) => [k, k === 'usage' && Array.isArray(v) ? v.map(({ skill_commit: _c, runtime_digest: _d, ...u }) => u) : v]));
 export const delay = (ms) => new Promise(r => setTimeout(r, ms));
 export const codes = (s) => (s?.judgments ?? []).map(j => j.code);
 

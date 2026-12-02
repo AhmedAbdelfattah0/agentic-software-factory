@@ -43,7 +43,7 @@ import { evaluateRun } from './eval.mjs';
 import { buildRun } from './run-summary.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { POSIX, fixture as rawFixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents, waitUntil, gitPath } from './engine-test-fixture.mjs';
-import { legacyPlacement } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -334,7 +334,7 @@ function goldenRun(t, config) {
   assert.equal(state.policy_version, 1);
   assert.match(state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete state.policy_version; delete state.skill_commit;
-  return normalizer(fx.root)({ outputs: outs, state, engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
+  return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 
 test('[R9] the golden file hash is pinned (main plus the one proof started_at line), and the golden scenario with config.auditRecord false reproduces it (only the bound config names the key)', { skip: WIN_SKIP }, (t) => {

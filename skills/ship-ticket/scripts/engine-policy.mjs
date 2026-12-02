@@ -8,10 +8,11 @@
  * installed engine knows, and refuses a version it does not support (`policy_version_unsupported`,
  * fail closed). A state without the key predates it and is version 1, today's semantics.
  *
- * This is NOT executable pinning: the scripts run from disk as installed. A future slice that
- * changes semantics must add a version here AND keep the old version's code path reachable through
- * its flags, or drop the old version from POLICY_SEMANTICS so old runs are refused, never silently
- * re-interpreted.
+ * Since ASTF-131 a new run also pins the code itself (engine-runtime.mjs); a run from before that, and
+ * an engine rolled back past it, still run the installed scripts. A future slice that changes
+ * semantics must therefore still add a version here AND keep the old version's code path reachable
+ * through its flags, or drop the old version from POLICY_SEMANTICS so old runs are refused, never
+ * silently re-interpreted.
  */
 import { spawnSync } from 'node:child_process';
 

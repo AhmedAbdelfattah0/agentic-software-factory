@@ -17,7 +17,7 @@
  *   writing. A present but malformed value (null, string, 0, fraction) is unsupported, not legacy.
  *   `gate` reports it as a gate refusal (exit 2); the others throw (exit 1). `archive` copies bytes
  *   and applies no semantics, so it stays open: the rescue path for a run no engine can resume.
- * Not executable pinning: the scripts still run from disk as installed (execution-harness.md).
+ * Executable pinning is ASTF-131's (engine-runtime.mjs, run-engine-runtime.test.mjs); this file pins the semantics version.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';

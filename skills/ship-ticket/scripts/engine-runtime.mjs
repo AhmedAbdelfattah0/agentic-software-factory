@@ -41,17 +41,16 @@ export function runtimeRoot(repoRoot) {
   return join(resolve(repoRoot, r.stdout.trim()), 'ai-skills', 'ship-ticket', 'runtime');
 }
 
-/**
- * The files of a skill tree, sorted by their POSIX relative path: `[{ rel, abs, exec }]`. Refuses a symbolic link anywhere in
- * the tree (`runtime_symlink`): a pinned copy must hold bytes, never a pointer back into a mutable checkout.
- */
-function filesOf(root) {
-  // A skill directory (SKILL.md beside scripts/) is pinned whole; a bare copy of scripts/ only that subtree, never whatever
-  // directory happens to contain it.
-  if (!existsSync(join(root, 'SKILL.md'))) return treeFiles(root, join(root, 'scripts'));
-  return treeFiles(root, root);
-}
+/** The pinned layout mirrors the skills directory, so the engine's relative loads resolve inside the copy. */
+const SKILL_NAME = 'ship-ticket';
+/** Cross-skill files the engine loads (security-plan.mjs: ../../vapt/controls.{mjs,json}); pinned when installed beside it. */
+const SIBLING_FILES = Object.freeze(['vapt/controls.mjs', 'vapt/controls.json']);
 
+/**
+ * The files under `start`, sorted by their POSIX path relative to `root`: `[{ rel, abs, exec }]`, test files excluded.
+ * Refuses a symbolic link anywhere in the tree (`runtime_symlink`): a pinned copy must hold bytes, never a pointer back into a
+ * mutable checkout.
+ */
 function treeFiles(root, start) {
   const out = [];
   const walk = (dir) => {
@@ -65,19 +64,41 @@ function treeFiles(root, start) {
     }
   };
   walk(start);
-  return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  return out;
+}
+const byRel = (files) => files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+
+/**
+ * What `init` pins from the installed skill at `skillDir`, in the pinned layout: the skill as `ship-ticket/...` (the whole
+ * directory when SKILL.md sits in it, else only its scripts/ subtree, never whatever directory happens to contain a bare
+ * copy) plus each SIBLING_FILES entry present beside it.
+ */
+function sourceFiles(skillDir) {
+  const own = existsSync(join(skillDir, 'SKILL.md')) ? treeFiles(skillDir, skillDir) : treeFiles(skillDir, join(skillDir, 'scripts'));
+  const files = own.map(f => ({ ...f, rel: `${SKILL_NAME}/${f.rel}` }));
+  for (const rel of SIBLING_FILES) {
+    const abs = join(dirname(skillDir), ...rel.split('/'));
+    let st = null;
+    try { st = lstatSync(abs); } catch { /* not installed */ }
+    if (st?.isFile()) files.push({ rel, abs, exec: false });
+  }
+  return byRel(files);
 }
 
-/** The content digest of a skill tree: sha256 over `<path>\0<sha256 of bytes>\n` per file, sorted by path. Hex. */
-export function treeDigest(root) {
+/** sha256 over `<path>\0<sha256 of bytes>\n` per file, sorted by path. Hex. */
+function digestOf(files) {
   const h = createHash('sha256');
-  for (const f of filesOf(root)) h.update(`${f.rel}\0${createHash('sha256').update(readFileSync(f.abs)).digest('hex')}\n`);
+  for (const f of files) h.update(`${f.rel}\0${createHash('sha256').update(readFileSync(f.abs)).digest('hex')}\n`);
   return h.digest('hex');
 }
+/** The digest `init` records for the installed skill at `skillDir`. */
+export const sourceDigest = (skillDir) => digestOf(sourceFiles(skillDir));
+/** The digest of a pinned copy: every file in it. */
+export const pinnedDigest = (dir) => digestOf(byRel(treeFiles(dir, dir)));
 
 /** Whether `dir` holds exactly the tree of `hex` (a real directory, no link, every byte matching). Never throws. */
 function verified(dir, hex) {
-  try { return lstatSync(dir).isDirectory() && treeDigest(dir) === hex; } catch { return false; }
+  try { return lstatSync(dir).isDirectory() && pinnedDigest(dir) === hex; } catch { return false; }
 }
 
 /** Copies `source`'s tree into a fresh directory in `root` and moves it to `<root>/<hex>`; returns that path. */
@@ -86,13 +107,13 @@ function materialize(source, root, hex, provenance) {
   const final = join(root, hex);
   const tmp = join(root, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   try {
-    for (const f of filesOf(source)) {
+    for (const f of sourceFiles(source)) {
       const to = join(tmp, ...f.rel.split('/'));
       mkdirSync(dirname(to), { recursive: true });
       writeFileSync(to, readFileSync(f.abs), { mode: f.exec ? 0o755 : 0o644 });
     }
     // The copy must be what was hashed: an installed file edited between hashing and copying fails here, not later.
-    if (treeDigest(tmp) !== hex) throw coded('runtime_source_changed', `the skill at ${source} changed while it was being pinned; nothing was recorded`);
+    if (pinnedDigest(tmp) !== hex) throw coded('runtime_source_changed', `the skill at ${source} changed while it was being pinned; nothing was recorded`);
     if (existsSync(final) || isLink(final)) {
       if (verified(final, hex)) return final; // another process pinned the same version first
       renameSync(final, join(root, `.corrupt-${hex.slice(0, 12)}-${randomBytes(6).toString('hex')}`));
@@ -122,7 +143,7 @@ function sourceClean(skillDir) {
  * copy is shared by every run of the repository on the same version (content-addressed) and is never modified.
  */
 export function pinRuntime(repoRoot, skillDir, skillCommit) {
-  const hex = treeDigest(skillDir);
+  const hex = sourceDigest(skillDir);
   const root = runtimeRoot(repoRoot);
   const dir = join(root, hex);
   if (!verified(dir, hex)) materialize(skillDir, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: skillCommit,
@@ -161,13 +182,13 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
   if (!hex || !HEX.test(hex)) throw coded('runtime_unavailable', `the run records a malformed runtime ${JSON.stringify(S.runtime)}; nothing was run (archive it to copy it out)`);
   const dir = join(root, hex);
   const self = skillDirOf(selfUrl);
-  const entry = (d) => pathToFileURL(join(d, 'scripts', 'run-engine.mjs')).href;
+  const entry = (d) => pathToFileURL(join(d, SKILL_NAME, 'scripts', 'run-engine.mjs')).href;
   const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
-  if (real(self) === real(dir)) return null; // already the pinned copy
+  if (real(self) === real(join(dir, SKILL_NAME))) return null; // already the pinned copy
   if (verified(dir, hex)) return entry(dir);
   // Missing or altered: rebuild it when the installed skill is byte-identical to the pinned version.
   let installed = null;
-  try { installed = treeDigest(self); } catch { /* unreadable installed tree: not a rebuild source */ }
+  try { installed = sourceDigest(self); } catch { /* unreadable installed tree: not a rebuild source */ }
   if (installed === hex) {
     materialize(self, root, hex, { schema: 'ship-ticket-runtime-v1', digest: `sha256:${hex}`, skill_commit: commit, source_clean: sourceClean(self),
       pinned_at: new Date().toISOString(), rebuilt: true });

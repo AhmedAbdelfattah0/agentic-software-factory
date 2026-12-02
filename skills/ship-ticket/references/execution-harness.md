@@ -502,8 +502,36 @@ present but malformed value is also refused. A state without the key is version 
 back-filled, so existing runs behave exactly as before. `archive` stays open, so a run that no
 installed engine can resume can still be copied out.
 
-This is **not executable pinning**: the engine's scripts still run from disk as installed. A
-version records which semantics a run started under; it does not keep the code for them. A later
+**Runtime pinning (ASTF-131).** A run started by an engine with this change also keeps the code it
+started on. `init` copies the skill directory the engine runs from (every file except `*.test.mjs`
+and `*.test-helper.mjs`; only `scripts/` when no `SKILL.md` sits beside it) into a content-addressed
+store in the repository's git common dir, `<git-common-dir>/ai-skills/ship-ticket/runtime/<hex>/`,
+and records `runtime: { digest: "sha256:<hex>" }` in the state beside `skill_commit`. The digest is
+sha256 over each file's relative path and sha256, sorted by path. Every later command of the run,
+invoked through the installed `run-engine.mjs`, reads the state, verifies the pinned copy's bytes
+against the digest and runs the copy's `main` in the same process (same pid, process group and lock
+identity). An explicit `update` of the installed skill therefore never changes what an active run
+executes, and a new run starts on the updated version.
+
+- A pinned copy that is missing or altered is rebuilt when the installed skill has exactly that
+  digest. Otherwise every command except `archive` is refused with `runtime_unavailable`, naming the
+  run's `skill_commit`, and nothing is written (a `gate` reports it as a gate refusal, exit 2; other
+  commands exit 1). To recover, check that commit out in the installed checkout and re-run the
+  command, or archive the run: `archive` stays open and runs on the installed engine.
+- A run whose state has no `runtime` (started before this change) runs on the installed engine as
+  before and is never back-filled. `init` and `preflight` always run on the installed engine.
+- Anything that keeps the state from being read (no repository, no state, an ambiguous placement,
+  unparsable JSON) falls through to the installed engine, which reports it as before.
+- The pin covers `run-engine.mjs` and every module or sibling script it loads from its own
+  directory. Scripts the orchestrator calls directly (`carrier.mjs`, `run-log.mjs`, `usage.mjs` and
+  the others) still run as installed.
+- Rollback boundary: an engine without this change ignores `runtime` and runs a pinned run on the
+  installed code, as every engine did before. The pinned copies are inert files; deleting
+  `runtime/` only forces a rebuild or a `runtime_unavailable` refusal for runs that need them.
+- Traceability: engine usage rows carry the run's `skill_commit` and `runtime_digest`; run-log
+  start and end rows carry `skill_commit` of the `run-log.mjs` that wrote them.
+
+The policy version still matters: it records which semantics a run started under. A later
 change to semantics must add a version and keep the old version's code path reachable through its
 flags. Otherwise it must drop the old version, so that old runs are refused rather than silently
 re-interpreted.

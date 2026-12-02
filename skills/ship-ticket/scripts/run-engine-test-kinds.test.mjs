@@ -335,11 +335,13 @@ function mainEngine(t) {
   assert.ok(existsSync(cli), 'the extracted origin/main engine exists');
   return cli;
 }
-const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'skill_commit', 'at', 'duration_ms', 'event_id']);
+// ASTF-131: origin/main's engine records no runtime pin and no version on usage rows; skill_commit differs by checkout anyway
+const RUN_VERSION = new Set(['runtime', 'runtime_digest', 'skill_commit']);
+const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'at', 'duration_ms', 'event_id']);
 // the NUL-prefixed pre-snapshot entries (HEAD/stash integrity) did not exist on origin/main: not part of the differential
 function normal(v, root) {
   if (Array.isArray(v)) return v.map(x => normal(x, root));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('\0')).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('\0') && !RUN_VERSION.has(k)).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
   // sha256: digests hash path-dependent bytes (the DAG names absolute prompt files; the plan names the DAG digest), so they
   // differ between two temp roots; candidate ids (bare hex over repository bytes) and every other value are compared as is.
   return typeof v === 'string' ? v.split(root).join('<root>').replace(/sha256:[0-9a-f]{64}/g, '<sha256>').replace(/att-[0-9a-f-]{36}/g, '<att>').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<ts>') : v;

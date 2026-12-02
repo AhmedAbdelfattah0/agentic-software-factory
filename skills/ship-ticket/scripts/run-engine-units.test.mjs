@@ -60,7 +60,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents } from './engine-test-fixture.mjs';
-import { legacyPlacement } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -111,7 +111,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
-  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; });
+  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; }); // ASTF-131: nor the runtime pin
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -131,6 +131,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.equal(record.state.policy_version, 1);
   assert.match(record.state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete record.state.policy_version; delete record.state.skill_commit;
+  record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
   const got = normalizer(fx.root)(record);
   assert.equal(got.outputs.find(o => o.name === 'ship-ready').status, 0, J(got.outputs.at(-3)));
   if (process.env.UPDATE_GOLDEN === '1') { writeFileSync(GOLDEN, J(got, null, 1) + '\n'); return; }
@@ -144,6 +145,7 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   const { fx, record } = goldenRun(t, { legacy: true });
   assert.equal(Object.hasOwn(record.state, 'policy_version'), false, 'policy_version is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'skill_commit'), false, 'skill_commit is not back-filled');
+  assert.equal(Object.hasOwn(record.state, 'runtime'), false, 'runtime is not back-filled');
   const got = normalizer(fx.root)(record); // nothing stripped: the legacy run must equal the golden as it stands
   const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
   assert.equal(J(got, null, 1), J(want, null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');
