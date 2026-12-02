@@ -227,9 +227,11 @@ delivery obligations that apply to the ticket, never CI alone. A tracker item
 reaches its completed-category state exactly once, and only after every
 applicable delivery obligation is met: the PR is merged and, where a deployment is
 required, the deployment is verified. A deployment is required when the approved
-plan or the ticket's acceptance criteria name one. The Factory has no deployment
-verification step and merge never authorizes deployment, so a required deployment
-is verified, and the item closed, by the owner.
+plan or the ticket's acceptance criteria name one, or when the merge record lists
+a deployment obligation that native policy attaches to the merge
+(`deploy_obligations`; `unknown` counts as required). The Factory has no
+deployment verification step, so a required deployment is verified, and the item
+closed, by the owner.
 
 **Temporary limitation, not the target design.** Owner-managed closure when a
 deployment is required exists only because the Factory cannot yet deploy and

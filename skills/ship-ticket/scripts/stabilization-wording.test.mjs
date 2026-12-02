@@ -205,3 +205,34 @@ test('ASTF-132: no instruction anywhere closes the tracker on green CI', () => {
     for (const re of OLD) assert.ok(!re.test(text), `${f}: still matches ${re}`);
   }
 });
+
+test('ASTF-154: one Automatic/Manual delivery choice, asked once and recorded; native policy governs; coupled deployments are obligations', () => {
+  const ship = doc('ship.md'), plan = doc('plan.md');
+  assert.ok(skill.includes('ask ONCE for the delivery choice: Manual (Owner Merge, the default: prepare and validate the PR, then wait for the owner\'s "merge"; it never merges or deploys) or Automatic (Automatic Merge). There is no per-class scope: the repository\'s native policy (branch protection, required checks, deployment environments) governs. The choice is recorded and holds for the whole run; on resume read the recorded choice and never ask again.'));
+  assert.ok(skill.includes('Automatic is never inferred, never extends a credential and never overrides branch protection.'));
+  assert.ok(plan.includes('the delivery choice (`owner` for Manual or `automatic` for Automatic, asked once, with no per-class scope)'));
+  assert.ok(ship.includes('or when the merge record lists a deployment obligation that native policy attaches to the merge (`deploy_obligations`; `unknown` counts as required).'));
+});
+
+test('ASTF-154: no per-class merge scope or "deploy is a separate decision" wording survives anywhere', () => {
+  // the same tree the ASTF-132 negative pin walks: skills/ and docs/ markdown (vendor skipped) and the root guidance files
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'vendor') continue;
+      const p = `${d}${e.name}`;
+      if (e.isDirectory()) walk(`${p}/`);
+      else if (e.name.endsWith('.md')) files.push(p);
+    }
+  };
+  walk(`${root}skills/`);
+  walk(`${root}docs/`);
+  for (const f of ['AGENTS.md', 'README.md', 'KNOWN-ISSUES.md']) files.push(`${root}${f}`);
+  assert.ok(files.length > 20, `walked ${files.length} files`);
+  const banned = [/yes or no for each sensitive class/i, /`all` alone never covers/i, /outside the (stated )?scope is (parked|`needs-owner-authority`)/i, /Deploy is always a separate decision/i,
+    /Deploy is never implied/i, /merge never authorizes deployment/i, /merge_scope\.deploy_environments/, /`STANDARD-only`/];
+  const hits = [];
+  for (const f of files) { const t = flat(readFileSync(f, 'utf8')); for (const re of banned) if (re.test(t)) hits.push(`${f.slice(root.length)}: ${re}`); }
+  assert.deepEqual(hits, []);
+});

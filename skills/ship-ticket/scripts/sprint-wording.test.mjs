@@ -109,7 +109,7 @@ test('negative pins: no primary-review-alone path, no Factory merge of migration
   assert.ok(!/primary (review|coverage) alone/i.test(sprint));
   assert.ok(!/factory merges (the )?migrations/i.test(sprint));
   assert.ok(!/migrations[^.]*\b(may|can) be merged by the factory/i.test(sprint));
-  has(sprint, 'A sensitive class the scope does not name is not covered, and `all` alone never covers one.');
+  assert.ok(!/per-class (scope|matrix) (covers|approves)/i.test(sprint));
 });
 
 test('final micro-commit rules', () => {
@@ -129,7 +129,7 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
   has(sprint, 'States: `pending`, `planned`, `approved`, `running`, `ship_ready`, `merged`, `waiting`, `excluded`, `parked`.');
   has(sprint, '`excluded` means not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`.');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
-  has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), merge mode and scope, ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
+  has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), the delivery choice (Manual or Automatic), ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
   has(sprint, 'Two units, counted separately: tickets and second-reviewer runs (the Fable exception budget is counted in runs). Wall-clock duration is not a cap unit (owner decision D10)');
   assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
     has(sprint, 'A `merged` or `ship_ready` entry records the PR number, the merge commit and the date it was verified.');
@@ -137,7 +137,7 @@ test('queue states, header reconciliation, cap units, verification evidence', ()
 
 test('one consolidated question list before any plan approval', () => {
   has(sprint, 'Before any plan approval, send the owner ONE list');
-  has(sprint, 'the merge-mode question, the cap, and the second-reviewer check');
+  has(sprint, 'the delivery-choice question (Manual or Automatic), the cap, and the second-reviewer check');
 });
 
 test('queue file: location, never committed, header, columns, states', () => {
@@ -154,13 +154,16 @@ test('unified plan: ONE approval; ticket plan files, digests and STARTs are inte
   has(sprint, 'Waves are the proposed execution order, not an approval boundary');
 });
 
-test('merge mode (H6 Group M): one run-start strategy, Owner Merge default, explicit per-class scope, needs-owner-authority, deploy separate, gates', () => {
-  has(sprint, 'Merge is always opt-in. The merge strategy is selected once at the start of every run, in the unified plan (for a single ticket, before START): `owner` (Owner Merge) or `automatic` (Automatic Merge). With no selection, the strategy is Owner Merge.');
-  has(sprint, 'Automatic Merge states its scope explicitly: the tickets it covers (`all` or `STANDARD-only`) and a separate yes or no for each sensitive class (migrations, payments, RLS, deployment prerequisites).');
-  has(sprint, 'A sensitive class the scope does not name is not covered, and `all` alone never covers one.');
+test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, Manual default, no per-class scope, native policy governs, gates', () => {
+  has(sprint, 'Merge is always opt-in. The delivery choice is made once at the start of every run, in the unified plan (for a single ticket, before START): Manual (`owner`, Owner Merge) or Automatic (`automatic`, Automatic Merge). With no selection, the choice is Manual; Automatic is never inferred.');
+  has(sprint, 'a resumed run reads the recorded choice and never asks again, and changing it mid-run is a plan change.');
+  has(sprint, 'There is no per-class scope or re-approval matrix: a sensitive change (migrations, payments, RLS) is governed by the repository\'s native policy (branch protection, required checks and reviews, deployment environments) together with the conditions below.');
+  has(sprint, 'Under Manual the Factory prepares and validates the PR and waits for the owner; it never merges or deploys.');
   has(sprint, 'an exact-head primary review and an independent second-opinion PASS; the local gates exit 0;');
-  has(sprint, 'A ticket outside the stated scope is parked with reason `needs-owner-authority`. The run is never switched to Owner Merge.');
-  has(sprint, 'Merge never authorizes deployment. Deploy is always a separate decision.');
+  has(sprint, 'every check and rule the base branch\'s native protection requires; and the effective merge-to-deploy coupling, read before the merge, is determined.');
+  has(sprint, 'Each environment the merge deploys to under native policy is recorded as a deployment obligation of the ticket');
+  has(sprint, 'the Factory never extends a credential or overrides branch protection.');
+  has(sprint, 'An unreadable provider response is a wait; a readable coupling that cannot be determined parks the ticket with reason `needs-owner-authority`. The run is never switched to Manual.');
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
@@ -179,8 +182,8 @@ test('extended-run preflight and cold resume', () => {
 
 test('SKILL.md additions', () => {
   has(skill, 'For a sprint or board link, or an explicit ticket list for an extended run, also load [references/sprint.md](references/sprint.md).');
-  has(skill, 'ask ONCE for the merge strategy');
-  has(skill, 'never a silent Owner Merge');
+  has(skill, 'ask ONCE for the delivery choice');
+  has(skill, 'on resume read the recorded choice and never ask again');
   has(skill, 'Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.');
   has(skill, 'Sprint or extended run: read the queue file under `<git-common-dir>/ai-skills/ship-ticket/sprints/` and the existing artifacts, then name the next permitted action');
 });

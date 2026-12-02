@@ -20,7 +20,7 @@ const B = '<!-- RUN-STATE:BEGIN -->', E = '<!-- RUN-STATE:END -->';
 
 // ---- fixtures ----------------------------------------------------------------------------------------------------------
 const tk = (key, over = {}) => ({ key, plan: `.specs/plans/${key}.md`, run_id: `run-${key}`, worktree: `/work/${key}`, branch: `feat/${key}`, deps: [], dep_mode: 'ship_ready', resources: [], ...over });
-const manifest = (tickets = [tk('T1'), tk('T2'), tk('T3', { deps: ['T1'] })], over = {}) => ({ schema: 'ship-ticket-wave-v1', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets, ...over });
+const manifest = (tickets = [tk('T1'), tk('T2'), tk('T3', { deps: ['T1'] })], over = {}) => ({ schema: 'ship-ticket-wave-v2', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets, ...over });
 const codesOf = (m, mod = real) => mod.validateManifest(m).problems.map((p) => p.code);
 const plan = (narrative, events = []) => `${narrative}${[B, ...events.map((e) => JSON.stringify(e)), E, ''].join('\n')}`;
 const planFor = (t, line, over = {}) => {
@@ -78,21 +78,23 @@ const S = {
     assert.equal(m.mergeStrategyOf(manifest()), 'owner');
     assert.equal(m.mergeStrategyOf(manifest(undefined, { merge_strategy: 'automatic' })), 'automatic');
   },
-  merge_scope_and_class(m) {
-    // PR-6b (AC1/AC4): the explicit Automatic Merge scope; every sensitive class an explicit boolean; only under automatic
+  merge_class_and_retired_scope(m) {
+    // ASTF-154 (B31): `merge_strategy` is the one delivery choice; the per-class `merge_scope` matrix is retired, and the closed
+    // schema refuses it under either choice, so no manifest can carry a per-class re-approval
     const scope = { tickets: 'all', migrations: false, payments: false, rls: false, deployment_prerequisites: false, deploy_environments: [] };
-    const auto = (over = {}, tickets) => manifest(tickets, { merge_strategy: 'automatic', merge_scope: { ...scope, ...over } });
-    assert.deepEqual(codesOf(auto(), m), []);
-    assert.deepEqual(codesOf(auto({ tickets: 'STANDARD-only', payments: true, deploy_environments: ['staging', 'production-backup'] }), m), []);
-    assert.deepEqual(codesOf(manifest(undefined, { merge_scope: scope }), m), ['wave_merge_scope_invalid'], 'a scope without automatic');
-    assert.deepEqual(codesOf(manifest(undefined, { merge_strategy: 'owner', merge_scope: scope }), m), ['wave_merge_scope_invalid']);
-    for (const tickets of ['ALL', 'standard-only', '']) assert.deepEqual(codesOf(auto({ tickets }), m), ['wave_merge_scope_invalid'], tickets);
-    for (const deploy_environments of [['a', 'a'], [''], ['x\ny']]) assert.deepEqual(codesOf(auto({ deploy_environments }), m), ['wave_merge_scope_invalid'], JSON.stringify(deploy_environments));
-    const { rls, ...noRls } = scope; // a class with no stated yes/no is not a scope (the closed schema requires each key)
-    assert.deepEqual(codesOf(manifest(undefined, { merge_strategy: 'automatic', merge_scope: noRls }), m), ['wave_schema_invalid']);
-    assert.deepEqual(codesOf(auto({ rls: 'yes' }), m), ['wave_schema_invalid']);
-    assert.deepEqual(codesOf(auto({ extra: true }), m), ['wave_schema_invalid']);
-    const cls = (merge_class) => codesOf(auto({}, [tk('T1', { merge_class })]), m);
+    assert.deepEqual(codesOf(manifest(undefined, { merge_strategy: 'automatic' }), m), [], 'explicit Automatic alone is a complete choice');
+    for (const merge_strategy of ['automatic', 'owner', undefined])
+      assert.deepEqual(codesOf(manifest(undefined, { ...(merge_strategy ? { merge_strategy } : {}), merge_scope: scope }), m), ['wave_schema_invalid'], String(merge_strategy));
+    assert.ok(!m.MANIFEST_CODES.includes('wave_merge_scope_invalid'), 'no scope validation remains');
+    // a v1 manifest was approved under the per-class scope (automatic without a scope covered nothing): its bytes never gain
+    // merge authority; Automatic needs a re-approved v2 manifest. v1 Manual keeps its bytes, digest and meaning.
+    const v1 = (over) => manifest(undefined, { schema: 'ship-ticket-wave-v1', ...over });
+    assert.deepEqual(codesOf(v1({ merge_strategy: 'automatic' }), m), ['wave_delivery_reapproval']);
+    assert.deepEqual(codesOf(v1({ merge_strategy: 'owner' }), m), []);
+    assert.deepEqual(codesOf(v1({}), m), []);
+    assert.deepEqual(codesOf(manifest(undefined, { schema: 'ship-ticket-wave-v3' }), m), ['wave_schema_invalid']);
+    // `merge_class` stays an optional description (the migration merge order reads it); it never gates a merge
+    const cls = (merge_class) => codesOf(manifest([tk('T1', { merge_class })], { merge_strategy: 'automatic' }), m);
     assert.deepEqual(cls({ profile: 'STANDARD', sensitive: [] }), []);
     assert.deepEqual(cls({ profile: 'ELEVATED', sensitive: ['migrations', 'rls'] }), []);
     for (const bad of [{ profile: 'HIGH', sensitive: [] }, { profile: 'STANDARD', sensitive: ['db'] }, { profile: 'STANDARD', sensitive: ['rls', 'rls'] }])
@@ -421,8 +423,7 @@ const MUTANTS = [
   ['release-mode-automated-accepted', "export const RELEASE_MODES = Object.freeze(['manual']);", "export const RELEASE_MODES = Object.freeze(['manual', 'automated']);", ['release_mode_enum']],
   ['release-mode-never-checked', 'if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode))', 'if (false)', ['release_mode_enum']],
   ['merge-strategy-unchecked', "if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy))", 'if (false)', ['merge_strategy_and_width_reason']],
-  ['merge-scope-without-automatic', "if (m.merge_strategy !== 'automatic') add('wave_merge_scope_invalid'", "if (false) add('wave_merge_scope_invalid'", ['merge_scope_and_class']],
-  ['merge-class-classes-unchecked', '|| !t.merge_class.sensitive.every((c) => SENSITIVE_CLASSES.includes(c))', '', ['merge_scope_and_class']],
+  ['merge-class-classes-unchecked', '|| !t.merge_class.sensitive.every((c) => SENSITIVE_CLASSES.includes(c))', '', ['merge_class_and_retired_scope']],
   ['publication-unchecked', "if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication))", 'if (false)', ['publication_authorization']],
   ['width-reason-unchecked', "if (m.width_reason !== undefined && !safeReason(m.width_reason))", 'if (false)', ['merge_strategy_and_width_reason']],
   ['review-routes-unchecked', 'for (const p of routeProblems(m.review_routes)) add(', 'for (const p of [] ?? routeProblems(m.review_routes)) add(', ['review_routes_shape']],
