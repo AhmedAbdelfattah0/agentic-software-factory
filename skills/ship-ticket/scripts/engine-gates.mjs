@@ -24,7 +24,7 @@ import { runnerDeps, unverified, truncation } from './engine-units.mjs';
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure } from './engine-prove.mjs'; // S5, B02, B59
+import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, failureRow, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 
@@ -299,9 +299,10 @@ async function reviewGate(E, input, candidate) {
  * otherwise it stays 'unknown' with a durable quiescence_unknown judgment and nothing is recorded.
  * The caller records LOCAL_PROOF only after re-verifying the binding and the candidate.
  */
-export async function runProof(E, { only = null, resolved = null } = {}) { // S5: `only` (prove's re-run set), `resolved` (the fingerprinted executables it runs); per-entry deadlines with config.earlyChecks
+export async function runProof(E, { only = null, resolved = null, failures = null } = {}) { // S5: `only` (prove's re-run set), `resolved` (the fingerprinted executables it runs); per-entry deadlines with config.earlyChecks; B59 `failures` { inputs, phase }
   const run = runnerDeps(E).spawnRunner;
   const commands = [], runs = [];
+  let failed = null; // B59: this run's failure record, written with the envelope of each failed command (never after it)
   for (const [name, c] of Object.entries(E.S.config.testCommands ?? {})) {
     if (only && !only.has(name)) continue;
     const timeoutMs = entryTimeout(E.S, c);
@@ -333,12 +334,21 @@ export async function runProof(E, { only = null, resolved = null } = {}) { // S5
     commands.push({ name, cmd: c.cmd, args: [...args], exit_code: result.exitCode,
       result: result.exitCode === 0 && !result.timedOut ? 'pass' : 'fail', ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}),
       ...(earlyChecksOn(E.S) ? { timed_out: result.timedOut === true, timeout_ms: timeoutMs, attempt_id: a.attempt_id } : {}) });
+    // B59 (ASTF-183): a failed command's record is in the same state as its envelope (committed together, at the next attempt's
+    // intent or below), so neither a crash nor a later refusal (quiescence_unknown) loses it
+    if (failures && commands.at(-1).result !== 'pass') failed = recordProofFailure(E, failed, [failureRow(commands.at(-1), a.attempt_id)], failures.inputs, failures.phase);
+  }
+  // Policy 2 only: the parsed status of every effective pair spec (only pass proves; legacy proof bytes unchanged).
+  const specs = securityOn(E.S) ? securityEvents(E.S).pairs.flatMap(p => p.specs) : null;
+  const spec_results = specs && (successionOn(E.S) ? specResults(specs, runs, { parser: parserOf(E.S) }) : specResults(specs, runs)); // PR-4b: parser 2 on succession runs
+  if (failures) {
+    // B59: a mandatory spec this run did not prove (skipped, missing, failing, truncated) is a verification failure too
+    const bad = (spec_results ?? []).filter(r => r.status !== 'pass').map(r => ({ name: `spec ${r.file} :: ${r.name}`, exit_code: null, spec_status: r.status, class: 'verification' }));
+    failed = recordProofFailure(E, failed, bad, failures.inputs, failures.phase);
+    consumeRerun(E); // the run is complete: a diagnosed re-run is spent
   }
   await E.commit();
-  // Policy 2 only: the parsed status of every effective pair spec (only pass proves; legacy proof bytes unchanged).
-  if (!securityOn(E.S)) return { commands };
-  const specs = securityEvents(E.S).pairs.flatMap(p => p.specs);
-  return { commands, spec_results: successionOn(E.S) ? specResults(specs, runs, { parser: parserOf(E.S) }) : specResults(specs, runs) }; // PR-4b: parser 2 on succession runs
+  return spec_results ? { commands, spec_results } : { commands };
 }
 
 export const proven = (S, candidate) => S.local_proof?.candidate_id === candidate && S.local_proof.commands.length > 0
@@ -447,10 +457,9 @@ async function shipReadyGate(E, input, candidate) {
     if (held) return held; // (an owed RED never reaches here: red_missing is among v.reasons)
     // S5 runs the fingerprinted file; the default path runs the declared command (argv[0] unchanged), which the OS-faithful lookup
     // resolves to the fingerprinted file (B02; a change between the fingerprint and the exec is the stated limit)
-    const { refusal, commands, spec_results } = await runProof(E, { resolved: earlyChecksOn(S) ? inputsBefore.resolved : undefined });
+    // B59: a failure is kept whatever follows (a re-run, an unbind or a drift drop never erases it), bound to the inputs it ran with
+    const { refusal, commands, spec_results } = await runProof(E, { resolved: earlyChecksOn(S) ? inputsBefore.resolved : undefined, failures: { inputs: inputsBefore, phase: 'ship-ready' } });
     if (refusal) return refusal;
-    // B59: the failure is kept whatever follows (a re-run, an unbind or a drift drop never erases it), bound to the inputs it ran with
-    if (recordProofFailure(E, commands, inputsBefore, 'ship-ready')) await E.commit();
     // The proof ran repository commands, which can move config.base (an empty commit): forget the base
     // redChanges cached for the pre-proof derivation, so the post-proof control_pairs re-resolve it.
     E.baseCommit = undefined;
@@ -528,7 +537,8 @@ async function shipReadyGate(E, input, candidate) {
     note(S, 'LOCAL_PROOF', { candidate_id: candidate, passed: commands.length > 0 && commands.every(c => c.result === 'pass') });
     v = gateShipReady({ state: E.S, current });
   } else if (input.proof_diagnosis !== undefined) { // B59: a diagnosis applies only to the proof run it unblocks (never stored ahead of a failure)
-    return gateNo('proof_diagnosis_invalid', [`proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : v.reasons.join(', ')})`], { judgment_point: true });
+    return gateNo('proof_diagnosis_invalid', [...(v.ok ? [] : v.reasons), `proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : 'see the other reasons'})`],
+      { judgment_point: true, ...(v.ok ? {} : { missing: v.missing }) }); // ASTF-124: an owed RED (red_missing) stays among the reasons
   }
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;

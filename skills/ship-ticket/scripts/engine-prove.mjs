@@ -198,40 +198,63 @@ export function unbindStaleProof(E, candidate, same = sameInputs) {
  * B59 (ASTF-183): a failing proof is never re-executed on unchanged code until it passes.
  *
  * Every proof run with a non-pass command appends a failure record to S.proof_failures (append-only: never overwritten by a re-run,
- * an unbind or a drift drop), keyed to the code it ran on (candidate, base commit, merge base) with the environment and command
+ * an unbind or a drift drop), keyed to the code it ran on (candidate and merge base; the base tip beside it) with the environment and command
  * identities beside it. A failed command is classified from its envelope:
  *   - 'infrastructure': the runner never started it (spawn failure: an error, no typed refusal code, no exit code, no timeout).
  *     Nothing was verified, so the next gate re-runs it automatically (the unit checks' UNIT_CHECK_RETRY predicate);
  *   - 'verification': it ran and did not pass (non-zero exit, a timeout, a signal, a typed runner refusal).
  * While a record with a verification failure on the CURRENT code (sameCode) is unresolved, `gate ship-ready` and `gate prove`
  * refuse to run the proof (proof_failure_unresolved, a judgment point). It resolves in one of two ways:
- *   - remediation that changes the code (a fixed defect or a fixed flaky test: a new candidate, or a moved base): the record no
- *     longer matches. An environment or executable change alone does NOT release it (it is not the code under test);
+ *   - remediation that changes the code (a fixed defect or a fixed flaky test: a new candidate, or a new merge base after a
+ *     rebase): the record no longer matches. A base tip that advanced without HEAD moving, an environment or an executable change
+ *     alone does NOT release it (none is the code under test);
  *   - a diagnosis input `proof_diagnosis: { failure, classification, diagnosis, remediation }` naming that record. Only
- *     'transient_infrastructure' permits a re-run of the unchanged code, and it is consumed by exactly that one run (its failure
- *     needs a new diagnosis); 'flaky_test' and 'implementation_defect' are recorded and the re-run is still refused, since their
- *     remediation changes the code. A diagnosis naming no unresolved record of the current code is refused (no pre-authorization).
+ *     'transient_infrastructure' permits a re-run of the unchanged code, and it is consumed by exactly that one run once the
+ *     proof actually ran (its failure needs a new diagnosis); 'flaky_test' and 'implementation_defect' are recorded and FINAL for
+ *     that record: the re-run is refused, and no later diagnosis relabels it, since their remediation changes the code. A diagnosis naming no unresolved record of the current code is refused (no pre-authorization).
  * No count or duration bounds any of this. LIMIT: the engine records the diagnosis; it cannot verify that it is true.
  */
 /** A failed command row the runner never started (spawn failure): infrastructure, not a verification result. */
 export const infraFailure = (c) => typeof c.error === 'string' && c.error.length > 0 && !c.error_code && c.exit_code == null && c.timed_out !== true;
-const sameCode = (r, inputs) => r.candidate_id === inputs.candidate_id && r.base_commit === inputs.base_commit && r.merge_base === inputs.merge_base;
+// The code under test: the delta (candidate id) and the commit it is measured from (merge base). NOT the base tip: a branch base can
+// advance (a fetch) while HEAD, the merge base and the candidate stay the same, and that tests nothing new.
+const sameCode = (r, inputs) => r.candidate_id === inputs.candidate_id && r.merge_base === inputs.merge_base;
 const unresolved = (r) => r.failed.some(f => f.class === 'verification') && !r.rerun;
 
-/** Append the failure record of a proof run (`commands` as run, `inputs` before it) when any command did not pass. Returns it or null. */
-export function recordProofFailure(E, commands, inputs, phase) {
-  const failed = commands.filter(c => c.result !== 'pass' && c.reused !== true);
-  if (!failed.length) return null;
+/** The failure row of a proof command that did not pass (`attempt_id`: its runner attempt). */
+export const failureRow = (c, attempt_id) => ({ name: c.name, exit_code: c.exit_code ?? null, ...(c.timed_out ? { timed_out: true } : {}), ...(c.error ? { error: c.error } : {}),
+  ...(c.error_code ? { error_code: c.error_code } : {}), ...(attempt_id ? { attempt_id } : {}), class: infraFailure(c) ? 'infrastructure' : 'verification' });
+
+/**
+ * Add failure `rows` of one proof run to its record `rec` (created on the first failure; `inputs` are the inputs before the run).
+ * The caller commits it with the state change that made it (runProof: with the attempt envelope). Returns the record.
+ */
+export function recordProofFailure(E, rec, rows, inputs, phase) {
+  if (!rows.length) return rec;
   const S = E.S;
-  S.proof_failures ??= [];
-  const rec = { id: `proof-failure-${S.proof_failures.length + 1}`, phase, seq: S.seq, candidate_id: inputs.candidate_id, base_commit: inputs.base_commit,
-    merge_base: inputs.merge_base, environment_digest: inputs.environment_digest, commands: inputs.commands,
-    failed: failed.map(c => ({ name: c.name, exit_code: c.exit_code ?? null, ...(c.timed_out ? { timed_out: true } : {}), ...(c.error ? { error: c.error } : {}),
-      ...(c.error_code ? { error_code: c.error_code } : {}), ...(c.attempt_id ? { attempt_id: c.attempt_id } : {}), class: infraFailure(c) ? 'infrastructure' : 'verification' })) };
-  S.proof_failures.push(rec);
-  note(S, 'PROOF_FAILED', { failure: rec.id, candidate_id: rec.candidate_id, phase, verification: rec.failed.filter(f => f.class === 'verification').map(f => f.name),
-    infrastructure: rec.failed.filter(f => f.class === 'infrastructure').map(f => f.name) });
+  if (!rec) {
+    S.proof_failures ??= [];
+    rec = { id: `proof-failure-${S.proof_failures.length + 1}-${randomUUID().slice(0, 8)}`, phase, seq: S.seq, candidate_id: inputs.candidate_id, // unique across runs
+      base_commit: inputs.base_commit, merge_base: inputs.merge_base, environment_digest: inputs.environment_digest, commands: inputs.commands, failed: [] };
+    S.proof_failures.push(rec);
+  }
+  rec.failed.push(...rows);
+  note(S, 'PROOF_FAILED', { failure: rec.id, candidate_id: rec.candidate_id, phase, rows: rows.map(r => `${r.name}:${r.class}`) });
   return rec;
+}
+
+/**
+ * A run recorded before B59 has no S.proof_failures: its failing local proof of this code is taken in as the record it would have
+ * left (legacy), so an upgraded engine does not re-run it freely (the array then exists; a passing state stays without one).
+ */
+function migrateLegacyFailure(E, inputs) {
+  const S = E.S, lp = S.local_proof;
+  if (S.proof_failures !== undefined) return; // a B59 engine records every failure: no array means none was ever recorded
+  if (lp?.candidate_id !== inputs.candidate_id || !Array.isArray(lp.commands)) return;
+  if (lp.inputs?.merge_base !== undefined && lp.inputs.merge_base !== inputs.merge_base) return;
+  const rows = lp.commands.filter(c => c?.result !== 'pass' && c?.reused !== true).map(c => failureRow(c, c.attempt_id));
+  const rec = recordProofFailure(E, null, rows, { ...inputs, base_commit: lp.inputs?.base_commit ?? null }, 'legacy');
+  if (rec) rec.legacy = true;
 }
 
 /** The unresolved failure record that holds the proof of the current code (`inputs`), or null. */
@@ -242,6 +265,7 @@ export const proofFailureHold = (S, inputs) => (S.proof_failures ?? []).findLast
  * refusal. `input.proof_diagnosis` is validated and recorded on the record it names (the record is kept whatever the outcome).
  */
 export function proofHoldRefusal(E, inputs, input = {}) {
+  migrateLegacyFailure(E, inputs);
   const S = E.S, hold = proofFailureHold(S, inputs), d = input?.proof_diagnosis;
   if (d !== undefined) { // its shape is checked by gateInput (engine-dag.mjs); here, whom it names
     if (!hold || d.failure !== hold.id) return gateNo('proof_diagnosis_invalid', [`proof_diagnosis names ${J(d.failure)}, but ${hold ? `the unresolved failure of this code is ${hold.id}` : 'no failure of this code is unresolved'}`], { judgment_point: true });
@@ -249,10 +273,10 @@ export function proofHoldRefusal(E, inputs, input = {}) {
     note(S, 'PROOF_DIAGNOSED', { failure: hold.id, classification: d.classification });
   }
   if (!hold) return null;
-  const last = hold.diagnoses?.at(-1);
-  if (last?.classification === 'transient_infrastructure') {
-    hold.rerun = { seq: S.seq, classification: last.classification }; // consumed by this run: a failure of it is a new record
-    note(S, 'PROOF_RERUN_DIAGNOSED', { failure: hold.id });
+  const final = hold.diagnoses?.find(x => x.classification !== 'transient_infrastructure'); // flaky_test / implementation_defect: never relabelled
+  const last = final ?? hold.diagnoses?.at(-1);
+  if (!final && last?.classification === 'transient_infrastructure') {
+    E.proofRerun = hold; // consumed by consumeRerun once the proof has run (a refusal before or during the run spends nothing)
     return null;
   }
   const failed = hold.failed.filter(f => f.class === 'verification').map(f => `${f.name} (${f.timed_out ? 'timed out' : `exit ${f.exit_code}`}${f.error_code ? `, ${f.error_code}` : ''})`);
@@ -261,6 +285,15 @@ export function proofHoldRefusal(E, inputs, input = {}) {
     last ? `its diagnosis is ${last.classification}: the remediation changes the code (fix the defect or the flaky test), then the proof runs on the new candidate`
       : `diagnose it: remediate by changing the code, or record proof_diagnosis { failure: "${hold.id}", classification: ${PROOF_CLASSIFICATIONS.join('|')}, diagnosis, remediation } (only transient_infrastructure re-runs the unchanged code, once)`],
   { judgment_point: true, failure: hold.id });
+}
+
+/** After a proof ran to its result: the diagnosed hold it ran under (proofHoldRefusal) is consumed. */
+export function consumeRerun(E) {
+  const hold = E.proofRerun;
+  if (!hold) return;
+  E.proofRerun = undefined;
+  hold.rerun = { seq: E.S.seq, classification: 'transient_infrastructure' };
+  note(E.S, 'PROOF_RERUN_DIAGNOSED', { failure: hold.id });
 }
 
 /** The S5 fields of a proof record run with `inputs`: the inputs and one entry row per command. */
@@ -361,9 +394,8 @@ export async function proveGate(E, input, candidate, hooks) {
   const early = await runEarlyChecks(E, candidate, gen.id);
   if (early.refusal) return fail(early.refusal);
   const run = rerunSet(S, before, prior);
-  const ran = await hooks.runProof(E, { only: run, resolved: before.resolved });
+  const ran = await hooks.runProof(E, { only: run, resolved: before.resolved, failures: { inputs: before, phase: 'prove' } }); // B59: failures kept in its commit
   if (ran.refusal) return fail(ran.refusal);
-  if (recordProofFailure(E, ran.commands, before, 'prove')) await E.commit(); // B59: kept whatever follows
   E.baseCommit = undefined; // the commands may have moved config.base: nothing cached survives them
   const byName = new Map(ran.commands.map(c => [c.name, c]));
   const reused = new Set(Object.keys(S.config.testCommands ?? {}).filter(n => !run.has(n)));

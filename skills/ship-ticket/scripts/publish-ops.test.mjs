@@ -247,7 +247,7 @@ test('pure: ls-remote is read for the EXACT ref; PR adoption needs repo, head, b
 });
 
 test('pure: no publication before exact-candidate review PASS and SHIP_READY on the same candidate (publish_preconditions_unmet)', () => {
-  const ok = { ship_ready: { candidate_id: X, seq: 8 }, freeze: { candidate: X }, local_proof: { candidate_id: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
+  const ok = { ship_ready: { candidate_id: X, seq: 8 }, freeze: { candidate: X }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
   const n = { action: 'stop', code: 'owner_publish' };
   assert.equal(publishPreconditions(ok, n).ok, true);
   const Y = 'd'.repeat(64);
@@ -256,7 +256,8 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, review_chain: [...ok.review_chain, { kind: 'repair' }] }, n, 'a repair after the PASS'],
     [{ ...ok, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: Y }] }, n, 'PASS of another candidate'],
     [{ ...ok, freeze: { candidate: Y } }, n, 'freeze of another candidate'], [{ ...ok, local_proof: { candidate_id: Y } }, n, 'local proof of another'],
-    [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
+    [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'fail' }] } }, n, 'B59: a later proof of X failed'],
+    [{ ...ok, local_proof: { candidate_id: X, commands: [] } }, n, 'B59: a proof that ran nothing'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
 });
 

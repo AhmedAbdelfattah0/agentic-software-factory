@@ -317,20 +317,24 @@ test('T5 next never re-names a gate that refused; the same key twice with no pro
   assert.equal(n.out.stop_class, 'refused');
   assert.deepEqual(n.out.facts.key, { candidate_id: c, gate: 'ship-ready', code: 'missing_local_proof', subject: 'run' });
   assert.match(n.out.facts.at[0], /engine\.jsonl:\d+$/, 'the key\'s candidate comes from the engine log row');
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'missing_local_proof');
-  assert.ok(fx.readState().events.some(e => e.type === 'LOCAL_PROOF'), 'each refused call noted LOCAL_PROOF between the refusals: it is not progress');
+  // B59 (ASTF-183): the failed proof is held on the unchanged candidate: the next refusals carry proof_failure_unresolved
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failure_unresolved');
+  stopped(next(fx, { last: d.file }), 'gate_refused', 'SHIP_READY');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failure_unresolved');
+  assert.ok(fx.readState().events.some(e => e.type === 'PROOF_FAILED'), 'the failure note is not progress');
   n = next(fx, { last: d.file });
   stopped(n, 'no_progress', 'SHIP_READY');
-  assert.deepEqual(n.out.facts.key, { candidate_id: c, gate: 'ship-ready', code: 'missing_local_proof', subject: 'run' });
+  assert.deepEqual(n.out.facts.key, { candidate_id: c, gate: 'ship-ready', code: 'proof_failure_unresolved', subject: 'run' });
 
   ok(fx.cli('resume')); // unrelated records: a RESUME note and another gate's refusal
   assert.equal(fx.gate('review', passReview('rx-2', c)).out?.ok, false);
   stopped(next(fx, { last: d.file }), 'no_progress', 'SHIP_READY');
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'missing_local_proof');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failure_unresolved');
   stopped(next(fx, { last: d.file }), 'no_progress', 'SHIP_READY');
 
   rmSync(fx.flag);
-  ok(fx.gate('ship-ready', {}));
+  const failure = fx.readState().proof_failures[0].id;
+  ok(fx.gate('ship-ready', { proof_diagnosis: { failure, classification: 'transient_infrastructure', diagnosis: 'the flag file was a leftover of another run', remediation: 'removed it' } }));
   stopped(next(fx, { last: d.file }), 'owner_publish', 'owner_publish');
 });
 
@@ -808,4 +812,20 @@ test('T8 pure core: a binding judgment in a fresh drive output is an owner stop 
   assert.equal(n.code, 'approval_mismatch');
   assert.equal(n.phase, 'INIT');
   assert.equal(n.stop_class, 'owner');
+});
+
+test('B59 (ASTF-183) pure core: SHIP_READY is accepted only while the local proof of X passed (a later failed gate prove rebinds a failing proof to X)', () => {
+  const shipped = (commands) => (i) => {
+    i.S.review_chain = [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X }];
+    i.S.freeze = { candidate: X };
+    i.S.ship_ready = { candidate_id: X, seq: 3 };
+    i.S.local_proof = { candidate_id: X, commands };
+    i.S.events.push({ seq: 3, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' });
+  };
+  const ship = (over) => acceptedView(crafted(over)).phases.find(p => p.phase === 'SHIP_READY');
+  assert.equal(ship(shipped([{ name: 'unit', result: 'pass' }])).state, 'accepted', 'control: a passing proof of X');
+  const failed = ship(shipped([{ name: 'unit', result: 'fail' }]));
+  assert.equal(failed.state, 'not_accepted');
+  assert.equal(failed.code, 'ship_ready_stale');
+  assert.equal(ship(shipped([])).state, 'not_accepted', 'a proof that ran nothing proves nothing');
 });

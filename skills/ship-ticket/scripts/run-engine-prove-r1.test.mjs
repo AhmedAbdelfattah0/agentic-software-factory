@@ -3,7 +3,8 @@
  *   P1  an opted-in run records an early-checks policy version (core + EARLY_CHECKS_OFFSET); an engine without S5 (its table is
  *       PRE_EARLY_CHECKS_SEMANTICS) refuses to resume it, and a version/config disagreement is never resumed.
  *   R2  re-running a declared setup re-runs every consumer of its resource: no verdict is assembled from two setup executions.
- *   S3  security policy 2: prove (and REVIEW) refuse while a pair spec is skipped, missing or truncated (control_unproven).
+ *   S3  security policy 2: prove (and REVIEW) refuse while a pair spec is skipped, missing or truncated (control_unproven); B59: the
+ *       unproven spec is a recorded failure, so the next prove on unchanged code is held (proof_failure_unresolved).
  *   F4  an early check's output is never written to disk, also when its runner ends in quiescence_unknown; the refusal unbinds
  *       the earlier passing records (MINOR-5) and blocks later work.
  *   K5  a timed-out runner whose kill fails is reported a survivor within a bounded time (no lock held forever).
@@ -87,7 +88,10 @@ test('R2 a re-run setup re-runs every consumer of its resource, so both consumer
   ok(fx.cli('drive'));
   refused(fx.gate('prove', {}), 'proof_failed');
   writeFileSync(release, '');
-  ok(fx.gate('prove', {}));
+  // B59 (ASTF-183): the failed consumer is held on the unchanged candidate until diagnosed
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  const failure = fx.readState().proof_failures[0].id;
+  ok(fx.gate('prove', { proof_diagnosis: { failure, classification: 'transient_infrastructure', diagnosis: 'c2 waited for a release marker', remediation: 'released it' } }));
   assert.deepEqual(readFileSync(log, 'utf8').split('\n').filter(Boolean), ['seed', 'c1', 'c2', 'lint', 'seed', 'c1', 'c2'], 'the setup re-ran with BOTH consumers; lint was reused');
   const last = readFileSync(seen, 'utf8').split('\n').filter(Boolean).slice(-2).map(l => l.split(':')[1]);
   assert.equal(last[0], last[1], 'the accepted c1 and c2 verdicts read the same setup execution');
@@ -129,6 +133,11 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
     writeFileSync(join(fx.repo, file), file === 'src/flood.txt' ? 'yes' : fx.ids[2]);
     const p = refused(fx.gate('prove', {}), 'control_unproven');
     assert.ok(fx.readState().local_proof.commands.every(c => c.result === 'pass') || label === 'truncated', `${label}: the command itself passed`);
+    // B59 (ASTF-183): an unproven mandatory spec is a verification failure: the next prove does not re-run the unchanged code
+    const attempts = fx.readState().attempts.length;
+    refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+    assert.equal(fx.readState().attempts.length, attempts, `${label}: nothing re-ran`);
+    assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('spec ') && f.class === 'verification'), `${label}: the spec is recorded`);
     assert.match(p.out.reasons.join(' '), /is not proven by this proof/, label);
     ok(fx.gate('reassess', {}), 'reassess');
     refused(fx.gate('review', secReview(fx)), 'prove_required');

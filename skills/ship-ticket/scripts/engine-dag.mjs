@@ -562,9 +562,9 @@ const surfaceShape = (s) => isObj(s) && Object.keys(s).length === 4 && ['boundar
   && typeof s.boundary_id === 'string' && BOUNDARY_ID.test(s.boundary_id) && pairRoundTrips(s.boundary_id, 'VAPT-API-01')
   && nonEmptyString(s.kind) && nonEmptyString(s.path) && Array.isArray(s.principals) && s.principals.length > 0 && s.principals.every(nonEmptyString);
 
-/** The accepted input fields of each gate (exported for the supervisor, which passes only these to gate review). */
 /** B59 (ASTF-183): how a failed proof is diagnosed; only transient_infrastructure re-runs unchanged code (engine-prove.mjs proofHoldRefusal). */
 export const PROOF_CLASSIFICATIONS = ['transient_infrastructure', 'flaky_test', 'implementation_defect'];
+/** The accepted input fields of each gate (exported for the supervisor, which passes only these to gate review). */
 export const GATE_FIELDS = {
   red: ['node', 'command', 'specs', 'addendum'],
   reassess: ['classifications', 'surfaces'],

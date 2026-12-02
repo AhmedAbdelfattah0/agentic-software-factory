@@ -35,7 +35,7 @@
  *   REVIEW  the LAST review-chain record is an original or confirmation with outcome PASS on X and the
  *     freeze is X. An ok:true review_terminal or an accepted FAIL original is never acceptance.
  *   SHIP_READY  the LATEST ship-ready GATE note (by seq) is ok:true AND S.ship_ready, S.local_proof and the
- *     accepted review all name X. The SHIP_READY note is never the key.
+ *     accepted review all name X, and every local proof command passed (B59). The SHIP_READY note is never the key.
  *
  * Refusals: `next` never re-names a gate that refused since its own last acceptance. It STOPs with the refusal's
  * key (candidate_id, gate, code, subject: the run for ship-ready and reassess, else '*': a caller-chosen
@@ -240,7 +240,9 @@ function shipReady({ S, X, at }, rev) {
   const [note, idx] = k;
   const ev = [at(['events', idx, 'ok'], note.ok, { seq: note.seq })];
   if (note.ok !== true) return P('SHIP_READY', 'not_accepted', `the latest ship-ready decision refused: ${note.code}`, ev, { code: note.code });
-  const ok = S.ship_ready?.candidate_id === X && S.local_proof?.candidate_id === X && rev.state === 'accepted';
+  // B59 (ASTF-183): the local proof must still be a PASS of X: a later `gate prove` that failed on X rebinds a failing proof to it
+  const lp = S.local_proof, proofPass = Array.isArray(lp?.commands) && lp.commands.length > 0 && lp.commands.every(c => c?.result === 'pass');
+  const ok = S.ship_ready?.candidate_id === X && lp?.candidate_id === X && proofPass && rev.state === 'accepted';
   if (!ok) return P('SHIP_READY', 'not_accepted', 'the latest ship-ready accepted another candidate, or the review or local proof no longer names the current one', ev, { code: 'ship_ready_stale' });
   return P('SHIP_READY', 'accepted', 'the latest ship-ready decision accepted the current candidate', [...ev,
     at(['ship_ready', 'candidate_id'], S.ship_ready.candidate_id), at(['local_proof', 'candidate_id'], S.local_proof.candidate_id), ...rev.evidence]);

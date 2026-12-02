@@ -1163,20 +1163,25 @@ provider facts, not token budgets.
   `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
   fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
   and runs the proof again. A proof recorded without inputs is never reused. A failing proof is not run again on
-  unchanged code until it passes (B59, ASTF-183): every run with a failed command appends a record to
-  `S.proof_failures` (append-only; never overwritten by a re-run, an unbind or a drop; event `PROOF_FAILED`), bound to
-  the code it ran on (candidate, base commit, merge base). A command the runner could not start (a spawn failure: an
-  error with no exit code, no typed refusal and no timeout) is `infrastructure`, and the next gate simply runs it again;
-  any other failure is `verification`. While a verification failure of the current code is unresolved, `gate ship-ready`
-  and `gate prove` refuse `proof_failure_unresolved` (a judgment point) without running anything. It resolves when the
-  code changes (a fixed defect or flaky test: a new candidate, or a moved base) or with the input `proof_diagnosis:
-  { failure, classification, diagnosis, remediation }` naming that record (`PROOF_DIAGNOSED`). Only `classification:
-  "transient_infrastructure"` re-runs the unchanged code, once (a failure of that run is a new record needing a new
-  diagnosis); `flaky_test` and `implementation_defect` are recorded and refused `proof_remediation_required`, since their
-  remediation changes the code. A diagnosis that names no unresolved failure of the current code is refused
-  `proof_diagnosis_invalid`; a malformed one is a usage error. An environment or executable change alone does not
-  release the hold. No count or duration limits any of this; the engine records a diagnosis but cannot verify it (stated
-  limit). A proof that moved any of
+  unchanged code until it passes (B59, ASTF-183): every run with a failed command, or (security policy 2) a pair spec it did
+  not prove, appends a record to `S.proof_failures` (append-only, unique ids; never overwritten by a re-run, an unbind or a
+  drop; written with the failed attempt's envelope, so neither a crash nor a later `quiescence_unknown` loses it; event
+  `PROOF_FAILED`), bound to the code it ran on (candidate and merge base; the base tip is beside it). A command the runner
+  could not start (a spawn failure: an error with no exit code, no typed refusal and no timeout) is `infrastructure`, and
+  the next gate simply runs it again; any other failure is `verification`. While a verification failure of the current code
+  is unresolved, `gate ship-ready` and `gate prove` refuse `proof_failure_unresolved` (a judgment point) without running
+  the proof. It resolves when the code changes (a fixed defect or flaky test: a new candidate, or a new merge base after a
+  rebase) or with the input `proof_diagnosis: { failure, classification, diagnosis, remediation }` naming that record
+  (`PROOF_DIAGNOSED`). Only `classification: "transient_infrastructure"` re-runs the unchanged code, once, spent when that
+  run completes (a failure of it is a new record needing a new diagnosis); `flaky_test` and `implementation_defect` are
+  final for the record (no later diagnosis relabels it) and refused `proof_remediation_required`, since their remediation
+  changes the code. A diagnosis that names no unresolved failure of the current code is refused `proof_diagnosis_invalid`
+  (with the gate's other reasons, `red_missing` included); a malformed one is a usage error. A base tip that advanced
+  without HEAD moving, an environment change or an executable change alone does not release the hold. A run recorded
+  before B59 (no `S.proof_failures`) has its failing local proof of the current code taken in as a `legacy` record, and an
+  adopted archive brings its records along. SHIP_READY is accepted (`next`, publication) only while the local proof of
+  the candidate passed, so a later failing `gate prove` is never shipped on an earlier SHIP_READY. No count or duration
+  limits any of this; the engine records a diagnosis but cannot verify it (stated limit). A proof that moved any of
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
