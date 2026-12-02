@@ -104,7 +104,7 @@ flowchart LR
   H --> B["BUILD<br/>ticket branch,<br/>parallel workers"]
   B --> V["PROVE<br/>repo checks, rule pass,<br/>vapt attacks, docs, UI"]
   V --> R["REVIEW<br/>primary review +<br/>second opinion"]
-  R --> S["SHIP<br/>one commit, one PR,<br/>PR CI must pass,<br/>then tracker close"]
+  R --> S["SHIP<br/>one commit, one PR,<br/>PR CI must pass;<br/>tracker closes only after<br/>merge and any required deploy"]
   R -. "one repair batch,<br/>one targeted confirmation" .-> B
 ```
 
@@ -131,7 +131,7 @@ flowchart TB
   PR2 --> G3
   G3 --> G4{"Ship-ready gate:<br/>candidate id unchanged,<br/>plan's local checks re-run"}
   G4 --> PRN["Pull request"]
-  PRN --> CI["PR CI must pass before<br/>tracker close"]
+  PRN --> CI["PR CI must pass; tracker closes<br/>only after merge and any<br/>required deployment"]
 ```
 
 The second opinion prefers Codex. When Codex is unavailable or out of quota, a fresh session of a

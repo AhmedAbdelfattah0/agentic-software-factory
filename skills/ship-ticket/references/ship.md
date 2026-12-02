@@ -174,10 +174,11 @@ It keeps one branch, one final commit and one PR, with these additions:
   (`.specs/plans/<KEY>.md`) with its own execution events, and its own UI parity
   artifact when UI is in scope for that ticket. Shared review and gate results
   may be recorded once and referenced from each plan.
-- **Commit and PR body:** list every ticket key, and include each tracker's
-  closing reference so the PR links and closes every ticket in the stack.
-- **Tracker:** after CI is green, transition every ticket in the stack and record
-  the same postcommit projection on each.
+- **Commit and PR body:** list every ticket key with a non-closing link
+  ("Complete the tracker item"); the PR never closes a ticket.
+- **Tracker:** apply each ticket's own permitted tracker action ("Complete the
+  tracker item"). The run, commit and PR evidence is shared; each ticket records its
+  own tracker action and outcome.
 
 ## Open and link the PR
 
@@ -221,9 +222,45 @@ retry the bounded idempotent operation automatically.
 
 ## Complete the tracker item
 
-Transition only after CI is green. Jira uses the workflow's real completion
-transition. Azure DevOps uses the work-item type's completed-category state, which
-may be Done, Closed or a custom name; never guess it.
+Green CI on an open PR is not completion. The tracker action follows the
+delivery obligations that apply to the ticket, never CI alone. A tracker item
+reaches its completed-category state exactly once, and only after every
+applicable delivery obligation is met: the PR is merged and, where a deployment is
+required, the deployment is verified. A deployment is required when the approved
+plan or the ticket's acceptance criteria name one. The Factory has no deployment
+verification step and merge never authorizes deployment, so a required deployment
+is verified, and the item closed, by the owner.
+
+**Temporary limitation, not the target design.** Owner-managed closure when a
+deployment is required exists only because the Factory cannot yet deploy and
+verify a deployment deterministically. The approved final Automatic Merge
+behaviour is fully autonomous: merge, the applicable deployment, deployment
+verification, tracker closure and cleanup. This limitation ends with ASTF-158 (B35,
+"Execute and verify native deployment obligations"); until then a required
+deployment keeps the item open for the owner.
+
+Each ticket has exactly one closer. The PR links every ticket with a non-closing
+reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
+a merge never closes an item by itself. Under Automatic Merge with no required
+deployment the closer is the Factory's one completion transition after the merge;
+in every other case the closer is the owner, after the merge and any required
+deployment are verified.
+
+| Merge mode | PR | Required deployment | Tracker action | Report |
+|---|---|---|---|---|
+| Owner Merge | open, CI green | any | move to the workflow's review or awaiting-merge state when one exists, otherwise add a comment; never the completed state | `PR open, CI green, awaiting owner merge` (`awaiting_owner_merge`) |
+| Automatic Merge | merged | none | the one completion transition | `PR merged, tracker closed` |
+| Automatic Merge | merged | required | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |
+| either | not merged (CI red, merge prevented or parked) | any | none | the reason |
+
+The report line states what the tracker shows when it is written: on a resume,
+read the item first and report the state found (for example, closed by the owner
+after verifying the deployment), never the table's default. No instruction, PR
+body or tracker write closes the item earlier. Before any transition, read the item's current status: an item already in its completed-category state is never transitioned again.
+
+Jira uses the workflow's real completion transition. Azure DevOps uses the
+work-item type's completed-category state, which may be Done, Closed or a custom
+name; never guess it.
 
 Record the postcommit projection in the tracker when supported:
 
@@ -234,11 +271,14 @@ commit
 push outcome
 PR URL
 CI outcome
-tracker transition
+tracker action
 completion timestamp
 ship outcome
 ```
 
-Then report COMPLETE with the PR URL. Under Owner Merge the user owns merging the
-PR; under Automatic Merge see [SKILL.md](../SKILL.md) "COMPLETE". The user owns
-any context compaction request.
+Then report COMPLETE with the PR URL and the report line, for the three rows
+where the PR is open with green CI or merged. The not-merged row is never
+COMPLETE: it keeps its own outcome (FAIL, the red-CI correction route, or the
+parked reason) under "CI and external failures". Under Owner
+Merge the user owns merging the PR; under Automatic Merge see
+[SKILL.md](../SKILL.md) "COMPLETE". The user owns any context compaction request.

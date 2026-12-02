@@ -8,7 +8,7 @@
 | RED | On engine runs, where the plan's risk labels or `redSpecs` require it, the engine runs the spec and accepts only an assertion failure before production code. In the hand-run flow the RED line is recorded by the orchestrator. | `gate.mjs` |
 | PROVE | The repository's own commands, applicable static rules, runtime attacks, docs and UI evidence. | `references/prove.md` |
 | Review | Primary review plus second opinion on an identified candidate. The gate validates the review records it is given (structure, freshness, distinct recorded identities); the reviews themselves are run by the orchestrator. | `gate.mjs`, `candidate-id.mjs` |
-| Ship-ready | Candidate id unchanged since review, risk evidence present and the plan's test commands re-run by the engine before the commit. PR CI must pass after the pull request exists, before the tracker item is closed (orchestrator step). | `gate.mjs` (`gate ship-ready`); `ship-ready-check.mjs` cross-checks recorded ship-ready lines; `check-pr-scope.mjs` checks scope |
+| Ship-ready | Candidate id unchanged since review, risk evidence present and the plan's test commands re-run by the engine before the commit. PR CI must pass after the pull request exists; the tracker item is completed only after the merge and any required deployment, never on green CI alone (orchestrator step). | `gate.mjs` (`gate ship-ready`); `ship-ready-check.mjs` cross-checks recorded ship-ready lines; `check-pr-scope.mjs` checks scope |
 
 Outcomes use one vocabulary (`PASS`, `FAIL`, `NOT_TRIGGERED`, `NOT_APPLICABLE`, `DEGRADED`), defined
 in exactly one file so a failure is always recordable.
