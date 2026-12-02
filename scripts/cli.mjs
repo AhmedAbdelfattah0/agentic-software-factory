@@ -1563,6 +1563,10 @@ const RETIRED_VOCABULARY = [
   // D11 (owner, 2026-11-29): counters are telemetry; no round, wave, retry, allowance or probe count stops work.
   [/\bbackstop ceiling\b|\b6 corrective rounds\b|\b6-round backstop\b|\bat most three dependency-driven waves\b|\bat most 64 attempted rounds\b|\bcounts as a retry, capped at 1\b|\bThe retry cap is unchanged\b|\bneeds 3 unheld slots\b/gi,
     'D11: counters are telemetry; no round, wave, retry or allowance count stops work', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
+  // ASTF-129 (B06): host admission is removed at every entry point; nothing samples the host or holds work for memory, CPU,
+  // load, swap or heavy slots, and there is no enforcement toggle.
+  [/\bAI_SKILLS_HOST_ENFORCEMENT=full\b|\bhost-admit\.mjs --class (?:heavy|light)\b|\bharness\.mjs admit\b|\bapply the manual rule\b|\bheavy_slots_healthy\b|\bheld_(?:heavy|pressure|swap|load|hysteresis)\b|\b(?:weight|width)_exceeds_host_capacity\b|"memoryBudgetMb": "auto"/g,
+    "ASTF-129: there is no host admission; only width, ownership conflicts and host resource claims make work wait", ["ship-ticket", "AGENTS.md", "CLAUDE.md"]],
   [/\bestimated (?:parallel )?(?:savings|saved time)\b/gi, 'ship-ticket reports measured concurrent overlap with timing limitations, not causal time savings', ['ship-ticket']],
   [/\boptional Codex opinion\b/gi, 'ship-ticket selects its optional counterpart from the host identity', ['ship-ticket']],
   [/\bCross-model plan critique\b/gi, 'ship-ticket PLAN uses bounded reciprocal debate and records convergence', ['ship-ticket']],

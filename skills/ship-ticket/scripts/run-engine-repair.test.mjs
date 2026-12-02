@@ -64,8 +64,7 @@ import { init, drive, acquireLock, planNarrativeDigest } from './run-engine.mjs'
 import { verifyReviewExecution } from './carrier.mjs';
 import { POSIX, fixture, codes, runStateEvents, runLogEvents, waitUntil, delay, passReview, failReview,
   confirmReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
-import { WORKER_FAILURE_BOUND_MS, processGone, ROOMY_HOST, shadowLowMemoryVmStat, LOW_MEMORY_SKIP } from './test-wait.test-helper.mjs';
-import { admit } from './harness.mjs';
+import { WORKER_FAILURE_BOUND_MS, processGone, shadowLowMemoryVmStat, lowMemoryVisible, LOW_MEMORY_SKIP } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const injected = () => Object.assign(new Error('injected fault'), { code: 'injected' });
@@ -158,15 +157,15 @@ test('R2 unknown quiescence after an exit WITHOUT a valid result is a judgment p
 test('R3 drive keeps the lock until every launched attempt has settled, then rethrows', { skip: WIN_SKIP }, (t) => lockBarrier(t));
 
 // Regression (load-sensitive engine tests, PR #84): a loaded macOS host refused b admission beside a, so a waited 120 s for a flag
-// only b's release writes, timed out and was 'failed'. The scenario needs a and b running at once, so admission is pinned.
+// only b's release writes, timed out and was 'failed'. ASTF-129: there is no admission; under the same pressure a and b still overlap.
 test('R3 (load) the lock barrier holds while the host reports memory pressure (macOS: a low-memory vm_stat first on PATH)', { skip: WIN_SKIP || LOW_MEMORY_SKIP }, async (t) => {
   shadowLowMemoryVmStat(t);
-  assert.deepEqual((({ admitted, reasons }) => ({ admitted, reasons }))(admit({ phase: 'BUILD', members: 2, estimatedMemoryMb: 128 })), { admitted: false, reasons: ['memory'] }, 'the injection is live: the host probe refuses two members');
+  assert.ok(lowMemoryVisible(), 'the injection is live: the host memory reading sees the low-memory vm_stat');
   await lockBarrier(t);
 });
 
 async function lockBarrier(t) {
-  // timeoutMs is only a failure bound: worker a ends when the flag appears (#49). Admission is pinned: the flag needs b beside a.
+  // timeoutMs is only a failure bound: worker a ends when the flag appears (#49). The flag needs b beside a.
   const fx = fixture(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }] });
   const flag = join(fx.root, 'release-a');
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, b: { write: { 'src/b.txt': 'b1' } } });
@@ -187,7 +186,7 @@ async function lockBarrier(t) {
       throw injected();
     }
   } };
-  await assert.rejects(async () => drive(fx.ctx({ hooks, admissionProbe: ROOMY_HOST })), { code: 'injected' });
+  await assert.rejects(async () => drive(fx.ctx({ hooks })), { code: 'injected' });
   assert.equal(thrown, true);
   assert.equal(lockBeforeRelease, true, 'the lock is held while sibling a is still blocked');
   assert.equal(lockAtSettle, true, 'the lock is still held at the commit that records a settled');

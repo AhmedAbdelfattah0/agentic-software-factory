@@ -5,8 +5,9 @@
  * <command>`), never inside the engine: the run engine does not import this module except for the read-only CLI-entry check
  * (engine-host-claim.mjs). Salvaged from feat/STAB-s2-claims cf46003 WITHOUT the batch-rebind clause ("a live claimer keeps
  * its bound claim"): a claim binds ONCE, under the store lock.
- * It is a store plus the reuse of three merged primitives, not a scheduler: nothing here launches, queues or retries.
- *   - policy and sampling: harness.mjs admitHost/hostSnapshot (FR2b a61794d, 96e43e8, 4c16a02), unchanged;
+ * It is a store plus the reuse of two merged primitives, not a scheduler: nothing here launches, queues or retries.
+ * ASTF-129 (B06): no host admission. The host is never sampled before a claim, and no memory pressure, load, swap, CPU or
+ * heavy-slot reading holds one; a claim's weight is recorded occupancy, never a cap. Only the structural checks below hold.
  *   - the short mutation lock and atomic writes: lib/durable-io.mjs acquireLock/writeStateAtomic (14ca581/a906c67);
  *   - container liveness: docker-lifecycle.mjs ownedContainers (f71b648 + d58b81b/922c397), exact owner/run labels.
  *
@@ -17,15 +18,16 @@
  *                        bound_at }   run_state: the absolute durable state.json of the engine run the command drives (or null);
  *                        run_id?, run_created_at?: that run's identity (proofFor: the live state of THAT run, else its archived
  *                        final state once `archive --retire` moved state.json; never the path alone)
- *   claims.lock          the durable-io lock, held only while the claims are re-read, decided and written (never while sampling)
- *   samples.jsonl        every admission decision with its host samples, every reclaim, and each post-admission peak
+ *   claims.lock          the durable-io lock, held only while the claims are re-read, decided and written
+ *   samples.jsonl        every claim decision, every reclaim, and each post-admission peak (observation only)
  *   blocked.json         the ONE host-scoped Blocked while any holder is unknown (cleared with its cause)
  * TRUST: same-user (disclosed). Any process of this user can write the store; records are not authenticated.
  *
  * PROTOCOL (the caller's order): claim() BEFORE spawn -> spawn the launcher (it waits for the release byte) ->
  * bindClaim() with the group's pgid and leader start BEFORE the release byte -> release byte -> ... -> releaseClaim().
- *   - Σ weights of live and unknown holders + the request <= the heavy slots admitHost grants, decided under the lock on a
- *     fresh sample taken before it. heavy weight >= 1, light weight 0 (light work never waits for capacity).
+ *   - Occupancy (Σ weights of live and unknown holders) is reported, never compared with a limit. heavy weight >= 1, light 0.
+ *   - A claim is held only for: a conflicting resource claim (held_resource), a duplicate op id (claim_exists), or a claimer
+ *     whose own start identity cannot be read (held_claimer_identity).
  *   - A W claim excludes every R or W claim on the same canonical resource (realpathSync.native of the deepest existing
  *     ancestor, so two spellings of one installation are one resource; exact match, no hierarchy). Opaque names
  *     (`db:`, `port:`, ...) compare as strings.
@@ -46,7 +48,6 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
-import { admitHost, hostSnapshot, HOST_POLICY, hostEnforcement, splitHostReasons } from './harness.mjs';
 import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
 import { createHash } from 'node:crypto';
 
@@ -193,8 +194,8 @@ export function attemptsVerdict(S, { isAlive = groupAlive, info = processInfo } 
   let live = false, unknown = false;
   for (const a of S.attempts) {
     if (!isObj(a)) { unknown = true; continue; }
-    // D10: an attempt that completed with a valid result and left a `leftover_process` note is settled for capacity (real
-    // host pressure is still measured by the admission snapshot); it never holds a claim forever.
+    // D10: an attempt that completed with a valid result and left a `leftover_process` note is settled for occupancy;
+    // it never holds a claim forever.
     if (!LIVE.includes(a.status) && (a.quiesced === true || a.leftover_process !== undefined)) continue;
     if (a.status === 'intent' && a.pid == null && a.pgid == null) continue;
     const id = groupIdentity({ pgid: a.pgid, leader_start: a.leader_start }, isAlive, info);
@@ -309,14 +310,12 @@ function resourcesOf(resources, cwd) {
 }
 
 /**
- * Claim host capacity and shared resources for operation `opId`, BEFORE its spawn. Sampling (two hostSnapshot windows at
- * most, as host-admit always did) happens OUTSIDE the lock; the decision and the write happen under it, on a re-read of
- * every claim. Returns { admit, reason, reasons, op_id, class, weight, occupancy, heavy_slots, conflicts, unknown,
- * blocked, sampled }. Holds: held_resource (R/W conflict), admitHost's reasons (held_heavy included), held_resample (the
- * sample went stale while waiting for the lock), claim_exists.
+ * Claim shared resources for operation `opId`, BEFORE its spawn, and record its weight as occupancy. The decision and the
+ * write happen under the lock, on a re-read of every claim; the host is not sampled (ASTF-129). Returns { admit, reason,
+ * reasons, op_id, class, weight, occupancy, conflicts, unknown, blocked }. Holds: held_resource (R/W conflict),
+ * claim_exists, held_claimer_identity.
  */
-export async function claim({ dir, opId, cls, weight, resources = [], containerLabel = null, runState = null, runId = null, runCreatedAt = null, cwd, snapshot = hostSnapshot, now = Date.now,
-  history, platform = process.platform, enforcement = hostEnforcement(), ...deps }) {
+export async function claim({ dir, opId, cls, weight, resources = [], containerLabel = null, runState = null, runId = null, runCreatedAt = null, cwd, ...deps }) {
   if (typeof dir !== 'string' || !isAbsolute(dir)) throw coded('host_store_invalid', 'dir must be an absolute path');
   if (!SAFE_OP.test(opId ?? '')) throw coded('host_claim_invalid', `op_id ${JSON.stringify(opId)} must be a safe id`);
   if (cls !== 'heavy' && cls !== 'light') throw coded('host_claim_invalid', 'class must be heavy or light');
@@ -328,17 +327,6 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
   const mine = resourcesOf(resources, cwd);
   // MINOR-2 (cf46003 review): every claim's claimer must be POSITIVELY identifiable, or no reconciler could ever tell it live.
   const self = startRecord((deps.info ?? processInfo)(process.pid));
-  // Sampling outside the lock. A cold start is held (held_hysteresis) until two clean samples: a second window only then.
-  let hist = history, before, snap = null;
-  if (w > 0) {
-    for (let round = 1; round <= 2; round++) {
-      before = hist;
-      snap = await snapshot({ platform });
-      const r = admitHost(snap, 'HEAVY', { total: 0, heavy: 0 }, hist);
-      hist = r.history;
-      if (r.admit || enforcement !== 'full' || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
-    }
-  }
   const probes = probeOutside(dir, deps);
   return locked(dir, deps, async () => {
     const rec = await reconcileLocked(dir, deps, probes);
@@ -350,31 +338,17 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
     const conflicts = holders.filter(h => (h.claim ? h.claim.resources.some(x => mine.some(m => m.resource === x.resource && (m.mode === 'W' || x.mode === 'W'))) : mine.length > 0)).map(h => h.id);
     if (conflicts.length) reasons.push('held_resource');
     const occupancy = holders.reduce((t, h) => t + (h.claim ? h.claim.weight : 1), 0);
-    let v = null, wouldHold = [];
-    if (w > 0) {
-      v = admitHost(snap, 'HEAVY', { total: Math.max(holders.length, occupancy), heavy: occupancy }, before); // F3: total >= heavy for weights > 1
-      const hostReasons = [...v.reasons];
-      const age = now() - snap?.now_ms;
-      if (!(Number.isFinite(age) && age >= 0 && age <= HOST_POLICY.max_snapshot_age_ms) && !hostReasons.includes('held_resample')) hostReasons.push('held_resample');
-      const slots = v.signals?.heavy_slots;
-      if (Number.isInteger(slots) && occupancy + w > slots && !hostReasons.includes('held_heavy')) hostReasons.push('held_heavy');
-      // Enforcement mode: only the critical stops hold; the rest is recorded as would_hold (see harness.mjs HOST_ENFORCEMENT_ENV).
-      const split = splitHostReasons(hostReasons, enforcement);
-      for (const x of split.enforced) if (!reasons.includes(x)) reasons.push(x);
-      wouldHold = split.advisory;
-    }
     const admit = reasons.length === 0;
-    const heavySlots = v?.signals?.heavy_slots ?? null;
-    appendRow(dir, { kind: 'admission', op_id: opId, at: new Date().toISOString(), class: cls, weight: w, admit, reasons, would_hold: wouldHold, enforcement, occupancy, heavy_slots: heavySlots,
-      samples: snap?.samples ?? [], signals: v?.signals ?? null, conflicts, unknown: rec.unknown.map(u => u.id) });
+    appendRow(dir, { kind: 'admission', op_id: opId, at: new Date().toISOString(), class: cls, weight: w, admit, reasons, occupancy,
+      conflicts, unknown: rec.unknown.map(u => u.id) });
     if (admit) {
       await writeStateAtomic(claimFile(dir, opId), { schema: CLAIM_SCHEMA, op_id: opId, class: cls, weight: w, resources: mine,
         container_label: containerLabel, pgid: null, leader_start: null,
         claimer: { pid: process.pid, ...self, host: deps.host ?? hostname() }, // S1 identity: process_start_time + start_identity
         run_state: runState, run_id: runId, run_created_at: runCreatedAt, claimed_at: new Date().toISOString(), bound_at: null });
     }
-    return { admit, reason: admit ? 'admitted' : reasons[0], reasons, would_hold: wouldHold, op_id: opId, class: cls, weight: w, occupancy, heavy_slots: heavySlots,
-      conflicts, unknown: rec.unknown.map(u => u.id), blocked: rec.blocked, sampled: snap !== null, history: hist };
+    return { admit, reason: admit ? 'admitted' : reasons[0], reasons, op_id: opId, class: cls, weight: w, occupancy,
+      conflicts, unknown: rec.unknown.map(u => u.id), blocked: rec.blocked };
   });
 }
 
@@ -425,17 +399,6 @@ export async function releaseClaim({ dir, opId, peak = {}, loadavg = osLoadavg, 
 
 const PEAK_KEYS = ['peak_rss_mb', 'peak_cpu_pct', 'resource_samples', 'host_load1_max', 'host_load5_max', 'host_load15_max', 'host_samples'];
 const peakFields = (p) => Object.fromEntries(PEAK_KEYS.map(k => [k, isObj(p) && (typeof p[k] === 'number' || p[k] === 'unknown') ? p[k] : null]));
-
-/** Read-only occupancy for an advisory check (host-admit without `run`): nothing is reclaimed or written. */
-export function inspectClaims(dir, deps = {}) {
-  const live = [], unknown = [];
-  for (const { id, claim: c } of listClaims(dir)) {
-    let h = holderState(c, deps);
-    if (h.needsDocker) h = DOCKER_STATE[dockerVerdict(c.container_label, deps.docker ?? spawnSync)]; // read-only, no lock held
-    if (h.state !== 'reclaimable') (h.state === 'live' ? live : unknown).push({ id, weight: c ? c.weight : 1, why: h.why });
-  }
-  return { live, unknown, occupancy: [...live, ...unknown].reduce((t, x) => t + x.weight, 0), blocked: existsSync(paths(dir).blocked) };
-}
 
 /**
  * The host-load peak while an admitted operation runs (the 342/236 overlap went from load 3.64 at admission to about 16):

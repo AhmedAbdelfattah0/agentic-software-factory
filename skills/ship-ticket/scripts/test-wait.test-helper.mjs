@@ -11,14 +11,13 @@
  * every worker AND the proof and check runners, so a run keeps WORKER_FAILURE_BOUND_MS and a test whose
  * subject is a timeout sets a short budget only around the one command whose attempt must time out
  * (fixture `setRunTimeout`, then restore; `writeBeforeTimer` when that attempt must write first; the
- * engine-fixture-warmup guard enforces it); and a test that pins exact seq numbers or candidate ids,
- * or needs two workers running at once (a handshake between them), must pin admission too
- * (`ctx.admissionProbe: ROOMY_HOST`), since the live probe reads host memory and CPU count and a
- * refusal serializes dispatch.
+ * engine-fixture-warmup guard enforces it). ASTF-129: the engine no longer reads host memory or CPU count
+ * at dispatch, so a test that pins exact seq numbers or needs two workers at once has no admission to pin.
  */
 import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { resourceSnapshot } from './harness.mjs';
 import { spawnSync } from 'node:child_process';
 
 /** Upper bound for any handshake wait. A failure timeout, never a pass condition. */
@@ -33,15 +32,9 @@ export const WORKER_FAILURE_BOUND_MS = 120000;
 const delay = (ms) => new Promise(r => setTimeout(r, ms));
 
 /**
- * `ctx.admissionProbe` of a roomy host (8 CPUs, 64 GiB free): every concurrent member is admitted.
- * Without it admit() reads live host memory (vm_stat on macOS) and a loaded host serializes workers.
- */
-export const ROOMY_HOST = { cpus: () => Array.from({ length: 8 }, () => ({})), freemem: () => 64 * 1024 ** 3,
-  totalmem: () => 64 * 1024 ** 3, platform: 'darwin' };
-
-/**
  * macOS only: put a `vm_stat` reporting about 32 MB available first on PATH for the rest of test `t`
- * (restored after it), so the live admission probe (harness.mjs osFreeBytes) sees memory pressure.
+ * (restored after it), so the live host memory reading (harness.mjs osFreeBytes) sees memory pressure. ASTF-129: nothing
+ * admits on that reading any more; the tests that inject it prove the schedule is unchanged under pressure.
  */
 export function shadowLowMemoryVmStat(t) {
   const dir = mkdtempSync(join(tmpdir(), 'lowmem-'));
@@ -51,6 +44,9 @@ export function shadowLowMemoryVmStat(t) {
   process.env.PATH = `${dir}:${path}`;
   t.after(() => { process.env.PATH = path; rmSync(dir, { recursive: true, force: true }); });
 }
+
+/** Positive signal that shadowLowMemoryVmStat is live: the host memory reading is below 64 MB (a green run is not vacuous). */
+export const lowMemoryVisible = () => resourceSnapshot().os_available_bytes < 64 * 1024 ** 2;
 
 /** Skip reason for the macOS-only memory-pressure injection. */
 export const LOW_MEMORY_SKIP = process.platform !== 'darwin'

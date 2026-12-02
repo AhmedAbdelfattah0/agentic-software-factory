@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { schedule, routeModel, validateNodes, resourceSnapshot, admit, autoMemoryBudgetMb, availableMemoryBytes, memoryEstimate, darwinAvailableBytes } from './harness.mjs';
+import { schedule, routeModel, validateNodes, resourceSnapshot, availableMemoryBytes, memoryEstimate, darwinAvailableBytes } from './harness.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -57,45 +57,36 @@ test('input is not mutated', () => {
   assert.deepEqual(input, { phase: 'BUILD', nodes: [node('a', { writes: ['src'] })] });
 });
 
-test('declared memory budget limits each concurrent wave without blocking independent tasks', () => {
-  const result = schedule({ phase: 'BUILD', memoryBudgetMb: 1000, maxConcurrency: 3,
-    nodes: [node('a', { estimatedMemoryMb: 700 }), node('b', { estimatedMemoryMb: 600 }),
-      node('c', { estimatedMemoryMb: 200 })] });
-  assert.deepEqual(result.waves.map(w => w.nodes.map(n => n.id)), [['a', 'c'], ['b']]);
-  assert.throws(() => schedule({ phase: 'BUILD', memoryBudgetMb: 100,
-    nodes: [node('a', { estimatedMemoryMb: 200 })] }), /exceeds memory budget/);
+test('ASTF-129: memory estimates and a legacy memory budget never shape or refuse a schedule', () => {
+  const nodes = [node('a', { estimatedMemoryMb: 700 }), node('b', { estimatedMemoryMb: 600 }), node('c', { estimatedMemoryMb: 999999 })];
+  for (const memoryBudgetMb of [undefined, 1, 100, 'auto']) {
+    const r = schedule({ phase: 'BUILD', memoryBudgetMb, maxConcurrency: 3, nodes });
+    assert.deepEqual(r.waves.map(w => w.nodes.map(n => n.id)), [['a', 'b', 'c']], `budget ${memoryBudgetMb}: width alone bounds the wave`);
+    assert.equal(r.waves[0].estimated_memory_mb, 700 + 600 + 999999, 'the estimate is reported, never enforced');
+    for (const gone of ['memory_budget_mb', 'memory_budget_source', 'memory_safety']) assert.equal(gone in r, false, gone);
+    assert.equal('requires_admission' in r.waves[0], false);
+  }
 });
 
 const GB = 1024 * 1024 * 1024;
 const probe = (free, total = 16 * GB, extra = {}) => ({ freemem: () => free, totalmem: () => total,
   availableMemory: () => NaN, constrainedMemory: () => 0, cpus: () => new Array(4).fill({}), ...extra });
 
-test('auto budget reserves headroom and respects a cgroup limit', () => {
-  assert.equal(autoMemoryBudgetMb(probe(8 * GB)), Math.floor((8 * GB - 0.15 * 16 * GB) / 1048576));
-  assert.equal(autoMemoryBudgetMb(probe(512 * 1048576)), 0, 'never negative');
+test('memory observation respects a cgroup limit (resources report only)', () => {
   assert.equal(availableMemoryBytes(probe(8 * GB, 16 * GB, { constrainedMemory: () => 2 * GB, cgroupUsage: () => 1.5 * GB })), 0.5 * GB,
     'a cgroup limit counts only after subtracting its usage (CX-12)');
   assert.deepEqual(memoryEstimate(probe(8 * GB, 16 * GB, { constrainedMemory: () => 2 * GB, cgroupUsage: () => null })),
     { bytes: 8 * GB, verified: false });
-  assert.equal(admit({ phase: 'BUILD', estimatedMemoryMb: 1 }, probe(8 * GB, 16 * GB, { constrainedMemory: () => 2 * GB, cgroupUsage: () => null })).memory_verified, false);
-  const r = schedule({ phase: 'BUILD', memoryBudgetMb: 'auto', probe: probe(8 * GB), maxConcurrency: 3,
-    nodes: [node('a', { estimatedMemoryMb: 3000 }), node('b', { estimatedMemoryMb: 3000 })] });
-  assert.equal(r.memory_budget_source, 'auto');
-  assert.equal(r.memory_safety, 'estimated');
-  assert.deepEqual(r.waves.map(w => w.nodes.map(n => n.id)), [['a'], ['b']]);
 });
 
-test('memory safety is unverified unless every node carries an estimate', () => {
-  const r = schedule({ phase: 'BUILD', memoryBudgetMb: 4000, nodes: [node('a', { estimatedMemoryMb: 100 }), node('b')] });
-  assert.equal(r.memory_safety, 'unverified');
-});
-
-test('admission re-checks live memory and CPU at dispatch time', () => {
-  assert.equal(admit({ phase: 'BUILD', estimatedMemoryMb: 1000, members: 2 }, probe(8 * GB)).admitted, true);
-  const denied = admit({ phase: 'BUILD', estimatedMemoryMb: 9000, members: 8 }, probe(8 * GB));
-  assert.equal(denied.admitted, false);
-  assert.deepEqual(denied.reasons, ['memory', 'cpu']);
-  assert.throws(() => admit({ phase: 'PLAN', estimatedMemoryMb: 1 }), /PLAN is protected/);
+test('ASTF-129: the harness CLI has no admit command', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const input = join(dir, 'in.json');
+  writeFileSync(input, JSON.stringify({ phase: 'BUILD', estimatedMemoryMb: 999999, members: 32 }));
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./harness.mjs', import.meta.url)), 'admit', input], { encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Usage: harness\.mjs resources \| schedule <input\.json>$/m);
 });
 
 test('group prefix makes wave IDs unique across phases of one run', () => {
@@ -124,7 +115,7 @@ test('CLI entrypoint actually runs (portable detection, real subprocess)', (t) =
   assert.match(plan.stderr, /PLAN is protected/);
 });
 
-test('macOS budget counts reclaimable pages, not only free pages (live-run regression)', () => {
+test('macOS observation counts reclaimable pages, not only free pages (live-run regression)', () => {
   const vm = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                    44035.\n'
     + 'Pages active:                                 504982.\nPages inactive:                               495583.\n'
     + 'Pages speculative:                              8521.\nPages throttled:                                   0.\n'
@@ -141,17 +132,6 @@ test('macOS budget counts reclaimable pages, not only free pages (live-run regre
     assert.ok(Math.abs(snap.available_memory_bytes - snap.os_available_bytes) < snap.os_available_bytes * 0.1,
       'free-pages-only availableMemory() is not consulted off Linux');
   }
-});
-
-test('auto budget defers an oversized node to admission instead of failing the schedule (live-run regression)', () => {
-  const r = schedule({ phase: 'BUILD', memoryBudgetMb: 'auto', probe: probe(4 * GB), maxConcurrency: 3,
-    nodes: [node('a', { estimatedMemoryMb: 100 }), node('b', { estimatedMemoryMb: 100 }), node('big', { estimatedMemoryMb: 999999 })] });
-  const big = r.waves.find(w => w.nodes.some(n => n.id === 'big'));
-  assert.deepEqual(big.nodes.map(n => n.id), ['big'], 'oversized node runs alone');
-  assert.equal(big.requires_admission, true);
-  assert.equal(r.memory_safety, 'unverified');
-  assert.throws(() => schedule({ phase: 'BUILD', memoryBudgetMb: 1000, nodes: [node('big', { estimatedMemoryMb: 2000 })] }),
-    /exceeds memory budget/, 'an explicit caller budget still fails hard');
 });
 
 test('CodeRabbit PR34: drive-qualified paths are rejected', () => {

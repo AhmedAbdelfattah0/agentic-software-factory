@@ -5,7 +5,7 @@
  * PLAN is intentionally excluded from model routing and scheduling.
  */
 import { readFileSync, realpathSync } from 'node:fs';
-import { cpus, freemem, totalmem, loadavg as loadavgOs } from 'node:os';
+import { cpus, freemem, totalmem } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -155,7 +155,6 @@ export function requiredEvidence(labels) {
   return [...kinds].sort();
 }
 
-const MB = 1024 * 1024;
 
 /**
  * macOS reclaimable memory from vm_stat: free + inactive + speculative +
@@ -226,23 +225,11 @@ export function availableMemoryBytes(probe = {}) {
 }
 
 /**
- * Conservative automatic budget: the smaller of free/cgroup-available memory
- * minus a reserve (max of 1 GiB and 15% of total) for the host and the
- * orchestrator itself. Never negative.
- */
-export function autoMemoryBudgetMb(probe = {}) {
-  const total = (probe.totalmem ?? totalmem)();
-  const reserve = Math.max(1024 * MB, Math.floor(total * 0.15));
-  return Math.max(0, Math.floor((availableMemoryBytes(probe) - reserve) / MB));
-}
-
-function memoryVerified(probe = {}) {
-  return memoryEstimate(probe).verified;
-}
-
-/**
  * Returns deterministic dispatch waves. A wave is advisory: the caller must
- * still verify carrier isolation, worker limits, runtime pressure and approvals.
+ * still verify carrier isolation and approvals. Width (the agreed slots) and
+ * R/W/resource conflicts are the only limits (ASTF-129: no memory, CPU or host
+ * pressure veto; a node's estimatedMemoryMb is reported, never enforced, and a
+ * legacy `memoryBudgetMb` input is ignored).
  */
 export function schedule(input) {
   const nodes = validateNodes(input);
@@ -251,14 +238,6 @@ export function schedule(input) {
   const prefix = input.groupPrefix ?? null;
   assert(prefix === null || (typeof prefix === 'string' && SAFE_ID.test(prefix) && prefix.length <= 128),
     'groupPrefix must be a safe run-scoped ID');
-  const auto = input.memoryBudgetMb === 'auto';
-  const budget = auto ? autoMemoryBudgetMb(input.probe) : (input.memoryBudgetMb ?? null);
-  assert(auto || budget === null || (Number.isSafeInteger(budget) && budget > 0), 'memoryBudgetMb must be a positive integer or "auto"');
-  // A caller budget is an assertion: an oversized node is an error. An auto budget is only a
-  // snapshot of memory *now*; an oversized node runs alone and must pass admission at dispatch.
-  if (budget !== null && !auto) for (const n of nodes) assert(n.estimatedMemoryMb <= budget, 'node exceeds memory budget: ' + n.id);
-  const oversized = (n) => auto && n.estimatedMemoryMb > budget;
-  const estimated = input.nodes.every(n => n.estimatedMemoryMb !== undefined);
   // Fresh per call: repeated scheduling within one phase never reuses a parallel_group.
   assert(input.scheduleId === undefined, 'scheduleId is generated per call and cannot be supplied');
   const scheduleId = randomBytes(4).toString('hex');
@@ -271,381 +250,24 @@ export function schedule(input) {
     const selected = [];
     for (const n of ready) {
       if (selected.length >= width) break;
-      if (oversized(n)) { if (selected.length === 0) { selected.push(n); break; } continue; }
-      if (selected.some(oversized)) break;
-      if (selected.every(other => !conflicts(n, other))
-        && (budget === null || selected.reduce((sum, item) => sum + item.estimatedMemoryMb, n.estimatedMemoryMb) <= budget)) selected.push(n);
+      if (selected.every(other => !conflicts(n, other))) selected.push(n);
     }
     assert(selected.length > 0, 'no schedulable nodes');
     waves.push({ parallel_group: (prefix ? prefix + '-' + input.phase.toLowerCase() + '-' + scheduleId : 'harness') + '-wave-' + (waves.length + 1),
       estimated_memory_mb: selected.reduce((sum, item) => sum + item.estimatedMemoryMb, 0),
-      requires_admission: selected.some(oversized),
       nodes: selected.map(n => ({ id: n.id, model_tier: routeModel(input.phase, n) })) });
     for (const n of selected) { pending.delete(n.id); completed.add(n.id); }
   }
   return { schema: 'ship-ticket-harness-schedule-v1', phase: input.phase, advisory: true,
-    max_concurrency: width, memory_budget_mb: budget, memory_budget_source: auto ? 'auto' : budget === null ? 'none' : 'caller',
-    // Memory safety can be claimed only when every node carries an estimate and a budget applied.
-    memory_safety: budget !== null && estimated && !nodes.some(oversized) && (!auto || memoryVerified(input.probe)) ? 'estimated' : 'unverified',
-    schedule_id: scheduleId, group_ids_unique: prefix !== null, waves };
-}
-
-/**
- * Admission control immediately before dispatching one wave: re-reads live
- * memory and refuses when the wave's estimates no longer fit. Advisory, like
- * the schedule — it cannot reserve memory — but it is fresh at dispatch time.
- */
-export function admit(input, probe = {}) {
-  assert(input && typeof input === 'object' && !Array.isArray(input), 'admit input must be an object');
-  assert(PHASES.includes(input.phase), 'PLAN is protected: harness supports UNDERSTAND, BUILD, PROVE, REVIEW, SHIP, REPAIR only');
-  const estimate = input.estimatedMemoryMb;
-  assert(Number.isSafeInteger(estimate) && estimate >= 0, 'estimatedMemoryMb must be a nonnegative integer');
-  const members = input.members ?? 1;
-  assert(Number.isInteger(members) && members >= 1 && members <= 32, 'members must be 1..32');
-  const cpuCount = (probe.cpus ?? cpus)().length;
-  const budget = autoMemoryBudgetMb(probe);
-  const reasons = [];
-  if (estimate > budget) reasons.push('memory');
-  if (members > cpuCount) reasons.push('cpu');
-  return { schema: 'ship-ticket-harness-admission-v1', phase: input.phase, admitted: reasons.length === 0,
-    reasons, memory_verified: memoryVerified(probe), estimated_memory_mb: estimate, available_budget_mb: budget, members, cpu_count: cpuCount,
-    observed_at: new Date().toISOString(), advisory: true };
+    max_concurrency: width, schedule_id: scheduleId, group_ids_unique: prefix !== null, waves };
 }
 
 export function resourceSnapshot() {
   return { schema: 'ship-ticket-harness-resources-v1', observed_at: new Date().toISOString(),
     platform: process.platform, cpu_count: cpus().length, free_memory_bytes: freemem(), os_available_bytes: osFreeBytes(),
     available_memory_bytes: availableMemoryBytes(), total_memory_bytes: totalmem(),
-    auto_memory_budget_mb: autoMemoryBudgetMb(), process_rss_bytes: process.memoryUsage().rss,
-    note: 'Host-wide memory is not a container limit; verify actual capacity before dispatch.' };
-}
-
-// ---------------------------------------------------------------------------------------------
-// FR-2b host admission. admitHost is PURE and FAIL-SAFE: it decides from an injected snapshot and
-// an injected history, performs no I/O and never terminates running work. Anything unknown,
-// invalid or malformed HOLDS. hostSnapshot() is the only reader.
-// Thresholds are the recorded TEMPORARY operating policy (STAB-followups-register FR-2).
-// Pressure threshold 4 (level 2 = non-blocking warn, no second heavy slot): owner decision 2026-11-24, Option A, see ADMISSION-INVESTIGATION-2026-11-24.md.
-// ---------------------------------------------------------------------------------------------
-export const HOST_POLICY = Object.freeze({
-  pressure_levels: Object.freeze([1, 2, 4]), // documented kern.memorystatus_vm_pressure_level values
-  pressure_hold_level: 4,        // any sample in the window >= 4 (critical) holds; level 2 (warn) is a non-blocking signal (pressure_warn). Pragmatic threshold, subject to real-world validation, not a proven safety boundary
-  load_num: 3,                   // load1 or load5 >= 60% of cores (= 3/5, compared as 5*load >= 3*cores, no float fraction) is HIGH load;
-  load_den: 5,                   // load15 is NOT evaluated (a lagging 15-min average: it holds for minutes after a burst, forever under steady load)
-  // High load holds (held_load) only when measured CPU does not show capacity is available. Load average counts runnable and
-  // short-waiting threads, not CPU saturation (ASSESS-HOST-ADMISSION-LOAD-2026-11-29: load above 60% of cores while the CPU was
-  // 34-54% busy). Available = EVERY interval of the window is measured (cpu_busy_ppm on every sample after the first) and none
-  // is >= this threshold. High load still keeps ONE heavy slot (heavy_slots_healthy needs no high load).
-  // 750000 ppm = 75% busy (idle under 25%: about a quarter of the cores free), well above the 34-54% busy seen on the live host.
-  // No valid measurement in the window = unmeasured = the plain load hold (never easier to admit).
-  cpu_busy_hold_ppm: 750000,
-  sample_gap_min_ms: 15000,      // consecutive samples must be 15..30 s apart; closer cannot show swap is flat
-  sample_gap_max_ms: 30000,      // a larger gap is stale (held_resample)
-  max_snapshot_age_ms: 30000,    // snapshot.now_ms - latest.t_ms must be 0..30 s (freshness bound)
-  swap_growth_tolerance_kb100: 204800, // 2 MB = 2*1024 KB = 204800 hundredths-of-KB; swap USED growth STRICTLY above this (exact integers) holds (held_swap); flat/falling is fine
-  open_stale_ms: 180000,         // an 'open' history whose last counted sample is older than 3 min is a COLD START (held, two clean samples)
-  max_samples: 16,
-  max_cores: 4096,
-  clean_samples_to_resume: 2,    // hysteresis: two clean samples with distinct, strictly increasing t_ms
-  heavy_slots_healthy: 2,
-  heavy_slots_default: 1,
-});
-/**
- * ENFORCEMENT MODE (owner decision 2026-12-01, reversible). Measured on the Pilot (297 admission decisions, 2026-11-28..12-01):
- * 44% were holds, 0 were pressure holds; load, swap growth and the heavy slot caused them, with no demonstrated stability benefit.
- * Default 'critical': only the CRITICAL stops hold (memory pressure level 4, provider 429/quota/timeout) plus the structural
- * claim checks (resource conflict, claimer identity, duplicate claim). Load, swap, heavy slots, hysteresis, resample and an
- * unavailable snapshot are recorded as `would_hold` in samples.jsonl and never block. AI_SKILLS_HOST_ENFORCEMENT=full restores
- * the previous behaviour exactly. The sampler and samples.jsonl are unchanged (passive monitoring for the comparison).
- */
-export const HOST_ENFORCEMENT_ENV = 'AI_SKILLS_HOST_ENFORCEMENT';
-export const HOST_CRITICAL_HOLDS = Object.freeze(['held_pressure', 'held_provider', 'invalid_args']); // invalid_args: admitHost returns it BEFORE looking at pressure, so it must never be advisory
-export const hostEnforcement = (env = process.env) => env?.[HOST_ENFORCEMENT_ENV] === 'full' ? 'full' : 'critical';
-/** Split admitHost's reasons into { enforced, advisory } for `mode`. 'full' enforces everything. */
-export function splitHostReasons(reasons, mode = hostEnforcement()) {
-  const list = Array.isArray(reasons) ? reasons : [];
-  if (mode === 'full') return { enforced: [...list], advisory: [] };
-  return { enforced: list.filter(r => HOST_CRITICAL_HOLDS.includes(r)), advisory: list.filter(r => !HOST_CRITICAL_HOLDS.includes(r)) };
-}
-export const HOST_SNAPSHOT_SCHEMA = 'ship-ticket-host-snapshot-v2';
-export const HOST_HOLD_REASONS = Object.freeze(['held_pressure', 'held_swap', 'held_load', 'held_provider', 'held_heavy', 'held_hysteresis', 'held_resample', 'snapshot_unavailable', 'invalid_args']);
-const PROVIDER_KINDS = ['429', 'quota', 'timeout'];
-const HISTORY_KEYS = ['state', 'clean_streak', 'last_admit_t_ms', 'last_sample_t_ms'];
-const isInt = (n) => Number.isSafeInteger(n) && n >= 0;
-const isPlain = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
-const HELD_HISTORY = Object.freeze({ state: 'held', clean_streak: 0, last_admit_t_ms: null, last_sample_t_ms: null });
-
-function providerCount(pe) {
-  if (isInt(pe)) return pe;
-  if (Array.isArray(pe) && pe.every(e => isPlain(e) && PROVIDER_KINDS.includes(e.kind) && Number.isFinite(e.t_ms))) return pe.length;
-  return null;
-}
-// Provider stop signal from the VALID part of the field only (a quota row beside a malformed row still counts).
-function partialProviders(pe) {
-  if (isInt(pe)) return pe;
-  return Array.isArray(pe) ? pe.filter(e => isPlain(e) && PROVIDER_KINDS.includes(e.kind) && Number.isFinite(e.t_ms)).length : 0;
-}
-function knownStops(samples, pe) {
-  const stop = [];
-  if (samples.some(x => isPlain(x) && HOST_POLICY.pressure_levels.includes(x.pressure_level) && x.pressure_level >= HOST_POLICY.pressure_hold_level)) stop.push('held_pressure');
-  if (partialProviders(pe) > 0) stop.push('held_provider');
-  return stop;
-}
-function validHistory(h) {
-  // Missing history is a conservative COLD START: held, so admission needs two clean samples.
-  if (h === undefined || h === null) return { ...HELD_HISTORY };
-  if (!isPlain(h) || Object.keys(h).some(k => !HISTORY_KEYS.includes(k))) return null;
-  // Machine-issued history: nothing is defaulted (a missing key is undefined and fails the exact checks below).
-  const x = { state: h.state, clean_streak: h.clean_streak, last_admit_t_ms: h.last_admit_t_ms, last_sample_t_ms: h.last_sample_t_ms };
-  if (x.state !== 'open' && x.state !== 'held') return null;
-  if (!isInt(x.clean_streak) || (x.state === 'held' && x.clean_streak >= HOST_POLICY.clean_samples_to_resume)) return null;
-  for (const k of ['last_admit_t_ms', 'last_sample_t_ms']) if (x[k] !== null && !isInt(x[k])) return null;
-  // Consistency with how the history can have been issued: a streak or an open state exists only after a counted sample,
-  // and an admit can only be at or before the last counted sample.
-  if ((x.clean_streak >= 1 || x.state === 'open') && x.last_sample_t_ms === null) return null;
-  if (x.state === 'open' && x.clean_streak < 1) return null;
-  if (x.last_admit_t_ms !== null && (x.last_sample_t_ms === null || x.last_admit_t_ms > x.last_sample_t_ms)) return null;
-  return x;
-}
-const SNAPSHOT_KEYS = ['schema', 'platform', 'cores', 'now_ms', 'samples', 'provider_errors'];
-// cpu_busy_ppm is OPTIONAL: absent or null = unmeasured (first sample of a window, or an unreliable interval). load15 stays a
-// required, validated field (telemetry), but it no longer contributes to any decision.
-const SAMPLE_KEYS = ['t_ms', 'pressure_level', 'swap_used_kb100', 'load1', 'load5', 'load15', 'cpu_busy_ppm'];
-const PPM = 1000000;
-// Unknown properties are rejected (stricter): an unrecognised field could be a signal this version does not understand.
-const onlyKeys = (o, keys) => Object.keys(o).every(k => keys.includes(k));
-function validSample(x) {
-  return isPlain(x) && onlyKeys(x, SAMPLE_KEYS) && isInt(x.t_ms) && HOST_POLICY.pressure_levels.includes(x.pressure_level) && isInt(x.swap_used_kb100)
-    && ['load1', 'load5', 'load15'].every(k => typeof x[k] === 'number' && Number.isFinite(x[k]) && x[k] >= 0)
-    // A PRESENT malformed measurement is invalid (snapshot_unavailable), never read as unmeasured: with low load that would admit.
-    && (x.cpu_busy_ppm === undefined || x.cpu_busy_ppm === null || (isInt(x.cpu_busy_ppm) && x.cpu_busy_ppm <= PPM));
-}
-
-/**
- * admitHost(snapshot, cls, running, history)  -- the approved positional contract.
- *   snapshot: { platform, cores, now_ms, samples: [{t_ms, pressure_level, swap_used_kb100, load1, load5, load15, cpu_busy_ppm?}] (oldest first),
- *               provider_errors (count or [{kind,t_ms}]) }   (no process counting: unknown properties such as heavy_processes are rejected)
- *   cls: 'HEAVY'|'LIGHT'   running: {total, heavy} nonneg safe ints, heavy <= total
- *   history: undefined | {state:'open'|'held', clean_streak, last_admit_t_ms, last_sample_t_ms} as returned last time
- * Returns { admit, reason, reasons, signals, history, terminate: [] }. A wrong-shaped call HOLDS with `invalid_args`.
- * Swap signal: swap USED growth (MB) from the single-record `sysctl -n vm.swapusage`; see POLICY NOTE in the code below.
- * There is NO fallback admit: any invalid snapshot field, history or argument holds. Non-darwin holds unless a valid snapshot is injected
- * (E0/CI inject one). Missing history = cold start (held; two clean samples needed). A sample counts only if >= 15 s after
- * history.last_sample_t_ms; closer or older samples are held_resample with history unchanged.
- */
-export function admitHost(snapshot, cls, running, history) {
-  const result = (admit, reasons, signals, h) => ({ admit, reason: admit ? 'admitted' : reasons[0], reasons, signals, history: h, terminate: [] });
-  const hist = validHistory(history);
-  const run = running;
-  if ((cls !== 'HEAVY' && cls !== 'LIGHT') || !isPlain(run) || !isInt(run.total) || !isInt(run.heavy) || run.heavy > run.total
-    || hist === null || !isPlain(snapshot)) return result(false, ['invalid_args'], { available: false, pressure_warn: false }, { ...HELD_HISTORY });
-  const samples = Array.isArray(snapshot.samples) ? snapshot.samples : [];
-  const providers = providerCount(snapshot.provider_errors);
-  const cores = snapshot.cores;
-  const recovering = { ...hist, state: 'held', clean_streak: 0 };
-  // Unusable timestamps are a hard hold: samples cannot be ordered or aged.
-  if (samples.some(x => !isPlain(x) || !isInt(x.t_ms)) || (samples.length > 0 && !isInt(snapshot.now_ms)))
-    return result(false, [...knownStops(samples.filter(isPlain), snapshot.provider_errors), 'held_resample'], { available: false, pressure_warn: false, timestamps_ok: false }, recovering);
-  // ONE admit path. Any invalid field holds the whole call; valid stop signals still get their specific reason first.
-  const fieldsOk = onlyKeys(snapshot, SNAPSHOT_KEYS) && snapshot.schema === HOST_SNAPSHOT_SCHEMA && snapshot.platform === 'darwin' && Number.isInteger(cores) && cores >= 1 && cores <= HOST_POLICY.max_cores
-    && samples.length >= 1 && samples.length <= HOST_POLICY.max_samples && samples.every(validSample) && providers !== null;
-  if (!fieldsOk) {
-    const stop = knownStops(samples, snapshot.provider_errors);
-    return result(false, [...stop, 'snapshot_unavailable'], { platform: snapshot.platform ?? null, available: false, pressure_warn: false, heavy_slots: 1 }, recovering);
-  }
-  const latest = samples[samples.length - 1];
-  // History timestamps must not be in the future relative to the snapshot clock.
-  if ((hist.last_sample_t_ms !== null && hist.last_sample_t_ms > snapshot.now_ms) || (hist.last_admit_t_ms !== null && hist.last_admit_t_ms > snapshot.now_ms))
-    return result(false, ['invalid_args'], { available: false, pressure_warn: false }, { ...HELD_HISTORY });
-  const holds = [];
-  if (samples.some(x => x.pressure_level >= HOST_POLICY.pressure_hold_level)) holds.push('held_pressure');
-  let swap = 'flat';
-  if (samples.length < 2) swap = 'unknown';
-  else {
-    // Swap USED growth (MB) above the tolerance between ANY earlier and later sample of the window. Falling or flat is fine; high
-    // absolute swap alone never blocks (recorded policy). POLICY NOTE: the recorded policy says 'no swapout growth'; swap-used growth
-    // is the same intent from a single-record numeric source (vm.swapusage) instead of multi-line vm_stat text.
-    let min = samples[0].swap_used_kb100;
-    for (const x of samples.slice(1)) { if (x.swap_used_kb100 - min > HOST_POLICY.swap_growth_tolerance_kb100) swap = 'growing'; min = Math.min(min, x.swap_used_kb100); }   // exact safe integers
-  }
-  if (swap !== 'flat') holds.push('held_swap');
-  // Exact: load >= (3/5)*cores  <=>  5*load >= 3*cores. Kernel loadavg is fixed-point (multiples of 1/2048), so 5*load is exact.
-  const loadLimit = cores * HOST_POLICY.load_num / HOST_POLICY.load_den;   // display only
-  // The WHOLE window counts: an earlier high reading is not forgotten because the latest one dipped under the limit.
-  // load1 and load5 only: load15 is lagging history, not current availability.
-  const loadHigh = samples.some(x => ['load1', 'load5'].some(k => x[k] * HOST_POLICY.load_den >= cores * HOST_POLICY.load_num));
-  // Measured CPU (interval busy fraction, exact integers). The whole window counts here too: any busy interval keeps the hold.
-  // Measured means EVERY interval of the window is measured (every sample after the first carries a valid cpu_busy_ppm): one
-  // measured interval beside an unmeasured one cannot vouch for the unmeasured part. A one-sample window is unmeasured.
-  const measured = samples.filter(x => isInt(x.cpu_busy_ppm)).map(x => x.cpu_busy_ppm);
-  const cpuMeasured = samples.length >= 2 && samples.slice(1).every(x => isInt(x.cpu_busy_ppm));
-  const cpuBusyMax = measured.length > 0 ? Math.max(...measured) : null;
-  const cpuAvailable = cpuMeasured && cpuBusyMax < HOST_POLICY.cpu_busy_hold_ppm;
-  if (loadHigh && !cpuAvailable) holds.push('held_load');
-  if (providers > 0) holds.push('held_provider');
-  // A sample counts only if it is >= 15 s after the last counted one; replays and near-duplicates are ONE sample.
-  // But a real stop signal in such a snapshot is never hidden: it resets the clean streak (stop signals are evaluated first).
-  const sinceLast = hist.last_sample_t_ms === null ? null : latest.t_ms - hist.last_sample_t_ms;
-  if (sinceLast !== null && sinceLast < HOST_POLICY.sample_gap_min_ms) {
-    const stops = holds.filter(h => !(h === 'held_swap' && swap === 'unknown'));
-    if (stops.length > 0) return result(false, [...stops, 'held_resample'], { available: true, replay: true }, { ...hist, state: 'held', clean_streak: 0 });
-    return result(false, ['held_resample'], { available: true, replay: true }, hist);
-  }
-  const gapsOk = samples.every((x, i) => i === 0 || (x.t_ms - samples[i - 1].t_ms >= HOST_POLICY.sample_gap_min_ms && x.t_ms - samples[i - 1].t_ms <= HOST_POLICY.sample_gap_max_ms));
-  const age = snapshot.now_ms - latest.t_ms;
-  const fresh = age >= 0 && age <= HOST_POLICY.max_snapshot_age_ms;
-  if (!fresh || (samples.length > 1 && !gapsOk)) return result(false, [...holds.filter(h => h !== 'held_swap'), 'held_resample'], { available: true, fresh, gaps_ok: gapsOk }, recovering);
-  // RECOVERY: while 'held', more than 30 s since the last counted sample means the clean samples are not consecutive: restart.
-  // An 'open' history is trusted across gaps up to open_stale_ms (3 min; the snapshot is itself a fresh validated window and
-  // every stop signal resets the streak); older than that it is an unobserved gap and counts as a COLD START (held, two clean
-  // samples). Caller contract for a RECOVERING host: re-sample within 30 s after a held_hysteresis.
-  const gap = sinceLast;
-  const restart = gap !== null && ((hist.state === 'held' && gap > HOST_POLICY.sample_gap_max_ms) || (hist.state === 'open' && gap > HOST_POLICY.open_stale_ms));
-  const base = restart ? { ...hist, state: 'held', clean_streak: 0 } : hist;
-  const clean = holds.length === 0;
-  const clean_streak = clean ? base.clean_streak + 1 : 0;
-  const resumed = base.state !== 'held' || clean_streak >= HOST_POLICY.clean_samples_to_resume;
-  const healthy = clean && resumed;
-  const pressure_warn = samples.some(x => x.pressure_level === 2);   // window-wide
-  // High load keeps ONE heavy slot even when the CPU is available (the pre-CPU-aware limit, preserved literally): available CPU
-  // admits LIGHT work and the first HEAVY slot, never a second heavy suite beside a running one on a loaded host.
-  const heavy_slots = healthy && !pressure_warn && !loadHigh ? HOST_POLICY.heavy_slots_healthy : HOST_POLICY.heavy_slots_default;
-  const reasons = [...holds];
-  if (clean && !resumed) reasons.push('held_hysteresis');
-  // HEAVY occupancy comes only from the caller's `running.heavy` (wave journal); real suites are serialized at execution time by the host-provided heavy-suite wrapper (not part of this repository).
-  if (cls === 'HEAVY' && run.heavy >= heavy_slots) reasons.push('held_heavy');
-  const admit = reasons.length === 0;
-  return result(admit, reasons, { platform: 'darwin', available: true, pressure_level: latest.pressure_level, pressure_warn, swap, load_high: loadHigh, load_limit: loadLimit,
-    load1_max: Math.max(...samples.map(x => x.load1)), load5_max: Math.max(...samples.map(x => x.load5)), cpu_measured: cpuMeasured, cpu_busy_max_ppm: cpuBusyMax,
-    cpu_available: cpuAvailable, provider_errors: providers,
-    clean, clean_streak, healthy, heavy_slots, heavy_running: run.heavy },
-  { state: clean && resumed ? 'open' : 'held', clean_streak, last_admit_t_ms: admit ? latest.t_ms : hist.last_admit_t_ms, last_sample_t_ms: latest.t_ms });
-}
-
-/**
- * Kernel-output parsers: ONE whole-output anchored grammar each. No splitting, no filtering, no line selection: the regex must
- * consume the ENTIRE output string (including one optional trailing newline), so a second line, a trailing record, an embedded
- * CR/NUL or any extra byte makes it null (= snapshot_unavailable).
- * AUDIT (everything hostSnapshot/admitHost reads from outside):
- *   1. sysctl -n kern.memorystatus_vm_pressure_level  -> parsePressure, grammar /^[124]\n?$/
- *   2. sysctl -n vm.swapusage                        -> parseSwapUsedKb100, grammar below (one record)
- *   3. os.loadavg()                                  -> array of exactly 3, finite >= 0 (range-checked in admitHost)
- *   4. os.cpus() times {user,nice,sys,idle,irq}      -> cpuTimes/cpuBusyPpm: safe integers >= 0, same core count, no counter going
- *                                                       backwards, clock delta inside the 15..30 s sample gap, tick delta within
- *                                                       0.9x..1.1x of cores x clock delta, each read bracketed <= 1 s by the
- *                                                       monotonic clock; anything else = null (unmeasured)
- *   5. injected now()/cpus()/providerErrors/platform -> range/type validated in admitHost
- *   6. caller-supplied snapshot, cls, running, history -> validated in admitHost
- *   No other external text is read or parsed (vm_stat and ps are NOT used by the host path).
- */
-export function parsePressure(out) {
-  if (typeof out !== 'string') return null;   // the grammar itself is length-bounded (max 2 chars)
-  const m = /^([124])\n?$/.exec(out);
-  return m ? Number(m[1]) : null;
-}
-const SWAP_NUM = '(0|[1-9]\\d{0,8})\\.(\\d{2})';
-const SWAP_RE = new RegExp('^total = ' + SWAP_NUM + '([KMG])  used = ' + SWAP_NUM + '([KMG])  free = ' + SWAP_NUM + '([KMG])(  \\(encrypted\\))?\\n?$');
-const UNIT_KB100 = { K: 1n, M: 1024n, G: 1048576n };   // hundredths-of-KB per hundredth of the unit (1 MB = 1024 KB, 1 GB = 1024 MB)
-/**
- * Accepts exactly `total = N.NNu  used = N.NNu  free = N.NNu` with optional `  (encrypted)`, u in K|M|G, up to 9 integer digits.
- * EXACT arithmetic, no float and no tolerance: each N.NN is the integer count of hundredths (BigInt), converted to a common exact
- * integer unit (hundredths of KB). Requires total === used + free EXACTLY (which implies used <= total) (live macOS output satisfies this
- * exactly; any rounding mismatch is rejected = fail-closed). Returns used in hundredths of KB as a safe integer, or null.
- */
-export function parseSwapUsedKb100(out) {
-  if (typeof out !== 'string') return null;   // the grammar itself is length-bounded (< 120 chars)
-  const m = SWAP_RE.exec(out);
-  if (!m) return null;
-  const v = (i, u) => (BigInt(m[i]) * 100n + BigInt(m[i + 1])) * UNIT_KB100[m[u]];
-  const total = v(1, 3), used = v(4, 6), free = v(7, 9);
-  // used <= total is implied by the exact sum (free >= 0), so it needs no separate (tolerance-prone) comparison.
-  if (total !== used + free || total > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-  return Number(used);
-}
-const BIN = Object.freeze({ sysctl: '/usr/sbin/sysctl' });
-const CPU_FIELDS = ['user', 'nice', 'sys', 'idle', 'irq'];
-const CPU_READ_BRACKET_MS = 1000;   // a t_ms capture + os.cpus() read slower than this (descheduled) is dropped
-/** One os.cpus() reading as per-core [user, nice, sys, idle, irq] safe integers (ms), or null if any entry is malformed. */
-function cpuTimes(reading) {
-  if (!Array.isArray(reading) || reading.length < 1) return null;
-  const out = [];
-  for (let i = 0; i < reading.length; i++) {
-    const t = isPlain(reading[i]) ? reading[i].times : null;
-    if (!isPlain(t)) return null;
-    const row = CPU_FIELDS.map(k => t[k]);
-    if (!row.every(isInt)) return null;
-    out.push(row);
-  }
-  return out;
-}
-/**
- * CPU busy over the INTERVAL between two cumulative readings, in ppm rounded UP (never understated):
- * busy = delta(user+nice+sys+irq) / delta(user+nice+sys+idle+irq), summed over all cores. A cumulative reading alone is never used.
- * Each reading is taken right after its sample's t_ms inside a monotonic-clock bracket of at most CPU_READ_BRACKET_MS (1 s;
- * hostSnapshot drops a slower read), so the counters and the timestamp describe the same moment to within 1 s.
- * null (= unmeasured) unless: both readings valid, same core count (= cores), no counter went backwards, the clock delta is
- * inside the policy's 15..30 s sample gap, and the PLAUSIBILITY check holds: the total tick delta (all five fields, all cores,
- * in ms) is within 0.9x..1.1x of cores x clock delta (exact integers; the live ratio was 0.99, and a false null only makes the
- * host conservative). A larger mismatch means the CPU interval is not the sampled interval (a delayed read, a suspended host,
- * a counter in other units). WORST CASE for a host 100% busy over the sampled gap and idle outside it: the bracket lets EACH
- * read run up to 1 s past its t_ms, so at the 15 s minimum gap up to 1 s of the busy time can be lost (start read late) while
- * idle time enters (end read late), and the band admits ticks up to 110%: busy >= 14 / (1.1 x 15) = 14/16.5 = ~84.85% (a
- * delay of 1 s at both reads was measured at 933334 ppm), still above the 75% hold threshold, so the host still holds.
- */
-function cpuBusyPpm(prev, cur, dtMs, cores) {
-  if (prev === null || cur === null || prev.length !== cores || cur.length !== cores || !isInt(dtMs)
-    || dtMs < HOST_POLICY.sample_gap_min_ms || dtMs > HOST_POLICY.sample_gap_max_ms) return null;
-  let busy = 0, total = 0;
-  for (let i = 0; i < cur.length; i++) for (let j = 0; j < CPU_FIELDS.length; j++) {
-    const d = cur[i][j] - prev[i][j];
-    if (d < 0) return null;
-    total += d;
-    if (CPU_FIELDS[j] !== 'idle') busy += d;
-  }
-  if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(busy * PPM)) return null;
-  const expected = cores * dtMs;   // ms of CPU time the sampled interval contains
-  if (10 * total < 9 * expected || 10 * total > 11 * expected) return null;   // plausibility: 0.9x..1.1x
-  return Math.ceil(busy * PPM / total);
-}
-/**
- * The only I/O reader for admitHost. Every source is injectable. Takes `samples` readings `intervalMs`
- * apart (default 2 x 20 s, inside the accepted 15..30 s window). Strict parsing: garbled output yields
- * null fields, which admitHost treats as snapshot_unavailable. os.cpus() is read once up front for the core count only, and
- * once at EVERY sample, right after that sample's t_ms (no separate baseline), bracketed by the monotonic clock `probe.mono`
- * (default performance.now): a read whose bracket (t_ms capture + read) exceeds 1 s is dropped (null). Each later sample carries cpu_busy_ppm over the
- * interval since the previous sample (the first is null: no interval ends there). An unreliable interval is null, never an error.
- */
-export async function hostSnapshot(probe = {}) {
-  const platform = probe.platform ?? process.platform;
-  const readCpus = probe.cpus ?? cpus;
-  const cores = readCpus().length;
-  const safeCpus = () => { try { return cpuTimes(readCpus()); } catch { return null; } };
-  const now = probe.now ?? Date.now;
-  const mono = probe.mono ?? (() => performance.now());
-  const sleep = probe.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
-  const count = probe.samples ?? 2;
-  const intervalMs = probe.intervalMs ?? 20000;
-  const run = probe.exec ?? ((cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 }); return r.status === 0 ? r.stdout : null; });
-  const loadavg = probe.loadavg ?? loadavgOs;
-  const base = { schema: HOST_SNAPSHOT_SCHEMA, platform, cores, now_ms: null, samples: [], provider_errors: probe.providerErrors ?? [] };
-  if (platform !== 'darwin') return base;
-  let prevCpu = null, prevT = null;
-  for (let i = 0; i < count; i++) {
-    if (i > 0) await sleep(intervalMs);
-    const la = loadavg();
-    const [l1, l5, l15] = Array.isArray(la) && la.length === 3 ? la : [null, null, null];
-    const m0 = mono();
-    const t = now();
-    const read = safeCpus();   // read right after t_ms: the CPU interval is the sample interval
-    const m1 = mono();
-    const cpu = Number.isFinite(m0) && Number.isFinite(m1) && m1 >= m0 && m1 - m0 <= CPU_READ_BRACKET_MS ? read : null;
-    const cpu_busy_ppm = i === 0 ? null : cpuBusyPpm(prevCpu, cpu, t - prevT, cores);
-    prevCpu = cpu;
-    prevT = t;
-    base.samples.push({ t_ms: t, pressure_level: parsePressure(run(BIN.sysctl, ['-n', 'kern.memorystatus_vm_pressure_level'])), swap_used_kb100: parseSwapUsedKb100(run(BIN.sysctl, ['-n', 'vm.swapusage'])), load1: l1, load5: l5, load15: l15, cpu_busy_ppm });
-  }
-  base.now_ms = now();
-  return base;
+    process_rss_bytes: process.memoryUsage().rss,
+    note: 'Observation only: nothing here admits, holds or sizes work.' };
 }
 
 function main(argv) {
@@ -655,13 +277,7 @@ function main(argv) {
     assert(argv.length === 2, 'Usage: harness.mjs schedule <input.json>');
     return schedule(JSON.parse(readFileSync(argv[1], 'utf8')));
   }
-  if (command === 'admit') {
-    assert(argv.length === 2, 'Usage: harness.mjs admit <input.json>');
-    const result = admit(JSON.parse(readFileSync(argv[1], 'utf8')));
-    if (!result.admitted) process.exitCode = 3;
-    return result;
-  }
-  throw new Error('Usage: harness.mjs resources | schedule <input.json> | admit <input.json>');
+  throw new Error('Usage: harness.mjs resources | schedule <input.json>');
 }
 
 if (isEntrypoint(import.meta.url)) {

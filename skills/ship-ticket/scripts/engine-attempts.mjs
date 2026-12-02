@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { schedule, admit } from './harness.mjs';
+import { schedule } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
@@ -457,19 +457,16 @@ async function settleSpawnFailure(E, a, item) {
   await E.commit();
 }
 
-/** Whether `n` may start beside the running nodes: durable locks, scheduler conflicts/width/memory, then live admission. */
+/**
+ * Whether `n` may start beside the running nodes: durable locks, then the scheduler's conflicts and width (the agreed slots).
+ * ASTF-129: no memory budget, memory estimate, CPU count or live host reading vetoes a start.
+ */
 function fits(E, n, running) {
   if (n.resources.some(r => E.S.locks[r] !== undefined)) return false;
   const members = [...[...running].map(id => E.S.nodes[id]), n];
   const plain = members.map(m => ({ id: m.id, reads: m.reads, writes: m.writes, resources: m.resources, risk: m.risk,
     complexity: m.complexity, estimatedMemoryMb: m.estimatedMemoryMb }));
-  const s = schedule({ phase: n.phase, nodes: plain, maxConcurrency: E.S.config.width, memoryBudgetMb: E.S.config.memoryBudgetMb ?? null });
-  if (s.waves[0].nodes.length !== members.length) return false;
-  if (members.length === 1) return true;
-  const verdict = admit({ phase: n.phase, members: members.length, estimatedMemoryMb: members.reduce((t, m) => t + m.estimatedMemoryMb, 0) },
-    E.ctx.admissionProbe ?? {});
-  if (!verdict.admitted && !E.refused.has(n.id)) { E.refused.add(n.id); note(E.S, 'ADMISSION_REFUSED', { node: n.id, reasons: verdict.reasons }); }
-  return verdict.admitted;
+  return schedule({ phase: n.phase, nodes: plain, maxConcurrency: E.S.config.width }).waves[0].nodes.length === members.length;
 }
 
 /**

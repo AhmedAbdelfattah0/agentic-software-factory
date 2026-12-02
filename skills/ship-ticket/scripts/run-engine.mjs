@@ -73,7 +73,7 @@ function worktreeTop(repoRoot) {
 }
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 const CTX_KEYS = new Set(['repoRoot', 'ticket', 'runId', 'dagFile', 'env', 'verifySubscription', 'handleSignals', 'spawn',
-  'pid', 'host', 'processInfo', 'groupAlive', 'platform', 'fs', 'hooks', 'allowApiBilling', 'until', 'admissionProbe', 'policy', 'catalogFile', 'now']);
+  'pid', 'host', 'processInfo', 'groupAlive', 'platform', 'fs', 'hooks', 'allowApiBilling', 'until', 'policy', 'catalogFile', 'now']);
 CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the sweep's duration record (never set by the CLI)
 CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorization of the locked snapshot (hostClaimAuthorizer)
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
@@ -158,7 +158,7 @@ function auditNow(ctx) {
 /** Context for one command: paths, state, serialized commits and live in-process attempts. */
 function open(ctx, prefer) {
   const P = locate(ctx, prefer);
-  const E = { ctx, P, S: null, policy: null, live: new Map(), refused: new Set(), lock: Promise.resolve(), verifyBinding: () => verifyBinding(E),
+  const E = { ctx, P, S: null, policy: null, live: new Map(), lock: Promise.resolve(), verifyBinding: () => verifyBinding(E),
     stamps: { ev: new Map(), end: new Map() },
     alive: (pgid) => (ctx.groupAlive ?? ((g) => io.groupAlive(g, ctx.platform ?? process.platform)))(pgid),
     load() {

@@ -30,7 +30,7 @@ back:
 | subscription auth not proven, unverified auth not acknowledged | **WAIT_FOR_USER**: the user decides billing |
 | unresolved `strong` model | **WAIT_FOR_USER** for a `modelMap.strong`, or run the node on the host itself |
 | `ownership_check: "violated"` | failed node; bounded repair of the listed paths |
-| `admit` not admitted | shrink or delay the wave |
+| `host-admit.mjs run` exit 75 (`held_resource`, `claim_exists`, `held_claimer_identity`) | wait for the other claim; never terminate running work |
 
 ## Lifecycle integration
 
@@ -38,39 +38,40 @@ back:
 |---|---|
 | UNDERSTAND | `harness.mjs resources` once, to record host capacity |
 | PLAN | none |
-| BUILD | `run-engine.mjs drive` the bound DAG (it schedules, admits and dispatches through the carrier); `gate` RED before production nodes; `docker-lifecycle.mjs labels` for any container |
+| BUILD | `run-engine.mjs drive` the bound DAG (it schedules by width and conflicts and dispatches through the carrier); `gate` RED before production nodes; `docker-lifecycle.mjs labels` for any container |
 | PROVE | `run-engine.mjs drive` for writer repairs; `schedule` checks with exclusive `port:`/`db:`/`docker:` locks; `docker-lifecycle.mjs reuse` before starting a service |
 | REVIEW | `schedule` advice only; dispatch stays on the read-only relay (the engine never dispatches REVIEW); record its artifacts with `gate` |
 | SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers |
 
-The hand-run flow (`schedule` → `admit` → `carrier.mjs run`, gates recorded in
+The hand-run flow (`schedule` → `carrier.mjs run`, gates recorded in
 the plan's RUN-STATE) stays valid and is the documented fallback whenever the
 engine or gate module is unavailable. It is a declared degradation, not a bypass.
 
 Write every helper input and output outside the candidate (a scratch directory
 or the repository's Git metadata); never add them to the reviewed candidate.
 
-## Enforcement mode (owner decision 2026-12-01, reversible)
+## No host admission (ASTF-129)
 
-Measured on the Pilot (297 admission decisions, 2026-11-28 to 2026-12-01): 44% were holds (load 90, heavy slot 44, swap growth 19,
-memory pressure 0), pressure never reached level 4 in 578 samples, and no hold is shown to have prevented a failure. So admission
-now enforces only the CRITICAL stops by default (`AI_SKILLS_HOST_ENFORCEMENT` unset or any value other than `full`):
+Host admission is removed at every entry point: the engine's dispatch, the `host-admit.mjs` wrapper and these
+instructions. Nothing samples the host before work starts, and no CPU count, free memory, memory estimate
+(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or heavy-slot count holds,
+delays or refuses a permitted operation. Earlier measurement (Pilot, 297 decisions, 2026-11-28 to 2026-12-01) found 44%
+of decisions were holds and none shown to prevent a failure. What still makes work wait:
 
-- **Still holds:** memory pressure level 4, a provider failure (`held_provider`: 429, quota, timeout), `invalid_args` (admitHost refuses before it reads pressure), a conflicting R/W or W/W
-  resource claim (`held_resource`), a duplicate claim and an unidentifiable claimer.
-- **Recorded, never blocking (`would_hold`):** `held_load`, `held_swap`, `held_heavy`, `held_hysteresis`, `held_resample`,
-  `snapshot_unavailable` (so an unreadable snapshot admits with NO pressure check: fail-open by design). A weight above `heavy_slots_healthy` is no longer refused (`weight_exceeds_host_capacity`).
-- **Unchanged:** the sampler and `samples.jsonl` (passive monitoring for the throughput/stability comparison), the claim store, the
-  `config.hostClaimRequired` opt-in (never defaulted; nothing sets it), the quality, security and VAPT gates.
-- **Reverting:** `AI_SKILLS_HOST_ENFORCEMENT=full` restores every previous hold exactly. The implementation is not removed.
-- **Known cost:** each claim still takes one sampling window of about 20 s.
+- the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule;
+- a genuine ownership conflict: write/write or write/read paths, a named exclusive lock, a durable engine lock;
+- in the host claim store: a conflicting R/W or W/W resource claim (`held_resource`, an unreadable or unproven holder
+  included), a duplicate op id (`claim_exists`) and a claimer whose own identity cannot be recorded
+  (`held_claimer_identity`).
 
-## Scheduling and admission
+There is no toggle: the former `AI_SKILLS_HOST_ENFORCEMENT` variable is ignored. `harness.mjs resources` and the
+post-admission peak rows in `samples.jsonl` are observation only.
+
+## Scheduling
 
 ```bash
-node <SHIP_TICKET_SKILL>/scripts/harness.mjs resources
+node <SHIP_TICKET_SKILL>/scripts/harness.mjs resources            # observation only
 node <SHIP_TICKET_SKILL>/scripts/harness.mjs schedule /abs/wave-input.json
-node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exit 3 = not admitted
 ```
 
 `schedule` input:
@@ -80,14 +81,13 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   "phase": "BUILD",
   "groupPrefix": "<RUN_ID>",
   "maxConcurrency": 3,
-  "memoryBudgetMb": "auto",
   "nodes": [
     { "id": "frontend", "deps": [], "reads": ["contracts"], "writes": ["apps/web"],
-      "resources": ["cache:frontend-build"], "estimatedMemoryMb": 2500, "complexity": "medium" },
+      "resources": ["cache:frontend-build"], "complexity": "medium" },
     { "id": "backend", "deps": [], "reads": ["contracts"], "writes": ["apps/api"],
-      "resources": ["db:integration"], "estimatedMemoryMb": 3500, "complexity": "high", "risk": ["auth"] },
+      "resources": ["db:integration"], "complexity": "high", "risk": ["auth"] },
     { "id": "integration", "deps": ["frontend", "backend"], "reads": ["apps/web", "apps/api"],
-      "writes": ["tests/integration"], "resources": ["db:integration"], "estimatedMemoryMb": 1500 }
+      "writes": ["tests/integration"], "resources": ["db:integration"] }
   ]
 }
 ```
@@ -100,93 +100,32 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs admit /abs/admit-input.json   # exi
   `parallel_group` unique, across phases and across repeated scheduling in one
   phase, as `SKILL.md` requires. Pass the wave's `parallel_group` to `run-log.mjs`.
   Without a prefix the output says `group_ids_unique: false`.
-- `memory_safety` is `estimated` only when a verified
-  budget applied and **every** node has `estimatedMemoryMb`; otherwise it is
-  `unverified`.
-- `admit` input `{ "phase", "estimatedMemoryMb", "members" }` re-reads live
-  memory immediately before a wave starts. A refusal shrinks or delays that wave,
-  never the plan. Neither command reserves memory.
-- `admitHost(snapshot, cls, running, history)` (library function in `harness.mjs`, pure, no I/O; the
-  reader is `hostSnapshot()`) decides whether ONE more task may start from kernel-sourced health only
-  (macOS memory pressure, swap USED growth, load averages with measured CPU busy, injected provider errors) and the caller's
-  `running` occupancy. It is fail-safe: any invalid snapshot, history or argument holds
-  (`snapshot_unavailable` / `invalid_args`), including every non-darwin host without an injected valid
-  snapshot; there is no fallback admit and it never terminates running work. HEAVY cap is 1, or 2 only
-  when healthy. Memory pressure: level 1 is normal, level 2 (`warn`) is a NON-BLOCKING warning reported as
-  the boolean signal `pressure_warn` (not a hold reason), and only a sample at level 4 (`critical`) anywhere
-  in the window holds with `held_pressure`; level 1 and 2 samples both count as clean for hysteresis. Level 2 never blocks, but it does not open the second HEAVY slot: that needs level 1 on every sample of the window (`pressure_warn` is window-wide: any level-2 sample). Level 4 is a
-  pragmatic threshold, subject to real-world validation, not a proven safety boundary; swap growth, load and
-  provider errors keep their own holds. Load: `held_load` fires only when some sample in the window has `load1` or
-  `load5` at or above 60% of cores AND the CPU is not shown to be available. Available means EVERY interval of the window
-  has a valid CPU measurement (every sample after the first) and none of them is at or above `cpu_busy_hold_ppm` (750000 ppm, 75% busy). Each sample may carry
-  `cpu_busy_ppm`: the busy fraction (user+nice+sys+irq over the total including idle, summed over all cores, rounded up)
-  of the interval ENDING at that sample, computed by `hostSnapshot` from the DELTA of two cumulative `os.cpus()` readings,
-  never from one cumulative reading; each reading is taken at the same moment as its sample's timestamp (no separate
-  baseline). It is absent or null (unmeasured) for the first sample of a window and for an unreliable interval (a
-  malformed or missing counter, a counter going backwards, a core-count change, a clock delta outside the 15..30 s
-  sample gap, a read that took more than 1 s after its timestamp (monotonic-clock bracket), or a total tick delta outside
-  0.9x..1.1x of cores x clock delta, which means the CPU interval is not the
-  sampled one and could be diluted by time outside the window). With no valid measurement in the window the rule is the plain load hold (unmeasured CPU never makes
-  admission easier); a present but malformed `cpu_busy_ppm` is `snapshot_unavailable`. `load15` is still read and
-  validated but never holds: it is a lagging 15-minute average that stays above the limit for minutes after a burst and
-  forever under a steady load, and load averages count waiting threads, not CPU saturation (the live host held on load
-  alone at 34-54% CPU busy). A high-load window with available CPU is clean, so it counts for hysteresis and admits LIGHT work
-  and the first HEAVY slot, but high load (load1/load5) keeps ONE HEAVY slot, as before this rule: the second HEAVY slot
-  still needs a healthy window with no `pressure_warn` and no high load. The signals report `load_high`, `load1_max`, `load5_max`,
-  `cpu_measured`, `cpu_busy_max_ppm` and `cpu_available`. Hold reasons: `held_pressure`, `held_swap`, `held_load`, `held_provider`, `held_heavy`,
-  `held_hysteresis`, `held_resample`. Caller contract: a host that is recovering (`held_hysteresis`)
-  needs two clean samples, each at least 15 s after the previous counted one, and the next sample must
-  arrive within 30 s or the recovery streak restarts. An already-open host also needs counted samples at
-  least 15 s apart, and may be polled at up to 3 minutes between counted samples; a longer unobserved gap
-  is treated as a cold start (two clean samples again). Unknown snapshot properties are rejected (fail-closed: a new snapshot field holds every call
-  until `admitHost` learns it).
-  Swap signal (POLICY NOTE, flagged for the owner): the recorded policy says "swap flat (no swapout
-  growth)"; `admitHost` uses swap USED growth (above a 2 MB tolerance, strictly greater, between any earlier and later
-  sample of the window) from the single-record `sysctl -n vm.swapusage`, the same intent from a numeric
-  one-line source instead of multi-line `vm_stat` text; high absolute swap alone never blocks. The snapshot
-  schema is `ship-ticket-host-snapshot-v2`. Every kernel input is matched by ONE whole-output grammar (no
-  splitting or line selection): pressure `/^[124]\n?$/`, swap `total = N.NNu  used = N.NNu  free = N.NNu`
-  with only `  (encrypted)` optional (`u` is K, M or G); any other shape is `snapshot_unavailable`. All swap
-  and load decisions use EXACT arithmetic: each `N.NN` is parsed to an integer count of hundredths (BigInt), converted to
-  one common integer unit (hundredths of KB), `used <= total` and `total == used + free` are compared exactly (no
-  tolerance; values beyond the safe-integer range are rejected, never rounded), growth is an exact integer difference
-  compared with the exact 2 MB tolerance, load is compared as `5*load >= 3*cores`, and CPU busy is an exact integer ppm
-  compared with `cpu_busy_hold_ppm`.
-- `scripts/host-admit.mjs` is the CLI over `admitHost`/`hostSnapshot` and the host claim store
-  (`host-claims.mjs`, `~/.ai-skills-state/host-resources/`, override `AI_SKILLS_HOST_RESOURCES_DIR`). One invocation
-  takes up to two `hostSnapshot` windows (about 20 s per window, so up to about 40 s). Occupancy is the sum of the
-  weights of the live and unknown claims in the store, never a caller-supplied count (the former `--running N` is
-  refused). `--class heavy|light` alone is an ADVISORY check that takes no claim and prints ONE JSON line
-  `{admit, reason, reasons, class, occupancy, unknown, claimed, signals}`. `run [--class heavy|light [--weight N]]
-  [--op-id <id>] [--resource <path>:R|W]... [--container-owner <o> --container-run <r>] -- <command>` is the
-  claiming path, run for HEAVY work: it claims before the command starts (exit 75 on a hold, nothing started), binds
+- A node's optional `estimatedMemoryMb` is reported per wave (`estimated_memory_mb`) and never enforced; a
+  `memoryBudgetMb` input is ignored. There is no `admit` command.
+- `scripts/host-admit.mjs run [--class heavy|light [--weight N]] [--op-id <id>] [--resource <path>:R|W]...
+  [--container-owner <o> --container-run <r>] -- <command>` records a claim in the host claim store
+  (`host-claims.mjs`, `~/.ai-skills-state/host-resources/`, override `AI_SKILLS_HOST_RESOURCES_DIR`) before the command
+  starts, without sampling the host. It holds (exit 75, nothing started) only for the structural reasons above; it binds
   the claim to the command's process group before the launcher's release byte, mirrors the command's exit code, and
   releases the claim only once the group is gone, no container with the given labels remains and, for an engine
   run, every attempt in the run's existing attempt records is settled or its detached group gone; otherwise the
   claim stays charged and a later claim reclaims it on proof (an unknown holder stays charged and raises one
-  host-scoped `blocked.json`). Each admission and each post-admission peak is appended to `samples.jsonl`. An
+  host-scoped `blocked.json`). Occupancy (the sum of the weights of the live and unknown claims) is reported, never
+  compared with a limit. Each claim decision and each post-admission peak is appended to `samples.jsonl`. An
   engine command (`run -- node .../run-engine.mjs <cmd> ...`) derives its class and weight (`drive`:
   min(`config.width`, DAG nodes); `gate red|prove|ship-ready`: 1; `gate review` of a `config.testKinds` run: 1, because it
-  runs the evidence suite; every other command light), so `--class`/`--weight` are refused for it. This holds for an
-  unflagged run too: a wrapped drive needs a weight of at most 2 (the host maximum), else it is refused with
-  `weight_exceeds_host_capacity` (an unset `config.width` means `min(3, cpu_count)`, so set `config.width` 1 or 2).
-  Width 1 is the default for flagged runs: a weight-2 drive is admitted only while the host is healthy (2 heavy slots)
-  and no other heavy claim is held; there is no queue, so on a busy host it waits (exit 75) until both hold.
+  runs the evidence suite; every other command light), so `--class`/`--weight` are refused for it.
   A run-bound claim is judged on the state of ITS run, keyed on the run id and the run's creation time it recorded,
   never on the state file path alone (successive runs of a ticket share it): the live state if it is that run, else that
   run's archived final state after `archive --retire` (its retire record and state digest must match). Another run's state
   neither keeps the claim charged nor releases it, and a missing or unmatched proof is never proof (the claim stays unknown). A run whose DAG sets `config.hostClaimRequired: { version: 1 }` (durable placement and an
-  explicit `config.width` required; the drive weight must fit the host maximum of 2 heavy slots) records a
+  explicit `config.width` required) records a
   host-claim policy version (`engine-policy.mjs` `HOST_CLAIM_OFFSET`), and the run-engine CLI entry refuses its heavy
   commands with `host_claim_required` unless they run inside an active claim of sufficient weight bound to that run.
-  Exit codes: 0 admit (the advisory check) or the mirrored command exit (`run`), 1 hold (advisory) or 75 hold (`run`,
-  never confused with a command exit 1), 2 usage error, unsupported platform, a weight above the host maximum
-  (`weight_exceeds_host_capacity`) or an internal failure (`reason:"error"`). Non-macOS prints
-  `admit:false`, `reason:platform_unsupported`: that is NOT an allow; the orchestrator falls back to the
-  manual rule (check memory pressure and load itself, run one heavy job at a time). A hold means reduce
-  parallelism or wait, then ask again; never terminate running work. Anti-loop rule: re-sample only while the set of hold
-  reasons changes; after 2 identical unsafe holds in a row stop, report `host_hold_stable`, and either re-check at most
-  once every 5 minutes or ask the owner. An unsafe hold means a hold for memory pressure level 4, swap growth, high load, provider errors or an unusable snapshot; pressure level 2 alone is never a hold.
+  Exit codes: the mirrored command exit, 75 hold (never confused with a command exit 1), 2 usage error, Windows
+  (`platform_unsupported`: host claims need POSIX process groups; not an allow) or an internal failure
+  (`reason:"error"`). The former advisory `--class heavy|light` check (it only sampled the host) is removed and
+  answers with a usage error. A hold means another operation holds the resource: wait for it; never terminate running work.
 - Default `maxConcurrency` is `min(3, cpu_count)`.
 
 ### Model tiers
@@ -389,7 +328,7 @@ measures nothing. Infrastructure timeouts stay, and none bounds development work
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
 it (accepted limitation; no inactivity ceiling or heartbeat exists). While it waits it keeps its locks and its host claim
-(a hung heavy command holds a heavy slot: other heavy work is `held_heavy`; a hung supervisor tick holds the journal
+(a hung heavy command keeps its claimed resources: other work on them is `held_resource`; a hung supervisor tick holds the journal
 lock); `status` lists `live_attempts` (pid, start time) and `leftover_processes` for diagnosis. Perfect cleanup is not a release requirement: an
 attempt that COMPLETED with a valid result (a worker: the launcher's own envelope for that attempt and a result record()
 would accept, ownership included; a RED runner: an accepted sealed frame; a proof, unit, early or evidence check: an
@@ -494,7 +433,7 @@ unit re-review that are not counted against the `unitRecheckCeiling` allowance n
 are refused, never dropped.
 
 - `config`: `provider`, `modelMap`, `permissionMode` (claude default `auto`; `bypassPermissions` and `plan` are refused), `billing`, `width`,
-  `memoryBudgetMb`, `timeoutMs` (optional duration estimate, recorded normalized to
+  `memoryBudgetMb` (legacy, accepted and ignored: no memory veto, ASTF-129), `timeoutMs` (optional duration estimate, recorded normalized to
   1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
   `.specs/plans/<TICKET>.md` and `session-log.md`, or absent; anything else is
   `dag_invalid` at `init`), `testCommands` (`{<name>: {cmd, args, format?}}`; an entry
@@ -991,7 +930,7 @@ retained drive output or an archive) is neutralised once, where the list enters:
 `drive`, the gates, wave state and `next` never see it), a retained drive output (`next --last`, and the supervisor, which
 takes a new generation of a drive that ended only in one) and an archive's derived judgment list (adoption; the archive's
 bytes are never rewritten). Exact code match only; every other judgment beside it still stops. What still bounds a run is unrelated to tokens: bounded retries and repair rounds,
-no-progress detection, deadlines and timeouts, host admission, quality gates and reviews, security and
+no-progress detection, deadlines and timeouts, ownership and resource conflicts, quality gates and reviews, security and
 authorization boundaries, and real provider quota or availability errors (429, quota exhausted), which are
 provider facts, not token budgets.
 
@@ -1143,7 +1082,8 @@ is no prune.
 
 ## Known limits
 
-- Admission is advisory: it measures, it does not reserve memory.
+- Nothing measures or reserves host memory or CPU (ASTF-129): a host that cannot run the agreed width shows as a failed
+  or slow attempt, never as a hold.
 - Cross-process locks between two concurrent ship-ticket runs on one host are not
   provided. Declare `port:`/`db:` locks within a run and use distinct ports per run.
 - Gemini/Antigravity adapters are template-only (above).

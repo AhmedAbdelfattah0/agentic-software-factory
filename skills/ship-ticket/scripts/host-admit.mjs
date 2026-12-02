@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 /**
- * Thin CLI over the merged admitHost/hostSnapshot (harness.mjs) and, since PR-2 (S2-min), the host claim store (host-claims.mjs).
+ * Thin CLI over the host claim store (host-claims.mjs). ASTF-129 (B06): there is no host admission. Nothing here samples
+ * the host or holds work for memory pressure, load, swap, CPU or heavy slots; the advisory `--class` check (which only
+ * sampled) is removed and answers with a usage error naming `run`.
  *
- *   node scripts/host-admit.mjs --class heavy|light
- *     ADVISORY check (takes no claim): samples (up to two hostSnapshot windows, history in memory), reads the occupancy
- *     from the claim store, prints ONE JSON line on stdout and exits 0 admit, 1 hold, 2 usage error or unsupported platform.
- *     Non-macOS is NOT an allow: it prints admit:false, reason platform_unsupported (use the manual rule).
  *   node scripts/host-admit.mjs run [--class heavy|light [--weight N]] [--op-id <id>] [--resource <path|name>:R|W]...
  *                              [--container-owner <o> --container-run <r>] -- <command> [args...]
  *     The CLAIMING path: claims BEFORE spawn (exit 75 on a hold, nothing spawned), starts the command through the launcher in
@@ -26,26 +24,19 @@
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { admitHost, hostSnapshot, isEntrypoint, HOST_POLICY, hostEnforcement, splitHostReasons } from './harness.mjs';
-import { claim, bindClaim, releaseClaim, inspectClaims, storeDir, groupAlive, peakSampler, boundedOpId, STORE_ENV } from './host-claims.mjs';
+import { isEntrypoint } from './harness.mjs';
+import { claim, bindClaim, releaseClaim, storeDir, groupAlive, peakSampler, boundedOpId, STORE_ENV } from './host-claims.mjs';
 import { engineClaimSpec, CLAIM_OP_ENV } from './engine-host-claim.mjs';
 import { launcherArgs, RELEASE_BYTE } from './launcher.mjs';
 import { leaderStart } from './engine-quiesce.mjs';
 
-const USAGE = 'Usage: host-admit.mjs --class heavy|light | host-admit.mjs run [--class heavy|light [--weight N]] [--op-id <id>] [--resource <path|name>:R|W]... [--container-owner <o> --container-run <r>] -- <command> [args...]';
+const USAGE = 'Usage: host-admit.mjs run [--class heavy|light [--weight N]] [--op-id <id>] [--resource <path|name>:R|W]... [--container-owner <o> --container-run <r>] -- <command> [args...]';
 /**
  * The exit status of a `run` whose claim was HELD (nothing was started): 75 (EX_TEMPFAIL), never 1, so a hold is not
  * confused with a command that itself exited 1 (the exit is mirrored). The supervisor (supervisor.mjs) reads this constant.
  */
 export const ADMISSION_HELD_EXIT = 75;
-const RUNNING_REMOVED = 'occupancy comes from the claim store (host-claims.mjs); --running was removed';
-
-/** Check-mode arguments: exactly `--class heavy|light`. `--running` is refused (`removed: true`). */
-export function parseArgs(argv) {
-  if (argv.includes('--running')) return { removed: true };
-  if (argv.length !== 2 || argv[0] !== '--class' || !['heavy', 'light'].includes(argv[1])) return null;
-  return { cls: argv[1] };
-}
+const CHECK_REMOVED = 'the advisory host check was removed (ASTF-129: no host admission); start the command through host-admit.mjs run';
 
 /** `run` arguments: { cls, weight, opId, resources, containerLabel, command: [file, ...args] } or null (cls/weight/opId may be null). */
 export function parseRunArgs(argv) {
@@ -69,33 +60,13 @@ export function parseRunArgs(argv) {
 }
 
 /**
- * deps: { platform, snapshot(probe), dir, env, now, log(line), spawn, stdio } are injectable so tests need no sleeps, no
- * sysctl and never touch the real store. Returns { line, code }.
+ * deps: { platform, dir, env, log(line), spawn, stdio } are injectable so tests never touch the real store. Returns { line, code }.
  */
 export async function run(argv, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const usage = (extra = {}) => ({ line: { admit: false, reason: 'usage', usage: USAGE, ...extra }, code: 2 });
   if (argv[0] === 'run') return runClaimed(argv.slice(1), deps, platform, usage);
-  const args = parseArgs(argv);
-  if (!args || args.removed) return usage(args?.removed ? { note: RUNNING_REMOVED } : {});
-  const cls = args.cls.toUpperCase();
-  if (platform !== 'darwin') return { line: { admit: false, reason: 'platform_unsupported', class: args.cls, platform, note: 'not an allow: apply the manual rule' }, code: 2 };
-  const dir = deps.dir ?? storeDir(deps.env ?? process.env);
-  const sample = deps.snapshot ?? hostSnapshot;
-  let history; let r; let held;
-  const mode = hostEnforcement(deps.env ?? process.env);
-  // A cold start is held (held_hysteresis) until two clean samples: take a second window only for that case.
-  for (let round = 1; round <= 2; round++) {
-    const snap = await sample({ platform });
-    held = inspectClaims(dir);
-    const running = { total: Math.max(held.live.length + held.unknown.length, held.occupancy), heavy: cls === 'HEAVY' ? held.occupancy : 0 }; // F3
-    r = admitHost(snap, cls, running, history);
-    history = r.history;
-    if (r.admit || mode !== 'full' || r.reasons.some(x => x !== 'held_hysteresis' && x !== 'held_heavy')) break;
-  }
-  const split = splitHostReasons(r.reasons, mode), admit = split.enforced.length === 0;
-  return { line: { admit, reason: admit ? 'admitted' : split.enforced[0], reasons: split.enforced, would_hold: split.advisory, enforcement: mode, class: args.cls, occupancy: held.occupancy, unknown: held.unknown.map(u => u.id),
-    claimed: false, signals: r.signals }, code: admit ? 0 : 1 };
+  return usage(argv.includes('--class') || argv.includes('--running') ? { note: CHECK_REMOVED } : {});
 }
 
 async function runClaimed(argv, deps, platform, usage) {
@@ -110,21 +81,16 @@ async function runClaimed(argv, deps, platform, usage) {
   if (!spec && a.weight !== null && a.cls !== 'heavy') return usage({ note: '--weight is for --class heavy' });
   const cls = spec ? spec.cls : a.cls, weight = spec ? spec.weight : (a.weight ?? (cls === 'heavy' ? 1 : 0));
   const opId = a.opId ?? spec?.opId ?? boundedOpId(['op', basename(a.command[0]), randomUUID().slice(0, 8)]);
-  if (platform === 'win32' || (cls === 'heavy' && platform !== 'darwin')) {
-    const line = { admit: false, reason: 'platform_unsupported', class: cls, platform, note: 'not an allow: apply the manual rule' };
-    log(line); return { line, code: 2 };
-  }
-  // A weight above the host maximum could never be admitted: a permanent refusal, not an endless hold.
-  if (cls === 'heavy' && weight > HOST_POLICY.heavy_slots_healthy && hostEnforcement(deps.env ?? process.env) === 'full') {
-    const line = { admit: false, reason: 'weight_exceeds_host_capacity', op_id: opId, weight, heavy_slots_max: HOST_POLICY.heavy_slots_healthy };
+  // Claims bind to POSIX process groups; Windows has none. A refusal, never an allow without a claim.
+  if (platform === 'win32') {
+    const line = { admit: false, reason: 'platform_unsupported', class: cls, platform, note: 'host claims need POSIX process groups' };
     log(line); return { line, code: 2 };
   }
   const env = deps.env ?? process.env;
   const dir = deps.dir ?? storeDir(env);
-  const c = await claim({ dir, opId, cls, weight, resources: a.resources, containerLabel: a.containerLabel, runState: spec?.runState ?? null, runId: spec?.runId ?? null, runCreatedAt: spec?.runCreatedAt ?? null, enforcement: hostEnforcement(env),
-    snapshot: deps.snapshot ?? hostSnapshot, now: deps.now ?? Date.now, platform });
-  const head = { admit: c.admit, reason: c.reason, reasons: c.reasons, op_id: opId, class: cls, weight, occupancy: c.occupancy, heavy_slots: c.heavy_slots,
-    would_hold: c.would_hold, conflicts: c.conflicts, unknown: c.unknown, blocked: c.blocked ? { raised: c.blocked.raised, op_ids: c.blocked.op_ids } : null, claimed: c.admit,
+  const c = await claim({ dir, opId, cls, weight, resources: a.resources, containerLabel: a.containerLabel, runState: spec?.runState ?? null, runId: spec?.runId ?? null, runCreatedAt: spec?.runCreatedAt ?? null });
+  const head = { admit: c.admit, reason: c.reason, reasons: c.reasons, op_id: opId, class: cls, weight, occupancy: c.occupancy,
+    conflicts: c.conflicts, unknown: c.unknown, blocked: c.blocked ? { raised: c.blocked.raised, op_ids: c.blocked.op_ids } : null, claimed: c.admit,
     run_state: spec?.runState ?? null };
   log(head);
   if (!c.admit) return { line: head, code: ADMISSION_HELD_EXIT };

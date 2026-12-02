@@ -42,7 +42,6 @@ import { gateReview } from './gate.mjs';
 import { evaluateRun } from './eval.mjs';
 import { buildRun } from './run-summary.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
-import { admit } from './harness.mjs';
 import { POSIX, fixture as rawFixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents, waitUntil, gitPath } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
@@ -156,14 +155,11 @@ function bound(fx, u) {
 }
 
 /**
- * `drive` in-process with the admission probe pinned (the CLI has no probe seam), asserting what the CLI's status 0
- * asserts for drive (status 2 iff outcome judgment; a throw is status 1). ROOMY_HOST (8 CPUs, 64 GiB free) admits
- * nodes a and c together. Without it, admit() reads live host memory (vm_stat on macOS) and a loaded host refuses c
- * (ADMISSION_REFUSED): api's check then runs before c's DISPATCH, every later seq shifts by one and the repair's
- * old_candidate includes src/c.txt.
+ * `drive` in-process, asserting what the CLI's status 0 asserts for drive (status 2 iff outcome judgment; a throw is
+ * status 1). Nodes a and c run together whatever the host reports (ASTF-129: no admission), so the seqs are stable.
  */
-async function pinnedDrive(fx, probe = ROOMY_HOST) {
-  const r = await drive(fx.ctx({ admissionProbe: probe }));
+async function pinnedDrive(fx) {
+  const r = await drive(fx.ctx());
   assert.notEqual(r.outcome, 'judgment', JSON.stringify(r));
   return r;
 }
@@ -171,16 +167,15 @@ async function pinnedDrive(fx, probe = ROOMY_HOST) {
 /**
  * Unit chains: unit `cli` (not risky) reviewed PASS without a second opinion and a non-string
  * summary (42); unit `api` (risky) reviewed FAIL with a second opinion and a summary, repaired by
- * drive, then confirmed with a second opinion whose outcome is `soConfirm`. Both drives run with the
- * admission probe pinned (`probe`), the only host input that decides this scenario's schedule.
+ * drive, then confirmed with a second opinion whose outcome is `soConfirm`.
  */
-async function unitRun(t, mode, soConfirm = 'PASS', probe = ROOMY_HOST) {
+async function unitRun(t, mode, soConfirm = 'PASS') {
   const fx = baseFixture(t, { commit: true, config: { unitReview: true, timeoutMs: WORKER_FAILURE_BOUND_MS, acceptanceIds: ['AC1'], modelMap: { strong: 'claude-strong-test' },
     testCommands: { ok: PASS_CMD }, ...auditCfg(mode) },
   nodes: [node('a', { unit: 'api', risk: ['shared-contract'], acceptance: ['AC1'] }), node('c', { unit: 'cli' })],
   behaviour: { a: { write: { 'src/a.txt': 'a1' } }, c: { write: { 'src/c.txt': 'c' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  await pinnedDrive(fx, probe);
+  await pinnedDrive(fx);
   const { id: cliId, ...cliBind } = bound(fx, 'cli');
   const { second_opinion: _so, ...cliPass } = passReview('urx-cli', cliId);
   cliPass.reconciliation = { dispositions: [], summary: 42 };
@@ -189,7 +184,7 @@ async function unitRun(t, mode, soConfirm = 'PASS', probe = ROOMY_HOST) {
   const apiFail = failReview('urx-1', apiId, 'src/a.txt', fx.prompt('fix'));
   apiFail.reconciliation.summary = SUMMARY;
   const apiOriginal = fx.gate('unit-review', { ...apiBind, ...apiFail });
-  await pinnedDrive(fx, probe);
+  await pinnedDrive(fx);
   const { id: repaired, ...b } = bound(fx, 'api');
   const c = confirmReview('urx-1', repaired);
   const apiConfirmation = fx.gate('unit-review', { ...b, ...c, second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt',
@@ -295,24 +290,19 @@ test('[R1] unit review chains: with config.auditRecord absent or false, every re
   }
 });
 
-// ---- load-sensitivity regression (load-sensitive engine tests, PR #84): admission is a host input the scenario must pin
+// ---- load-sensitivity regression (load-sensitive engine tests, PR #84). ASTF-129: the host is no longer a dispatch input, so
+// the scenario needs no pinned probe and no refusal can shift its seqs.
 
-test('[R1] the unit chain scenario depends on admission: a refused second member shifts every later seq (the observed load failure, reproduced)', { skip: WIN_SKIP }, async (t) => {
-  // One CPU: a and c (2 members) are refused together, exactly what low host memory did on the loaded macOS run.
-  const run = await unitRun(t, 'absent', 'PASS', { ...ROOMY_HOST, cpus: () => [{}] });
-  for (const r of [run.cliOriginal, run.apiOriginal, run.apiConfirmation]) ok(r, 'refused admission');
-  assert.deepEqual([run.cliOriginal.out.code, run.apiOriginal.out.code, run.apiConfirmation.out.code], ['unit_review_accepted', 'unit_review_accepted', 'unit_review_accepted'],
-    'a refusal only serializes: every gate is still accepted');
-  const [orig, repair] = run.chains.api;
-  assert.deepEqual([orig.evidence_id, orig.seq, repair.new_candidate, repair.seq], ['api@3', 7, 'api@16', 12], J(run.chains.api));
-  assert.notEqual(repair.old_candidate, orig.tree_candidate, 'api was checked before c wrote src/c.txt');
-  assert.notEqual(J(run.chains.api), J(BASE_UNIT_CHAINS.api), 'so the pinned probe is what keeps the baseline exact');
+test('[R1] the unit chain scenario no longer depends on the host: no admission refusal, the baseline chains with no probe', { skip: WIN_SKIP }, async (t) => {
+  const run = await unitRun(t, 'absent');
+  assert.ok(!run.fx.readState().events.some(e => e.type === 'ADMISSION_REFUSED'), 'no admission refusal is ever recorded');
+  assert.equal(J(run.chains.api), J(BASE_UNIT_CHAINS.api), 'unit api chain');
+  assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), 'unit cli chain');
 });
 
 test('[R1] unit review chains stay byte-identical while the host reports memory pressure (macOS: a low-memory vm_stat first on PATH)', { skip: LOW_MEMORY_SKIP }, async (t) => {
   shadowLowMemoryVmStat(t);
-  // Positive signal: the injection is live, so the live host probe refuses two members (a green run is not vacuous).
-  assert.deepEqual((({ admitted, reasons }) => ({ admitted, reasons }))(admit({ phase: 'BUILD', members: 2, estimatedMemoryMb: 128 })), { admitted: false, reasons: ['memory'] }, 'the low-memory vm_stat is what the host probe reads');
+  assert.ok(lowMemoryVisible(), 'the injection is live: the host memory reading sees the low-memory vm_stat'); // positive signal: a green run is not vacuous
   const run = await unitRun(t, 'absent');
   assert.equal(J(run.chains.api), J(BASE_UNIT_CHAINS.api), 'unit api chain under host memory pressure');
   assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), 'unit cli chain under host memory pressure');
@@ -473,7 +463,7 @@ import { LIVE } from './engine-quiesce.mjs';
 import { reviewStates } from './engine-unit-review.mjs';
 import { verifyReviewExecution } from './carrier.mjs';
 import { trustedEvents } from './engine-authority.mjs';
-import { WORKER_FAILURE_BOUND_MS, ROOMY_HOST, shadowLowMemoryVmStat, LOW_MEMORY_SKIP } from './test-wait.test-helper.mjs';
+import { WORKER_FAILURE_BOUND_MS, shadowLowMemoryVmStat, lowMemoryVisible, LOW_MEMORY_SKIP } from './test-wait.test-helper.mjs';
 import { splitLines } from './run-state.mjs';
 import { candidateId } from './engine-io.mjs';
 import { planNarrativeDigest, sha } from './engine-dag.mjs';
@@ -706,10 +696,10 @@ test('[R4] terminal attempts (exited, crashed, abandoned) get ended_at from ctx.
 test('[R5] stamps never change once given: across commands, a CLI restart, queued commits and gate red\'s private snapshots', { skip: WIN_SKIP, timeout: 120000 }, (t) => stampsNeverChange(t));
 
 // Regression: the queued-commit proof needs r and c running at once (width 2). Under host memory pressure the live probe
-// refused c beside r, nothing queued, and `queued >= 1` failed. Admission is pinned; RED unpinned under this injection.
+// refused c beside r, nothing queued, and `queued >= 1` failed. ASTF-129: no probe; r and c overlap under the same injection.
 test('[R5] (load) stamps and queued commits hold while the host reports memory pressure (macOS: a low-memory vm_stat first on PATH)', { skip: WIN_SKIP || LOW_MEMORY_SKIP, timeout: 120000 }, async (t) => {
   shadowLowMemoryVmStat(t);
-  assert.deepEqual((({ admitted, reasons }) => ({ admitted, reasons }))(admit({ phase: 'BUILD', members: 2, estimatedMemoryMb: 128 })), { admitted: false, reasons: ['memory'] }, 'the injection is live: the host probe refuses two members');
+  assert.ok(lowMemoryVisible(), 'the injection is live: the host memory reading sees the low-memory vm_stat');
   await stampsNeverChange(t);
 });
 
@@ -721,8 +711,8 @@ async function stampsNeverChange(t) {
   const order = [];
   const now = () => { order.push('now'); return c.now(); };
   const hooks = { boundary: async (name) => { if (name === 'temp-write' || name === 'rename') order.push(name); } };
-  // Admission pinned: the queued-commit proof needs r and c running at once (a live refusal serializes them).
-  const ctx = (extra = {}) => fx.ctx({ now, fs: cap.fs, hooks, admissionProbe: ROOMY_HOST, ...extra });
+  // The queued-commit proof needs r and c running at once (width 2).
+  const ctx = (extra = {}) => fx.ctx({ now, fs: cap.fs, hooks, ...extra });
   await init(ctx());
   const first = await drive(ctx());
   assert.deepEqual([first.nodes.r.state, first.nodes.c.state, first.nodes.p.state], ['done', 'done', 'pending']);

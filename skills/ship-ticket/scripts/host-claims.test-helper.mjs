@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * S2 (P2) test helper: fake host snapshots for the claim store, and a CLAIMER process used by host-claims.test.mjs to put a
- * real, separate process (and process group) behind a claim. Imported by tests only; never by the engine.
+ * S2 (P2) test helper: a CLAIMER process used by host-claims.test.mjs to put a real, separate process (and process group)
+ * behind a claim. Imported by tests only; never by the engine. ASTF-129: no host snapshot (the store never samples). A
+ * claimer holds `resources`, by default the shared `<dir>/slot` W resource, so a test observes "still charged" through
+ * a held_resource on that resource (there is no heavy-slot capacity any more).
  *
  *   node host-claims.test-helper.mjs '<json>'   with json = { mode, dir, opId, cls, resources, containerLabel, barrier, out,
- *                                                             ranFile, leaderStart, hold, pressure }
+ *                                                             ranFile, leaderStart, hold }
  * Modes:
  *   race            wait for `barrier` to exist, claim, write the result to `out`; hold (stay alive) when admitted
  *   claim-then-hang claim, write `out`, stay alive without ever binding a pgid
@@ -16,22 +18,11 @@
 import { spawn } from 'node:child_process';
 import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { HOST_SNAPSHOT_SCHEMA, isEntrypoint } from './harness.mjs';
+import { join } from 'node:path';
+import { isEntrypoint } from './harness.mjs';
 
-/**
- * Fake host: every snapshot is one window of two samples 20 s apart (the next window starts where the previous ended).
- * `pressure` 2 = the non-blocking warning level, which leaves ONE heavy slot (heavy_slots_default); 1 = healthy (two slots).
- * `now()` is the snapshot clock, so a claim's freshness check sees the snapshot as just taken.
- */
-export function fakeHost({ pressure = 2, start = 1_000_000 } = {}) {
-  let t = start, last = start;
-  const snapshot = async () => {
-    const s = () => ({ t_ms: t, pressure_level: pressure, swap_used_kb100: 10240000, load1: 1, load5: 1, load15: 1 });
-    const a = s(); t += 20000; const b = s(); last = t + 1000;
-    return { schema: HOST_SNAPSHOT_SCHEMA, platform: 'darwin', cores: 10, now_ms: last, samples: [a, b], provider_errors: [] };
-  };
-  return { snapshot, now: () => last };
-}
+/** The shared resource every default claimer and the tests' `heavy()` probe contend for. */
+export const SLOT = (dir) => [{ resource: join(dir, 'slot'), mode: 'W' }];
 
 const hang = () => setInterval(() => {}, 1 << 30);
 /** The result file appears complete or not at all (the parent polls for it): temp write, then rename. */
@@ -40,9 +31,7 @@ const put = (file, text) => { writeFileSync(file + '.tmp', text); renameSync(fil
 async function main() {
   const o = JSON.parse(process.argv[2]);
   const { claim, bindClaim } = await import('./host-claims.mjs');
-  const host = fakeHost({ pressure: o.pressure ?? 2 });
-  const req = { dir: o.dir, opId: o.opId, cls: o.cls ?? 'heavy', resources: o.resources ?? [], containerLabel: o.containerLabel,
-    snapshot: host.snapshot, now: host.now };
+  const req = { dir: o.dir, opId: o.opId, cls: o.cls ?? 'heavy', resources: o.resources ?? SLOT(o.dir), containerLabel: o.containerLabel };
   if (o.mode === 'race') {
     put(o.out + '.ready', ''); // N6: the parent waits for every racer's ready file instead of sleeping
     while (!existsSync(o.barrier)) await sleep(5);

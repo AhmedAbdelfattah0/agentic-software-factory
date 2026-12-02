@@ -1,19 +1,20 @@
 /**
  * S2 (P2 host claims): the §8 P2 negatives against the host-wide claim store (host-claims.mjs), plus their guards.
  *
- *   P2-1 last-slot race: N real processes race for the one free heavy slot -> exactly one is admitted (one launch).
+ *   P2-1 last-writer race: N real processes race for one W resource -> exactly one is admitted (one launch). ASTF-129:
+ *        there is no heavy-slot capacity; "still charged" is observed as a held_resource on the shared slot resource.
  *   P2-2 claimer killed (-9) before the release byte -> its launcher child exits 125 without running the command, and the
  *        claim is reclaimed (bound to a pgid, and never bound at all).
  *   P2-3 dead claimer plus a live labelled container -> the claim is kept (still charged); once no labelled container
  *        remains it is reclaimed; a Docker failure proves nothing (unknown, charged).
  *   P2-4 two path spellings of one installation (a symlink): an active reader blocks the writer (`npm ci`); an unrelated
  *        resource proceeds.
- *   P2-5 unknown holder at capacity 1 -> ONE host-scoped Blocked is raised (not re-raised), the holder stays charged, and
+ *   P2-5 unknown holder -> ONE host-scoped Blocked is raised (not re-raised), the holder stays charged, and
  *        light work continues.
  *   P2-6 (run-engine-host-claims.test.mjs) a lone heavy first node is admitted through a claim.
  *
- * Every store is a temp dir (`dir`); the real ~/.ai-skills-state is never touched (pinned below). Host samples are
- * injected (fakeHost); process handshakes are polled with waitUntil, never slept on. No Docker (an injected fake), no network.
+ * Every store is a temp dir (`dir`); the real ~/.ai-skills-state is never touched (pinned below). The store never samples
+ * the host (ASTF-129); process handshakes are polled with waitUntil, never slept on. No Docker (an injected fake), no network.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,9 +23,7 @@ import { homedir, hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fakeHost } from './host-claims.test-helper.mjs';
-// These suites pin the FULL (pre-2026-12-01) enforcement behaviour; the default 'critical' mode is covered by host-enforcement.test.mjs.
-process.env.AI_SKILLS_HOST_ENFORCEMENT = 'full';
+import { SLOT } from './host-claims.test-helper.mjs';
 const WIN_UNSUPPORTED = process.platform === 'win32' ? 'host claims are POSIX-only: on win32 the claimer start identity is unrecordable, so the store holds every claim (held_claimer_identity, fail-closed); Windows is NOT SUPPORTED (execution-harness.md N7)' : false;
 
 const POSIX = process.platform !== 'win32';
@@ -51,11 +50,11 @@ function claimer(t, dir, o) {
   t.after(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } });
   return { p, out, exited, result: async () => { assert.ok(await waitUntil(() => existsSync(out)), `claimer ${o.opId} wrote its result (${err})`); return JSON.parse(readFileSync(out, 'utf8')); } };
 }
-/** An in-process heavy claim on the fake host (one heavy slot at pressure 2). */
-const heavy = async (dir, opId, extra = {}) => { const { claim } = await store(); const h = fakeHost(); return claim({ dir, opId, cls: 'heavy', snapshot: h.snapshot, now: h.now, ...extra }); };
+/** An in-process heavy claim on the shared slot resource (ASTF-129: a holder is observed through its resource, not a capacity). */
+const heavy = async (dir, opId, extra = {}) => { const { claim } = await store(); return claim({ dir, opId, cls: 'heavy', resources: SLOT(dir), ...extra }); };
 const light = async (dir, opId, resources, extra = {}) => { const { claim } = await store(); return claim({ dir, opId, cls: 'light', resources, ...extra }); };
 
-test('P2-1 last-slot race: six processes race for the one free heavy slot, exactly one is admitted', { skip: SKIP }, async (t) => {
+test('P2-1 last-writer race: six processes race for one W resource, exactly one is admitted', { skip: SKIP }, async (t) => {
   const dir = tmp(t), barrier = join(dir, 'go');
   const racers = Array.from({ length: 6 }, (_, i) => claimer(t, dir, { mode: 'race', opId: `race-${i}`, barrier }));
   assert.ok(await waitUntil(() => racers.every(r => existsSync(r.out + '.ready'))), 'every racer reached the barrier'); // N6: no sleep
@@ -64,8 +63,7 @@ test('P2-1 last-slot race: six processes race for the one free heavy slot, exact
   const admitted = results.filter(r => r.admit);
   assert.equal(admitted.length, 1, `exactly one launch: ${JSON.stringify(results.map(r => [r.op_id, r.reasons]))}`);
   for (const r of results.filter(x => !x.admit)) {
-    assert.ok(r.reasons.includes('held_heavy'), `a loser is held by the slot it lost, not by sampling: ${r.reasons}`);
-    assert.ok(!r.reasons.includes('held_resample') && !r.reasons.includes('held_hysteresis'), 'each racer had a fresh, admissible sample');
+    assert.deepEqual(r.reasons, ['held_resource'], `a loser is held by the resource it lost, and by nothing else: ${r.reasons}`);
   }
   assert.deepEqual(claimIds(dir), [admitted[0].op_id], 'the store holds the winner alone');
 });
@@ -84,7 +82,7 @@ test('P2-2 claimer killed -9 before the release byte: the child exits 125 withou
   assert.ok(await waitUntil(() => !groupAlive(r.pgid)), 'the launcher exits (125) once its stdin closes without the byte');
   assert.equal(existsSync(ranFile), false, 'the command never ran');
   const next = await heavy(dir, 'next');
-  assert.equal(next.admit, true, `the slot is free again: ${next.reasons}`);
+  assert.equal(next.admit, true, `the resource is free again: ${next.reasons}`);
   assert.deepEqual(claimIds(dir), ['next'], 'the killed claimer\'s claim was reclaimed (group proven gone, no container label)');
 });
 
@@ -94,7 +92,7 @@ test('P2-2b claimer killed -9 before it bound any pgid: nothing can have run, th
   await c.result();
   const held = await heavy(dir, 'second');
   assert.equal(held.admit, false, 'a live claimer keeps its unbound claim charged');
-  assert.ok(held.reasons.includes('held_heavy'));
+  assert.ok(held.reasons.includes('held_resource'));
   c.p.kill('SIGKILL');
   await c.exited;
   const next = await heavy(dir, 'third');
@@ -114,7 +112,7 @@ test('P2-3 dead claimer plus a live labelled container: kept and charged; reclai
   const docker = (cmd, args) => { calls.push(args.join(' ')); return fail ? { status: 1, stdout: '', stderr: 'daemon down' } : { status: 0, stdout: containers, stderr: '' }; };
   const kept = await heavy(dir, 'next-1', { docker });
   assert.equal(kept.admit, false, 'a labelled container is still alive: the claim stays charged');
-  assert.ok(kept.reasons.includes('held_heavy'));
+  assert.ok(kept.reasons.includes('held_resource'));
   assert.ok(claimIds(dir).includes('db-op'), 'never released while a labelled container remains');
   assert.ok(calls.some(a => a.includes(`label=ai-skills.ship-ticket.owner=${label.owner}`) && a.includes(`label=ai-skills.ship-ticket.run=${label.run}`)), 'the exact owner/run labels were queried');
   fail = true;
@@ -152,7 +150,7 @@ test('P2-4 two spellings of one installation: an active reader blocks the writer
   assert.equal(stored.weight, 0, 'light claims carry weight 0');
 });
 
-test('P2-5 unknown holder at capacity 1: one host-scoped Blocked, the holder stays charged, light work continues', { skip: SKIP }, async (t) => {
+test('P2-5 unknown holder: one host-scoped Blocked, the holder stays charged (keeps its resource), other work continues', { skip: SKIP }, async (t) => {
   const dir = tmp(t);
   const c = claimer(t, dir, { mode: 'bind-then-exit', opId: 'mystery', hold: true, leaderStart: 'Thu Jan  1 00:00:00 1970' });
   const r = await c.result();
@@ -160,8 +158,8 @@ test('P2-5 unknown holder at capacity 1: one host-scoped Blocked, the holder sta
   await c.exited;
   assert.ok(groupAlive(r.pgid), 'the bound group is alive, but its leader start does not match: identity unknown');
   const first = await heavy(dir, 'heavy-1');
-  assert.equal(first.admit, false, 'the unknown holder stays charged at capacity 1');
-  assert.ok(first.reasons.includes('held_heavy'));
+  assert.equal(first.admit, false, 'the unknown holder keeps its resource');
+  assert.ok(first.reasons.includes('held_resource'));
   assert.deepEqual(first.unknown, ['mystery']);
   assert.equal(first.blocked?.raised, true, 'one host-scoped Blocked is raised');
   const blockedFile = join(dir, 'blocked.json');
@@ -179,15 +177,14 @@ test('P2-5 unknown holder at capacity 1: one host-scoped Blocked, the holder sta
   killGroup(r.pgid);
   assert.ok(await waitUntil(() => !groupAlive(r.pgid)));
   const after = await heavy(dir, 'heavy-3');
-  assert.equal(after.admit, true, `the group is gone: the claim is reclaimed and the slot returns (${after.reasons})`);
+  assert.equal(after.admit, true, `the group is gone: the claim is reclaimed and the resource returns (${after.reasons})`);
   assert.equal(existsSync(blockedFile), false, 'the Blocked clears with its cause');
 });
 
-test('guard: no age-based deletion, release only when the group is gone, persisted admission sample and post-admission peak', { skip: SKIP }, async (t) => {
+test('guard: no age-based deletion, release only when the group is gone, persisted decision row (no host sample) and post-admission peak', { skip: SKIP }, async (t) => {
   const dir = tmp(t);
   const { claim, bindClaim, releaseClaim } = await store();
-  const h = fakeHost();
-  const r = await claim({ dir, opId: 'suite', cls: 'heavy', snapshot: h.snapshot, now: h.now });
+  const r = await claim({ dir, opId: 'suite', cls: 'heavy', resources: SLOT(dir) });
   assert.equal(r.admit, true);
   const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(p.pid));
@@ -207,7 +204,8 @@ test('guard: no age-based deletion, release only when the group is gone, persist
   assert.equal(ok.released, true);
   const rows = readFileSync(join(dir, 'samples.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   const adm = rows.find(x => x.kind === 'admission' && x.op_id === 'suite');
-  assert.ok(adm && adm.admit === true && adm.samples.length === 2 && adm.heavy_slots === 1 && adm.occupancy === 0, 'the admission sample is persisted');
+  assert.ok(adm && adm.admit === true && adm.occupancy === 0, 'the decision row is persisted');
+  for (const gone of ['samples', 'signals', 'heavy_slots', 'would_hold', 'enforcement']) assert.equal(gone in adm, false, `no host sampling field: ${gone}`);
   const peak = rows.find(x => x.kind === 'peak' && x.op_id === 'suite');
   assert.ok(peak && peak.peak_rss_mb === 10 && Number.isFinite(peak.host_load1_at_release), 'the post-admission peak is persisted');
   assert.ok(rows.some(x => x.kind === 'admission' && x.op_id === 'other' && x.admit === false), 'a hold is persisted too');
@@ -247,7 +245,7 @@ test('Codex-4 Docker is probed OUTSIDE the claim mutation lock; a record changed
 test('Codex-5 an unbound claim whose live claimer has no recorded start identity is UNKNOWN (charged, Blocked), never live', async (t) => {
   const dir = tmp(t);
   mkdirSync(join(dir, 'claims'), { recursive: true });
-  writeFileSync(join(dir, 'claims', 'nostart.json'), JSON.stringify({ schema: 'ship-ticket-host-claim-v1', op_id: 'nostart', class: 'heavy', weight: 1, resources: [],
+  writeFileSync(join(dir, 'claims', 'nostart.json'), JSON.stringify({ schema: 'ship-ticket-host-claim-v1', op_id: 'nostart', class: 'heavy', weight: 1, resources: [{ resource: realpathSync.native(dir) + '/slot', mode: 'W' }],
     container_label: null, pgid: null, leader_start: null, claimer: { pid: process.pid, process_start_time: null, host: hostname() }, claimed_at: 'x', bound_at: null }));
   const r = await heavy(dir, 'h');
   assert.equal(r.admit, false, 'still charged');
@@ -269,16 +267,13 @@ test('F2 a claim reclaimed by another claimer before its owner releases it: the 
   assert.ok(rows.some(x => x.kind === 'peak' && x.op_id === 'quick' && x.peak_rss_mb === 7), 'the peak row is not lost');
 });
 
-test('F3 a holder of weight 2 is charged 2 and the next heavy is held_heavy (never invalid_args)', { skip: WIN_UNSUPPORTED }, async (t) => {
+test('F3 (ASTF-129) a holder of weight 2 is charged 2 as occupancy, and the next heavy is still admitted (no heavy-slot cap)', { skip: WIN_UNSUPPORTED }, async (t) => {
   const dir = tmp(t);
   const { claim } = await store();
-  const h = fakeHost({ pressure: 1 }); // healthy: two heavy slots
-  const big = await claim({ dir, opId: 'big', cls: 'heavy', weight: 2, snapshot: h.snapshot, now: h.now });
+  const big = await claim({ dir, opId: 'big', cls: 'heavy', weight: 2 });
   assert.equal(big.admit, true, `${big.reasons}`);
-  const h2 = fakeHost({ pressure: 1 });
-  const next = await claim({ dir, opId: 'next', cls: 'heavy', snapshot: h2.snapshot, now: h2.now });
-  assert.equal(next.admit, false);
-  assert.ok(next.reasons.includes('held_heavy') && !next.reasons.includes('invalid_args'), `${next.reasons}`);
+  const next = await claim({ dir, opId: 'next', cls: 'heavy' });
+  assert.deepEqual([next.admit, next.occupancy, next.reasons], [true, 2, []]);
 });
 
 test('F6 an unreadable holder is charged its resources too: it conflicts with every resource claim', { skip: WIN_UNSUPPORTED }, async (t) => {
@@ -312,12 +307,11 @@ test('m2 a labelled claim whose group dies between the outside probe and the loc
   const { leaderStart } = await import('./engine-quiesce.mjs');
   mkdirSync(join(dir, 'claims'), { recursive: true });
   writeFileSync(join(dir, 'claims', 'racy.json'), JSON.stringify({ schema: 'ship-ticket-host-claim-v1', op_id: 'racy', class: 'heavy', weight: 1, resources: [],
-    container_label: label, pgid: p.pid, leader_start: leaderStart(p.pid), claimer: { pid: 999999, process_start_time: null, host: hostname() }, claimed_at: 'x', bound_at: 'x' }));
+    container_label: label, pgid: p.pid, leader_start: leaderStart(p.pid), claimer: { pid: 999999, process_start_time: null, host: hostname() }, claimed_at: 'x', bound_at: 'x',
+    resources: SLOT(dir).map(x => ({ ...x, resource: realpathSync.native(dir) + '/slot' })) }));
   let probes = 0;
   const isAlive = (pgid) => (pgid === p.pid ? ++probes === 1 : groupAlive(pgid)); // alive at the outside probe, gone under the lock
-  const h = fakeHost();
-  const { claim } = await store();
-  const r = await claim({ dir, opId: 'h', cls: 'heavy', snapshot: h.snapshot, now: h.now, isAlive });
+  const r = await heavy(dir, 'h', { isAlive });
   assert.ok(probes >= 2, 'probed outside and again under the lock');
   assert.equal(r.admit, false, 'still charged');
   assert.equal(r.blocked, null, 'no false host-scoped Blocked');
@@ -357,9 +351,7 @@ test('R3-e a record rewritten between the reclaim verdict and the unlink is NOT 
     }
     return v;
   };
-  const h = fakeHost();
-  const { claim } = await store();
-  const res = await claim({ dir, opId: 'next', cls: 'heavy', snapshot: h.snapshot, now: h.now, isAlive });
+  const res = await heavy(dir, 'next', { isAlive });
   assert.equal(rewrote, true, 'the rewrite happened inside the reconcile');
   assert.ok(claimIds(dir).includes('moving'), 'the changed record was kept');
   assert.equal(res.admit, false, 'and stays charged this round');
@@ -368,8 +360,7 @@ test('R3-e a record rewritten between the reclaim verdict and the unlink is NOT 
 test('MINOR-2 a claimer whose own start identity cannot be recorded is held (every claim is positively identifiable)', async (t) => {
   const dir = tmp(t);
   const { claim } = await store();
-  const h = fakeHost();
-  const r = await claim({ dir, opId: 'anon', cls: 'heavy', snapshot: h.snapshot, now: h.now, info: () => ({ alive: true, startTime: null }) });
+  const r = await claim({ dir, opId: 'anon', cls: 'heavy', info: () => ({ alive: true, startTime: null }) });
   assert.equal(r.admit, false);
   assert.ok(r.reasons.includes('held_claimer_identity'), `${r.reasons}`);
   assert.deepEqual(claimIds(dir), [], 'nothing written');
@@ -378,8 +369,7 @@ test('MINOR-2 a claimer whose own start identity cannot be recorded is held (eve
 test('no batch rebind: a bound claim whose group is gone is reclaimable even while its claimer lives, and bindClaim refuses a rebind', { skip: SKIP }, async (t) => {
   const dir = tmp(t);
   const { claim, bindClaim } = await store();
-  const h = fakeHost();
-  assert.equal((await claim({ dir, opId: 'once', cls: 'heavy', snapshot: h.snapshot, now: h.now })).admit, true);
+  assert.equal((await claim({ dir, opId: 'once', cls: 'heavy', resources: SLOT(dir) })).admit, true);
   const p = spawn(process.execPath, ['-e', ''], { detached: true, stdio: 'ignore' });
   const { leaderStart } = await import('./engine-quiesce.mjs');
   await bindClaim({ dir, opId: 'once', pgid: p.pid, leaderStart: leaderStart(p.pid) });

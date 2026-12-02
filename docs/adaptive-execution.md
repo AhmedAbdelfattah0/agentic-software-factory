@@ -46,9 +46,9 @@ the same scripts step by step.
 
 | Capability | Owner | What it does |
 |---|---|---|
-| In-engine admission | Engine-enforced, estimate-based | Before a second or later concurrent node starts, the engine checks width, the memory budget and `admit` (estimated memory against the sum of node estimates, members at most the CPU count). A refusal is logged as `ADMISSION_REFUSED`. `admit` measures; it does not reserve. |
-| Host admission | Agent procedure (orchestrator) | Before heavy work the orchestrator runs `host-admit.mjs`: macOS memory pressure, swap growth, load1/load5 checked against measured CPU busy, hysteresis and heavy slots. Elsewhere it prints `platform_unsupported`, which is not an allow. The engine does not call it. |
-| Heavy-suite serialization | Host claim store (`host-claims.mjs`) | One heavy slot under pressure; a second slot only when the host is healthy (`heavy_slots_healthy: 2`, `harness.mjs`). Heavy work started through `host-admit.mjs run -- <command>` takes a claim first; occupancy is read from the claims of every worktree on the host, never supplied by the caller. A run with `config.hostClaimRequired` refuses its heavy engine commands without a claim (`host_claim_required`, at the CLI entry). |
+| Concurrency | Engine-enforced | A node starts beside the running ones when `config.width` allows and no path, named lock or durable lock conflicts. No memory estimate, memory budget, CPU count or host reading is consulted (ASTF-129). |
+| Host admission | Removed (ASTF-129) | Nothing samples the host before work starts; memory pressure, swap, load and heavy slots never hold work. |
+| Shared-resource claims | Host claim store (`host-claims.mjs`) | Heavy work started through `host-admit.mjs run -- <command>` records a claim first; a conflicting R/W or W/W resource claim, a duplicate op id or an unprovable claimer holds it (exit 75). Occupancy is read from the claims of every worktree on the host and reported, never enforced. A run with `config.hostClaimRequired` refuses its heavy engine commands without a claim (`host_claim_required`, at the CLI entry). |
 | Exclusive resources | Engine-enforced | `port:`, `db:`, `cache:`, `docker:`, `fixture:`, `generator:` and `lock:` names never run together; locks survive a crash. No cross-run locks. |
 | Isolation of duplicable resources | Agent procedure | The skill tells the orchestrator to give each node its own instance; `docker-lifecycle.mjs` labels and cleans run-scoped containers. |
 | File ownership | Engine-enforced, detect-after | The engine snapshots before and after each worker; a write outside the declared set fails the node (`ownership_violation`, `repair_outside_findings`). Plan roots cannot be owned. Workers share one tree, so the write is not sandboxed or reverted. |
@@ -82,4 +82,4 @@ These are stated here so the rest of the documentation can stay short.
 - No agent registry and no automatic allocation of workers; the plan decides who owns which paths.
 - No savings measurement. Token usage is recorded; no token, cost or time saving is claimed or quoted.
 - No escalation after a failed attempt.
-- Host admission is an orchestrator step on macOS; the engine's own admission is estimate-based.
+- There is no host or memory admission: a host that cannot sustain the agreed width shows as slow or failed attempts.

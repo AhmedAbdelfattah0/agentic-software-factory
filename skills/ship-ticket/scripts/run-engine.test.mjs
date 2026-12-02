@@ -93,9 +93,8 @@
  *   review_chain: [{ review_execution, kind, outcome: 'PASS'|'FAIL', findings: [{ id, severity, paths }],
  *                    write_set }]   (the canonical gate.mjs gateReview record; no other shape)
  *   risk_labels: union of config.riskLabels (any harness RISK_EVIDENCE label, incl. 'ui') and node risk
- *   events[] also carries { seq, type: 'RESUME', outcome } | { seq, type: 'INFRA_RETRY', node } |
- *     { seq, type: 'ADMISSION_REFUSED', node } for eval.mjs.
- *   ctx.admissionProbe? is passed to harness admit() as its probe (tests only).
+ *   events[] also carries { seq, type: 'RESUME', outcome } | { seq, type: 'INFRA_RETRY', node } for eval.mjs
+ *     (ADMISSION_REFUSED appears only in runs recorded before ASTF-129 removed host admission).
  *   repairs: [{ id, kind: 'review'|'prove', review_execution?, writes, promptFile, state }]
  *   rounds: { prove_repair_batches, review_repairs: { [review_execution]: n } }
  * ==================================================================================
@@ -736,20 +735,18 @@ test('seam: config.riskLabels (incl. ui) is validated, stored and enforced by sh
   assert.ok(verdict.missing.includes('interleaving-spec'));
 });
 
-test('seam: an engine fixture run feeds eval: resumes, infra retries, admission refusals and severities are not unknown', { skip: POSIX_ONLY }, async (t) => {
+test('seam: an engine fixture run feeds eval: resumes, infra retries, admission refusals (0) and severities are not unknown', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }],
     behaviour: { a: { exit: 1 }, b: { write: { 'src/b.txt': 'b1' } } } });
   await init(fx.ctx());
-  // One CPU: two concurrent members are refused admission, so b waits for a.
-  const probe = { cpus: () => [{}], freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3, platform: 'darwin' };
-  const r = await drive(fx.ctx({ admissionProbe: probe }));
+  const r = await drive(fx.ctx());
   assert.equal(r.nodes.a.retries, 1, 'provider error with proven quiescence retried once');
   assert.equal(r.nodes.b.state, 'done');
   await resume(fx.ctx());
   const state = fx.readState();
   const types = state.events.map(e => e.type);
   assert.ok(types.includes('INFRA_RETRY'), JSON.stringify(types));
-  assert.ok(types.includes('ADMISSION_REFUSED'), JSON.stringify(types));
+  assert.ok(!types.includes('ADMISSION_REFUSED'), `ASTF-129: no admission refusal is recorded: ${JSON.stringify(types)}`);
   const resumed = state.events.filter(e => e.type === 'RESUME');
   assert.equal(resumed.length, 1);
   assert.equal(typeof resumed[0].outcome, 'string');
@@ -765,7 +762,7 @@ test('seam: an engine fixture run feeds eval: resumes, infra retries, admission 
   for (const [verb, extra] of [['start', []], ['end', ['--outcome', 'pass']]]) assert.equal(runLogCli(fx, verb, extra).status, 0);
   const m = evaluateRun(buildRun('T-1', 'run-1', runLogEvents(fx.runLog())), { state });
   assert.equal(m.infra_retries, 1);
-  assert.ok(m.admission_refusals >= 1, JSON.stringify(m.admission_refusals));
+  assert.equal(m.admission_refusals, 0, 'counted, not unknown: there are none');
   assert.equal(m.resumes.attempts, 1);
   assert.notDeepEqual(Object.keys(m.resumes.outcomes), ['unknown']);
   assert.deepEqual(m.findings_by_severity, { minor: 1 });

@@ -60,16 +60,16 @@ test('every conflicting pair is reported, in node order, with no duplicates', ()
   assert.deepEqual(pairs([N('a'), N('b', { deps: ['a'] })]), [], 'absent reads and writes');
 });
 
-// Phase 0 G2: widthAdvisory is advisory only, plan-time, and capped by the host's heavy-slot maximum.
+// Phase 0 G2: widthAdvisory is advisory only and plan-time. ASTF-129: no host heavy-slot ceiling.
 import { widthAdvisory } from './engine-dag.mjs';
 const W = (id, o = {}) => ({ id, deps: [], reads: [], writes: [`${id}.ts`], resources: [], risk: [], complexity: 'low', estimatedMemoryMb: 256, ...o });
 
-test('widthAdvisory: width 1 over two independent nodes is reported, with the host ceiling', () => {
+test('widthAdvisory: width 1 over two independent nodes is reported, with no host ceiling field', () => {
   const a = widthAdvisory({ width: 1 }, [W('a'), W('b')]);
   assert.equal(a.code, 'width_serializes_independent_nodes');
   assert.equal(a.independent_first_wave, 2);
   assert.equal(a.width, 1);
-  assert.equal(a.host_max_heavy_slots, 2);
+  assert.equal('host_max_heavy_slots' in a, false);
 });
 
 test('widthAdvisory: silent when nothing is lost (chain, enough width, overlapping writes, one node)', () => {
@@ -79,9 +79,10 @@ test('widthAdvisory: silent when nothing is lost (chain, enough width, overlappi
   assert.equal(widthAdvisory({ width: 1 }, [W('a')]), null, 'one node');
 });
 
-test('widthAdvisory: never advises above the host heavy-slot maximum, and an unschedulable DAG is not its business', () => {
+test('widthAdvisory: sized by the DAG alone (ASTF-129: no heavy-slot cap), and an unschedulable DAG is not its business', () => {
   const many = ['a', 'b', 'c', 'd'].map((i) => W(i));
-  assert.equal(widthAdvisory({ width: 1 }, many).independent_first_wave, 2, 'capped at the host ceiling');
-  assert.equal(widthAdvisory({ width: 2 }, many), null, 'at the ceiling: nothing to add');
+  assert.equal(widthAdvisory({ width: 1 }, many).independent_first_wave, 4, 'all four independent nodes, no host ceiling');
+  assert.match(widthAdvisory({ width: 2 }, many).note, /raise it to 4/);
+  assert.equal(widthAdvisory({ width: 4 }, many), null, 'width covers the first wave: nothing to add');
   assert.equal(widthAdvisory({ width: 1 }, [W('a', { deps: ['nope'] }), W('b')]), null, 'invalid DAG: the real validation reports it');
 });

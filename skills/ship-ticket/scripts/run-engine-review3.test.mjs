@@ -36,7 +36,7 @@ import { spawnSync } from 'node:child_process';
 import { init, drive, gate } from './run-engine.mjs';
 import { POSIX, fixture, codes, runStateEvents, waitUntil, passReview, failReview, confirmReview,
   primaryReview, secondOpinion } from './engine-test-fixture.mjs';
-import { WORKER_FAILURE_BOUND_MS, ROOMY_HOST, writeBeforeTimer, groupGone } from './test-wait.test-helper.mjs';
+import { WORKER_FAILURE_BOUND_MS, writeBeforeTimer, groupGone } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const FAILING_SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails on assertion', () => { assert.equal(1, 2); });\n`;
@@ -388,19 +388,18 @@ test('G a throw inside the dispatch loop still waits for every running sibling b
   const fx = fixture(t, { config: { width: 2, timeoutMs: WORKER_FAILURE_BOUND_MS },
     nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'c', writes: ['src/c.txt'] }, { id: 'b', writes: ['src/b.txt'] }] });
   const flag = join(fx.root, 'release-a');
-  // a is released only once c's settle is COMMITTED (no timer), so the rescan after c throws inside the dispatch loop
-  // (the live admission probe for b beside the running a, D9: formerly the token-budget read) while a is still running.
+  // a is released only once c's settle is COMMITTED (no timer); the dispatch of b that follows throws (ASTF-129: at b's
+  // after-intent boundary; formerly the live admission probe, before that the D9 token-budget read) while a is still running.
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, c: { write: { 'src/c.txt': 'c1' } }, b: { write: { 'src/b.txt': 'b1' } } });
   const cSettled = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts.some(x => x.node === 'c' && x.status === 'exited');
-  const probe = { ...ROOMY_HOST, cpus: () => { if (cSettled()) throw Object.assign(new Error('injected probe fault'), { code: 'EISDIR' }); return ROOMY_HOST.cpus(); } };
   await init(fx.ctx());
-  const hooks = { boundary: async (name) => {
+  const hooks = { boundary: async (name, info) => {
+    if (name === 'after-intent' && info.node === 'b' && cSettled()) throw Object.assign(new Error('injected dispatch fault'), { code: 'EISDIR' });
     if (name !== 'dir-fsync' || existsSync(flag)) return;
     if (JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts.some(x => x.node === 'c' && x.status === 'exited')) writeFileSync(flag, '');
   } };
   let thrown = null, result = null;
-  // Admission pinned: a is released only by c's settle, so a and c must run at once (a live refusal would serialize them).
-  try { result = await drive(fx.ctx({ hooks, admissionProbe: probe })); } catch (e) { thrown = e; }
+  try { result = await drive(fx.ctx({ hooks })); } catch (e) { thrown = e; }
   const timedOut = fx.readState().attempts.filter(x => x.status === 'timed_out').map(x => `${x.node} (${x.attempt_id})`);
   assert.deepEqual(timedOut, [], `attempt(s) exceeded the ${WORKER_FAILURE_BOUND_MS} ms failure bound (slow machine, or a release that never happened)`);
   assert.equal(thrown?.code, 'EISDIR', thrown ? String(thrown.stack ?? thrown) : `drive resolved without the expected EISDIR: ${JSON.stringify(result?.judgments ?? result)}`);

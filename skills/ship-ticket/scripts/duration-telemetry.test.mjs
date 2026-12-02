@@ -287,7 +287,6 @@ const TIMER_SITES = {
   'engine-io.mjs': [1, 'frameCloseMs: how long the result pipe may stay open AFTER the launcher exited (evidence integrity)'],
   'engine-quiesce.mjs': [1, 'delay() inside killGroup, which only retire()/quiesce() of an ended attempt calls'],
   'engine-test-fixture.mjs': [4, 'test fixture'],
-  'harness.mjs': [1, 'sleep() between host admission probes'],
   'host-admit.mjs': [1, 'post-exit wait for the admitted group to vanish before the claim release; never a kill'],
   'launcher.mjs': [5, 'post-exit drain, resource sampler, signal re-raise: all after or beside the provider, never a kill of it'],
   'supervisor.mjs': [1, 'delay() of the post-envelope QUIESCE_WAIT_MS'],
