@@ -171,6 +171,12 @@ test('merge mode (H6 Group M): one run-start strategy, Owner Merge default, expl
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
   has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`), whatever its wave label. Under `dep_mode: merged` a dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
   has(sprint, 'until then readiness reports `dep_not_stacked` and its `init` is deferred.');
+  has(sprint, 'first rebases its branch onto that committed head: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
+  // the entry and the PLAN reference give the same dep_mode rule (no merged-only instruction left)
+  const skillFlat = flat(read('../SKILL.md'));
+  assert.ok(skillFlat.includes(flat('DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized')));
+  assert.ok(!skillFlat.includes('until its dependency has MERGED (not merely reached SHIP_READY)'));
+  has(plan, 'Its queue state is `waiting` until the dependency holds for its `dep_mode` (merged, or SHIP_READY with its branch stacked on the dependency\'s committed head)');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
   has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
@@ -192,7 +198,7 @@ test('SKILL.md additions', () => {
 });
 
 test('plan.md, understand.md and cross-model.md additions', () => {
-  has(plan, 'the owner approves ONE unified plan through ONE `ExitPlanMode`. A wave is an execution strategy, never an approval boundary: there is no per-wave approval and no per-ticket approval.');
+  has(plan, 'the owner approves ONE unified plan through ONE `ExitPlanMode`. A wave is a presentation label, never an approval boundary or an execution barrier: there is no per-wave approval and no per-ticket approval.');
   has(understand, 'A sprint, board or iteration link, or an explicit ticket list for an extended run, is read through [sprint.md](sprint.md) (intake), not as one ticket.');
   has(cross, 'Before an extended run, check this availability for the whole run; if neither route can run, do not start');
 });

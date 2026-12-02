@@ -80,7 +80,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { parseManifest, verifyWave, readTicket, stackedDeps, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -831,23 +831,27 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       const nodeStates = {};
       for (const t of w.manifest.tickets) {
-        let state;
+        let state, reason = null;
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
-        else { try { state = deps.readTicket(t).state; } catch { state = 'corrupt'; } }
-        nodeStates[t.key] = { state };
+        else { try { ({ state, reason } = deps.readTicket(t)); } catch { state = 'corrupt'; } }
+        const adopted = J.doc.ship_ready[t.key]?.publication?.commit; // the published commit bound to the reviewed candidate
+        nodeStates[t.key] = { state, reason, ...(typeof adopted === 'string' && /^[0-9a-f]{40}$/.test(adopted) ? { head: adopted } : {}) };
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
       const nodes = w.manifest.tickets.map((t) => {
-        let stacked = [];
-        if (nodeStates[t.key].state === 'pending') { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        let stacked = t.deps; // a started ticket's base is pinned: never re-gated
+        if (baseGated(nodeStates[t.key])) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: t.owns ?? [], stacked };
       });
       const { decisions, ready } = evaluateReadiness(nodes);
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
+      // ASTF-142: a not-started dependent whose base lacks its ship_ready dependency's committed head: rebase it onto that head
+      const stack = Object.entries(decisions).filter(([, d]) => d.reason === 'dep_not_stacked').map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]);
+      if (stack.length) out.stack_needed = Object.fromEntries(stack);
       // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE, so readiness counts
       // it as done for its dependents) is still stepped for publication when the wave authorizes it, until the journal records
       // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.

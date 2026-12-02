@@ -264,6 +264,25 @@ const S = {
     assert.deepEqual(m.findCycle([{ id: 'A', deps: ['B'] }, { id: 'B', deps: ['A'] }]), ['A', 'B', 'A']);
     assert.equal(m.findCycle([{ id: 'A', deps: ['B'] }, { id: 'B', deps: [] }]), null);
   },
+  // ASTF-142: a ship_ready-mode dependent starts only on a base holding its dependency's committed head; a started one is not re-gated
+  stacked_base_is_checked(m) {
+    const r = batchRepo();
+    try {
+      const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
+      r.commit(C, 'c.txt');
+      const mf = manifest([C, B]);
+      const st = { C: { state: 'ship_ready' }, B: { state: 'pending', reason: 'not_started' } };
+      const dec = (x = st, mm = mf) => m.evaluateReadiness(m.waveNodes(mm, x)).decisions.B;
+      assert.equal(dec().reason, 'dep_not_stacked');
+      assert.equal(dec({ ...st, B: { state: 'pending', reason: 'resumable' } }).state, 'ready', 'a started ticket is never re-gated');
+      git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+      assert.equal(dec().state, 'ready');
+      writeFileSync(join(C.worktree, 'c.txt'), 'changed\n');
+      assert.equal(dec().reason, 'dep_not_stacked', 'uncommitted dependency work is no head');
+      git(C.worktree, 'checkout', '-q', '--', 'c.txt');
+      assert.equal(dec(st, manifest([C, { ...B, dep_mode: 'merged' }])).state, 'blocked_dep', 'merged mode needs the merge');
+    } finally { rmSync(r.root, { recursive: true, force: true }); }
+  },
   readiness_input_is_checked(m) {
     for (const bad of [[node('A'), node('A')], [node('A', { state: 'weird' })], [node('A', { deps: 'B' })], [node('A', { stacked: 'B' })], [{ deps: [], state: 'pending' }], [node('A', { priority: 1.5 })], 'x']) {
       assert.throws(() => m.evaluateReadiness(bad), (e) => e.code === 'readiness_input_invalid');
@@ -421,6 +440,10 @@ const MUTANTS = [
   ['prepared-counts-as-ship-ready', "(dep.state === 'ship_ready' && n.stacked.has(d)));", "((dep.state === 'ship_ready' || dep.state === 'prepared') && n.stacked.has(d)));", ['ready_only_when_every_dep_is_ship_ready']],
   ['merged-mode-accepts-ship-ready', "n.dep_mode === 'merged' ? dep.state === 'merged' :", "n.dep_mode === 'merged' ? dep.state === 'ship_ready' :", ['ready_only_when_every_dep_is_ship_ready']],
   ['unstacked-ship-ready-accepted', "(dep.state === 'ship_ready' && n.stacked.has(d))", "dep.state === 'ship_ready'", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['stack-ancestry-ignored', ".every((l) => l.startsWith('- '))", '.every(() => true)', ['stacked_base_is_checked']],
+  ['dirty-dependency-trusted', "if (st.status !== 0 || st.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
+  ['started-ticket-regated', "return state?.state === 'pending' && state.reason === 'not_started';", "return state?.state === 'pending';", ['stacked_base_is_checked']],
+  ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
   ['priority-ignored', 'return nb.priority - na.priority || na.order - nb.order;', 'return na.order - nb.order;', ['priority_orders_admission', 'admission_holds_and_resumes']],
   ['unbounded-starvation', 'export const STARVATION_BOUND = 4;', 'export const STARVATION_BOUND = 1e9;', ['starvation_is_bounded']],
@@ -511,7 +534,7 @@ function batchRepo() { // one repository, one worktree per ticket (shared object
   git(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base');
   const ticket = (key, over = {}) => { const t = tk(key, { worktree: join(root, key), ...over }); git(main, 'worktree', 'add', '-q', '-b', t.branch, t.worktree, 'main'); return t; };
   const commit = (t, file) => { writeFileSync(join(t.worktree, file), `${t.key}\n`); git(t.worktree, 'add', '-A'); git(t.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', t.key); };
-  return { root, ticket, commit };
+  return { root, main, ticket, commit };
 }
 
 test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): only the real prerequisite delays B', () => {
@@ -520,13 +543,14 @@ test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): on
     const A = r.ticket('A', { wave: 'W1' }), C = r.ticket('C', { wave: 'W1' }), B = r.ticket('B', { wave: 'W2', deps: ['C'] });
     const m = manifest([A, C, B], { wave_id: 'BATCH-1' });
     assert.deepEqual(real.validateManifest(m), { ok: true, problems: [] }, 'one batch manifest carries both planning waves as labels');
-    assert.deepEqual(real.waveLabels(m), { W1: ['A', 'C'], W2: ['B'] });
+    assert.deepEqual({ ...real.waveLabels(m) }, { W1: ['A', 'C'], W2: ['B'] });
     const run = (st) => real.evaluateReadiness(real.waveNodes(m, st));
     // C still running: B waits for C (a real prerequisite), never for A or for wave 1 as a whole
-    assert.deepEqual(decisionStates(run({ A: { state: 'running' }, C: { state: 'running' }, B: { state: 'pending' } })), { A: 'running', C: 'running', B: 'blocked_dep' });
+    const NS = { state: 'pending', reason: 'not_started' };
+    assert.deepEqual(decisionStates(run({ A: { state: 'running' }, C: { state: 'running' }, B: NS })), { A: 'running', C: 'running', B: 'blocked_dep' });
     // C SHIP_READY with its work uncommitted: no base to stack on, so B is held and told why
     writeFileSync(join(C.worktree, 'c.txt'), 'C\n');
-    const st = { A: { state: 'running' }, C: { state: 'ship_ready' }, B: { state: 'pending' } };
+    const st = { A: { state: 'running' }, C: { state: 'ship_ready' }, B: NS };
     assert.deepEqual(run(st).decisions.B, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'C', state: 'ship_ready', reason: 'dep_not_stacked' }] });
     // C committed on its branch, B not yet rebased onto it: still not stacked
     git(C.worktree, 'add', '-A'); git(C.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'C');
@@ -538,6 +562,20 @@ test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): on
     // C moves after B stacked (a new commit B lacks): B is no longer on C's head
     r.commit(C, 'c2.txt');
     assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
+    // ...but a STARTED B (its base pinned at init) is never re-gated
+    assert.equal(run({ ...st, B: { state: 'pending', reason: 'resumable' } }).decisions.B.state, 'ready');
+    // B rebased again; git-ignored artifacts in C's worktree do not matter, a stray untracked file does (uncommitted work)
+    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+    writeFileSync(join(C.worktree, '.gitignore'), 'cov/\n'); git(C.worktree, 'add', '-A'); git(C.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'ignore');
+    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+    mkdirSync(join(C.worktree, 'cov')); writeFileSync(join(C.worktree, 'cov', 'x'), '1');
+    assert.equal(run(st).decisions.B.state, 'ready', 'ignored artifacts are not work');
+    writeFileSync(join(C.worktree, 'stray.txt'), '1');
+    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked', 'an untracked file may be uncommitted work');
+    rmSync(join(C.worktree, 'stray.txt'));
+    // C's worktree removed after it finished: its branch is read from B's repository (shared refs); B stays stacked
+    git(r.main, 'worktree', 'remove', '--force', C.worktree);
+    assert.equal(run(st).decisions.B.state, 'ready', 'a removed dependency worktree does not stall a stacked dependent');
     // merged mode needs the merge itself, stacking is not enough; merged satisfies either mode with no git read
     const mm = manifest([A, C, { ...B, dep_mode: 'merged' }], { wave_id: 'BATCH-1' });
     assert.equal(real.evaluateReadiness(real.waveNodes(mm, st)).decisions.B.state, 'blocked_dep');
@@ -569,16 +607,83 @@ test('ASTF-142: two manifests of one batch: a cross-manifest edge is diagnosed; 
   const flat = real.evaluateReadiness(real.waveNodes(manifest([A, C, B].map(({ wave: _w, ...t }) => t)), st, { stacked: none }));
   assert.deepEqual(labelled, flat);
   assert.deepEqual(labelled.ready, ['B']);
+  // any safe id is a label, prototype names included
+  assert.equal(JSON.stringify(real.waveLabels(manifest([{ ...A, wave: 'constructor' }, { ...C, wave: '__proto__' }]))), '{"constructor":["A"],"__proto__":["C"]}');
+});
+
+test('ASTF-142: a dependency squash-merged by the owner, with the dependent rebased onto the base, satisfies a ship_ready-mode dependent', () => {
+  const r = batchRepo();
+  try {
+    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
+    r.commit(C, 'c.txt'); r.commit(C, 'c-more.txt');
+    const m = manifest([C, B]);
+    const st = { C: { state: 'ship_ready' }, B: { state: 'pending', reason: 'not_started' } };
+    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.reason, 'dep_not_stacked');
+    git(r.main, 'merge', '-q', '--squash', C.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash C');
+    git(B.worktree, 'rebase', '-q', 'main');
+    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.state, 'blocked_dep', 'two commits squashed into one are not patch-equivalent: not provable');
+    // the Factory's SHIP is ONE commit: its squash is patch-equivalent
+    const D = r.ticket('D'), E = r.ticket('E', { deps: ['D'] });
+    r.commit(D, 'd.txt');
+    git(r.main, 'merge', '-q', '--squash', D.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash D');
+    git(E.worktree, 'rebase', '-q', 'main');
+    const m2 = manifest([D, E]);
+    assert.equal(real.evaluateReadiness(real.waveNodes(m2, { D: { state: 'ship_ready' }, E: { state: 'pending', reason: 'not_started' } })).decisions.E.state, 'ready');
+  } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
 
 test('ASTF-142: an ownership conflict across wave labels holds only the conflicting ticket; repeated rounds are idempotent', () => {
-  // A (wave W1) runs and owns src/x; B (wave W2) owns src/x too; D (wave W2) is independent. Labels play no part.
-  const nodes = [node('A', { state: 'running', owns: ['src/x'], class: 'light' }), node('B', { owns: ['src/x'], class: 'light' }), node('D', { owns: ['src/y'], class: 'light' })];
-  const r1 = real.planAdmissions(nodes, { capacity: { heavy: 2 } });
+  // built from one labelled batch manifest: A (W1) runs and owns src/x; B (W2) owns src/x too; D (W2) is independent
+  const m = manifest([tk('A', { wave: 'W1', owns: ['src/x'] }), tk('B', { wave: 'W2', owns: ['src/x'] }), tk('D', { wave: 'W2', owns: ['src/y'] })]);
+  assert.equal(real.validateManifest(m).ok, true);
+  const nodes = (st) => real.waveNodes(m, st, { stacked: () => [] });
+  const NS = { state: 'pending', reason: 'not_started' };
+  const r1 = real.planAdmissions(nodes({ A: { state: 'running' }, B: NS, D: NS }), { capacity: { heavy: 2 } });
   assert.deepEqual(r1.admit, ['D'], 'the unaffected ticket progresses');
   assert.deepEqual(r1.held, [{ id: 'B', reason: 'held_reservation' }]);
-  const r2 = real.planAdmissions(nodes, { capacity: { heavy: 2 }, skips: r1.skips }); // a restarted round over the same state
+  const r2 = real.planAdmissions(nodes({ A: { state: 'running' }, B: NS, D: NS }), { capacity: { heavy: 2 }, skips: r1.skips }); // a restarted round
   assert.deepEqual([r2.admit, r2.held], [r1.admit, r1.held]);
-  const done = [node('A', { state: 'ship_ready', owns: ['src/x'], class: 'light' }), nodes[1], node('D', { state: 'running', owns: ['src/y'], class: 'light' })];
-  assert.deepEqual(real.planAdmissions(done, { capacity: { heavy: 2 } }).admit, ['B'], 'released once the owner of src/x is done');
+  assert.deepEqual(real.planAdmissions(nodes({ A: { state: 'ship_ready' }, B: NS, D: { state: 'running' } }), { capacity: { heavy: 2 } }).admit, ['B'], 'released once the owner of src/x is done');
+});
+
+test('ASTF-142: a dependent stacked on its dependency carries that plan file: verify still binds the batch (no unlisted claim)', () => {
+  const w = waveRepo([{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
+  try {
+    const [t1, t2] = w.tickets;
+    writeFileSync(join(t2.worktree, t1.plan), readFileSync(join(t1.worktree, t1.plan), 'utf8')); // the inherited, committed copy
+    git(t2.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A');
+    git(t2.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'stack T1');
+    const v = cli('verify', '--wave', w.manifestPath);
+    assert.equal(v.code, 0, v.out + v.err);
+    assert.deepEqual(v.json.unlisted, []);
+    // a plan at a path NO ticket lists still claims the wave and is refused
+    writeFileSync(join(t2.worktree, '.specs/plans/T9.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8'));
+    assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved');
+  } finally { rmSync(w.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-142: the stacking check reads the dependent\'s declared branch, the journal\'s published commit, and ignores ambient GIT_* variables', () => {
+  const r = batchRepo();
+  const saved = process.env.GIT_DIR;
+  try {
+    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
+    r.commit(C, 'c.txt');
+    const cOld = git(C.worktree, 'rev-parse', 'HEAD').trim();
+    const m = manifest([C, B]);
+    const NS = { state: 'pending', reason: 'not_started' };
+    const dec = (st) => real.evaluateReadiness(real.waveNodes(m, st)).decisions.B;
+    // B's worktree switched to another branch that holds C: B's declared branch still lacks it
+    git(B.worktree, 'checkout', '-q', '-b', 'other', C.branch);
+    assert.equal(dec({ C: { state: 'ship_ready' }, B: NS }).reason, 'dep_not_stacked');
+    git(B.worktree, 'checkout', '-q', B.branch);
+    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+    assert.equal(dec({ C: { state: 'ship_ready' }, B: NS }).state, 'ready');
+    // the published commit wins over C's branch: C's branch moving on does not matter, a published commit B lacks does
+    r.commit(C, 'c2.txt');
+    assert.equal(dec({ C: { state: 'ship_ready', head: cOld }, B: NS }).state, 'ready');
+    assert.equal(dec({ C: { state: 'ship_ready', head: git(C.worktree, 'rev-parse', 'HEAD').trim() }, B: NS }).reason, 'dep_not_stacked');
+    // an ambient GIT_DIR pointing elsewhere is not followed
+    process.env.GIT_DIR = join(r.root, 'nowhere');
+    assert.equal(dec({ C: { state: 'ship_ready', head: cOld }, B: NS }).state, 'ready');
+  } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; rmSync(r.root, { recursive: true, force: true }); }
 });

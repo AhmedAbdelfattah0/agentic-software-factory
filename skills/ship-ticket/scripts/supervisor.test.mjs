@@ -289,21 +289,28 @@ test('owner stop on X while Y and Z continue; a Blocked ticket holds only its de
 test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and its stacked base, never for slow A; restarts are idempotent', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'C', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['C'] }]);
   writeFileSync(join(dir, 'unstacked-B'), '');
+  // B has no engine state yet (its base is chosen at init); the started tickets are resumable
+  const over = { readTicket: (x) => ({ state: 'pending', reason: x.key === 'B' && !(journal(dir)?.ops && Object.values(journal(dir).ops).some((o) => o.ticket === 'B')) ? 'not_started' : 'resumable' }) };
   const until = async (pred, what) => { // tick until pred(journal) (A's drive never ends, so settleAll's wait-for-quiet cannot be used)
-    for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
+    for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
     assert.fail(`never reached: ${what}`);
   };
   await until((J) => J.ship_ready.C, 'C ship_ready');
-  const held = await tick(opts(dir), worldDeps(dir));
+  const held = await tick(opts(dir), worldDeps(dir, over));
   assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s head missing from its base');
+  assert.deepEqual(held.out.stack_needed, { B: ['C'] }, 'the tick names the rebase B needs');
   assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s committed head');
   rmSync(join(dir, 'unstacked-B'));
   const J = await until((x) => x.ship_ready.B, 'B ship_ready');
   assert.equal(J.ship_ready.A, undefined, 'B finished while slow A (wave W1) is still running');
   assert.equal(count(dir, (e) => e.ticket === 'A' && e.kind === 'drive'), 1, 'A was launched once and is still live: never re-run');
   const before = effects(dir).length;
-  await ticks(dir, 2); // restarted ticks: nothing re-runs
+  await ticks(dir, 2, over); // restarted ticks: nothing re-runs
   assert.equal(effects(dir).length, before, 'a restarted tick re-runs nothing');
+  // a STARTED dependent is never re-gated: C's head moving (here: reported unstacked again) does not freeze B's run
+  writeFileSync(join(dir, 'unstacked-B'), '');
+  const again = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(again.out.stack_needed, undefined);
 });
 
 test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing SECURITY_WAIVER -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {

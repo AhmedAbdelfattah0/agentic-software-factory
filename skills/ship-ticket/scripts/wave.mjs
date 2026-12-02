@@ -419,7 +419,9 @@ export function waveVerdict(decisions) {
 }
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
-const git = (cwd, args) => spawnSync('git', ['--no-optional-locks', ...args], { cwd, encoding: 'utf8', timeout: 20000 });
+// ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const git = (cwd, args) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv() });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 export function worktreeProblems(t) {
@@ -475,6 +477,9 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
+  // ASTF-142: a dependent stacked on a dependency carries that dependency's committed plan at the same repo-relative path: it is the
+  // listed ticket's inherited copy, not a plan claiming the wave (each ticket's own binding is still read from its own worktree)
+  for (const t of manifest.tickets) for (const o of manifest.tickets) if (o !== t) listed.add(resolve(t.worktree, o.plan));
   const unlisted = {};
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
@@ -492,26 +497,48 @@ export function verifyWave(manifestPath) {
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
   return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
-    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: stacked(t, byKey, states) }));
+    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
+}
+
+/** ASTF-142: the stacked-base check applies only before a ticket's `init` (its base is chosen there); a started ticket is never re-gated. */
+export function baseGated(state) {
+  return state?.state === 'pending' && state.reason === 'not_started';
 }
 
 /**
  * ASTF-142: the ship_ready (not yet merged) dependencies of `t` whose committed work is already in `t`'s base, so a ship_ready-mode
- * dependent starts on a correctly stacked or rebased base. A dependency counts only when its worktree is clean on its own branch
- * (its work is committed) and that branch head is an ancestor of `t`'s worktree HEAD. Anything unprovable (a dirty or moved
- * dependency worktree, an unreadable ref, a commit `t`'s repository does not hold) is not stacked: readiness reports
- * `dep_not_stacked` and the dependent waits for the rebase. A merged dependency needs no check: the base branch carries it.
- * Read-only git; `--no-optional-locks`.
+ * dependent starts on a correctly stacked or rebased base. The check is made only where the base is chosen: before the dependent's
+ * `init` (`not_started`); a started dependent's base is already pinned and is never re-gated (base drift is its own check).
+ * The dependency's head is `refs/heads/<branch>` read from its own worktree when that exists (and then it must be clean,
+ * git-ignored files aside: work not yet in its one SHIP commit, a new file included, is no head to stack on), else from the
+ * dependent's repository (a removed dependency worktree; worktrees share their refs). When the supervisor's journal holds the dependency's PUBLISHED commit (the
+ * one publish-ops bound to the reviewed candidate), `states[dep].head` names it and that commit is used instead of the branch.
+ * Before publication the local commit is not candidate-bound: whatever the dependent's branch carries beyond the base branch is
+ * in its own review range (its candidate is measured from the remote base), so it is reviewed as part of the dependent. It counts when every commit of that head
+ * missing from the dependent's HEAD has an equivalent patch there (`git cherry`): an ancestor (stacked), or a rebase or squash
+ * merge of it (the dependency merged by the owner and the dependent rebased onto the base). Anything unprovable is not stacked:
+ * readiness reports `dep_not_stacked`, the signal for whoever starts the dependent to rebase it onto that head first.
+ * Read-only git; `--no-optional-locks`; the ref is a validated branch under `refs/heads/`, the sha is checked before use.
  */
 export function stackedDeps(t, byKey, states) {
   if (t.dep_mode === 'merged') return [];
   const out = [];
   for (const d of t.deps) {
     const dep = byKey.get(d);
-    if (!dep || states[d]?.state !== 'ship_ready' || worktreeProblems(dep).length) continue;
-    const head = git(dep.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${dep.branch}^{commit}`]);
+    if (!dep || states[d]?.state !== 'ship_ready') continue;
+    const ref = `refs/heads/${dep.branch}^{commit}`;
+    let head;
+    const adopted = states[d].head; // the supervisor's journal: the published commit bound to the reviewed candidate (publish-ops bindContent)
+    if (typeof adopted === 'string') head = { status: 0, stdout: adopted };
+    else if (existsSync(dep.worktree)) {
+      const st = git(dep.worktree, ['status', '--porcelain']);
+      if (st.status !== 0 || st.stdout.trim() !== '') continue;
+      head = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
+    } else head = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
     const sha = head.status === 0 ? head.stdout.trim() : '';
-    if (/^[0-9a-f]{40,64}$/.test(sha) && git(t.worktree, ['merge-base', '--is-ancestor', sha, 'HEAD']).status === 0) out.push(d);
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) continue;
+    const cherry = git(t.worktree, ['cherry', `refs/heads/${t.branch}`, sha]); // the dependent's declared branch, never whatever is checked out
+    if (cherry.status === 0 && cherry.stdout.split('\n').filter(Boolean).every((l) => l.startsWith('- '))) out.push(d);
   }
   return out;
 }
@@ -531,7 +558,7 @@ export function waveStatus(manifestPath, opts = {}) {
 
 /** ASTF-142: the batch's wave labels for PRESENTATION only ({ label: [ticket keys] }; an unlabelled ticket is under `-`). Readiness never reads them. */
 export function waveLabels(manifest) {
-  const out = {};
+  const out = Object.create(null); // a label is any safe id, `constructor` and `__proto__` included
   for (const t of manifest.tickets) (out[t.wave ?? '-'] ??= []).push(t.key);
   return out;
 }

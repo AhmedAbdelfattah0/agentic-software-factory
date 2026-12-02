@@ -80,8 +80,8 @@ recommendation.
 
 **One unified plan, one approval.** For several tickets handed over together
 (a batch, a sprint or an extended run), the owner approves ONE unified plan
-through ONE `ExitPlanMode`. A wave is an execution strategy, never an approval
-boundary: there is no per-wave approval and no per-ticket approval.
+through ONE `ExitPlanMode`. A wave is a presentation label, never an approval
+boundary or an execution barrier: there is no per-wave approval and no per-ticket approval.
 
 1. Analyse every ticket first. Draft each ticket's complete plan, run
    `run-engine.mjs preflight` on it and hold its Planning Debate against its own
@@ -93,8 +93,9 @@ boundary: there is no per-wave approval and no per-ticket approval.
    single approval, with its START written like the others. Write its plan at the
    level of the dependency's CONTRACT (interfaces, tables and files the contract
    names); workers read the merged dependency's actual code at BUILD time, so no
-   plan edit is needed. Its queue state is `waiting` until the dependency has
-   merged, then it runs automatically with the approved plan as is: `waiting` is an
+   plan edit is needed. Its queue state is `waiting` until the dependency holds
+   for its `dep_mode` (merged, or SHIP_READY with its branch stacked on the
+   dependency's committed head), then it runs automatically with the approved plan as is: `waiting` is an
    execution state, not an approval state. If, after the dependency merges, the
    approved plan can no longer be executed as written (a material change to
    requirements, scope, contract or security), the ticket returns to the owner
