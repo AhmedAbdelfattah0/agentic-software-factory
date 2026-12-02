@@ -14,7 +14,7 @@ import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, estimateMs } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -181,6 +181,11 @@ function record(E, a, item, env) {
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
       return;
     }
+    const blockers = workerBlockers(a.provider, out); // Q-F2: checked after ownership so a blocker never hides a violation
+    if (blockers.length) { // a node is re-run with `mark failed->pending`; a repair fails closed like any failed repair
+      item.state = 'failed'; item.reason = 'worker reported it did not finish: ' + blockers.join('; ');
+      return;
+    }
     item.state = 'done'; item.reason = null;
     if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
     else completeRepair(E, item, a, changed.length ? changed : item.writes);
@@ -281,7 +286,9 @@ export function opResult(o) {
  * its write set or a verified RUN-STATE append). Read-only (no event).
  */
 export function completedValid(E, a, env) {
-  if (!env || env.exit_code !== 0 || env.spawn_error || !providerOk(a.provider, io.readIfExists(env.stdout_file))) return false;
+  if (!env || env.exit_code !== 0 || env.spawn_error) return false;
+  const out = io.readIfExists(env.stdout_file);
+  if (!providerOk(a.provider, out) || workerBlockers(a.provider, out).length) return false; // record() fails it: not a success (Q-F2)
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));

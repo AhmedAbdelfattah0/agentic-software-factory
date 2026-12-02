@@ -9,6 +9,7 @@ import { validateNodes, schedule, RISK_EVIDENCE, CONTROL_ID, HOST_POLICY } from 
 import { exactExclusions } from './gate.mjs';
 import { BEGIN, END } from './run-state.mjs';
 import { successionEligible } from './engine-policy.mjs';
+import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 export { BEGIN, END, runStateEvents } from './run-state.mjs';
 /** Digest in the skill's canonical `sha256:<hex>` form (the form real START events carry). */
 export const sha = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
@@ -537,6 +538,20 @@ export function providerOk(provider, out) {
   if (provider === 'claude') { try { return JSON.parse(out).is_error !== true; } catch { return false; } }
   if (provider === 'codex') return out.split(/\r?\n/).some(l => { try { const e = JSON.parse(l); return e.type === 'item.completed' && e.item?.type === 'agent_message'; } catch { return false; } });
   return true;
+}
+
+/**
+ * Why a worker has not finished, from its structured `ship-ticket-report` (worker-report.mjs): its `blockers`, and
+ * `needs_outside_ownership` (the brief tells it to stop and report there). [] when the report is absent,
+ * unstructured or lists neither. Worker text is single-lined and capped before it reaches a reason (Q-F2).
+ */
+export function workerBlockers(provider, out) {
+  if (out === null) return [];
+  const r = parseWorkerReport(finalMessage(provider, out).text);
+  if (r.status !== 'structured') return [];
+  const clean = (v) => v.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return [...r.report.blockers.slice(0, 10).map(b => 'blocker: ' + clean(b)),
+    ...r.report.needs_outside_ownership.slice(0, 10).map(b => 'needs outside ownership: ' + clean(b))];
 }
 
 // ---- gate CLI inputs ------------------------------------------------------------------------
