@@ -144,7 +144,7 @@ export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE]
   writeFileSync(join(dir, 'clock'), '1000000000');
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: 1, ...(merge_strategy ? { merge_strategy } : {}),
     ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}),
-    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [] })) };
+    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [], ...(t.wave ? { wave: t.wave } : {}) })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   writeFileSync(join(dir, 'world.json'), JSON.stringify({ behaviour: Object.fromEntries(tickets.map((t) => [t.key, t.behaviour ?? {}])) }));
@@ -189,6 +189,9 @@ export function worldDeps(dir, over = {}) {
     verifyWave: () => ({ ok: true, digest }),
     readManifest: () => ({ ok: true, manifest, digest, problems: [] }),
     readTicket: () => ({ state: 'pending', reason: 'resumable' }),
+    // ASTF-142: the fake worktrees are not repositories; the world stacks every dependent on its ship_ready dependencies unless a
+    // test removes that (`unstacked` lists the dependents whose branch does not yet hold their dependencies' committed heads)
+    stackedDeps: (t) => (existsSync(join(dir, `unstacked-${t.key}`)) ? [] : t.deps),
     readState: (t) => readState(dir, t.key),
     runDir: (t) => join(dir, 'runs', t.key),
     repoOf: () => 'rtest',

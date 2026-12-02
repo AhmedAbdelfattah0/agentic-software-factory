@@ -1569,6 +1569,9 @@ const RETIRED_VOCABULARY = [
   // load, swap or heavy slots, and there is no enforcement toggle.
   [/\bAI_SKILLS_HOST_ENFORCEMENT=full\b|\bhost-admit\.mjs --class (?:heavy|light)\b|\bharness\.mjs admit\b|\bapply the manual rule\b|\bheavy_slots_healthy\b|\bheld_(?:heavy|pressure|swap|load|hysteresis)\b|\b(?:weight|width)_exceeds_host_capacity\b|\bthe independent nodes the host can admit\b|\bcapped at the host's heavy-slot maximum\b|\bthe existing host admission\b|"memoryBudgetMb": "auto"/g,
     "ASTF-129: there is no host admission; only width, ownership conflicts and host resource claims make work wait", ["ship-ticket", "AGENTS.md", "CLAUDE.md"]],
+  // ASTF-142 (B19): readiness spans the whole approved batch; a planning wave is a presentation label, never an execution barrier.
+  [/\bAt most 2 ELEVATED tickets per wave\b|\bgo in different waves in dependency order\b|\bWaves are the proposed execution order\b|\bis not a ticket of this wave\b|\bmay force a re-split\b/g,
+    'ASTF-142: waves are presentation labels over one approved batch graph; only declared dependencies delay a ticket', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   [/\bestimated (?:parallel )?(?:savings|saved time)\b/gi, 'ship-ticket reports measured concurrent overlap with timing limitations, not causal time savings', ['ship-ticket']],
   [/\boptional Codex opinion\b/gi, 'ship-ticket selects its optional counterpart from the host identity', ['ship-ticket']],
   [/\bCross-model plan critique\b/gi, 'ship-ticket PLAN uses bounded reciprocal debate and records convergence', ['ship-ticket']],

@@ -221,13 +221,17 @@ const S = {
     assert.deepEqual(states(m, dag('running')), { A: 'running', B: 'ready', C: 'blocked_dep' });
     assert.deepEqual(states(m, dag('pending')), { A: 'ready', B: 'ready', C: 'blocked_dep' });
     assert.deepEqual(m.evaluateReadiness(dag('pending')).decisions.C.blockers, [{ id: 'A', state: 'pending' }]);
-    assert.deepEqual(states(m, dag('ship_ready')), { A: 'ship_ready', B: 'ready', C: 'ready' });
+    // ASTF-142: a ship_ready (unmerged) dependency satisfies a ship_ready-mode dependent only when its head is in the dependent's base
+    assert.deepEqual(states(m, dag('ship_ready')), { A: 'ship_ready', B: 'ready', C: 'blocked_dep' });
+    assert.deepEqual(m.evaluateReadiness(dag('ship_ready')).decisions.C, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'A', state: 'ship_ready', reason: 'dep_not_stacked' }] });
+    const stacked = [node('A', { state: 'ship_ready' }), node('B'), node('C', { deps: ['A'], stacked: ['A'] })];
+    assert.deepEqual(states(m, stacked), { A: 'ship_ready', B: 'ready', C: 'ready' });
   },
   // WA-14: nothing cached across calls
   readiness_recomputed_on_every_call(m) {
     const before = [node('A'), node('C', { deps: ['A'] })];
     assert.deepEqual(m.evaluateReadiness(before).ready, ['A']);
-    const after = [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'] })];
+    const after = [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], stacked: ['A'] })];
     assert.deepEqual(m.evaluateReadiness(after).ready, ['C']);
     assert.deepEqual(m.evaluateReadiness(before).ready, ['A']);
     assert.deepEqual(before[0].state, 'pending', 'the input is never mutated');
@@ -237,9 +241,11 @@ const S = {
     for (const s of ['prepared', 'pending', 'running', 'failed', 'waiting_owner', 'corrupt']) assert.equal(states(m, [node('A', { state: s }), node('C', { deps: ['A'] })]).C, 'blocked_dep', s);
     assert.equal(states(m, [node('A', { state: 'prepared' })]).A, 'prepared', 'prepared is a distinct state');
     assert.deepEqual(m.evaluateReadiness([node('A', { state: 'prepared' })]).ready, []);
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('B', { state: 'prepared' }), node('C', { deps: ['A', 'B'] })]).C, 'blocked_dep');
+    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('B', { state: 'prepared' }), node('C', { deps: ['A', 'B'], stacked: ['A', 'B'] })]).C, 'blocked_dep');
+    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], stacked: ['A'] })]).C, 'ready');
+    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'] })]).C, 'blocked_dep', 'ASTF-142: an unstacked ship_ready dep is no base');
     // dep_mode merged: ship_ready is not enough
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], dep_mode: 'merged' })]).C, 'blocked_dep');
+    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], dep_mode: 'merged', stacked: ['A'] })]).C, 'blocked_dep');
     assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged' })]).C, 'ready');
     assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'] })]).C, 'ready');
     assert.equal(m.evaluateReadiness([node('C', { deps: ['ghost'] })]).decisions.C.reason, 'dep_unknown');
@@ -259,7 +265,7 @@ const S = {
     assert.equal(m.findCycle([{ id: 'A', deps: ['B'] }, { id: 'B', deps: [] }]), null);
   },
   readiness_input_is_checked(m) {
-    for (const bad of [[node('A'), node('A')], [node('A', { state: 'weird' })], [node('A', { deps: 'B' })], [{ deps: [], state: 'pending' }], [node('A', { priority: 1.5 })], 'x']) {
+    for (const bad of [[node('A'), node('A')], [node('A', { state: 'weird' })], [node('A', { deps: 'B' })], [node('A', { stacked: 'B' })], [{ deps: [], state: 'pending' }], [node('A', { priority: 1.5 })], 'x']) {
       assert.throws(() => m.evaluateReadiness(bad), (e) => e.code === 'readiness_input_invalid');
     }
   },
@@ -411,9 +417,10 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
 
 // ---- mutants: each source mutation must die by an AssertionError on a named scenario ---------------------------------------
 const MUTANTS = [
-  ['launch-ignoring-deps', "const ok = dep && (n.dep_mode === 'merged' ? dep.state === 'merged' : dep.state === 'ship_ready' || dep.state === 'merged');", 'const ok = true;', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
-  ['prepared-counts-as-ship-ready', "dep.state === 'ship_ready' || dep.state === 'merged');", "dep.state === 'ship_ready' || dep.state === 'merged' || dep.state === 'prepared');", ['ready_only_when_every_dep_is_ship_ready']],
+  ['launch-ignoring-deps', "const ok = dep && (n.dep_mode === 'merged' ? dep.state === 'merged' : dep.state === 'merged' || (dep.state === 'ship_ready' && n.stacked.has(d)));", 'const ok = true;', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['prepared-counts-as-ship-ready', "(dep.state === 'ship_ready' && n.stacked.has(d)));", "((dep.state === 'ship_ready' || dep.state === 'prepared') && n.stacked.has(d)));", ['ready_only_when_every_dep_is_ship_ready']],
   ['merged-mode-accepts-ship-ready', "n.dep_mode === 'merged' ? dep.state === 'merged' :", "n.dep_mode === 'merged' ? dep.state === 'ship_ready' :", ['ready_only_when_every_dep_is_ship_ready']],
+  ['unstacked-ship-ready-accepted', "(dep.state === 'ship_ready' && n.stacked.has(d))", "dep.state === 'ship_ready'", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
   ['priority-ignored', 'return nb.priority - na.priority || na.order - nb.order;', 'return na.order - nb.order;', ['priority_orders_admission', 'admission_holds_and_resumes']],
   ['unbounded-starvation', 'export const STARVATION_BOUND = 4;', 'export const STARVATION_BOUND = 1e9;', ['starvation_is_bounded']],
@@ -490,4 +497,88 @@ test('PR-2 (wave.mjs:401): a wave ticket node is never ticket-wide heavy; heavy 
   const nodes = w.waveNodes(m, { T1: { state: 'pending' }, T2: { state: 'pending' } });
   assert.deepEqual(nodes.map(n => n.class), ['light', 'light']);
   assert.deepEqual(nodes.map(n => [n.id, n.priority, n.owns]), [['T1', 0, []], ['T2', 2, ['x']]]);
+});
+
+// ---- ASTF-142: one approved batch graph; waves are presentation labels, never execution barriers ------------------------------
+const decisionStates = (r) => Object.fromEntries(Object.entries(r.decisions).map(([k, v]) => [k, v.state]));
+function batchRepo() { // one repository, one worktree per ticket (shared objects), branches off main
+  const root = mkdtempSync(join(tmpdir(), 'wave-astf142-'));
+  const main = join(root, 'main');
+  mkdirSync(main);
+  git(main, 'init', '-q', '-b', 'main');
+  writeFileSync(join(main, 'base.txt'), 'base\n');
+  git(main, 'add', '-A');
+  git(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base');
+  const ticket = (key, over = {}) => { const t = tk(key, { worktree: join(root, key), ...over }); git(main, 'worktree', 'add', '-q', '-b', t.branch, t.worktree, 'main'); return t; };
+  const commit = (t, file) => { writeFileSync(join(t.worktree, file), `${t.key}\n`); git(t.worktree, 'add', '-A'); git(t.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', t.key); };
+  return { root, ticket, commit };
+}
+
+test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): only the real prerequisite delays B', () => {
+  const r = batchRepo();
+  try {
+    const A = r.ticket('A', { wave: 'W1' }), C = r.ticket('C', { wave: 'W1' }), B = r.ticket('B', { wave: 'W2', deps: ['C'] });
+    const m = manifest([A, C, B], { wave_id: 'BATCH-1' });
+    assert.deepEqual(real.validateManifest(m), { ok: true, problems: [] }, 'one batch manifest carries both planning waves as labels');
+    assert.deepEqual(real.waveLabels(m), { W1: ['A', 'C'], W2: ['B'] });
+    const run = (st) => real.evaluateReadiness(real.waveNodes(m, st));
+    // C still running: B waits for C (a real prerequisite), never for A or for wave 1 as a whole
+    assert.deepEqual(decisionStates(run({ A: { state: 'running' }, C: { state: 'running' }, B: { state: 'pending' } })), { A: 'running', C: 'running', B: 'blocked_dep' });
+    // C SHIP_READY with its work uncommitted: no base to stack on, so B is held and told why
+    writeFileSync(join(C.worktree, 'c.txt'), 'C\n');
+    const st = { A: { state: 'running' }, C: { state: 'ship_ready' }, B: { state: 'pending' } };
+    assert.deepEqual(run(st).decisions.B, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'C', state: 'ship_ready', reason: 'dep_not_stacked' }] });
+    // C committed on its branch, B not yet rebased onto it: still not stacked
+    git(C.worktree, 'add', '-A'); git(C.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'C');
+    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
+    // B stacked on C's committed head: B starts while A (wave 1, slow) is still running
+    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+    assert.deepEqual(decisionStates(run(st)), { A: 'running', C: 'ship_ready', B: 'ready' });
+    assert.deepEqual(run(st).ready, ['B']);
+    // C moves after B stacked (a new commit B lacks): B is no longer on C's head
+    r.commit(C, 'c2.txt');
+    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
+    // merged mode needs the merge itself, stacking is not enough; merged satisfies either mode with no git read
+    const mm = manifest([A, C, { ...B, dep_mode: 'merged' }], { wave_id: 'BATCH-1' });
+    assert.equal(real.evaluateReadiness(real.waveNodes(mm, st)).decisions.B.state, 'blocked_dep');
+    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged' } })).decisions.B.state, 'ready');
+  } finally { rmSync(r.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-142: two manifests of one batch: a cross-manifest edge is diagnosed; the one batch manifest validates edges across waves', () => {
+  const A = tk('A', { wave: 'W1' }), C = tk('C', { wave: 'W1' }), B = tk('B', { wave: 'W2', deps: ['C'] });
+  // split per planning wave, the second manifest names a dependency it does not hold: refused with the batch diagnosis
+  const second = real.validateManifest(manifest([B], { wave_id: 'W2' }));
+  assert.equal(second.ok, false);
+  assert.deepEqual(second.problems.map((p) => [p.code, p.ticket]), [['wave_dep_unknown', 'B']]);
+  assert.match(second.problems[0].detail, /not a ticket of this approved batch/);
+  assert.equal(real.validateManifest(manifest([A, C], { wave_id: 'W1' })).ok, true);
+  // the same tickets as one batch: valid; a missing dependency and a cycle across the wave labels are diagnosed
+  assert.equal(real.validateManifest(manifest([A, C, B], { wave_id: 'BATCH-1' })).ok, true);
+  assert.deepEqual(codesOf(manifest([A, C, { ...B, deps: ['C', 'GHOST'] }])), ['wave_dep_unknown']);
+  const cyc = real.validateManifest(manifest([A, { ...C, deps: ['B'] }, B]));
+  assert.deepEqual(cyc.problems.map((p) => p.code), ['wave_cycle']);
+  assert.match(cyc.problems[0].detail, /C -> B -> C|B -> C -> B/);
+  // a label is a safe id, nothing more
+  assert.deepEqual(codesOf(manifest([{ ...A, wave: '../W1' }])), ['wave_label_invalid']);
+  assert.deepEqual(codesOf(manifest([{ ...A, wave: 7 }])), ['wave_schema_invalid']);
+  // labels never change readiness: relabelling every ticket gives the same decisions
+  const st = { A: { state: 'running' }, C: { state: 'merged' }, B: { state: 'pending' } };
+  const none = () => [];
+  const labelled = real.evaluateReadiness(real.waveNodes(manifest([A, C, B]), st, { stacked: none }));
+  const flat = real.evaluateReadiness(real.waveNodes(manifest([A, C, B].map(({ wave: _w, ...t }) => t)), st, { stacked: none }));
+  assert.deepEqual(labelled, flat);
+  assert.deepEqual(labelled.ready, ['B']);
+});
+
+test('ASTF-142: an ownership conflict across wave labels holds only the conflicting ticket; repeated rounds are idempotent', () => {
+  // A (wave W1) runs and owns src/x; B (wave W2) owns src/x too; D (wave W2) is independent. Labels play no part.
+  const nodes = [node('A', { state: 'running', owns: ['src/x'], class: 'light' }), node('B', { owns: ['src/x'], class: 'light' }), node('D', { owns: ['src/y'], class: 'light' })];
+  const r1 = real.planAdmissions(nodes, { capacity: { heavy: 2 } });
+  assert.deepEqual(r1.admit, ['D'], 'the unaffected ticket progresses');
+  assert.deepEqual(r1.held, [{ id: 'B', reason: 'held_reservation' }]);
+  const r2 = real.planAdmissions(nodes, { capacity: { heavy: 2 }, skips: r1.skips }); // a restarted round over the same state
+  assert.deepEqual([r2.admit, r2.held], [r1.admit, r1.held]);
+  const done = [node('A', { state: 'ship_ready', owns: ['src/x'], class: 'light' }), nodes[1], node('D', { state: 'running', owns: ['src/y'], class: 'light' })];
+  assert.deepEqual(real.planAdmissions(done, { capacity: { heavy: 2 } }).admit, ['B'], 'released once the owner of src/x is done');
 });

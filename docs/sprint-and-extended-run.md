@@ -29,9 +29,7 @@ flowchart TB
 - **Intake.** Jira by sprint id or open sprints; Azure DevOps by iteration path (untested until first
   use); or an explicit ticket list or existing waves. Tickets with an open pull request and parked
   tickets are excluded, each with a reason.
-- **Waves are an execution strategy, not an approval boundary.** One unified plan and one native approval cover the batch; the Factory writes each ticket's plan file and START afterwards without asking again. Three to four tickets per wave is a target. At most two ELEVATED tickets per wave, and only when
-  they share no file, function, table or migration object, verified from the code. Tickets that share
-  an object go in different waves in dependency order.
+- **Waves are presentation labels, not an approval boundary or an execution barrier.** One unified plan and one native approval cover the batch; the Factory writes each ticket's plan file and START afterwards without asking again. Dependencies are validated and readiness is computed across the whole approved batch, so a ticket waits only for its declared dependencies, never for its wave. Three to four tickets per wave is a presentation target; there is no per-wave count of ELEVATED tickets. Tickets that share a file, function, table or migration object, verified from the code, are ordered by a declared dependency.
 - **One question list.** Every product question, guess, merge-mode question, cap and the
   second-reviewer check go to the owner once, before any plan approval.
 - **Queue file.** A markdown file under the repository Git common directory, never committed. It is a

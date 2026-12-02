@@ -103,7 +103,7 @@ boundary: there is no per-wave approval and no per-ticket approval.
    its own plan approval later. Never start BUILD on a ticket whose plan was not
    in an approved `ExitPlanMode`.
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
-   and file or resource conflicts between them, the proposed execution order,
+   and file or resource conflicts between them, the dependency order (waves are labels),
    the merge strategy (`owner` or `automatic`; for `automatic`, its explicit
    scope with a yes or no for each sensitive class), the cap, and the model
    routing for builders, primary reviewer,

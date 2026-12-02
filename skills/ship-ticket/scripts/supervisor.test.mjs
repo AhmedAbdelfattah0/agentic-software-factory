@@ -286,6 +286,26 @@ test('owner stop on X while Y and Z continue; a Blocked ticket holds only its de
   assert.ok(J2.ship_ready.F);
 });
 
+test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and its stacked base, never for slow A; restarts are idempotent', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'C', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['C'] }]);
+  writeFileSync(join(dir, 'unstacked-B'), '');
+  const until = async (pred, what) => { // tick until pred(journal) (A's drive never ends, so settleAll's wait-for-quiet cannot be used)
+    for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
+    assert.fail(`never reached: ${what}`);
+  };
+  await until((J) => J.ship_ready.C, 'C ship_ready');
+  const held = await tick(opts(dir), worldDeps(dir));
+  assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s head missing from its base');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s committed head');
+  rmSync(join(dir, 'unstacked-B'));
+  const J = await until((x) => x.ship_ready.B, 'B ship_ready');
+  assert.equal(J.ship_ready.A, undefined, 'B finished while slow A (wave W1) is still running');
+  assert.equal(count(dir, (e) => e.ticket === 'A' && e.kind === 'drive'), 1, 'A was launched once and is still live: never re-run');
+  const before = effects(dir).length;
+  await ticks(dir, 2); // restarted ticks: nothing re-runs
+  assert.equal(effects(dir).length, before, 'a restarted tick re-runs nothing');
+});
+
 test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing SECURITY_WAIVER -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'terminal' },
     { key: 'T2', phase: 'confirmation_fail', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL' }, { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL' }],
