@@ -4,17 +4,17 @@
 #   curl -fsSL https://raw.githubusercontent.com/AhmedAbdelfattah0/agentic-software-factory/main/install.sh | bash
 #
 # It clones (or fast-forwards) the repo into a managed location, symlinks every
-# skill into your agents' skills directories, and turns on automatic updates.
-# Because the install is symlinked into a clone that stays put, from then on an
-# update is just a `git pull` there — which the daily job and the Claude Code
-# SessionStart hook do for you.
+# skill into your agents' skills directories, and turns on update notifications.
+# A daily check and a Claude Code SessionStart hook tell you when a newer version
+# exists; they never install it. Installing an update is always your explicit
+# `node ~/.ai-skills/scripts/cli.mjs update` (or re-running this script).
 #
 # Environment overrides:
 #   AI_SKILLS_HOME=<dir>        where to keep the clone      (default: ~/.ai-skills)
 #   AI_SKILLS_REF=<branch|tag>  which ref to install         (default: main)
 #   AI_SKILLS_TARGET=<t,..>     which tools to install for   (default: claude)
 #                               claude | codex | gemini | agents | antigravity | all
-#   AI_SKILLS_NO_AUTOUPDATE=1   install, but do not schedule anything
+#   AI_SKILLS_NO_AUTOUPDATE=1   install, but schedule no update check either
 #   AI_SKILLS_REPLACE_FOREIGN=1 back up (never delete) same-named entries that are not
 #                               ours, then install; without it they are left alone
 #                               and the installer stops with exit 1
@@ -143,16 +143,17 @@ echo
 REPLACE=()
 [ "${AI_SKILLS_REPLACE_FOREIGN:-}" = "1" ] && REPLACE=(--replace-foreign)
 if ! node "$HOME_DIR/scripts/cli.mjs" install --link --target "$TARGET" ${REPLACE[@]+"${REPLACE[@]}"}; then
-  echo "❌ the install did not finish cleanly (see above); automatic updates were NOT scheduled." >&2
+  echo "❌ the install did not finish cleanly (see above); update notifications were NOT scheduled." >&2
   echo "   If a skill was left alone because something else has its name, move that entry yourself," >&2
   echo "   or re-run with AI_SKILLS_REPLACE_FOREIGN=1 to back it up (never delete it) and install." >&2
   exit 1
 fi
 
 if [ "${AI_SKILLS_NO_AUTOUPDATE:-}" = "1" ]; then
-  echo "   (AI_SKILLS_NO_AUTOUPDATE=1 — nothing scheduled; run \"update\" yourself.)"
+  echo "   (AI_SKILLS_NO_AUTOUPDATE=1 — no update check scheduled; run \"update\" yourself.)"
 else
   echo
+  echo "🔔 turning on update notifications (they notify only; updating stays your explicit choice)"
   node "$HOME_DIR/scripts/cli.mjs" autoupdate --install
 fi
 
@@ -160,4 +161,5 @@ echo
 echo "✅ done. The skills are symlinked into your agents' skills directories,"
 echo "   so anything that reaches $HOME_DIR is live immediately."
 echo "   node $HOME_DIR/scripts/cli.mjs list      — see what you have"
-echo "   node $HOME_DIR/scripts/cli.mjs autoupdate — check automatic updates"
+echo "   node $HOME_DIR/scripts/cli.mjs update     — install a newer version when notified"
+echo "   node $HOME_DIR/scripts/cli.mjs autoupdate — status of update notifications"

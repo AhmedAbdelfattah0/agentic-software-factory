@@ -7,15 +7,15 @@ Needs `git` and Node 22+. Repository: <https://github.com/AhmedAbdelfattah0/agen
 
 ## Supported installs
 
-### A. One line, with automatic updates
+### A. One line, with update notifications
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AhmedAbdelfattah0/agentic-software-factory/main/install.sh | bash
 ```
 
-Clones into `~/.ai-skills`, symlinks every skill into `~/.claude/skills`, and schedules automatic
-updates. Overrides: `AI_SKILLS_TARGET=all` for every tool, `AI_SKILLS_HOME=<dir>` for the clone
-location, `AI_SKILLS_REF=<branch|tag>`, `AI_SKILLS_NO_AUTOUPDATE=1` to skip scheduling,
+Clones into `~/.ai-skills`, symlinks every skill into `~/.claude/skills`, and schedules update
+notifications (a check that never installs anything). Overrides: `AI_SKILLS_TARGET=all` for every tool, `AI_SKILLS_HOME=<dir>` for the clone
+location, `AI_SKILLS_REF=<branch|tag>`, `AI_SKILLS_NO_AUTOUPDATE=1` to schedule no check,
 `AI_SKILLS_REPLACE_FOREIGN=1` to back up and replace same-named entries that are not ours. The script
 itself still names the old repository URL internally, which GitHub redirects.
 
@@ -57,7 +57,7 @@ installer exits with code 1. `--replace-foreign` moves each such entry to a time
 `~/.local/state/ai-skills/` (or `$XDG_STATE_HOME/ai-skills/`, `%LOCALAPPDATA%\ai-skills\` on Windows)
 and then installs. `--force` does the same backup-then-replace for the `code-quality` successor only.
 Nothing that is not ours is deleted. When the one-line installer hits a collision it stops and says
-that automatic updates were not scheduled.
+that update notifications were not scheduled.
 
 `./scripts/install.sh` writes no manifest, so it recognises only its own links: a second `--copy` run
 skips its earlier copies, each `--copy --replace-foreign` run moves the previous copies into a new
@@ -85,12 +85,15 @@ The source refresh is `git pull --ff-only` from a clean tree with an upstream; i
 rebases or discards. Copies are staged and swapped by rename, so an interrupted run leaves the working
 skill in place.
 
-## Automatic updates
+## Update notifications
 
 `autoupdate --install` adds a daily job (launchd, systemd user timer or schtasks) and a Claude Code
-`SessionStart` hook. Both run `update --auto`, which takes a lock, runs at most once an hour, ignores
-`--force` and `--prune` (and `--adopt`), and writes only to its own log. `autoupdate --remove` takes both
-back out.
+`SessionStart` hook. Both run `update --auto`, which only checks: it fetches at most once an hour,
+prints one line when the branch your clone tracks has new commits, and logs to its own file. It never
+pulls, never copies or removes a skill and never writes the manifest, so the installed bytes do not
+change. A failed check (offline, no upstream) is logged and never blocks a session. Installing the new
+version is your explicit `update`. Hooks and jobs installed by older versions run the same command, so
+they notify only too. `autoupdate --remove` takes both back out.
 
 ## Verify
 
@@ -110,5 +113,6 @@ flowchart LR
   CL2 -->|"symlink"| SK
   CACHE -->|"copy"| SK
   SK --- MAN[".ai-skills-manifest.json<br/>records what was installed"]
-  UP["update / autoupdate<br/>daily job + SessionStart hook"] --> CL
+  UP["update (explicit)"] --> CL
+  CHK["autoupdate check<br/>daily job + SessionStart hook"] -.->|"notify only"| CL
 ```

@@ -226,7 +226,7 @@ function stateDir() {
   // regenerable, and ~/.cache is what `brew cleanup`, macOS storage tools and
   // every `rm -rf ~/.cache` are entitled to delete. Losing this directory does
   // not merely lose history: the hook's `>> "$log"` redirect fails before node
-  // is even reached, `|| true` swallows the error, and automatic updates are
+  // is even reached, `|| true` swallows the error, and update checks are
   // dead with nothing to show for it. Nothing purges ~/.local/state.
   const base = process.env.XDG_STATE_HOME
     || (isWin ? (process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')) : join(homedir(), '.local', 'state'));
@@ -270,7 +270,7 @@ function acquireLock() {
 
   // A lock we cannot parse is debris, not a running process. Leaving it in place
   // meant an empty or truncated file — a crash mid-write, a full disk — disabled
-  // automatic updates permanently and silently, because claim() then failed
+  // update checks permanently and silently, because claim() then failed
   // forever against a file nothing would ever remove.
   if (readable && held && holderIsAlive(held.pid) && !expired(held.at)) return null;
 
@@ -333,11 +333,10 @@ function throttled() {
   } catch { return false; }
 }
 
-// An unattended run writes its own log, and writes NOTHING to stdout. Two
-// reasons this belongs here rather than in a shell redirect: a SessionStart
-// hook's stdout is injected into the session as context, and a redirect set up
-// by launchd or systemd is opened BEFORE node starts, so it cannot recreate a
-// state directory that has been deleted — the job just dies, silently, forever.
+// The unattended check writes its own log. A redirect set up by launchd or
+// systemd is opened BEFORE node starts, so it cannot recreate a state directory
+// that has been deleted — the job just dies, silently, forever. Its only stdout
+// is the one-line update notice.
 function appendLog(lines) {
   if (!lines.length) return;
   try {
@@ -462,9 +461,7 @@ function resolveDests({ targetSpec, destOverride, fallback }) {
     : targetSpec.split(',').map((s) => s.trim()).filter(Boolean);
   const unknown = keys.filter((k) => !TARGETS[k]);
   if (unknown.length) {
-    // Throw, never process.exit(): exit does not unwind `finally`, so an auto
-    // run dying here released its lock but never stamped the throttle, and every
-    // following session repeated the network fetch.
+    // Throw, never process.exit(): exit does not unwind `finally`.
     throw new CliError(`unknown target(s): ${unknown.join(', ')}\n`
       + `   valid: ${Object.keys(TARGETS).join(', ')}, all — or use --dest <path>`);
   }
@@ -695,10 +692,6 @@ function cmdInstall(args) {
 // skill somebody edited in place is unrecoverable — there is no other copy —
 // and the manifest exists precisely so that case is detectable rather than a
 // coin flip.
-// The unattended contract needs ONE finalizer that every exit reaches — a return,
-// an early error, or a throw. process.exit() inside the body skipped stampRun(),
-// which meant a failing run left the throttle unset and every following session
-// pulled again.
 function cmdUpdate(args) {
   try { runUpdate(args); }
   catch (err) {
@@ -706,78 +699,60 @@ function cmdUpdate(args) {
     console.error(`❌ ${err.message}`);
     process.exitCode = 1;
   }
-  finally { if (typeof pendingFinish === 'function') pendingFinish(); }
 }
 
-let pendingFinish = null;
+// `update --auto` is what the daily job and the SessionStart hook run — including
+// hooks and jobs an older version installed, which is why the argv is unchanged.
+// It only NOTIFIES (BRD 23.2, 23.3, INV-24): it may fetch, and it says when the
+// tracked upstream is ahead, but it never pulls, never copies or removes a skill,
+// never restores an interrupted swap and never writes a manifest. Installing an
+// update is an explicit `update`. A check that cannot run — offline, no upstream,
+// not a clone — logs why and exits 0: it must never hold up a session (23.7).
+// There are no release channels: "newer" means the branch this clone tracks.
+function autoCheck() {
+  if (sourceIsEphemeral() || !isGitClone()) return;
+  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
+  const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  if (!upstream) return;
+  const log = [];
+  // Throttle the FETCH, not the notice: the session after the daily tick must
+  // still hear about what that tick fetched. One fetcher at a time; a busy lock
+  // means another check is fetching, so compare against what is already here.
+  if (!throttled()) {
+    const release = acquireLock();
+    if (release) {
+      try {
+        if (git(['fetch', '--quiet']) === null) log.push(`📦 update check: git fetch (${branch}) failed — nothing changed; will try again later.`);
+      } finally { stampRun(); release(); }
+    }
+  }
+  const behind = Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0);
+  if (behind > 0) {
+    const notice = `🔔 AI-Skills: ${behind} new commit(s) on ${upstream} — not installed. `
+      + `To install: node "${fileURLToPath(import.meta.url)}" update`;
+    // stdout on purpose: this one line is the notification. Nothing else is printed.
+    console.log(notice);
+    log.push(notice);
+  }
+  appendLog(log);
+}
 
 function runUpdate(args) {
   const { names, flags, targetSpec, destOverride } = parseFlags(args);
+  if (flags.has('--auto')) { autoCheck(); return; }
   const check = flags.has('--check') || flags.has('-n') || flags.has('--dry-run');
-  const auto = flags.has('--auto');
-  // Unattended runs are deliberately timid: they never overwrite an edit and
-  // never delete anything. A scheduler that could do either would eventually do
-  // it at 3am to something the user cared about.
   // --force overrides an edit to a skill THIS library installed. It does not
   // claim content nobody recorded installing — a directory that merely shares a
   // name with one of our skills may be somebody else's entirely. Taking that over
   // is a separate, explicit act.
-  const force = !auto && (flags.has('--force') || flags.has('-f'));
-  const adopt = !auto && flags.has('--adopt');
-  const prune = !auto && flags.has('--prune');
+  const force = flags.has('--force') || flags.has('-f');
+  const adopt = flags.has('--adopt');
+  const prune = flags.has('--prune');
   const noPull = flags.has('--no-pull');
-
-  // --auto: one runner at a time, not more than once an hour, silent unless
-  // there is something a human would want to know.
-  let release = () => {};
-  if (auto) {
-    if (throttled()) return;
-    const got = acquireLock();
-    if (!got) return;               // another run is already doing this
-    release = got;
-    // `finally` does not run when a signal kills the process, and Node's 'exit'
-    // event fires only for a normal end or process.exit() — so a SIGTERM during
-    // a fetch left the throttle unstamped and every later session refetched.
-    // Handle the catchable signals, finalize, then exit with the conventional
-    // code. SIGKILL and power loss remain uncoverable, by definition.
-    process.on('exit', release);
-    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-      // pendingFinish, not finish: this runs before finish is declared, and a
-      // signal landing in that window would hit the temporal dead zone. The
-      // module-level binding is null until there is something to run.
-      process.on(sig, () => { try { pendingFinish?.(); } finally { process.exit(sig === 'SIGINT' ? 130 : 143); } });
-    }
-  }
-  // Buffered so a no-op run prints nothing at all — a SessionStart hook that
-  // chatters every time is a hook people turn off.
-  const out = [];
-  const say = (line) => (auto ? out.push(line) : console.log(line));
-  // Auto runs go to the log only — never to stdout, which a SessionStart hook
-  // would inject into the session.
-  const flush = (worth) => { if (worth) appendLog(out); out.length = 0; };
-  // Declared up here because finish() closes over them and is callable from the
-  // early returns below — which is the whole point of it.
+  const say = (line) => console.log(line);
   let anyChange = false;
   let anySkipped = false;
   const allHints = new Set();
-  // Every exit from an unattended run stamps the throttle and drops the lock —
-  // including the early ones. A path that returns before stamping means the next
-  // session pulls again, and the one after that, which is how a quiet updater
-  // turns into a machine hammering GitHub on every session start.
-  let finished = false;
-  // eslint-disable-next-line prefer-const
-  const finish = () => {
-    if (!auto || finished) return;
-    finished = true;
-    pendingFinish = null;
-    // Worth waking a human for: something changed, something was declined, the
-    // source refresh did not go to plan, or a run failed. "Already fine" is not news.
-    const sourceTrouble = ['dirty', 'pull-failed', 'fetch-failed'].includes(pull.status);
-    flush(anyChange || anySkipped || sourceTrouble || process.exitCode === 1);
-    stampRun();
-    release();
-  };
-  pendingFinish = finish;   // so the try/finally wrapper reaches it on a throw
 
   // 1. Refresh the source. Unlike install, update's default scope is every known
   //    target directory that exists — you install per-tool, but you update "my
@@ -796,7 +771,6 @@ function runUpdate(args) {
   if (!available.length) {
     console.error(`❌ no skills found in ${SKILLS_DIR}`);
     process.exitCode = 1;
-    finish();
     return;
   }
   const unknown = names.filter((n) => !available.includes(n));
@@ -804,7 +778,6 @@ function runUpdate(args) {
     console.error(`❌ unknown skill(s): ${unknown.join(', ')}`);
     console.error(`   run "list" to see the ${available.length} available skills.`);
     process.exitCode = 1;
-    finish();
     return;
   }
 
@@ -836,7 +809,6 @@ function runUpdate(args) {
 
   if (!destDirs.length) {
     say('\nNothing to update — no skills directory found. Run "install" first.');
-    finish();
     return;
   }
 
@@ -1044,8 +1016,6 @@ function runUpdate(args) {
     if (tally.failed) process.exitCode = 1;
   }
 
-  if (auto) { finish(); return; }
-
   if (check && anyChange) {
     say('\n🔎 dry run — nothing was written. Re-run without --check to apply.');
   } else if (anySkipped) {
@@ -1203,7 +1173,7 @@ function reportSource(r, say = console.log) {
   }
 }
 
-// Automatic updates live in ./autoupdate.mjs; this hands it the paths and state
+// Update notifications live in ./autoupdate.mjs; this hands it the paths and state
 // that cli.mjs already owns, so there is one definition of each, not two.
 function cmdAutoupdate(args) {
   let lastRun = null;
@@ -1694,8 +1664,8 @@ Usage:
   ai-skills install <name> [name...]  install only the named skill(s)
   ai-skills update                    bring already-installed skills up to date
   ai-skills update <name> [name...]   update only the named skill(s)
-  ai-skills autoupdate                show whether automatic updates are on
-  ai-skills autoupdate --install      turn them on (daily job + Claude Code hook)
+  ai-skills autoupdate                show whether update notifications are on
+  ai-skills autoupdate --install      turn them on (daily check + Claude Code hook; never installs)
   ai-skills autoupdate --remove       turn them off again
   ai-skills validate                  lint every skill (same checks as CI)
   ai-skills help                      show this message
@@ -1733,17 +1703,17 @@ Update flags (--target / --dest work here too):
   default it updates every skills directory that exists, not just Claude Code's.
 
 Autoupdate flags:
-  --install / --remove  turn automatic updates on or off
+  --install / --remove  turn update notifications on or off
   --job-only            only the daily scheduled job
   --hook-only           only the Claude Code SessionStart hook
 
   Skills are passive files — nothing of ours ever runs, so there is no moment at
-  which the library could notice it is stale by itself. Automatic updates
+  which the library could notice it is stale by itself. Update notifications
   therefore install two things that DO run: a daily job (launchd / systemd /
-  schtasks) and a SessionStart hook, both calling "update --auto". That run is
-  locked against itself, throttled to once an hour, never prunes, never adopts,
-  never overwrites a skill you edited, and writes only to its own log — never to
-  stdout, which a SessionStart hook would inject into your session.
+  schtasks) and a SessionStart hook, both calling "update --auto". That is a
+  CHECK, not an update: it fetches at most once an hour, prints one line when the
+  tracked branch has new commits, and changes nothing — no pull, no copy, no
+  manifest. Installing an update is always an explicit "update".
 
 Examples:
   npx github:AhmedAbdelfattah0/agentic-software-factory install ship-ticket generate-ticket

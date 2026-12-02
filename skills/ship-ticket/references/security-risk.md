@@ -479,8 +479,9 @@ Recovery differs by code:
 
 Any change to the bytes of a valid `controls.json` gives a new catalog digest, which
 makes in-flight policy-2 runs stale or `REAPPROVAL` by design; a missing, unreadable or
-invalid replacement is `catalog_unavailable` instead. Where the skills auto-update
-is installed, an update that carries a catalog change does this mid-run.
+invalid replacement is `catalog_unavailable` instead. The scheduled update check only
+notifies, so this happens mid-run only when someone runs an explicit `update` that
+carries a catalog change.
 
 ## 9. Review coverage
 

@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1283,7 +1283,7 @@ for (const [value, expected] of [['1', true], [undefined, false], ['yes', false]
   });
 }
 
-test('install.sh says automatic updates were not scheduled when the install stops, and names the env var', unixOnly, (t) => {
+test('install.sh says update notifications were not scheduled when the install stops, and names the env var', unixOnly, (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ais-stop-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin');
@@ -1299,7 +1299,7 @@ test('install.sh says automatic updates were not scheduled when the install stop
   })).filter(([, v]) => v !== undefined));
   const r = spawnSync('bash', [join(REPO, 'install.sh')], { encoding: 'utf8', timeout: 20000, env });
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, /automatic updates were NOT scheduled/);
+  assert.match(r.stderr, /update notifications were NOT scheduled/);
   assert.match(r.stderr, /AI_SKILLS_REPLACE_FOREIGN=1/);
   assert.ok(read(argLog).includes(' install --link'), 'the install ran');
   assert.ok(!read(argLog).includes('autoupdate'), 'nothing was scheduled');
@@ -1414,3 +1414,191 @@ for (const origin of ['https://github.com/someone-else/AI-Skills.git', 'https://
     assert.doesNotMatch(out, /FETCH-REACHED/);
   });
 }
+
+// ---- ASTF-130: unattended checks only notify (BRD 23.2, 23.3, 23.7, INV-24) ------------------------
+// The daily job and the SessionStart hook run `update --auto`. It may look for a newer version and
+// say so; it must never change the installed bytes. Only an explicit `update` installs. Each world
+// here is a real clone with an upstream in a local bare remote, so the baseline (which pulled and
+// re-synced) would really have changed something.
+
+const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false'];
+const gitOut = (dir, args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: childEnv({ GIT_CEILING_DIRECTORIES: dirname(dir) }) }).stdout.trim();
+
+// A clone of a bare remote, installed in `mode`, with the remote then moved one commit ahead.
+function cloneBehind(t, mode) {
+  const w = world(t);
+  const remote = join(w.root, 'remote.git');
+  gitIn(w.root, ['init', '-q', '--bare', '-b', 'main', remote]);
+  gitIn(w.lib, ['init', '-q', '-b', 'main']);
+  gitIn(w.lib, ['add', '-A']);
+  gitIn(w.lib, [...GIT_ID, 'commit', '-q', '-m', 'v1']);
+  gitIn(w.lib, ['remote', 'add', 'origin', remote]);
+  gitIn(w.lib, ['push', '-q', '-u', 'origin', 'main']);
+  const i = w.run(['install', `--${mode}`, 'alpha']);
+  assert.equal(i.status, 0, i.out);
+  // Somebody else publishes v2 of alpha.
+  const other = join(w.root, 'other');
+  gitIn(w.root, ['clone', '-q', remote, other]);
+  put(join(other, 'skills', 'alpha', 'SKILL.md'), skillMd('alpha', ['Alpha body, v2.']));
+  gitIn(other, ['add', '-A']);
+  gitIn(other, [...GIT_ID, 'commit', '-q', '-m', 'v2']);
+  gitIn(other, ['push', '-q', 'origin', 'main']);
+  const v2 = gitOut(other, ['rev-parse', 'HEAD']);
+  return Object.assign(w, { remote, v2 });
+}
+
+// Everything an unattended run must leave alone: the checkout's commit and tree, and what is installed.
+function installedState(w) {
+  const dest = w.claudeDir('alpha');
+  return {
+    head: gitOut(w.lib, ['rev-parse', 'HEAD']),
+    status: gitOut(w.lib, ['status', '--porcelain']),
+    source: read(w.file('alpha', 'SKILL.md')),
+    installed: read(join(dest, 'SKILL.md')),
+    link: lstatSync(dest).isSymbolicLink() ? readlinkSync(dest) : null,
+    manifest: existsSync(join(w.claudeDir(), MANIFEST)) ? read(join(w.claudeDir(), MANIFEST)) : null,
+  };
+}
+
+for (const mode of ['copy', 'link']) {
+  test(`update --auto prints a notice and changes nothing; an explicit update installs (${mode})`, (t) => {
+    const w = cloneBehind(t, mode);
+    const before = installedState(w);
+    const r = w.run(['update', '--auto']);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.stdout, /1 new commit\(s\) on origin\/main — not installed/, r.out);
+    assert.match(r.stdout, /update/);
+    assert.deepEqual(installedState(w), before, 'no installed byte, commit or manifest changed');
+    // The explicit update is what installs it, which also proves the remote really was ahead.
+    const u = w.run(['update']);
+    assert.equal(u.status, 0, u.out);
+    assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), w.v2);
+    assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v2\./);
+  });
+}
+
+test('update --auto stays silent and changes nothing when the checkout is current', (t) => {
+  const w = cloneBehind(t, 'copy');
+  assert.equal(w.run(['update']).status, 0);
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.stdout, '', 'nothing to say');
+  assert.deepEqual(installedState(w), before);
+});
+
+test('update --auto with the remote unreachable exits 0 at once, prints nothing and changes nothing', (t) => {
+  const w = cloneBehind(t, 'copy');
+  gitIn(w.lib, ['remote', 'set-url', 'origin', join(w.root, 'gone.git')]);
+  const before = installedState(w);
+  const started = Date.now();
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.ok(Date.now() - started < 30000, 'a failed check does not hold the session');
+  assert.equal(r.stdout, '', r.out);
+  assert.deepEqual(installedState(w), before);
+  const log = read(join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0], 'update.log'));
+  assert.match(log, /fetch.*failed/, log);
+});
+
+test('update --auto with a corrupt stamp, a dead lock holder and a dirty tree still only notifies', (t) => {
+  const w = cloneBehind(t, 'copy');
+  const first = w.run(['update', '--auto']);         // creates the state dir
+  assert.equal(first.status, 0, first.out);
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  writeFileSync(join(state, 'last-run'), 'not a number\n');
+  writeFileSync(join(state, 'update.lock'), JSON.stringify({ pid: 2147483646, token: 'dead', at: Date.now() }) + '\n');
+  put(join(w.lib, 'local-note.txt'), 'mine\n');
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /1 new commit\(s\)/, r.out);
+  assert.deepEqual(installedState(w), before);
+  assert.equal(read(join(w.lib, 'local-note.txt')), 'mine\n', 'the uncommitted file is kept');
+});
+
+test('a throttled update --auto still notifies from what was fetched, and changes nothing', (t) => {
+  const w = cloneBehind(t, 'copy');
+  assert.match(w.run(['update', '--auto']).stdout, /1 new commit/);
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);              // within the hour: no fetch
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /1 new commit/, 'the session after the daily tick still hears about it');
+  assert.deepEqual(installedState(w), before);
+});
+
+test('update --auto leaves a stale copy and an interrupted swap alone; an explicit update acts on both', (t) => {
+  const w = world(t);
+  assert.equal(w.run(['install', '--copy', 'alpha']).status, 0);
+  w.writeSkill('alpha', ['Alpha body, revised.']);
+  const left = join(w.claudeDir(), '.ai-skills-tmp', 'gamma.old.1');
+  put(join(left, 'SKILL.md'), skillMd('gamma', ['Gamma, mid-swap.']));
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.stdout, '');
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body\./, 'the stale copy is not refreshed');
+  assert.ok(existsSync(left), 'the interrupted swap is not touched');
+  assert.ok(!existsSync(w.claudeDir('gamma')));
+  const u = w.update();
+  assert.equal(u.status, 0, u.out);
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, revised\./);
+  assert.ok(existsSync(w.claudeDir('gamma', 'SKILL.md')), 'explicit update restores the interrupted swap');
+});
+
+test('the SessionStart hook autoupdate writes only notifies, and so does an older shell-string hook', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  // --hook-only: settings.json in the temp HOME only; no scheduler is ever registered by a test.
+  const h = w.run(['autoupdate', '--install', '--hook-only']);
+  assert.equal(h.status, 0, h.out);
+  const settings = JSON.parse(read(join(w.home, '.claude', 'settings.json')));
+  const hook = settings.hooks.SessionStart.flatMap((g) => g.hooks).find((x) => x.args?.includes(w.cli));
+  assert.ok(hook, JSON.stringify(settings));
+  const env = childEnv({
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
+  const before = installedState(w);
+  const run = spawnSync(hook.command, hook.args, { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 new commit\(s\)/, run.stdout + run.stderr);
+  assert.deepEqual(installedState(w), before);
+  // The shell form an older version wrote: same command, still recognised and removable.
+  const legacy = `"${process.execPath}" "${w.cli}" update --auto`;
+  const old = spawnSync('sh', ['-c', legacy], { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(old.status, 0, old.stderr);
+  assert.deepEqual(installedState(w), before);
+  settings.hooks.SessionStart = [{ hooks: [{ type: 'command', command: legacy }] }];
+  writeFileSync(join(w.home, '.claude', 'settings.json'), JSON.stringify(settings));
+  const rm = w.run(['autoupdate', '--remove', '--hook-only']);
+  assert.equal(rm.status, 0, rm.out);
+  assert.equal(JSON.parse(read(join(w.home, '.claude', 'settings.json'))).hooks, undefined, 'the legacy hook is removed');
+});
+
+test('every scheduled job autoupdate can install runs the notify-only `update --auto`', () => {
+  const src = read(join(SCRIPTS, 'autoupdate.mjs'));
+  assert.match(src, /<string>update<\/string>\s*<string>--auto<\/string>/, 'launchd');
+  assert.match(src, /ExecStart=.*update --auto/, 'systemd');
+  assert.match(src, /const tr = `.*update --auto`/, 'schtasks');
+  assert.doesNotMatch(src, /update['"`]?,?\s*['"`]?--(force|prune|adopt)/, 'no job passes an installing flag');
+});
+
+test('install.sh turns on update notifications by default, not unattended installs', unixOnly, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ais-notify-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const argLog = join(root, 'node-args');
+  put(join(bin, 'node'), `#!/bin/sh\ncase "$1" in -v) echo v${NODE_FLOOR}.0.0;; -p) echo ${NODE_FLOOR};; *) echo "$@" >> '${argLog}';; esac\n`);
+  put(join(bin, 'git'), '#!/bin/sh\n[ "$1" = clone ] && for a; do last="$a"; done && mkdir -p "$last"\nexit 0\n');
+  for (const b of ['node', 'git']) spawnSync('chmod', ['755', join(bin, b)]);
+  const home = join(root, 'home');
+  mkdirSync(home);
+  const env = Object.fromEntries(Object.entries(childEnv({
+    PATH: `${bin}:${process.env.PATH}`, HOME: home, AI_SKILLS_HOME: join(root, 'clone'),
+    AI_SKILLS_NO_AUTOUPDATE: undefined, AI_SKILLS_REPLACE_FOREIGN: undefined,
+  })).filter(([, v]) => v !== undefined));
+  const r = spawnSync('bash', [join(REPO, 'install.sh')], { encoding: 'utf8', timeout: 20000, env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(read(argLog).split('\n').some((l) => / autoupdate --install$/.test(l)), read(argLog));
+  assert.match(r.stdout, /update notifications/i, r.stdout);
+  assert.doesNotMatch(r.stdout + read(join(REPO, 'install.sh')), /turns on automatic updates/);
+});
