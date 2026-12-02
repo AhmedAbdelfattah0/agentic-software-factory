@@ -167,6 +167,8 @@ test('ASTF-132: the tracker closes only after merge and any required deployment;
   assert.ok(ship.includes('Before any transition, read the item\'s current status: an item already in its completed-category state is never transitioned again.'));
   assert.ok(ship.includes('list every ticket key with a non-closing link ("Complete the tracker item"); the PR never closes a ticket.'));
   assert.ok(ship.includes('Each ticket has exactly one closer.'));
+  assert.ok(ship.includes('**Temporary limitation, not the target design.** Owner-managed closure when a deployment is required exists only because the Factory cannot yet deploy and verify a deployment deterministically.'));
+  assert.ok(ship.includes('This limitation ends with ASTF-158 (B35, "Execute and verify native deployment obligations")'));
   assert.ok(ship.includes('Under Automatic Merge with no required deployment the closer is the Factory\'s one completion transition after the merge; in every other case the closer is the owner, after the merge and any required deployment are verified.'));
   assert.ok(ship.includes('The not-merged row is never COMPLETE'));
   assert.ok(ship.includes('read the item first and report the state found'));

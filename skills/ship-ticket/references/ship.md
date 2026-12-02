@@ -231,6 +231,14 @@ plan or the ticket's acceptance criteria name one. The Factory has no deployment
 verification step and merge never authorizes deployment, so a required deployment
 is verified, and the item closed, by the owner.
 
+**Temporary limitation, not the target design.** Owner-managed closure when a
+deployment is required exists only because the Factory cannot yet deploy and
+verify a deployment deterministically. The approved final Automatic Merge
+behaviour is fully autonomous: merge, the applicable deployment, deployment
+verification, tracker closure and cleanup. This limitation ends with ASTF-158 (B35,
+"Execute and verify native deployment obligations"); until then a required
+deployment keeps the item open for the owner.
+
 Each ticket has exactly one closer. The PR links every ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
 a merge never closes an item by itself. Under Automatic Merge with no required
