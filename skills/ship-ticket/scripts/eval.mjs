@@ -14,7 +14,7 @@
  *   repair, `'confirmation'` a confirmation, and a record's optional
  *   `findings: [{severity}]` feeds the pre-ship severity counts.
  * - `events[]`: `{type: 'RESUME', outcome?}`, `{type: 'INFRA_RETRY'}` and
- *   `{type: 'ADMISSION_REFUSED'}` (written by run-engine.mjs).
+ *   `{type: 'ADMISSION_REFUSED'}` (only in runs recorded before ASTF-129 removed admission; still counted for history).
  * - `unit_checks` (opt-in units only): the per-unit projection (engine-units.mjs), recomputed
  *   against the work tree of `--repo`; printed as `units` only when the state has units, with each
  *   unit's computed `review` state when the run records unit reviews (config.unitReview).

@@ -126,7 +126,7 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs schedule /abs/wave-input.json
   (`platform_unsupported`: host claims need POSIX process groups; not an allow) or an internal failure
   (`reason:"error"`). The former advisory `--class heavy|light` check (it only sampled the host) is removed and
   answers with a usage error. A hold means another operation holds the resource: wait for it; never terminate running work.
-- Default `maxConcurrency` is `min(3, cpu_count)`.
+- Default `maxConcurrency` is 3 (fixed; the CPU count is never read).
 
 ### Model tiers
 

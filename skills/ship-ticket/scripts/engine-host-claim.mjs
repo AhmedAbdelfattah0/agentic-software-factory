@@ -14,12 +14,13 @@
  * command is light (0): status, resume, a review gate without test kinds, mark, archive, ... LLM-only operations are light.
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { cpus, hostname } from 'node:os';
+import { hostname } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { enginePaths } from './lib/run-placement.mjs';
 import { driveWeight } from './engine-dag.mjs';
+import { DEFAULT_MAX_CONCURRENCY } from './harness.mjs';
 import { listClaims, storeDir, groupAlive, boundedOpId } from './host-claims.mjs';
 import { groupIdentity, processInfo } from './engine-quiesce.mjs';
 
@@ -38,7 +39,7 @@ export const heavyCommand = (cmd, gateKind, S) => cmd === 'drive'
 export function requiredWeight(S, cmd, gateKind) {
   if (!heavyCommand(cmd, gateKind, S)) return 0;
   if (cmd !== 'drive') return 1;
-  const width = Number.isInteger(S?.config?.width) ? S.config.width : Math.max(1, Math.min(3, cpus().length)); // harness.mjs schedule default
+  const width = Number.isInteger(S?.config?.width) ? S.config.width : DEFAULT_MAX_CONCURRENCY; // harness.mjs schedule default
   return driveWeight({ width }, Object.keys(S?.nodes ?? {}).length || 1);
 }
 

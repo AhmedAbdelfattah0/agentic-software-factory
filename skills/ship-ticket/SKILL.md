@@ -702,7 +702,7 @@ governed by the agreed width, ownership and dependencies, never by token cost or
   Never let a subagent inherit the main model by default.
 - **Concurrency.** Engine runs: the plan's `config.width` (1..32, default 1) and ownership conflicts; nothing
   else (no memory, CPU or host-pressure check). Hand-run schedules and non-DAG subagents: `maxConcurrency`, default
-  `min(3, cpu_count)`. A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
+  3 (fixed, never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every implementation plan, STANDARD and ELEVATED alike;

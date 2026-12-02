@@ -86,3 +86,10 @@ test('widthAdvisory: sized by the DAG alone (ASTF-129: no heavy-slot cap), and a
   assert.equal(widthAdvisory({ width: 4 }, many), null, 'width covers the first wave: nothing to add');
   assert.equal(widthAdvisory({ width: 1 }, [W('a', { deps: ['nope'] }), W('b')]), null, 'invalid DAG: the real validation reports it');
 });
+
+test('ASTF-129: a legacy config.memoryBudgetMb keeps its old shape check but is ignored', async () => {
+  const { validateEngineDag } = await import('./engine-dag.mjs');
+  const base = { schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 1000 }, nodes: [{ id: 'a', promptFile: 'p.txt', estimatedMemoryMb: 999999 }] };
+  for (const v of [1, 'auto']) assert.doesNotThrow(() => validateEngineDag({ ...base, config: { ...base.config, memoryBudgetMb: v } }), String(v));
+  for (const v of ['x', -5, 0, 1.5]) assert.throws(() => validateEngineDag({ ...base, config: { ...base.config, memoryBudgetMb: v } }), { code: 'dag_invalid' }, String(v));
+});

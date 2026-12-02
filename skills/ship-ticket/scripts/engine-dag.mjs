@@ -322,6 +322,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
   if (!Number.isInteger(c.width ?? 1) || (c.width ?? 1) < 1 || (c.width ?? 1) > 32) bad('config.width must be 1..32');
   // D10: config.timeoutMs is an optional duration estimate (telemetry), never a limit; a present value is a positive integer.
   if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1)) bad('config.timeoutMs must be a positive integer');
+  // ASTF-129: config.memoryBudgetMb is legacy, accepted for existing DAGs and ignored (no memory veto); its old shape is still checked.
+  if (c.memoryBudgetMb !== undefined && c.memoryBudgetMb !== 'auto' && !(Number.isSafeInteger(c.memoryBudgetMb) && c.memoryBudgetMb > 0)) bad('config.memoryBudgetMb must be a positive integer or "auto" (legacy, ignored)');
   const ex = c.candidateExclusions;
   const pinned = ticket ? [`.specs/plans/${ticket}.md`, 'session-log.md'] : null;
   if (ex !== undefined && !(strings(ex) && (ticket ? exactExclusions(ex, ticket)

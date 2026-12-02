@@ -31,12 +31,16 @@ test('`run` claims before spawn, releases after the group is gone, and mirrors t
   assert.ok(seen.some(l => l.admit === true && l.op_id === 'lint-1'), 'one admission line');
 });
 
-test('two concurrent heavy `run`s without a shared resource both start (no heavy-slot cap)', { skip: POSIX_GROUPS }, async () => {
-  const dir = tmpStore(), marks = [join(dir, 'a.ran'), join(dir, 'b.ran')];
-  const [x, y] = await Promise.all(marks.map((m, i) =>
-    go(['run', '--class', 'heavy', '--op-id', `suite-${i}`, ...writeMark(m, 'setTimeout(() => {}, 1500)')], { dir, log: () => {} })));
-  assert.deepEqual([x.code, y.code], [0, 0]);
-  assert.equal(marks.filter(f => existsSync(f)).length, 2, 'both heavy commands ran');
+/** A command that writes `mine`, then waits (bounded, 20 s) for `theirs`: exit 0 only if both were live together, else 9. */
+const handshake = (mine, theirs) => ['--', process.execPath, '-e', `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(mine)}, 'x');
+  const end = Date.now() + 20000; const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(theirs)})) { clearInterval(t); process.exit(0); }
+  if (Date.now() > end) process.exit(9); }, 20);`];
+
+test('two concurrent heavy `run`s without a shared resource are live at the same time (no heavy-slot cap)', { skip: POSIX_GROUPS }, async () => {
+  const dir = tmpStore(), [ma, mb] = [join(dir, 'a.ran'), join(dir, 'b.ran')];
+  const [x, y] = await Promise.all([[ma, mb], [mb, ma]].map(([mine, theirs], i) =>
+    go(['run', '--class', 'heavy', '--weight', '2', '--op-id', `suite-${i}`, ...handshake(mine, theirs)], { dir, log: () => {} })));
+  assert.deepEqual([x.code, y.code], [0, 0], 'each command saw the other running (a serialized pair exits 9)');
 });
 
 test('two concurrent `run`s writing the same resource start exactly one; the other is held (75) and spawns nothing', { skip: POSIX_GROUPS }, async () => {

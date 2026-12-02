@@ -231,9 +231,12 @@ export function availableMemoryBytes(probe = {}) {
  * pressure veto; a node's estimatedMemoryMb is reported, never enforced, and a
  * legacy `memoryBudgetMb` input is ignored).
  */
+/** The width of a schedule whose caller sets none: a fixed 3, never derived from the CPU count (ASTF-129). */
+export const DEFAULT_MAX_CONCURRENCY = 3;
+
 export function schedule(input) {
   const nodes = validateNodes(input);
-  const width = input.maxConcurrency ?? Math.max(1, Math.min(3, cpus().length));
+  const width = input.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
   assert(Number.isInteger(width) && width >= 1 && width <= 32, 'maxConcurrency must be 1..32');
   const prefix = input.groupPrefix ?? null;
   assert(prefix === null || (typeof prefix === 'string' && SAFE_ID.test(prefix) && prefix.length <= 128),

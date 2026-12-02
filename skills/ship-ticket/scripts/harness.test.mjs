@@ -167,3 +167,10 @@ test('concurrency risk routes to strong, including REPAIR; REPAIR routes like BU
   assert.equal(routeModel('REPAIR', { id: 'a', complexity: 'low' }), 'economy');
   assert.equal(routeModel('REPAIR', { id: 'a' }), 'inherit');
 });
+
+test('ASTF-129: an omitted width is a fixed 3, never the CPU count', () => {
+  const nodes = ['a', 'b', 'c', 'd'].map(id => node(id));
+  assert.equal(schedule({ phase: 'BUILD', nodes }).max_concurrency, 3);
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes }).waves.map(w => w.nodes.length), [3, 1]);
+  assert.doesNotMatch(schedule.toString(), /cpus\(/, 'schedule() never reads the CPU count');
+});

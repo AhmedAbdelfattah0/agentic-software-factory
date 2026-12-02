@@ -82,7 +82,8 @@ export const DEFAULT_PUBLICATION = 'none';
 /** `width_reason` (optional): why the wave runs at its heavy_slots width; one line of at most 500 characters. */
 export const WIDTH_REASON_MAX = 500;
 export const DEP_MODES = Object.freeze(['ship_ready', 'merged']);
-export const HEAVY_SLOTS_MAX = 2;
+/** The agreed slots of a wave: the same 1..32 range as `config.width` (ASTF-129: no host-derived heavy-slot ceiling). */
+export const HEAVY_SLOTS_MAX = 32;
 /** PINNED: an eligible node passed over for this many admission rounds is promoted ahead of every priority (WA-15). */
 export const STARVATION_BOUND = 4;
 export const RESOURCE_PREFIXES = Object.freeze(['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'generator:', 'lock:']);
@@ -375,8 +376,9 @@ export function admissionOrder(rawNodes, readyIds, skips = {}) {
 }
 
 /**
- * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_pressure (`hold` given: nothing is admitted),
- * held_heavy (no free heavy slot) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: total heavy slots, hold?: reason|null }.
+ * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_heavy (every agreed slot
+ * is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed slots }.
+ * ASTF-129: no host reading holds a round; a legacy `capacity.hold` is ignored.
  * `skips` in -> `skips` out: a ready node passed over in a round that admitted someone else gains one; an admitted or no-longer-ready node is dropped. Light nodes need no slot.
  */
 export function planAdmissions(rawNodes, { capacity, skips = {} } = {}) {
@@ -385,7 +387,6 @@ export function planAdmissions(rawNodes, { capacity, skips = {} } = {}) {
   const slots = Number.isSafeInteger(capacity?.heavy) ? capacity.heavy : 0;
   const held = [], admit = [];
   const order = admissionOrder(rawNodes, ready, skips);
-  if (capacity?.hold) return { admit, held: order.map((id) => ({ id, reason: 'held_pressure', hold: capacity.hold })), skips: { ...pick(skips, new Set(order)) } };
   let heavyBusy = nodes.filter((n) => n.state === 'running' && n.class === 'heavy').length;
   const owned = new Set(nodes.filter((n) => n.state === 'running').flatMap((n) => n.owns));
   for (const id of order) {
