@@ -9,7 +9,7 @@
  * are later units), and imports no engine/gate/carrier module: the CLI reads state only through `run-engine.mjs status`.
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v1`, closed keys:
- *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1|2, merge_strategy?, width_reason?,
+ *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'ship_ready'|'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
