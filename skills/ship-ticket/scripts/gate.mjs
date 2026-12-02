@@ -607,8 +607,22 @@ function riskLabels(state) {
 }
 
 /**
+ * RED eligibility, the one definition: done nodes that declare redSpecs and have no accepted RED in
+ * `state.gates.red` (a cancelled node owes none; an unfinished one is not yet due). `status` reports it as
+ * `red_pending` (engine-attempts.mjs redPending) and ship-ready refuses on it as `red_missing`, leaf nodes
+ * included: a leaf has no dependent whose dispatch barrier would otherwise demand its RED (ASTF-124, B01).
+ */
+export function redOwed(state = {}) {
+  const red = isObj(state.gates?.red) ? state.gates.red : {};
+  // an own, object-valued record only: a node id such as `constructor` must not resolve through the prototype
+  const accepted = (id) => Object.hasOwn(red, id) && isObj(red[id]);
+  return Object.entries(isObj(state.nodes) ? state.nodes : {})
+    .filter(([id, n]) => Array.isArray(n?.redSpecs) && n.redSpecs.length && n.state === 'done' && !accepted(id)).map(([id]) => id);
+}
+
+/**
  * Emit SHIP_READY only when candidate, exclusions, review chain, artifacts, completeness (nodes,
- * attempts, repairs, judgments), risk evidence and local proof all bind. Local proof is the record
+ * attempts, repairs, judgments, every owed RED accepted), risk evidence and local proof all bind. Local proof is the record
  * the engine wrote by running the DAG's bound testCommands; it is never taken from an input.
  */
 export function gateShipReady({ state = {}, current = {} } = {}) {
@@ -632,6 +646,8 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
   if ((state.attempts ?? []).some((a) => ['intent', 'launched', 'running', 'unknown'].includes(a?.status))) add('attempts_live'); // unknown: quiescence unproven
   if ((state.repairs ?? []).some((r) => ['pending', 'running'].includes(r?.state))) add('repairs_open');
   if ((state.judgments ?? []).length) add('judgments_unresolved');
+  // Before the proof: a run that owes RED is refused without running repository commands.
+  if (redOwed(state).length) add('red_missing');
 
   const missing = [];
   for (const kind of requiredEvidence(riskLabels(state))) {

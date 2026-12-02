@@ -1079,7 +1079,12 @@ provider facts, not token budgets.
   reviewed one, the exclusions are unaltered, graded artifact digests still
   match, the review chain is accepted, every required node is done or cancelled,
   no attempt is live, no repair is open, no judgment is unresolved
-  (`nodes_unfinished`, `attempts_live`, `repairs_open`, `judgments_unresolved`), local
+  (`nodes_unfinished`, `attempts_live`, `repairs_open`, `judgments_unresolved`), every
+  done node that declares `redSpecs` has accepted RED, leaf nodes included (`red_missing`,
+  the same set `status` reports as `red_pending`; a node with no done dependent (which the drive never
+  revalidates) whose accepted RED no longer matches its spec bytes is invalidated first; refused before the proof or any evidence
+  runner runs, and checked again after the proof, which then binds nothing:
+  `dropped: ["red_missing"]`), local
   proof is bound to that candidate, and every required risk evidence is present (a `-spec`
   kind needs accepted RED on that file; any other kind must name an existing file inside the
   repository, checked by the engine).
