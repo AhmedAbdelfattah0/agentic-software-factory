@@ -421,7 +421,8 @@ export function waveVerdict(decisions) {
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
 // ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
-const git = (cwd, args) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv() });
+const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
+  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 export function worktreeProblems(t) {
@@ -477,18 +478,17 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
-  // ASTF-142: a dependent stacked on a dependency carries that dependency's committed plan at the same repo-relative path: a
-  // byte-identical copy of a (transitive) dependency's plan is that ticket's inherited copy, not a plan claiming the wave; any other
-  // file there is still scanned (each ticket's own binding is read from its own worktree)
-  const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
-  for (const t of manifest.tickets) {
-    const seen = new Set(), todo = [...t.deps];
-    while (todo.length) { const d = todo.pop(); if (seen.has(d) || !byKey.has(d)) continue; seen.add(d); todo.push(...byKey.get(d).deps); }
-    for (const d of seen) { // only a dependency's plan, byte-identical to that dependency's own copy
-      const o = byKey.get(d), copy = resolve(t.worktree, o.plan);
-      if (copy !== resolve(o.worktree, o.plan) && plans[d] !== null && readText(copy) === plans[d]) listed.add(copy);
-    }
+  // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
+  // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
+  // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
+  for (const t of manifest.tickets) for (const o of manifest.tickets) {
+    if (o === t) continue;
+    const copy = resolve(t.worktree, o.plan);
+    if (listed.has(copy)) continue;
+    const text = readText(copy);
+    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
   }
+
   const unlisted = {};
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
@@ -519,53 +519,49 @@ export function baseGated(state, { dispatched = false } = {}) {
 }
 
 /**
- * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND whose committed work is already on `t`'s
- * declared branch, so a dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's
- * first dispatch (`baseGated`); after that its base is its own work and is never re-gated.
- * The dependency's head: `states[dep].head` when the supervisor's journal holds its PUBLISHED commit (the one publish-ops bound to
- * the reviewed candidate; always present for a merge the supervisor made), else `refs/heads/<branch>` read from the dependency's
- * worktree when it exists (and then it must be clean, git-ignored files aside: work not yet in its one SHIP commit is no head), else
- * from the dependent's repository (a removed dependency worktree; worktrees share their refs).
- * "On the branch" is CONTENT, not history: every path the dependency changed since its merge base with the dependent's branch has
- * exactly the dependency's bytes on that branch (an ancestor, a rebase, or a squash merge of it all pass; a reverted or edited copy
- * does not). Anything unprovable is not stacked: readiness reports `dep_not_stacked`, the signal for whoever starts the dependent to
- * rebase it first. Before publication the local head is not candidate-bound; everything the dependent's branch carries beyond the
- * remote base is inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches.
+ * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND are in `t`'s base by HISTORY, so a
+ * dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's first dispatch
+ * (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its declared
+ * branch, and the evidence must be an ancestor of that branch:
+ *   merged      the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash alike).
+ *               Nothing else counts: a branch stacked on the dependency's head but not rebased onto the merged base waits.
+ *   ship_ready  the dependency's head: its PUBLISHED commit (`states[dep].head`, the journal's candidate-bound commit) when one is
+ *               recorded, else `refs/heads/<branch>` from its worktree when it exists (then clean, git-ignored files aside: work
+ *               not yet in its one SHIP commit is no head), else from the dependent's repository (a removed worktree; shared refs).
+ * The action that satisfies it is always available: rebase (or merge) the dependent onto that commit. Anything unprovable is not
+ * stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
+ * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a dependency ref reset
+ * before publication, a revert committed onto the dependent's branch, a worktree switched after the check) is a documented
+ * residual, as for the engine's base checks (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is
+ * inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
  */
 export function stackedDeps(t, byKey, states) {
   const out = [], mine = `refs/heads/${t.branch}`;
+  const on = git(t.worktree, ['symbolic-ref', '-q', 'HEAD']);
+  if (on.status !== 0 || on.stdout.trim() !== mine) return out;
+  const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;
   for (const d of t.deps) {
     const dep = byKey.get(d), st = states[d]?.state;
-    if (!dep || !(st === 'merged' || (st === 'ship_ready' && t.dep_mode !== 'merged'))) continue;
-    const ref = `refs/heads/${dep.branch}^{commit}`;
+    if (!dep) continue;
+    if (st === 'merged') { if (ancestor(states[d].merge)) out.push(d); continue; }
+    if (st !== 'ship_ready' || t.dep_mode === 'merged') continue;
     let head;
-    const adopted = states[d].head;
-    if (typeof adopted === 'string') head = { status: 0, stdout: adopted };
-    else if (existsSync(dep.worktree)) {
-      const ws = git(dep.worktree, ['status', '--porcelain']);
-      if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
-      head = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-    } else head = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-    const sha = head.status === 0 ? head.stdout.trim() : '';
-    if (/^[0-9a-f]{40,64}$/.test(sha) && carries(t.worktree, mine, sha)) out.push(d);
+    if (typeof states[d].head === 'string') head = states[d].head;
+    else {
+      const ref = `refs/heads/${dep.branch}^{commit}`;
+      let r;
+      if (existsSync(dep.worktree)) {
+        const ws = git(dep.worktree, ['status', '--porcelain']);
+        if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
+        r = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
+      } else r = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
+      head = r.status === 0 ? r.stdout.trim() : '';
+    }
+    if (ancestor(head)) out.push(d);
   }
   return out;
 }
-
-/** `branch` holds `sha`'s bytes on every path `sha` changed since their merge base. */
-function carries(cwd, branch, sha) {
-  const mb = git(cwd, ['merge-base', sha, branch]);
-  const base = mb.status === 0 ? mb.stdout.trim() : '';
-  if (!/^[0-9a-f]{40,64}$/.test(base)) return false;
-  const names = git(cwd, ['diff', '--name-only', '-z', '--no-renames', base, sha]);
-  if (names.status !== 0) return false;
-  const paths = names.stdout.split('\0').filter(Boolean);
-  for (let i = 0; i < paths.length; i += 500) {
-    const same = git(cwd, ['diff', '--quiet', '--no-renames', sha, branch, '--', ...paths.slice(i, i + 500).map((p) => `:(literal)${p}`)]);
-    if (same.status !== 0) return false;
-  }
-  return true;
-}
+const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */
 export function waveStatus(manifestPath, opts = {}) {

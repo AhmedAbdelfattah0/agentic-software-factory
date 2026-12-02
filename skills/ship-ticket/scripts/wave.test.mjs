@@ -282,6 +282,15 @@ const S = {
       writeFileSync(join(C.worktree, 'c.txt'), 'changed\n');
       assert.equal(dec().reason, 'dep_not_stacked', 'uncommitted dependency work is no head');
       git(C.worktree, 'checkout', '-q', '--', 'c.txt');
+      // history, not content: a cherry-picked copy is not C's commit; stacking on C's head is the action that satisfies it
+      git(B.worktree, 'reset', '-q', '--hard', 'main'); git(B.worktree, 'cherry-pick', C.branch);
+      assert.equal(dec().reason, 'dep_not_stacked');
+      git(B.worktree, 'merge', '-q', '--no-edit', C.branch);
+      assert.equal(dec().state, 'ready');
+      // the dependent's worktree must be on its declared branch
+      git(B.worktree, 'checkout', '-q', '-b', 'elsewhere');
+      assert.equal(dec().reason, 'dep_not_stacked', 'a worktree off its declared branch proves nothing');
+      git(B.worktree, 'checkout', '-q', B.branch);
       assert.equal(dec(st, manifest([C, { ...B, dep_mode: 'merged' }])).state, 'blocked_dep', 'merged mode needs the merge');
     } finally { rmSync(r.root, { recursive: true, force: true }); }
   },
@@ -442,7 +451,7 @@ const MUTANTS = [
   ['prepared-counts-as-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));", "(n.dep_mode === 'ship_ready' && (dep.state === 'ship_ready' || dep.state === 'prepared')));", ['ready_only_when_every_dep_is_ship_ready']],
   ['merged-mode-accepts-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready')", "(dep.state === 'ship_ready')", ['ready_only_when_every_dep_is_ship_ready']],
   ['unstacked-dep-accepted', "if (!held || !n.stacked.has(d))", "if (!held)", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
-  ['stack-content-ignored', "if (same.status !== 0) return false;", '', ['stacked_base_is_checked']],
+  ['worktree-branch-unchecked', "if (on.status !== 0 || on.stdout.trim() !== mine) return out;", '', ['stacked_base_is_checked']],
   ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
   ['started-ticket-regated', "stacked: baseGated(states[t.key], { dispatched: true })", "stacked: (states[t.key]?.state === 'pending')", ['stacked_base_is_checked']],
   ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
@@ -581,7 +590,9 @@ test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): on
     // merged mode needs the merge itself, stacking is not enough; merged satisfies either mode with no git read
     const mm = manifest([A, C, { ...B, dep_mode: 'merged' }], { wave_id: 'BATCH-1' });
     assert.equal(real.evaluateReadiness(real.waveNodes(mm, st)).decisions.B.state, 'blocked_dep');
-    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged' } })).decisions.B.state, 'ready');
+    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged' } })).decisions.B.reason, 'dep_not_stacked', 'merged with no recorded merge result proves nothing');
+    const mergeSha = git(r.main, 'rev-parse', C.branch).trim(); // a merge result in B's history (here C's head itself)
+    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged', merge: mergeSha } })).decisions.B.state, 'ready');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
 
@@ -613,37 +624,6 @@ test('ASTF-142: two manifests of one batch: a cross-manifest edge is diagnosed; 
   assert.equal(JSON.stringify(real.waveLabels(manifest([{ ...A, wave: 'constructor' }, { ...C, wave: '__proto__' }]))), '{"constructor":["A"],"__proto__":["C"]}');
 });
 
-test('ASTF-142: a dependency squash-merged by the owner, with the dependent rebased onto the base, satisfies a ship_ready-mode dependent', () => {
-  const r = batchRepo();
-  try {
-    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
-    r.commit(C, 'c.txt'); r.commit(C, 'c-more.txt');
-    const m = manifest([C, B]);
-    const st = { C: { state: 'ship_ready' }, B: { state: 'pending', reason: 'not_started' } };
-    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.reason, 'dep_not_stacked');
-    git(r.main, 'merge', '-q', '--squash', C.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash C');
-    git(B.worktree, 'rebase', '-q', 'main');
-    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.state, 'ready', 'a squash of several commits carries the same content');
-    // a squash that the dependent's branch then reverts does not count (content, not history)
-    git(B.worktree, 'revert', '--no-edit', 'HEAD');
-    assert.equal(real.evaluateReadiness(real.waveNodes(m, st)).decisions.B.reason, 'dep_not_stacked');
-    // one SHIP commit squashed: the same
-    const D = r.ticket('D'), E = r.ticket('E', { deps: ['D'] });
-    r.commit(D, 'd.txt');
-    git(r.main, 'merge', '-q', '--squash', D.branch); git(r.main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'squash D');
-    git(E.worktree, 'rebase', '-q', 'main');
-    const m2 = manifest([D, E]);
-    assert.equal(real.evaluateReadiness(real.waveNodes(m2, { D: { state: 'ship_ready' }, E: { state: 'pending', reason: 'not_started' } })).decisions.E.state, 'ready');
-    // merged mode: D merged (squash) but F not rebased: a stale pre-merge base waits; rebased, it is ready
-    const F = r.ticket('F', { deps: ['D'], dep_mode: 'merged' });
-    git(F.worktree, 'reset', '-q', '--hard', 'main~2');
-    const m3 = manifest([D, F]);
-    const st3 = { D: { state: 'merged' }, F: { state: 'pending', reason: 'not_started' } };
-    assert.equal(real.evaluateReadiness(real.waveNodes(m3, st3)).decisions.F.reason, 'dep_not_stacked');
-    git(F.worktree, 'reset', '-q', '--hard', 'main');
-    assert.equal(real.evaluateReadiness(real.waveNodes(m3, st3)).decisions.F.state, 'ready');
-  } finally { rmSync(r.root, { recursive: true, force: true }); }
-});
 
 test('ASTF-142: an ownership conflict across wave labels holds only the conflicting ticket; repeated rounds are idempotent', () => {
   // built from one labelled batch manifest: A (W1) runs and owns src/x; B (W2) owns src/x too; D (W2) is independent
@@ -669,13 +649,15 @@ test('ASTF-142: a dependent stacked on its dependency carries that plan file: ve
     const v = cli('verify', '--wave', w.manifestPath);
     assert.equal(v.code, 0, v.out + v.err);
     assert.deepEqual(v.json.unlisted, []);
-    // a copy that differs from the dependency's plan, or one in the dependency's worktree of its dependent's plan, is still a claim
-    writeFileSync(join(t2.worktree, t1.plan), readFileSync(join(t1.worktree, t1.plan), 'utf8') + 'edited\n');
+    // a rebase also brings in a non-dependency's plan: a copy is classified by ITS ticket's own binding, wherever it sits
+    writeFileSync(join(t1.worktree, t2.plan), readFileSync(join(t2.worktree, t2.plan), 'utf8'));
+    assert.equal(cli('verify', '--wave', w.manifestPath).code, 0, 'T1 carrying T2\'s bound plan is a copy, not a claim');
+    rmSync(join(t1.worktree, t2.plan));
+    // another run claiming the wave at T1's path is no copy of T1's plan: refused
+    const other = tk('OTHER', { worktree: t2.worktree });
+    writeFileSync(join(t2.worktree, t1.plan), planFor(other, `wave: W-A ${w.digest}`));
     assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved');
     writeFileSync(join(t2.worktree, t1.plan), readFileSync(join(t1.worktree, t1.plan), 'utf8'));
-    writeFileSync(join(t1.worktree, t2.plan), readFileSync(join(t2.worktree, t2.plan), 'utf8'));
-    assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved', 'T1 does not depend on T2');
-    rmSync(join(t1.worktree, t2.plan));
     // a plan at a path NO ticket lists still claims the wave and is refused
     writeFileSync(join(t2.worktree, '.specs/plans/T9.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8'));
     assert.equal(cli('verify', '--wave', w.manifestPath).json.code, 'wave_unapproved');
@@ -706,4 +688,39 @@ test('ASTF-142: the stacking check reads the dependent\'s declared branch, the j
     process.env.GIT_DIR = join(r.root, 'nowhere');
     assert.equal(dec({ C: { state: 'ship_ready', head: cOld }, B: NS }).state, 'ready');
   } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; rmSync(r.root, { recursive: true, force: true }); }
+});
+
+
+test('ASTF-142: squash merges and later base commits: every configuration has an action that makes the dependent ready', () => {
+  const r = batchRepo();
+  try {
+    const commitAll = (wt, m) => { git(wt, 'add', '-A'); git(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', m); };
+    const log = (wt, line) => { const p = join(wt, 'session-log.md'); let t = ''; try { t = readFileSync(p, 'utf8'); } catch { /* new */ } writeFileSync(p, t + line + '\n'); };
+    log(r.main, '# log'); commitAll(r.main, 'log');
+    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'], dep_mode: 'merged' }), S = r.ticket('S', { deps: ['C'] });
+    log(C.worktree, 'C shipped'); r.commit(C, 'c.txt');
+    const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
+    git(r.main, 'merge', '-q', '--squash', C.branch); commitAll(r.main, 'squash C');
+    const squash = git(r.main, 'rev-parse', 'HEAD').trim();
+    log(r.main, 'X shipped'); commitAll(r.main, 'X'); // a later commit touching the dependency's file
+    const NS = { state: 'pending', reason: 'not_started' };
+    const dec = (m, st, k) => real.evaluateReadiness(real.waveNodes(m, st)).decisions[k];
+    // merged by the supervisor (merge_commit_sha recorded): B rebased onto the current base is ready; on the pre-merge base it waits
+    const merged = { state: 'merged', head: cHead, merge: squash };
+    git(B.worktree, 'reset', '-q', '--hard', 'main');
+    assert.equal(dec(manifest([C, B]), { C: merged, B: NS }, 'B').state, 'ready', 'later base commits do not matter');
+    git(B.worktree, 'reset', '-q', '--hard', 'main~2');
+    assert.equal(dec(manifest([C, B]), { C: merged, B: NS }, 'B').reason, 'dep_not_stacked', 'a stale pre-merge base waits');
+    // stacked on C's PR head but not rebased onto the merged base: still waits (the merge result is the evidence)
+    git(B.worktree, 'merge', '-q', '--no-edit', C.branch);
+    assert.equal(dec(manifest([C, B]), { C: merged, B: NS }, 'B').reason, 'dep_not_stacked');
+    // squash-merged by the owner outside the supervisor (the journal still says ship_ready): rebasing S onto main alone proves
+    // nothing (C's head is not in its history); the base already holds C's squashed change, so the action is to record C's published
+    // head in S's history without re-applying it (`git merge -s ours`), then S is ready
+    git(S.worktree, 'reset', '-q', '--hard', 'main');
+    const cst = { C: { state: 'ship_ready', head: cHead }, S: NS };
+    assert.equal(dec(manifest([C, S]), cst, 'S').reason, 'dep_not_stacked');
+    git(S.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '-s', 'ours', '--no-edit', cHead);
+    assert.equal(dec(manifest([C, S]), cst, 'S').state, 'ready');
+  } finally { rmSync(r.root, { recursive: true, force: true }); }
 });

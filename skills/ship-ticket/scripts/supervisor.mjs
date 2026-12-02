@@ -222,6 +222,7 @@ const defaultDeps = () => ({
 });
 
 /** Injected deps over the defaults; an injected `undefined` keeps the default. */
+const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const withDefaults = (d) => { const out = defaultDeps(); for (const [k, v] of Object.entries(d ?? {})) if (v !== undefined) out[k] = v; return out; };
 
 /**
@@ -836,14 +837,16 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else { try { ({ state, reason } = deps.readTicket(t)); } catch { state = 'corrupt'; } }
-        const adopted = J.doc.ship_ready[t.key]?.publication?.commit; // the published commit bound to the reviewed candidate
-        nodeStates[t.key] = { state, reason, ...(typeof adopted === 'string' && /^[0-9a-f]{40}$/.test(adopted) ? { head: adopted } : {}) };
+        const rec = J.doc.ship_ready[t.key], adopted = rec?.publication?.commit, merge = rec?.merge_commit_sha; // the published commit (candidate-bound), the merge result
+        nodeStates[t.key] = { state, reason, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
       const nodes = w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
-        if (baseGated(nodeStates[t.key], { dispatched: opsOf(J, t.key).length > 0 })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        // dispatched = an op of it actually launched (a pid) and did not end nothing_ran (a failed first launch keeps the gate)
+        const dispatched = opsOf(J, t.key).some((o) => o.pid && o.result?.outcome !== 'nothing_ran');
+        if (baseGated(nodeStates[t.key], { dispatched })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: t.owns ?? [], stacked };
       });
