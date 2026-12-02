@@ -358,7 +358,8 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
     for (const r of [run('init', { dag: fx.dagFile }), run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));
     }
-    return { outs: normal(outs, fx.root), state: normal(fx.readState(), fx.root), log: normal(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)), fx.root) };
+    const st = fx.readState(); if (st.local_proof) delete st.local_proof.inputs; // ASTF-125: the base engine predates local_proof.inputs
+    return { outs: normal(outs, fx.root), state: normal(st, fx.root), log: normal(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)), fx.root) };
   };
   const before = scenario(mainCli), after = scenario(join(SCRIPTS, 'run-engine.mjs'));
   assert.deepEqual(after.outs, before.outs, 'command outputs (status included)');

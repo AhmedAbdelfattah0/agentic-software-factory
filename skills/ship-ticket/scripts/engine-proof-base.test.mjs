@@ -12,12 +12,16 @@
  *   B3  stale and missing evidence: a proof recorded without inputs (before this binding) or bound to another base is never
  *       reused; a proof bound to another candidate is not reused either.
  *   B4  a proof command that moves the base while it runs binds nothing (proof_inputs_changed), and records no SHIP_READY.
- *   B5  sameBinding (pure): base, environment and command identity each break it; a missing record or a null base never binds;
- *       an unresolved executable (Windows) compares by its declaration.
+ *   B5  sameBinding (pure): base, merge base, environment and command identity each break it; missing or null-base records
+ *       never bind; an unresolved executable compares by its declaration (a fresh proof binds), but sameInputs refuses it.
+ *   B6  a named-branch base: the ticket is rebased (fast-forwarded) onto a base tip that did not move and already broke the
+ *       proof; the delta and the tip are unchanged, the merge base moved: the proof runs again and refuses.
+ *   B7  the environment the runner inherits: a variable outside PATH that makes the command fail re-runs the proof.
+ *   B8  an executable the engine cannot fingerprint (execute-only) is never reused: a fresh run still binds.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
@@ -41,11 +45,12 @@ function policy2() {
 const gitIn = (repo) => (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' });
 
 /** A driven, reviewed run whose base is the committed fixture (config.base HEAD) and whose delta is the node's write. */
-function reviewedRun(t, { policy = 1, command = PROOF } = {}) {
+function reviewedRun(t, { policy = 1, command = PROOF, base, before = () => {} } = {}) {
   const p = policy === 2 ? policy2() : { config: {} };
-  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: command }, ...p.config } });
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: command }, ...(base ? { base } : {}), ...p.config } });
   const git = gitIn(fx.repo);
   git('add', '-A'); git('commit', '-qm', 'fixture base');
+  before(fx, git);
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
   assert.equal(fx.cli('drive').status, 0, 'drive');
   if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
@@ -144,14 +149,59 @@ test('B4 a proof command that moves the base while it runs binds nothing and rec
 });
 
 test('B5 sameBinding: base, environment and command identity each break it; missing or null-base records never bind', () => {
-  const rec = { candidate_id: 'c', base_commit: 'b'.repeat(40), environment_digest: 'e', commands: { unit: 'u' }, resolved: {}, unresolved: ['unit'] };
+  const rec = { candidate_id: 'c', base_commit: 'b'.repeat(40), merge_base: 'm'.repeat(40), environment_digest: 'e', commands: { unit: 'u' }, resolved: {}, unresolved: ['unit'] };
   assert.equal(prove.sameBinding(rec, { ...rec }), true, 'an unresolved executable compares by its declaration');
   assert.equal(prove.sameInputs(rec, { ...rec }), false, 'S5 per-entry reuse keeps refusing an unresolved executable');
   assert.equal(prove.sameBinding(rec, { ...rec, base_commit: 'a'.repeat(40) }), false);
+  assert.equal(prove.sameBinding(rec, { ...rec, merge_base: 'a'.repeat(40) }), false);
+  assert.equal(prove.sameBinding({ ...rec, merge_base: null }, { ...rec, merge_base: null }), false);
   assert.equal(prove.sameBinding(rec, { ...rec, environment_digest: 'f' }), false);
   assert.equal(prove.sameBinding(rec, { ...rec, commands: { unit: 'v' } }), false);
   assert.equal(prove.sameBinding(rec, { ...rec, commands: { unit: 'u', lint: 'l' } }), false);
   assert.equal(prove.sameBinding(rec, { ...rec, candidate_id: 'd' }), false);
   assert.equal(prove.sameBinding(undefined, rec), false);
   assert.equal(prove.sameBinding({ ...rec, base_commit: null }, { ...rec, base_commit: null }), false);
+});
+
+test('B6 a named-branch base: a rebase onto an unmoved base tip that breaks the proof moves the merge base: re-run and refused', { skip: WIN_SKIP }, (t) => {
+  const { fx, git } = reviewedRun(t, { base: 'main', before: (fx, git) => {
+    git('branch', '-M', 'main'); git('checkout', '-qb', 'feat');
+    git('checkout', '-q', 'main'); baseCommit(fx, git, 'poison.txt'); git('checkout', '-q', 'feat'); // main is ahead: it already breaks the proof
+  } });
+  const tip = git('rev-parse', 'main').stdout.trim();
+  const X = fx.candidate();
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the ticket tree (without the base tip) proves green');
+  assert.equal(proofs(fx), 1);
+  const ff = git('merge', '-q', '--ff-only', 'main');
+  assert.equal(ff.status, 0, ff.stderr);
+  assert.equal(git('rev-parse', 'main').stdout.trim(), tip, 'the base tip did not move');
+  assert.equal(fx.candidate(), X, 'the delta did not change');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false, JSON.stringify(r.out));
+  assert.ok(r.out?.reasons?.includes('missing_local_proof'), JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2, 'the proof ran again on the new merge base');
+  assert.equal(fx.readState().local_proof.inputs.merge_base, tip);
+});
+
+test('B7 an inherited environment variable outside PATH that breaks the command re-runs the proof', { skip: WIN_SKIP }, (t) => {
+  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', "process.exit(process.env.PROOF_EXIT === '1' ? 1 : 0)"] } });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  fx.env.PROOF_EXIT = '1';
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false, JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2);
+  assert.equal(fx.readState().local_proof.commands[0].result, 'fail');
+});
+
+test('B8 an executable the engine cannot fingerprint (execute-only) is never reused; a fresh run binds', { skip: WIN_SKIP }, (t) => {
+  const { fx } = reviewedRun(t, { command: { cmd: './xtrue' }, before: (fx) => {
+    const exe = join(fx.repo, 'xtrue');
+    copyFileSync('/usr/bin/true', exe); chmodSync(exe, 0o111);
+    writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'xtrue\n');
+  } });
+  const first = fx.gate('ship-ready', {});
+  assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
+  assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['unit'], 'the executable did not resolve (unreadable)');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 2, 'an unfingerprinted executable is run again, never reused');
 });

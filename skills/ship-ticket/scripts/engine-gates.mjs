@@ -434,7 +434,7 @@ async function shipReadyGate(E, input, candidate) {
   if (tk && !tk.ok) return tk;
   // S5: passing early checks; a proof with changed inputs is unbound. B02 (ASTF-125): without config.earlyChecks the proof is
   // bound to its base commit, environment and command identities too (the candidate id is a delta digest: a moved base keeps it)
-  const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate, sameBinding);
+  const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate);
   if (early) return early;
   const current = { candidate_id: candidate, exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
     ...(sec ? { control_pairs: controlPairs(E, sec, candidate) } : {}) };
@@ -468,7 +468,7 @@ async function shipReadyGate(E, input, candidate) {
       return gateNo('candidate_mismatch', [`local proof changed the work tree: ${candidate} -> ${after.candidate_id ?? after.reason}`]);
     }
     // S5: ...and the proof inputs (base, environment, command identities) must be the ones it ran with.
-    if (!(earlyChecksOn(S) ? sameInputs : sameBinding)(inputsBefore, proofInputs(E, candidate))) {
+    if (earlyChecksOn(S) && !sameInputs(inputsBefore, proofInputs(E, candidate))) {
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
       return gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while the proof ran']);
     }
@@ -503,6 +503,12 @@ async function shipReadyGate(E, input, candidate) {
     if (tk2 && !tk2.ok) {
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: [tk2.code] };
       return tk2;
+    }
+    // B02 (ASTF-125): ...and, without config.earlyChecks, nothing the proof is bound to moved while it ran (base, merge base,
+    // environment, command identities). Last, so a more specific refusal above (leaf RED, S2's candidate_moved) names the cause.
+    if (!earlyChecksOn(S) && !sameBinding(inputsBefore, proofInputs(E, candidate))) {
+      S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
+      return gateNo('proof_inputs_changed', ['the proof inputs (base, merge base, environment or a command identity) changed while the proof ran']);
     }
     S.local_proof = { candidate_id: candidate, commands, seq: S.seq, ...(spec_results ? { spec_results } : {}), ...(earlyChecksOn(S) ? proofExtras(commands, inputsBefore) : { inputs: inputsBefore }),
       ...(successionOn(S) ? { base_commit: S.base.merge_base, generation: S.succession.g } : {}) }; // PR-4b: the proof is bound to the base and generation

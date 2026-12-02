@@ -129,26 +129,29 @@ function baseOf(E) {
  */
 export function proofInputs(E, candidate) {
   const env = E.ctx.env ?? process.env, S = E.S;
-  const environment = { platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version, path: env.PATH ?? env.Path ?? null };
+  // B02 (ASTF-125): the whole environment the runner inherits (sorted), not only PATH: any variable can change what a command does
+  const environment = { platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version, env: Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) };
   const commands = {}, resolved = {}, unresolved = [];
   for (const [name, c] of Object.entries(S.config.testCommands ?? {})) {
     const exe = resolveExecutable(c.cmd, env, E.ctx.repoRoot, E.ctx.platform ?? process.platform);
     if (exe) resolved[name] = exe.path; else unresolved.push(name);
     commands[name] = sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
   }
-  return { candidate_id: candidate, base_commit: baseOf(E), environment_digest: sha(J(environment)), commands, resolved, unresolved };
+  // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
+  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: sha(J(environment)), commands, resolved, unresolved };
 }
 
-const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && a.candidate_id === b.candidate_id
-  && a.base_commit === b.base_commit && a.environment_digest === b.environment_digest;
+const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && typeof a.merge_base === 'string' && a.candidate_id === b.candidate_id
+  && a.base_commit === b.base_commit && a.merge_base === b.merge_base && a.environment_digest === b.environment_digest;
 /** Whether two proof input records are equal (every global input and every command identity). */
 export const sameInputs = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}))
   && Array.isArray(a.unresolved) && Array.isArray(b.unresolved) && !a.unresolved.length && !b.unresolved.length; // unresolved identity: never equal
 
 /**
- * B02 (ASTF-125): the binding of a proof outside config.earlyChecks: the run context (candidate, base commit, environment) and
- * every command identity. Unlike sameInputs, an unresolved executable is compared by its declaration (its digest carries no
- * fingerprint), so a run whose commands do not resolve (Windows) still reuses an unchanged proof; a null base never binds.
+ * B02 (ASTF-125): whether nothing a proof ran with moved WHILE it ran (outside config.earlyChecks, after the proof): the run
+ * context (candidate, base commit, merge base, environment) and every command identity. Unlike sameInputs it does not refuse an
+ * unresolved executable (its digest carries no fingerprint), so a proof that ran fresh can bind (Windows); REUSE of a recorded
+ * proof still needs sameInputs (unbindStaleProof), so an unfingerprinted executable is never reused. A null base never binds.
  */
 export const sameBinding = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}));
 

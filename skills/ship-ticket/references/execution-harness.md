@@ -1032,16 +1032,17 @@ provider facts, not token budgets.
   error. A proof command that changes the work tree is refused as
   `candidate_mismatch` and its proof is bound to no tree (`local_proof.candidate_id: null`,
   `dropped: ["candidate_mismatch"]`), so a RETRY review of the tree it left still needs a proof of
-  that tree. The candidate id is a delta digest, so a commit on the base can leave it unchanged:
-  every proof therefore records the inputs it ran with (`local_proof.inputs`: base commit, environment
-  digest, command identities, as `gate prove` does), and `gate ship-ready` reuses a proof only while
-  they still hold; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
-  and runs the proof again on the moved base. A proof recorded without inputs is never reused; a proof
-  command that moves the base while it runs binds nothing (`proof_inputs_changed`). Outside
-  `config.earlyChecks` an executable that does not resolve (Windows) is compared by its declaration.
-  The environment digest covers platform, architecture, Node version and PATH only (a different PATH
-  re-runs the proof); git-ignored inputs such as `node_modules` or other environment variables are not
-  bound (stated limit). A proof command that changes the approval binding (the excluded plan
+  that tree. The candidate id is a delta digest measured from `merge-base(HEAD, config.base)`, so a
+  commit on the base, or a rebase onto it, can leave it unchanged: every proof therefore records the
+  inputs it ran with (`local_proof.inputs`: base commit, merge base, a digest of the platform, Node
+  version and the whole inherited environment, and the command identities, as `gate prove` does), and
+  `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
+  fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
+  and runs the proof again. A proof recorded without inputs is never reused. A proof that moved any of
+  these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
+  so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
+  an unreadable file) does not stop a fresh proof from binding, it is only never reused. Git-ignored
+  inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof
   and leaves a durable `quiescence_unknown`. Overflow on either reviewer makes PASS
