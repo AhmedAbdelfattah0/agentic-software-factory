@@ -548,6 +548,7 @@ function batchRepo() { // one repository, one worktree per ticket (shared object
   const main = join(root, 'main');
   mkdirSync(main);
   git(main, 'init', '-q', '-b', 'main');
+  git(main, 'config', 'user.name', 't'); git(main, 'config', 'user.email', 't@t'); // shared by every worktree: merges/reverts need no ambient identity
   writeFileSync(join(main, 'base.txt'), 'base\n');
   git(main, 'add', '-A');
   git(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base');
