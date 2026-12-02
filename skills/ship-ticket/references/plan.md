@@ -105,8 +105,8 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    in an approved `ExitPlanMode`.
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
    and file or resource conflicts between them, the dependency order (waves are labels),
-   the merge strategy (`owner` or `automatic`; for `automatic`, its explicit
-   scope with a yes or no for each sensitive class), the cap, and the model
+   the delivery choice (`owner` for Manual or `automatic` for Automatic, asked
+   once, with no per-class scope), the cap, and the model
    routing for builders, primary reviewer,
    second opinion and orchestrator); a table of each ticket's narrative digest,
    attestation hash and DAG digest; each ticket's staged plan embedded verbatim,
