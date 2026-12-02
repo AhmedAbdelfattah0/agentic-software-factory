@@ -1039,6 +1039,19 @@ test('ASTF-154 review: a migration hold on an UNREADABLE earlier ticket is re-de
   assert.equal(runs, before + 1, 'the re-derived earlier-migration set changed the wait key: the park ends');
 });
 
+test('ASTF-154 review: an earlier ticket unreadable for the held children but readable by settle never parks the later migration', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T0', published: false }, { key: 'T1' }]);
+  let runs = 0;
+  const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
+  const base = deps(dir);
+  // T0 reads as unreadable ONLY while a child input is built, for the first two runs; settle and the park decision read it as
+  // no migration. The recorded keys must come from the inputs (T0 listed), so the fresh key (none) differs and T1 re-runs.
+  const over = { ...fakeDeps((input) => { if (input.ticket.key === 'T1') runs += 1; return MIG; }),
+    readState: (tk) => (tk.key === 'T0' && runs < 2 && /childInput/.test(new Error().stack) ? null : base.readState(tk)) };
+  for (let i = 0; i < 10; i++) await tick(opts(dir), deps(dir, over));
+  assert.ok(runs >= 3, `the third run happens: a park keyed on a settle-time read would hold T1 at 2 runs forever (${runs} runs)`);
+});
+
 test('supervisor: a mid-run change of the delivery choice is refused as a plan change', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1', published: false }]);
   await runWith(dir, 1);
