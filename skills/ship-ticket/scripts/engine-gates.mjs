@@ -24,7 +24,7 @@ import { runnerDeps, unverified, truncation } from './engine-units.mjs';
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { proveGate, proveRefusal, staleProofRefusal, proofInputs, sameInputs, proofExtras, entryTimeout } from './engine-prove.mjs'; // S5
+import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout } from './engine-prove.mjs'; // S5, B02
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 
@@ -379,7 +379,7 @@ export function citationRefusal(sec) {
  * evidence (invalidateRed, recorded) and the node owes RED again: `gate red` re-establishes it (a spec restored to failing
  * bytes is accepted again; one that passes is spec_not_failing). A node with a done dependent keeps the
  * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here), and a moved
- * config.base alone is not judged here (B02). -> null | red_missing refusal (every owed node, redOwed). Before the proof
+ * config.base alone is not judged here (B02 binds the proof to the base instead: unbindStaleProof). -> null | red_missing refusal (every owed node, redOwed). Before the proof
  * the caller only skips the S1 evidence runner on it (gateShipReady reports red_missing with every other reason); after
  * the proof it is the refusal.
  */
@@ -432,14 +432,16 @@ async function shipReadyGate(E, input, candidate) {
   // every other reason, and a verdict that carries it never reaches the proof (only a lone missing_local_proof does)
   const tk = owed ? null : await ensureEvidence(E, 'S1');
   if (tk && !tk.ok) return tk;
-  const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : null; // S5: passing early checks; a proof with changed inputs is unbound
+  // S5: passing early checks; a proof with changed inputs is unbound. B02 (ASTF-125): without config.earlyChecks the proof is
+  // bound to its base commit, environment and command identities too (the candidate id is a delta digest: a moved base keeps it)
+  const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate, sameBinding);
   if (early) return early;
   const current = { candidate_id: candidate, exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
     ...(sec ? { control_pairs: controlPairs(E, sec, candidate) } : {}) };
   let v = gateShipReady({ state: S, current });
   if (!v.ok && v.reasons.every(r => r === 'missing_local_proof') && !proven(S, candidate)) {
-    const inputsBefore = earlyChecksOn(S) ? proofInputs(E, candidate) : null; // S5
-    const { refusal, commands, spec_results } = await runProof(E, { resolved: inputsBefore?.resolved });
+    const inputsBefore = proofInputs(E, candidate); // S5; B02: every proof records the inputs it ran with
+    const { refusal, commands, spec_results } = await runProof(E, { resolved: earlyChecksOn(S) ? inputsBefore.resolved : undefined });
     if (refusal) return refusal;
     // The proof ran repository commands, which can move config.base (an empty commit): forget the base
     // redChanges cached for the pre-proof derivation, so the post-proof control_pairs re-resolve it.
@@ -466,7 +468,7 @@ async function shipReadyGate(E, input, candidate) {
       return gateNo('candidate_mismatch', [`local proof changed the work tree: ${candidate} -> ${after.candidate_id ?? after.reason}`]);
     }
     // S5: ...and the proof inputs (base, environment, command identities) must be the ones it ran with.
-    if (inputsBefore && !sameInputs(inputsBefore, proofInputs(E, candidate))) {
+    if (!(earlyChecksOn(S) ? sameInputs : sameBinding)(inputsBefore, proofInputs(E, candidate))) {
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
       return gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while the proof ran']);
     }
@@ -502,7 +504,7 @@ async function shipReadyGate(E, input, candidate) {
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: [tk2.code] };
       return tk2;
     }
-    S.local_proof = { candidate_id: candidate, commands, seq: S.seq, ...(spec_results ? { spec_results } : {}), ...(inputsBefore ? proofExtras(commands, inputsBefore) : {}),
+    S.local_proof = { candidate_id: candidate, commands, seq: S.seq, ...(spec_results ? { spec_results } : {}), ...(earlyChecksOn(S) ? proofExtras(commands, inputsBefore) : { inputs: inputsBefore }),
       ...(successionOn(S) ? { base_commit: S.base.merge_base, generation: S.succession.g } : {}) }; // PR-4b: the proof is bound to the base and generation
     recordRenewal(S, 'local_proof', null, S.seq);
     if (sec) current.control_pairs = controlPairs(E, sec, candidate);

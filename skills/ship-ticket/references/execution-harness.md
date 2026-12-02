@@ -1032,7 +1032,14 @@ provider facts, not token budgets.
   error. A proof command that changes the work tree is refused as
   `candidate_mismatch` and its proof is bound to no tree (`local_proof.candidate_id: null`,
   `dropped: ["candidate_mismatch"]`), so a RETRY review of the tree it left still needs a proof of
-  that tree; one that changes the approval binding (the excluded plan
+  that tree. The candidate id is a delta digest, so a commit on the base can leave it unchanged:
+  every proof therefore records the inputs it ran with (`local_proof.inputs`: base commit, environment
+  digest, command identities, as `gate prove` does), and `gate ship-ready` reuses a proof only while
+  they still hold; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
+  and runs the proof again on the moved base. A proof recorded without inputs is never reused; a proof
+  command that moves the base while it runs binds nothing (`proof_inputs_changed`). Outside
+  `config.earlyChecks` an executable that does not resolve (Windows) is compared by its declaration;
+  one that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof
   and leaves a durable `quiescence_unknown`. Overflow on either reviewer makes PASS

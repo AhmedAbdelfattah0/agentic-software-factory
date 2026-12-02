@@ -145,6 +145,25 @@ const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'st
 export const sameInputs = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}))
   && Array.isArray(a.unresolved) && Array.isArray(b.unresolved) && !a.unresolved.length && !b.unresolved.length; // unresolved identity: never equal
 
+/**
+ * B02 (ASTF-125): the binding of a proof outside config.earlyChecks: the run context (candidate, base commit, environment) and
+ * every command identity. Unlike sameInputs, an unresolved executable is compared by its declaration (its digest carries no
+ * fingerprint), so a run whose commands do not resolve (Windows) still reuses an unchanged proof; a null base never binds.
+ */
+export const sameBinding = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}));
+
+/**
+ * Unbind the candidate-bound proof whose recorded inputs no longer hold under `same` (or that recorded none: a proof from before
+ * the binding is never reused), so ship-ready runs it again. Recorded PROOF_INPUTS_CHANGED; the commands are kept.
+ */
+export function unbindStaleProof(E, candidate, same = sameInputs) {
+  const S = E.S, lp = S.local_proof;
+  if (lp?.candidate_id === candidate && !same(lp.inputs, proofInputs(E, candidate))) {
+    S.local_proof = { ...lp, candidate_id: null, dropped: ['proof_inputs_changed'] };
+    note(S, 'PROOF_INPUTS_CHANGED', { candidate_id: candidate });
+  }
+}
+
 /** The S5 fields of a proof record run with `inputs`: the inputs and one entry row per command. */
 export const proofExtras = (commands, inputs, reused = new Set()) => ({ inputs, entries: Object.fromEntries(commands.map(c => [c.name,
   { result: c.result, timed_out: c.timed_out === true, command_digest: inputs.commands[c.name], ...(c.attempt_id ? { attempt_id: c.attempt_id } : {}), ...(reused.has(c.name) ? { reused: true } : {}) }])) });
@@ -304,10 +323,6 @@ export function staleProofRefusal(E, candidate) {
   if (!(g?.state === 'completed' && g.candidate_id === candidate && ec?.generation === g.id && ec.candidate_id === candidate) || !EARLY_OK.includes(ec.result)) {
     return gateNo('prove_required', [`config.earlyChecks: ship-ready needs passing early checks of candidate ${candidate} from a completed prove generation (run gate prove)`]);
   }
-  const lp = S.local_proof;
-  if (lp?.candidate_id === candidate && !sameInputs(lp.inputs, proofInputs(E, candidate))) {
-    S.local_proof = { ...lp, candidate_id: null, dropped: ['proof_inputs_changed'] };
-    note(S, 'PROOF_INPUTS_CHANGED', { candidate_id: candidate });
-  }
+  unbindStaleProof(E, candidate);
   return null;
 }

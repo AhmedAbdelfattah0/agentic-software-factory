@@ -1,0 +1,157 @@
+/**
+ * ASTF-125 (B02, reconciliation C05 / Claude F-05, U-06a, probe P2): ship-ready's proof reuse is bound to the effective base.
+ *
+ * The candidate id is a DELTA digest (the work tree against config.base), so a commit on the base that leaves the delta alone
+ * keeps it. Outside config.earlyChecks the recorded proof named only that id, and `proven` reused it: a base that broke the
+ * proof still shipped. Every proof now records the inputs it ran with (proofInputs: base commit, environment, command
+ * identities) and ship-ready unbinds a proof whose inputs no longer hold (PROOF_INPUTS_CHANGED), so it runs again.
+ *
+ *   B1  probe P2 / C5, policy 1 and 2: SHIP_READY; an unchanged tuple reuses the proof (one run); a base commit that makes the
+ *       proof command exit 1 keeps the candidate id, and the next ship-ready re-runs the proof and refuses.
+ *   B2  a base move that keeps the proof green re-runs it once and binds the new base (the review of the delta still holds).
+ *   B3  stale and missing evidence: a proof recorded without inputs (before this binding) or bound to another base is never
+ *       reused; a proof bound to another candidate is not reused either.
+ *   B4  a proof command that moves the base while it runs binds nothing (proof_inputs_changed), and records no SHIP_READY.
+ *   B5  sameBinding (pure): base, environment and command identity each break it; a missing record or a null base never binds;
+ *       an unresolved executable (Windows) compares by its declaration.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
+import * as prove from './engine-prove.mjs';
+import * as SP from './security-plan.mjs';
+
+const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
+/** The proof command: fails once the base carries poison.txt (a base commit that breaks the build). */
+const PROOF = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').existsSync('poison.txt') ? 1 : 0)"] };
+
+function policy2() {
+  const cat = SP.loadCatalog();
+  assert.ok(cat.ok, 'catalog loads');
+  const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map(k => [k, false])),
+    evidence: Object.fromEntries(bools.map(k => [k, 'docs/in.txt:1'])) });
+  assert.ok(sel.ok, 'empty selection');
+  return { startAt: '2026-12-02T00:00:00Z', narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } };
+}
+
+const gitIn = (repo) => (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' });
+
+/** A driven, reviewed run whose base is the committed fixture (config.base HEAD) and whose delta is the node's write. */
+function reviewedRun(t, { policy = 1, command = PROOF } = {}) {
+  const p = policy === 2 ? policy2() : { config: {} };
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: command }, ...p.config } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
+  if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  return { fx, git };
+}
+const proofs = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+const head = (git) => git('rev-parse', 'HEAD').stdout.trim();
+/** Commit `file` on the base: the work tree's delta, and so the candidate id, is unchanged. */
+function baseCommit(fx, git, file) {
+  writeFileSync(join(fx.repo, file), 'base\n');
+  git('add', file); git('commit', '-qm', `base adds ${file}`);
+}
+const lastShipGate = (S) => S.events.filter(e => e.type === 'GATE' && e.gate === 'ship-ready').at(-1);
+
+for (const policy of [1, 2]) {
+  test(`B1 policy ${policy} (P2, C5): a base commit after SHIP_READY that breaks the proof re-runs it and refuses; an unchanged tuple reuses once`, { skip: WIN_SKIP }, (t) => {
+    const { fx, git } = reviewedRun(t, { policy });
+    const X = fx.candidate();
+    const first = fx.gate('ship-ready', {});
+    assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
+    assert.equal(proofs(fx), 1);
+    const firstBase = head(git);
+
+    const again = fx.gate('ship-ready', {});
+    assert.equal(again.out?.code, 'ship_ready', JSON.stringify(again.out));
+    assert.equal(proofs(fx), 1, 'an unchanged (candidate, base, environment, commands) tuple reuses the proof');
+
+    baseCommit(fx, git, 'poison.txt');
+    assert.equal(fx.candidate(), X, 'the base moved, the delta (candidate id) did not');
+    const r = fx.gate('ship-ready', {});
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.equal(r.out?.ok, false);
+    assert.ok(r.out?.reasons?.includes('missing_local_proof'), JSON.stringify(r.out));
+    assert.equal(proofs(fx), 2, 'the proof ran again on the moved base');
+    const S = fx.readState();
+    assert.equal(S.events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
+    assert.equal(S.local_proof.commands[0].result, 'fail', 'the re-run proof failed on the new base');
+    assert.equal(S.local_proof.inputs.base_commit, head(git), 'the proof records the base it ran on');
+    assert.notEqual(head(git), firstBase);
+    assert.equal(lastShipGate(S).ok, false, 'the latest ship-ready decision refused (publish/merge/accepted read it)');
+  });
+}
+
+test('B2 a base move that keeps the proof green re-runs it once and binds the new base; the review of the delta still holds', { skip: WIN_SKIP }, (t) => {
+  const { fx, git } = reviewedRun(t);
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  const before = head(git);
+  baseCommit(fx, git, 'harmless.txt');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2);
+  const S = fx.readState();
+  assert.notEqual(S.local_proof.inputs.base_commit, before);
+  assert.equal(S.local_proof.inputs.base_commit, head(git));
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 2, 'reused on the new tuple');
+});
+
+test('B3 stale, missing and wrong-candidate proof evidence is never reused', { skip: WIN_SKIP }, (t) => {
+  const { fx } = reviewedRun(t);
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  // missing: a proof recorded before the binding (no inputs)
+  fx.editState(s => { delete s.local_proof.inputs; });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 2, 'a proof without recorded inputs runs again');
+  // stale: bound to another base
+  fx.editState(s => { s.local_proof.inputs.base_commit = '0'.repeat(40); });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 3, 'a proof bound to another base runs again');
+  // stale: another environment, another command identity
+  fx.editState(s => { s.local_proof.inputs.environment_digest = 'x'; });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  fx.editState(s => { s.local_proof.inputs.commands.unit = 'x'; });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 5);
+  // wrong candidate: a proof naming another candidate (its inputs too) is not this candidate's
+  fx.editState(s => { s.local_proof.candidate_id = 'sha256:' + '1'.repeat(64); s.local_proof.inputs.candidate_id = s.local_proof.candidate_id; });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 6);
+  assert.equal(fx.readState().events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 4, 'every unbinding is recorded');
+});
+
+test('B4 a proof command that moves the base while it runs binds nothing and records no SHIP_READY', { skip: WIN_SKIP }, (t) => {
+  const mover = { cmd: 'git', args: ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'proof moves the base'] };
+  const { fx } = reviewedRun(t, { command: mover });
+  const X = fx.candidate();
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false, JSON.stringify(r.out));
+  assert.equal(r.out?.code, 'proof_inputs_changed');
+  assert.equal(fx.candidate(), X);
+  const S = fx.readState();
+  assert.equal(S.local_proof.candidate_id, null);
+  assert.deepEqual(S.local_proof.dropped, ['proof_inputs_changed']);
+  assert.equal(S.ship_ready ?? null, null);
+});
+
+test('B5 sameBinding: base, environment and command identity each break it; missing or null-base records never bind', () => {
+  const rec = { candidate_id: 'c', base_commit: 'b'.repeat(40), environment_digest: 'e', commands: { unit: 'u' }, resolved: {}, unresolved: ['unit'] };
+  assert.equal(prove.sameBinding(rec, { ...rec }), true, 'an unresolved executable compares by its declaration');
+  assert.equal(prove.sameInputs(rec, { ...rec }), false, 'S5 per-entry reuse keeps refusing an unresolved executable');
+  assert.equal(prove.sameBinding(rec, { ...rec, base_commit: 'a'.repeat(40) }), false);
+  assert.equal(prove.sameBinding(rec, { ...rec, environment_digest: 'f' }), false);
+  assert.equal(prove.sameBinding(rec, { ...rec, commands: { unit: 'v' } }), false);
+  assert.equal(prove.sameBinding(rec, { ...rec, commands: { unit: 'u', lint: 'l' } }), false);
+  assert.equal(prove.sameBinding(rec, { ...rec, candidate_id: 'd' }), false);
+  assert.equal(prove.sameBinding(undefined, rec), false);
+  assert.equal(prove.sameBinding({ ...rec, base_commit: null }, { ...rec, base_commit: null }), false);
+});
