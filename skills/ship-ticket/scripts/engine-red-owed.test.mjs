@@ -1,0 +1,139 @@
+/**
+ * ASTF-124 (B01, reconciliation C04 / Claude F-04, probe P1): SHIP_READY refuses while any RED is owed.
+ *
+ * The RED dispatch barrier lives on a node's DEPENDENTS (engine-attempts.mjs redReady), so a LEAF node that
+ * declares redSpecs had no barrier at all: `gate red` could refuse it (spec_not_failing), `status` kept listing
+ * it in red_pending, and ship-ready still returned ship_ready. Ship-ready now applies the one RED-eligibility
+ * definition (gate.mjs redOwed, which status's redPending also reads) and refuses `red_missing` before the proof.
+ *
+ *   R1  P1 / lifecycle C4: a leaf whose spec already passes at RED (refused spec_not_failing) is refused red_missing,
+ *       policy 1 and policy 2; no proof runs and no SHIP_READY is recorded.
+ *   R2  a leaf whose RED was never run at all (missing evidence) is refused red_missing.
+ *   R3  the P1 control: failing-first spec, RED accepted, then the implementation node -> ship_ready (policy 1 and 2).
+ *   R4  stale evidence on a leaf: a spec rewritten after its RED was accepted is still refused (post_freeze_drift).
+ *   R5  gateShipReady (pure): red_missing reads state.gates.red, counts done nodes only, comes before
+ *       missing_local_proof, and fails closed on a missing gates map.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
+import { gateShipReady, redOwed } from './gate.mjs';
+import { redPending } from './engine-attempts.mjs';
+import * as SP from './security-plan.mjs';
+
+const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
+const SPEC = 'src/leaf.test.mjs';
+const TAP = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' };
+const PASSING = `import test from 'node:test';\ntest('leaf', () => {});\n`;
+const FAILING_UNTIL_IMPL = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\n`
+  + `test('leaf', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
+const FAILING = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('leaf', () => { assert.ok(false); });\n`;
+
+/** Policy 2 as lifecycle C4 runs it (post-cutoff START, empty §3a assessment); policy 1 is the fixture default. */
+function policy2() {
+  const cat = SP.loadCatalog();
+  assert.ok(cat.ok, 'catalog loads');
+  const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map(k => [k, false])),
+    evidence: Object.fromEntries(bools.map(k => [k, 'docs/in.txt:1'])) });
+  assert.ok(sel.ok, 'empty selection');
+  return { startAt: '2026-12-02T00:00:00Z', narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } };
+}
+
+function run(t, { policy, nodes, behaviour }) {
+  const p = policy === 2 ? policy2() : { config: {} };
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: TAP }, ...p.config }, nodes, behaviour });
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
+  return fx;
+}
+const proofs = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+/** reassess (policy 2 only), then an accepted original review of the current candidate. */
+function reviewed(fx, policy) {
+  if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+}
+const leaf = (spec) => ({ nodes: [{ id: 'r', writes: [SPEC], redSpecs: [{ file: SPEC, name: 'leaf' }] }], behaviour: { r: { write: { [SPEC]: spec } } } });
+
+for (const policy of [1, 2]) {
+  test(`R1 policy ${policy}: a leaf whose RED was refused (spec_not_failing) is refused red_missing; no proof, no SHIP_READY`, { skip: WIN_SKIP }, (t) => {
+    const fx = run(t, { policy, ...leaf(PASSING) });
+    assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'spec_not_failing');
+    assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
+    reviewed(fx, policy);
+    const r = fx.gate('ship-ready', {});
+    assert.equal(r.status, 2);
+    assert.equal(r.out?.code, 'red_missing');
+    assert.equal(r.out?.ok, false);
+    const S = fx.readState();
+    assert.equal(proofs(fx), 0, 'refused before the proof runs repository commands');
+    assert.equal(S.ship_ready ?? null, null, 'no SHIP_READY bound');
+    assert.equal(S.events.filter(e => e.type === 'SHIP_READY').length, 0);
+    assert.deepEqual(fx.cli('status').out.red_pending, ['r'], 'still owed');
+  });
+
+  test(`R3 policy ${policy}: the P1 control (failing-first spec, RED accepted, implementation after it) still ships`, { skip: WIN_SKIP }, (t) => {
+    const fx = run(t, { policy, nodes: [{ id: 'api', writes: [SPEC], redSpecs: [{ file: SPEC, name: 'leaf' }] }, { id: 'impl', deps: ['api'], writes: ['src/impl.txt'] }],
+      behaviour: { api: { write: { [SPEC]: FAILING_UNTIL_IMPL } }, impl: { write: { 'src/impl.txt': 'done' } } } });
+    assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+    assert.equal(fx.cli('drive').status, 0);
+    assert.deepEqual(fx.cli('status').out.red_pending, []);
+    reviewed(fx, policy);
+    const r = fx.gate('ship-ready', {});
+    assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+    assert.equal(proofs(fx), 1);
+    assert.equal(fx.readState().ship_ready?.candidate_id, fx.candidate());
+  });
+}
+
+test('R2 a leaf whose RED never ran (missing evidence) is refused red_missing', { skip: WIN_SKIP }, (t) => {
+  const fx = run(t, { policy: 1, ...leaf(PASSING) });
+  assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
+  reviewed(fx, 1);
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'red_missing');
+  assert.equal(proofs(fx), 0);
+});
+
+test('R4 stale evidence on a leaf: the spec rewritten to pass after its RED was accepted is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = run(t, { policy: 1, ...leaf(FAILING) });
+  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted');
+  assert.deepEqual(fx.cli('status').out.red_pending, []);
+  reviewed(fx, 1);
+  writeFileSync(join(fx.repo, SPEC), PASSING);
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false);
+  assert.equal(r.out?.code, 'post_freeze_drift');
+  assert.equal(proofs(fx), 0);
+});
+
+test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, before missing_local_proof, fail closed', () => {
+  const PINNED = ['.specs/plans/AIS-1.md', 'session-log.md'];
+  const node = (state, redSpecs = [{ file: 's', name: 'n' }]) => ({ state, redSpecs });
+  const ship = (over = {}) => ({ ticket: 'AIS-1', pinned_exclusions: [...PINNED],
+    review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c1' }],
+    local_proof: { candidate_id: 'c1', commands: [{ cmd: 'node', result: 'pass' }] },
+    nodes: { r: node('done'), plain: node('done', []) }, gates: { red: {} }, ...over });
+  const cur = { candidate_id: 'c1', exclusions: [...PINNED], artifact_digests: {} };
+  const v = (over) => gateShipReady({ state: ship(over), current: cur });
+
+  assert.deepEqual([v().ok, v().code, v().reasons], [false, 'red_missing', ['red_missing']]);
+  assert.equal(v({ gates: { red: { r: { command: 'unit' } } } }).code, 'ship_ready', 'accepted RED discharges it');
+  assert.equal(v({ gates: undefined }).code, 'red_missing', 'no gates map: fail closed');
+  assert.equal(v({ gates: { red: null } }).code, 'red_missing', 'a malformed gates.red: fail closed');
+  assert.equal(v({ nodes: { r: node('cancelled') } }).code, 'ship_ready', 'a cancelled node owes no RED');
+  assert.deepEqual(v({ nodes: { r: node('pending') } }).reasons, ['nodes_unfinished'], 'an unfinished node is not yet due');
+  assert.deepEqual(v({ local_proof: undefined }).reasons, ['red_missing', 'missing_local_proof'],
+    'red_missing precedes missing_local_proof, so ship-ready never runs the proof for a run that owes RED');
+  assert.equal(gateShipReady({ state: { ...ship(), nodes: undefined }, current: cur }).code, 'ship_ready', 'no nodes: nothing owed');
+
+  // one definition: status's red_pending and ship-ready's red_missing read the same set
+  const S = ship({ nodes: { a: node('done'), b: node('done'), c: node('cancelled'), d: node('done', []) }, gates: { red: { b: {} } } });
+  assert.deepEqual(redOwed(S), ['a']);
+  assert.deepEqual(redPending(S), redOwed(S));
+});
