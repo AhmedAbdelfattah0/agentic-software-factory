@@ -1038,8 +1038,10 @@ provider facts, not token budgets.
   they still hold; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
   and runs the proof again on the moved base. A proof recorded without inputs is never reused; a proof
   command that moves the base while it runs binds nothing (`proof_inputs_changed`). Outside
-  `config.earlyChecks` an executable that does not resolve (Windows) is compared by its declaration;
-  one that changes the approval binding (the excluded plan
+  `config.earlyChecks` an executable that does not resolve (Windows) is compared by its declaration.
+  The environment digest covers platform, architecture, Node version and PATH only (a different PATH
+  re-runs the proof); git-ignored inputs such as `node_modules` or other environment variables are not
+  bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof
   and leaves a durable `quiescence_unknown`. Overflow on either reviewer makes PASS

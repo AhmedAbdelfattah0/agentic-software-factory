@@ -122,7 +122,7 @@ test('B3 stale, missing and wrong-candidate proof evidence is never reused', { s
   fx.editState(s => { s.local_proof.inputs.commands.unit = 'x'; });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
   assert.equal(proofs(fx), 5);
-  // wrong candidate: a proof naming another candidate (its inputs too) is not this candidate's
+  // wrong candidate (regression guard, already refused before B02): a proof naming another candidate is not this candidate's
   fx.editState(s => { s.local_proof.candidate_id = 'sha256:' + '1'.repeat(64); s.local_proof.inputs.candidate_id = s.local_proof.candidate_id; });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
   assert.equal(proofs(fx), 6);
