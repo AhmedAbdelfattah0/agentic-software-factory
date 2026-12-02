@@ -93,8 +93,11 @@ prints one line when the branch your clone tracks has new commits, and logs to i
 pulls, never copies or removes a skill and never writes the manifest, so the installed bytes do not
 change. A check that cannot run (offline, no upstream, a tag install, an unwritable state directory) is
 logged and never blocks a session. Installing the new version is your explicit `update`. Hooks and
-jobs installed by older versions run the same command, so they notify only too; a very old
-shell-string hook writes the notice to its log, so re-run `autoupdate --install` to see it in sessions. `autoupdate --remove` takes both back out.
+jobs installed by older versions run the same command, so once your clone holds this version they
+notify only too. Where to read the notice: a terminal or scheduled run prints it, and every check
+appends it to the log that `autoupdate` names. The Claude Code hook runs in the background, and
+Claude Code does not promise to show a background hook's plain output in the session, so read it in
+that log. `autoupdate --remove` takes both back out.
 
 ## Verify
 

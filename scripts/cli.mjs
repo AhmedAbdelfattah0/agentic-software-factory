@@ -358,9 +358,9 @@ function stampRun() {
 
 // Never throws and never inherits stdio — a missing git, or a repo-less source
 // (an npx cache is a plain folder), returns null instead of killing the run.
-function git(args, cwd = REPO_ROOT, { timeout, env } = {}) {
+function git(args, cwd = REPO_ROOT, { timeout, killSignal, env } = {}) {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout, env }).trim();
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout, killSignal, env }).trim();
   } catch { return null; }
 }
 
@@ -735,6 +735,9 @@ function autoCheckInto(log) {
     let release = null;
     try { release = acquireLock(); }
     catch (err) { log.push(`📦 update check: no state dir (${err.message}) — fetching unlocked.`); release = () => {}; }
+    // null with no lock file is not contention: the state dir is there but not
+    // writable. Fetch unlocked rather than skip every check from now on.
+    if (!release && !existsSync(lockPath())) { log.push('📦 update check: state dir not writable — fetching unlocked.'); release = () => {}; }
     // Recheck under the lock: two checks can both read an expired stamp, and the
     // second to get the lock would otherwise fetch again right after the first.
     if (release && throttled()) { release(); release = null; }
@@ -742,9 +745,11 @@ function autoCheckInto(log) {
       try {
         // A deadline and no interactive auth: a stalled transport or a credential
         // prompt must not leave a background check running with the lock held.
+        // Empty askpass variables stop git falling back to a GUI prompt program.
         const fetched = git(['fetch', '--quiet'], REPO_ROOT, {
           timeout: Number(process.env.AI_SKILLS_CHECK_TIMEOUT_MS) || FETCH_DEADLINE_MS,
-          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+          killSignal: 'SIGKILL',
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' },
         });
         if (fetched === null) log.push(`📦 update check: git fetch (${branch}) failed or timed out — nothing changed; will try again later.`);
       } finally { stampRun(); release(); }
@@ -752,13 +757,10 @@ function autoCheckInto(log) {
   }
   const behind = Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0);
   if (behind > 0) {
-    // One line, and nothing that could change meaning when pasted into a shell:
-    // the path is shown only when it is plain (no quote, $, backtick, backslash or
-    // control character); git already forbids those in a ref name.
-    const cli = fileURLToPath(import.meta.url);
-    const plain = process.platform === 'win32' ? /^[^"'$`\x00-\x1f\x7f]+$/ : /^[^"'$`\\\x00-\x1f\x7f]+$/;
-    const how = plain.test(cli) ? `node "${cli}" update` : 'the CLI\'s `update` command';
-    const notice = `🔔 AI-Skills: ${behind} new commit(s) on ${upstream} — not installed. To install: ${how}`;
+    // Fixed text and a number only: no path or ref name, so nothing in the line can
+    // carry control characters or change meaning when pasted into a shell.
+    const notice = `🔔 AI-Skills: ${behind} new commit(s) available — not installed. `
+      + 'To install, run this library\'s `update` command (`autoupdate` shows where it lives).';
     // stdout on purpose: this one line is the notification. Nothing else is printed.
     console.log(notice);
     log.push(notice);

@@ -1472,7 +1472,7 @@ for (const mode of ['copy', 'link']) {
     const before = installedState(w);
     const r = w.run(['update', '--auto']);
     assert.equal(r.status, 0, r.out);
-    assert.match(r.stdout, /1 new commit\(s\) on origin\/main — not installed/, r.out);
+    assert.match(r.stdout, /^🔔 AI-Skills: 1 new commit\(s\) available — not installed\. .*`update`.*\n$/, r.out);
     assert.match(r.stdout, /update/);
     assert.deepEqual(installedState(w), before, 'no installed byte, commit or manifest changed');
     // The explicit update is what installs it, which also proves the remote really was ahead.
@@ -1652,15 +1652,45 @@ test('a stalled fetch is abandoned at its deadline: exit 0, lock released, nothi
   const w = cloneBehind(t, 'copy');
   const shim = gitShim(w);
   const before = installedState(w);
+  // An independent outer deadline: if the CLI's own deadline failed, spawnSync is killed and the
+  // status is null rather than the test hanging.
+  const env = childEnv({
+    PATH: shim.PATH, STALL: '1', AI_SKILLS_CHECK_TIMEOUT_MS: '1500',
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
   const started = Date.now();
-  const r = w.run(['update', '--auto'], { PATH: shim.PATH, STALL: '1', AI_SKILLS_CHECK_TIMEOUT_MS: '1500' });
-  assert.equal(r.status, 0, r.out);
+  const r = spawnSync(process.execPath, [w.cli, 'update', '--auto'], { cwd: w.root, env, encoding: 'utf8', timeout: 15000 });
+  assert.equal(r.status, 0, `status ${r.status} signal ${r.signal}: ${r.stderr}`);
   assert.equal(shim.fetches(), 1, 'the fetch really started');
-  assert.ok(Date.now() - started < 20000, `returned after ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < 10000, `returned after ${Date.now() - started} ms`);
   const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
   assert.ok(!existsSync(join(state, 'update.lock')), 'the lock was released');
   assert.match(read(join(state, 'update.log')), /failed or timed out/);
   assert.deepEqual(installedState(w), before);
+});
+
+test('a read-only state dir still fetches and notifies, and changes nothing', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs POSIX permissions as a non-root user' }, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const shim = gitShim(w);
+  assert.equal(w.run(['update', '--auto'], { PATH: shim.PATH }).status, 0);   // creates the state dir
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  rmSync(join(state, 'last-run'), { force: true });
+  chmodSync(state, 0o555);
+  const before = installedState(w);
+  let r;
+  try { r = w.run(['update', '--auto'], { PATH: shim.PATH }); }
+  finally { chmodSync(state, 0o755); }   // before the world's own cleanup, which runs first
+  assert.equal(r.status, 0, r.out);
+  assert.equal(shim.fetches(), 2, 'the second check fetched too');
+  assert.match(r.stdout, /1 new commit\(s\)/, r.out);
+  assert.deepEqual(installedState(w), before);
+});
+
+// No Windows task is registered in a test, so this one stays a source guard: the schtasks command
+// must keep calling the notify-only `update --auto`.
+test('guard: the Windows scheduled task runs `update --auto`', () => {
+  assert.match(read(join(SCRIPTS, 'autoupdate.mjs')), /const tr = `"\$\{nodeBin\}" "\$\{cliPath\}" update --auto`;/);
 });
 
 test('the throttle allows one fetch an hour and ignores a stamp in the future', unixOnly, (t) => {
