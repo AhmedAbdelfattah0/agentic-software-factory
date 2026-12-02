@@ -15,7 +15,7 @@
  *       revalidates a leaf) is invalidated at ship-ready (RED_INVALIDATED, evidence kept) and refused red_missing.
  *   R7  a non-leaf (its RED checked when its dependent dispatched): a review repair strengthening the spec after the
  *       implementation still ships; ship-ready re-judges only nodes the drive never revalidates.
- *   R8  an invalidated leaf whose spec is restored to the evidence bytes gets its RED back (RED_RESTORED).
+ *   R8  an invalidated leaf recovers through gate red once its spec fails again; restored bytes alone restore nothing.
  *   R9  a proof command rewriting a git-ignored leaf spec (candidate unchanged) is refused after the proof; no proof binds.
  *   R5  gateShipReady (pure): red_missing reads OWN object records of state.gates.red, counts done nodes only, comes
  *       before missing_local_proof, and fails closed on a missing or malformed gates map.
@@ -159,25 +159,23 @@ test('R7 a non-leaf: a review repair that strengthens the spec after the impleme
   assert.equal(fx.readState().gates.red_invalid?.api, undefined, 'no invalidation');
 });
 
-test('R8 an invalidated leaf whose spec is restored to the evidence bytes gets its RED back (RED_RESTORED)', { skip: WIN_SKIP }, (t) => {
+test('R8 an invalidated leaf recovers through gate red once its spec fails again (no silent restore)', { skip: WIN_SKIP }, (t) => {
   const fx = run(t, { policy: 1, ...leaf(FAILING) });
   assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted');
-  const evidence = fx.readState().gates.red.r;
   fx.behave({ r: { write: { [SPEC]: PASSING } } });
   writeFileSync(join(fx.repo, SPEC), PASSING);
   assert.equal(fx.cli('drive').status, 0);
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing');
-  assert.equal(fx.readState().gates.red.r, undefined);
   fx.behave({ r: { write: { [SPEC]: FAILING } } });
   writeFileSync(join(fx.repo, SPEC), FAILING);
   assert.equal(fx.cli('drive').status, 0);
-  const r = fx.gate('ship-ready', {});
-  assert.notEqual(r.out?.code, 'red_missing', JSON.stringify(r.out));
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing', 'restored bytes alone restore nothing');
+  assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
+  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted', 'the failing spec re-establishes RED');
   const S = fx.readState();
-  assert.deepEqual(S.gates.red.r, evidence, 'the archived evidence is back');
   assert.equal(S.gates.red_invalid?.r, undefined);
-  assert.ok(S.events.some(e => e.type === 'RED_RESTORED' && e.node === 'r'));
   assert.deepEqual(fx.cli('status').out.red_pending, []);
+  assert.notEqual(fx.gate('ship-ready', {}).out?.code, 'red_missing');
 });
 
 test('R9 a proof command that rewrites a git-ignored leaf spec (candidate unchanged) is refused red_missing; the proof binds nothing', { skip: WIN_SKIP }, (t) => {

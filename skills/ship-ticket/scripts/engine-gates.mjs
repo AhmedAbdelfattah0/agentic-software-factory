@@ -376,8 +376,8 @@ export function citationRefusal(sec) {
  * ASTF-124: ship-ready's RED admission, before anything runs repository code and again after the proof. A LEAF's accepted
  * RED must still bind its spec bytes: the drive revalidates RED only when a dependent dispatches (barrierNeeded, redReady),
  * so a done RED-bearing node with no done dependent had a spec rewritten after RED unchecked. A changed spec drops the
- * evidence (invalidateRed, recorded) and the node owes RED again; its spec restored to the evidence bytes (and the same
- * base) restores it (RED_RESTORED), as refreshRed does for a dependent's RED. A node with a done dependent keeps the
+ * evidence (invalidateRed, recorded) and the node owes RED again: `gate red` re-establishes it (a spec restored to failing
+ * bytes is accepted again; one that passes is spec_not_failing). A node with a done dependent keeps the
  * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here), and a moved
  * config.base alone is not judged here (B02). -> null | red_missing refusal (every owed node, redOwed).
  */
@@ -386,13 +386,10 @@ function leafRedRefusal(E) {
   const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
   for (const [d, n] of Object.entries(S.nodes)) {
     if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length) continue;
-    const ev = S.gates?.red?.[d], inv = S.gates?.red_invalid?.[d];
-    if (ev && typeof ev === 'object' && Object.hasOwn(S.gates.red, d)) {
-      const what = redChanges(E, ev, readers);
-      if (what?.changed.length) invalidateRed(E, d, what);
-    } else if (inv?.evidence && !inv.rerun?.ok && !redChanges(E, inv.evidence, readers)) {
-      S.gates.red[d] = inv.evidence; delete S.gates.red_invalid[d]; note(S, 'RED_RESTORED', { node: d });
-    }
+    const ev = S.gates?.red?.[d];
+    if (!ev || typeof ev !== 'object' || !Object.hasOwn(S.gates.red, d)) continue;
+    const what = redChanges(E, ev, readers);
+    if (what?.changed.length) invalidateRed(E, d, what);
   }
   const owed = redOwed(S);
   return owed.length ? gateNo('red_missing', [`done RED-bearing node(s) without accepted RED: ${owed.join(', ')} (run gate red)`]) : null;
