@@ -11,6 +11,8 @@
  *   R2  a leaf whose RED was never run at all (missing evidence) is refused red_missing.
  *   R3  the P1 control: failing-first spec, RED accepted, then the implementation node -> ship_ready (policy 1 and 2).
  *   R4  stale evidence on a leaf: a spec rewritten after its RED was accepted is still refused (post_freeze_drift).
+ *   R6  stale evidence before the freeze: a leaf's spec rewritten to pass after RED was accepted (the drive never
+ *       revalidates a leaf) is invalidated at ship-ready (RED_INVALIDATED, evidence kept) and refused red_missing.
  *   R5  gateShipReady (pure): red_missing reads OWN object records of state.gates.red, counts done nodes only, comes
  *       before missing_local_proof, and fails closed on a missing or malformed gates map.
  * R1/R2 also prove nothing ran repository code (no proof and no S1 evidence attempt).
@@ -114,6 +116,29 @@ test('R4 stale evidence on a leaf: the spec rewritten to pass after its RED was 
   assert.equal(r.out?.ok, false);
   assert.equal(r.out?.code, 'post_freeze_drift');
   assert.equal(proofs(fx), 0);
+});
+
+test('R6 stale evidence on a leaf BEFORE the freeze: a spec rewritten to pass after RED was accepted is invalidated and refused red_missing', { skip: WIN_SKIP }, (t) => {
+  const fx = run(t, { policy: 1, ...leaf(FAILING) });
+  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted');
+  const failingDigests = fx.readState().gates.red.r.spec_digests;
+  fx.behave({ r: { write: { [SPEC]: PASSING } } });
+  writeFileSync(join(fx.repo, SPEC), PASSING);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.deepEqual(fx.cli('status').out.red_pending, [], 'the drive never revalidates a leaf: the stale record still reads as accepted');
+  reviewed(fx, 1);
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'red_missing', JSON.stringify(r.out));
+  assert.equal(repoRuns(fx), 0);
+  const S = fx.readState();
+  assert.equal(S.gates.red.r, undefined, 'the stale evidence no longer counts');
+  assert.deepEqual(S.gates.red_invalid.r.evidence.spec_digests, failingDigests, 'kept, never silent');
+  assert.deepEqual(S.gates.red_invalid.r.changed, [SPEC]);
+  assert.ok(S.events.some(e => e.type === 'RED_INVALIDATED' && e.node === 'r'));
+  assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
+  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'spec_not_failing', 'a passing spec cannot re-establish RED');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing');
 });
 
 test('R5 gateShipReady: red_missing from state.gates.red, done nodes only, before missing_local_proof, fail closed', () => {
