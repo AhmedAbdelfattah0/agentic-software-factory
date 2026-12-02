@@ -21,9 +21,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -56,7 +56,9 @@ function lineOf(text, needle) {
 
 // A throwaway world. `skills` maps a skill name to its SKILL.md body lines.
 function world(t, skills = { alpha: ['Alpha body.'] }) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ais-cli-')));
+  // .native expands Windows 8.3 short names (RUNNER~1): git reports a clone's top level by its long
+  // path, so a short-name root would make the CLI decide its own clone is not one.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ais-cli-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   // The CLI copies ephemeral sources by default and treats them differently; a
   // temp path must not look like an npm cache or the tests would test another mode.
@@ -77,7 +79,9 @@ function world(t, skills = { alpha: ['Alpha body.'] }) {
 function childEnv(overrides) {
   const drop = new Set(['node_test_context', ...Object.keys(overrides).map((k) => k.toLowerCase())]);
   const env = {};
-  for (const [k, v] of Object.entries(process.env)) if (!drop.has(k.toLowerCase())) env[k] = v;
+  // Inherited GIT_* (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_*) would point a fixture's git
+  // at the caller's repository or configuration, so none of them crosses into a child.
+  for (const [k, v] of Object.entries(process.env)) if (!drop.has(k.toLowerCase()) && !/^git_/i.test(k)) env[k] = v;
   return Object.assign(env, overrides);
 }
 
@@ -1283,7 +1287,7 @@ for (const [value, expected] of [['1', true], [undefined, false], ['yes', false]
   });
 }
 
-test('install.sh says automatic updates were not scheduled when the install stops, and names the env var', unixOnly, (t) => {
+test('install.sh says update notifications were not scheduled when the install stops, and names the env var', unixOnly, (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ais-stop-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin');
@@ -1299,7 +1303,7 @@ test('install.sh says automatic updates were not scheduled when the install stop
   })).filter(([, v]) => v !== undefined));
   const r = spawnSync('bash', [join(REPO, 'install.sh')], { encoding: 'utf8', timeout: 20000, env });
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, /automatic updates were NOT scheduled/);
+  assert.match(r.stderr, /update notifications were NOT scheduled/);
   assert.match(r.stderr, /AI_SKILLS_REPLACE_FOREIGN=1/);
   assert.ok(read(argLog).includes(' install --link'), 'the install ran');
   assert.ok(!read(argLog).includes('autoupdate'), 'nothing was scheduled');
@@ -1314,8 +1318,10 @@ const OLD_SCP = 'git@github.com:AhmedAbdelfattah0/AI-Skills.git';
 const NEW_HTTPS = 'https://github.com/AhmedAbdelfattah0/agentic-software-factory.git';
 const NEW_SCP = 'git@github.com:AhmedAbdelfattah0/agentic-software-factory';
 
+// Fixture git sees no global or system config, so a developer's hooksPath, signing or templates never run.
+const fixtureGitEnv = (dir) => childEnv({ GIT_CEILING_DIRECTORIES: dirname(dir), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull });
 function gitIn(dir, args) {
-  const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: childEnv({ GIT_CEILING_DIRECTORIES: dirname(dir) }) });
+  const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: fixtureGitEnv(dir) });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
 }
 
@@ -1414,3 +1420,308 @@ for (const origin of ['https://github.com/someone-else/AI-Skills.git', 'https://
     assert.doesNotMatch(out, /FETCH-REACHED/);
   });
 }
+
+// ---- ASTF-130: unattended checks only notify (BRD 23.2, 23.3, 23.7, INV-24) ------------------------
+// The daily job and the SessionStart hook run `update --auto`. It may look for a newer version and
+// say so; it must never change the installed bytes. Only an explicit `update` installs. Each world
+// here is a real clone with an upstream in a local bare remote, so the baseline (which pulled and
+// re-synced) would really have changed something.
+
+const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false'];
+const gitOut = (dir, args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: fixtureGitEnv(dir) }).stdout.trim();
+
+// A clone of a bare remote, installed in `mode`, with the remote then moved one commit ahead.
+function cloneBehind(t, mode) {
+  const w = world(t);
+  const remote = join(w.root, 'remote.git');
+  gitIn(w.root, ['init', '-q', '--bare', '-b', 'main', remote]);
+  gitIn(w.lib, ['init', '-q', '-b', 'main']);
+  gitIn(w.lib, ['add', '-A']);
+  gitIn(w.lib, [...GIT_ID, 'commit', '-q', '-m', 'v1']);
+  gitIn(w.lib, ['remote', 'add', 'origin', remote]);
+  gitIn(w.lib, ['push', '-q', '-u', 'origin', 'main']);
+  const i = w.run(['install', `--${mode}`, 'alpha']);
+  assert.equal(i.status, 0, i.out);
+  // Somebody else publishes v2 of alpha.
+  const other = join(w.root, 'other');
+  gitIn(w.root, ['clone', '-q', remote, other]);
+  put(join(other, 'skills', 'alpha', 'SKILL.md'), skillMd('alpha', ['Alpha body, v2.']));
+  gitIn(other, ['add', '-A']);
+  gitIn(other, [...GIT_ID, 'commit', '-q', '-m', 'v2']);
+  gitIn(other, ['push', '-q', 'origin', 'main']);
+  const v2 = gitOut(other, ['rev-parse', 'HEAD']);
+  return Object.assign(w, { remote, v2 });
+}
+
+// Everything an unattended run must leave alone: the checkout's commit and tree, and what is installed.
+function installedState(w) {
+  const dest = w.claudeDir('alpha');
+  return {
+    head: gitOut(w.lib, ['rev-parse', 'HEAD']),
+    status: gitOut(w.lib, ['status', '--porcelain']),
+    source: read(w.file('alpha', 'SKILL.md')),
+    installed: read(join(dest, 'SKILL.md')),
+    link: lstatSync(dest).isSymbolicLink() ? readlinkSync(dest) : null,
+    manifest: existsSync(join(w.claudeDir(), MANIFEST)) ? read(join(w.claudeDir(), MANIFEST)) : null,
+  };
+}
+
+for (const mode of ['copy', 'link']) {
+  test(`update --auto prints a notice and changes nothing; an explicit update installs (${mode})`, (t) => {
+    const w = cloneBehind(t, mode);
+    const before = installedState(w);
+    const r = w.run(['update', '--auto']);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.stdout, /^🔔 AI-Skills: 1 new commit\(s\) available — not installed\. .*`update`.*\n$/, r.out);
+    assert.match(r.stdout, /update/);
+    assert.deepEqual(installedState(w), before, 'no installed byte, commit or manifest changed');
+    // The explicit update is what installs it, which also proves the remote really was ahead.
+    const u = w.run(['update']);
+    assert.equal(u.status, 0, u.out);
+    assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), w.v2);
+    assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v2\./);
+  });
+}
+
+test('update --auto stays silent and changes nothing when the checkout is current', (t) => {
+  const w = cloneBehind(t, 'copy');
+  assert.equal(w.run(['update']).status, 0);
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.stdout, '', 'nothing to say');
+  assert.deepEqual(installedState(w), before);
+});
+
+test('update --auto with the remote unreachable exits 0 at once, prints nothing and changes nothing', (t) => {
+  const w = cloneBehind(t, 'copy');
+  gitIn(w.lib, ['remote', 'set-url', 'origin', join(w.root, 'gone.git')]);
+  const before = installedState(w);
+  const started = Date.now();
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.ok(Date.now() - started < 30000, 'a failed check does not hold the session');
+  assert.equal(r.stdout, '', r.out);
+  assert.deepEqual(installedState(w), before);
+  const log = read(join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0], 'update.log'));
+  assert.match(log, /fetch.*failed/, log);
+});
+
+test('update --auto with a corrupt stamp, a dead lock holder and a dirty tree still only notifies', (t) => {
+  const w = cloneBehind(t, 'copy');
+  const first = w.run(['update', '--auto']);         // creates the state dir
+  assert.equal(first.status, 0, first.out);
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  writeFileSync(join(state, 'last-run'), 'not a number\n');
+  writeFileSync(join(state, 'update.lock'), JSON.stringify({ pid: 2147483646, token: 'dead', at: Date.now() }) + '\n');
+  put(join(w.lib, 'local-note.txt'), 'mine\n');
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /1 new commit\(s\)/, r.out);
+  assert.deepEqual(installedState(w), before);
+  assert.equal(read(join(w.lib, 'local-note.txt')), 'mine\n', 'the uncommitted file is kept');
+});
+
+test('a throttled update --auto still notifies from what was fetched, and changes nothing', (t) => {
+  const w = cloneBehind(t, 'copy');
+  assert.match(w.run(['update', '--auto']).stdout, /1 new commit/);
+  const before = installedState(w);
+  const r = w.run(['update', '--auto']);              // within the hour: no fetch
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /1 new commit/, 'the session after the daily tick still hears about it');
+  assert.deepEqual(installedState(w), before);
+});
+
+test('update --auto with an uncreatable state dir still notifies, exits 0 and changes nothing', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  put(join(w.root, 'state-is-a-file'), 'x\n');
+  const before = installedState(w);
+  const env = childEnv({
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state-is-a-file', 'x'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
+  const r = spawnSync(process.execPath, [w.cli, 'update', '--auto'], { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '', 'no stack trace');
+  assert.match(r.stdout, /1 new commit\(s\)/, r.stdout);
+  assert.deepEqual(installedState(w), before);
+});
+
+test('update --auto leaves a stale copy and an interrupted swap alone; an explicit update acts on both', (t) => {
+  const w = world(t);
+  assert.equal(w.run(['install', '--copy', 'alpha']).status, 0);
+  w.writeSkill('alpha', ['Alpha body, revised.']);
+  const left = join(w.claudeDir(), '.ai-skills-tmp', 'gamma.old.1');
+  put(join(left, 'SKILL.md'), skillMd('gamma', ['Gamma, mid-swap.']));
+  const r = w.run(['update', '--auto']);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.stdout, '');
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body\./, 'the stale copy is not refreshed');
+  assert.ok(existsSync(left), 'the interrupted swap is not touched');
+  assert.ok(!existsSync(w.claudeDir('gamma')));
+  const u = w.update();
+  assert.equal(u.status, 0, u.out);
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, revised\./);
+  assert.ok(existsSync(w.claudeDir('gamma', 'SKILL.md')), 'explicit update restores the interrupted swap');
+});
+
+test('the SessionStart hook autoupdate writes only notifies, and so does an older shell-string hook', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  // --hook-only: settings.json in the temp HOME only; no scheduler is ever registered by a test.
+  const h = w.run(['autoupdate', '--install', '--hook-only']);
+  assert.equal(h.status, 0, h.out);
+  const settings = JSON.parse(read(join(w.home, '.claude', 'settings.json')));
+  const hook = settings.hooks.SessionStart.flatMap((g) => g.hooks).find((x) => x.args?.includes(w.cli));
+  assert.ok(hook, JSON.stringify(settings));
+  const env = childEnv({
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
+  const before = installedState(w);
+  const run = spawnSync(hook.command, hook.args, { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 new commit\(s\)/, run.stdout + run.stderr);
+  assert.deepEqual(installedState(w), before);
+  // The shell form the first version wrote, redirect included: it runs the same command, so it only
+  // notifies too (into its log), and it is still recognised and removable.
+  const oldLog = join(w.root, 'old-hook.log');
+  const legacy = `"${process.execPath}" "${w.cli}" update --auto >> "${oldLog}" 2>&1 || true`;
+  const old = spawnSync('sh', ['-c', legacy], { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(old.status, 0, old.stderr);
+  assert.match(read(oldLog), /1 new commit\(s\)/, 'the notice lands in the old hook\'s log');
+  assert.deepEqual(installedState(w), before);
+  settings.hooks.SessionStart = [{ hooks: [{ type: 'command', command: legacy }] }];
+  writeFileSync(join(w.home, '.claude', 'settings.json'), JSON.stringify(settings));
+  const rm = w.run(['autoupdate', '--remove', '--hook-only']);
+  assert.equal(rm.status, 0, rm.out);
+  assert.equal(JSON.parse(read(join(w.home, '.claude', 'settings.json'))).hooks, undefined, 'the legacy hook is removed');
+});
+
+// The scheduled tick, run for real: the exact argv the launchd plist and the systemd unit would
+// execute (built by autoupdate.mjs, never registered), against a clone one commit behind.
+test('a scheduled tick (launchd and systemd argv) only notifies and changes nothing', unixOnly, async (t) => {
+  const { plistXml, systemdUnits } = await import(pathToFileURL(join(SCRIPTS, 'autoupdate.mjs')).href);
+  const w = cloneBehind(t, 'copy');
+  const unxml = (v) => v.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const plist = plistXml(w.cli);
+  const launchd = [...plist.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)[1]
+    .matchAll(/<string>([^<]*)<\/string>/g)].map((m) => unxml(m[1]));
+  const exec = systemdUnits(w.cli).service.match(/^ExecStart=(.*)$/m)[1];
+  const systemd = [...exec.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) => (m[1] ?? m[2]).replace(/\\(.)/g, '$1').replace(/%%/g, '%'));
+  for (const [label, argv] of [['launchd', launchd], ['systemd', systemd]]) {
+    assert.deepEqual(argv.slice(1), [w.cli, 'update', '--auto'], label);
+    rmSync(join(w.root, 'state'), { recursive: true, force: true });   // each tick is a first run
+    const before = installedState(w);
+    const env = childEnv({
+      HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state'),
+      XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+    });
+    const r = spawnSync(argv[0], argv.slice(1), { cwd: w.root, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+    assert.match(r.stdout, /1 new commit\(s\)/, `${label}: ${r.stdout}`);
+    assert.deepEqual(installedState(w), before, label);
+  }
+});
+
+for (const opt of ['--target', '--dest']) {
+  test(`\`update ${opt} --auto\` is still only a check, whatever the option order`, (t) => {
+    const w = cloneBehind(t, 'link');
+    const before = installedState(w);
+    for (const args of [['update', opt, '--auto'], ['update', '--auto', opt, 'claude']]) {
+      rmSync(join(w.root, 'state'), { recursive: true, force: true });
+      const r = w.run(args);
+      assert.equal(r.status, 0, `${args.join(' ')}: ${r.out}`);
+      assert.match(r.stdout, /1 new commit\(s\)/, `${args.join(' ')}: ${r.out}`);
+      assert.deepEqual(installedState(w), before, args.join(' '));
+    }
+  });
+}
+
+// A git on PATH that counts fetches and, with STALL set, never returns from one.
+function gitShim(w) {
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const bin = join(w.root, 'shim-bin');
+  const count = join(w.root, 'fetch-count');
+  put(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" fetch "*) echo fetch >> '${count}'; [ -n "$STALL" ] && { trap '' TERM; exec sleep 60; };; esac\nexec '${realGit}' "$@"\n`);
+  spawnSync('chmod', ['755', join(bin, 'git')]);
+  return { PATH: `${bin}:${process.env.PATH}`, fetches: () => (existsSync(count) ? read(count).split('\n').filter(Boolean).length : 0) };
+}
+
+test('a stalled fetch is abandoned at its deadline: exit 0, lock released, nothing changed', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const shim = gitShim(w);
+  const before = installedState(w);
+  // An independent outer deadline: if the CLI's own deadline failed, spawnSync is killed and the
+  // status is null rather than the test hanging.
+  const env = childEnv({
+    PATH: shim.PATH, STALL: '1', AI_SKILLS_CHECK_TIMEOUT_MS: '1500',
+    HOME: w.home, USERPROFILE: w.home, XDG_STATE_HOME: join(w.root, 'state'),
+    XDG_CONFIG_HOME: join(w.root, 'config'), GIT_CEILING_DIRECTORIES: w.root,
+  });
+  const started = Date.now();
+  const r = spawnSync(process.execPath, [w.cli, 'update', '--auto'], { cwd: w.root, env, encoding: 'utf8', timeout: 15000 });
+  assert.equal(r.status, 0, `status ${r.status} signal ${r.signal}: ${r.stderr}`);
+  assert.equal(shim.fetches(), 1, 'the fetch really started');
+  assert.ok(Date.now() - started < 10000, `returned after ${Date.now() - started} ms`);
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  assert.ok(!existsSync(join(state, 'update.lock')), 'the lock was released');
+  assert.match(read(join(state, 'update.log')), /failed or timed out/);
+  assert.deepEqual(installedState(w), before);
+});
+
+test('a read-only state dir still fetches and notifies, and changes nothing', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs POSIX permissions as a non-root user' }, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const shim = gitShim(w);
+  assert.equal(w.run(['update', '--auto'], { PATH: shim.PATH }).status, 0);   // creates the state dir
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  rmSync(join(state, 'last-run'), { force: true });
+  chmodSync(state, 0o555);
+  const before = installedState(w);
+  let r;
+  try { r = w.run(['update', '--auto'], { PATH: shim.PATH }); }
+  finally { chmodSync(state, 0o755); }   // before the world's own cleanup, which runs first
+  assert.equal(r.status, 0, r.out);
+  assert.equal(shim.fetches(), 2, 'the second check fetched too');
+  assert.match(r.stdout, /1 new commit\(s\)/, r.out);
+  assert.deepEqual(installedState(w), before);
+});
+
+// No Windows task is registered in a test, so this one stays a source guard: the schtasks command
+// must keep calling the notify-only `update --auto`.
+test('guard: the Windows scheduled task runs `update --auto`', () => {
+  assert.match(read(join(SCRIPTS, 'autoupdate.mjs')), /const tr = `"\$\{nodeBin\}" "\$\{cliPath\}" update --auto`;/);
+});
+
+test('the throttle allows one fetch an hour and ignores a stamp in the future', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const shim = gitShim(w);
+  assert.equal(w.run(['update', '--auto'], { PATH: shim.PATH }).status, 0);
+  assert.equal(w.run(['update', '--auto'], { PATH: shim.PATH }).status, 0);
+  assert.equal(shim.fetches(), 1, 'two checks inside the hour fetch once');
+  const state = join(w.root, 'state', 'ai-skills', readdirSync(join(w.root, 'state', 'ai-skills'))[0]);
+  writeFileSync(join(state, 'last-run'), String(Date.now() + 365 * 24 * 3600 * 1000));
+  assert.equal(w.run(['update', '--auto'], { PATH: shim.PATH }).status, 0);
+  assert.equal(shim.fetches(), 2, 'a future stamp does not suppress the check');
+});
+
+test('install.sh turns on update notifications by default, not unattended installs', unixOnly, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ais-notify-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const argLog = join(root, 'node-args');
+  put(join(bin, 'node'), `#!/bin/sh\ncase "$1" in -v) echo v${NODE_FLOOR}.0.0;; -p) echo ${NODE_FLOOR};; *) echo "$@" >> '${argLog}';; esac\n`);
+  put(join(bin, 'git'), '#!/bin/sh\n[ "$1" = clone ] && for a; do last="$a"; done && mkdir -p "$last"\nexit 0\n');
+  for (const b of ['node', 'git']) spawnSync('chmod', ['755', join(bin, b)]);
+  const home = join(root, 'home');
+  mkdirSync(home);
+  const env = Object.fromEntries(Object.entries(childEnv({
+    PATH: `${bin}:${process.env.PATH}`, HOME: home, AI_SKILLS_HOME: join(root, 'clone'),
+    AI_SKILLS_NO_AUTOUPDATE: undefined, AI_SKILLS_REPLACE_FOREIGN: undefined,
+  })).filter(([, v]) => v !== undefined));
+  const r = spawnSync('bash', [join(REPO, 'install.sh')], { encoding: 'utf8', timeout: 20000, env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(read(argLog).split('\n').some((l) => / autoupdate --install$/.test(l)), read(argLog));
+  assert.match(r.stdout, /update notifications/i, r.stdout);
+  assert.doesNotMatch(r.stdout + read(join(REPO, 'install.sh')), /turns on automatic updates/);
+});

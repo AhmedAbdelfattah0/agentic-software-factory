@@ -1,15 +1,17 @@
-// Automatic updates for this skill library.
+// Update notifications for this skill library.
 //
 // Skills are passive files: nothing of ours ever executes, so there is no moment
 // at which the library could notice it is out of date the way a running binary
-// can. "Automatic" therefore means installing something that runs. Two things do:
+// can. Noticing therefore means installing something that runs. Two things do:
 //
 //   a daily scheduled job     launchd / systemd / schtasks, per platform
-//   a Claude Code hook        SessionStart, so a session never opens on stale skills
+//   a Claude Code hook        SessionStart, so a session hears about a new version
 //
-// Both call `cli.mjs update --auto`, which takes a lock, throttles to one run an
-// hour, never overwrites a skill you edited, and prints nothing unless something
-// actually changed. Everything installed here is removable with --remove.
+// Both call `cli.mjs update --auto`, which is a CHECK: it fetches at most once an
+// hour, prints one line when the tracked branch is ahead, and changes no installed
+// byte (BRD 23.2, 23.3, INV-24). Installing an update is an explicit `update`.
+// Hooks and jobs installed by older versions call the same argv, so they became
+// notify-only with no migration. Everything installed here is removable with --remove.
 
 import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync,
@@ -84,7 +86,7 @@ function jobEnv() {
 // no error anyone sees.
 const xml = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-function plistXml(cliPath) {
+export function plistXml(cliPath) {
   const { nodeBin, path } = jobEnv();
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -114,11 +116,11 @@ function plistXml(cliPath) {
 // for the same reason as launchd's: it is opened before the process starts.
 const sdQuote = (v) => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 
-function systemdUnits(cliPath) {
+export function systemdUnits(cliPath) {
   const { nodeBin, path } = jobEnv();
   return {
     service: `[Unit]
-Description=Update the AI-Skills library
+Description=Check for AI-Skills updates (notify only)
 
 [Service]
 Type=oneshot
@@ -126,7 +128,7 @@ Environment=${sdQuote(`PATH=${path}`)}
 ExecStart=${sdQuote(nodeBin)} ${sdQuote(cliPath)} update --auto
 `,
     timer: `[Unit]
-Description=Daily AI-Skills update
+Description=Daily AI-Skills update check
 
 [Timer]
 OnCalendar=daily
@@ -144,8 +146,8 @@ WantedBy=timers.target
 // there at all; a repo or home path containing a quote, `$(...)` or a backtick
 // broke the quoting or executed a substitution; and the `>>` redirect meant an
 // absent log directory killed the hook before node could recreate it. There is
-// no redirect now because `update --auto` writes its own log and prints nothing
-// to stdout — which also keeps it out of the session's context.
+// no redirect now because `update --auto` writes its own log; its only stdout is
+// the one-line update notice.
 // async:true keeps session startup instant.
 function hookEntry(cliPath) {
   const { nodeBin } = jobEnv();
@@ -353,18 +355,19 @@ export function autoupdate(args, ctx) {
   if (remove) {
     if (!hookOnly) removeJob();
     if (!jobOnly && editHook(false, ctx.cliPath)) console.log('🗑  Claude Code SessionStart hook removed');
-    console.log('\n✅ automatic updates are off. `update` still works whenever you run it.');
+    console.log('\n✅ update notifications are off. `update` still works whenever you run it.');
     return;
   }
 
   if (!hookOnly) installJob(ctx.cliPath);
   if (!jobOnly && editHook(true, ctx.cliPath)) {
     console.log('🪝 Claude Code SessionStart hook installed (~/.claude/settings.json)');
-    console.log('   It runs in the background, so it neither delays startup nor speaks');
-    console.log('   into your session — output goes to the log only.');
+    console.log('   It runs in the background, so it never delays startup. It only says when');
+    console.log('   a newer version exists; it never installs one.');
   }
   console.log(`\n📋 log: ${log}`);
-  console.log('   Runs are throttled to one an hour and never overwrite a skill you edited.');
+  console.log('   Checks fetch at most once an hour and never change what is installed.');
+  console.log('   To install a new version: `update`.');
   console.log('   `autoupdate` to check status, `autoupdate --remove` to turn it all off.');
 }
 
@@ -377,11 +380,11 @@ function report(ctx, log) {
   const at = ctx.lastRun;
   if (at) {
     const mins = Math.round((Date.now() - at) / 60000);
-    console.log(`last auto run: ${mins < 60 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`}`);
+    console.log(`last check:    ${mins < 60 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`}`);
   } else {
-    console.log('last auto run: never');
+    console.log('last check:    never');
   }
   if (job === 'not installed' && !hookInstalled(ctx.cliPath)) {
-    console.log('\n   `autoupdate --install` turns automatic updates on.');
+    console.log('\n   `autoupdate --install` turns update notifications on (it never installs updates).');
   }
 }

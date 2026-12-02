@@ -39,13 +39,13 @@ node scripts/cli.mjs update --check       # report what would change; write noth
 node scripts/cli.mjs update --prune       # also drop skills that no longer exist upstream
 node scripts/cli.mjs update --force       # overwrite a copy WE installed that you edited since
 node scripts/cli.mjs update --adopt       # take over a directory nobody recorded installing
-node scripts/cli.mjs update --auto        # the unattended run: locked, throttled, silent, timid
-node scripts/cli.mjs autoupdate           # is automatic updating on? what ran last?
-node scripts/cli.mjs autoupdate --install # daily job + Claude Code SessionStart hook
+node scripts/cli.mjs update --auto        # the unattended CHECK: fetches, prints a notice, changes nothing
+node scripts/cli.mjs autoupdate           # are update notifications on? when did the last check run?
+node scripts/cli.mjs autoupdate --install # daily check + Claude Code SessionStart hook (notify only)
 node scripts/cli.mjs autoupdate --remove  # take both back out
 
 # Bash alternatives (macOS/Linux/Git Bash/WSL):
-./install.sh                              # root-level curl bootstrap (clone + install + autoupdate)
+./install.sh                              # root-level curl bootstrap (clone + install + update notifications)
 ./scripts/install.sh [--copy] [--target <t,..>|--dest <path>] [names...]  # full mirror of cli install
 ./scripts/validate.sh                     # thin bash wrapper around the Node validator
 ./scripts/package.sh [<name>]             # build dist/<name>.skill zips (needs python3)
@@ -96,27 +96,36 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   `install <a> <b>` tracks only those two. `--prune` (opt-in) removes skills deleted upstream.
 - **`.DS_Store`, `Thumbs.db`, `desktop.ini` and `.git` are excluded** from both the content hash and
   the copy. Hashing a stray `.DS_Store` made `update` want to "refresh" a skill identical to its source.
-- **Automatic updates: the honest framing.** A skill is a passive file. Nothing in this library ever
+- **Update notifications: the honest framing.** A skill is a passive file. Nothing in this library ever
   executes, so — unlike `claude update`, which works because `claude` is a program that runs and can
-  check for itself — there is no moment at which the library could notice it is stale. "Automatic"
+  check for itself — there is no moment at which the library could notice it is stale. Noticing
   necessarily means installing something that DOES run. `autoupdate --install` installs two such
   things: a **daily scheduled job** (launchd on macOS, a systemd user timer on Linux, schtasks on
-  Windows) and a **Claude Code `SessionStart` hook**, so a session never opens on stale skills. Both
-  invoke `update --auto`. Neither can push: GitHub cannot reach a laptop, so both poll.
-- **`update --auto` is the unattended contract,** and is deliberately more timid than the interactive
-  command: it takes a lock in the state dir (a launchd tick and a SessionStart can fire in the same
-  second, and two `cpSync`s racing on one destination leave a half-written skill), skips entirely if it
-  ran within the hour, **ignores `--force` and `--prune` even when they are passed** (a scheduler that
-  could overwrite or delete would eventually do it at 3am to something that mattered), and buffers its
-  output so a no-op run prints nothing at all. It speaks only when something changed, was declined, or
-  failed.
+  Windows) and a **Claude Code `SessionStart` hook**, so a session hears when a newer version exists.
+  Both invoke `update --auto`. Neither can push: GitHub cannot reach a laptop, so both poll.
+- **`update --auto` is the unattended contract, and it only notifies** (BRD 23.2, 23.3, INV-24). It
+  fetches the tracked upstream at most once an hour (a lock in the state dir keeps a launchd tick and a
+  SessionStart from fetching at once), counts the commits HEAD is behind, and prints one line when there
+  are any. It never pulls, never copies, removes or restores a skill and never writes a manifest, so
+  the installed bytes cannot change; every other flag is ignored with it. The throttle covers the fetch,
+  not the notice, so the session after the daily tick still hears about it. A check that cannot run
+  (offline, no upstream, not a clone, an npx cache) logs why and exits 0 — it never blocks a session
+  (23.7); the fetch has a 60-second deadline and never prompts for credentials. `--auto` is matched on
+  the raw argv, so `--target --auto` cannot fall through to a real update. Installing is always an
+  explicit `update`. Hooks and jobs written by older versions run the
+  same argv, so once the clone itself carries this version they are notify-only without any migration; the first version's shell-string hook
+  redirects to a log, so its notice lands there until `autoupdate --install` rewrites the hook. There
+  are no release channels: "newer" means the branch the clone tracks, so a detached or tag install
+  (`AI_SKILLS_REF=<tag>`) is not checked.
 - **The hook is EXEC form — `command` plus `args`, no shell — and nothing redirects.** A shell string
   was three latent bugs at once: `&&`/`||` are syntax errors in Windows PowerShell 5.1, so SessionStart
   never reached node there; a home or repo path containing a quote or `$(...)` broke the quoting or
   executed a substitution; and a `>>` redirect is opened *before* node starts, so an absent state
   directory killed the hook before it could recreate it. `update --auto` now opens its own log after
-  creating the directory, and writes **nothing** to stdout — which is what keeps it out of the session's
-  context, `SessionStart` stdout being injected there. For the same open-before-start reason, launchd
+  creating the directory. Its only stdout is the one-line update notice, which is also logged.
+  The hook is `async`, and Claude Code documents plain stdout as session context only for a
+  synchronous `SessionStart` hook, so in a session the notice is not guaranteed to be shown; the log
+  and a terminal run always have it. For the same open-before-start reason, launchd
   gets no `StandardOutPath` and systemd no `StandardOutput`.
 - **systemd values are quoted and `%`-escaped.** `ExecStart` splits on whitespace, so an unquoted
   `AI_SKILLS_HOME="/home/me/AI Skills"` installs a timer that can never run the CLI.
@@ -132,7 +141,7 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   refused outright from an `npx` cache — that directory is deleted between runs, so a job pointing at
   it would break.
 - **For the author of this repo, none of the above is needed to see an edit.** Symlinked skills are live
-  the moment a file changes; the scheduler exists only to run the `git pull`. That is also why the curl
+  the moment a file changes; the scheduler exists only to say that a newer version exists. That is also why the curl
   bootstrap clones to a stable `~/.ai-skills` and symlinks from there.
 - **Install mode is auto-chosen:** from a clone the CLI **symlinks** (edits/`git pull` go live with no
   re-install); from an ephemeral `npx` cache it **copies** (a symlink into a temp cache would dangle).

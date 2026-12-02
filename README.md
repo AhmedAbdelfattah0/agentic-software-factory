@@ -155,8 +155,9 @@ Details: [docs/architecture.md](docs/architecture.md), [docs/gates-and-security.
   control pair needs a committed test that failed first and now passes before ship-ready.
 - **Rules of engagement.** Attacks target a local disposable instance, never production or shared
   staging; this is a rule the agent follows.
-- **Auto-update trust.** Automatic updates pull the default branch unattended, so you trust upstream
-  with code your agent will execute. Skip scheduling with `AI_SKILLS_NO_AUTOUPDATE=1`; see
+- **Update trust.** Nothing updates unattended: a daily check and a session hook only tell you when a
+  newer version exists. Installing it is your explicit `update`, which trusts upstream with code your
+  agent will execute, so read what changed first. Skip the check with `AI_SKILLS_NO_AUTOUPDATE=1`; see
   [SECURITY.md](SECURITY.md).
 
 Details: [docs/gates-and-security.md](docs/gates-and-security.md).
@@ -181,7 +182,7 @@ backlog.
 Needs `git` and Node 22+. The supported ways to install are these three.
 
 ```bash
-# A. One line, with automatic updates (macOS, Linux, WSL or Git Bash)
+# A. One line, with update notifications (macOS, Linux, WSL or Git Bash)
 curl -fsSL https://raw.githubusercontent.com/AhmedAbdelfattah0/agentic-software-factory/main/install.sh | bash
 
 # B. npx straight from GitHub (skills are copied; run "update" later to refresh)
@@ -199,7 +200,7 @@ node scripts/cli.mjs install
 
 Other tools take `--target codex|gemini|antigravity|all`. The installer (`install`) never deletes something it
 does not own; `update --adopt` and `update --force` are explicit opt-ins that replace contents without a
-backup. Full options, collision handling, the install layout diagram and automatic updates:
+backup. Full options, collision handling, the install layout diagram and update notifications:
 [docs/installation.md](docs/installation.md).
 
 ## Verified vs not yet exercised
