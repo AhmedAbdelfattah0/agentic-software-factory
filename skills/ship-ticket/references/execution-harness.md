@@ -1042,10 +1042,15 @@ provider facts, not token budgets.
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
-  from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). The proof
-  runs WITHOUT, and its digest excludes, the variables that name one invocation, shell or agent session
-  (`PWD`, `OLDPWD`, `_`, `SHLVL`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `SECURITYSESSIONID`, `WINDOWID`,
-  `CLAUDECODE`, `CLAUDE_*`, `CODEX_*`); every other variable is bound. With `config.earlyChecks`, early checks
+  from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
+  executable is the file the proof runs (its absolute path), so the fingerprinted file is the executed one.
+  The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
+  invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
+  `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,
+  and any name ending in `SESSION_ID`, `CALL_ID`, `PANEL_ID`, `SURFACE_ID`, `TAB_ID`, `LIFECYCLE_ID`,
+  `THREAD_ID` or `_PID`); every other variable, provider and tool configuration included, is passed and
+  bound. An identifier the list misses costs a re-run (or, with `config.earlyChecks`, a `gate prove` from the
+  same session as ship-ready); it never lets a stale proof through. With `config.earlyChecks`, early checks
   that ran on another merge base or environment make ship-ready refuse `prove_required` (a rebase can add
   a declared check), so `gate prove` runs again. Git-ignored
   inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan

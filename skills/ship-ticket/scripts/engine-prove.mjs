@@ -48,15 +48,17 @@ const earlyEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) =>
 const J = JSON.stringify;
 
 /**
- * B02 (ASTF-125): variables that name one invocation, shell or agent session, never what a proof command computes. They are
- * removed from the environment the proof runs with AND from its digest (the digest covers exactly what the commands inherit),
- * so a prove and a review from different calls, directories or sessions still bind one proof. Everything else is bound.
+ * B02 (ASTF-125): variables that only IDENTIFY one invocation, shell, terminal or agent session (never configuration). They are
+ * removed from the environment the proof AND the early checks run with, and so from its digest (the digest covers exactly what
+ * the commands inherit), so a prove and a review from different calls, directories or sessions still bind one proof. Every
+ * other variable, provider and tool configuration included (CLAUDE_CODE_USE_BEDROCK, CODEX_HOME, API keys), is passed and bound.
+ * An identifier this list misses only costs a re-run (default path) or a fresh `gate prove` (config.earlyChecks): fail closed.
  */
-const VOLATILE_ENV = new Set(['PWD', 'OLDPWD', '_', 'SHLVL', 'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SECURITYSESSIONID', 'WINDOWID', 'CLAUDECODE']);
-const VOLATILE_PREFIXES = ['CLAUDE_', 'CODEX_'];
-/** The environment a proof command runs with: `env` without the volatile invocation variables. */
-export const proofEnv = (env) => Object.fromEntries(Object.entries(env)
-  .filter(([k]) => !VOLATILE_ENV.has(k) && !VOLATILE_PREFIXES.some(p => k.toUpperCase().startsWith(p))));
+const VOLATILE_ENV = new Set(['PWD', 'OLDPWD', '_', 'SHLVL', 'WINDOWID', 'TMUX_PANE', 'SECURITYSESSIONID', 'CLAUDECODE', 'CLAUDE_EFFORT',
+  'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_MESSAGING_TOKEN']);
+const VOLATILE_ID = /(?:SESSION_ID|SESSIONID|CALL_ID|PANEL_ID|SURFACE_ID|TAB_ID|LIFECYCLE_ID|THREAD_ID|_PID)$/;
+/** The environment a proof command (and an early check) runs with: `env` without the invocation identifiers. */
+export const proofEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !VOLATILE_ENV.has(k.toUpperCase()) && !VOLATILE_ID.test(k.toUpperCase())));
 /** Digest of what a proof inherits: platform, architecture, Node version and proofEnv (sorted). */
 export const environmentDigest = (E) => sha(J({ platform: E.ctx.platform ?? process.platform, arch: process.arch, node: process.version,
   env: Object.entries(proofEnv(E.ctx.env ?? process.env)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) }));
@@ -80,7 +82,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs) {
   try {
     // forensic: false -> the launcher never writes the `.out` copy (a secrets scanner echoes the secret), so no refusal,
     // crash or interruption can leave scanner output on disk; the decision reads only the in-memory frame.
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(E.ctx.env ?? process.env) });
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
     await E.commit();

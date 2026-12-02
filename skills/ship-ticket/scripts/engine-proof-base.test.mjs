@@ -19,10 +19,14 @@
  *   B7  the environment the runner inherits: a variable outside PATH that makes the command fail re-runs the proof.
  *   B8  an executable the engine cannot fingerprint (execute-only) is never reused: a fresh run still binds; one found first on
  *       PATH stays unresolved even when a readable executable of the same name follows it.
- *   B9  invocation-only variables (PWD, _, SHLVL, CLAUDE_*, CODEX_*) are neither bound nor passed: the proof is reused across
- *       calls, directories and sessions, and the command never sees them.
+ *   B9  invocation identifiers (PWD, _, SHLVL, *_SESSION_ID, *_CALL_ID, CLAUDECODE, ...) are neither bound nor passed: the proof
+ *       is reused across calls, directories and sessions, and the command never sees them; configuration such as
+ *       CLAUDE_CODE_USE_BEDROCK is passed and bound (proofEnv, pure, too).
  *   B10 config.earlyChecks: a base commit that adds a failing early-check declaration (delta unchanged) makes ship-ready require
  *       a fresh prove, which then fails; the old early-check result is never reused on the new merge base.
+ *   B11 ASTF-124 kept: with config.earlyChecks, a stale prove and an owed leaf RED are reported together (red_missing not hidden).
+ *   B12 the proof runs the file it fingerprinted: a PATH entry the OS cannot traverse (missing/..) never makes the engine bind one
+ *       file and launch another.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -216,14 +220,20 @@ for (const viaPath of [false, true]) {
   });
 }
 
-test('B9 invocation-only variables are neither bound nor passed to the proof: reused across calls, directories and sessions', { skip: WIN_SKIP }, (t) => {
-  const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE'].some(k => k in process.env)";
-  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} ? 1 : 0)`] } });
-  Object.assign(fx.env, { PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1', CLAUDECODE: '1' });
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the command never sees them');
-  Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2' });
+test('B9 invocation identifiers are neither bound nor passed to the proof; configuration is passed and bound', { skip: WIN_SKIP }, (t) => {
+  const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE','TERM_SESSION_ID','CMUX_PANEL_ID'].some(k => k in process.env)";
+  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} || process.env.CLAUDE_CODE_USE_BEDROCK !== '1' ? 1 : 0)`] } });
+  Object.assign(fx.env, { CLAUDE_CODE_USE_BEDROCK: '1', PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1',
+    CLAUDECODE: '1', TERM_SESSION_ID: 't1', CMUX_PANEL_ID: 'p1' });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the identifiers never reach the command; the configuration does');
+  Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2', TERM_SESSION_ID: 't2', CMUX_PANEL_ID: 'p2' });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-  assert.equal(proofs(fx), 1, 'reused: none of them is bound');
+  assert.equal(proofs(fx), 1, 'reused: no identifier is bound');
+  fx.env.CLAUDE_CODE_USE_BEDROCK = '0';
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false, 'configuration is bound: the proof runs again and fails');
+  assert.equal(proofs(fx), 2);
+  const kept = prove.proofEnv({ CODEX_HOME: '/h', CLAUDE_CONFIG_DIR: '/c', ANTHROPIC_API_KEY: 'k', PATH: '/bin', PWD: '/p', CODEX_THREAD_ID: 't', CMUX_CLAUDE_PID: '1' });
+  assert.deepEqual(Object.keys(kept).sort(), ['ANTHROPIC_API_KEY', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PATH']);
 });
 
 test('B10 config.earlyChecks: a base commit declaring a failing early check (delta unchanged) needs a fresh prove, which fails', { skip: WIN_SKIP }, (t) => {
@@ -245,4 +255,38 @@ test('B10 config.earlyChecks: a base commit declaring a failing early check (del
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
   assert.equal(fx.gate('prove', {}).out?.code, 'early_check_failed', 'the newly declared check runs and finds the secret');
+});
+
+test('B11 ASTF-124 kept: a stale prove (config.earlyChecks) does not hide an owed leaf RED', { skip: WIN_SKIP }, (t) => {
+  const SPEC = 'src/leaf.test.mjs';
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: PROOF } },
+    nodes: [{ id: 'r', writes: [SPEC], redSpecs: [{ file: SPEC, name: 'leaf' }] }], behaviour: { r: { write: { [SPEC]: "import test from 'node:test';\ntest('leaf', () => {});\n" } } } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('prove', {}).out?.ok, true);
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  git('commit', '-q', '--allow-empty', '-m', 'base moves');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
+  assert.ok(r.out.reasons.some(x => /without accepted RED: r/.test(x)), 'the owed RED is reported too: ' + JSON.stringify(r.out.reasons));
+});
+
+test('B12 the proof runs the file it fingerprinted, not another the OS PATH walk would reach', { skip: WIN_SKIP }, (t) => {
+  let good;
+  const { fx } = reviewedRun(t, { command: { cmd: 'xtool' }, before: (fx) => {
+    const other = join(fx.root, 'other'), here = join(fx.root, 'here');
+    mkdirSync(other); mkdirSync(here);
+    good = join(here, 'xtool');
+    writeFileSync(good, '#!/bin/sh\nexit 0\n'); chmodSync(good, 0o755);
+    writeFileSync(join(other, 'xtool'), '#!/bin/sh\nexit 1\n'); chmodSync(join(other, 'xtool'), 0o755);
+    fx.env.PATH = join(fx.root, 'missing') + '/../here:' + other + ':' + fx.env.PATH; // the OS cannot traverse missing/..; the engine resolves here/
+  } });
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  assert.equal(fx.readState().local_proof.inputs.resolved.unit, good, 'the fingerprinted file');
+  writeFileSync(good, '#!/bin/sh\nexit 1\n');
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false, 'the fingerprinted file changed: run again, and it is the one that runs');
+  assert.equal(proofs(fx), 2);
 });
