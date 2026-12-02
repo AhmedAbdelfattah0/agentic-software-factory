@@ -80,7 +80,7 @@ for (const policy of [1, 2]) {
     assert.equal(r.out?.code, 'red_missing');
     assert.equal(r.out?.ok, false);
     const S = fx.readState();
-    assert.match(r.out?.reasons?.[0] ?? '', /\br\b.*gate red/, 'names the owed node');
+    assert.ok(r.out?.reasons?.includes('red_missing'), JSON.stringify(r.out));
     assert.equal(repoRuns(fx), 0, 'refused before the proof or any evidence runner runs repository commands');
     assert.equal(S.ship_ready ?? null, null, 'no SHIP_READY bound');
     assert.equal(S.events.filter(e => e.type === 'SHIP_READY').length, 0);
@@ -165,17 +165,17 @@ test('R8 an invalidated leaf recovers through gate red once its spec fails again
   fx.behave({ r: { write: { [SPEC]: PASSING } } });
   writeFileSync(join(fx.repo, SPEC), PASSING);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing');
+  assert.ok(fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'), 'refused with red_missing among the reasons (no review yet)');
   fx.behave({ r: { write: { [SPEC]: FAILING } } });
   writeFileSync(join(fx.repo, SPEC), FAILING);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'red_missing', 'restored bytes alone restore nothing');
+  assert.ok(fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'), 'restored bytes alone restore nothing');
   assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
   assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted', 'the failing spec re-establishes RED');
   const S = fx.readState();
   assert.equal(S.gates.red_invalid?.r, undefined);
   assert.deepEqual(fx.cli('status').out.red_pending, []);
-  assert.notEqual(fx.gate('ship-ready', {}).out?.code, 'red_missing');
+  assert.ok(!fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'));
 });
 
 test('R9 a proof command that rewrites a git-ignored leaf spec (candidate unchanged) is refused red_missing; the proof binds nothing', { skip: WIN_SKIP }, (t) => {

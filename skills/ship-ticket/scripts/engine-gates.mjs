@@ -379,7 +379,9 @@ export function citationRefusal(sec) {
  * evidence (invalidateRed, recorded) and the node owes RED again: `gate red` re-establishes it (a spec restored to failing
  * bytes is accepted again; one that passes is spec_not_failing). A node with a done dependent keeps the
  * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here), and a moved
- * config.base alone is not judged here (B02). -> null | red_missing refusal (every owed node, redOwed).
+ * config.base alone is not judged here (B02). -> null | red_missing refusal (every owed node, redOwed). Before the proof
+ * the caller only skips the S1 evidence runner on it (gateShipReady reports red_missing with every other reason); after
+ * the proof it is the refusal.
  */
 function leafRedRefusal(E) {
   const S = E.S, readers = new Map();
@@ -414,6 +416,7 @@ async function shipReadyGate(E, input, candidate) {
     const list = input.risk_evidence ?? S.risk_evidence;
     if (list !== undefined) S.risk_evidence = boundRiskEvidence(S, list.map(({ kind, path }) => ({ kind, path })), io.evidenceExists(E.ctx.repoRoot));
   };
+  const owed = leafRedRefusal(E); // ASTF-124: before rebind, so red_accepted is derived from what remains accepted
   rebind();
   let sec = null, obligations = null;
   if (securityOn(S)) {
@@ -425,9 +428,9 @@ async function shipReadyGate(E, input, candidate) {
     obligations = shipped.obligations;
     if (shipped.refusal) return shipped.refusal;
   }
-  const owedRefusal = leafRedRefusal(E);
-  if (owedRefusal) return owedRefusal;
-  const tk = await ensureEvidence(E, 'S1');
+  // ASTF-124: owed RED (leafRedRefusal ran before rebind) runs no S1 evidence runner; gateShipReady then reports red_missing among
+  // every other reason, and a verdict that carries it never reaches the proof (only a lone missing_local_proof does)
+  const tk = owed ? null : await ensureEvidence(E, 'S1');
   if (tk && !tk.ok) return tk;
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : null; // S5: passing early checks; a proof with changed inputs is unbound
   if (early) return early;
