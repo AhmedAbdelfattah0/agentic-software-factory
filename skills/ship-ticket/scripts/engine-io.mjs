@@ -22,7 +22,10 @@ export { delay, boundary, gitPath, writeStateAtomic, acquireLock } from './lib/d
 
 /** Absolute git common dir of the work tree at `repoRoot`: shared by every linked work tree, so removing one leaves it intact. */
 export function commonGitDir(repoRoot) {
-  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  // ASTF-189: the repository at `repoRoot`, never one an ambient GIT_* (GIT_DIR, GIT_COMMON_DIR ...) points at (the archive, the
+  // succession pins and the supervisor's repo id all resolve through here)
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   return resolve(repoRoot, r.stdout.trim());
 }

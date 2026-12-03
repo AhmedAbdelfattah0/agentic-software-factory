@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -211,7 +211,42 @@ const S = {
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'drift' }] }), shipReady: 'verified' }), { state: 'waiting_owner', reason: 'drift' });
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running' } } }) }), { state: 'running', reason: 'work_live' });
     assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'running' }] }) }), { state: 'running', reason: 'work_live' });
-    assert.deepEqual(d({ status: st() }), { state: 'pending', reason: 'resumable' });
+    // ASTF-189: an `init`ed run nothing acted on is `initialized`; any node attempt, any started node or any repair makes it resumable
+    assert.deepEqual(d({ status: st() }), { state: 'pending', reason: 'initialized' });
+    assert.deepEqual(d({ status: st({ nodes: {} }) }), { state: 'pending', reason: 'initialized' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 1 } } }) }), { state: 'pending', reason: 'resumable' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 0 }, b: { state: 'done', attempts: 1 } } }) }), { state: 'pending', reason: 'resumable' });
+    assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'done' }] }) }), { state: 'pending', reason: 'resumable' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 0 }, b: { state: 'cancelled', attempts: 0 } } }) }), { state: 'pending', reason: 'initialized' }, 'an owner-cancelled node that never ran is no work');
+    assert.deepEqual(d({ status: st(), gateRan: true }), { state: 'pending', reason: 'resumable' }, 'a first gate (RED) is engine work');
+    assert.deepEqual(d({ status: st(), gateRan: null }), { state: 'corrupt', reason: 'state_events_unreadable' }, 'an unreadable event record is never taken for either answer');
+  },
+  // ASTF-142/189: whether a ticket was dispatched (journal ops), and the stacked-base gate by entry point
+  dispatch_and_gate(m) {
+    for (const f of ['dispatchedOps', 'baseGated']) assert.equal(typeof m[f], 'function', `wave.mjs exports ${f}`);
+    const op = (o) => ({ op_id: 'x', state: 'recorded', ...o });
+    assert.equal(m.dispatchedOps([]), false);
+    assert.equal(m.dispatchedOps([op({ pid: 7, result: { outcome: 'ran' } })]), true);
+    assert.equal(m.dispatchedOps([op({ pid: 7, result: { outcome: 'nothing_ran' } })]), false, 'a hold or an early refusal dispatched nothing');
+    assert.equal(m.dispatchedOps([op({ result: { outcome: 'superseded' } })]), false, 'an intent never released has no pid');
+    assert.equal(m.dispatchedOps([op({ state: 'acted', pid: 7 })]), true, 'a launched op still running');
+    assert.equal(m.dispatchedOps([op({ pid: 7, result: { outcome: 'held' } })]), false, 'a host-claim hold (exit 75) ran nothing');
+    // the stacked-base gate (ASTF-142) by entry point: the supervisor passes its journal's answer; `wave status` passes none
+    const P = (reason) => ({ state: 'pending', reason });
+    assert.equal(m.baseGated(P('not_started')), true);
+    assert.equal(m.baseGated(P('initialized')), true, 'wave status: an init nobody acted on is still gated (ASTF-189)');
+    assert.equal(m.baseGated(P('resumable')), false, 'wave status: engine work exists, never re-gated');
+    assert.equal(m.baseGated(P('initialized'), { dispatched: false }), true);
+    assert.equal(m.baseGated(P('resumable'), { dispatched: false }), true, 'supervisor: an early init with no dispatch is gated');
+    assert.equal(m.baseGated(P('initialized'), { dispatched: true }), false, 'supervisor: a journal-dispatched ticket (a first gate) is never re-gated');
+    assert.equal(m.baseGated(P('resumable'), { dispatched: true }), false);
+    assert.equal(m.baseGated(P('not_started'), { dispatched: true }), true, 'not_started for a dispatched ticket is a failed read: gated this tick (safe)');
+    // a gate counts as work only when it RAN for this run
+    assert.equal(m.gateRanOf({ run_id: 'r1', events: [{ type: 'GATE', ok: true }] }, 'r1'), true);
+    assert.equal(m.gateRanOf({ run_id: 'r1', events: [{ type: 'GATE', ok: false, code: 'runner_unknown' }] }, 'r1'), false, 'a refused gate is no work');
+    assert.equal(m.gateRanOf({ run_id: 'r2', events: [{ type: 'GATE', ok: true }] }, 'r1'), null, 'another run\'s state is no answer');
+    assert.equal(m.gateRanOf({ run_id: 'r1' }, 'r1'), null);
+    assert.equal(m.baseGated({ state: 'running', reason: 'work_live' }, { dispatched: false }), false);
   },
   // WA-13: blocked parent -> independent ticket ready, dependant blocked
   work_conserving_three_ticket_dag(m) {
@@ -279,6 +314,7 @@ const S = {
       const dec = (x = st, mm = mf) => m.evaluateReadiness(m.waveNodes(mm, x)).decisions.B;
       assert.equal(dec().reason, 'dep_not_stacked');
       assert.equal(dec({ ...st, B: { state: 'pending', reason: 'resumable' } }).state, 'ready', 'a started ticket is never re-gated');
+      assert.equal(dec({ ...st, B: { state: 'pending', reason: 'initialized' } }).reason, 'dep_not_stacked', 'ASTF-189: wave status gates an init nobody acted on');
       git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
       assert.equal(dec().state, 'ready');
       writeFileSync(join(C.worktree, 'c.txt'), 'changed\n');
@@ -354,6 +390,82 @@ const S = {
     assert.equal(m.waveVerdict(d('ship_ready', 'blocked_dep')), 'INCOMPLETE');
     assert.equal(m.waveVerdict({}), 'INCOMPLETE');
   },
+  // ASTF-189: a listed worktree is its repository's top level; untracked files count as dirt whatever status.showUntrackedFiles says
+  worktree_root_and_untracked(m) {
+    const r = batchRepo();
+    try {
+      const A = r.ticket('A');
+      assert.deepEqual(m.worktreeProblems(A), []);
+      mkdirSync(join(A.worktree, 'sub'));
+      assert.deepEqual(m.worktreeProblems({ ...A, worktree: join(A.worktree, 'sub') }), ['worktree_not_toplevel'], 'a directory inside a checkout is not that ticket\'s worktree');
+      const stateFile = join(r.main, '.git', 'ai-skills', 'ship-ticket', 'runs', 'A', 'state.json'); // A's run exists in the enclosing repository
+      mkdirSync(dirname(stateFile), { recursive: true }); writeFileSync(stateFile, '{}');
+      const sub = m.readTicket({ ...A, worktree: join(A.worktree, 'sub') });
+      assert.deepEqual([sub.state, sub.reason], ['corrupt', 'worktree_not_toplevel'], 'readTicket refuses it before reading any run state');
+      // inside a git dir `--show-toplevel` fails while placement still resolves: never taken for a top level (fail closed)
+      const inGit = m.readTicket({ ...A, worktree: dirname(stateFile) });
+      assert.deepEqual([inGit.state, inGit.reason], ['corrupt', 'worktree_not_a_repo']);
+      // a git probe that fails is never taken for a top level: a ticket whose worktree git cannot place is refused (fail closed)
+      const plain = mkdtempSync(join(tmpdir(), 'wave-astf189-plain-'));
+      try { assert.deepEqual(m.worktreeProblems({ ...A, worktree: plain }), ['worktree_not_a_repo']); } finally { rmSync(plain, { recursive: true, force: true }); }
+      git(A.worktree, 'config', 'status.showUntrackedFiles', 'no');
+      // a worktree whose name ends in a space is still its own top level (only git's newline is stripped). Windows drops a trailing
+      // space from a directory name, so the case exists (and is checked) only where the filesystem keeps it
+      if (process.platform !== 'win32') {
+        const sp = r.ticket('SP', { worktree: join(r.root, 'SP ') });
+        assert.deepEqual(m.worktreeProblems(sp), []);
+      }
+      writeFileSync(join(A.worktree, 'stray.txt'), 'x\n');
+      assert.deepEqual(m.worktreeProblems(A), ['worktree_dirty'], 'an untracked file is dirt even when git hides it by configuration');
+    } finally { rmSync(r.root, { recursive: true, force: true }); }
+  },
+  // ASTF-189: a manifest kept in a checkout's plans directory: a merged ticket's bound plan landing beside it is that ticket's copy
+  manifest_beside_merged_plans(m) {
+    // tickets in different plan directories: a file at A's plan path inside B's worktree that is no copy of A's plan is scanned
+    const w2 = waveRepo([{ key: 'A' }, { key: 'B', plan: 'docs/B.md' }]);
+    try {
+      const [, b] = w2.tickets;
+      assert.equal(m.verifyWave(w2.manifestPath).ok, true);
+      mkdirSync(join(b.worktree, '.specs/plans'), { recursive: true });
+      writeFileSync(join(b.worktree, '.specs/plans/A.md'), readFileSync(join(b.worktree, b.plan), 'utf8')); // B's own plan at A's path
+      assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'a wrong-run file at a listed ticket\'s plan path is a claim');
+      rmSync(join(b.worktree, '.specs/plans/A.md'));
+      mkdirSync(join(b.worktree, '.specs/plans/A.md')); // a path at A's plan path that cannot be read as a file: refused, never skipped
+      assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'an unreadable file at a listed plan path fails closed');
+      rmSync(join(b.worktree, '.specs/plans/A.md'), { recursive: true });
+    } finally { rmSync(w2.root, { recursive: true, force: true }); }
+    // A and B share one plan path in their own worktrees; C carries B's bound copy there: checked against A first, it is still B's
+    const w3 = waveRepo([{ key: 'A', plan: 'plans/task.md' }, { key: 'B', plan: 'plans/task.md' }, { key: 'C' }]);
+    try {
+      const [, b3, c3] = w3.tickets;
+      mkdirSync(join(c3.worktree, 'plans'), { recursive: true });
+      writeFileSync(join(c3.worktree, 'plans/task.md'), readFileSync(join(b3.worktree, b3.plan), 'utf8'));
+      const v3 = m.verifyWave(w3.manifestPath);
+      assert.deepEqual([v3.ok, v3.unlisted], [true, []], 'a copy one listed ticket accepts is no claim, whichever ticket was checked first');
+    } finally { rmSync(w3.root, { recursive: true, force: true }); }
+    const w = waveRepo([{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
+    try {
+      const [t1] = w.tickets, dir = dirname(w.manifestPath);
+      assert.equal(m.verifyWave(w.manifestPath).ok, true);
+      writeFileSync(join(dir, 'T1.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8')); // T1 merged into the checkout holding the manifest
+      const v = m.verifyWave(w.manifestPath);
+      assert.deepEqual([v.ok, v.unlisted], [true, []], 'T1\'s own bound plan beside the manifest is no unlisted claim');
+      writeFileSync(join(dir, 'T2.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8')); // T1's plan under T2's name binds for T1's run, not T2's
+      assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'a copy is classified by its own ticket\'s run, never by its name');
+      rmSync(join(dir, 'T2.md'));
+      // a plan file there that cannot be read cannot be shown not to claim the wave: refused, never skipped (fail closed)
+      mkdirSync(join(dir, 'T9.md')); // listed by name, unreadable as a file (EISDIR): on every platform and as root
+      assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'an unreadable plan beside the manifest');
+      rmSync(join(dir, 'T9.md'), { recursive: true });
+      if (process.platform !== 'win32' && process.getuid?.() !== 0) { // a plans directory that cannot be listed fails closed too
+        chmodSync(dir, 0o300);
+        try { assert.equal(m.verifyWave(w.manifestPath).code, 'wave_manifest_unreadable'); } catch (e) { if (!(e instanceof assert.AssertionError)) throw e; const v = m.verifyWave(w.manifestPath); assert.notEqual(v.ok, true, 'an unlistable plans directory never verifies'); }
+        finally { chmodSync(dir, 0o755); }
+      }
+      writeFileSync(join(dir, 'T1.md'), planFor(tk('OTHER'), `wave: W-A ${w.digest}`));
+      assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'another run claiming the wave beside the manifest is still refused');
+    } finally { rmSync(w.root, { recursive: true, force: true }); }
+  },
 };
 
 for (const [name, fn] of Object.entries(S)) test(`wave: ${name}`, () => fn(real));
@@ -362,7 +474,7 @@ for (const [name, fn] of Object.entries(S)) test(`wave: ${name}`, () => fn(real)
 const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout; };
 function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tickets, digest }
   const root = mkdtempSync(join(tmpdir(), 'wave-w1-'));
-  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [] }));
+  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}) }));
   const m = manifest(tickets);
   const text = JSON.stringify(m, null, 2) + '\n';
   const digest = real.manifestDigest(text);
@@ -370,7 +482,7 @@ function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tic
   const manifestPath = join(root, 'plans', 'W-A.wave.json');
   writeFileSync(manifestPath, text);
   for (const t of tickets) {
-    mkdirSync(join(t.worktree, '.specs/plans'), { recursive: true });
+    mkdirSync(join(t.worktree, dirname(t.plan)), { recursive: true });
     git(t.worktree, 'init', '-q', '-b', t.branch);
     writeFileSync(join(t.worktree, t.plan), planFor(t, `wave: W-A ${digest}`));
     git(t.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A');
@@ -466,7 +578,30 @@ const MUTANTS = [
   ['merged-reads-head', "if (ancestor(states[d].merge)) out.push(d); continue; }", "if (ancestor(states[d].merge ?? states[d].head)) out.push(d); continue; }", ['stacked_base_is_checked']],
   ['worktree-branch-unchecked', "if (on.status !== 0 || on.stdout.trim() !== mine) return out;", '', ['stacked_base_is_checked']],
   ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
-  ['started-ticket-regated', "stacked: baseGated(states[t.key], { dispatched: true })", "stacked: (states[t.key]?.state === 'pending')", ['stacked_base_is_checked']],
+  ['started-ticket-regated', "stacked: baseGated(states[t.key]) ? stacked", "stacked: (states[t.key]?.state === 'pending') ? stacked", ['stacked_base_is_checked']],
+  ['status-initialized-ungated', "return state.reason === 'initialized'; // ASTF-189", "return false; // ASTF-189", ['stacked_base_is_checked', 'dispatch_and_gate']],
+  ['initialized-is-resumable', "if (gateRan !== true && Object.values(status.nodes).every(", "if (false && Object.values(status.nodes).every(", ['ticket_state_from_status']],
+  ['gate-is-no-work', "if (gateRan !== true && Object.values", "if (Object.values", ['ticket_state_from_status']],
+  ['cancelled-node-is-work', "(n?.state === 'pending' || n?.state === 'cancelled')", "(n?.state === 'pending')", ['ticket_state_from_status']],
+  ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['dispatch_and_gate']],
+  ['copy-rejected-by-first-check', "Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p)))", "{ ...unlistedAt }", ['manifest_beside_merged_plans']],
+  ['root-name-trimmed', "canon(top.stdout.replace(/\\r?\\n$/, ''))", "canon(top.stdout.trim())", ['worktree_root_and_untracked']],
+  ['not-started-skips-gate-when-dispatched', "if (state.reason === 'not_started') return true;", "if (state.reason === 'not_started') return dispatched !== true;", ['dispatch_and_gate']],
+  ['journal-dispatch-ignored', "return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable');", "return state.reason === 'initialized' || state.reason === 'resumable';", ['dispatch_and_gate']],
+  ['refused-gate-counts', "S.events.some((e) => e?.type === 'GATE' && e.ok === true);", "S.events.some((e) => e?.type === 'GATE');", ['dispatch_and_gate']],
+  ['foreign-run-gate-counts', "if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;", "if (!Array.isArray(S?.events)) return null;", ['dispatch_and_gate']],
+  ['unreadable-copy-skipped', "if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') unreadable.push(p); return null;", "return null;", ['manifest_beside_merged_plans']],
+  ['wrong-run-copy-unscanned', "    else if (text !== null) unlistedAt[copy] = text;", '', ['manifest_beside_merged_plans']],
+  ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
+  ['toplevel-unchecked-with-state', "  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };", '', ['worktree_root_and_untracked']],
+  ['dispatch-counts-nothing-ran', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", 'return ops.some((o) => o.pid);', ['dispatch_and_gate']],
+  ['dispatch-without-pid', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", "return ops.some((o) => !NOT_RUN.has(o.result?.outcome));", ['dispatch_and_gate']],
+  ['worktree-root-unchecked', "  const top = topLevelProblem(t.worktree);\n  if (top) return [top];", '', ['worktree_root_and_untracked']],
+  ['toplevel-probe-fails-open', "if (top.status !== 0) return 'worktree_not_a_repo';", 'if (top.status !== 0) return null;', ['worktree_root_and_untracked']],
+  ['untracked-hidden-by-config', "const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);", "const st = git(t.worktree, ['status', '--porcelain']);", ['worktree_root_and_untracked']],
+  ['manifest-dir-copies-unlisted', "    const copy = join(manifestDir, basename(o.plan));\n    if (listed.has(copy)) continue;", "    const copy = join(manifestDir, basename(o.plan));\n    if (true) continue;", ['manifest_beside_merged_plans']],
+  ['unreadable-plan-skipped', "      if (text === null) unreadable.push(join(dir, n)); else unlisted[join(dir, n)] = text;", "      if (text !== null) unlisted[join(dir, n)] = text;", ['manifest_beside_merged_plans']],
+  ['manifest-dir-copies-by-name', "    if (sameTicketPlan(text, o)) listed.add(copy);\n  }\n\n  // a file another", "    if (text !== null) listed.add(copy);\n  }\n\n  // a file another", ['manifest_beside_merged_plans']],
   ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
   ['priority-ignored', 'return nb.priority - na.priority || na.order - nb.order;', 'return na.order - nb.order;', ['priority_orders_admission', 'admission_holds_and_resumes']],
@@ -493,7 +628,9 @@ const MUTANTS = [
   ['reservation-ignored', 'if (n.owns.some((o) => owned.has(o)))', 'if (false)', ['heavy_slots_and_reservations']],
 ];
 
-for (const [name, from, to, killers] of MUTANTS) {
+// a mutant whose only killer cannot run on this platform is not applicable here (root-name-trimmed: no trailing-space names on Windows)
+const NOT_HERE = new Set(process.platform === 'win32' ? ['root-name-trimmed'] : []);
+for (const [name, from, to, killers] of MUTANTS.filter(([n]) => !NOT_HERE.has(n))) {
   test(`wave mutant ${name} is killed by an assertion`, async () => {
     const src = readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n'); // Windows checkouts are CRLF; the mutation sites are LF
     assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
@@ -736,4 +873,23 @@ test('ASTF-142: squash merges and later base commits: every configuration has an
     git(S.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '-s', 'ours', '--no-edit', cHead);
     assert.equal(dec(manifest([C, S]), cst, 'S').state, 'ready');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-189: engine-state placement and the pinned runtime store are resolved from the ticket directory alone; an ambient GIT_DIR never redirects them', async () => {
+  const { durablePaths, legacyPaths } = await import('./lib/run-placement.mjs');
+  const { runtimeRoot } = await import('./engine-runtime.mjs');
+  const { commonGitDir } = await import('./engine-io.mjs');
+  const r = batchRepo(), other = mkdtempSync(join(tmpdir(), 'wave-astf189-other-'));
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_COMMON_DIR: process.env.GIT_COMMON_DIR };
+  try {
+    const A = r.ticket('A');
+    git(other, 'init', '-q');
+    const before = [durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree), commonGitDir(A.worktree)];
+    process.env.GIT_DIR = join(other, '.git'); process.env.GIT_COMMON_DIR = join(other, '.git');
+    assert.deepEqual([durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree), commonGitDir(A.worktree)], before, 'engine state, the pinned runtime store and the archive/succession common dir');
+    assert.ok(!before.some((d) => d.includes(other)), JSON.stringify(before));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    rmSync(r.root, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true });
+  }
 });
