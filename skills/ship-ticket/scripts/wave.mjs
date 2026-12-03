@@ -425,7 +425,7 @@ export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [], o
 /** Two owned paths conflict when equal or when one contains the other (`src` and `src/a.txt`); compared by path segment, case
  * folded (a case-insensitive filesystem makes `SRC` and `src` one path; folding errs toward holding). */
 export function ownsOverlap(a, b) {
-  const seg = (p) => String(p).toUpperCase().toLowerCase().split('/').filter((s) => s !== '' && s !== '.'); // folds ς/σ/Σ alike
+  const seg = (p) => String(p).normalize('NFD').toUpperCase().toLowerCase().split('/').filter((s) => s !== '' && s !== '.'); // ς/σ/Σ and composed/decomposed alike
   const x = seg(a), y = seg(b), n = Math.min(x.length, y.length);
   return x.slice(0, n).every((s, i) => s === y[i]);
 }
@@ -450,7 +450,7 @@ const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-lock
 function topLevelProblem(dir) {
   const top = git(dir, ['rev-parse', '--show-toplevel']);
   if (top.status !== 0) return 'worktree_not_a_repo';
-  try { return realpathSync(top.stdout.trim()) === realpathSync(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; }
+  try { return realpathSync(top.stdout.replace(/\r?\n$/, '')) === realpathSync(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; } // only git's newline: a name may end in a space
 }
 
 export function worktreeProblems(t) {
@@ -571,7 +571,7 @@ export function verifyWave(manifestPath) {
     if (listed.has(copy)) continue;
     const text = readText(copy);
     if (sameTicketPlan(text, o)) listed.add(copy);
-    else if (text !== null) unlistedAt[copy] = text; // at a listed ticket's plan path but no copy of it: scanned as a possible claim
+    else if (text !== null) unlistedAt[copy] = text; // at a listed ticket's plan path but no copy of it (yet): a possible claim
   }
   // ASTF-189: a manifest kept in a checkout's plans directory (the main worktree, say) sees a merged ticket's committed plan land beside
   // it. That file is the listed ticket's copy by the same rule: it binds to THIS wave digest for THAT ticket's own run; never by name alone.
@@ -583,7 +583,8 @@ export function verifyWave(manifestPath) {
     if (sameTicketPlan(text, o)) listed.add(copy);
   }
 
-  const unlisted = { ...unlistedAt }, unreadable = [];
+  // a file another ticket's run accepted as its copy (the same path may serve several tickets' plan paths) is no claim
+  const unlisted = Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p))), unreadable = [];
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = [];
     try { names = readdirSync(dir); } catch (e) { if (e?.code !== 'ENOENT') unreadable.push(dir); } // absent: no plans; unreadable: fail closed
@@ -651,7 +652,7 @@ const NOT_RUN = new Set(['nothing_ran', 'held']);
  * that op's process group still exists (an unsettled op whose group is gone runs nothing).
  */
 export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () => true, taskOp = () => true }) {
-  const keep = new Set(), occupying = new Set();
+  const keep = new Set(), occupying = new Set(), active = new Set();
   for (const { id, state, evidence = 'idle' } of nodes) {
     // in flight: an unsettled TASK op that was launched, or that is still admissible (an unreleased intent of a ready ticket)
     const ops = opsOf(id).filter(taskOp), inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));
@@ -663,9 +664,11 @@ export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () 
       keep.add(id);
     // launched task work still running holds its place whatever the ticket's state now reads (only publication and merge ops,
     // `taskOp` false, are not task work)
-    if (keep.has(id) || ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o))) occupying.add(id);
+    const running = evidence === 'runs' || ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o));
+    if (running) active.add(id); // `active`: work of it actually runs now (an idle reservation is not active)
+    if (keep.has(id) || running) occupying.add(id);
   }
-  return { reserved: keep, occupying };
+  return { reserved: keep, occupying, active };
 }
 
 /**

@@ -858,8 +858,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         // worker the engine still reports keeps its slot and its `owns`, whatever the journal overlay decides for readiness
         let read = null, failed = false;
         try { read = J.doc.ship_ready[t.key] ? null : deps.readTicket(t); } catch { failed = true; }
-        const evidence = J.doc.ship_ready[t.key] ? 'idle' : failed || read?.state === 'corrupt' ? 'unknown'
-          : read?.state === 'running' || read?.work_live === true || read?.attempts_live === true ? 'runs' : 'idle';
+        const evidence = J.doc.ship_ready[t.key] ? 'idle'
+          : read?.state === 'running' || read?.work_live === true || read?.attempts_live === true ? 'runs' // positive evidence first
+            : failed || read?.state === 'corrupt' ? 'unknown' : 'idle';
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
@@ -928,12 +929,16 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       };
       // ONE launch check for every path that steps a ticket outside planAdmissions (continuations, the publication pass): its `owns`
       // never overlaps another occupying ticket's, and a ticket that occupies no slot needs a free one
+      // `owns` is checked against the other tickets whose work actually runs (an idle reservation is no conflict, so two idle
+      // holders never wait on each other: the first in admission order goes, and its launch makes it active for the next);
+      // capacity counts every OTHER occupant, so a reserved ticket never continues past the agreed number either (an adopted
+      // run above it drains first)
       const launchGate = (key) => {
-        const { occupying } = account();
+        const { occupying, active } = account();
         const mine = byKey.get(key)?.owns ?? [];
-        const theirs = [...occupying].filter((k) => k !== key).flatMap((k) => byKey.get(k)?.owns ?? []);
+        const theirs = [...active].filter((k) => k !== key).flatMap((k) => byKey.get(k)?.owns ?? []);
         if (mine.some((a) => theirs.some((b) => ownsOverlap(a, b)))) return { held: 'held_reservation' };
-        return !occupying.has(key) && occupying.size >= slots ? { held: 'held_slot' } : null;
+        return [...occupying].filter((k) => k !== key).length >= slots ? { held: 'held_slot' } : null;
       };
       const reservedNow = account().reserved;
       for (const key of admissionOrder(nodes, ready)) { // started work continues in its slot, unless another holder now owns its paths

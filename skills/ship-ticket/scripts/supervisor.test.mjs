@@ -619,6 +619,30 @@ const SLOT = {
   const r2 = await tk(opts(dir), worldDeps(dir));
   assert.ok(r2.out.slots.held_by.includes('C'), JSON.stringify(r2.out.slots));
 },
+  async overcap(t, tk) {
+    // one slot, A reserved between ops, B started outside the supervisor and running on disjoint paths: A waits (B drains first)
+    const dir = world(t, [{ key: 'A', owns: ['a'] }, { key: 'B', owns: ['b'] }], { slots: 1 });
+    setTicketState(dir, 'B', { state: 'waiting_owner', reason: 'owner_stop' });
+    await tk(opts(dir), worldDeps(dir)); await idleExcept(dir);
+    setTicketState(dir, 'B', { state: 'running', reason: 'work_live' });
+    const r = await tk(opts(dir), worldDeps(dir));
+    assert.deepEqual(r.out.tickets.A, { held: 'held_slot' }, `a reserved ticket never continues past the agreed number: ${JSON.stringify(r.out)}`);
+    // two idle reserved holders with overlapping paths never wait on each other: the first in order continues
+    const dir2 = world(t, [{ key: 'X', owns: ['src'] }, { key: 'Y', owns: ['src/y'] }], { slots: 2 });
+    setTicketState(dir2, 'Y', { state: 'waiting_owner', reason: 'owner_stop' });
+    await tk(opts(dir2), worldDeps(dir2)); await idleExcept(dir2); // X admitted and dispatched
+    setTicketState(dir2, 'X', { state: 'waiting_owner', reason: 'owner_stop' });
+    rmSync(join(dir2, 'ticket-state-Y.json'));
+    await tk(opts(dir2), worldDeps(dir2)); await idleExcept(dir2); // X paused (released); Y admitted and dispatched
+    setTicketState(dir2, 'X', { state: 'running', reason: 'work_live' }); // X resumed outside the supervisor: reserved while it runs
+    await tk(opts(dir2), worldDeps(dir2)); await idleExcept(dir2);
+    assert.deepEqual(Object.keys(journal(dir2).slots).sort(), ['X', 'Y']);
+    rmSync(join(dir2, 'ticket-state-X.json')); // X idle again: both reserved, both between ops, paths overlapping
+    const before = Object.keys(journal(dir2).ops).length;
+    const r2 = await tk(opts(dir2), worldDeps(dir2));
+    assert.ok(Object.keys(journal(dir2).ops).length > before, `idle overlapping holders never deadlock: ${JSON.stringify(r2.out.tickets)}`);
+    assert.ok(['held_reservation'].includes(r2.out.tickets.Y?.held) || !r2.out.tickets.X?.launched, 'and they never launch together');
+  },
   async pause(t, tk) {
     // a dispatched A at an owner stop (an engine stop that is no judgment): its slot goes to B, and A waits behind B on its return
     const dir = world(t, [{ key: 'A' }, { key: 'B', behaviour: { drive: 'hang' } }], { slots: 1 });
@@ -724,6 +748,7 @@ test('ASTF-143: any task intent an interrupted tick left unreleased (a review le
   assert.ok(journal(dir).ops[leg.op_id].pid, 'released by A\'s admitted step');
 });
 
+test('ASTF-143: a reserved ticket never continues past the agreed number (an adopted run drains first); idle overlapping holders never deadlock', { skip: SKIP }, (t) => SLOT.overcap(t, tick));
 test('ASTF-143: a reserved ticket continues only while no other occupant owns its paths (an adopted run); work the engine reports beyond the nodes occupies', { skip: SKIP }, (t) => SLOT.adopted(t, tick));
 
 // Source mutants of the supervisor's slot loop: each must die on an assertion of the scenarios above.
@@ -734,6 +759,8 @@ const SUP_MUTANTS = [
   ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) await step(key);\n", "        for (const key of plan.admit) await step(key);\n        break;\n", 'owns'],
   ['publication-pass-ungated', "    const gated = ctx.taskGate?.(t.key); // ASTF-143", "    const gated = null; // ASTF-143", 'publish'],
   ['continuation-owns-unchecked', "        const held = launchGate(key);\n        if (held) { out.tickets[key] = held; stepped.add(key); continue; }\n", '', 'adopted'],
+  ['reserved-ignores-capacity', "return [...occupying].filter((k) => k !== key).length >= slots ? { held: 'held_slot' } : null;", "return !occupying.has(key) && occupying.size >= slots ? { held: 'held_slot' } : null;", 'overcap'],
+  ['idle-holders-conflict', "const theirs = [...active].filter((k) => k !== key)", "const theirs = [...occupying].filter((k) => k !== key)", 'overcap'],
   ['live-groups-ignored', "groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,", "groupAlive: () => false,", 'owns'],
 ];
 for (const [name, from, to, scenario] of SUP_MUTANTS) {

@@ -264,6 +264,8 @@ const S = {
     assert.deepEqual(acct([{ id: 'A', state: 'pending', evidence: 'runs' }], [], {}), [['A'], ['A']], 'a live proof runner after every node finished occupies');
     const pubIntent = [op({ state: 'intent', spec_kind: 'publish' })];
     assert.deepEqual([...m.slotAccounting({ nodes: [{ id: 'A', state: 'pending' }], reserved: new Set(['A']), opsOf: () => pubIntent, ready: new Set(['A']), taskOp: (o) => o.spec_kind !== 'publish' }).reserved], [], 'an in-flight publication op keeps no task slot');
+    const act = m.slotAccounting({ nodes: [{ id: 'A', state: 'pending' }, { id: 'B', state: 'pending', evidence: 'runs' }, { id: 'C', state: 'pending' }], reserved: new Set(['A']), opsOf: (id) => (id === 'A' ? ran : id === 'C' ? liveOp : []), ready: new Set(['A', 'B', 'C']) });
+    assert.deepEqual([[...act.occupying].sort(), [...act.active].sort()], [['A', 'B', 'C'], ['B', 'C']], 'an idle reservation occupies a slot but is not active work');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: ran }, []), [[], []], 'started, then its dependency failed (not ready, nothing in flight): released');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: liveOp }, []), [['A'], ['A']], 'not ready but its launched work still runs: kept');
     const pub = [op({ state: 'acted', pid: 8, pgid: 8, spec_kind: 'publish' })];
@@ -274,6 +276,7 @@ const S = {
     assert.equal(m.ownsOverlap('src/a', 'src/ab'), false); assert.equal(m.ownsOverlap('src/a', 'lib/a'), false);
     assert.equal(m.ownsOverlap('skills', 'SKILLS/ship-ticket'), true, 'case aliases on a case-insensitive filesystem conflict');
     assert.equal(m.ownsOverlap('src/Σ', 'src/ς/file'), true, 'final sigma folds like any sigma');
+    assert.equal(m.ownsOverlap('src/caf\u00e9', 'src/cafe\u0301/x'), true, 'composed and decomposed spellings are one path');
     assert.deepEqual(m.planAdmissions([node('R', { state: 'running', owns: ['src'] }), node('B', { owns: ['src/file'] })], { capacity: { heavy: 2 } }).held, [{ id: 'B', reason: 'held_reservation' }]);
     // `occupied`: a slot holder whose state reads ship_ready (a live settle drive) holds its slot and owns, and still satisfies dependents
     const occ = [node('A', { state: 'ship_ready', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
@@ -455,6 +458,9 @@ const S = {
       const plain = mkdtempSync(join(tmpdir(), 'wave-astf189-plain-'));
       try { assert.deepEqual(m.worktreeProblems({ ...A, worktree: plain }), ['worktree_not_a_repo']); } finally { rmSync(plain, { recursive: true, force: true }); }
       git(A.worktree, 'config', 'status.showUntrackedFiles', 'no');
+      // a worktree whose name ends in a space is still its own top level (only git's newline is stripped)
+      const sp = r.ticket('SP', { worktree: join(r.root, 'SP ') });
+      assert.deepEqual(m.worktreeProblems(sp), []);
       writeFileSync(join(A.worktree, 'stray.txt'), 'x\n');
       assert.deepEqual(m.worktreeProblems(A), ['worktree_dirty'], 'an untracked file is dirt even when git hides it by configuration');
     } finally { rmSync(r.root, { recursive: true, force: true }); }
@@ -469,7 +475,17 @@ const S = {
       mkdirSync(join(b.worktree, '.specs/plans'), { recursive: true });
       writeFileSync(join(b.worktree, '.specs/plans/A.md'), readFileSync(join(b.worktree, b.plan), 'utf8')); // B's own plan at A's path
       assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'a wrong-run file at a listed ticket\'s plan path is a claim');
+      rmSync(join(b.worktree, '.specs/plans/A.md'));
     } finally { rmSync(w2.root, { recursive: true, force: true }); }
+    // A and B share one plan path in their own worktrees; C carries B's bound copy there: checked against A first, it is still B's
+    const w3 = waveRepo([{ key: 'A', plan: 'plans/task.md' }, { key: 'B', plan: 'plans/task.md' }, { key: 'C' }]);
+    try {
+      const [, b3, c3] = w3.tickets;
+      mkdirSync(join(c3.worktree, 'plans'), { recursive: true });
+      writeFileSync(join(c3.worktree, 'plans/task.md'), readFileSync(join(b3.worktree, b3.plan), 'utf8'));
+      const v3 = m.verifyWave(w3.manifestPath);
+      assert.deepEqual([v3.ok, v3.unlisted], [true, []], 'a copy one listed ticket accepts is no claim, whichever ticket was checked first');
+    } finally { rmSync(w3.root, { recursive: true, force: true }); }
     const w = waveRepo([{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
     try {
       const [t1] = w.tickets, dir = dirname(w.manifestPath);
@@ -614,10 +630,14 @@ const MUTANTS = [
   ['reservation-outlives-pause', "if (evidence === 'runs' || (reserved.has(id) && (evidence === 'unknown' || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops)))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
   ['gated-reservation-kept', "inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));", "inFlight = ops.some((o) => o.state !== 'recorded');", ['slot_holding']],
   ['undispatched-reservation-kept', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending')", ['slot_holding']],
-  ['running-work-uncounted', "if (keep.has(id) || ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o))) occupying.add(id);", 'if (keep.has(id)) occupying.add(id);', ['slot_holding']],
-  ['dead-group-counted', "o.state !== 'recorded' && o.pid && groupAlive(o))) occupying.add(id);", "o.state !== 'recorded' && o.pid)) occupying.add(id);", ['slot_holding']],
-  ['owns-case-sensitive', "String(p).toUpperCase().toLowerCase().split('/')", "String(p).split('/')", ['slot_holding']],
-  ['owns-fold-lower-only', "String(p).toUpperCase().toLowerCase().split('/')", "String(p).toLowerCase().split('/')", ['slot_holding']],
+  ['running-work-uncounted', "const running = evidence === 'runs' || ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o));", "const running = evidence === 'runs';", ['slot_holding']],
+  ['dead-group-counted', "o.pid && groupAlive(o));", "o.pid);", ['slot_holding']],
+  ['owns-case-sensitive', ".toUpperCase().toLowerCase().split('/')", ".split('/')", ['slot_holding']],
+  ['owns-unnormalized', "String(p).normalize('NFD').toUpperCase()", "String(p).toUpperCase()", ['slot_holding']],
+  ['active-is-occupying', "    if (running) active.add(id);", "    if (running || keep.has(id)) active.add(id);", ['slot_holding']],
+  ['copy-rejected-by-first-check', "Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p)))", "{ ...unlistedAt }", ['manifest_beside_merged_plans']],
+  ['root-name-trimmed', "top.stdout.replace(/\\r?\\n$/, '')", "top.stdout.trim()", ['worktree_root_and_untracked']],
+  ['owns-fold-lower-only', ".toUpperCase().toLowerCase().split('/')", ".toLowerCase().split('/')", ['slot_holding']],
   ['dispatched-regated', "if (state?.state !== 'pending' || dispatched === true) return false;", "if (state?.state !== 'pending') return false;", ['slot_holding']],
   ['wrong-run-copy-unscanned', "    else if (text !== null) unlistedAt[copy] = text;", '', ['manifest_beside_merged_plans']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['slot_holding']],
@@ -637,7 +657,7 @@ const MUTANTS = [
   ['untracked-hidden-by-config', "const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);", "const st = git(t.worktree, ['status', '--porcelain']);", ['worktree_root_and_untracked']],
   ['manifest-dir-copies-unlisted', "    const copy = join(manifestDir, basename(o.plan));\n    if (listed.has(copy)) continue;", "    const copy = join(manifestDir, basename(o.plan));\n    if (true) continue;", ['manifest_beside_merged_plans']],
   ['unreadable-plan-skipped', "      if (text === null) unreadable.push(join(dir, n)); else unlisted[join(dir, n)] = text;", "      if (text !== null) unlisted[join(dir, n)] = text;", ['manifest_beside_merged_plans']],
-  ['manifest-dir-copies-by-name', "    if (sameTicketPlan(text, o)) listed.add(copy);\n  }\n\n  const unlisted", "    if (text !== null) listed.add(copy);\n  }\n\n  const unlisted", ['manifest_beside_merged_plans']],
+  ['manifest-dir-copies-by-name', "    if (sameTicketPlan(text, o)) listed.add(copy);\n  }\n\n  // a file another", "    if (text !== null) listed.add(copy);\n  }\n\n  // a file another", ['manifest_beside_merged_plans']],
   ['stepped-ticket-readmitted', 'const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));', 'const ready = evaluateReadiness(rawNodes).ready;', ['slot_holding']],
   ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
