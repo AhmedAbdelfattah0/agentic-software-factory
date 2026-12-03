@@ -188,8 +188,8 @@ function original(E, input, u, rv, v, bind, candidate) {
   if (rv.terminal) {
     const found = retryEvent(S, rx, rv.review_execution); // ASTF-133: a unit's RETRY is routine (owner or factory)
     retry = found.retry;
-    if (!retry && found.forged) return no('retry_unauthorized', [`a RETRY for ${rx} appeared while dispatched work could run, so it is not owner authority; `
-      + 'once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
+    if (!retry && found.forged) return no('retry_unauthorized', [`a RETRY for ${rx} appeared while dispatched work could run, so it is not trusted authority; `
+      + 'once status shows nothing live, re-append a distinct RETRY (owner or factory, e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return no('retry_unauthorized', [`unit ${u} review ${rv.review_execution} is terminal; a new unit review needs a RUN-STATE RETRY `
       + `{ review_execution: ${rx}, predecessor: ${rv.review_execution}, authorized_by }`]);
     // ASTF-133: as at the final gate, a factory RETRY never re-reviews unit evidence that already FAILed (change the work first)

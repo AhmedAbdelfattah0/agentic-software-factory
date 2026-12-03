@@ -1,0 +1,51 @@
+TAP version 13
+# Subtest: mutation: the property harness passes on the unpatched copy and fails on every guard mutant
+not ok 1 - mutation: the property harness passes on the unpatched copy and fails on every guard mutant
+  ---
+  duration_ms: 410.628416
+  type: 'test'
+  location: '/Users/ahmedabdelfatah/Documents/personal-projects/ais-astf133/skills/ship-ticket/scripts/engine-mutation.test.mjs:86:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    mutant "retry authorization: an untrusted (dispatched) RETRY authorizes a review": its target text occurs exactly once in engine-authority.mjs
+    
+    1 !== 2
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 2
+  actual: 1
+  operator: 'strictEqual'
+  stack: |-
+    runHarness (file:///Users/ahmedabdelfatah/Documents/personal-projects/ais-astf133/skills/ship-ticket/scripts/engine-mutation.test.mjs:69:12)
+    file:///Users/ahmedabdelfatah/Documents/personal-projects/ais-astf133/skills/ship-ticket/scripts/engine-mutation.test.mjs:90:102
+    Array.map (<anonymous>)
+    TestContext.<anonymous> (file:///Users/ahmedabdelfatah/Documents/personal-projects/ais-astf133/skills/ship-ticket/scripts/engine-mutation.test.mjs:90:70)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1047:25)
+    Test.start (node:internal/test_runner/test:944:17)
+    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)
+  ...
+# Subtest: seeded: 7 seed(s) x 25 commands of random worlds through the real CLI, oracle-checked after every command
+ok 2 - seeded: 7 seed(s) x 25 commands of random worlds through the real CLI, oracle-checked after every command
+  ---
+  duration_ms: 39625.800333
+  type: 'test'
+  ...
+# {"seeds":7,"commands":175,"distinct_states":111,"ms":39328,"kinds":{"drive":50,"upass":15,"ufail":8,"uconf":3,"setFail":3,"resume":17,"edit":32,"final":3,"ship":12,"revert":22,"mark":5,"finalFail":1,"fconf":4},"ship_ready":2,"confirmations":3}
+# {"seed":1,"states":13,"ship_ready":1,"confirmations":1}
+# {"seed":2,"states":22,"ship_ready":0,"confirmations":0}
+# {"seed":3,"states":23,"ship_ready":0,"confirmations":1}
+# {"seed":4,"states":9,"ship_ready":0,"confirmations":0}
+# {"seed":5,"states":21,"ship_ready":0,"confirmations":1}
+# {"seed":9,"states":16,"ship_ready":1,"confirmations":0}
+# {"seed":20,"states":7,"ship_ready":0,"confirmations":0}
+1..2
+# tests 2
+# suites 0
+# pass 1
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 55763.894375

@@ -238,7 +238,7 @@ async function reviewGate(E, input, candidate) {
       + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
     // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
     // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
-    // existing downstream gates (reassess, check-pr-scope) until ASTF-133's recorded technical deviations.
+    // existing downstream scope gates (reassess and the PR scope check) until ASTF-133's recorded technical deviations.
     if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
       if (S.review_chain.some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
         return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would re-review candidate ${candidate}, which already FAILed `
