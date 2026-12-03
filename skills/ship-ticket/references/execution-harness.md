@@ -60,8 +60,10 @@ of decisions were holds and none shown to prevent a failure. What still makes wo
 
 - the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule, and the wave manifest's
   `heavy_slots` for the tickets the supervisor runs at once (ASTF-143: one reserved slot per admitted ticket, kept between
-  its steps; an owner wait, a park with nothing running, a failure or a Block ends it once its launched work has ended,
-  the freed slot is refilled in the same tick, and a returning ticket is admitted again within the agreed number);
+  its steps until it is SHIPPED, with publication, CI validation and an Automatic merge inside the slot, or until the
+  engine's SHIP_READY in a wave without publication; an owner wait, a park with nothing running, a failure or a Block ends
+  it once its launched work has ended, the freed slot is refilled in the same tick, and a returning ticket is admitted
+  again within the agreed number);
 - a genuine ownership conflict: write/write or write/read paths, a named exclusive lock, a durable engine lock;
 - in the host claim store: a conflicting R/W or W/W resource claim (`held_resource`, an unreadable or unproven holder
   included), a duplicate op id (`claim_exists`) and a claimer whose own identity cannot be recorded

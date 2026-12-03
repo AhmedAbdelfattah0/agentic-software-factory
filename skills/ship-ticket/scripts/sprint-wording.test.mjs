@@ -56,7 +56,7 @@ test('wave split rules', () => {
   assert.ok(!sprint.includes('go in different waves'), 'sharing is a dependency, not a wave placement');
   has(sprint, 'only when the objects differ, the migration timestamps are pre-assigned in merge order after the latest on the base, and the wave plan says so.');
   has(sprint, 'A ticket with an unanswered product question is `parked` with reason Qn; its wave label is the proposed placement only and no plan is written for it until it is answered; it then becomes `pending`. An open question (`parked`) takes precedence over `waiting`.');
-  has(sprint, 'Tickets that share a file, service, function or table are ordered by a declared dependency, and the later one rebases on the earlier one\'s body (its merged body under `dep_mode: merged`, its committed SHIP head under `dep_mode: ship_ready`). The only exception is a hot shared file with additive-only edits (route mount, bindings, vars, docs): list it in the wave plan as rebase work; it does not count as a shared object.');
+  has(sprint, 'Tickets that share a file, service, function or table are ordered by a declared dependency, and the later one rebases on the earlier one\'s body (its merged body: `dep_mode: merged`, the only mode). The only exception is a hot shared file with additive-only edits (route mount, bindings, vars, docs): list it in the wave plan as rebase work; it does not count as a shared object.');
   has(sprint, 'Indirect coupling counts as sharing: a ticket that rewrites a shared helper or function consumed by another ticket\'s objects shares with that ticket.');
   has(sprint, 'Additive edits alone are not evidence of safety: the exception requires verified semantic independence of the tickets sharing the file, and the wave plan states why the changes are semantically independent (different routes, bindings, vars or queue types; no ordering or behavioural coupling). That check is part of the code reality and dependency analysis.');
   has(sprint, 'Multiple independent migrations in one wave need reserved migration identifiers and an explicit merge ordering, and the wave plan states the REQUIRED MERGE ORDER. If the order changes or an earlier ticket is parked or dropped, revalidate: re-timestamp and re-run the affected gates');
@@ -172,14 +172,25 @@ test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, M
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
-  has(sprint, 'A ticket is ready as soon as its dependencies hold (`dep_mode`), whatever its wave label, and starts when a slot is free and its `owns` overlaps no running ticket\'s. Under `dep_mode: merged` a dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
-  has(sprint, 'until then readiness reports `dep_not_stacked` and its `init` is deferred.');
-  has(sprint, 'first rebases its branch onto that committed head: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
+  has(sprint, 'A ticket is ready as soon as its dependencies hold (`dep_mode`), whatever its wave label, and starts when a slot is free and its `owns` overlaps no running ticket\'s.');
+  // ASTF-143 (PO 2026-12-03): a code dependency needs the merge; SHIP_READY or an unmerged SHIPPED never satisfies it
+  has(sprint, 'A code dependency requires its prerequisite to be actually MERGED into the required base (`dep_mode: merged`, the only mode): SHIP_READY, or a SHIPPED dependency still awaiting the owner\'s merge, never satisfies it, and deployment is not a dependency unless the plan explicitly requires it.');
+  has(sprint, 'A manifest declaring the retired `dep_mode: ship_ready` is refused at validation (`wave_dep_mode_retired`).');
+  has(sprint, 'until the merge result is in its branch, readiness reports `dep_not_stacked`.');
+  has(sprint, 'first rebases its branch onto the merged base: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
+  has(sprint, 'Under Owner Merge the supervisor does not yet observe the owner\'s merge (ASTF-157), so its dependents wait until a merge is recorded.');
+  // ASTF-143: the slot is released at SHIPPED, not SHIP_READY; publication runs inside it; post-SHIPPED work holds none
+  has(sprint, 'keeps it between its steps until it is SHIPPED, not merely SHIP_READY: in a wave with `publication: pull_request` its publication, CI validation and (under Automatic Merge) merge run inside its slot');
+  has(sprint, 'without publication the engine\'s SHIP_READY hands the ticket to the owner and frees the slot.');
+  has(sprint, 'Work after SHIPPED (the owner\'s merge, deployment monitoring, tracker closure) holds no slot');
+  for (const gone of ['publication and merge take no slot', 'the reservation ends when it is SHIP_READY', 'git merge -s ours', 'Under `dep_mode: ship_ready`', 'its committed SHIP head under'])
+    assert.ok(!flat(sprint).includes(flat(gone)), `no longer true: ${gone}`);
   // the entry and the PLAN reference give the same dep_mode rule (no merged-only instruction left)
   const skillFlat = flat(read('../SKILL.md'));
   assert.ok(skillFlat.includes(flat('DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized')));
-  assert.ok(!skillFlat.includes('until its dependency has MERGED (not merely reached SHIP_READY)'));
-  has(plan, 'Its queue state is `waiting` until the dependency holds for its `dep_mode` (merged, or SHIP_READY with its branch stacked on the dependency\'s committed head)');
+  assert.ok(skillFlat.includes(flat('`merged` (the only mode), the dependency has MERGED into the required base')));
+  assert.ok(!skillFlat.includes('stacked on its committed SHIP head'));
+  has(plan, 'Its queue state is `waiting` until the dependency holds for its `dep_mode` (merged into the required base, with its branch rebased onto it; SHIP_READY or an unmerged SHIPPED never satisfies it)');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
   has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
