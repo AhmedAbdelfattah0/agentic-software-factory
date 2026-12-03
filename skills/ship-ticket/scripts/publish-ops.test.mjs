@@ -14,7 +14,7 @@ import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tick, publishTicket, verifyRemoteBase } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
@@ -139,10 +139,10 @@ function sh(cwd, ...args) {
  * `commit: false`). The reviewed candidate X is the ENGINE'S candidate id (baseCandidate) of that content. `drift: true` then
  * commits DIFFERENT content after X was taken (a concurrent amend). Returns T1's { wt, commit, X } at top level plus `tickets`.
  */
-function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strategy, commit = true, drift = false, title = 'Widget: add a', pub = {}, prs = [], state = {} } = {}) {
+function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strategy, commit = true, drift = false, title = 'Widget: add a', pub = {}, prs = [], state = {}, slots } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pub-')));
   t.after(() => { killWorld(dir); rmSync(dir, { recursive: true, force: true }); });
-  makeWorld(dir, keys.map((key) => ({ key, phase: 'published' })), { publication: publication ?? undefined, merge_strategy });
+  makeWorld(dir, keys.map((key) => ({ key, phase: 'published' })), { publication: publication ?? undefined, merge_strategy, slots });
   const bare = join(dir, 'remote.git');
   sh(dir, 'init', '-q', '--bare', '-b', 'main', bare);
   const seedDir = join(dir, 'seed');
@@ -1256,3 +1256,56 @@ test('ASTF-155: one publication owner per run: after a wave published the ticket
   const again = await publishOnce(u);
   assert.deepEqual([again.code, again.out.outcome], [0, 'published'], JSON.stringify(again.out));
 });
+
+// ------------------------------------------------------------------------------------------------- ASTF-143: the slot until SHIPPED
+
+/**
+ * A publishing Owner Merge wave, one agreed slot: T1 (the engine reports SHIP_READY) is granted the slot and keeps it through its
+ * whole publication (commit adoption, push, PR, the read-only validate) until the supervisor records it SHIPPED (journal
+ * ship-ready record, awaiting_owner_merge); only then does independent T2 (ready meanwhile) take the slot. `tk`: the tick under test.
+ */
+async function slotUntilShipped(t, tk) {
+  const w = pubWorld(t, { keys: ['T1', 'T2'], slots: 1 });
+  let t2 = { state: 'waiting_owner', reason: 'owner_stop' };
+  const over = { readTicket: (x) => (x.key === 'T1' ? { state: 'ship_ready', reason: 'ship_ready' } : t2) };
+  const step = async () => { await waitLive(w.dir); const r = await tk(opts(w.dir), worldDeps(w.dir, over)); await waitLive(w.dir); return r; };
+  const ops = (k) => Object.values(journal(w.dir).ops).filter((o) => o.ticket === k).length;
+  const r1 = await step();
+  assert.deepEqual(r1.out.slots.held_by, ['T1'], `SHIP_READY in a publishing wave: T1 is granted the slot to publish: ${JSON.stringify(r1.out)}`);
+  t2 = { state: 'pending', reason: 'resumable' }; // T2 (independent) is ready from now on
+  let shipped = false;
+  for (let i = 0; i < 40 && !shipped; i++) {
+    const r = await step();
+    const rec = journal(w.dir).ship_ready.T1;
+    if (rec) {
+      shipped = true;
+      // this world's fake gh cannot show green CI, so the hand-off is recorded without SHIPPED (merge-ops.test.mjs covers SHIPPED)
+      assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the Owner Merge hand-off record: ${JSON.stringify(rec.validation)}`);
+      assert.ok(ops('T2') > 0, `the slot released by the record goes to ready T2 in the same tick: ${JSON.stringify(r.out)}`);
+    } else {
+      assert.deepEqual([r.out.slots.held_by, r.out.held?.T2, ops('T2')], [['T1'], 'held_slot', 0], `T1 publishes inside its slot; T2 waits: ${JSON.stringify(r.out)}`);
+    }
+  }
+  assert.ok(shipped, 'T1 reached SHIPPED');
+  for (let i = 0; i < 2 && ops('T2') === 0; i++) await step(); // released at SHIPPED: T2 takes it in the same or the next tick
+  assert.ok(ops('T2') > 0, 'T2 started once T1 was SHIPPED');
+  assert.deepEqual(journal(w.dir).slots.map((e) => e.id), ['T2'], 'post-SHIPPED work (the owner\'s merge) holds no slot');
+}
+test('ASTF-143: a publishing wave keeps the slot from SHIP_READY through publication until the Owner Merge record (SHIPPED), then releases it', { skip: SKIP, timeout: 300000 }, (t) => slotUntilShipped(t, tick));
+
+// Source mutants of the supervisor's SHIPPED wiring: each must die on an assertion of the scenario above.
+const PUB_MUTANTS = [
+  ['publishing-flag-ignored', "publishing: ctx.publication === 'pull_request' });", 'publishing: false });'],
+  ['no-refill-after-shipped', "      // a slot released by SHIPPED in the publication pass goes to a ticket ready at tick start in this same tick\n      await admitRounds();\n", ''],
+];
+for (const [name, from, to] of PUB_MUTANTS) {
+  test(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
+    const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
+    const file = join(HERE, `supervisor.mutant-${name}.${process.pid}.mjs`);
+    writeFileSync(file, src.replace(from, to));
+    t.after(() => rmSync(file, { force: true }));
+    const mutant = await import(pathToFileURL(file).href);
+    await assert.rejects(slotUntilShipped(t, mutant.tick), (e) => e instanceof assert.AssertionError, `mutant ${name} survived`);
+  });
+}

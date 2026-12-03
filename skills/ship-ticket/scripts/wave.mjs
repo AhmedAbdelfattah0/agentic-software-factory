@@ -10,7 +10,7 @@
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
  *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
- *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'ship_ready'|'merged', resources[],
+ *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
  * PR-5 adds two optional keys: `merge_strategy` ('owner' | 'automatic', absent = owner) and `width_reason` (one line).
@@ -30,8 +30,12 @@
  * a planning wave is never an execution barrier: only a ticket's declared dependencies delay it.
  *
  * READINESS (WA-13/14/15/17), pure and stateless: `evaluateReadiness` recomputes everything from its input on every call
- * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (dep_mode 'ship_ready': merged, or ship_ready
- * with its committed head already in the dependent's base, `stacked` (stackedDeps; else `dep_not_stacked`); 'merged': merged only) and it is not owner_required without `owner_approved`. `prepared` (stacked) is a distinct
+ * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (MERGED, with its recorded merge result
+ * already in the dependent's base, `stacked` (stackedDeps; else `dep_not_stacked`)) and it is not owner_required without `owner_approved`.
+ * A code dependency needs its prerequisite actually MERGED into the required base (PO 2026-12-03): SHIP_READY, or a recorded but
+ * unmerged Manual SHIPPED (awaiting_owner_merge), never satisfies one, and the former `dep_mode: 'ship_ready'` is refused at
+ * validation (`wave_dep_mode_retired`). Deployment is not a dependency. Under Owner Merge a dependent waits until a merge is
+ * recorded (the supervisor observing an owner's merge is ASTF-157, not built). `prepared` (stacked) is a distinct
  * state and never satisfies a dep. `planAdmissions` orders ready nodes by priority with a STARVATION BOUND: a node passed over
  * for STARVATION_BOUND admission rounds is promoted ahead of every priority.
  *
@@ -85,7 +89,9 @@ export const PUBLICATIONS = Object.freeze(['none', 'pull_request']);
 export const DEFAULT_PUBLICATION = 'none';
 /** `width_reason` (optional): why the wave runs at its heavy_slots width; one line of at most 500 characters. */
 export const WIDTH_REASON_MAX = 500;
-export const DEP_MODES = Object.freeze(['ship_ready', 'merged']);
+export const DEP_MODES = Object.freeze(['merged']);
+/** ASTF-143 (PO 2026-12-03): accepted by the closed schema only so validation names it (`wave_dep_mode_retired`), never run. */
+export const RETIRED_DEP_MODES = Object.freeze(['ship_ready']);
 /** The agreed slots of a wave: the same 1..32 range as `config.width` (ASTF-129: no host-derived heavy-slot ceiling). */
 export const HEAVY_SLOTS_MAX = 32;
 /** PINNED: an eligible node passed over for this many admission rounds is promoted ahead of every priority (WA-15). */
@@ -103,7 +109,7 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
-  dep_mode: { enum: DEP_MODES }, resources: { arrayOf: 'string' },
+  dep_mode: { enum: [...DEP_MODES, ...RETIRED_DEP_MODES] }, resources: { arrayOf: 'string' },
   priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string' } };
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
@@ -195,6 +201,7 @@ export function validateManifest(m) {
     const tk = t.key;
     if (!SAFE_ID.test(tk)) add('wave_key_invalid', 'ticket key must be a safe id', String(tk));
     if (!SAFE_ID.test(t.run_id)) add('wave_run_id_invalid', 'run_id must be a safe id', tk);
+    if (RETIRED_DEP_MODES.includes(t.dep_mode)) add('wave_dep_mode_retired', `dep_mode ${t.dep_mode} is retired: a code dependency needs its prerequisite MERGED into the required base, never SHIP_READY or an unmerged SHIPPED (PO 2026-12-03); declare dep_mode merged`, tk);
     if (t.wave !== undefined && !SAFE_WAVE_ID.test(t.wave)) add('wave_label_invalid', 'wave (a presentation label) must be a safe id', tk);
     if (!safeRelPath(t.plan) || !t.plan.endsWith('.md')) add('wave_path_unsafe', `plan ${JSON.stringify(t.plan)} must be a safe repo-relative .md path`, tk);
     if (!safeWorktree(t.worktree)) add('wave_path_unsafe', `worktree ${JSON.stringify(t.worktree)} must be an absolute POSIX or drive path with no empty, . or .. segment`, tk);
@@ -221,7 +228,7 @@ export function validateManifest(m) {
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_class_invalid',
-  'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid']);
+  'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid', 'wave_dep_mode_retired']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {
@@ -304,7 +311,7 @@ const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
  * Returns { state: NODE_STATES, reason }. Order is fail-closed: a defect is `corrupt` before anything else.
  * (S-14a `next_action` is honoured only for owner === 'human' until that schema is pinned.)
  */
-export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false } = {}) {
+export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false, workAlive = null } = {}) {
   if (statusError === 'no_state') return workspace?.length ? { state: 'corrupt', reason: workspace[0] } : { state: 'pending', reason: 'not_started' };
   if (statusError) return { state: 'corrupt', reason: `status_${statusError}` };
   if (status === null || typeof status !== 'object' || Array.isArray(status)) return { state: 'corrupt', reason: 'status_unreadable' };
@@ -312,14 +319,22 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (runId !== null && status.run_id !== runId) return { state: 'corrupt', reason: 'status_run_id_mismatch' };
   if (!Array.isArray(status.judgments) || typeof status.nodes !== 'object' || status.nodes === null || !Array.isArray(status.repairs)) return { state: 'corrupt', reason: 'status_shape_invalid' };
   const codes = status.judgments.map((j) => j?.code).filter((c) => typeof c === 'string');
+  // ASTF-143: a node or repair still running is reported beside any other state (`work_live`), so a failed or waiting run whose
+  // sibling worker still runs keeps its task slot and its `owns` until that work ends
+  const recorded = Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running');
+  // `workAlive` false: every attempt the engine records as live has a process group proven gone (a SIGKILL, an OOM kill): the record
+  // is stale, nothing resumes it by itself, and it holds no task slot (`work_lost`: the owner resumes or reconciles the run)
+  const live = recorded && workAlive !== false;
+  const withLive = (r) => (live ? { ...r, work_live: true } : r);
   const failed = codes.find((c) => FAILED_CODES.has(c));
-  if (failed) return { state: 'failed', reason: failed };
-  if (codes.length) return { state: 'waiting_owner', reason: codes[0] };
-  if (status.next_action?.owner === 'human') return { state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') };
-  if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return { state: 'waiting_owner', reason: 'authority_untrusted' };
-  if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };
-  if (shipReady === 'verified') return { state: 'ship_ready', reason: 'ship_ready' };
-  if (Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running')) return { state: 'running', reason: 'work_live' };
+  if (failed) return withLive({ state: 'failed', reason: failed });
+  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
+  if (status.next_action?.owner === 'human') return withLive({ state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') });
+  if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return withLive({ state: 'waiting_owner', reason: 'authority_untrusted' });
+  if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });
+  if (shipReady === 'verified') return withLive({ state: 'ship_ready', reason: 'ship_ready' });
+  if (live) return { state: 'running', reason: 'work_live' };
+  if (recorded) return { state: 'waiting_owner', reason: 'work_lost' };
   // ASTF-189: an `init`ed run nothing ever acted on (no node attempt, every node pending or cancelled, no repair, no gate event) is `initialized`, not
   // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
   if (gateRan !== true && Object.values(status.nodes).every((n) => (n?.state === 'pending' || n?.state === 'cancelled') && !(n?.attempts > 0))
@@ -341,7 +356,7 @@ function normaliseNodes(nodes) {
     const priority = n.priority ?? 0;
     if (!Number.isSafeInteger(priority)) throw bad(`node ${n.id} priority must be an integer`);
     if (n.stacked !== undefined && (!Array.isArray(n.stacked) || n.stacked.some((d) => typeof d !== 'string'))) throw bad(`node ${n.id} stacked must be an array of ids`);
-    return { id: n.id, deps: n.deps, state: n.state, dep_mode: n.dep_mode === 'merged' ? 'merged' : 'ship_ready', owner_required: n.owner_required === true, owner_approved: n.owner_approved === true,
+    return { id: n.id, deps: n.deps, state: n.state, dep_mode: 'merged', owner_required: n.owner_required === true, owner_approved: n.owner_approved === true,
       class: n.class === 'light' ? 'light' : 'heavy', priority, owns: Array.isArray(n.owns) ? n.owns : [], stacked: new Set(n.stacked ?? []), order };
   });
 }
@@ -349,7 +364,7 @@ function normaliseNodes(nodes) {
 /**
  * Pure readiness over a node DAG. Returns { decisions: { id: { state, reason, blockers[] } }, ready: [id...] } with `ready` unordered by priority
  * (see `planAdmissions`). Reads ONLY its argument; every call recomputes (WA-14). States: blocked_dep | ready | running | waiting_owner | failed |
- * ship_ready | merged | prepared | corrupt. A node is `ready` only when pending, every dep satisfied for ITS dep_mode, and not owner-gated (WA-17).
+ * ship_ready | merged | prepared | corrupt. A node is `ready` only when pending, every dep MERGED (and stacked), and not owner-gated (WA-17).
  */
 export function evaluateReadiness(rawNodes) {
   const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));
@@ -359,7 +374,7 @@ export function evaluateReadiness(rawNodes) {
     const blockers = [];
     for (const d of n.deps) {
       const dep = by.get(d);
-      const held = dep && (dep.state === 'merged' || (n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));
+      const held = dep && dep.state === 'merged'; // only a merge satisfies a code dependency (SHIP_READY never does)
       if (!held || !n.stacked.has(d)) blockers.push({ id: d, state: dep ? dep.state : 'unknown', ...(held ? { reason: 'dep_not_stacked' } : {}) });
     }
     if (blockers.length) decisions[n.id] = { state: 'blocked_dep', reason: blockers.some((b) => b.state === 'unknown') ? 'dep_unknown'
@@ -383,30 +398,43 @@ export function admissionOrder(rawNodes, readyIds, skips = {}) {
 }
 
 /**
- * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_heavy (every agreed slot
- * is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed slots }.
+ * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_slot (every agreed task
+ * slot is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed
+ * slots }. `exclude`: ready ids this round must not admit (the supervisor's later rounds of one tick: already stepped).
+ * `occupied`: ids that hold a slot (and their `owns`) whatever their state.
  * ASTF-129: no host reading holds a round; a legacy `capacity.hold` is ignored.
  * `skips` in -> `skips` out: a ready node passed over in a round that admitted someone else gains one; an admitted or no-longer-ready node is dropped. Light nodes need no slot.
  */
-export function planAdmissions(rawNodes, { capacity, skips = {} } = {}) {
+export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [], occupied = [] } = {}) {
   const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));
-  const { ready } = evaluateReadiness(rawNodes);
+  const out = new Set(exclude);
+  const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));
   const slots = Number.isSafeInteger(capacity?.heavy) ? capacity.heavy : 0;
   const held = [], admit = [];
   const order = admissionOrder(rawNodes, ready, skips);
-  let heavyBusy = nodes.filter((n) => n.state === 'running' && n.class === 'heavy').length;
-  const owned = new Set(nodes.filter((n) => n.state === 'running').flatMap((n) => n.owns));
+  // `occupied`: ids holding a slot whatever their state reads (the supervisor's reservations and live work, ASTF-143); a node's
+  // state still decides only readiness
+  const busy = nodes.filter((n) => n.state === 'running' || occupied.includes(n.id));
+  let heavyBusy = busy.filter((n) => n.class === 'heavy').length;
+  const owned = busy.flatMap((n) => n.owns);
   for (const id of order) {
     const n = by.get(id);
-    if (n.owns.some((o) => owned.has(o))) { held.push({ id, reason: 'held_reservation' }); continue; }
-    if (n.class === 'heavy' && heavyBusy >= slots) { held.push({ id, reason: 'held_heavy' }); continue; }
+    if (n.owns.some((o) => owned.some((p) => ownsOverlap(o, p)))) { held.push({ id, reason: 'held_reservation' }); continue; }
+    if (n.class === 'heavy' && heavyBusy >= slots) { held.push({ id, reason: 'held_slot' }); continue; }
     if (n.class === 'heavy') heavyBusy += 1;
-    for (const o of n.owns) owned.add(o);
+    owned.push(...n.owns);
     admit.push(id);
   }
   const next = {};
   for (const h of held) next[h.id] = (skips[h.id] > 0 ? skips[h.id] : 0) + (admit.length ? 1 : 0);
   return { admit, held, skips: next };
+}
+/** Two owned paths conflict when equal or when one contains the other (`src` and `src/a.txt`); compared by path segment, case
+ * folded (a case-insensitive filesystem makes `SRC` and `src` one path; folding errs toward holding). */
+export function ownsOverlap(a, b) {
+  const seg = (p) => String(p).normalize('NFD').toUpperCase().toLowerCase().split('/').filter((s) => s !== '' && s !== '.'); // ς/σ/Σ and composed/decomposed alike
+  const x = seg(a), y = seg(b), n = Math.min(x.length, y.length);
+  return x.slice(0, n).every((s, i) => s === y[i]);
 }
 const pick = (obj, keep) => Object.fromEntries(Object.entries(obj).filter(([k]) => keep.has(k)));
 
@@ -423,6 +451,7 @@ const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k])
 const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
   maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
+/** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 /** ASTF-189: `worktree_not_a_repo` (git cannot place `dir`, a transient failure included), `worktree_not_toplevel` (a directory
  * inside another checkout) or null (`dir` is its repository's top level). Never null on a failed probe. */
 function topLevelProblem(dir) {
@@ -434,7 +463,6 @@ function topLevelProblem(dir) {
   try { return canon(top.stdout.replace(/\r?\n$/, '')) === canon(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; }
 }
 
-/** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean, its repository's top level. Returns problem codes ([] = ok). */
 export function worktreeProblems(t) {
   if (!existsSync(t.worktree) || !statSync(t.worktree).isDirectory()) return ['worktree_missing'];
   const head = git(t.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -498,13 +526,27 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   let gateRan = null;
   // only a gate that RAN for THIS run counts (a refusal records a GATE note with ok false; a state of another run is no answer)
   try { gateRan = gateRanOf(JSON.parse(readFileSync(statePath, 'utf8')), t.run_id); } catch { gateRan = null; }
-  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
+  const attemptsAlive = status && !statusError ? liveAttemptsAlive(status) : null;
+  // `attempts_live`: an engine attempt (a proof runner after every node finished, say) whose process group may still run
+  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan, workAlive: attemptsAlive }), ...(attemptsAlive === true ? { attempts_live: true } : {}),
+    plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 /** ASTF-189: whether engine state `S` records a gate that RAN (ok) for run `runId`: true | false, or null when `S` is not that run's. */
 export function gateRanOf(S, runId) {
   if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;
   return S.events.some((e) => e?.type === 'GATE' && e.ok === true);
+}
+/**
+ * ASTF-143: whether any attempt the engine status lists as live (`live_attempts`) may still run: false only when every one has a
+ * recorded process group proven gone (no member exists: a signal-0 probe answers ESRCH); null (unknown) without the list or on a
+ * platform without process groups. A reused group id reads as alive: the safe direction (the slot stays held). Probe only, never
+ * a signal (the read-only rule: no engine module is imported).
+ */
+export function liveAttemptsAlive(status) {
+  if (process.platform === 'win32' || !Array.isArray(status?.live_attempts) || status.live_attempts.length === 0) return null;
+  const gone = (pgid) => { if (!Number.isInteger(pgid) || pgid <= 0) return false; try { process.kill(-pgid, 0); return false; } catch (e) { return e?.code === 'ESRCH'; } };
+  return status.live_attempts.some((a) => !gone(a?.pgid));
 }
 
 /** Full read-only verification of a manifest file: parse + validate + digest + binding + unlisted-plan scan. */
@@ -584,6 +626,8 @@ export function verifyWave(manifestPath) {
  * The readiness nodes of a wave's tickets. PR-2 (S2-min): a ticket is never ticket-wide heavy (frozen: `class: 'heavy'` for
  * every ticket, which charged a heavy slot for a ticket's whole life, LLM think time included); heavy is a per-OPERATION class,
  * admitted when the operation starts through the host claim store (`host-admit.mjs run`), so a ticket node is `light` here.
+ * The batch's agreed TICKET slots (`heavy_slots`, ASTF-143) are the supervisor's: it alone knows, from its journal, which ticket
+ * holds one (slotAccounting); this read-only status reports readiness, not slot use.
  */
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
@@ -617,46 +661,91 @@ export function dispatchedOps(ops) {
 const NOT_RUN = new Set(['nothing_ran', 'held']);
 
 /**
- * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND are in `t`'s base by HISTORY, so a
- * dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's first dispatch
- * (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its declared
- * branch, and the evidence must be an ancestor of that branch:
- *   merged      the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash alike).
- *               Nothing else counts: a branch stacked on the dependency's head but not rebased onto the merged base waits.
- *   ship_ready  the dependency's head: its PUBLISHED commit (`states[dep].head`, the journal's candidate-bound commit) when one is
- *               recorded, else `refs/heads/<branch>` from its worktree when it exists (then clean, git-ignored files aside: work
- *               not yet in its one SHIP commit is no head), else from the dependent's repository (a removed worktree; shared refs).
- * The action that satisfies it is always available: rebase (or merge) the dependent onto that commit. Anything unprovable is not
- * stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
- * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a dependency ref reset
- * before publication, a revert committed onto the dependent's branch, a worktree switched after the check) is a documented
- * residual, as for the engine's base checks (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is
- * inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
+ * ASTF-143: THE reservation state of a supervised batch, and its one reconciliation. `entries` is the ordered list the journal
+ * persists (`J.doc.slots`: `[{ id, running }]`, oldest grant first). Its contract:
+ * - a slot is only ever GRANTED by admission (`grantable`: fewer entries than the agreed `heavy_slots`, no `owns` overlap with any
+ *   entry), and every new task launch needs its ticket to hold an entry (`mayLaunch`);
+ * - `running` is the last POSITIVE evidence about the ticket's work: true when the engine reports it running (`evidence: 'runs'`)
+ *   or an unsettled task op of it has a live process group; false only on positive idle evidence. An unreadable ticket
+ *   (`'unknown'`) keeps both its entry and its last `running` value, so a failed read never drops a slot or ownership protection;
+ * - work that runs without an entry (resumed outside the supervisor, recovered) is ADOPTED: an entry is appended, even beyond the
+ *   agreed number, because it already runs. Idle entries beyond the agreed number are then released, newest first;
+ * - an entry ends only on positive evidence that it is not needed: the ticket is SHIPPED (`shipped`: the supervisor's journal
+ *   record after publication and CI verification, merged too under Automatic Merge; the engine's SHIP_READY keeps the entry while
+ *   the wave publishes), failed, waiting for the owner or prepared (or Blocked: the caller's state), or pending with nothing in
+ *   flight and either not ready (a dependency failed after it started) or never dispatched (a first launch held, ran nothing,
+ *   or gated by ASTF-142). The supervisor also ends one when a step parks with nothing in flight. Work after SHIPPED (owner merge,
+ *   deployment monitoring, tracker closure) holds no entry; corrective execution is admitted again like any task.
+ * Launches wait only on RUNNING entries (`mayLaunch`), never on idle ones: no circular wait can form among reservations.
+ * `nodes`: [{ id, state, evidence, shipped }] (state: this tick's readiness state, Blocked and ship-ready records overlaid);
+ * `opsOf(id)`: the ticket's journal ops; `ready`: ids ready at tick start; `groupAlive(op)`; `publishing`: the wave publishes.
+ */
+export function reconcileSlots({ entries, nodes, opsOf, ready, slots, groupAlive = () => true, publishing = false }) {
+  const byId = new Map(nodes.map((n) => [n.id, n])), prior = new Map(entries.map((e) => [e.id, e]));
+  const out = [];
+  const facts = (id) => {
+    const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id);
+    const liveOp = ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o));
+    const unknown = n.evidence === 'unknown' && !liveOp;
+    const running = n.evidence === 'runs' || liveOp ? true : unknown ? (prior.get(id)?.running === true) : false;
+    // in flight: an unsettled task op that was launched, or an unreleased intent of a ticket still admissible
+    const inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));
+    return { n, ops, running, unknown, inFlight };
+  };
+  for (const e of entries) {
+    const { n, ops, running, unknown, inFlight } = facts(e.id);
+    // SHIPPED is the slot's release milestone (PO 2026-12-03): the engine's SHIP_READY keeps the entry while the wave publishes
+    // (publication, CI verification and, under Automatic Merge, the merge run inside it) until the supervisor records the ticket
+    // shipped (`shipped`: its journal ship-ready record). Without publication nothing follows SHIP_READY: the owner hands over
+    const executing = !n.shipped && ((n.state === 'ship_ready' && publishing) || (n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops)))));
+    const needed = running || unknown || executing;
+    if (needed) out.push({ id: e.id, running, ...(unknown ? { unknown: true } : {}) });
+  }
+  for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true }); // adopted: it already runs
+  // above the agreed number (adoption): idle entries go, newest first; running ones cannot be undone and drain by themselves
+  // (an unreadable entry is never trimmed: its work may run, and its ownership protection stays)
+  for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running && !out[i].unknown) out.splice(i, 1);
+  return out.map(({ id, running }) => ({ id, running }));
+}
+
+/** ASTF-143: whether a ticket holding no entry may be granted one now: a free slot and no `owns` overlap with any entry's ticket. */
+export function grantable({ id, entries, slots, ownsOf }) {
+  if (entries.some((e) => e.id === id)) return null;
+  if (entries.length >= slots) return 'held_slot';
+  return entries.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;
+}
+
+/**
+ * ASTF-143: whether ticket `id` (holding an entry) may launch new task work now: the other RUNNING entries plus this one stay within
+ * `heavy_slots`, and none of them owns an overlapping path. `isRunning(id)`: the entry's `running`, refreshed by launches made in
+ * this tick. Idle entries never hold a launch, so two idle holders cannot wait on each other.
+ */
+export function mayLaunch({ id, entries, slots, ownsOf, isRunning }) {
+  if (!entries.some((e) => e.id === id)) return 'held_slot';
+  const others = entries.filter((e) => e.id !== id && isRunning(e.id));
+  if (others.length + 1 > slots) return 'held_slot';
+  return others.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;
+}
+
+/**
+ * ASTF-142: the dependencies of `t` that are MERGED (the only state that satisfies a code dependency, PO 2026-12-03) AND are in
+ * `t`'s base by HISTORY, so a dependent starts on a correctly rebased base, never on a stale one. Checked until the dependent's
+ * first dispatch (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its
+ * declared branch, and the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash
+ * alike) must be an ancestor of that branch. Nothing else counts: a branch stacked on the dependency's head but not rebased onto
+ * the merged base waits. The action that satisfies it is always available: rebase (or merge) the dependent onto that commit.
+ * Anything unprovable is not stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
+ * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a revert committed onto
+ * the dependent's branch, a worktree switched after the check) is a documented residual, as for the engine's base checks
+ * (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is inside its own review range. Read-only git,
+ * scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
  */
 export function stackedDeps(t, byKey, states) {
   const out = [], mine = `refs/heads/${t.branch}`;
   const on = git(t.worktree, ['symbolic-ref', '-q', 'HEAD']);
   if (on.status !== 0 || on.stdout.trim() !== mine) return out;
   const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;
-  for (const d of t.deps) {
-    const dep = byKey.get(d), st = states[d]?.state;
-    if (!dep) continue;
-    if (st === 'merged') { if (ancestor(states[d].merge)) out.push(d); continue; }
-    if (st !== 'ship_ready' || t.dep_mode === 'merged') continue;
-    let head;
-    if (typeof states[d].head === 'string') head = states[d].head;
-    else {
-      const ref = `refs/heads/${dep.branch}^{commit}`;
-      let r;
-      if (existsSync(dep.worktree)) {
-        const ws = git(dep.worktree, ['status', '--porcelain', '--untracked-files=all']); // never the repo's showUntrackedFiles=no
-        if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
-        r = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-      } else r = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-      head = r.status === 0 ? r.stdout.trim() : '';
-    }
-    if (ancestor(head)) out.push(d);
-  }
+  for (const d of t.deps) if (byKey.get(d) && states[d]?.state === 'merged' && ancestor(states[d].merge)) out.push(d);
   return out;
 }
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;

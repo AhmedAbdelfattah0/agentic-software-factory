@@ -94,8 +94,8 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    level of the dependency's CONTRACT (interfaces, tables and files the contract
    names); workers read the merged dependency's actual code at BUILD time, so no
    plan edit is needed. Its queue state is `waiting` until the dependency holds
-   for its `dep_mode` (merged, or SHIP_READY with its branch stacked on the
-   dependency's committed head), then it runs automatically with the approved plan as is: `waiting` is an
+   for its `dep_mode` (merged into the required base, with its branch rebased onto
+   it; SHIP_READY or an unmerged SHIPPED never satisfies it), then it runs automatically with the approved plan as is: `waiting` is an
    execution state, not an approval state. If, after the dependency merges, the
    approved plan can no longer be executed as written (a material change to
    requirements, scope, contract or security), the ticket returns to the owner
