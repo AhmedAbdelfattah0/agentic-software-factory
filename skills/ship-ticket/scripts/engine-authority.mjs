@@ -23,9 +23,9 @@ import { isProxy } from 'node:util/types';
 const BOUND_ON_INIT = ['START', 'DAG_BOUND'];
 
 /** Whether attempt `a` may still be running code ('unknown' is re-probed on its group). */
-const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
-/** ASTF-133: whether the last observation proved nothing dispatched could run (the trust rule's own predicate, `through`). */
-export const authorityQuiescent = (S) => (S.authority?.through ?? -1) === (S.attempts ?? []).length;
+// ASTF-133: a terminal attempt whose leftover process group (engine-quiesce leftover_process) is PROVEN alive may still run
+// code, so a line appearing then is not trusted; an unknown probe (Windows: no group probe) keeps the earlier rule
+const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status) || (a.leftover_process !== undefined && isAlive(a.pgid) === true));
 
 /**
  * Classify every authority line of `planText` not seen before (trusted or untrusted), then advance
@@ -82,28 +82,15 @@ export function authorizes(S, by, { reserved = false } = {}) {
 }
 
 /**
- * ASTF-133 (B-08): whether a RETRY of a new original review may follow the last review of run `S` at `candidate`, and
- * whether it is reserved for the owner. Eligible only when a new original review is the remedy: an accepted PASS whose
- * candidate moved since, a terminal (overflow) or repair-less original FAIL or a FAILed
- * confirmation once the candidate changed. A FAIL with its repair or confirmation still owed is not eligible (the bounded
- * loop continues). Reserved when a review of the current execution failed its security or attack outcome.
- * -> { eligible, reserved, why }
+ * ASTF-133 (B-08): whether a new original review after the last one is reserved for the owner's RETRY: a review of the current
+ * execution (since the last original) recorded a failed security or attack outcome or a FAILed security-control row
+ * (the record field security_failed, gate.mjs / engine-gates.mjs). A factory RETRY is then refused; any other RETRY keeps the engine's existing
+ * rules (the review gate's chain, repair and freeze checks are unchanged).
  */
-export function retryClass(S, candidate) {
-  const chain = S.review_chain ?? [], last = chain.at(-1);
-  if (!last) return { eligible: false, reserved: false, why: 'no review has run' };
+export function retryReserved(S) {
+  const chain = S.review_chain ?? [];
   const start = chain.map(r => r.kind).lastIndexOf('original');
-  const reserved = chain.slice(Math.max(0, start)).some(r => r.security_failed === true);
-  const out = (eligible, why) => ({ eligible, reserved, why });
-  if (last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind))
-    return last.candidate_id !== candidate ? out(true, 'the reviewed candidate moved')
-      : out(false, 'the last review PASSed on the current candidate and plan');
-  // a FAIL's new review must judge changed work (the progress rule): re-sampling a reviewer on the same candidate is the owner's
-  const changed = last.candidate_id !== candidate ? null : 'the candidate is the one that FAILed: change the work first (a re-review of the same candidate is the owner\'s)';
-  if (last.kind === 'original' && last.outcome === 'FAIL') return !(last.overflow || !(last.fix_findings ?? []).length) ? out(false, 'the FAIL\'s finding-bound repair is owed')
-    : changed ? out(false, changed) : out(true, 'a terminal or repair-less FAIL, on changed work');
-  if (last.kind === 'confirmation' && last.outcome === 'FAIL') return changed ? out(false, changed) : out(true, 'a FAILed confirmation, on changed work');
-  return out(false, `the ${last.kind} record still owes its next step`);
+  return chain.slice(Math.max(0, start)).some(r => r.security_failed === true);
 }
 
 /** Trusted authority events of `kind` (parsed), in observation order. */
@@ -117,7 +104,7 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
  * unit review execution), or null; `forged` counts untrusted matches.
  */
 export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
-  // a RETRY of a final review is routine (the gate re-checks retryClass for a factory one); a unit's RETRY is the owner's (`reserved`)
+  // a RETRY of a final review is routine (the gate refuses a factory one when retryReserved); a unit's RETRY is the owner's (`reserved`)
   const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
   return { retry: trustedEvents(S, 'RETRY').find(match) ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }

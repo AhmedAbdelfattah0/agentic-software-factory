@@ -480,33 +480,19 @@ mutates nothing.
 **Authority classes (ASTF-133, B-08).** `init` records `authority_model: 2`. `authorized_by` is then a
 recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`: `owner` or `factory`,
 optionally `:<detail>`), not proof of identity: whether a line is authority at all stays the trust rule's
-(appended while nothing dispatched could run). A label outside the vocabulary authorizes nothing. A
-`factory` line authorizes a routine new original review; a security waiver (`SECURITY_WAIVER`,
-`TEST_KIND_WAIVER`), a `SECURITY_ADDENDUM`, a unit's RETRY and a `UNIT_CLEAR` need `owner` (a `factory`
-one is reported unauthorized or as a conflict). `authority_model` is a state flag, not a policy version:
-a state without it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and
-a new run's rules are those of the engine copy it pinned at init (ASTF-131). Scope expansion is refused
-because no Factory event changes the plan, the DAG or a write set.
-- `retry --review-execution <new id> --reason <why> --by owner|factory[:<detail>]` writes, through the
-  engine's outbox while nothing dispatched may run (the trust rule's `through`, and no terminal attempt
-  whose leftover process group is not proven gone), the RUN-STATE `RETRY` of a new original review after
-  the last original. A factory one is eligible only where a new original review is the remedy
-  (engine-authority `retryClass`: an accepted PASS whose candidate moved, a terminal or repair-less
-  original FAIL or a FAILed confirmation once the candidate changed; never while a repair or
-  confirmation is owed); a review of the current execution that failed its security or attack outcome
-  makes it the owner's (`retry_reserved`; the engine sees only those recorded outcomes, so a FAIL that
-  carries a security finding under a PASS security outcome is still the owner's by rule, and the
-  orchestrator records no factory RETRY for it). The review gate re-checks a factory line however it
-  was appended. Recording is idempotent per predecessor: an observed unused RETRY is reused, an
-  undelivered one (a failed RUN-STATE append) is re-delivered, and `delivered` reports whether it
-  reached RUN-STATE. A reason is one line without a fence, a comment marker or a plan-block keyword.
-- `engine-accepted.mjs next` names the factory RETRY at an eligible REVIEW stop (`stop_class:
-  off_happy_path`, `facts.retry`), says why when it is not yet eligible, keeps a reserved stop with the
-  owner, and then dispatches the review a trusted RETRY authorizes. The supervisor records the factory
-  RETRY itself only after a PASS whose candidate moved; after a FAIL it asks (`requestAuthority`).
-  Post-freeze drift is settled the same way by hand (`retry`, then the review); its automatic sequence
-  and the moved-base RETRY (a remote base move leaves the candidate unchanged, so `retryClass` refuses a
-  factory line) are ASTF-135's.
+(appended while nothing dispatched could run; a terminal attempt whose leftover process group is proven
+alive counts as running, an unknown probe keeps the earlier rule). A label outside the vocabulary
+authorizes nothing. A `factory` RETRY authorizes a new original review under the review gate's unchanged
+rules (probe P4: a drift RETRY recorded `factory:bounded-retry`), except after a recorded security failure
+of the execution (`security_failed`: a failed security or attack outcome, or a FAILed effective
+security-control row; engine-authority `retryReserved`), when only the owner's RETRY does. A security
+waiver (`SECURITY_WAIVER`, `TEST_KIND_WAIVER`), a `SECURITY_ADDENDUM`, a unit's RETRY and a `UNIT_CLEAR`
+need `owner` (a `factory` one is reported unauthorized or as a conflict). The engine writes no authority
+line itself, and no Factory event changes the plan, the DAG or a write set, so scope expansion stays the
+owner's. `authority_model` is a state flag, not a policy version: a state without it (a run initialized
+before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules are those of the
+engine copy it pinned at init (ASTF-131). The engine sees only recorded outcomes, so a FAIL carrying a
+security finding under a PASS security outcome stays the owner's by the table below.
 
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
@@ -811,7 +797,7 @@ New codes: `identity_changed` (the remote names another repository, another host
 `base_unverified`, `base_remote_unavailable`, `base_moved_remote` (a rewind below the freeze sha)
 and `base_moved_local`. Every refusal is a judgment point and none latches. The gate records only
 its `GATE` line: no freeze, SHIP_READY, review record, proof or security record. To recover,
-restore the URL and retry. A `base_moved_remote` after the freeze needs an owner RETRY (ASTF-135 makes base recovery the Factory's; the new
+restore the URL and retry. A `base_moved_remote` after the freeze needs an owner RETRY (the new
 original review freezes the head as it is then). A moved merge base needs a new run.
 
 The load invariant `identity_state_missing` is one-way. The policy flag and `config.repoIdentity`
@@ -1017,15 +1003,17 @@ within the round it already holds. Counters are never reset.
 **Who takes a judgment point.** One table, so no code is guessed. "Factory" means the orchestrator resolves
 it inside the approved scope under the corrective-iteration rule in `SKILL.md` "Bounded repair"; "Owner"
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
-engine messages (`rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
+engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
+`review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
 not list goes to the OWNER (fail closed).
 
 | Judgment code | Goes to | Why |
 |---|---|---|
 | `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
 | `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `review_terminal` (an overflow FAIL), `post_freeze_drift` | Factory | a bounded new review: write the root-cause assessment, change the work, then record the `RETRY` with `retry --by factory:bounded-retry` under the progress rule (a moved candidate and post-freeze drift included; the engine refuses it while a repair is owed or for the candidate that FAILed). The owner when a review of the execution failed its security or attack outcome (`retry_reserved`), when the FAIL carries a security finding on any ticket tier, when the base moved, or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
-| `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit` | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the candidate moved because of post-freeze drift or a moved base, or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
+| `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
 | unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |

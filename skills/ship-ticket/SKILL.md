@@ -391,14 +391,13 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   confirmation finding never opens another repair cycle inside that execution. A
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
-  assessment written first ([references/review.md](references/review.md)); on an engine run it is recorded with
-  `run-engine.mjs retry --review-execution <new id> --reason <why> --by factory`, and so is the `RETRY` an overflow
-  FAIL (`review_terminal`), a confirmation FAIL, a moved candidate or post-freeze drift needs once the work changed
-  (ASTF-133: `authorized_by` is `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the
-  engine refuses a factory RETRY while a repair is owed or of the candidate that FAILed). Any security review, a stale
-  or disputed security review, any FAIL carrying a security finding on any ticket tier and a `RETRY` for a moved base
-  stay with the owner, as do a security waiver, a security addendum, a unit's RETRY and a `UNIT_CLEAR` (the engine
-  refuses a `factory` one).
+  assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
+  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing, and the engine refuses a
+  factory RETRY after a recorded security failure of the execution, and a factory security waiver, addendum, unit RETRY
+  or `UNIT_CLEAR`). Any
+  security review, a stale or disputed security review, any FAIL carrying a
+  security finding on any ticket tier, an overflow FAIL (`review_terminal`), and
+  a `RETRY` for post-freeze drift or a moved base stay with the owner.
 
 Read-only checks and execution-record appends do not spend either limit. A Design
 Contract expansion is never counted as a repair; it is **WAIT_FOR_USER** for the
@@ -672,10 +671,9 @@ The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`run-engine.mjs retry --by factory:bounded-retry` once the work changed,
-bounded by the progress rule; the round total is telemetry) under the corrective-iteration rule, and so do an overflow FAIL,
-post-freeze drift and a moved candidate (ASTF-133; the engine refuses a factory RETRY while a repair is owed or of the candidate
-that FAILed). A failed security or attack review, a security finding, a moved base, units and an ownership conflict stay with the owner. There is
+non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
+under the corrective-iteration rule; a security finding, drift, a moved base,
+units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
@@ -863,8 +861,7 @@ data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
 owner for an owner-reserved class (security, approval, ownership,
-a security or moved-base `RETRY`, any security review or finding; a drift or moved-candidate `RETRY` is the
-Factory's, ASTF-133), for any category listed above, when the cause
+a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
@@ -956,7 +953,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, drift and a moved candidate included; the owner's for security or a moved base) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, the owner's for drift, security or a moved base) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay

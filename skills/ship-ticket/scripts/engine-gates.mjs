@@ -14,7 +14,7 @@ import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { retryEvent, securityEvents, waiverState, retryClass, classedAuthority, actorClass } from './engine-authority.mjs';
+import { retryEvent, securityEvents, waiverState, retryReserved, classedAuthority, actorClass } from './engine-authority.mjs';
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -235,13 +235,11 @@ async function reviewGate(E, input, candidate) {
       + 'so it is not owner authority; once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused)`]);
-    // ASTF-133 (B-08): a factory RETRY authorizes only a routine new review: the remedy must be a new original review, and a
-    // security FAIL's RETRY is the owner's (an owner line, or an older run's, keeps its rule)
-    if (classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
-      const rc = retryClass(S, candidate);
-      if (!rc.eligible || rc.reserved) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: `
-        + (rc.reserved ? 'a review of this execution failed its security outcome, so a new review needs the owner\'s RETRY' : rc.why)]);
-    }
+    // ASTF-133 (B-08): after a recorded security failure of this execution a new review needs the OWNER's RETRY: a factory one
+    // is refused (any other RETRY keeps the gate's existing rules below)
+    if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory' && retryReserved(S))
+      return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: a review of this execution `
+        + 'failed its security or attack outcome or a security-control row, so a new review needs the owner\'s RETRY']);
   }
   if (S.freeze && !retry && !byGeneration && candidate !== S.freeze.candidate) {
     return gateNo('stale_candidate', [`the work tree is ${candidate}, frozen is ${S.freeze.candidate}: unexpected drift after the freeze`]);
@@ -272,6 +270,9 @@ async function reviewGate(E, input, candidate) {
     if (disputed) return disputed;
     // What this review covered: ship-ready refuses once the catalog or the addendum set moves past it.
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
+    // ASTF-133: a FAILed effective security-control row is a security failure too (a later factory RETRY is refused)
+    if (input.kind === 'original' && sec.events.pairs.some(pr => (input.primary?.rule_rows ?? []).some(r => r.subject_id === pairKey(pr) && r.outcome === 'FAIL')))
+      v.record.security_failed = true;
     if (input.kind === 'original') disputes = naDisputes(input, sec);
     // B3: every dropped pair's citation must exist (with its :symbol) in the candidate the review (or its confirmation) judges.
     const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it
