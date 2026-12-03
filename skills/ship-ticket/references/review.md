@@ -539,7 +539,8 @@ show no progress, when the second-reviewer cap is spent, when the fix would chan
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
 review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, for an
 overflow FAIL (`review_terminal`), and for a `RETRY` that serves a moved base or drift outside the approved writes. An
-in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133). For Factory-dev
+in-scope post-freeze drift `RETRY` is the Factory's in a run with `authority_model` 2 (`factory:bounded-retry`, probe P4;
+ASTF-133); in an older run all drift stays the owner's. For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
 Never waive a failing
 mandatory gate, never downgrade a severity to meet the limit, and never treat the escalation as approval to
@@ -599,7 +600,7 @@ as every model of that provider: a reviewer of that provider is `reviewer_is_bui
 finding-bound repair, records it, and the confirmation reviews the repaired candidate.
 Any other accepted FAIL (an overflow FAIL, or one with no finding to fix) opens no
 repair. A new original review after a FAIL needs
-a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; the owner's for security, a moved base or drift outside the approved writes) naming its predecessor execution, appended while nothing
+a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included in a run with `authority_model` 2; the owner's for security, a moved base, drift outside the approved writes, or any drift in an older run) naming its predecessor execution, appended while nothing
 dispatched is live (a line that appears while a worker or runner could run is never honoured). Without the engine, the manual
 record above is the fallback. Details: [execution-harness.md](execution-harness.md).
 
