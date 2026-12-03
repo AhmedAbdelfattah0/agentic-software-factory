@@ -405,12 +405,12 @@ test('T9 after the drive, a moved plan narrative or DAG is an owner stop and a d
     stopped(n, code, 'INIT');
     assert.equal(n.out.stop_class, 'owner', name);
     assert.equal(view(fx, { last: d.file }).out.last.usable, false, name);
-    // ASTF-133: an UNRECORDED edit stops as before. A recorded technical one continues (run-engine-amend.test.mjs); this
-    // fixture plan has no §1/§5 sections, so all of it is the objective and even a recorded amendment is refused.
+    // ASTF-133: an UNRECORDED edit stops as before. A recorded technical one continues during the build
+    // (run-engine-amend.test.mjs); here the build is complete, so even a recorded amendment is refused (amend_frozen).
     if (code === 'approval_mismatch') {
       const am = fx.cli('amend', { reason: 'edit', by: 'factory' });
       assert.notEqual(am.status, 0);
-      assert.match(am.stderr + am.stdout, /amend_objective_changed/, name);
+      assert.match(am.stderr + am.stdout, /amend_frozen/, name);
     }
     undo();
   }
