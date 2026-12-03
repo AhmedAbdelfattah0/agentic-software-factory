@@ -1261,7 +1261,7 @@ test('supervisor ASTF-154: a v1 manifest whose Automatic choice predates the cha
   assert.deepEqual(perTicketMerges(x.dir), {});
 });
 
-test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, async (t) => {
+async function shippedOnGreenCi(t, tick) {
   const validateRuns = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge.validate').length;
   const runUntil = async (dir, over, pred) => { for (let i = 0; i < 40 && !pred(); i++) { await tick(opts(dir), deps(dir, over)); } };
   const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
@@ -1271,6 +1271,8 @@ test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes gre
   assert.equal(journal(dir).ship_ready.T1, undefined, 'CI still running: nothing recorded, the ticket keeps its task slot');
   await runUntil(dir, over, () => journal(dir).ship_ready.T1);
   assert.deepEqual([journal(dir).ship_ready.T1.merge, journal(dir).ship_ready.T1.shipped, validateRuns(dir) >= 3], ['awaiting_owner_merge', true, true], 'green: SHIPPED, handed over to the owner');
+  await tick(opts(dir), deps(dir, over));
+  assert.deepEqual((journal(dir).slots ?? []).map((e) => e.id), [], 'SHIPPED releases the task slot');
   const b = await wave(t, [{ key: 'T2' }], { strategy: 'owner' });
   const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
   await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
@@ -1281,4 +1283,16 @@ test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes gre
     await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);
     assert.equal(journal(w.dir).ship_ready.T3.shipped, shipped, `${code}: ${shipped ? 'an owner merge precondition only' : 'unproven assurance is never SHIPPED'}`);
   }
+}
+
+test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, (t) => shippedOnGreenCi(t, tick));
+test('ASTF-143: supervisor mutant shipped-flag-ignored is killed by an assertion', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const from = 'shipped: Boolean(J.doc.ship_ready[x.id])';
+  const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(src.split(from).length - 1, 1, 'mutation site matches exactly once');
+  const file = join(HERE, `supervisor.mutant-shipped-flag-ignored.${process.pid}.mjs`);
+  writeFileSync(file, src.replace(from, 'shipped: false'));
+  t.after(() => rmSync(file, { force: true }));
+  const mutant = await import(pathToFileURL(file).href);
+  await assert.rejects(shippedOnGreenCi(t, mutant.tick), (e) => e instanceof assert.AssertionError, 'the mutant survived');
 });
