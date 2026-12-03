@@ -37,7 +37,7 @@ import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note,
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
-import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
+import { observeAuthority, trustedEvents, malformedRunState, classedAuthority } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
 import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
@@ -222,7 +222,13 @@ function open(ctx, prefer) {
       return E.S;
     },
     /** Classify new RUN-STATE authority lines (the one writer of state.authority). */
-    observe() { observeAuthority(E.S, io.readIfExists(P.plan), E.alive); },
+    observe() {
+      // ASTF-133: in a classed run, a finished attempt whose leftover process group is still the same live group (leader start time
+      // verified; a reused id or an unknown probe is not) may still write: checked BEFORE the plan is read, so no line it wrote
+      // between the read and the check is trusted
+      const leftoverLive = classedAuthority(E.S) && (E.S.attempts ?? []).some(a => a.leftover_process && groupIdentity(a, E.alive) === 'verified');
+      observeAuthority(E.S, io.readIfExists(P.plan), E.alive, { leftoverLive });
+    },
     async commit() {
       // Persistence guard: no attempt leaves the live set except through engine-quiesce.mjs retire().
       const bad = unretired(E.S);

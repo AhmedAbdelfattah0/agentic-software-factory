@@ -23,21 +23,21 @@ import { isProxy } from 'node:util/types';
 const BOUND_ON_INIT = ['START', 'DAG_BOUND'];
 
 /** Whether attempt `a` may still be running code ('unknown' is re-probed on its group). */
-// ASTF-133: a terminal attempt whose leftover process group (engine-quiesce leftover_process) is PROVEN alive may still run
-// code, so a line appearing then is not trusted; an unknown probe (Windows: no group probe) keeps the earlier rule
-const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status) || (a.leftover_process !== undefined && isAlive(a.pgid) === true));
+const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
 
 /**
  * Classify every authority line of `planText` not seen before (trusted or untrusted), then advance
  * `through` when no attempt may still run. A state from before this record trusts only its
  * START/DAG_BOUND lines (both are re-checked against bound digests anyway); a RETRY or UNIT_CLEAR is re-appended.
  */
-export function observeAuthority(S, planText, isAlive) {
+export function observeAuthority(S, planText, isAlive, { leftoverLive = false } = {}) {
   const fresh = !S.authority;
   const A = (S.authority ??= { through: 0, trusted: [], untrusted: [] });
   const R = parseRunState(planText ?? '');
   const rewritten = Boolean(R && A.block && !blockExtends(A.block, R));
-  const tainted = (S.attempts ?? []).length > A.through || rewritten || malformedReason(R) !== null;
+  // ASTF-133: `leftoverLive` (the caller proved, BEFORE reading the plan, that a terminal attempt's leftover process group is
+  // still the same live group: engine-quiesce groupIdentity 'verified') taints this observation and holds `through`
+  const tainted = (S.attempts ?? []).length > A.through || rewritten || malformedReason(R) !== null || leftoverLive;
   for (const e of R?.events ?? []) {
     if (!AUTHORITY_EVENTS.includes(e.event)) continue;
     const line = JSON.stringify(e);
@@ -47,7 +47,7 @@ export function observeAuthority(S, planText, isAlive) {
   }
   if (rewritten) A.rewrites = (A.rewrites ?? 0) + 1;
   if (R) A.block = { length: R.length, digest: R.digest };
-  if (!(S.attempts ?? []).some(a => mayRun(a, isAlive))) A.through = (S.attempts ?? []).length;
+  if (!leftoverLive && !(S.attempts ?? []).some(a => mayRun(a, isAlive))) A.through = (S.attempts ?? []).length;
 }
 
 /** Judgments for a malformed RUN-STATE block in `planText` (empty when well formed or absent). */
@@ -76,21 +76,23 @@ export const classedAuthority = (S) => S?.authority_model === 2;
  * routine (not `reserved`) action, and anything else nothing; an older run keeps its rule (any non-empty label).
  */
 export function authorizes(S, by, { reserved = false } = {}) {
-  if (!classedAuthority(S)) return typeof by === 'string' && by.trim().length > 0;
+  if (!classedAuthority(S)) return typeof by === 'string' && by.length > 0; // the earlier rule, unchanged (callers keep their own checks)
   const c = actorClass(by);
   return c === 'owner' || (c === 'factory' && !reserved);
 }
 
 /**
  * ASTF-133 (B-08): whether a new original review after the last one is reserved for the owner's RETRY: a review of the current
- * execution (since the last original) recorded a failed security or attack outcome or a FAILed security-control row
+ * execution (since the last original) recorded a failed security or attack outcome or a FAILed security-control row, or ended in a
+ * terminal (overflow) FAIL
  * (the record field security_failed, gate.mjs / engine-gates.mjs). A factory RETRY is then refused; any other RETRY keeps the engine's existing
  * rules (the review gate's chain, repair and freeze checks are unchanged).
  */
 export function retryReserved(S) {
   const chain = S.review_chain ?? [];
   const start = chain.map(r => r.kind).lastIndexOf('original');
-  return chain.slice(Math.max(0, start)).some(r => r.security_failed === true);
+  // a terminal (overflow) original FAIL is the owner's too: overflow means unlisted material findings, which may be security ones
+  return chain.slice(Math.max(0, start)).some(r => r.security_failed === true || (r.kind === 'original' && r.outcome === 'FAIL' && r.overflow === true));
 }
 
 /** Trusted authority events of `kind` (parsed), in observation order. */
@@ -106,7 +108,9 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
 export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
   // a RETRY of a final review is routine (the gate refuses a factory one when retryReserved); a unit's RETRY is the owner's (`reserved`)
   const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
-  return { retry: trustedEvents(S, 'RETRY').find(match) ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
+  const trusted = trustedEvents(S, 'RETRY').filter(match);
+  // an owner line wins over a factory line for the same execution (the owner's rescue of a reserved review is never shadowed)
+  return { retry: trusted.find(e => actorClass(e.authorized_by) === 'owner') ?? trusted[0] ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }
 
 // ---- security policy 2: SECURITY_ADDENDUM and SECURITY_WAIVER (AIS-HARNESS-4 Wave B) -----------------
@@ -130,7 +134,7 @@ export function securityEvents(S) {
   const nodes = S.nodes ?? {};
   const pairs = (S.config?.controlCoverage ?? []).map(p => structuredClone(p));
   const effective = new Set(pairs.map(pairKey)), specs = new Set(pairs.flatMap(p => p.specs.map(specKey)));
-  const addenda = [], conflicts = [], outside = [], seen = new Map();
+  const addenda = [], conflicts = [], outside = [], unclassed = [], seen = new Map();
   const mine = (e) => e.run_id === S.run_id;
   for (const line of S.authority?.trusted ?? []) {
     const e = JSON.parse(line);
@@ -141,8 +145,8 @@ export function securityEvents(S) {
       continue;
     }
     // ASTF-133: a security addendum is owner authority (ASTF-134 decides whether additive controls become routine)
-    if (!authorizes(S, e.authorized_by, { reserved: true })) {
-      conflicts.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum is reserved for the owner` });
+    if (!authorizes(S, e.authorized_by, { reserved: true })) { // adds nothing, never a permanent conflict: a later owner line with this id applies
+      unclassed.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
       continue;
     }
     if (seen.has(id)) {
@@ -170,7 +174,7 @@ export function securityEvents(S) {
   }
   return { pairs, addenda, waivers: trustedEvents(S, 'SECURITY_WAIVER').filter(mine),
     forged: { addenda: untrustedEvents(S, 'SECURITY_ADDENDUM').filter(mine), waivers: untrustedEvents(S, 'SECURITY_WAIVER').filter(mine) },
-    conflicts, outside };
+    conflicts, outside, ...(classedAuthority(S) ? { unclassed } : {}) }; // an older state's shape is unchanged
 }
 
 /**
@@ -185,9 +189,10 @@ export function waiverState(S, sec, candidate) {
   // ASTF-133: a waiver is reserved for the owner; a trusted line of another class waives nothing and is reported unauthorized
   const owned = (e) => authorizes(S, e.authorized_by, { reserved: true });
   const waived = [...new Set(sec.waivers.filter(e => match(e) && owned(e)).map(e => `${e.boundary}:${e.control}`))].sort();
-  const unauthorized = [...new Set([...sec.forged.waivers, ...sec.waivers.filter(e => !owned(e))].filter(match).map(e => `${e.boundary}:${e.control}`))]
-    .filter(k => !waived.includes(k)).sort();
-  return { waived, unauthorized };
+  const unauthorized = [...new Set(sec.forged.waivers.filter(match).map(e => `${e.boundary}:${e.control}`))].filter(k => !waived.includes(k)).sort();
+  // a trusted line of another class (ASTF-133): not owner authority, reported with its own reason
+  const unclassed = [...new Set(sec.waivers.filter(e => match(e) && !owned(e)).map(e => `${e.boundary}:${e.control}`))].filter(k => !waived.includes(k)).sort();
+  return { waived, unauthorized, ...(classedAuthority(S) ? { unclassed } : {}) }; // an older state's shape is unchanged
 }
 
 // ---- S-01b2 test-kind waivers: TEST_KIND_WAIVER (design rev 5 §4) -----------------------------------

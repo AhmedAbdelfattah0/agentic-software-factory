@@ -480,14 +480,18 @@ mutates nothing.
 **Authority classes (ASTF-133, B-08).** `init` records `authority_model: 2`. `authorized_by` is then a
 recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`: `owner` or `factory`,
 optionally `:<detail>`), not proof of identity: whether a line is authority at all stays the trust rule's
-(appended while nothing dispatched could run; a terminal attempt whose leftover process group is proven
-alive counts as running, an unknown probe keeps the earlier rule). A label outside the vocabulary
+(appended while nothing dispatched could run; in a classed run, an observation made while a finished
+attempt's leftover process group is still the same live group (its leader's start time verified, checked
+before the plan is read) trusts nothing new; a reused id or an unknown probe does not hold authority back). A label outside the vocabulary
 authorizes nothing. A `factory` RETRY authorizes a new original review under the review gate's unchanged
 rules (probe P4: a drift RETRY recorded `factory:bounded-retry`), except after a recorded security failure
 of the execution (`security_failed`: a failed security or attack outcome, or a FAILed effective
-security-control row; engine-authority `retryReserved`), when only the owner's RETRY does. A security
-waiver (`SECURITY_WAIVER`, `TEST_KIND_WAIVER`), a `SECURITY_ADDENDUM`, a unit's RETRY and a `UNIT_CLEAR`
-need `owner` (a `factory` one is reported unauthorized or as a conflict). The engine writes no authority
+security-control row) or an overflow FAIL (engine-authority `retryReserved`), when only the owner's RETRY
+does (an owner line wins over a factory line for the same execution, and a succession generation does
+not open the review either), and never when the candidate holds a path outside every node's writes. A security
+waiver (`SECURITY_WAIVER` of a catalog pair, `TEST_KIND_WAIVER`), a `SECURITY_ADDENDUM`, a unit's RETRY and a
+`UNIT_CLEAR` need `owner` (a `factory` one adds nothing and is reported unauthorized until the owner's line with the
+same id). The orchestrator applies the same rule to the plan-3b `SECURITY_WAIVER` it reads by hand (ship.md). The engine writes no authority
 line itself, and no Factory event changes the plan, the DAG or a write set, so scope expansion stays the
 owner's. `authority_model` is a state flag, not a policy version: a state without it (a run initialized
 before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules are those of the

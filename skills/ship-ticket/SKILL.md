@@ -397,7 +397,9 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   or `UNIT_CLEAR`). Any
   security review, a stale or disputed security review, any FAIL carrying a
   security finding on any ticket tier, an overflow FAIL (`review_terminal`), and
-  a `RETRY` for post-freeze drift or a moved base stay with the owner.
+  a `RETRY` for a moved base stay with the owner (the engine refuses a factory RETRY after an overflow FAIL or a recorded
+  security failure). A `RETRY` for post-freeze drift is the Factory's (`factory:bounded-retry`, probe P4); its automatic
+  sequence is ASTF-135.
 
 Read-only checks and execution-record appends do not spend either limit. A Design
 Contract expansion is never counted as a repair; it is **WAIT_FOR_USER** for the

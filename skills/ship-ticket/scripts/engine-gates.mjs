@@ -226,6 +226,12 @@ async function reviewGate(E, input, candidate) {
   // PR-4b (C2 (a)): a review-opening succession generation authorizes ONE fresh original naming it (no RETRY is written or synthesized)
   const byGeneration = generationReview(S, input, candidate);
   if (byGeneration && !byGeneration.ok) return byGeneration;
+  // ASTF-133: a succession generation never opens a new review after a reserved stop (a security failure, an overflow FAIL)
+  // unless the owner's RETRY names it
+  if (byGeneration && classedAuthority(S) && retryReserved(S) && input.kind === 'original' && originals.length
+    && !retryEvent(S, input.review_execution, originals.at(-1).review_execution, { reserved: true }).retry)
+    return gateNo('retry_unauthorized', ['a review of this execution failed its security or attack outcome or ended in an overflow FAIL: '
+      + 'a succession generation does not open a new review; the owner\'s RETRY does']);
   let retry = null;
   if (input.kind === 'original' && originals.length && !byGeneration) {
     const predecessor = originals.at(-1).review_execution;
@@ -237,9 +243,18 @@ async function reviewGate(E, input, candidate) {
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused)`]);
     // ASTF-133 (B-08): after a recorded security failure of this execution a new review needs the OWNER's RETRY: a factory one
     // is refused (any other RETRY keeps the gate's existing rules below)
-    if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory' && retryReserved(S))
-      return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: a review of this execution `
-        + 'failed its security or attack outcome or a security-control row, so a new review needs the owner\'s RETRY']);
+    if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
+      if (retryReserved(S)) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: a review of this `
+        + 'execution failed its security or attack outcome or a security-control row, or ended in an overflow FAIL, so a new review needs the owner\'s RETRY '
+        + '(authorized_by "owner" or "owner:<detail>")']);
+      // a factory RETRY never brings paths outside the Design Contract into the frozen candidate (scope expansion is the owner's);
+      // a node's declared inputs (reads) are part of the approved plan too
+      const writes = Object.values(S.nodes).flatMap(n => [...n.writes, ...(n.reads ?? [])]);
+      const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])];
+      const outside = (baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []).filter(p => !exact.includes(p) && !writes.some(w => overlap(p, w)));
+      if (outside.length) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would freeze path(s) outside every node's `
+        + `writes: ${outside.join(', ')}; scope expansion needs the owner's RETRY or a re-approved plan`]);
+    }
   }
   if (S.freeze && !retry && !byGeneration && candidate !== S.freeze.candidate) {
     return gateNo('stale_candidate', [`the work tree is ${candidate}, frozen is ${S.freeze.candidate}: unexpected drift after the freeze`]);
@@ -701,14 +716,14 @@ export async function securityContext(E, candidate) {
   const sp = await securityPlan();
   const catalog = sp.loadCatalog(catalogOptions(E.ctx));
   const events = securityEvents(E.S);
-  const { waived, unauthorized } = waiverState(E.S, events, candidate);
+  const { waived, unauthorized, unclassed } = waiverState(E.S, events, candidate);
   const tuple = { candidate_id: candidate, plan_digest: E.S.plan_digest, catalog_digest: catalog.ok ? catalog.digest : null,
     addendum_set: events.addenda.map(a => a.addendum_id).sort() };
   // F12a: the approved block (bound by the plan digest) and its dropped pairs still not effective (an addendum reopens one).
   const block = sp.parsePlanSecurityBlock(io.readIfExists(E.P.plan) ?? '');
   const na = pendingNa(block, events);
   const formatMismatch = (block?.policy === 3) !== (E.policy?.semantics?.securityObligations === true);
-  return { sp, catalog, events, waived, unauthorized, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
+  return { sp, catalog, events, waived, unauthorized, unclassed, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
 }
 const coverageOf = (sec) => ({ catalog_digest: sec.tuple.catalog_digest, addendum_set: [...sec.tuple.addendum_set] });
 const sameTuple = (a, b) => Boolean(a) && ['candidate_id', 'plan_digest', 'catalog_digest'].every(k => a[k] === b[k])
@@ -732,9 +747,14 @@ export function securityRefusal(sec) {
   const trustedIds = new Set(addenda.map(a => a.addendum_id));
   const open = forged.addenda.filter(e => !trustedIds.has(e.addendum_id));
   if (open.length) return gateNo('addendum_required', open.map(e => `SECURITY_ADDENDUM ${e.addendum_id} appeared while dispatched work could run, so it is not owner `
-    + 'authority and adds nothing; once status shows nothing live, the owner re-appends it as a distinct line'), jp);
+    + 'authority and adds nothing; once status shows nothing live (and no leftover process group of a finished attempt is alive), the owner re-appends it as a distinct line'), jp);
   if (sec.unauthorized.length) return gateNo('waiver_unauthorized', sec.unauthorized.map(k => `a SECURITY_WAIVER of ${k} appeared while dispatched work could run: `
-    + 'not owner authority; once nothing is live the owner re-appends a distinct line'), jp);
+    + 'not owner authority; once nothing is live (and no leftover process group of a finished attempt is alive) the owner re-appends a distinct line'), jp);
+  // ASTF-133: a trusted line of another actor class waives nothing; the owner's line (authorized_by "owner" or "owner:<detail>") does
+  if ((sec.unclassed ?? []).length) return gateNo('waiver_unauthorized', sec.unclassed.map(k => `the SECURITY_WAIVER of ${k} is not signed by the owner: `
+    + 'a waiver needs authorized_by "owner" or "owner:<detail>"; the owner appends it'), jp);
+  const pendingClass = (sec.events.unclassed ?? []).filter(u => !trustedIds.has(u.addendum_id));
+  if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; the owner appends it (the same addendum_id applies)`), jp);
   return null;
 }
 

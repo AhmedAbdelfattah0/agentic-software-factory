@@ -399,7 +399,7 @@ export function clearUnit(E, u) {
   const predecessor = rec.evidence.id;
   // ASTF-133: units are opt-in and their clear stays the owner's (units.md): an owner line in a classed run
   const match = (e) => e.run_id === S.run_id && e.unit === u && e.predecessor === predecessor
-    && authorizes(S, e.authorized_by, { reserved: true }) && typeof e.reason === 'string' && e.reason.trim();
+    && typeof e.authorized_by === 'string' && e.authorized_by.trim() && authorizes(S, e.authorized_by, { reserved: true }) && typeof e.reason === 'string' && e.reason.trim();
   const clear = trustedEvents(S, 'UNIT_CLEAR').find(match);
   if (!clear && untrustedEvents(S, 'UNIT_CLEAR').some(match)) throw coded('unit_clear_unauthorized', `a UNIT_CLEAR for ${u} appeared while `
     + 'dispatched work could run, so it is not owner authority; once status shows nothing live, the owner re-appends a distinct UNIT_CLEAR (e.g. with a timestamp)');

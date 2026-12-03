@@ -115,9 +115,11 @@ concurrently, then join once:
   never be deferred. The acceptance is the owner
   authority of [security-risk.md](security-risk.md) section 5, recorded as a
   `SECURITY_WAIVER` event with `boundary: "plan-3b"`, `control: "<the 3b row's
-  check>"`, `candidate`, `policy_version: 2`, `authorized_by` and `reason`, and
-  appended only while nothing dispatched is live. It matches no catalog pair, so
-  the engine waives nothing with it; the orchestrator reads it here. The PR body
+  check>"`, `candidate`, `policy_version: 2`, `authorized_by` (`owner` or
+  `owner:<detail>`, ASTF-133; the orchestrator refuses any other label, `factory`
+  included) and `reason`, and appended only while nothing dispatched is live. It
+  matches no catalog pair, so the engine waives nothing with it; the orchestrator
+  reads it here. The PR body
   lists every applicable row that is not `verified`;
 - no unrelated user changes would enter the commit.
 
