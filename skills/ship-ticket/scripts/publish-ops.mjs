@@ -12,7 +12,7 @@
  *           content is refused `publish_candidate_mismatch`. No commit yet / dirty -> `parked` (bounded waits): never a
  *           blind recommit.
  *   push    the exact commit OID to refs/heads/<branch> of the run's remote, after verifying the remote names the run's
- *           pinned repository identity (S.base.identity) and the local branch still is that OID. A plain NON-force
+ *           pinned repository identity (S.base.identity) and the local branch still is that OID. A plain NON-force (to the validated URL, ASTF-155)
  *           `git push <remote> <oid>:refs/heads/<branch>` (owner rule SKILL.md "Never force-push without explicit owner
  *           authority": no --force, no --force-with-lease, no `+` refspec). Probe = `git ls-remote <url> refs/heads/<branch>`
  *           (the exact ref line): the OID -> adopted; an ancestor of the OID -> a plain fast-forward push; another OID ->
@@ -67,6 +67,7 @@ import { baseCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
+import { runStateEvents } from './run-state.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -226,6 +227,9 @@ export function planSection(planText, re) {
   return body.length > SECTION_MAX ? `${body.slice(0, SECTION_MAX)}\n\n(truncated; the full section is in the approved plan)` : body;
 }
 const NR = '_not recorded_';
+/** ASTF-155: every rendered list is capped so the required sections always fit (BODY_MAX is a last-resort bound only). */
+const LIST_MAX = 100;
+const capList = (items) => (items.length > LIST_MAX ? [...items.slice(0, LIST_MAX), `… and ${items.length - LIST_MAX} more (the full list is in the run's records)`] : items);
 // the plan template's own headings (plan.md: "## 1. What & why", "## 3. Risks & unknowns") first, then common synonyms
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
@@ -243,14 +247,23 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('## Objective', '', objective || NR, '');
   const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string'))].sort();
   out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
-    writes.length ? `Approved write set: ${writes.map((w) => `\`${w}\``).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`, '');
+    writes.length ? `Approved write set: ${capList(writes.map((w) => `\`${w}\``)).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);
+  // ship.md "the PR body lists the supporting and flagged paths": the PROVE event's scope record (RUN-STATE of the approved plan)
+  const events = planText ? (() => { try { return runStateEvents(String(planText).replace(/\r\n/g, '\n')); } catch { return []; } })() : [];
+  const scope = events.filter((e) => e?.type === 'PROVE' && isObj(e.scope)).at(-1)?.scope;
+  if (scope) {
+    const mat = Array.isArray(scope.material) ? scope.material.map((m) => (typeof m === 'string' ? m : `${String(m?.path ?? '?')}${m?.flag ? ` (${String(m.flag)})` : ''}`)) : [];
+    out.push(`Scope check: ${String(scope.outcome ?? 'outcome not recorded')}${mat.length ? `; supporting and flagged paths: ${capList(mat.map((x) => `\`${x}\``)).join(', ')}` : ''}.`);
+  } else out.push(`Scope check (supporting and flagged paths): ${NR}.`);
+  out.push('');
   const lp = S.local_proof;
   const cmds = lp?.candidate_id === X && Array.isArray(lp.commands) ? lp.commands : [];
   out.push('## Verification', '');
   if (!cmds.length) out.push(`Local proof of this candidate: ${NR}.`);
-  else for (const c of cmds) out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
+  else for (const c of capList(cmds)) if (typeof c === 'string') out.push(`- ${c}`); else out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
   // ASTF-183: a proof of this candidate that failed before SHIP_READY stays visible with its diagnosis (append-only record)
-  for (const f of (Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((x) => x?.candidate_id === X)) {
+  for (const f of capList((Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((x) => x?.candidate_id === X))) {
+    if (typeof f === 'string') { out.push(`- ${f}`); continue; }
     const names = (Array.isArray(f.failed) ? f.failed : []).map((x) => `\`${String(x?.name ?? '?')}\` (${String(x?.class ?? 'unclassified')})`).join(', ') || 'unnamed';
     const dx = (Array.isArray(f.diagnoses) ? f.diagnoses : []).map((d) => String(d?.classification ?? 'undiagnosed')).join(', ');
     out.push(`- earlier failed proof ${String(f.id ?? '')} (${String(f.phase ?? 'unknown phase')}): ${names}; diagnosis: ${dx || 'none recorded'}${f.rerun ? '; re-run' : ''}`);
@@ -267,11 +280,18 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   if (findings.length) {
     const by = {};
     for (const f of findings) { const k = `${String(f?.severity ?? 'unknown')} ${String(f?.disposition ?? 'undisposed')}`; by[k] = (by[k] ?? 0) + 1; }
-    out.push(`Findings across the review rounds: ${Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`).join(', ')}.`);
+    out.push(`Findings across the review rounds: ${capList(Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`)).join(', ')}.`);
   }
   out.push('');
   const re = S.security?.reassessed;
-  out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`, '');
+  out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);
+  // ship.md: "The PR body lists every applicable row that is not verified": the plan-3b waivers recorded for this candidate, and
+  // every stage obligation deferred past this stage (still open)
+  const waivers = events.filter((e) => e?.type === 'SECURITY_WAIVER' && (e.candidate === undefined || e.candidate === X));
+  out.push(waivers.length ? `Security rows not verified (waived): ${capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)).join('; ')}.`
+    : 'Security rows not verified (waived): none recorded.');
+  const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
+  out.push(open.length ? `Open obligations deferred to a later stage: ${capList(open.map((o) => `${String(o.row ?? '?')} -> ${String(o.deferred_stage ?? '?')}`)).join(', ')}.` : 'Open obligations deferred to a later stage: none recorded.', '');
   const limits = firstSection(planText, LIMITS);
   out.push('## Limitations', '', limits || `None stated in the plan (${NR}).`, '');
   out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
@@ -409,7 +429,25 @@ function blockIn(J, ticket, code, reason, extra = {}) {
  * the lock it reads ONLY the journal and the engine state already read; every git/gh command (the commit check included) is a
  * detached launch. At most one new op per call. `sup` = the supervisor's launch protocol { launch, opFiles }.
  */
+/**
+ * ASTF-155: ONE publication owner per run. The first entry to publish a run (a wave tick or the single-ticket `publish`) claims
+ * `<runDir>/publication.owner` exclusively; the other entry parks `publication_owned_elsewhere` and never acts. -> null | parked.
+ */
+export function claimPublication(ctx, t) {
+  const o = ctx?.publicationOwner;
+  if (!o || typeof o.file !== 'function') return null;
+  const file = o.file(t);
+  try { mkdirSync(dirname(file), { recursive: true }); writeDurable(file, { owner: o.id, ticket: t.key, run_id: t.run_id ?? null }); return null; }
+  catch (e) {
+    if (e.code !== 'EEXIST') return { parked: 'publication_claim_unwritable', reason: e.message };
+    const cur = readJson(file);
+    return cur?.owner === o.id ? null : { parked: 'publication_owned_elsewhere', reason: `${cur?.owner ?? 'an unreadable claim'} publishes this run (${file})` };
+  }
+}
+
 export async function publishStep(J, ctx, t, S, n, sup) {
+  const owned = claimPublication(ctx, t);
+  if (owned) return owned;
   const pre = publishPreconditions(S, n);
   if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
   const target = publishTarget(S, t);
@@ -638,7 +676,9 @@ function pushChild(mode, s) {
     if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
   } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
-  const r = git(s.worktree, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', s.remote, `${s.oid}:refs/heads/${s.branch}`], 300000);
+  // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
+  // concurrent `remote set-url` between the check and the push cannot redirect it); same-user `insteadOf` stays the stated limit
+  const r = git(s.worktree, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', rc.url, `${s.oid}:refs/heads/${s.branch}`], 300000);
   const after = remoteRef(s, rc.url);
   if (after.state === 'present' && after.oid === s.oid) return { outcome: 'done', facts: { oid: s.oid } };
   return { outcome: 'ambiguous', reason: `push exit ${r.status ?? r.signal ?? r.error?.code}; the remote ref reads ${after.state}${after.oid ? ` ${after.oid}` : ''}, not ${s.oid}`, facts: { remote: after } };

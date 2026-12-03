@@ -950,10 +950,18 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.notEqual(bodyDigest(b.replace('## Review\n', '## Review  \n')), bodyDigest(b), 'trailing spaces (a Markdown hard break) are content');
   // nothing recorded: every section says so, never a pass; a huge record is capped deterministically
   const bare = publishBody(t, pre, target, {}, '# Widget\n');
-  assert.equal((bare.match(/_not recorded_/g) ?? []).length, 7, bare);
+  assert.equal((bare.match(/_not recorded_/g) ?? []).length, 8, bare);
   assert.ok(!/: pass\b/.test(bare), 'a missing proof is never printed as a pass');
   const huge = publishBody(t, pre, target, { nodes: { n: { writes: Array.from({ length: 9000 }, (_, i) => `src/file-${i}.ts`) } } }, '');
-  assert.ok(huge.length <= 60200 && huge.includes('(truncated at 60000 characters'), String(huge.length));
+  for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(huge.includes(`\n${h}\n`), `a huge record keeps every section: ${h}`);
+  assert.ok(huge.includes('… and 8900 more') && huge.length < 20000, String(huge.length));
+  const withEvents = PLAN_155.replace('<!-- RUN-STATE:END -->', `${JSON.stringify({ type: 'PROVE', scope: { outcome: 'FLAGGED', material: ['src/helper.ts', { path: 'src/z.ts', flag: 'flagged' }] } })}\n`
+    + `${JSON.stringify({ type: 'SECURITY_WAIVER', boundary: 'plan-3b', control: 'rate-limit', candidate: X, authorized_by: 'owner', reason: 'internal only' })}\n<!-- RUN-STATE:END -->`);
+  const d = publishBody(t, pre, target, { ...S, stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
+  assert.ok(d.includes('Scope check: FLAGGED; supporting and flagged paths: `src/helper.ts`, `src/z.ts (flagged)`.'), 'ship.md: the supporting and flagged paths');
+  assert.ok(d.includes('Security rows not verified (waived): plan-3b:rate-limit by owner (internal only).'), 'ship.md: every applicable row not verified');
+  assert.ok(d.includes('Open obligations deferred to a later stage: R1 -> deploy.'));
+  assert.ok(b.includes('Scope check (supporting and flagged paths): _not recorded_.') && b.includes('Security rows not verified (waived): none recorded.'));
   assert.equal(defuseClosingKeywords('resolves https://github.com/a/b/issues/4'), 'resolves (reference only) https://github.com/a/b/issues/4');
   assert.equal(publishTitle('# Fixes #12: widget\n', 'T1'), 'T1: Fixes (reference only) #12: widget', 'the title is defused too');
   assert.equal(planSection('## Limitations\nA\n## Next\nB', /^limitations?\b/i), 'A');
@@ -1028,10 +1036,19 @@ test('ASTF-155: a premature call writes nothing; dirty user work parks the commi
 test('ASTF-155 refusals: an unapproved branch, a HEAD-measured run and a candidate change write nothing; a closing SHIP message parks before the push; a merge base outside the remote base is refused', { skip: SKIP }, async (t) => {
   const zero = (w) => effects(w.dir).filter((e) => /^(git:push|gh:create)$/.test(e.kind)).length;
   const b = pubWorld(t);
-  sh(b.wt, 'checkout', '-q', '-b', 'release'); // the reviewed commit on a branch that is not the ticket's
-  const rb = await publishOnce(b);
-  assert.deepEqual([rb.code, rb.out.code, zero(b)], [2, 'publish_branch_unapproved', 0]);
-  assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, 'refs/heads/release'), '', 'the other branch never reaches the remote');
+  for (const other of ['release', 'feat/T10']) { // a branch without the key, and a SIBLING key (T10 is not T1)
+    sh(b.wt, 'checkout', '-q', '-b', other, b.commit);
+    const rb = await publishOnce(b);
+    assert.deepEqual([rb.code, rb.out.code, zero(b)], [2, 'publish_branch_unapproved', 0], other);
+    assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, `refs/heads/${other}`), '', `${other} never reaches the remote`);
+  }
+  assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, 'refs/heads/feat/T1'), '', 'nor does the ticket branch');
+  // a pinned run whose remote names another repository: refused BEFORE any journal (repairable), nothing pushed
+  const i = pubWorld(t);
+  sh(i.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
+  const ri = await publishOnce(i);
+  assert.deepEqual([ri.code, ri.out.code, zero(i)], [2, 'publish_identity_mismatch', 0]);
+  assert.ok(!existsSync(join(i.dir, 'pubstate', 'publish.T1.run-T1.rtest')), 'no journal: restoring the remote is enough');
   const h = pubWorld(t);
   const S = readState(h.dir, 'T1');
   delete S.base; delete S.config.pinnedBase; delete S.config.base;
@@ -1107,11 +1124,18 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     const stateDir = join(W, 'pubstate');
     const argv = ['publish', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--last', last, '--state-dir', stateDir];
     // 1. the CLI itself is SIGKILLed as soon as the push reached the remote (its detached child finishes alone)
-    const cli = spawn(process.execPath, [join(HERE, 'supervisor.mjs'), ...argv], { env, stdio: 'ignore' });
+    // the run is pinned to a Factory copy at init (ASTF-131): the checkout's supervisor only hands over to that copy, so the
+    // process that holds the journal lock is the PINNED supervisor: launch it directly and kill THAT process
+    const pinnedSup = fileURLToPath(fx.moduleUrl('supervisor.mjs'));
+    const cli = spawn(process.execPath, [pinnedSup, ...argv], { env, stdio: 'ignore' });
     const pushed = () => spawnSync(REAL_GIT, ['--git-dir', o.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).status === 0;
     await waitFor(pushed, 'the push reached the remote');
     cli.kill('SIGKILL');
     await new Promise((r) => cli.on('exit', r));
+    const jdir = join(stateDir, readdirSync(stateDir).find((d) => d.startsWith('publish.T-1.run-1.')));
+    assert.ok(existsSync(join(jdir, 'journal.lock')), 'the journal owner died holding its lock (a real crash at a journal boundary)');
+    const jBefore = JSON.parse(readFileSync(join(jdir, 'journal.json'), 'utf8'));
+    assert.equal(jBefore.ship_ready?.['T-1'], undefined, 'the crash left the publication unrecorded: the resume must finish it');
     // 2. resume: the same command until it reports published (the PR create's response is lost once: lost_create)
     let r, runs = 0;
     do { r = spawnSync(process.execPath, [join(HERE, 'supervisor.mjs'), ...argv], { env, encoding: 'utf8' }); runs += 1; } while (r.status !== 0 && runs < 6);
@@ -1135,3 +1159,23 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     assert.equal(calls.filter((c) => c === 'pr create').length, 1, 'one create attempt');
   });
 }
+
+test('ASTF-155: one publication owner per run: after a wave published the ticket, the single-ticket entry parks and acts on nothing; a completed publication survives a base it can no longer read', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  const J = await settleAll(w.dir);
+  assert.equal(J.ship_ready.T1.publication.pr.number, 100, 'the wave published');
+  const r = await publishOnce(w);
+  assert.deepEqual([r.out.outcome, r.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(r.out));
+  assert.equal(count(w.dir, 'gh:create'), 1, 'no second create');
+  assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 1, 'no second push');
+  // an unpinned run's recorded publication is returned before any live base read
+  const u = pubWorld(t);
+  const S = readState(u.dir, 'T1');
+  delete S.base; delete S.ship_ready.base; delete S.freeze.base; delete S.config.pinnedBase;
+  S.local_proof = { ...S.local_proof, inputs: { merge_base: u.base, base_commit: u.base } };
+  writeState(u.dir, 'T1', S);
+  assert.equal((await publishOnce(u)).out.outcome, 'published');
+  sh(u.bare, 'branch', '-m', 'main', 'trunk'); // the remote base renamed: unreadable as `main` now
+  const again = await publishOnce(u);
+  assert.deepEqual([again.code, again.out.outcome], [0, 'published'], JSON.stringify(again.out));
+});
