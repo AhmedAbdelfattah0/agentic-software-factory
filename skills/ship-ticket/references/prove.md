@@ -282,10 +282,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   gone stays `unknown` (`quiescence_unknown`), as before.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, walked physically, the first regular file with the execute bit; no PATH: unresolved), that
-  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content, plus a `#!` script's
-  interpreter, one level), and the engine runs that resolved path. Each early check's executable is fingerprinted the same
-  way when it runs, and ship-ready requires a fresh prove when it changed. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
-  is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: an interpreter's own interpreter and files reached
+  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content), and the engine runs that
+  resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
+  is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: a script's interpreter and files reached
   through its arguments; the file can still change between the fingerprint and the exec.
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs

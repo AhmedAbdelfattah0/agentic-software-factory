@@ -26,7 +26,6 @@ import { runPolicy } from './engine-policy.mjs';
 import { LIVE, unretired } from './engine-quiesce.mjs';
 import { observeAuthority } from './engine-authority.mjs';
 import { redInvalidJudgments, securityJudgments } from './engine-gates.mjs';
-import { legacyFailures } from './engine-prove.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 
 /**
@@ -258,9 +257,8 @@ export function applyAdoption(S, src, v, roster = src.state.builders ?? []) {
   for (const [id, ev] of Object.entries(v.red)) S.gates.red[id] = structuredClone(ev);
   // B59 (ASTF-183): the archive's proof failures come along (append-only, ids unique per record): an unresolved failure of the
   // same code still holds its proof here
-  // (deduplicated by id: adopting the same archive twice adds nothing). An archive from before B59 has none: its failing local
-  // proof is carried as a legacy record by the same migration the engine applies to its own state.
-  const carried = Array.isArray(src.state.proof_failures) ? src.state.proof_failures : legacyFailures(src.state);
+  // (deduplicated by id: adopting the same archive twice adds nothing)
+  const carried = Array.isArray(src.state.proof_failures) ? src.state.proof_failures : [];
   const have = new Set((S.proof_failures ?? []).map(r => r.id));
   const add = carried.filter(r => !have.has(r.id));
   if (add.length) S.proof_failures = [...(S.proof_failures ?? []), ...structuredClone(add)];

@@ -14,7 +14,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync, chmodSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -194,16 +194,14 @@ test('B59 a signalled early check ran: it is a verification failure, held on the
   refused(fx.gate('prove', {}), 'proof_failure_unresolved');
 });
 
-test('B59 REVIEW refuses a prove whose early-check executable changed since it ran (round 3: the same freshness as ship-ready)', { skip: WIN_SKIP }, async (t) => {
+test('B59 an early check that exits 1 and whose group cannot be proven gone keeps its failure with the judgment', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
-  const tool = join(fx.root, 'lint.sh');
-  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
-  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [tool], files: false, timeout_ms: 30000 }]);
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [NODE, '-e', 'process.exit(1)'], files: false, timeout_ms: 30000 }]);
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  ok(fx.gate('prove', {}));
-  writeFileSync(tool, '#!/bin/sh\n# replaced\nexit 0\n');
-  const r = refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
-  assert.match(r.out.reasons.join(' '), /executable of early check\(s\) lint changed/);
+  const r = await inProc(fx, 'prove', {}, { groupAlive: () => true });
+  assert.equal(r.code, 'quiescence_unknown', J(r));
+  const rec = fx.readState().proof_failures?.[0];
+  assert.deepEqual(rec?.failed.map(f => [f.name, f.class, f.exit_code]), [['early-check lint', 'verification', 1]], 'recorded before the judgment');
 });
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks

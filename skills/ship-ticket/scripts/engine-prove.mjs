@@ -30,7 +30,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { prepare, checkInvocation } from './fast-checks.mjs';
-import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS } from './engine-dag.mjs';
+import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS, openFailure } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
 import { LIVE, retire, retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -75,7 +75,7 @@ export const entryTimeout = (S, c) => estimateMs(earlyChecksOn(S) && c.timeoutMs
  * so the gate module stays unchanged apart from additive hooks. `{ a, result }`, or `{ refusal }` when the group cannot be proven
  * gone (the attempt stays 'unknown' with a quiescence_unknown judgment and nothing is recorded).
  */
-async function runEarlyAttempt(E, node, command, timeoutMs) {
+async function runEarlyAttempt(E, node, command, timeoutMs, sink = null) {
   const a = { attempt_id: 'att-' + randomUUID(), kind: 'proof', node, status: 'intent', started_at: new Date().toISOString() };
   E.S.attempts.push(a);
   await E.commit();
@@ -90,6 +90,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs) {
     launch.release();
     result = await launch.done;
   } catch (e) { result = { exitCode: null, timedOut: false, error: e.message, ...(io.RUNNER_REFUSALS.has(e?.code) ? { error_code: e.code } : {}), quiescent: true }; } // retire() decides
+  if (sink) await recordResult(E, sink, `early-check ${node.replace(/^early-check:/, '')}`, a, result); // B59: the one write site, before retire
   if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) {
     a.status = 'unknown';
     const reason = `cannot prove early-check runner group ${a.pgid ?? a.pid} (${node}) has exited; no early check recorded`;
@@ -126,28 +127,7 @@ const EARLY_OK = ['pass', 'not_declared'];
  * LIMIT (stated): the file can still change between this fingerprint and its exec, and a script's interpreter (#!) and the files
  * it reads through its arguments are not fingerprinted.
  */
-/**
- * B59 follow-up of B02 (ASTF-183): the interpreter a `#!` script runs under, fingerprinted one level deep (`#!/usr/bin/env node`
- * resolves `node` on PATH; `#!/bin/sh` is that file). An in-place interpreter upgrade (the same path, new bytes) thus changes a
- * script's identity. Null for a binary, an unreadable first line, or an interpreter that does not resolve.
- */
-function interpreterOf(p, env, cwd, platform) {
-  let line;
-  try {
-    const fd = openSync(p, 'r'), buf = Buffer.alloc(256);
-    try { line = buf.subarray(0, readSync(fd, buf, 0, 256, 0)).toString('utf8'); } finally { closeSync(fd); }
-  } catch { return null; }
-  if (!line.startsWith('#!')) return null;
-  const [interp, ...rest] = line.slice(2).split('\n')[0].trim().split(/\s+/);
-  if (!/(^|\/)env$/.test(interp ?? '')) return interp ? resolveExecutable(interp, env, cwd, platform, false) : null;
-  // `env [-S] cmd`: the command on PATH. An assignment or another option can change the lookup (PATH=..., -P, -i): not modelled,
-  // so the script is left unresolved (never reused) rather than bound to an interpreter env would not run
-  const args = rest.filter(Boolean), cmdAt = args.findIndex(x => !x.startsWith('-'));
-  if (cmdAt < 0 || args.slice(0, cmdAt).some(x => x !== '-S') || args[cmdAt].includes('=')) return false;
-  return resolveExecutable(args[cmdAt], env, cwd, platform, false);
-}
-
-export function resolveExecutable(cmd, env, cwd, platform = process.platform, followInterpreter = true) {
+export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
   const at = (p) => (isAbsolute(p) ? p : cwd + sep + p);
   if (!cmd.includes('/') && typeof env.PATH !== 'string') return null; // no PATH: exec does not search the repository; unresolved, never reused
@@ -163,11 +143,7 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform, fo
       return null;
     }
     // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
-    let id;
-    try { id = { path: p, real: realpathSync.native(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
-    const interpreter = followInterpreter ? interpreterOf(p, env, cwd, platform) : null;
-    if (interpreter === false) return null; // an interpreter lookup this resolver does not model: unresolved, never reused
-    return interpreter ? { ...id, interpreter } : id;
+    try { return { path: p, real: realpathSync.native(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
   }
   return null;
 }
@@ -243,14 +219,6 @@ export function unbindStaleProof(E, candidate, same = sameInputs) {
 export const infraFailure = (c) => typeof c.error === 'string' && c.error.length > 0 && !c.error_code && c.exit_code == null && c.timed_out !== true;
 // The code under test: the delta (candidate id) and the commit it is measured from (merge base). NOT the base tip: a branch base can
 // advance (a fetch) while HEAD, the merge base and the candidate stay the same, and that tests nothing new.
-/** A raw runner result that ran and did not pass (a non-zero exit, a signal, a timeout, a typed refusal): not a spawn failure. */
-export const observedFailure = (r) => Boolean(r) && !(r.exitCode === 0 && !r.timedOut) && !(typeof r.error === 'string' && !r.error_code);
-const sameCode = (r, inputs) => r.candidate_id === inputs.candidate_id && (r.merge_base === inputs.merge_base || (r.legacy === true && r.merge_base == null)); // a legacy record without a merge base holds the candidate on any (fails closed)
-const unresolved = (r) => r.failed.some(f => f.class === 'verification') && !r.rerun;
-
-/** The failure row of a proof command that did not pass (`attempt_id`: its runner attempt). */
-export const failureRow = (c, attempt_id) => ({ name: c.name, exit_code: c.exit_code ?? null, ...(c.timed_out ? { timed_out: true } : {}), ...(c.error ? { error: c.error } : {}),
-  ...(c.error_code ? { error_code: c.error_code } : {}), ...(attempt_id ? { attempt_id } : {}), class: infraFailure(c) ? 'infrastructure' : 'verification' });
 
 /**
  * Add failure `rows` of one proof run to its record `rec` (created on the first failure; `inputs` are the inputs before the run).
@@ -260,9 +228,12 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
   if (!rows.length) return rec;
   const S = E.S;
   if (!rec) {
+    // a new failure of this code supersedes the older unresolved ones (the run that produced it is what the code now answers to)
+    for (const r of S.proof_failures ?? []) if (openFailure({ proof_failures: [r] }, inputs.candidate_id, inputs.merge_base) === r) r.superseded_by = 'pending';
     S.proof_failures ??= [];
     rec = { id: `proof-failure-${S.proof_failures.length + 1}-${randomUUID().slice(0, 8)}`, phase, seq: S.seq, candidate_id: inputs.candidate_id, // unique across runs
       base_commit: inputs.base_commit, merge_base: inputs.merge_base, environment_digest: inputs.environment_digest, commands: inputs.commands, failed: [] };
+    for (const r of S.proof_failures) if (r.superseded_by === 'pending') r.superseded_by = rec.id;
     S.proof_failures.push(rec);
   }
   rec.failed.push(...rows);
@@ -271,55 +242,27 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
 }
 
 /**
- * A run recorded before B59 has no S.proof_failures: its failing local proof of `candidate`, or its completed prove generation
- * of it that did not pass (an early check or a control), is taken in as the record it would have left (legacy), so an upgraded
- * engine does not re-run it freely. Called before anything can unbind the proof. A passing state stays without the array.
+ * B59: THE write site of an attempt's failure. Called with the raw result before the runner is retired (so no later refusal,
+ * judgment or crash can come first), it adds the row to the run's record (`sink.rec`, opened on the first failure) and commits.
+ * A pass writes nothing. 'infrastructure': nothing was verified (a spawn error, or a typed refusal before the launcher started).
  */
-/**
- * The rows a pre-B59 failed generation adds beside its command rows: its own early checks' failures when they are on record,
- * else (no early-check record of it, and no command failed) one generic verification row.
- */
-function legacyGenerationRows(S, g, commandRows) {
-  if (S.early_checks?.generation === g.id) return earlyRows(S.early_checks.checks ?? []);
-  return commandRows.some(r => r.class === 'verification') ? [] : [{ name: `prove generation ${g.id}`, exit_code: null, class: 'verification' }];
-}
-
-/** Pure: the legacy failure record of an ARCHIVED pre-B59 state (adoption), from its failing local proof and the merge base it recorded. */
-export function legacyFailures(state) {
-  const lp = state?.local_proof, g = state?.prove_generation;
-  if (state?.proof_failures !== undefined || !lp?.candidate_id || !Array.isArray(lp.commands)) return [];
-  const failed = lp.commands.filter(c => c?.result !== 'pass' && c?.reused !== true).map(c => failureRow(c, c.attempt_id));
-  if (g?.state === 'completed' && g.ok === false && g.b59 !== true && g.candidate_id === lp.candidate_id) failed.push(...legacyGenerationRows(state, g, failed));
-  if (!failed.some(r => r.class === 'verification')) return [];
-  return [{ id: `proof-failure-legacy-${randomUUID().slice(0, 8)}`, phase: 'legacy', legacy: true, seq: lp.seq ?? null, candidate_id: lp.candidate_id,
-    base_commit: lp.inputs?.base_commit ?? null, merge_base: lp.inputs?.merge_base ?? null, environment_digest: lp.inputs?.environment_digest ?? null,
-    commands: lp.inputs?.commands ?? null, failed }];
-}
-
-export function migrateLegacyFailure(E, candidate) {
-  const S = E.S, lp = S.local_proof, g = S.prove_generation;
-  if (S.proof_failures !== undefined) return; // a B59 engine records every failure: no array means none was ever recorded
-  const rows = lp?.candidate_id === candidate && Array.isArray(lp.commands) ? lp.commands.filter(c => c?.result !== 'pass' && c?.reused !== true).map(c => failureRow(c, c.attempt_id)) : [];
-  // a generation of a B59 engine (b59) recorded its own failures, and one that failed without a row (a RED that no longer binds, an
-  // unresolved executable) is not a failure of the code: only a pre-B59 generation is taken in
-  if (g?.state === 'completed' && g.ok === false && g.b59 !== true && g.candidate_id === candidate) rows.push(...legacyGenerationRows(S, g, rows));
-  if (!rows.some(r => r.class === 'verification')) return; // nothing observed failing: no hold is invented
-  const at = lp?.inputs ?? {};
-  // no recorded merge base (a proof from before B02): the current one (fails closed: it holds until the code changes or a diagnosis)
-  const rec = recordProofFailure(E, null, rows, { candidate_id: candidate, base_commit: at.base_commit ?? null, merge_base: at.merge_base ?? mergeBase(E),
-    environment_digest: at.environment_digest ?? null, commands: at.commands ?? null }, 'legacy');
-  rec.legacy = true;
+export async function recordResult(E, sink, name, a, result) {
+  if (!result || (result.exitCode === 0 && !result.timedOut)) return;
+  const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined);
+  sink.rec = recordProofFailure(E, sink.rec, [{ name, exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
+    ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), attempt_id: a.attempt_id,
+    class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);
+  await E.commit();
 }
 
 /** The unresolved failure record that holds the proof of the current code (`inputs`), or null. */
-export const proofFailureHold = (S, inputs) => (S.proof_failures ?? []).findLast(r => sameCode(r, inputs) && unresolved(r)) ?? null;
+export const proofFailureHold = (S, inputs) => openFailure(S, inputs.candidate_id, inputs.merge_base);
 
 /**
  * Before a proof runs on `inputs`: null to run (no hold, or a transient-infrastructure diagnosis that this run consumes), or a
  * refusal. `input.proof_diagnosis` is validated and recorded on the record it names (the record is kept whatever the outcome).
  */
 export function proofHoldRefusal(E, inputs, input = {}) {
-  migrateLegacyFailure(E, inputs.candidate_id);
   const S = E.S, hold = proofFailureHold(S, inputs), d = input?.proof_diagnosis;
   if (d !== undefined) { // its shape is checked by gateInput (engine-dag.mjs); here, whom it names
     if (!hold || d.failure !== hold.id) return gateNo('proof_diagnosis_invalid', [`proof_diagnosis names ${J(d.failure)}, but ${hold ? `the unresolved failure of this code is ${hold.id}` : 'no failure of this code is unresolved'}`], { judgment_point: true });
@@ -389,34 +332,23 @@ function mergeBase(E) {
  * Run the repository's declared early checks on the working tree (T0 declaration from the merge base) and record S.early_checks.
  * Returns { record } or { refusal } (a runner whose group cannot be proven gone).
  */
-async function runEarlyChecks(E, candidate, generation, inputs) {
+async function runEarlyChecks(E, candidate, generation, sink) {
   const S = E.S, base = mergeBase(E);
-  let failure = null;
   const prep = base ? onBase(S, () => prepare(E.ctx.repoRoot, base)) : { stop: { code: 'base_invalid' } };
   let rec;
   if (prep.stop) rec = { declared: true, result: 'fail', code: prep.stop.code, checks: [] };
   else if (!prep.decl) rec = { declared: false, result: 'not_declared', code: 'not_declared', checks: [] };
   else {
     const checks = [];
-    // B59: one failure record for the run, each failed check added with its envelope (before the next attempt's commit)
-    const keep = (rows) => { failure = recordProofFailure(E, failure, rows, inputs, 'prove'); };
     for (const c of prep.decl.checks) {
       const inv = checkInvocation(prep.repoReal, c, prep);
       const row = { name: c.name, kind: c.kind, files: inv.files, timeout_ms: t0Timeout(c.timeout_ms) };
       if (inv.skip) { checks.push({ ...row, result: inv.skip === 'skipped' ? 'skipped' : 'fail', ...(inv.skip === 'skipped' ? {} : { code: inv.skip }) }); continue; }
-      // B59 follow-up of B02: the check's executable identity, compared again by staleProofRefusal (a swapped tool is a fresh prove)
-      Object.assign(row, { cmd: inv.cmd, exe: sha(J(resolveExecutable(inv.cmd, proofEnv(E.ctx.env ?? process.env), E.ctx.repoRoot, E.ctx.platform ?? process.platform))) });
-      const ran = await runEarlyAttempt(E, `early-check:${c.name}`, { cmd: inv.cmd, args: inv.args }, row.timeout_ms);
+      const ran = await runEarlyAttempt(E, `early-check:${c.name}`, { cmd: inv.cmd, args: inv.args }, row.timeout_ms, sink); // B59: failures kept there
       const done = { ...row, result: ran.result?.exitCode === 0 && !ran.result?.timedOut ? 'pass' : 'fail', exit_code: ran.result?.exitCode ?? null,
-        timed_out: ran.result?.timedOut === true, attempt_id: ran.a.attempt_id, ...(ran.result?.error ? { error: ran.result.error } : {}),
-        ...(ran.result?.error_code ? { runner_code: ran.result.error_code } : {}) };
-      if (ran.refusal) { // B59: its own observed failure is kept with the judgment (earlier ones already are)
-        if (observedFailure(ran.result)) keep(earlyRows([done]));
-        await E.commit();
-        return ran;
-      }
+        timed_out: ran.result?.timedOut === true, attempt_id: ran.a.attempt_id };
+      if (ran.refusal) return ran;
       checks.push(done);
-      if (done.result === 'fail') keep(earlyRows([done]));
     }
     const failed = checks.some(x => x.result === 'fail');
     rec = { declared: true, result: failed ? 'fail' : 'pass', code: failed ? 't0_failed' : 'ok', checks };
@@ -425,16 +357,9 @@ async function runEarlyChecks(E, candidate, generation, inputs) {
   note(S, 'EARLY_CHECKS', { candidate_id: candidate, result: rec.result, code: rec.code });
   // B59 (ASTF-183): an early check that ran and failed is a verification failure of this code (held like a failed proof entry); one
   // that could not run (no exit: a skip code, an unprepared base) is infrastructure
-  if (rec.result === 'fail' && !rec.checks.length) failure = recordProofFailure(E, failure, [{ name: 'early-checks', exit_code: null, error_code: rec.code, class: 'infrastructure' }], inputs, 'prove');
   await E.commit();
-  return { record: S.early_checks, failure };
+  return { record: S.early_checks };
 }
-
-/** B59: the failure rows of early checks: one that ran and failed is 'verification'; one that never ran (a skip code) 'infrastructure'. */
-const earlyRows = (checks) => checks.filter(c => c.result === 'fail').map(c => ({ name: `early-check ${c.name}`, exit_code: c.exit_code ?? null,
-  ...(c.timed_out ? { timed_out: true } : {}), ...(c.code ? { error_code: c.code } : {}), ...(c.attempt_id ? { attempt_id: c.attempt_id } : {}),
-  // never launched (a skip code) or never started (a spawn error): infrastructure; it ran (exit, signal, timeout, typed refusal): verification
-  class: !c.attempt_id || (typeof c.error === 'string' && !c.runner_code && c.exit_code == null && !c.timed_out) ? 'infrastructure' : 'verification' }));
 
 const earlyReasons = (ec) => (ec.checks.length ? ec.checks.filter(c => c.result === 'fail')
   .map(c => `early check ${c.name} (${c.kind}) failed${c.timed_out ? ` at its ${c.timeout_ms} ms deadline` : ''}${c.code ? `: ${c.code}` : ''}`)
@@ -459,18 +384,19 @@ export async function proveGate(E, input, candidate, hooks) {
   const prior = last?.state === 'completed' && S.local_proof?.generation === last.id ? S.local_proof : null;
   // The marker is durable BEFORE any command is released: from here until this generation completes, no earlier early-check or
   // proof record is bound to a candidate, so a crash, a kill or a refusal at any point leaves nothing eligible for REVIEW.
-  const gen = { id: 'prove-' + randomUUID(), state: 'running', candidate_id: candidate, started_seq: S.seq ?? 0, b59: true }; // b59: its failures are recorded (never legacy)
+  const gen = { id: 'prove-' + randomUUID(), state: 'running', candidate_id: candidate, started_seq: S.seq ?? 0 };
   S.prove_generation = gen;
   if (S.early_checks) S.early_checks = { ...S.early_checks, candidate_id: null, superseded_by: gen.id };
   if (S.local_proof) S.local_proof = { ...S.local_proof, candidate_id: null, superseded_by: gen.id };
   note(S, 'PROVE_STARTED', { generation: gen.id, candidate_id: candidate });
   await E.commit();
   const fail = async (refusal) => { E.proofRerun = undefined; gen.state = 'failed'; gen.code = refusal.code; await E.commit(); return refusal; };
-  const early = await runEarlyChecks(E, candidate, gen.id, before);
+  // B59: one failure record per generation (early checks, entries, controls), each row committed where its result first exists
+  const sink = { inputs: before, phase: 'prove', rec: null };
+  const early = await runEarlyChecks(E, candidate, gen.id, sink);
   if (early.refusal) return fail(early.refusal);
   const run = rerunSet(S, before, prior);
-  // B59: one failure record per generation (early checks, entries, controls), each row kept in the commit that observed it
-  const ran = await hooks.runProof(E, { only: run, resolved: before.resolved, failures: { inputs: before, phase: 'prove', rec: early.failure } });
+  const ran = await hooks.runProof(E, { only: run, resolved: before.resolved, failures: sink });
   if (ran.refusal) return fail(ran.refusal);
   E.baseCommit = undefined; // the commands may have moved config.base: nothing cached survives them
   const byName = new Map(ran.commands.map(c => [c.name, c]));
@@ -506,12 +432,6 @@ export async function proveGate(E, input, candidate, hooks) {
   return { ...gateNo(code, reasons), ...summary };
 }
 
-/** The early checks that ran whose executable identity changed since, or that ran without one (before B59): a fresh prove is due. */
-function earlyExeMoved(E, ec) {
-  const env = proofEnv(E.ctx.env ?? process.env), platform = E.ctx.platform ?? process.platform;
-  return (ec?.checks ?? []).filter(c => c.attempt_id && (typeof c.exe !== 'string' || c.exe !== sha(J(resolveExecutable(c.cmd, env, E.ctx.repoRoot, platform))))).map(c => c.name);
-}
-
 /** The current prove generation, when it COMPLETED successfully on `candidate` and both of its records are its own; else null. */
 function completedGeneration(S, candidate) {
   const g = S.prove_generation;
@@ -525,7 +445,6 @@ export async function proveRefusal(E, candidate, hooks) {
   if (!completedGeneration(S, candidate)) why.push(g?.state === 'running' ? `prove generation ${g.id} never completed (interrupted): run gate prove again`
     : g?.state === 'failed' ? `prove generation ${g.id} was refused (${g.code}): run gate prove again` : `no successfully completed prove generation of candidate ${candidate} (run gate prove)`);
   else if (!EARLY_OK.includes(ec.result)) why.push(...earlyReasons(ec));
-  else if (earlyExeMoved(E, ec).length) why.push(`the executable of early check(s) ${earlyExeMoved(E, ec).join(', ')} changed since they ran: run gate prove again`);
   if (why.length) return gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]);
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
   else if (!sameInputs(S.local_proof.inputs, proofInputs(E, candidate))) why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
@@ -547,8 +466,6 @@ export function staleProofRefusal(E, candidate) {
   if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) {
     return gateNo('prove_required', ['config.earlyChecks: the early checks ran on another merge base or environment (run gate prove)']);
   }
-  const moved = earlyExeMoved(E, ec);
-  if (moved.length) return gateNo('prove_required', [`config.earlyChecks: the executable of early check(s) ${moved.join(', ')} changed since they ran, or was never fingerprinted (run gate prove)`]);
   unbindStaleProof(E, candidate);
   return null;
 }

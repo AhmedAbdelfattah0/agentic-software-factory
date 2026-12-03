@@ -19,10 +19,10 @@
  *   F8  flaky_test and implementation_defect are final for their record: a later transient_infrastructure diagnosis is refused
  *       (proof_remediation_required) and nothing runs; a code change then proves the new candidate.
  *   F9  a branch base whose tip advances while HEAD, the merge base and the candidate stay put does not release the hold.
- *   F10 a run recorded before B59 (a failing local proof of this code, no S.proof_failures) is held by an upgraded engine.
  *   F12 a failure is kept even when an entry of the same run ends in quiescence_unknown, that entry's own exit included.
- *   F13 a B59 prove generation that failed without a failure row (nothing proves the candidate) is not taken in as legacy: the
- *       next prove runs, and no record is invented (Opus round 3).
+ *   F16 a diagnosed re-run that fails again supersedes the record it was diagnosed for: once the next diagnosed run passes, the
+ *       ship-time check (proofShipBlock) finds nothing open (no stranded older record).
+ *   F17 (pure) recordResult: a typed refusal before the launcher started (no pid) is infrastructure; after it started, verification.
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
  */
 import test from 'node:test';
@@ -34,6 +34,7 @@ import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import * as prove from './engine-prove.mjs';
+import { proofShipBlock } from './engine-dag.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 
@@ -229,19 +230,6 @@ test('F9 a branch base whose tip advances (HEAD, merge base and candidate unchan
   assert.equal(proofs(fx), 1);
 });
 
-test('F10 a run recorded before B59 (a failing proof of this code, no S.proof_failures) is held by the upgraded engine', { skip: WIN_SKIP }, (t) => {
-  const { fx } = run(t, { command: flaky(scratch(t)) });
-  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
-  fx.editState((S) => { delete S.proof_failures; S.events = S.events.filter(e => e.type !== 'PROOF_FAILED'); }); // the state a pre-B59 engine left
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.out?.code, 'proof_failure_unresolved', JSON.stringify(r.out));
-  assert.equal(proofs(fx), 1);
-  const S = fx.readState();
-  assert.equal(S.proof_failures.length, 1);
-  assert.equal(S.proof_failures[0].legacy, true);
-  assert.equal(S.proof_failures[0].failed[0].class, 'verification');
-});
-
 test('F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons', { skip: WIN_SKIP }, (t) => {
   const SPEC = 'src/leaf.test.mjs';
   const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { unit: node('process.exit(1)') } },
@@ -273,50 +261,31 @@ test('F12 a failed entry is recorded even when a later entry of the same run end
     'b returned exit 2 before its group went unproven: its own failure is kept too');
 });
 
-test('F13 a B59 generation that failed without a failure row is never taken in as legacy: the next prove runs', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: {} } });
-  const git = gitIn(fx.repo);
-  git('add', '-A'); git('commit', '-qm', 'fixture base');
-  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.cli('drive').status, 0);
-  const first = fx.gate('prove', {});
-  assert.equal(first.out?.code, 'proof_failed', JSON.stringify(first.out));
-  assert.match(first.out.reasons.join(' '), /declares no testCommands entry/);
-  assert.equal(fx.readState().prove_generation.b59, true);
-  const g1 = fx.readState().prove_generation.id;
-  const again = fx.gate('prove', {});
-  assert.equal(again.out?.code, 'proof_failed', 'it ran again: ' + JSON.stringify(again.out));
-  assert.notEqual(fx.readState().prove_generation.id, g1, 'a new generation ran');
-  assert.equal(fx.readState().proof_failures, undefined, 'no legacy record was invented');
+
+test('F16 a failed diagnosed re-run supersedes the record it was diagnosed for; after the next diagnosed pass nothing is open at ship time', { skip: WIN_SKIP }, (t) => {
+  const dir = scratch(t), f = join(dir, 'count');
+  const { fx } = run(t, { command: node(`const fs=require('fs'),f=${JSON.stringify(f)};const n=(fs.existsSync(f)?+fs.readFileSync(f,'utf8'):0)+1;fs.writeFileSync(f,String(n));process.exit(n>=3?0:1)`) });
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
+  const r1 = failureId(fx, 0);
+  assert.equal(fx.gate('ship-ready', diag(r1, 'transient_infrastructure')).out?.ok, false, 'the diagnosed re-run failed again');
+  const S1 = fx.readState();
+  assert.equal(S1.proof_failures[0].superseded_by, S1.proof_failures[1].id, 'the older record is superseded by the newer one');
+  assert.equal(fx.gate('ship-ready', diag(S1.proof_failures[1].id, 'transient_infrastructure')).out?.code, 'ship_ready');
+  const S = fx.readState();
+  assert.equal(proofShipBlock(S, S.ship_ready.candidate_id, S.ship_ready.seq), null, 'nothing open: publication may proceed');
 });
 
-test('F14 legacy records (pure): only an observed verification failure is taken in; early-check outcomes are used when on record', () => {
-  const lp = (commands, extra = {}) => ({ candidate_id: 'X', commands, inputs: { merge_base: 'm' }, ...extra });
-  const gen = (ok = false) => ({ id: 'g1', state: 'completed', candidate_id: 'X', ok });
-  const classes = (st) => prove.legacyFailures(st).flatMap(r => r.failed.map(f => `${f.name}:${f.class}`));
-  // lint (an early check) exited 1 while a command never started: the lint failure is kept (round 3: the infra row no longer hides it)
-  assert.deepEqual(classes({ local_proof: lp([{ name: 'unit', result: 'fail', exit_code: null, error: 'command failed to start (ENOENT)' }]), prove_generation: gen(),
-    early_checks: { generation: 'g1', checks: [{ name: 'lint', result: 'fail', exit_code: 1, attempt_id: 'a1' }] } }), ['unit:infrastructure', 'early-check lint:verification']);
-  // early checks could not prepare (no check ran) and every command passed: nothing observed failing, no record invented
-  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: gen(), early_checks: { generation: 'g1', checks: [] } }), []);
-  // a failed generation without an early-check record of it, commands passing: one generic row (fails closed)
-  assert.deepEqual(classes({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: gen() }), ['prove generation g1:verification']);
-  // a B59 generation or a B59 state is never legacy
-  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: { ...gen(), b59: true } }), []);
-  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'fail', exit_code: 1 }]), proof_failures: [] }), []);
-  // an archived proof recorded without inputs (before B02) holds its candidate on any merge base
-  const old = prove.legacyFailures({ local_proof: { candidate_id: 'X', commands: [{ name: 'unit', result: 'fail', exit_code: 1 }] } });
-  assert.equal(old[0].merge_base, null);
-  assert.equal(prove.proofFailureHold({ proof_failures: old }, { candidate_id: 'X', merge_base: 'any' })?.id, old[0].id);
-  assert.equal(prove.proofFailureHold({ proof_failures: old }, { candidate_id: 'Y', merge_base: 'any' }), null);
-});
-
-test('F15 an env shebang whose lookup the resolver cannot model (an assignment, another option) leaves the script unresolved', { skip: WIN_SKIP }, (t) => {
-  const dir = scratch(t);
-  const script = (line) => { const f = join(dir, 's' + Math.random().toString(36).slice(2)); writeFileSync(f, `${line}\nexit 0\n`); chmodSync(f, 0o755); return f; };
-  const env = { PATH: process.env.PATH };
-  assert.ok(prove.resolveExecutable(script('#!/usr/bin/env sh'), env, dir, 'darwin')?.interpreter, 'control: env sh is resolved on PATH');
-  assert.ok(prove.resolveExecutable(script('#!/usr/bin/env -S sh -e'), env, dir, 'darwin')?.interpreter, 'env -S sh: the command after -S');
-  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S PATH=/opt/tools sh'), env, dir, 'darwin'), null, 'an assignment changes the lookup');
-  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -i sh'), env, dir, 'darwin'), null, 'another option');
+test('F17 recordResult (pure): a typed refusal before the launcher started is infrastructure; once started it is verification', async () => {
+  const mk = () => ({ S: { seq: 1, events: [] }, commit: async () => {} });
+  const inputs = { candidate_id: 'X', merge_base: 'm' };
+  for (const [a, cls] of [[{ attempt_id: 'a1' }, 'infrastructure'], [{ attempt_id: 'a2', pid: 42 }, 'verification']]) {
+    const E = mk(), sink = { inputs, phase: 'ship-ready', rec: null };
+    await prove.recordResult(E, sink, 'unit', a, { exitCode: null, timedOut: false, error: 'channel unsupported', error_code: 'channel_unsupported' });
+    assert.equal(sink.rec.failed[0].class, cls, JSON.stringify(a));
+  }
+  const E = mk(), sink = { inputs, phase: 'ship-ready', rec: null };
+  await prove.recordResult(E, sink, 'unit', { attempt_id: 'a3', pid: 7 }, { exitCode: null, timedOut: false, signal: 'SIGKILL' });
+  assert.equal(sink.rec.failed[0].class, 'verification', 'a signal: it ran');
+  await prove.recordResult(E, sink, 'lint', { attempt_id: 'a4', pid: 8 }, { exitCode: 0, timedOut: false });
+  assert.equal(sink.rec.failed.length, 1, 'a pass writes nothing');
 });

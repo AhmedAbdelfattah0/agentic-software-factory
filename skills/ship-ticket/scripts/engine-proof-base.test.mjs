@@ -34,13 +34,10 @@
  *   B17 resolveExecutable (pure): no PATH leaves a bare name unresolved (exec searches nothing); a symlink is fingerprinted by
  *       its physical target (link/.. included), so retargeting it to byte-identical content elsewhere changes the identity; a
  *       symlink loop on PATH leaves the command unresolved (execvp stops there), never a later entry.
- *   B18 (ASTF-183) a `#!` script's interpreter is part of its identity: the interpreter rewritten in place (same path) re-runs the
- *       proof.
- *   B19 (ASTF-183) config.earlyChecks: an early check's executable rewritten after prove makes ship-ready require a fresh prove.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, realpathSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
@@ -398,40 +395,3 @@ test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is
   assert.equal(prove.resolveExecutable('cmdx', { PATH: later }, fx.repo, 'darwin')?.path, later + '/cmdx', 'control');
 });
 
-test('B18 a #! script is bound to its interpreter: the interpreter resolved through env and replaced re-runs the proof', { skip: WIN_SKIP }, (t) => {
-  let link;
-  const { fx } = reviewedRun(t, { command: { cmd: './tool.sh' }, before: (fx) => {
-    const dir = join(fx.root, 'interp-bin');
-    mkdirSync(dir);
-    link = join(dir, 'xinterp');
-    symlinkSync('/bin/bash', link); // a system shell run in place (a copied system binary is killed on darwin)
-    fx.env.PATH = dir + ':' + fx.env.PATH;
-    writeFileSync(join(fx.repo, 'tool.sh'), '#!/usr/bin/env xinterp\nexit 0\n'); chmodSync(join(fx.repo, 'tool.sh'), 0o755);
-  } });
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-  assert.equal(proofs(fx), 1, 'control: an unchanged interpreter reuses the proof');
-  const other = ['/bin/zsh', '/bin/dash', '/usr/bin/dash', '/bin/sh'].find(f => { try { return statSync(f).isFile() && realpathSync(f) !== realpathSync('/bin/bash'); } catch { return false; } });
-  if (!other) return t.skip('no second shell to swap in');
-  unlinkSync(link); symlinkSync(other, link); // same PATH name, same script bytes, another interpreter
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-  assert.equal(proofs(fx), 2, 'the interpreter changed: the proof ran again');
-});
-
-test('B19 config.earlyChecks: an early check whose executable is rewritten after prove needs a fresh prove at ship-ready', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: PROOF } } });
-  const git = gitIn(fx.repo);
-  const tool = join(fx.root, 'lint.sh');
-  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
-  mkdirSync(join(fx.repo, '.ship-ticket'));
-  writeFileSync(join(fx.repo, '.ship-ticket', 't0.json'), JSON.stringify({ checks: [{ name: 'lint', kind: 'lint', cmd: [tool], files: false, timeout_ms: 30000 }] }));
-  git('add', '-A'); git('commit', '-qm', 'fixture base declares an early check');
-  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('prove', {}).out?.ok, true);
-  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
-  writeFileSync(tool, '#!/bin/sh\n# another version of the tool\nexit 0\n');
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
-  assert.match(r.out.reasons.join(' '), /executable of early check\(s\) lint changed/);
-});

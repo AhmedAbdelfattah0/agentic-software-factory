@@ -573,9 +573,18 @@ export function proofShipBlock(S, X, okSeq) {
   const lp = S?.local_proof, g = S?.prove_generation;
   if (!(Array.isArray(lp?.commands) && lp.commands.length && lp.commands.every(c => c?.result === 'pass'))) return `the local proof of ${X} did not pass`;
   if (g?.candidate_id === X && g.state === 'completed' && g.ok === false && (g.completed_seq ?? Infinity) >= (okSeq ?? 0)) return `prove generation ${g.id} of ${X} did not pass after SHIP_READY`;
-  const open = (S.proof_failures ?? []).find(r => r?.candidate_id === X && (r.merge_base == null || r.merge_base === lp.inputs?.merge_base)
-    && (r.failed ?? []).some(f => f?.class === 'verification') && !r.rerun);
+  const open = openFailure(S, X, lp.inputs?.merge_base);
   return open ? `proof failure ${open.id} of ${X} is unresolved` : null;
+}
+
+/**
+ * B59, pure: THE predicate of a failure that holds the code (candidate, merge base): a verification row, no diagnosed re-run
+ * consumed it, no newer failure of the same code superseded it. A record without a merge base (it could not be read) holds the
+ * candidate on any (fails closed). The latest such record, or null. Used by the hold (engine-prove.mjs) and proofShipBlock.
+ */
+export function openFailure(S, candidate, mergeBase) {
+  return (S?.proof_failures ?? []).findLast(r => r?.candidate_id === candidate && (r.merge_base == null || r.merge_base === mergeBase)
+    && (r.failed ?? []).some(f => f?.class === 'verification') && !r.rerun && !r.superseded_by) ?? null;
 }
 
 /** B59 (ASTF-183): how a failed proof is diagnosed; only transient_infrastructure re-runs unchanged code (engine-prove.mjs proofHoldRefusal). */
