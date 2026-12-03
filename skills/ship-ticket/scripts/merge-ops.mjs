@@ -755,6 +755,9 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
+  // B59 (ASTF-183): the state moved since the tick decided owner_publish (a gate ran in between): a hold, and nothing derived from the
+  // newer state is terminal here; the next tick decides again from one consistent read
+  if (failures.some((f) => f.code === 'engine_state_moved')) return out({ acted: false, outcome: 'held', failures: [...failures] });
   // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
   if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));

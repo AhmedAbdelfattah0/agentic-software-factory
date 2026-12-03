@@ -111,11 +111,11 @@ export function publishPreconditions(S, n) {
   if (!last || !['original', 'confirmation'].includes(last.kind) || last.outcome !== 'PASS') return no('the latest review record is not an original or confirmation PASS');
   if (last.candidate_id !== X) return no(`the latest review PASS is of ${last.candidate_id ?? 'no candidate'}, SHIP_READY of ${X}`);
   if (S.freeze?.candidate !== X) return no(`the freeze names ${S.freeze?.candidate ?? 'nothing'}, SHIP_READY ${X}`);
-  if (S.local_proof?.candidate_id !== X) return { ...no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`), proof: true }; // B59: a gate in flight unbinds it
+  if (S.local_proof?.candidate_id !== X) return no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`);
   const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
   const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
-  if (blocked) return { ...no(`${blocked} (B59)`), proof: true };
+  if (blocked) return no(`${blocked} (B59)`);
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 
@@ -307,9 +307,11 @@ function blockIn(J, ticket, code, reason, extra = {}) {
  */
 export async function publishStep(J, ctx, t, S, n, sup) {
   const pre = publishPreconditions(S, n);
-  // B59: `next` (fresh this tick) said owner_publish, so its state's proof holds; a proof refusal from the snapshot read earlier is a
-  // gate in flight between the two reads: re-checked next tick (parked), never a journal Block. Any other unmet precondition blocks.
-  if (!pre.ok && pre.proof) return { parked: 'proof_snapshot_moved', reason: pre.reason };
+  // B59 (ASTF-183): every precondition here mirrors what `next` (engine-accepted.mjs) itself requires for owner_publish (the review
+  // PASS and freeze on X, the accepted ship-ready decision, a proof of X that still holds). `next` is fresh this tick and said
+  // owner_publish, so a refusal from the snapshot read BEFORE it means a gate ran between the two reads: re-checked next tick
+  // (parked), never a journal Block. Only a refusal of the step itself (next is not owner_publish) blocks.
+  if (!pre.ok && n?.code === 'owner_publish') return { parked: 'snapshot_moved', reason: pre.reason };
   if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
   const target = publishTarget(S, t);
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
@@ -599,7 +601,8 @@ function commitChild(mode, s) {
 
 /** B59 (ASTF-183), pure: the refusal of a push or PR whose candidate's proof no longer holds in the state read at the act, or null. */
 export function publishProofRefusal(state, spec) {
-  if (!state || !['push', 'pr'].includes(spec?.op) || typeof spec.candidate !== 'string') return null;
+  if (!state || !['push', 'pr'].includes(spec?.op)) return null;
+  if (typeof spec.candidate !== 'string') return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec names no candidate (B59)' };
   const ok = (state.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready' && e.ok === true).at(-1);
   const blocked = proofShipBlock(state, spec.candidate, ok?.seq ?? state.ship_ready?.seq);
   return blocked ? { outcome: 'refused', code: 'publish_proof_not_holding', reason: `${blocked} (B59): nothing was pushed` } : null;
@@ -633,7 +636,8 @@ export function child(mode, spec) {
     if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
   }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
-  if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
+  if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))
+    || !CANDIDATE.test(spec.candidate ?? '')) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed (B59: it names the reviewed candidate)' };
   return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);
 }
 

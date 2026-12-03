@@ -278,6 +278,7 @@ test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the ca
   for (const op of ['push', 'pr']) assert.equal(publishProofRefusal(later, { op, candidate: X })?.code, 'publish_proof_not_holding', `${op}: a later failed prove of X`);
   assert.equal(publishProofRefusal(later, { op: 'commit', candidate: X }), null, 'the commit adoption pushes nothing');
   assert.equal(publishProofRefusal(null, { op: 'push', candidate: X }), null, 'no state (not a repository): the earlier checks decide');
+  assert.equal(publishProofRefusal(S, { op: 'pr' })?.code, 'bad_spec', 'a PR spec that names no candidate never creates a PR');
   assert.equal(publishProofRefusal({ ...S, local_proof: { ...S.local_proof, candidate_id: null } }, { op: 'push', candidate: X })?.code, 'publish_proof_not_holding',
     'a proof unbound by a later gate prove (its old passing rows kept) does not publish');
 });

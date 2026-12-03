@@ -567,6 +567,8 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['CI red', { world: (() => { const w = greenWorld(); w.check_runs[0].conclusion = 'failure'; w.jobs['900-1'][0].conclusion = 'failure'; w.jobs['900-1'][0].steps[0].conclusion = 'failure'; return w; })() }, 'ci_failed', 'prevented'],
     ['CI neither green nor a qualified equivalent (billing)', { world: billing(greenWorld()) }, 'ci_billing_blocked', 'held'],
     ['stale evidence (engine state moved)', { input: { state_sha256: '0'.repeat(64) } }, 'engine_state_moved', 'held'],
+    ['B59: the state moved AND carries a hard engine failure (a gate in flight): still only a hold', { input: { state_sha256: '0'.repeat(64) }, state: { local_proof: { candidate_id: null, commands: [{ name: 'db', result: 'pass', exit_code: 0 }] } } }, 'engine_state_moved', 'held'],
+    ['B59: an open proof failure of X read right before the act', { state: { proof_failures: [{ id: 'proof-failure-1-x', candidate_id: X, merge_base: null, failed: [{ name: 'db', class: 'verification' }] }] } }, 'proof_not_holding', 'held'],
     ['open current-stage obligation', { state: { stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage: 'merge', status: 'open' }] } } }, 'current_stage_obligation_open', 'prevented'],
     ['deploy coupling undetermined (org required workflows)', { world: { rules: [{ type: 'workflows' }] } }, 'deploy_coupling_undetermined', 'needs_owner_authority'],
     ['deploy coupling unreadable (fail closed)', { world: { fail: { [`repos/${REPO}/environments`]: true } } }, 'deploy_coupling_unreadable', 'held'],
