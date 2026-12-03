@@ -310,13 +310,18 @@ const recovery = (commit) => (/^[0-9a-f]{40}/.test(commit)
  * falls through to other code. A missing or altered copy is rebuilt from `selfUrl`'s skill when it has exactly that digest.
  */
 export function resolvePinned(repo, ticket, selfUrl, { warn = (m) => process.stderr.write(m), rebuild = true } = {}) {
-  let S, repoRoot;
+  let S, repoRoot, raw;
   try {
     repoRoot = resolve(repo);
     const P = enginePaths(repoRoot, ticket);
     if (!P) return null;
-    S = JSON.parse(readFileSync(P.state, 'utf8'));
-  } catch { return null; }
+    try { raw = readFileSync(P.state, 'utf8'); } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      // it exists and may be pinned, but cannot be read (permissions): its version cannot be shown, so nothing runs
+      throw coded('state_unreadable', `the engine state ${P.state} cannot be read (${e.message}); nothing was run`);
+    }
+    S = JSON.parse(raw);
+  } catch (e) { if (e?.code === 'state_unreadable') throw e; return null; }
   if (!S || typeof S !== 'object' || !Object.hasOwn(S, 'runtime')) return null; // a run from before pinning: installed engine
   const hex = DIGEST.exec(typeof S.runtime?.digest === 'string' ? S.runtime.digest : '')?.[1];
   const commit = typeof S.skill_commit === 'string' ? S.skill_commit : 'unknown';

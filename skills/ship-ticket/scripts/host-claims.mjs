@@ -221,6 +221,8 @@ export function holderState(c, deps = {}, docker) {
   if (c.run_state) {
     const pinned = proofFor(c);
     if (pinned.S) try { checkRuntime(pinned.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
+    // present but unreadable: its version (and attempts) cannot be shown, so the claim is kept
+    if (!pinned.S && existsSync(c.run_state)) { try { readFileSync(c.run_state); } catch { return { state: 'unknown', why: 'run_state_unreadable' }; } }
   }
   if (c.pgid === null) {
     const o = info(c.claimer.pid) ?? { alive: false, startTime: null };

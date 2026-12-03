@@ -75,12 +75,12 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { readRunState, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
+import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
@@ -1006,8 +1006,8 @@ function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   // A ticket whose worktree is gone cannot show its version: its unsettled ops are never settled by code that may be another
   // version's (its durable run outlives the worktree). The owner restores the worktree or removes the ticket from the wave.
   const orphaned = unsettledWithoutWorktree(manifestPath, stateDir);
-  if (orphaned.length) return refused('ticket_version_unknown', `the worktree of ${orphaned.join(', ')} is gone while ops of it are unsettled; `
-    + 'its run\'s Factory version cannot be established, so nothing is settled. Restore the worktree, or take the ticket out of the wave');
+  if (orphaned.length) return refused('ticket_version_unknown', `${orphaned.join(', ')}: unsettled ops of a run whose worktree no longer locates it, `
+    + 'and whose Factory version this code cannot show to be its own; nothing is settled. Restore the worktree, or take the ticket out of the wave');
   if (!found) return null;
   // the copy runs as a child with only the manifest and state dir: a library caller's injected dependencies would be lost
   if (Object.keys(deps).length) return refused('handover_with_overrides', `this wave runs on the Factory version at ${found.dir}; `
@@ -1019,16 +1019,35 @@ function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   return out ? { code: typeof r.status === 'number' ? r.status : 2, out } : refused('handover_failed', `the pinned supervisor at ${found.dir} gave no result (exit ${r.status ?? r.signal})`);
 }
 
-/** Keys of the wave's tickets whose worktree is missing and that have an unsettled op in the journal (raw read only). */
+/**
+ * Keys of the wave's tickets with an unsettled op whose run this code cannot show to be its own version (raw reads only).
+ * A ticket whose worktree still locates its run is left to the normal path (stepTicket's guard). Otherwise the run is found
+ * where its op files live (the durable run directory `<runs>/<ticket>/supervisor/`, or the legacy `<ticket>.supervisor/`
+ * beside `<ticket>.state.json`): a run pinned to another version is listed; with no reachable state, a ticket whose worktree
+ * is gone is listed too (its version cannot be shown).
+ */
 function unsettledWithoutWorktree(manifestPath, stateDir) {
   let m, doc;
   try { m = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch { return []; }
   try { doc = JSON.parse(readFileSync(journalPaths(stateDir, m?.wave_id).file, 'utf8')); } catch { return []; }
-  // gone, or no longer a repository (an empty directory recreated at the old path): its run cannot be located
-  const unlocatable = (t) => { if (!existsSync(t.worktree)) return true; try { enginePaths(t.worktree, t.key); return false; } catch (e) { return e.code === 'not_a_repo'; } };
-  const missing = new Set((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.worktree === 'string' && typeof t?.key === 'string' && unlocatable(t)).map((t) => t.key));
-  return [...new Set(Object.values(doc?.ops ?? {}).filter((o) => missing.has(o?.ticket) && o?.state !== 'recorded').map((o) => o.ticket))].sort();
+  const tickets = new Map((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.key === 'string' && typeof t?.worktree === 'string').map((t) => [t.key, t]));
+  const out = new Set();
+  for (const o of Object.values(doc?.ops ?? {})) {
+    const t = tickets.get(o?.ticket);
+    if (!t || o.state === 'recorded') continue;
+    try { if (existsSync(t.worktree) && enginePaths(t.worktree, t.key)) continue; } catch (e) { if (e.code !== 'not_a_repo') { out.add(t.key); continue; } }
+    const file = Object.values(o.files ?? {}).find((f) => typeof f === 'string');
+    const dir = file ? dirname(file) : null;
+    const stateFile = !dir ? null : basename(dir) === 'supervisor' ? join(dirname(dir), 'state.json')
+      : basename(dir) === `${t.key}.supervisor` ? join(dirname(dir), `${t.key}.state.json`) : null;
+    let S = null;
+    try { S = stateFile ? JSON.parse(readFileSync(stateFile, 'utf8')) : null; } catch { if (stateFile && existsSync(stateFile)) { out.add(t.key); continue; } } // present, unreadable: not shown
+    if (S ? !runtimeIsOwn(S) : !existsSync(t.worktree)) out.add(t.key);
+  }
+  return [...out].sort();
 }
+/** Whether a state found by path may be acted on by this code (no pin, or this is its pinned copy). */
+const runtimeIsOwn = (S) => { try { checkRuntime(S, import.meta.url); return true; } catch { return false; } };
 
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;

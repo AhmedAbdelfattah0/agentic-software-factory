@@ -69,7 +69,11 @@ export function engineClaimSpec(argv) {
   if (typeof e.repo !== 'string' || typeof e.ticket !== 'string') return { error: 'an engine command needs --repo and --ticket' };
   let P = null, S = null;
   try { P = enginePaths(resolve(e.repo), e.ticket); } catch (err) { return { error: err.message }; }
-  if (P && existsSync(P.state)) { try { S = JSON.parse(readFileSync(P.state, 'utf8')); } catch { S = null; } }
+  if (P && existsSync(P.state)) {
+    let raw;
+    try { raw = readFileSync(P.state, 'utf8'); } catch (err) { return { error: `the engine state ${P.state} cannot be read (${err.message})` }; } // ASTF-131: never a claim of an unshown version
+    try { S = JSON.parse(raw); } catch { S = null; }
+  }
   // ASTF-131: a pinned run's claim is computed by its own copy (host-admit hands such a command over: harness isEntrypoint)
   if (S) try { checkRuntime(S, import.meta.url); } catch (err) { return { error: err.message }; }
   const weight = S ? requiredWeight(S, e.cmd, e.gateKind) : heavyCommand(e.cmd, e.gateKind) ? 1 : 0;
