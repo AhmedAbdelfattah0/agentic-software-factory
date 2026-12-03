@@ -682,9 +682,10 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
   assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T5' && o.op.startsWith('merge')), 'no merge op without the publication');
   assert.equal(J.binding.merge_strategy, 'automatic', 'the run is never switched to Owner Merge');
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'exactly one merge command, for T1 only');
-  assert.deepEqual(Object.keys(J.blocked), ['T4'], 'B59: only T4 is blocked, at publication');
-  assert.equal(J.blocked.T4.code, 'publish_preconditions_unmet');
-  assert.match(J.blocked.T4.reason, /did not pass/);
+  // B59: this fake `next` says owner_publish for T4 although its proof failed (the real `next` never does on the same state): the
+  // proof refusal is read as a gate in flight between the two reads and PARKED, re-checked every tick, never journal-Blocked
+  assert.deepEqual(J.blocked, {}, 'nothing is journal-Blocked');
+
   await runWith(dir, 3);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
 });

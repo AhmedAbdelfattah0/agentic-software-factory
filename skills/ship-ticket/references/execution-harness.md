@@ -1186,8 +1186,9 @@ provider facts, not token budgets.
   the candidate on any, and a control evaluation that cannot complete (the catalog unreadable) is a failure. A diagnosis
   the call did not apply is always refused `proof_diagnosis_invalid`, the gate's own code and reasons kept. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed, no prove
   generation of it completed without passing after the latest accepted ship-ready decision, and no failure of it on the
-  proof's merge base is open (engine-dag.mjs `proofShipBlock`, `openFailure`); the push and PR children re-read this right
-  before they act and wait (re-checked next tick) while it does not hold, or refuse when the run state is gone
+  proof's merge base is open (engine-dag.mjs `proofShipBlock`, `openFailure`); the push and PR children, and the merge child, re-read
+  this right before they act and wait (re-checked next tick) while it does not hold, or refuse when the run state is gone (a proof refusal the
+  supervisor reads while `next` says owner_publish is parked, re-checked each tick, never a journal Block)
   (publication is not serialized with engine commands: a failure recorded after that read is caught by
   `next` and the merge step, a stated limit). A diagnosed re-run unbinds the stored proof in the commit that spends the
   diagnosis, so a crash leaves no proof rather than the old result. An adopted archive brings its records,
