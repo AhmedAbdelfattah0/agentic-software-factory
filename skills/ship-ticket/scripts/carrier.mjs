@@ -27,6 +27,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync as realpathJs, statSync, writeFileSync, appendFileSync, chmodSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 // Native realpath expands Windows 8.3 short names (C:\Users\RUNNER~1) the same way Git does.
 const realpathSync = (p) => realpathJs.native(p);
@@ -36,7 +37,13 @@ import { RELEASE_BYTE, launcherArgs } from './launcher.mjs';
 import { parseRunState, malformedReason, workerRunStateAppend } from './run-state.mjs';
 import { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { runPolicy } from './engine-policy.mjs';
+import { runPolicy, skillCommit } from './engine-policy.mjs';
+import { commitOf, checkRuntime, readRunState } from './engine-runtime.mjs';
+/** ASTF-131: refuses (fail) a dispatch for a pinned run unless this carrier is that run's pinned copy; a run with no state passes. */
+const guardRun = (repoRoot, ticket) => { try { readRunState(repoRoot, ticket, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') fail(`${e.message}; nothing was dispatched`); } };
+/** ASTF-131 (BRD 23.6): the Factory version of this carrier, on every usage row it writes. Computed once per process. */
+let carrierCommit;
+const writerCommit = () => (carrierCommit ??= commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit));
 import { AUTH_SUBDIR, ownDirIsShared } from './lib/run-log-paths.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 
@@ -157,6 +164,7 @@ export function verifyReviewExecution(repoRoot, approval, reviewExecution, write
     let state;
     try { state = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { fail('engine state ' + stateFile + ' is unreadable; REPAIR is not authorized'); }
     try { runPolicy(state); } catch (e) { fail(e.message + '; REPAIR is not authorized'); } // S-27-min: never read a run this install cannot interpret
+    try { checkRuntime(state, import.meta.url); } catch (e) { fail(e.message + '; REPAIR is not authorized'); } // ASTF-131: only the run's pinned copy acts on it
     if (state?.run_id !== approval.run_id) fail('engine state belongs to run ' + state?.run_id + ', not ' + approval.run_id + '; REPAIR is not authorized');
     // The final review chain, and with config.unitReview each unit's review chain (engine-unit-review.mjs).
     // A unit FAIL authorizes only the repair the engine opened for it (repair_opened), never a terminal FAIL.
@@ -457,6 +465,7 @@ export async function dispatch(config, deps = {}) {
   if (deps.signal?.aborted) fail('dispatch cancelled before start');
   const plan = prepareDispatch(config);
   const approval = (deps.verifyApproval ?? verifyApproval)(plan.repoRoot, config.approval);
+  guardRun(plan.repoRoot, approval.ticket); // ASTF-131: every phase of a pinned run is dispatched by its pinned copy only
   if (plan.phase === 'REPAIR') verifyReviewExecution(plan.repoRoot, approval, config.reviewExecution, plan.ownership.writes);
   const env = childEnv(plan.provider, plan.billing, deps.env ?? process.env);
   const auth = plan.billing === 'subscription' ? (deps.verifySubscription ?? verifySubscription)(plan.provider, env) : 'api-authorized';
@@ -535,7 +544,7 @@ export async function dispatch(config, deps = {}) {
       if (existsSync(plan.usageLog)) chmodSync(plan.usageLog, 0o600);
       appendFileSync(plan.usageLog, JSON.stringify({ provider: plan.provider, run_id: approval.run_id, node_id: plan.node_id,
         phase: plan.phase, role: plan.role, attempt_id: plan.attempt_id, source: 'carrier', source_execution_id: plan.attempt_id,
-        model_tier: plan.model_tier, ...(usage ?? {}), timestamp: new Date(ended).toISOString() }) + '\n', { mode: 0o600 });
+        model_tier: plan.model_tier, skill_commit: writerCommit(), ...(usage ?? {}), timestamp: new Date(ended).toISOString() }) + '\n', { mode: 0o600 });
     } catch (e) { telemetryDegraded.push('usage_log:' + (e.code ?? 'error')); }
   }
   const afterState = gitDirty(plan.repoRoot);
@@ -579,6 +588,7 @@ async function main(argv) {
   if (argv[0] === 'inspect') {
     const plan = prepareDispatch(config);
     const approval = verifyApproval(plan.repoRoot, config.approval);
+    guardRun(plan.repoRoot, approval.ticket);
     if (plan.phase === 'REPAIR') verifyReviewExecution(plan.repoRoot, approval, config.reviewExecution, plan.ownership.writes);
     return { ...plan, approval };
   }

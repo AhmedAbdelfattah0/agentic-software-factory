@@ -55,8 +55,8 @@ test('dispatch: under a starved host and the default env, two conflict-free node
   const fx = fixture(t, { config: { width: 2, memoryBudgetMb: undefined },
     nodes: [{ id: 'a', writes: ['src/a0.txt', 'src/a.txt'], estimatedMemoryMb: 60000 }, { id: 'b', writes: ['src/b.txt'], estimatedMemoryMb: 60000 }],
     behaviour: { a: { write: { 'src/a0.txt': 'a' }, delayMs: SLOW_MS }, b: { write: { 'src/b.txt': 'b' } } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx({ admissionProbe: STARVED_HOST })); // ignored since ASTF-129; on 690fb03 it serialized dispatch
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx({ admissionProbe: STARVED_HOST })); // ignored since ASTF-129; on 690fb03 it serialized dispatch
   assert.deepEqual([r.nodes.a.state, r.nodes.b.state], ['done', 'done'], JSON.stringify(r.nodes));
   assert.ok(!types(fx).includes('ADMISSION_REFUSED'), `no admission refusal: ${types(fx)}`);
   const [a, b] = [span(fx, 'a'), span(fx, 'b')];
@@ -70,8 +70,8 @@ test('dispatch: legacy full-mode env, a tiny memory budget and huge estimates st
       { id: 'c', writes: ['src/a.txt', 'src/c.txt'], estimatedMemoryMb: 60000 }],
     behaviour: { a: { write: { 'src/a0.txt': 'a', 'src/a.txt': 'a' }, delayMs: SLOW_MS }, b: { write: { 'src/b.txt': 'b' } },
       c: { write: { 'src/c.txt': 'c', 'src/a.txt': 'c' } } } });
-  await init(fx.ctx());
-  const r = await drive(fx.ctx({ admissionProbe: STARVED_HOST })); // ignored since ASTF-129
+  await (await fx.engine()).init(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx({ admissionProbe: STARVED_HOST })); // ignored since ASTF-129
   assert.deepEqual(['a', 'b', 'c'].map(id => r.nodes[id].state), ['done', 'done', 'done'], JSON.stringify(r.nodes));
   assert.ok(!types(fx).includes('ADMISSION_REFUSED'), `no admission refusal: ${types(fx)}`);
   const [a, b, c] = ['a', 'b', 'c'].map(id => span(fx, id));

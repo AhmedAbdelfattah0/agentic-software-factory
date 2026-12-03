@@ -130,6 +130,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -753,6 +754,8 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
+  // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
+  if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));
   failures.push(...migrationFailures(input));
   const tree = worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []);
@@ -847,6 +850,11 @@ export async function runMerge(input, inputFile, io = {}) {
 
 /** A read-only probe of an ambiguous merge: merged (confirmed) | not_merged (head moved or PR closed unmerged) | indeterminate. */
 export async function runProbe(input, io = {}) {
+  // ASTF-131: a pinned run's merge is reconciled only by its pinned copy; any other code reports a wait, never a verdict
+  if (typeof input?.ticket?.key === 'string' && typeof input.ticket.worktree === 'string') {
+    // a worktree that is gone cannot show the run's version either: a wait, never a verdict
+    try { readRunState(input.ticket.worktree, input.ticket.key, import.meta.url); } catch (e) { return out({ outcome: 'unreadable', reason: e.message }); }
+  }
   const gh = io.gh ?? ghRunner();
   const [owner, name] = String(input.repo).split('/');
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
@@ -1030,7 +1038,7 @@ async function probeStep(J, ctx, o) {
   if (J.doc.blocked[o.ticket]) return o; // no new probe child for a Blocked ticket (G3); a recorded verdict was read above
   const merge = readJson(o.files.input) ?? {};
   await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `${o.gen}.p${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
-    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha }, record: { probe_of: o.op_id } });
+    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: merge.repo, number: merge.number, head_sha: merge.head_sha, ticket: merge.ticket }, record: { probe_of: o.op_id } }); // ASTF-131: the run, for the probe's version guard
   return J.op(o.op_id);
 }
 

@@ -46,11 +46,12 @@ const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catc
 const killQuietly = (pgid) => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } };
 /** The engine and the deadline module, loaded dynamically so this file also runs (RED) against an engine without them. */
 const engine = () => import('./run-engine.mjs');
-const deadlineMod = async () => { try { return await import('./lib/deadline.mjs'); } catch { return {}; } };
+// ASTF-131: the clock brand of the module that runs the run (its pinned copy when a CLI init pinned it)
+const deadlineMod = async (fx) => { try { return await (fx ? fx.runModule('lib/deadline.mjs') : import('./lib/deadline.mjs')); } catch { return {}; } };
 
 /** An injected test clock on the attempt's boot: `at(ms)` sets the monotonic reading to the attempt's start plus `ms`. */
-async function clockFor(a) {
-  const { testClock = (c) => c } = await deadlineMod();
+async function clockFor(a, fx) {
+  const { testClock = (c) => c } = await deadlineMod(fx);
   let off = 0n;
   const start = BigInt(a.deadline?.start_ns ?? '0');
   const c = testClock({ bootId: a.deadline?.boot_id ?? 'boot', nowNs: () => start + off });
@@ -58,7 +59,7 @@ async function clockFor(a) {
 }
 /** Run the sweep, if this engine has one, with `clock` (on the frozen engine nothing exists that bounds the worker). */
 async function sweep(fx, clock, extra = {}) {
-  const { reconcileDeadlines } = await engine();
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
   return reconcileDeadlines?.(fx.ctx({ deadlineClock: clock, ...extra }));
 }
 
@@ -144,7 +145,7 @@ test('N1 (D10) kill -9 driver + hung worker: the sweep at 10x and 100x its recor
   const { fx, a } = await orphanedHang(t);
   assert.equal(fx.cli('resume').status, 0);
   assert.ok(groupAlive(a.pgid), 'resume does not bound a live worker');
-  const clock = await clockFor(a);
+  const clock = await clockFor(a, fx);
   for (const factor of [10, 100]) {
     const r = await sweep(fx, clock.at(LIMIT_MS * factor));
     assert.deepEqual(r.swept.map(x => [x.attempt_id, x.action, x.charged_ms]), [[a.attempt_id, 'none', LIMIT_MS * factor]]);
@@ -160,7 +161,7 @@ test('N1 (D10) kill -9 driver + hung worker: the sweep at 10x and 100x its recor
 
 test('N2 90% consumed across repeated enforcer outages, restarts, a sleep and wall-clock steps: consumed execution never disappears; reaching the estimate signals nothing (D10)', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
-  const clock = await clockFor(a);
+  const clock = await clockFor(a, fx);
   const realNow = Date.now;
   t.after(() => { Date.now = realNow; });
   const charged = () => attemptOf(fx.repo, a.attempt_id).deadline?.charged_ms;
@@ -194,7 +195,7 @@ for (const [name, edit] of [['null', (b) => { b.leader_start = null; }], ['misma
     const file = stateOf(fx.repo), s0 = readJson(file);
     edit(s0.attempts.find(x => x.attempt_id === a.attempt_id));
     writeFileSync(file, JSON.stringify(s0));
-    await sweep(fx, (await clockFor(a)).at(LIMIT_MS * 2));
+    await sweep(fx, (await clockFor(a, fx)).at(LIMIT_MS * 2));
     assert.ok(groupAlive(a.pgid), 'no signal reached the unverified group');
     const s = readJson(file), b = s.attempts.find(x => x.attempt_id === a.attempt_id);
     assert.equal(b.status, 'launched', 'elapsed time changes nothing');
@@ -235,7 +236,7 @@ test('Codex 1: recovery never signals a group whose leader is dead while members
 
 test('L5: an injected clock that is not a testClock() is refused (a caller cannot enable the unqualified measurement)', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
-  const { reconcileDeadlines } = await engine();
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
   await assert.rejects(reconcileDeadlines(fx.ctx({ deadlineClock: { bootId: a.deadline.boot_id, nowNs: () => BigInt(a.deadline.start_ns) + 10n ** 15n } })),
     { code: 'deadline_clock_refused' });
   assert.ok(groupAlive(a.pgid));
@@ -245,7 +246,7 @@ test('L1: a group already gone whose overrun was never seen alive is not turned 
   const { fx, a } = await orphanedHang(t);
   killQuietly(a.pgid); // the worker ends on its own (a crash), with no driver to see it
   assert.ok(await waitUntil(() => !groupAlive(a.pgid), 5000));
-  await sweep(fx, (await clockFor(a)).at(LIMIT_MS * 3));
+  await sweep(fx, (await clockFor(a, fx)).at(LIMIT_MS * 3));
   const b = attemptOf(fx.repo, a.attempt_id);
   assert.notEqual(b.status, 'timed_out', 'the charge kept growing after the group ended: it proves no timeout');
   assert.equal(b.deadline?.timed_out, undefined);
@@ -259,8 +260,8 @@ test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt p
   assert.equal(cli('init', { dag: fx.dagFile }).status, 0);
   const state = () => (existsSync(durableState(fx.repo)) ? durableState(fx.repo) : join(fx.repo, '.git', 'worktrees', 'feature', 'ai-skills', 'ship-ticket', 'T-1.state.json'));
   const a = await killDriverAfterLaunch(t, fx, wt, state);
-  const { reconcileDeadlines } = await engine();
-  await reconcileDeadlines?.(fx.ctx({ deadlineClock: (await clockFor(a)).at(LIMIT_MS * 100) })); // from the MAIN checkout
+  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
+  await reconcileDeadlines?.(fx.ctx({ deadlineClock: (await clockFor(a, fx)).at(LIMIT_MS * 100) })); // from the MAIN checkout
   assert.ok(groupAlive(a.pgid), 'never signalled for its duration');
   let b = readJson(state()).attempts.find(x => x.attempt_id === a.attempt_id);
   assert.deepEqual([b.status, b.late_envelope, b.deadline.timed_out], ['launched', undefined, undefined]);
@@ -279,8 +280,8 @@ test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt p
 
 test('L3: after a reboot (another boot id) the attempt is settled through settle(): a result written before the reboot is recorded, no pgid is probed or signalled', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
-  const { testClock = (c) => c } = await deadlineMod();
-  await sweep(fx, (await clockFor(a)).at(1000));
+  const { testClock = (c) => c } = await deadlineMod(fx);
+  await sweep(fx, (await clockFor(a, fx)).at(1000));
   writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
   writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() }));
   await sweep(fx, testClock({ bootId: 'another-boot', nowNs: () => 5n }));
@@ -367,7 +368,7 @@ test('m8 archive --retire of a durable run: a crash at the state rename never le
   assert.equal(fx.cli('drive').status, 0);
   const attempts = join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'attempts');
   assert.ok(existsSync(attempts));
-  const { archive } = await engine();
+  const { archive } = await fx.engine(); // ASTF-131: the run's own copy
   const hooks = { boundary: async (name, info) => { if (name === 'retire-rename' && info?.name === 'state.json') throw new Error('crash before the state rename'); } };
   await assert.rejects(archive(fx.ctx({ retire: true, hooks })), /crash before the state rename/);
   assert.equal(existsSync(attempts), false, 'the attempts were moved into the archive before any engine file');

@@ -68,7 +68,7 @@ test('D10 (a) a proof runner 2.5x past its duration estimate is not terminated: 
 test('D10 (a) a worker that exits 0 but wrote outside its write set is NOT a valid result: with an unprovable group it stays unknown, quiescence_unknown, lock kept', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/outside.txt': 'x' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { drive } = await import('./run-engine.mjs');
+  const { drive } = await fx.engine();
   const r = await drive(fx.ctx({ groupAlive: () => null }));
   assert.equal(r.outcome, 'judgment', JSON.stringify(r));
   const s = fx.readState(), a = s.attempts[0];
@@ -121,7 +121,7 @@ test('D10 R1-A engine: a crashed driver, a valid worker whose leader is dead and
   const pidFile = join(fx.root, 'sleeper.pid');
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, sleeper: pidFile }, b: { write: { 'src/a.txt': 'b1' } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const engineUrl = pathToFileURL(join(HERE, 'run-engine.mjs')).href;
+  const engineUrl = fx.moduleUrl('run-engine.mjs'); // ASTF-131: the run's pinned copy
   const script = join(fx.root, 'crash-driver.mjs');
   writeFileSync(script, `import { drive } from ${JSON.stringify(engineUrl)};
 const ctx = JSON.parse(process.argv[2]);
@@ -136,7 +136,7 @@ await drive({ ...ctx, verifySubscription: () => true, handleSignals: false,
   const att = () => fx.readState().attempts.find(x => x.node === 'a');
   assert.ok(await waitUntil(() => { try { return Boolean(JSON.parse(readFileSync(att().envelope_file, 'utf8'))); } catch { return false; } }, 20000), 'the worker completed');
   assert.ok(await waitUntil(() => !pidAlive(att().pgid) && pidAlive(sleeper), 20000) || pidAlive(sleeper), 'the leader is gone, the member lives');
-  const { resume, drive } = await import('./run-engine.mjs');
+  const { resume, drive } = await fx.engine();
   await resume(fx.ctx());
   const S = fx.readState(), a = S.attempts.find(x => x.node === 'a');
   assert.deepEqual([a.status, a.leftover_process], ['unknown', undefined], JSON.stringify(a));
@@ -149,7 +149,7 @@ await drive({ ...ctx, verifySubscription: () => true, handleSignals: false,
 test('D10 R1-D status shows the leftover note of a completed attempt (diagnosis from existing fields)', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { drive } = await import('./run-engine.mjs');
+  const { drive } = await fx.engine();
   await drive(fx.ctx({ groupAlive: () => null }));
   const st = fx.cli('status');
   ok(st);
@@ -167,7 +167,7 @@ async function orphan(t) {
   const fx = fixture(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], resources: ['db:test'] }], behaviour: { a: { hang: true } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const script = join(fx.root, 'crash-driver.mjs');
-  writeFileSync(script, `import { drive } from ${JSON.stringify(pathToFileURL(join(HERE, 'run-engine.mjs')).href)};
+  writeFileSync(script, `import { drive } from ${JSON.stringify(fx.moduleUrl('run-engine.mjs'))};
 const ctx = JSON.parse(process.argv[2]);
 await drive({ ...ctx, verifySubscription: () => true, handleSignals: false,
   hooks: { boundary(name) { if (name === 'after-release') process.kill(process.pid, 'SIGKILL'); } } });
@@ -183,7 +183,7 @@ const goneGroup = async (pgid) => { try { process.kill(-pgid, 'SIGKILL'); } catc
 const envelopeOf = (a, over = {}) => ({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, signal: null, spawn_error: null,
   stdout_file: a.out_file, ended_at: new Date().toISOString(), ...over });
 const VALID_OUT = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } });
-async function resumeState(fx) { const { resume } = await import('./run-engine.mjs'); await resume(fx.ctx()); return fx.readState(); }
+async function resumeState(fx) { const { resume } = await fx.engine(); await resume(fx.ctx()); return fx.readState(); }
 
 for (const [what, over] of [['another attempt id', (a) => ({ attempt_id: 'att-forged' })], ['stdout bound elsewhere', () => ({ stdout_file: '/tmp/d10-forged.out' })],
   ['a stale envelope (ended before the attempt started)', (a) => ({ ended_at: new Date(Date.parse(a.started_at) - 60000).toISOString() })]]) {

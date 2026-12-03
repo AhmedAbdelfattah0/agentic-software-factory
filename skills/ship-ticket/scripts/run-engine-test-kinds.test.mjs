@@ -335,11 +335,15 @@ function mainEngine(t) {
   assert.ok(existsSync(cli), 'the extracted origin/main engine exists');
   return cli;
 }
+// ASTF-131: origin/main's engine records no runtime pin (state.runtime) and no version on usage rows (skill_commit,
+// runtime_digest beside source_execution_id): those new fields alone are dropped; the state's skill_commit stays compared as <v>
+const usageVersion = (k, o) => (k === 'runtime_digest' || k === 'skill_commit') && Object.hasOwn(o, 'source_execution_id');
+const runVersion = (k, o) => (k === 'runtime' && Object.hasOwn(o, 'skill_commit') && Object.hasOwn(o, 'run_id')) || usageVersion(k, o);
 const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'skill_commit', 'at', 'duration_ms', 'event_id']);
 // the NUL-prefixed pre-snapshot entries (HEAD/stash integrity) did not exist on origin/main: not part of the differential
 function normal(v, root) {
   if (Array.isArray(v)) return v.map(x => normal(x, root));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('\0')).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('\0') && !runVersion(k, v)).map(([k, x]) => [k, VOLATILE.has(k) ? '<v>' : normal(x, root)]));
   // sha256: digests hash path-dependent bytes (the DAG names absolute prompt files; the plan names the DAG digest), so they
   // differ between two temp roots; candidate ids (bare hex over repository bytes) and every other value are compared as is.
   return typeof v === 'string' ? v.split(root).join('<root>').replace(/sha256:[0-9a-f]{64}/g, '<sha256>').replace(/att-[0-9a-f-]{36}/g, '<att>').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<ts>') : v;
@@ -498,7 +502,7 @@ test('[R4] a detached survivor holding the report channel: runner_survivor reach
 
 test('[R4] non-darwin: channel_unsupported is a typed, stored refusal (native on Linux, ctx.platform linux on darwin); nothing is accepted and nothing re-runs', { skip: WIN_SKIP }, async (t) => {
   const fx = ready(tkFx(t));
-  const call = () => gateCmd({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate: 'review', input: passReview('rx-1', fx.candidate()) });
+  const call = async () => (await fx.engine()).gate({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate: 'review', input: passReview('rx-1', fx.candidate()) });
   const r = await call();
   assert.deepEqual([r.ok, r.code, r.judgment_point], [false, 'channel_unsupported', true]);
   const S = fx.readState();
@@ -527,5 +531,5 @@ test('[V] status never runs the runner and reports not_computed while an attempt
   assert.deepEqual(ok(fx.cli('status')).out.test_kinds.state, 'none');
   assert.equal(fx.runnerRuns().length, 0);
   fx.editState((s) => { s.attempts.push({ attempt_id: 'att-x', kind: 'evidence', node: 'unit', status: 'running', pgid: 999999 }); });
-  assert.equal((await statusCmd(fx.ctx())).test_kinds.state, 'not_computed');
+  assert.equal((await (await fx.engine()).status(fx.ctx())).test_kinds.state, 'not_computed');
 });

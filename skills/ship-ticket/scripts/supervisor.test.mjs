@@ -43,11 +43,11 @@ function killWorld(dir) {
 const count = (dir, pred) => effects(dir).filter(pred).length;
 const ticks = async (dir, n, over = {}) => { let r; for (let i = 0; i < n; i++) r = await tick(opts(dir), worldDeps(dir, over)); return r; };
 /** Tick until nothing is live and nothing new happens (each tick waits for the detached work it started to finish). */
-async function settleAll(dir, over = {}, max = 40) {
+async function settleAll(dir, over = {}, max = 40, tickFn = tick) { // ASTF-131: tickFn is a pinned run's own supervisor tick
   let last = '';
   for (let i = 0; i < max; i++) {
     await waitLive(dir);
-    await tick(opts(dir), worldDeps(dir, over));
+    await tickFn(opts(dir), worldDeps(dir, over));
     await waitLive(dir);
     const J = journal(dir);
     const sig = JSON.stringify([J?.ops && Object.values(J.ops).map((o) => [o.op_id, o.state, o.probes]), J?.blocked, J?.ship_ready, effects(dir).length]);
@@ -383,7 +383,7 @@ test('PR-4b seam smoke (fake providers): after two failed rounds the RCA path ca
   const M = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   Object.assign(M.tickets[0], { worktree: fx.repo, run_id: 'run-1' });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(M));
-  const J = await settleAll(dir);
+  const J = await settleAll(dir, {}, 40, (await fx.runModule('supervisor.mjs')).tick); // ASTF-131: the run is pinned by its CLI init
   assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
   const op = Object.values(J.ops).find((o) => o.op === 'succeed');
   assert.deepEqual([op.state, op.result.outcome, op.result.detail], ['recorded', 'succeeded', { generation: 1, kind: 'correction' }]);
@@ -533,19 +533,19 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
   const seq0 = JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq;
-  const t1 = await tick(o, deps);
+  const t1 = await (await fx.runModule('supervisor.mjs')).tick(o, deps);
   assert.equal(t1.code, 0, JSON.stringify(t1.out));
   const drive = Object.values(J().ops).find((x) => x.op === 'drive');
   assert.ok(drive, `the real next named drive: ${JSON.stringify(t1.out.tickets)}`);
   assert.equal(drive.gen, `s${seq0}`, 'the op id generation is the real engine seq');
   await waitFor(() => existsSync(drive.files.envelope) && !leaderAlive(drive.pid), 'the real drive finished (its launcher exited)');
-  const t2 = await tick(o, deps);
+  const t2 = await (await fx.runModule('supervisor.mjs')).tick(o, deps);
   assert.equal(J().ops[drive.op_id].result.outcome, 'ran');
   assert.ok(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).seq > seq0, 'the real drive moved the engine seq');
   assert.deepEqual(t2.out.tickets['T-1'].dispatched?.map((x) => x.op_id.split(':')[2]), ['review.primary', 'review.second'],
     `the drive output was accepted as --last and the next step is the review: ${JSON.stringify(t2.out.tickets)}`);
   for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
-  await tick(o, deps);
+  await (await fx.runModule('supervisor.mjs')).tick(o, deps);
   assert.equal(J().blocked['T-1'].code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
 });
 
@@ -702,7 +702,7 @@ function realWave(t, config = {}, behaviour = undefined) {
   const run = async (until, max = 30) => {
     let lastOut = null;
     for (let i = 0; i < max; i++) {
-      const r = await tick(o, deps);
+      const r = await (await fx.runModule('supervisor.mjs')).tick(o, deps); // ASTF-131: the run's pinned copy
       lastOut = r.out.tickets;
       for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); // the launcher exited (reaped): its envelope counts
       if (until(J(), r)) return r;

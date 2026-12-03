@@ -209,7 +209,7 @@ const { writeFileSync } = await import('node:fs');
 const { adopt } = await import(job.engine);
 const hooks = { boundary: async (name) => { if (name !== job.at) return; writeFileSync(job.marker, name); process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); } };
 await adopt({ repoRoot: job.repo, ticket: 'T-1', runId: 'run-2', from: job.from, env: process.env, handleSignals: false, hooks });`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: ENGINE, repo: fx.repo, from: dir, at, marker })], { env: fx.env, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: fx.moduleUrl('run-engine.mjs'), repo: fx.repo, from: dir, at, marker })], { env: fx.env, encoding: 'utf8' });
   assert.equal(r.signal, 'SIGKILL', r.stderr);
   assert.ok(existsSync(marker), `the crash point ${at} was reached`);
 }
@@ -278,7 +278,7 @@ test('archive --retire is refused while an attempt is live; the live files stay'
 test('[D12] archive --retire is refused when the live bytes differ from the archived copy; nothing is renamed', { skip: WIN_SKIP }, async (t) => {
   const fx = completedRun(t);
   const hooks = { boundary: async (name) => { if (name === 'retire-check') appendFileSync(fx.engineLog(), '{"event":"LATE"}\n'); } };
-  await assert.rejects(archive(fx.ctx({ retire: true, hooks })), (e) => e.code === 'retire_mismatch');
+  await assert.rejects((await fx.engine()).archive(fx.ctx({ retire: true, hooks })), (e) => e.code === 'retire_mismatch');
   assert.ok(existsSync(fx.stateFile()));
   assert.ok(existsSync(fx.engineLog()));
 });
@@ -287,9 +287,9 @@ test('archive --retire after a crash between renames: the state stays live, a re
   const fx = completedRun(t);
   const state = readFileSync(fx.stateFile()), log = readFileSync(fx.engineLog());
   const hooks = { boundary: async (name, info) => { if (name === 'retire-rename' && info?.name === 'state.json') throw new Error('crash'); } };
-  await assert.rejects(archive(fx.ctx({ retire: true, hooks })), /crash/);
+  await assert.rejects((await fx.engine()).archive(fx.ctx({ retire: true, hooks })), /crash/);
   assert.ok(readFileSync(fx.stateFile()).equals(state), 'the state, renamed last, is still live: retry is possible');
-  const r = await archive(fx.ctx({ retire: true }));
+  const r = await (await fx.engine()).archive(fx.ctx({ retire: true }));
   assert.ok(readFileSync(join(r.archive, 'retired', 'state.json')).equals(state));
   const first = join(r.archive, '..', 'run-1-1');
   assert.ok(readFileSync(join(first, 'retired', 'engine.jsonl')).equals(log), 'the engine log retired by the first attempt is kept');
@@ -475,7 +475,7 @@ test('[PROPERTY] kill at every engine boundary of gate red whose runner plants a
   };
   // reference: every boundary hit of an uncrashed gate red, by name and ordinal
   const ref = world(), points = [], seen = {};
-  const v = await gate(ref.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, hooks: { boundary: async (name) => { seen[name] = (seen[name] ?? 0) + 1; points.push([name, seen[name]]); } } }));
+  const v = await (await ref.engine()).gate(ref.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, hooks: { boundary: async (name) => { seen[name] = (seen[name] ?? 0) + 1; points.push([name, seen[name]]); } } }));
   assert.equal(v.code, 'red_accepted', JSON.stringify(v));
   assert.ok(points.length >= 4, JSON.stringify(points));
   const rows = [];
@@ -487,7 +487,7 @@ const { gate } = await import(job.engine);
 let n = 0;
 const hooks = { boundary: async (name) => { if (name !== job.name || ++n !== job.nth) return; writeFileSync(job.marker, name); process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); } };
 await gate({ repoRoot: job.repo, ticket: 'T-1', runId: 'run-1', env: process.env, handleSignals: false, hooks, gate: 'red', input: { node: 'r', command: 'unit' } });`;
-    const k = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: ENGINE, repo: fx.repo, name, nth, marker: join(fx.root, 'killed') })], { env: fx.env, encoding: 'utf8' });
+    const k = spawnSync(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ engine: fx.moduleUrl('run-engine.mjs'), repo: fx.repo, name, nth, marker: join(fx.root, 'killed') })], { env: fx.env, encoding: 'utf8' });
     assert.equal(k.signal, 'SIGKILL', `${name}[${nth}]: ${k.stderr}`);
     // recovery as an orchestrator does it: retire; when an attempt is still unsettled, resume first
     let r = fx.cli('archive', { retire: 'true' });

@@ -33,7 +33,7 @@ const git = (repo, ...a) => { const r = spawnSync('git', ['-c', 'user.name=t', '
 const EARLY = { earlyChecks: { version: 1 } };
 const NODE = process.execPath;
 const files = (dir) => (existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).flatMap(d => d.isDirectory() ? files(join(dir, d.name)) : [join(dir, d.name)]) : []);
-const inProc = (fx, kind, input, extra = {}) => gateCmd({ ...fx.ctx(extra), gate: kind, input });
+const inProc = async (fx, kind, input, extra = {}) => (await fx.engine()).gate({ ...fx.ctx(extra), gate: kind, input }); // ASTF-131: the run's own copy
 
 /** Commit a T0 declaration (and any tool files) at the base. */
 function declare(fx, checks, tools = {}) {

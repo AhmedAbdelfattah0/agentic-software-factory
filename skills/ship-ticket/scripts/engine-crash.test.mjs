@@ -108,8 +108,9 @@ async function lane(t, lanes, index, family) {
   const prefix = d.snapshot();
   const hits = [];
   const g = family === 'gate' ? await d.prepare({ kind: 'ufail', unit: 'uA' }) : null;
-  const run = (h, spawned) => (family === 'drive' ? drive(d.fx.ctx({ hooks: h, spawn: (...a) => { const c = spawn(...a); spawned.push(c); return c; } }))
-    : gate(d.fx.ctx({ gate: g.kind, input: g.input, hooks: h })));
+  const E = await d.fx.engine(); // ASTF-131: the run's own copy
+  const run = (h, spawned) => (family === 'drive' ? E.drive(d.fx.ctx({ hooks: h, spawn: (...a) => { const c = spawn(...a); spawned.push(c); return c; } }))
+    : E.gate(d.fx.ctx({ gate: g.kind, input: g.input, hooks: h })));
   const r0 = await d.inProcess({ kind: `${family}-reference`, cmd: family === 'drive' ? 'drive' : 'gate unit-review', unit: 'uA', rx: g?.action.rx }, () => run(hook(hits), []));
   assert.equal(r0.error, null);
   assert.deepEqual(timedOut(d), [], `the reference ran within the ${BUDGET_MS} ms budget`);

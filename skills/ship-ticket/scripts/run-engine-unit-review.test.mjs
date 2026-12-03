@@ -220,7 +220,7 @@ test('stale: a shared-contract change makes only the reading unit and its depend
 
 // ------------------------------------------------------------------ unit-scoped repair
 
-test('repair: a risky unit FAIL opens a unit-scoped repair; drive repairs and re-checks only that unit; the confirmation needs both reviewers', { skip: WIN_SKIP }, (t) => {
+test('repair: a risky unit FAIL opens a unit-scoped repair; drive repairs and re-checks only that unit; the confirmation needs both reviewers', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, modelMap: { strong: 'claude-strong-test' }, testCommands: { ok: PASS } },
     nodes: [node('a', { unit: 'api', risk: ['shared-contract'] }), node('c', { unit: 'cli' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, c: { write: { 'src/c.txt': 'c' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
@@ -232,7 +232,7 @@ test('repair: a risky unit FAIL opens a unit-scoped repair; drive repairs and re
   const f = fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt', second: true }));
   ok(f);
   assert.deepEqual(f.out.repair, { id: 'repair-urx-1', write_set: ['src/a.txt'] });
-  assert.equal(verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'urx-1'), 'engine', 'the carrier honours a unit FAIL');
+  assert.equal((await fx.runModule('carrier.mjs')).verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'urx-1'), 'engine', 'the carrier honours a unit FAIL');
   let s = fx.cli('status').out;
   assert.deepEqual([s.units.api.review.state, s.units.api.review.awaiting], ['fail', 'repair']);
   assert.deepEqual(s.repairs, [{ id: 'repair-urx-1', state: 'pending' }]);
@@ -312,7 +312,7 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   assert.equal(fx.runs('fix').length, 1);
 });
 
-test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL past the allowance opens its own repair (D11) and strands neither; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, (t) => {
+test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL past the allowance opens its own repair (D11) and strands neither; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, unitRecheckCeiling: 3, testCommands: { ok: PASS } },
     nodes: [node('a', { unit: 'u1' }), node('b', { unit: 'u2' }), node('c', { unit: 'u3' })],
     behaviour: { a: { write: { 'src/a.txt': 'a' } }, b: { write: { 'src/b.txt': 'b' } }, c: { write: { 'src/c.txt': 'c' } },
@@ -329,6 +329,7 @@ test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL p
   assert.equal(third.status, 2, third.stdout);
   assert.deepEqual([third.out.code, third.out.record.repair_opened], ['unit_review_terminal', false]);
   const approval = { ticket: 'T-1', run_id: 'run-1' };
+  const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes
   assert.equal(verifyReviewExecution(fx.repo, approval, 'urx-1'), 'engine');
   assert.equal(verifyReviewExecution(fx.repo, approval, 'urx-2'), 'engine');
   assert.throws(() => verifyReviewExecution(fx.repo, approval, 'urx-3'), /no accepted FAIL/, 'a FAIL that opened no repair authorizes none');
@@ -336,7 +337,7 @@ test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL p
     const f = join(fx.root, `carrier-${rx}.json`);
     writeFileSync(f, J({ phase: 'REPAIR', provider: 'claude', nodeId: `repair-${rx}`, workdir: fx.repo, ownership: { writes: [rx === 'urx-1' ? 'src/a.txt' : 'src/c.txt'] }, timeoutMs: 10000,
       promptFile: fx.prompt('fix'), reviewExecution: rx, approval: { ticket: 'T-1', runId: 'run-1', approvedPlanDigest: fx.readState().plan_digest } }));
-    return spawnSync(process.execPath, [CARRIER_CLI, 'inspect', f], { encoding: 'utf8', env: fx.env });
+    return spawnSync(process.execPath, [fileURLToPath(fx.moduleUrl('carrier.mjs')), 'inspect', f], { encoding: 'utf8', env: fx.env }); // ASTF-131: the run's pinned carrier
   };
   assert.equal(inspect('urx-1').status, 0, inspect('urx-1').stderr);
   const bad = inspect('urx-3');
@@ -464,7 +465,7 @@ test('directory: a repair that also touches src/b.txt outside its write set is n
   // recorded tree of `src` disagree on src/sub/c.txt only (a change outside the write set).
   const fy = dirUnit(t, { 'src/a.txt': 'a1', 'src/sub/c.txt': 'c1' }, { write: { 'src/a.txt': 'fixed' } }, 'src/a.txt');
   const hooks = { boundary: async (name) => { if (name === 'unit-checked') throw new Error('stop after the re-check'); } };
-  await assert.rejects(drive(fy.ctx({ hooks })), /stop after the re-check/);
+  await assert.rejects((await fy.engine()).drive(fy.ctx({ hooks })), /stop after the re-check/);
   fy.editState((st) => { st.unit_reviews.api.chain.find(r => r.kind === 'original').trees.src['src/sub/c.txt'] = 'f:644:sha256:older'; });
   ok(fy.cli('resume'));
   const r = fy.cli('status').out.units.api.review;
@@ -479,7 +480,7 @@ test('crash: the engine dies after the post-repair re-check is durable but befor
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
   const hooks = { boundary: async (name) => { if (name === 'unit-checked') throw new Error('simulated crash after the re-check'); } };
-  await assert.rejects(drive(fx.ctx({ hooks })), /simulated crash/);
+  await assert.rejects((await fx.engine()).drive(fx.ctx({ hooks })), /simulated crash/);
   const st = fx.readState();
   assert.equal(st.unit_reviews.api.chain.find(r => r.kind === 'repair').new_candidate, null, 'crashed before the binding');
   assert.equal(st.unit_checks.api.evidence.state, 'verified');

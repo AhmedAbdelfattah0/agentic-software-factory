@@ -335,11 +335,12 @@ test('4505924550 a symlinked declared path is fingerprinted by its target bytes 
   assert.match(fingerprint(repo, 'dangling'), /^l:nowhere:missing$/);
 });
 
-test('4505924499 with engine state the carrier refuses a REPAIR whose writes leave the FAIL write set, or whose repair already ran', { skip: WIN_SKIP }, (t) => {
+test('4505924499 with engine state the carrier refuses a REPAIR whose writes leave the FAIL write set, or whose repair already ran', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const approval = { ticket: 'T-1', run_id: 'run-1' };
+  const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes
   assert.equal(verifyReviewExecution(fx.repo, approval, 'rx-1', ['src/a.txt']), 'engine');
   assert.throws(() => verifyReviewExecution(fx.repo, approval, 'rx-1', ['src/a.txt', 'src/b.txt']), /exceed the write set/);
   ok(fx.cli('drive'));

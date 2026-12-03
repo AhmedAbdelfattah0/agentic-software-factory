@@ -128,6 +128,10 @@ ownership checks and provider-reported usage), `scripts/usage.mjs` and
 `scripts/run-engine.mjs` drives the approved DAG and keeps durable, resumable
 state, and `scripts/gate.mjs` verifies the RED, review and ship-ready gates.
 Read [references/execution-harness.md](references/execution-harness.md) before BUILD.
+**A run keeps its Factory version (ASTF-131).** `run-engine.mjs init` pins a copy of this skill for the run. Every later
+command of that run, in every script, runs from the pinned copy, even after an `update`: the scripts hand a pinned run
+over to it themselves, and installed code refuses to act on it. Right after `init`, and on every resume, run
+`run-engine.mjs runtime --repo <dir> --ticket <key> --run-id <id>` and read this skill's references from its `skill_dir`.
 The scheduler and carrier refuse PLAN (the usage and Docker helpers take no
 phase; never call them during PLAN), and the carrier refuses REVIEW (it dispatches BUILD, PROVE, SHIP and REPAIR writers). An *unavailable*
 helper (no Node, missing file, unsupported provider) is a declared degradation.
@@ -935,7 +939,10 @@ message look like completion.
 - Approved plan, no review result: recheck ticket ownership and resume the phase
   that stopped. Do not repeat the planning debate. When an engine state file
   exists, run `run-engine.mjs resume`: it reconciles attempts, staleness and
-  pending events, and never starts a second writer.
+  pending events, and never starts a second writer. Then take `skill_dir` from
+  `run-engine.mjs runtime` again (the run's pinned version).
+  `runtime_unavailable` or `runtime_mismatch` is a stop for the owner. Never
+  work around it with the installed scripts.
 - Repeated failure: when a finding or failure repeats, do not keep patching.
   Determine whether the cause is the plan, the implementation, the test or
   validation mechanism, the review finding itself, or the technical approach.

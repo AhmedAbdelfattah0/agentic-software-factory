@@ -445,11 +445,14 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
   const src = readFileSync(SRC, 'utf8');
   const specs = [...src.matchAll(/^import .* from '([^']+)'/gm)].map((x) => x[1]);
   // S1: lib/run-placement.mjs is the read-only placement resolver of engine state (a leaf: node built-ins only, no writes)
-  assert.deepEqual(specs.sort(), ['./brief.mjs', './harness.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
-  assert.ok(!specs.some((s) => /gate|carrier|engine-|run-engine|durable-io/.test(s)), 'no gate/carrier/engine internals are imported');
+  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
+  // ASTF-131: engine-runtime.mjs is the pinned-version resolver; wave calls it with rebuild: false, so it reads only
+  assert.ok(!specs.some((s) => s !== './engine-runtime.mjs' && /gate|carrier|engine-|run-engine|durable-io/.test(s)), 'no gate/carrier/engine internals are imported');
+  assert.ok(/rebuild: false/.test(src), 'the resolver is read-only here');
   const code = src.split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
   for (const word of ['writeFileSync', 'appendFileSync', 'mkdirSync', 'rmSync', 'renameSync', 'unlinkSync', 'acquireLock', "'commit'", "'push'", "'add'", "'checkout'", 'worktree add', "'pr'", 'detached']) assert.ok(!code.includes(word), `read-only: ${word} must not appear`);
-  assert.deepEqual([...code.matchAll(/spawnSync\(([^)]*)/g)].map((x) => x[1].split(',')[0].trim()), ["'git'", 'process.execPath']);
+  // ASTF-131: the two extra process.execPath calls run the wave command and readTicket from a pinned run's copy (read-only)
+  assert.deepEqual([...code.matchAll(/spawnSync\(([^)]*)/g)].map((x) => x[1].split(',')[0].trim()), ["'git'", 'process.execPath', 'process.execPath', 'process.execPath']);
   assert.ok(/'--no-optional-locks'/.test(code), 'git is read without taking the index lock');
 });
 

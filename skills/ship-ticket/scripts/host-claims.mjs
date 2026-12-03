@@ -50,6 +50,8 @@ import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
 import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
 import { createHash } from 'node:crypto';
+import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
+import { exists } from './lib/run-placement.mjs';
 
 export const STORE_ENV = 'AI_SKILLS_HOST_RESOURCES_DIR';
 export const CLAIM_SCHEMA = 'ship-ticket-host-claim-v1';
@@ -216,6 +218,13 @@ export function holderState(c, deps = {}, docker) {
   const { info = processInfo, isAlive = groupAlive, host = hostname() } = deps;
   if (!c) return { state: 'unknown', why: 'malformed' };
   if (c.claimer.host !== host) return { state: 'unknown', why: 'foreign_host' };
+  // ASTF-131: a claim of a run pinned to a Factory version is judged by that version's copy only, on every path below
+  if (c.run_state) {
+    const pinned = proofFor(c);
+    if (pinned.S) try { checkRuntime(pinned.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
+    // present but unreadable: its version (and attempts) cannot be shown, so the claim is kept
+    if (!pinned.S) { try { if (exists(c.run_state)) readFileSync(c.run_state); } catch { return { state: 'unknown', why: 'run_state_unreadable' }; } }
+  }
   if (c.pgid === null) {
     const o = info(c.claimer.pid) ?? { alive: false, startTime: null };
     if (!o.alive || recordDiffers(o, c.claimer)) return { state: 'reclaimable', why: 'claimer_dead_never_bound' };
@@ -231,6 +240,8 @@ export function holderState(c, deps = {}, docker) {
   if (c.run_state) {
     const proof = proofFor(c);
     if (!proof.S) return { state: 'unknown', why: proof.why };
+    // ASTF-131: a run pinned to a Factory version is judged by its own copy only; any other caller keeps its claim
+    try { checkRuntime(proof.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
     const v = attemptsVerdict(proof.S, { isAlive, info });
     if (v.state !== 'settled') return { state: v.state, why: v.why };
   }

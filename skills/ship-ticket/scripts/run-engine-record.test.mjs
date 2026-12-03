@@ -43,7 +43,7 @@ import { evaluateRun } from './eval.mjs';
 import { buildRun } from './run-summary.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { POSIX, fixture as rawFixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents, waitUntil, gitPath } from './engine-test-fixture.mjs';
-import { legacyPlacement } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -159,7 +159,7 @@ function bound(fx, u) {
  * status 1). Nodes a and c run together whatever the host reports (ASTF-129: no admission), so the seqs are stable.
  */
 async function pinnedDrive(fx) {
-  const r = await drive(fx.ctx());
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.notEqual(r.outcome, 'judgment', JSON.stringify(r));
   return r;
 }
@@ -347,7 +347,7 @@ function goldenRun(t, config) {
   assert.match(state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete state.policy_version; delete state.skill_commit;
   dropProofInputs(state);
-  return normalizer(fx.root)({ outputs: outs, state, engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
+  return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 
 test('[R9] the golden file hash is pinned (main plus the one proof started_at line), and the golden scenario with config.auditRecord false reproduces it (only the bound config names the key)', { skip: WIN_SKIP }, (t) => {
@@ -670,8 +670,8 @@ test('[R4] terminal attempts (exited, crashed, abandoned) get ended_at from ctx.
     for (const [want, behaviour, timeoutMs] of kinds) {
       const fx = baseFixture(t, { config: { timeoutMs, ...auditCfg(mode) }, behaviour: { a: behaviour } });
       const c = clock();
-      await init(fx.ctx({ now: c.now }));
-      await drive(fx.ctx({ now: c.now }));
+      await (await fx.engine()).init(fx.ctx({ now: c.now }));
+      await (await fx.engine()).drive(fx.ctx({ now: c.now }));
       const s = fx.readState();
       const [a] = s.attempts;
       assert.equal(a.status, want, J(s.attempts.map(x => x.status)));
@@ -690,13 +690,13 @@ test('[R4] terminal attempts (exited, crashed, abandoned) get ended_at from ctx.
   // D10: only an attempt WITHOUT a valid result stays `unknown` (a valid one leaves with a leftover_process note).
   const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true }, behaviour: { a: { exit: 1 } } });
   const c = clock(), cap = capture();
-  await init(fx.ctx({ now: c.now, fs: cap.fs }));
-  await drive(fx.ctx({ now: c.now, fs: cap.fs, groupAlive: () => null }));
+  await (await fx.engine()).init(fx.ctx({ now: c.now, fs: cap.fs }));
+  await (await fx.engine()).drive(fx.ctx({ now: c.now, fs: cap.fs, groupAlive: () => null }));
   const unknown = fx.readState().attempts[0];
   assert.equal(unknown.status, 'unknown');
   assert.equal('ended_at' in unknown, false, 'a live attempt is never stamped');
-  await mark(fx.ctx({ now: c.now, fs: cap.fs, node: 'a', transition: 'failed->pending', reason: 'group verified gone' }));
-  await drive(fx.ctx({ now: c.now, fs: cap.fs }));
+  await (await fx.engine()).mark(fx.ctx({ now: c.now, fs: cap.fs, node: 'a', transition: 'failed->pending', reason: 'group verified gone' }));
+  await (await fx.engine()).drive(fx.ctx({ now: c.now, fs: cap.fs }));
   const s = fx.readState(), first = s.attempts[0];
   assert.equal(first.status, 'abandoned');
   assert.ok(c.given.includes(first.ended_at));
@@ -761,17 +761,17 @@ async function stampsNeverChange(t) {
 test('[R5] a failed state write persists no stamp; the next command stamps with its own instant', { skip: WIN_SKIP }, async (t) => {
   const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true } });
   const c1 = clock(Date.UTC(2031, 0, 1));
-  await init(fx.ctx({ now: c1.now }));
-  await drive(fx.ctx({ now: c1.now }));
+  await (await fx.engine()).init(fx.ctx({ now: c1.now }));
+  await (await fx.engine()).drive(fx.ctx({ now: c1.now }));
   const bytes = readFileSync(fx.stateFile(), 'utf8');
   const failing = { renameSync: () => { const e = new Error('disk full'); e.code = 'ENOSPC'; throw e; } };
   const n = c1.given.length;
-  await assert.rejects(resume(fx.ctx({ now: c1.now, fs: failing })), /disk full/);
+  await assert.rejects((await fx.engine()).resume(fx.ctx({ now: c1.now, fs: failing })), /disk full/);
   assert.equal(readFileSync(fx.stateFile(), 'utf8'), bytes, 'the failed write left the old state complete');
   const lost = c1.given.slice(n);
   assert.ok(lost.length >= 1, 'the failed commit prepared its snapshot with an instant');
   const c2 = clock(Date.UTC(2032, 0, 1));
-  await resume(fx.ctx({ now: c2.now }));
+  await (await fx.engine()).resume(fx.ctx({ now: c2.now }));
   const s = fx.readState();
   for (const [, at] of stamps(s)) assert.ok(!lost.includes(at), `the instant of the failed write (${at}) is never persisted`);
   const resumes = s.events.filter(e => e.type === 'RESUME');
@@ -798,7 +798,7 @@ test('[R5] ctx.now is accepted by every command that takes a context; the CLI ha
   assert.match((await archive(ctx())).archive, /run-1-1$/);
   for (const [where, at] of stamps(fx.readState())) assert.ok(c.given.includes(at), `${where}: ${at}`);
   // A test clock that is not a function returning a string is a context error with the switch on.
-  for (const bad of [42, () => 7]) await assert.rejects(resume(fx.ctx({ now: bad })), { code: 'bad_context' });
+  for (const bad of [42, () => 7]) await assert.rejects((await fx.engine()).resume(fx.ctx({ now: bad })), { code: 'bad_context' });
   // The CLI never sets it.
   const cli = fx.cli('status', { now: '2031-01-01T00:00:00.000Z' });
   assert.equal(cli.status, 1);
@@ -806,16 +806,16 @@ test('[R5] ctx.now is accepted by every command that takes a context; the CLI ha
   // Switch off: the clock is never called (a throwing one does not throw) and nothing is stamped.
   const off = baseFixture(t, { config: { ...BOUND, width: 1 } });
   const never = () => { throw new Error('ctx.now called with the switch off'); };
-  await init(off.ctx({ now: never }));
-  await drive(off.ctx({ now: never }));
-  await resume(off.ctx({ now: never }));
+  await (await off.engine()).init(off.ctx({ now: never }));
+  await (await off.engine()).drive(off.ctx({ now: never }));
+  await (await off.engine()).resume(off.ctx({ now: never }));
   assert.deepEqual(stamps(off.readState()), []);
 });
 
 // ---- [R7] no authority moves: the differential run, and readers given contradictory audit fields
 
 /** The scripted run: every gate decision, CLI output, repair, RUN-STATE event and candidate id. */
-function scripted(t, mode) {
+async function scripted(t, mode) {
   const fx = baseFixture(t, { commit: true, config: { ...BOUND, width: 1, testCommands: { proof: PASS_CMD }, ...auditCfg(mode) },
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   const outs = [], candidates = [];
@@ -838,7 +838,7 @@ function scripted(t, mode) {
   fail.reconciliation.summary = 'fix F1';
   step('fail', fx.gate('review', fail));
   let carrier;
-  try { carrier = verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'rx-1', ['src/a.txt']); } catch (e) { carrier = `refused: ${e.message}`; }
+  try { carrier = (await fx.runModule('carrier.mjs')).verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'rx-1', ['src/a.txt']); } catch (e) { carrier = `refused: ${e.message}`; }
   step('drive-repair', fx.cli('drive'));
   const c2 = fx.candidate(); candidates.push(c2);
   step('confirm-stale', fx.gate('review', confirmReview('rx-1', c1)));
@@ -856,8 +856,8 @@ function scripted(t, mode) {
       log: runLogEvents(fx.engineLog()).map(e => (e.event === 'GATE' ? without(e, GATE_AUDIT) : e)) }) };
 }
 
-test('[R7] differential: the same scripted run with the switch off and on gives the same decisions, outputs, authority, repairs, ship-ready and candidate ids', { skip: WIN_SKIP, timeout: 180000 }, (t) => {
-  const offA = scripted(t, 'absent'), offB = scripted(t, false), on = scripted(t, true);
+test('[R7] differential: the same scripted run with the switch off and on gives the same decisions, outputs, authority, repairs, ship-ready and candidate ids', { skip: WIN_SKIP, timeout: 180000 }, async (t) => {
+  const offA = await scripted(t, 'absent'), offB = await scripted(t, false), on = await scripted(t, true);
   // Two switch-off runs agree with each other first, so a difference below is the switch, not the fixture.
   assert.deepEqual(offA.candidates, offB.candidates, 'candidate ids are reproducible across temp repos');
   assert.deepEqual(on.candidates, offA.candidates, 'candidate ids identical for equal inputs');
@@ -890,9 +890,10 @@ function failedOn(t) {
 const PASS_AUDIT = { primary_outcome: 'PASS', second_opinion_outcome: 'PASS', second_opinion_identity: 'codex:gpt', reconciliation: 'all PASS, nothing to fix' };
 const FAIL_AUDIT = { primary_outcome: 'FAIL', second_opinion_outcome: 'FAIL', second_opinion_identity: 'codex:gpt', reconciliation: 'FAIL: repair everything' };
 
-test('[R7] carrier REPAIR authorization reads outcome only: audit fields claiming PASS never revoke it, claiming FAIL never grant it', { skip: WIN_SKIP }, (t) => {
+test('[R7] carrier REPAIR authorization reads outcome only: audit fields claiming PASS never revoke it, claiming FAIL never grant it', { skip: WIN_SKIP }, async (t) => {
   const { fx, tamper } = failedOn(t);
-  const verify = () => verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'rx-1', ['src/a.txt']);
+  const { verifyReviewExecution: pinnedVerify } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy
+  const verify = () => pinnedVerify(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'rx-1', ['src/a.txt']);
   tamper(PASS_AUDIT);
   assert.equal(verify(), 'engine', 'positive: outcome FAIL authorizes although every audit field says PASS');
   tamper({ outcome: 'PASS', ...FAIL_AUDIT });
@@ -1003,16 +1004,16 @@ test('[R8] untrusted text in summary, reasons and identifiers round-trips as JSO
 test('[R5] a write that fails after its rename leaves the stamped state installed; the next command keeps those stamps', { skip: WIN_SKIP }, async (t) => {
   const fx = baseFixture(t, { config: { ...BOUND, auditRecord: true } });
   const c1 = clock(Date.UTC(2031, 0, 1));
-  await init(fx.ctx({ now: c1.now }));
-  await drive(fx.ctx({ now: c1.now }));
+  await (await fx.engine()).init(fx.ctx({ now: c1.now }));
+  await (await fx.engine()).drive(fx.ctx({ now: c1.now }));
   const n = c1.given.length;
   const afterRename = { boundary: async (name) => { if (name === 'dir-fsync') throw Object.assign(new Error('fsync failed'), { code: 'EIO' }); } };
-  await assert.rejects(resume(fx.ctx({ now: c1.now, hooks: afterRename })), /fsync failed/);
+  await assert.rejects((await fx.engine()).resume(fx.ctx({ now: c1.now, hooks: afterRename })), /fsync failed/);
   const installed = fx.readState().events.filter(e => e.type === 'RESUME');
   assert.equal(installed.length, 1, 'the renamed snapshot is the state on disk');
   assert.ok(c1.given.slice(n).includes(installed[0].at), 'with the failed command\'s stamp');
   const c2 = clock(Date.UTC(2032, 0, 1));
-  await resume(fx.ctx({ now: c2.now }));
+  await (await fx.engine()).resume(fx.ctx({ now: c2.now }));
   const s = fx.readState(), resumes = s.events.filter(e => e.type === 'RESUME');
   assert.equal(resumes[0].at, installed[0].at, 'the installed stamp is kept');
   assert.ok(c2.given.includes(resumes[1].at));

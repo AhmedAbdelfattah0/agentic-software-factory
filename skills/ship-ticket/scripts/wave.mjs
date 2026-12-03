@@ -48,6 +48,7 @@ import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheck } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { resolvePinned, isSelf, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
 /** ASTF-154: v1 manifests were approved under the retired per-class scope; they stay valid for Manual only (see validateManifest). */
@@ -441,6 +442,19 @@ function enginePath(worktree, key, ext) {
 /** Read one ticket's state through the engine CLI `status` (no lock) and the plan's RUN-STATE; never writes. */
 export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs') } = {}) {
   const plan = join(t.worktree, t.plan);
+  // ASTF-131: a pinned run is read (status, SHIP_READY evidence, derived state) by its pinned copy's readTicket, via its CLI
+  if (existsSync(t.worktree)) {
+    let found = null;
+    // read-only: a missing copy is reported, never rebuilt here
+    try { found = resolvePinned(t.worktree, t.key, import.meta.url, { warn: () => {}, rebuild: false }); } catch (e) {
+      if (e.code !== 'not_a_repo') return { ...deriveTicketState({ statusError: e.code ?? 'runtime_unavailable' }), plan_text: readText(plan) };
+    }
+    if (found && !isSelf(found.dir, import.meta.url)) {
+      const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), 'ticket', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--plan', t.plan],
+        { encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
+      try { return JSON.parse(r.stdout); } catch { return { ...deriveTicketState({ statusError: 'pinned_read_failed' }), plan_text: readText(plan) }; }
+    }
+  }
   const statePath = existsSync(t.worktree) ? enginePath(t.worktree, t.key, 'state.json') : null;
   if (statePath?.ambiguous) return { ...deriveTicketState({ statusError: 'state_placement_ambiguous' }), plan_text: readText(plan) };
   if (!statePath || !existsSync(statePath)) return { ...deriveTicketState({ statusError: 'no_state', workspace: worktreeProblems(t) }), plan_text: readText(plan) };
@@ -463,7 +477,23 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
 /** Full read-only verification of a manifest file: parse + validate + digest + binding + unlisted-plan scan. */
+/**
+ * ASTF-131: a wave whose runs are pinned is verified and reported by their version (supervisor's choice, waveRuntimeChoice):
+ * `cmd` of the pinned copy's wave.mjs, its JSON result, or a refusal result. null: this code is that version (or none is pinned).
+ */
+function pinnedWave(cmd, manifestPath) {
+  let found;
+  try { found = waveRuntimeChoice(manifestPath, import.meta.url, { rebuild: false }); } catch (e) {
+    return { ok: false, code: e.code ?? 'runtime_unavailable', problems: [{ code: e.code ?? 'runtime_unavailable', detail: e.message }] };
+  }
+  if (!found) return null;
+  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), cmd, '--wave', manifestPath], { encoding: 'utf8', env: process.env, timeout: 10 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 });
+  try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
+}
+
 export function verifyWave(manifestPath) {
+  const handed = pinnedWave('verify', manifestPath);
+  if (handed) return handed;
   const text = readText(manifestPath);
   if (text === null) return { ok: false, code: 'wave_manifest_unreadable', problems: [{ code: 'wave_manifest_unreadable', detail: manifestPath }] };
   const parsed = parseManifest(text);
@@ -559,6 +589,8 @@ const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */
 export function waveStatus(manifestPath, opts = {}) {
+  const handed = pinnedWave('status', manifestPath);
+  if (handed) return handed.verdict ? handed : { ...handed, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -581,12 +613,17 @@ export function main(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) { if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined) throw Object.assign(new Error('usage'), { usage: true }); flags[rest[i].slice(2)] = rest[i + 1]; }
+  if (cmd === 'ticket') { // ASTF-131: one ticket's readTicket, run by the copy the shared CLI entry rule (isEntrypoint) chose
+    if (['repo', 'ticket', 'run-id', 'plan'].some((k) => typeof flags[k] !== 'string') || Object.keys(flags).length !== 4) throw Object.assign(new Error('Usage: wave.mjs ticket --repo <worktree> --ticket <key> --run-id <id> --plan <path>'), { usage: true });
+    process.stdout.write(JSON.stringify(readTicket({ worktree: resolve(flags.repo), key: flags.ticket, run_id: flags['run-id'], plan: flags.plan })) + '\n');
+    return 0;
+  }
   if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave')) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest>'), { usage: true });
   const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave));
   process.stdout.write(JSON.stringify(out, null, 2) + '\n');
   return out.ok ? 0 : 2;
 }
 
-if (isEntrypoint(import.meta.url)) {
+if (isEntrypoint(import.meta.url, { rebuild: false })) { // ASTF-131: read-only, a missing pinned copy is reported, never rebuilt here
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { process.stderr.write(`wave: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; }
 }

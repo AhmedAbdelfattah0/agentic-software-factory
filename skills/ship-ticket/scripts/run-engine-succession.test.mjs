@@ -319,7 +319,7 @@ test('P4-8 crash at each point of the transition: the predecessor stays authorit
   const { fx, o } = run(t);
   const before = shipped(fx);
   baseMoves(fx, o, { 'upstream/f1.txt': 'x\n' });
-  const { succeed: succeedCmd } = await engine();
+  const { succeed: succeedCmd } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const input = { kind: 'base', reason: 'rebase' };
   const crashAt = (name) => ({ boundary: async (b) => { if (b === name) throw new Error(`crash at ${name}`); } });
   const ref = (S) => o.gitRaw('rev-parse', '--verify', '--quiet', S.succession.transition.retained_ref);

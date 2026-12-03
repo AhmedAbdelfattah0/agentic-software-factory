@@ -486,7 +486,7 @@ test('[P6-R3] a stage run records a distinguishable policy version (core v+24); 
   assert.equal(POL.stageVersion(101), null, 'stage applies to a core version only (early checks come last)');
   const before = { current: 1, semantics: POL.withEarlyChecksTwins(Object.fromEntries(Array.from({ length: 24 }, (_, i) => [i + 1, POL.POLICY_SEMANTICS[i + 1]]))) };
   assert.throws(() => POL.runPolicy({ policy_version: v }, before), (e) => e.code === 'policy_version_unsupported');
-  const { status } = await import('./run-engine.mjs');
+  const { status } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   await rejects(status(fx.ctx({ policy: before })), 'policy_version_unsupported');
   const plain = stageRun(t, { flag: false, line: false });
   okc(plain.cli('init', { dag: plain.dagFile }), 'init plain');

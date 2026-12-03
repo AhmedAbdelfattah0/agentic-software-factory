@@ -75,11 +75,12 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
+import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
@@ -88,7 +89,7 @@ import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './en
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
-import { enginePaths } from './lib/run-placement.mjs';
+import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
@@ -747,6 +748,9 @@ async function stepTicket(J, ctx, t) {
   const busy = (o) => live(o) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
+  // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
+  // a ticket of another version is parked, never driven, published or merged by this code
+  try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
   const rounds = failedRounds(S);
   if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
@@ -803,6 +807,8 @@ const SUP = Object.freeze({ launch, opFiles });
 
 /** One tick. Returns { code, out }. */
 export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
+  const pinnedRun = waveRuntime('tick', manifestPath, stateDir, depsIn); // ASTF-131: before the wave is read or the journal touched
+  if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps);
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code, problems: w.problems } };
@@ -889,6 +895,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
 
 /** One sweep: engine reconcile per run, then the journal's own duration records (lock-free read; D10: telemetry, never a signal). */
 export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
+  const pinnedRun = waveRuntime('sweep', manifestPath, stateDir, depsIn); // ASTF-131: as tick
+  if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps, { routes: false });
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
@@ -983,6 +991,63 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
 }
 
 // ---------------------------------------------------------------------------------------------------- CLI
+
+/**
+ * ASTF-131: the Factory version that runs a wave's tick or sweep, chosen BEFORE anything of this version reads the wave
+ * (loadWave) or touches its journal, from the manifest's raw ticket locators only. null: run here (no pinned run, this is
+ * their copy, or the manifest is unreadable raw, which loadWave then reports). Otherwise the result to return: the same
+ * command run by the pinned copy's supervisor.mjs as a child (its JSON output), or a refusal (exit 2) for a wave whose runs
+ * are pinned to SEVERAL versions or whose state cannot be read: nothing is settled, admitted or written then.
+ */
+function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
+  const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
+  let found;
+  try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
+  // A ticket whose worktree is gone cannot show its version: its unsettled ops are never settled by code that may be another
+  // version's (its durable run outlives the worktree). The owner restores the worktree or removes the ticket from the wave.
+  const orphaned = unsettledWithoutWorktree(manifestPath, stateDir);
+  if (orphaned.length) return refused('ticket_version_unknown', `${orphaned.join(', ')}: unsettled ops of a run whose worktree no longer locates it, `
+    + 'and whose Factory version this code cannot show to be its own; nothing is settled. Restore the worktree, or take the ticket out of the wave');
+  if (!found) return null;
+  // the copy runs as a child with only the manifest and state dir: a library caller's injected dependencies would be lost
+  if (Object.keys(deps).length) return refused('handover_with_overrides', `this wave runs on the Factory version at ${found.dir}; `
+    + 'a call with injected dependencies is made from that copy (its supervisor.mjs), never handed over without them');
+  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
+  return out ? { code: typeof r.status === 'number' ? r.status : 2, out } : refused('handover_failed', `the pinned supervisor at ${found.dir} gave no result (exit ${r.status ?? r.signal})`);
+}
+
+/**
+ * Keys of the wave's tickets with an unsettled op whose run this code cannot show to be its own version (raw reads only).
+ * A ticket whose worktree still locates its run is left to the normal path (stepTicket's guard). Otherwise the run is found
+ * where its op files live (the durable run directory `<runs>/<ticket>/supervisor/`, or the legacy `<ticket>.supervisor/`
+ * beside `<ticket>.state.json`): a run pinned to another version is listed; with no reachable state, a ticket whose worktree
+ * is gone is listed too (its version cannot be shown).
+ */
+function unsettledWithoutWorktree(manifestPath, stateDir) {
+  let m, doc;
+  try { m = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch { return []; }
+  try { doc = JSON.parse(readFileSync(journalPaths(stateDir, m?.wave_id).file, 'utf8')); } catch { return []; }
+  const tickets = new Map((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.key === 'string' && typeof t?.worktree === 'string').map((t) => [t.key, t]));
+  const out = new Set();
+  for (const o of Object.values(doc?.ops ?? {})) {
+    const t = tickets.get(o?.ticket);
+    if (!t || o.state === 'recorded') continue;
+    try { if (existsSync(t.worktree) && enginePaths(t.worktree, t.key)) continue; } catch (e) { if (e.code !== 'not_a_repo') { out.add(t.key); continue; } }
+    const file = Object.values(o.files ?? {}).find((f) => typeof f === 'string');
+    const dir = file ? dirname(file) : null;
+    const stateFile = !dir ? null : basename(dir) === 'supervisor' ? join(dirname(dir), 'state.json')
+      : basename(dir) === `${t.key}.supervisor` ? join(dirname(dir), `${t.key}.state.json`) : null;
+    let S = null;
+    try { S = stateFile ? JSON.parse(readFileSync(stateFile, 'utf8')) : null; } catch { let there = true; try { there = exists(stateFile); } catch { /* cannot even tell */ } if (there) { out.add(t.key); continue; } } // present or unknowable: not shown
+    if (S ? !runtimeIsOwn(S) : !existsSync(t.worktree)) out.add(t.key);
+  }
+  return [...out].sort();
+}
+/** Whether a state found by path may be acted on by this code (no pin, or this is its pinned copy). */
+const runtimeIsOwn = (S) => { try { checkRuntime(S, import.meta.url); return true; } catch { return false; } };
 
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;

@@ -17,7 +17,7 @@
  *   writing. A present but malformed value (null, string, 0, fraction) is unsupported, not legacy.
  *   `gate` reports it as a gate refusal (exit 2); the others throw (exit 1). `archive` copies bytes
  *   and applies no semantics, so it stays open: the rescue path for a run no engine can resume.
- * Not executable pinning: the scripts still run from disk as installed (execution-harness.md).
+ * Executable pinning is ASTF-131's (engine-runtime.mjs, run-engine-runtime.test.mjs); this file pins the semantics version.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -170,6 +170,7 @@ test('[seam] runPolicy: a missing key is version 1 (oldest); a present key is ta
 
 test('[AC1] a v1 run driven, resumed and read by an upgraded engine (v2 injected) stays v1: never re-stamped, and v1 semantics are resolved (no v1/v2 behaviour differs yet, so this pins the version, not a behaviour)', { skip: WIN_SKIP }, async (t) => {
   const fx = initialised(t);
+  const engine = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const v2 = { current: 2, semantics: { 1: Object.freeze({}), 2: Object.freeze({ strictThing: true }) } };
   const ctx = fx.ctx({ policy: v2 });
   const d = await engine.drive(ctx);
@@ -253,8 +254,8 @@ test('[AC2] archive stays open for an unsupported run (it copies bytes and appli
 });
 
 test('[AC2] the carrier refuses to authorize a REPAIR from the engine state of an unsupported run', async (t) => {
-  const { verifyReviewExecution } = await import('./carrier.mjs');
   const fx = initialised(t);
+  const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes
   fx.editState((s) => { s.policy_version = 49; s.review_chain = [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', write_set: ['src/a.txt'] }]; });
   assert.throws(() => verifyReviewExecution(fx.repo, { ticket: 'T-1', run_id: 'run-1' }, 'rx-1', ['src/a.txt']), /policy_version_unsupported/);
   fx.editState((s) => { delete s.policy_version; });

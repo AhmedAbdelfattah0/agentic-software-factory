@@ -1572,6 +1572,77 @@ test('update --auto leaves a stale copy and an interrupted swap alone; an explic
   assert.ok(existsSync(w.claudeDir('gamma', 'SKILL.md')), 'explicit update restores the interrupted swap');
 });
 
+// ASTF-131: a promotion killed AFTER the new copy is in place but BEFORE the manifest's final write leaves the new bytes with
+// the old hash as the record (and the hash it was about to land as `pending`, written before the swap). The next update must
+// recognise them as this library's install, even when the source has moved on again, or every later update skips the skill.
+function killedAfterPromotion(t) {
+  const w = world(t);
+  assert.equal(w.run(['install', '--copy', 'alpha']).status, 0);
+  const v1 = JSON.parse(read(join(w.claudeDir(), MANIFEST))).skills.alpha.hash;
+  w.writeSkill('alpha', ['Alpha body, v2.']);
+  assert.equal(w.update().status, 0);
+  const m = JSON.parse(read(join(w.claudeDir(), MANIFEST)));
+  const v2 = m.skills.alpha.hash;
+  assert.notEqual(v2, v1);
+  m.skills.alpha = { mode: 'copy', hash: v1, pending: v2 }; // what the kill left: step 1b written, the final write never made
+  writeFileSync(join(w.claudeDir(), MANIFEST), JSON.stringify(m, null, 2));
+  return w;
+}
+
+test('an update killed after promotion is recognised as ours: the next update refreshes the record', (t) => {
+  const w = killedAfterPromotion(t);
+  const u = w.update();
+  assert.equal(u.status, 0, u.out);
+  const rec = JSON.parse(read(join(w.claudeDir(), MANIFEST))).skills.alpha;
+  assert.equal(Object.hasOwn(rec, 'pending'), false);
+  w.writeSkill('alpha', ['Alpha body, v3.']);
+  const later = w.update();
+  assert.doesNotMatch(later.out, /edited after install/);
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v3\./);
+});
+
+test('an update killed after promotion, with the source moved on BEFORE the restart, still installs the new version', (t) => {
+  const w = killedAfterPromotion(t);
+  w.writeSkill('alpha', ['Alpha body, v3.']); // C published before the recovery run
+  const u = w.update();
+  assert.equal(u.status, 0, u.out);
+  assert.doesNotMatch(u.out, /edited after install/);
+  assert.match(read(w.claudeDir('alpha', 'SKILL.md')), /Alpha body, v3\./, 'the promoted-but-unrecorded copy is ours: replaced by v3');
+});
+
+// ASTF-131: a pull killed mid-checkout leaves HEAD at the old commit, .git/index.lock, and some files already at the upstream
+// version. An explicit update never reports success over that, never removes the lock and never restores files itself: with
+// the lock present it refuses on every path that copies from the checkout (pull, --no-pull), exit 1, nothing synced.
+function tornPull(t, mode) {
+  const w = cloneBehind(t, mode);
+  gitIn(w.lib, ['fetch', '-q']);
+  // what the killed checkout left: the upstream file written by git itself, the index untouched, the lock held
+  gitIn(w.lib, ['checkout', 'origin/main', '--', 'skills/alpha/SKILL.md']);
+  gitIn(w.lib, ['reset', '-q', '--', 'skills/alpha/SKILL.md']);
+  writeFileSync(join(w.lib, '.git', 'index.lock'), '');
+  return w;
+}
+
+for (const mode of ['copy', 'link']) {
+  test(`an interrupted pull (index.lock present) is refused on every syncing path: nothing synced, the lock and the tree untouched (${mode})`, (t) => {
+    const w = tornPull(t, mode);
+    const installed = read(w.claudeDir('alpha', 'SKILL.md'));
+    const head = gitOut(w.lib, ['rev-parse', 'HEAD']);
+    const torn = read(w.file('alpha', 'SKILL.md'));
+    for (const args of [['update'], ['update', '--no-pull']]) {
+      const r = w.run(args);
+      assert.equal(r.status, 1, `${args.join(' ')}: ${r.out}`);
+      assert.match(r.out, /index\.lock exists .* Nothing synced/);
+      assert.ok(existsSync(join(w.lib, '.git', 'index.lock')), 'the lock is never removed by update');
+      assert.equal(gitOut(w.lib, ['rev-parse', 'HEAD']), head, 'not pulled');
+      assert.equal(read(w.file('alpha', 'SKILL.md')), torn, 'the tree is not restored or changed by update');
+      if (mode === 'copy') assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
+    }
+    // the dry run copies nothing, so it still reports
+    assert.equal(w.run(['update', '--check']).status, 0);
+  });
+}
+
 test('the SessionStart hook autoupdate writes only notifies, and so does an older shell-string hook', unixOnly, (t) => {
   const w = cloneBehind(t, 'copy');
   // --hook-only: settings.json in the temp HOME only; no scheduler is ever registered by a test.
@@ -1730,4 +1801,20 @@ test('install.sh turns on update notifications by default, not unattended instal
   assert.ok(read(argLog).split('\n').some((l) => / autoupdate --install$/.test(l)), read(argLog));
   assert.match(r.stdout, /update notifications/i, r.stdout);
   assert.doesNotMatch(r.stdout + read(join(REPO, 'install.sh')), /turns on automatic updates/);
+});
+
+// ASTF-131: the updater survives while its git pull is killed mid-checkout: the pull fails and leaves its lock; nothing is
+// synced from that tree.
+test('a pull killed mid-checkout while the updater lives: the update refuses after it, nothing synced', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const bin = join(w.root, 'kill-bin');
+  put(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" pull "*) '${realGit}' -C '${w.lib}' checkout origin/main -- skills/alpha/SKILL.md 2>/dev/null; : > '${join(w.lib, '.git', 'index.lock')}'; exit 1;; esac\nexec '${realGit}' "$@"\n`);
+  spawnSync('chmod', ['755', join(bin, 'git')]);
+  gitIn(w.lib, ['fetch', '-q']);
+  const installed = read(w.claudeDir('alpha', 'SKILL.md'));
+  const r = w.run(['update'], { PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /index\.lock exists .* Nothing synced/);
+  assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
 });

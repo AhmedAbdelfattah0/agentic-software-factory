@@ -21,7 +21,7 @@
 //   help                       this message
 
 import {
-  readdirSync, readFileSync, existsSync, lstatSync, rmSync,
+  readdirSync, readFileSync, existsSync, lstatSync, rmSync, statSync,
   symlinkSync, cpSync, mkdirSync, writeFileSync, readlinkSync, renameSync, rmdirSync,
 } from 'node:fs';
 import { homedir, platform } from 'node:os';
@@ -174,9 +174,12 @@ function readManifest(dir) {
   try { return JSON.parse(readFileSync(join(dir, MANIFEST), 'utf8')); } catch { return null; }
 }
 
+// Written to a temporary file and renamed over the manifest: a failed or interrupted write never truncates the record that
+// recovery depends on (ASTF-131).
 function writeManifest(dir, data) {
-  try { writeFileSync(join(dir, MANIFEST), JSON.stringify(data, null, 2) + '\n'); return true; }
-  catch (err) { console.error(`⚠️  could not write ${MANIFEST}: ${err.message}`); return false; }
+  const tmp = join(dir, `${MANIFEST}.${process.pid}.tmp`);
+  try { writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n'); renameSync(tmp, join(dir, MANIFEST)); return true; }
+  catch (err) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } console.error(`⚠️  could not write ${MANIFEST}: ${err.message}`); return false; }
 }
 
 // OS and VCS droppings are not part of a skill. Hashing them makes a source that
@@ -449,6 +452,17 @@ function refreshSource({ check }) {
   return { status: before === after ? 'already' : 'pulled', before, after, branch, upstream };
 }
 
+// ASTF-131: an update never copies from a checkout that a git operation is changing, and never reports success over a
+// half-applied pull. A pull killed mid-checkout leaves .git/index.lock and some files at the upstream version: while the lock
+// exists, `update` refuses (exit 1, nothing synced). It never removes the lock and never restores files itself: nothing can
+// prove on every platform that the holder is gone, or that a difference is the pull's and not the user's. Recovery is the
+// owner's (the message says how). Copy installs are protected by their own staged swap and its recovery (applySkill).
+function sourceLocked() {
+  if (sourceIsEphemeral() || !isGitClone()) return false;
+  const gitDir = git(['rev-parse', '--absolute-git-dir']);
+  return !!gitDir && (existsSync(join(gitDir, 'index.lock')) || isLink(join(gitDir, 'index.lock')));
+}
+
 // A user-facing error: reported as a message, not a stack trace, and — unlike
 // process.exit() — it unwinds through every `finally` on the way out.
 class CliError extends Error {}
@@ -527,8 +541,9 @@ function successorCollision(dst, src, record) {
     try { target = resolve(dirname(dst), readlinkSync(dst)); } catch { /* unreadable */ }
     return target && normalizeTarget(target) === normalizeTarget(src) ? null : 'a symlink that is not ours';
   }
-  if (!record?.hash) return 'present but not installed by us';
-  return record.hash === hashSkill(dst) ? null : 'edited after install';
+  if (!record?.hash && !record?.pending) return 'present but not installed by us';
+  const h = hashSkill(dst); // ASTF-131: a promoted-but-unrecorded copy (record.pending) is ours too
+  return record.hash === h || record.pending === h ? null : 'edited after install';
 }
 
 // Move an entry that is not ours into the state directory before anything
@@ -789,6 +804,11 @@ function runUpdate(args) {
   // 1. Refresh the source. Unlike install, update's default scope is every known
   //    target directory that exists — you install per-tool, but you update "my
   //    skills", wherever they landed.
+  if (!check && sourceLocked()) { // every path below copies from the checkout (pull, --no-pull, no upstream, dirty)
+    reportSource({ status: 'git-busy' }, say);
+    process.exitCode = 1;
+    return;
+  }
   const before = sourceCommit();
   // --no-pull means "re-sync from the checkout as it stands" — so skip the
   // source refresh entirely rather than running it and ignoring the result.
@@ -796,6 +816,9 @@ function runUpdate(args) {
     ? { status: sourceIsEphemeral() ? 'ephemeral' : 'no-pull', branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) }
     : refreshSource({ check });
   reportSource(pull, say);
+  // a pull that failed may have been killed mid-checkout and left its lock: nothing is synced from that tree either
+  if (!check && sourceLocked()) { reportSource({ status: 'git-busy' }, say); process.exitCode = 1; return; }
+  // A half-done git operation in the source: nothing is synced from a tree that may be torn (ASTF-131).
 
   // Read the library only AFTER the refresh: a skill that arrives with the pull
   // has to be visible to the run that pulled it, or it is adopted one run late.
@@ -862,7 +885,7 @@ function runUpdate(args) {
     }
     const manifest = trusted ? (foundManifest || { version: 1, skills: {} }) : { version: 1, skills: {} };
     manifest.skills ||= {};
-    const tally = { updated: 0, live: 0, current: 0, added: 0, removed: 0, skipped: 0, foreign: 0, failed: 0 };
+    const tally = { updated: 0, live: 0, current: 0, added: 0, removed: 0, skipped: 0, foreign: 0, failed: 0, recorded: 0 };
     const hints = new Set();
     say(`\n[${label}] ${dir}`);
 
@@ -979,7 +1002,7 @@ function runUpdate(args) {
         // — that is --force's job, and conflating them means adopting one
         // unrelated directory silently authorises losing edits in every skill
         // that happens to have been removed upstream.
-        const stillOurs = record?.hash && record.hash === hashSkill(dst);
+        const stillOurs = (record?.hash || record?.pending) && [record.hash, record.pending].includes(hashSkill(dst));
         const mayRemove = stillOurs || (record ? force : adopt);
         if (!mayRemove) {
           say(`   ! ${name}  removed upstream but edited locally — --force to remove anyway`);
@@ -998,6 +1021,14 @@ function runUpdate(args) {
           say(`   ↑ ${name}  (would update — the fast-forward changes it)`);
           tally.updated++; anyChange = true;
         } else tally.current++;
+        // A copy we recorded that now equals the source byte for byte under a different hash: an update was killed after
+        // promoting it and before the manifest recorded it. It is our install; without this the stale record makes the
+        // next upstream change read as a user edit, and the skill is skipped for good.
+        if (!check && (record?.hash || record?.pending) && (record.hash !== dstHash || record.pending !== undefined) && (record.mode ?? 'copy') === 'copy') {
+          record.hash = dstHash;
+          delete record.pending;
+          tally.recorded++;
+        }
         continue;
       }
 
@@ -1005,8 +1036,9 @@ function runUpdate(args) {
       //   we installed it, unchanged since   -> stale, refresh it, no flag
       //   we installed it, changed since     -> the user edited it,     --force
       //   nobody recorded installing it      -> not ours to replace,    --adopt
-      const ours = !!record?.hash;
-      const untouchedSinceInstall = ours && record.hash === dstHash;
+      const ours = !!record?.hash || !!record?.pending;
+      // record.pending: a copy an interrupted update promoted but never recorded (applySkill step 1b)
+      const untouchedSinceInstall = ours && (record.hash === dstHash || record.pending === dstHash);
       const allowed = untouchedSinceInstall || (ours ? force : adopt);
       if (!allowed) {
         if (ours) { say(`   ! ${name}  edited after install — left alone (--force to overwrite)`); hints.add('--force'); }
@@ -1023,7 +1055,7 @@ function runUpdate(args) {
       } else tally.failed++;
     }
 
-    if (!check && (tally.updated || tally.added || tally.removed)) {
+    if (!check && (tally.updated || tally.added || tally.removed || tally.recorded)) {
       manifest.version = 1;
       manifest.source = REPO_ROOT;
       manifest.origin = originUrl();
@@ -1100,6 +1132,19 @@ function applySkill(src, dst, mode, manifest, name) {
     // 1. Build the replacement in full, off to one side.
     if (mode === 'link') symlinkSync(src, staged, isWin ? 'junction' : 'dir');
     else cpSync(src, staged, { recursive: true, filter: copyFilter });
+
+    // 1b. ASTF-131: record what is about to land BEFORE it lands. A kill after the swap and before the manifest is written
+    //     then leaves a record that still recognises the new copy as ours (record.pending), whatever the source does next.
+    if (mode === 'copy') {
+      // the record must name this library before it can be trusted on a restart (sameLibrary): a first install has none yet
+      manifest.source ??= REPO_ROOT;
+      manifest.origin ??= originUrl();
+      const rec = { ...(manifest.skills[name] ?? {}) };
+      // A copy an earlier interrupted update promoted (rec.pending, on disk now) becomes the baseline before the next pending.
+      if (rec.pending && existsSync(dst) && hashSkill(dst) === rec.pending) rec.hash = rec.pending;
+      manifest.skills[name] = { ...rec, mode, pending: hashSkill(staged) };
+      if (!writeManifest(dirname(dst), manifest)) throw new Error('the manifest could not record the update before it lands; nothing was changed');
+    }
 
     // 2. Swap. Both renames are within one directory tree, so each is atomic.
     if (existsSync(dst) || isLink(dst)) { renameSync(dst, backup); movedAside = true; }
@@ -1197,6 +1242,8 @@ function reportSource(r, say = console.log) {
       say(`📦 source: already at ${r.after?.slice(0, 7)}${at}.`); break;
     case 'pulled':
       say(`📦 source: pulled ${r.before?.slice(0, 7)} → ${r.after?.slice(0, 7)}${at}.`); break;
+    case 'git-busy':
+      say(`📦 source: ${REPO_ROOT}/.git/index.lock exists — a git operation is running there, or one was interrupted. Nothing synced. When no git command is running there: remove the lock, run \`git -C ${REPO_ROOT} status\`, and \`git -C ${REPO_ROOT} checkout -- .\` if the only changes are an interrupted pull's; then run update again.`); break;
     case 'check':
       say(r.behind
         ? `📦 source: ${r.behind} commit(s) behind ${r.upstream}${at} — a real run would fast-forward.`

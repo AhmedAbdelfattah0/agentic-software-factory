@@ -19,6 +19,9 @@
 import { readFileSync, readdirSync, existsSync, appendFileSync, writeFileSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isEntrypoint } from './harness.mjs';
+import { skillCommit } from './engine-policy.mjs';
+import { fileURLToPath } from 'node:url';
+import { commitOf } from './engine-runtime.mjs'; // ASTF-131
 
 const PROVIDERS = new Set(['claude', 'codex', 'gemini', 'antigravity']);
 const SAFE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -416,7 +419,9 @@ function main(argv) {
     const incoming = cmd === 'import-session'
       ? importSessionUsage(file, { ...opts, since: f['--since'], until: f['--until'] })
       : [importCodexRelay(file, opts)];
-    return importInto(f['--out'], incoming);
+    // ASTF-131 (BRD 23.6): every newly imported row names the Factory version that wrote it; existing rows are kept as they are
+    const commit = commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit);
+    return importInto(f['--out'], incoming.map((r) => ({ ...r, skill_commit: commit })));
   }
   throw new Error(USAGE_TEXT);
 }

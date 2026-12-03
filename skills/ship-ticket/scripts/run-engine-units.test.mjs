@@ -60,7 +60,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents } from './engine-test-fixture.mjs';
-import { legacyPlacement } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -123,7 +123,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
-  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; });
+  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; }); // ASTF-131: nor the runtime pin
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -143,6 +143,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.equal(record.state.policy_version, 1);
   assert.match(record.state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete record.state.policy_version; delete record.state.skill_commit;
+  record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
   dropProofInputs(record.state);
   const got = normalizer(fx.root)(record);
   assert.equal(got.outputs.find(o => o.name === 'ship-ready').status, 0, J(got.outputs.at(-3)));
@@ -157,6 +158,7 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   const { fx, record } = goldenRun(t, { legacy: true });
   assert.equal(Object.hasOwn(record.state, 'policy_version'), false, 'policy_version is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'skill_commit'), false, 'skill_commit is not back-filled');
+  assert.equal(Object.hasOwn(record.state, 'runtime'), false, 'runtime is not back-filled');
   dropProofInputs(record.state); // ASTF-125's proof inputs only: the legacy run must otherwise equal the golden as it stands
   const got = normalizer(fx.root)(record);
   const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
@@ -381,11 +383,12 @@ test('resume: an engine killed mid-check leaves a runner of unknown quiescence; 
   const fx = fixture(t, { commit: true, config: { testCommands: { slow: waits('go-check') } },
     nodes: [node('a', { unit: 'api', checks: ['slow'] })] });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { resume } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const engine = fx.spawnCli('drive');
   assert.ok(await waitUntil(() => checkRuns(fx, 'api').some(a => a.status === 'running') && existsSync(join(fx.root, 'go-check.pid')), 20000));
   engine.kill('SIGKILL');
   await new Promise(r => engine.on('exit', r));
-  const unknown = await resume(fx.ctx({ groupAlive: () => null }));
+  const unknown = await (await fx.engine()).resume(fx.ctx({ groupAlive: () => null }));
   assert.ok(unknown.judgments.some(j => j.code === 'quiescence_unknown' && j.node === 'api'), J(unknown.judgments));
   assert.equal(unknown.units.api.state, 'pending', 'no evidence from a runner without proven quiescence');
   const live = fx.cli('drive');
@@ -640,7 +643,7 @@ test('2b clear: before the freeze a failed unit is refused (mark is its path); a
   // observed now may come from dispatched code (engine-authority.mjs), so it is never authority.
   s.fx.editState((st) => st.attempts.push({ attempt_id: 'att-unknown', kind: 'unit-check', node: 'u', status: 'unknown', pgid: 2 ** 22 + 7 }));
   s.fx.appendRunState(unitClear('u', s.predecessor));
-  const { clearUnitCmd } = await import('./run-engine.mjs');
+  const { clearUnitCmd } = await fx.engine();
   await assert.rejects(clearUnitCmd(s.fx.ctx({ unit: 'u', groupAlive: () => true })), /unit_clear_unauthorized: a UNIT_CLEAR for u appeared while dispatched work could run/);
   assert.ok(s.fx.readState().authority.untrusted.some(u => JSON.parse(u.line).event === 'UNIT_CLEAR'));
 });

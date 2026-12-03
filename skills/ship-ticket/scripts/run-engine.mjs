@@ -53,6 +53,10 @@ import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
+import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
+// ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
+// point can never pass the runtime guard or be pinned for a run this code initializes.
+registerOwn(import.meta.url);
 import { samePath } from './lib/run-log-paths.mjs';
 import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
@@ -166,6 +170,8 @@ function open(ctx, prefer) {
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
       // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
       if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
+      // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
+      checkRuntime(E.S, import.meta.url);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
       E.policy = runPolicy(E.S, ctx.policy);
       // S-01b2 P5r: the version 2 flag, S.test_kinds and config.testKinds come together or not at all (rev 5 section 6 row 8)
@@ -481,6 +487,9 @@ export async function preflight(ctx) {
       artifacts: stage.policy.artifacts, signal_prescan: stage.signal_prescan } } : {}) };
 }
 
+/** This engine's digest, registered when it loaded; a tree that was unreadable then refuses the pin (never pins unchecked). */
+const ownDigestStrict = () => { try { return ownDigest(import.meta.url); } catch (e) { throw coded('runtime_source_changed', `this engine's files could not be read when it loaded (${e.message}); nothing was recorded, run init again`); } };
+
 /**
  * S-27-min: the policy version a new run is pinned to (this engine's, or the injected ctx.policy of a
  * test simulating another engine) and the commit of the skill checkout this module runs from.
@@ -512,8 +521,12 @@ function newRunPolicy(ctx, active = false, obligations = false, pinned = false, 
   // PR-4b: config.succession records the succession twin (engine-policy.mjs SUCCESSION_OFFSET), LAST (the outermost offset)
   const succeeded = succession ? successionVersion(claimed, engine.semantics) : claimed;
   if (succeeded === null) throw coded('policy_version_unsupported', `no succession policy version for policy_version ${claimed} (config.succession needs a pinned, durable run without repoIdentity)`);
-  return { policy_version: runPolicy({ policy_version: succeeded }, engine).version,
-    skill_commit: skillCommit(dirname(fileURLToPath(import.meta.url))) };
+  // ASTF-131: a pinned copy names its commit in its provenance file (git cannot, inside the copy); a checkout by its HEAD
+  const commit = commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit);
+  // ASTF-131: every later command of this run is served by this exact copy of the skill (engine-runtime.mjs)
+  return { policy_version: runPolicy({ policy_version: succeeded }, engine).version, skill_commit: commit,
+    // ASTF-131: only an init through the CLI (main) pins; an in-process library init is unpinned, as every run before
+    ...(ctx.pinRuntime === true ? { runtime: { digest: pinRuntime(ctx.repoRoot, skillDirOf(import.meta.url), commit, ownDigestStrict()).digest } } : {}) };
 }
 
 /**
@@ -830,6 +843,8 @@ export async function archive(ctx) {
     let runId, raw;
     try { raw = JSON.parse(readFileSync(E.P.state, 'utf8')); runId = raw.run_id; } catch { throw coded('state_unreadable', `${E.P.state} is not valid JSON`); }
     if (runId !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${runId}, not ${ctx.runId}`);
+    // ASTF-131: a plain archive copies bytes and stays open to any engine; retirement rewrites the run: its pinned copy only
+    if (ctx.retire) checkRuntime(raw, import.meta.url);
     // S1 (Codex 2, m9): a durable run is archived from any worktree (its own may be gone); --retire from another worktree
     // only once the owning worktree no longer exists, and then without observing the caller's plan (not the run's).
     const foreign = foreignWorktree(raw, ctx.repoRoot);
@@ -960,7 +975,7 @@ export async function adopt(ctx) {
   }, { waitMs: ADOPT_LOCK_WAIT_MS });
 }
 
-const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required', 'succession_state_missing']);
+const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required', 'succession_state_missing', 'runtime_mismatch', 'runtime_unavailable']);
 
 /** W3-record GATE line bounds: reasons keeps its first AUDIT_REASONS_MAX strings, each cut to AUDIT_TEXT_MAX characters. */
 export const AUDIT_REASONS_MAX = 20;
@@ -1049,7 +1064,7 @@ export function hostClaimAuthorizer(cmd, gateKind) {
   };
 }
 
-async function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
   const gateKind = cmd === 'gate' ? rest.shift() : undefined;
   const flags = {};
@@ -1079,7 +1094,7 @@ async function main(argv) {
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}) };
   // PR-2: a heavy command of a run whose policy requires a host claim is refused, on the locked snapshot, without one.
   if (cmd === 'drive' || cmd === 'gate') ctx.authorize = hostClaimAuthorizer(cmd, gateKind);
-  const commands = { init, status, drive, resume,
+  const commands = { init: () => init({ ...ctx, pinRuntime: true }), status, drive, resume, runtime: () => runtimeInfo(ctx),
     reconcile: () => { if (flags.deadlines !== 'true') throw new Error('Usage: run-engine.mjs reconcile --deadlines true --repo <dir> --ticket <key> --run-id <id>');
       return reconcileDeadlines(ctx); },
     mark: () => mark({ ...ctx, node: flags.node, transition: flags.transition, reason: flags.reason }),
@@ -1098,9 +1113,39 @@ async function main(argv) {
   return commands[cmd](ctx);
 }
 
-if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(r => {
-    process.stdout.write(JSON.stringify(r, null, 2) + '\n');
-    if (r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true))) process.exitCode = 2;
-  }).catch(e => { process.stderr.write(`run-engine: ${e.message}\n`); process.exitCode = 1; });
+/**
+ * ASTF-131: THE handoff interface between engine versions, frozen: an installed engine of any later version calls the
+ * `cli(argv)` of a run's pinned copy and writes what it returns, so the pinned version owns its whole CLI contract (output,
+ * stderr text and exit code: 0, 2 for a judgment or a refused gate, 1 for an error). Never throws.
+ */
+export async function cli(argv) {
+  try {
+    const r = await main(argv);
+    const code = r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true)) ? 2 : 0;
+    return { stdout: JSON.stringify(r, null, 2) + '\n', stderr: '', code };
+  } catch (e) { return { stdout: '', stderr: `run-engine: ${e.message}\n`, code: 1 }; }
+}
+
+/** `runtime`: the code this run is executed by (served by its pinned copy when it has one): where to run its scripts from. */
+async function runtimeInfo(ctx) {
+  const P = locate(ctx);
+  if (!existsSync(P.state)) throw coded('no_state', `no engine state for ${ctx.ticket}; run init`);
+  const S = JSON.parse(readFileSync(P.state, 'utf8'));
+  if (S.run_id !== ctx.runId) throw coded('run_mismatch', `state belongs to run ${S.run_id}, not ${ctx.runId}`);
+  checkRuntime(S, import.meta.url);
+  const skill = skillDirOf(import.meta.url);
+  return { ticket: ctx.ticket, run_id: S.run_id, pinned: Object.hasOwn(S, 'runtime'), runtime: S.runtime ?? null, skill_commit: S.skill_commit ?? null,
+    skill_dir: skill, scripts_dir: join(skill, 'scripts') };
+}
+
+if (isEntrypoint(import.meta.url, { pinned: false })) { // ASTF-131: hands over in-process (cli), below
+  const argv = process.argv.slice(2);
+  // ASTF-131: a pinned run (and every init) is served by its pinned copy, in this process (engine-runtime.mjs pinnedEngine).
+  // A gate reports a runtime refusal as every other gate refusal (exit 2, judgment point); other commands exit 1.
+  const refused = (e) => (argv[0] === 'gate' && ['runtime_unavailable', 'runtime_mismatch'].includes(e?.code)
+    ? { stdout: JSON.stringify({ gate: argv[1], ...gateNo(e.code, [e.message], { judgment_point: true }) }, null, 2) + '\n', stderr: '', code: 2 }
+    : { stdout: '', stderr: `run-engine: ${e?.message}\n`, code: 1 });
+  Promise.resolve().then(() => pinnedEngine(argv, import.meta.url, { skillCommit }))
+    .then(url => (url ? import(url).then(m => m.cli(argv)) : cli(argv)), refused).catch(refused)
+    .then(r => { if (r.stdout) process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); process.exitCode = r.code; });
 }

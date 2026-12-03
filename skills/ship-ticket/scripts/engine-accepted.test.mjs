@@ -467,6 +467,7 @@ test('T6 hard stops: run mismatch, a candidate moved after review (RETRY authori
 test('T6 a state committed between the two state reads (around status) is refused as state_moved, never mixed', { skip: WIN_SKIP }, async (t) => {
   const fx = flagged(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { status } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const control = await readRun({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1' });
   assert.equal(control.error, undefined, 'control: an undisturbed read');
   const racing = async (ctx) => { const out = await status(ctx); fx.editState((S) => { S.seq += 1; }); return out; };

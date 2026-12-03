@@ -2458,6 +2458,14 @@ const namesVendor = (x) => ((d) => /acorn/i.test(d) || /(?:^|[\\/])vendor[\\/]|[
 const DYNAMIC_LOADERS = [
   ['ship-ticket/scripts/legacy-golden.capture.test-helper.mjs', 'import(pathToFileURL(join(scriptsDir, name)).href)',
     "load(name): its only calls pass the literals 'eval.mjs' and 'run-summary.mjs', joined to the scripts dir its caller gives (the work tree, or legacy-golden.mjs's git-archive extraction of the pinned base)"],
+  // ASTF-131: a pinned run's own copy of the skill: a content-addressed, digest-verified directory in the run's git common dir
+  // (engine-runtime.mjs resolvePinned), which holds no vendor/ (vendor is test-only and the copy excludes nothing else it needs).
+  ['ship-ticket/scripts/run-engine.mjs', 'import(url)',
+    "the pinned copy's own run-engine.mjs: url is engine-runtime.mjs pinnedEngine's join(<verified copy>, 'scripts', 'run-engine.mjs'), never caller input"],
+  ['ship-ticket/scripts/engine-accepted.mjs', "import(pathToFileURL(join(pinned.dir, 'scripts', 'engine-accepted.mjs')).href)",
+    "the pinned copy's own engine-accepted.mjs: pinned.dir is resolvePinned's verified copy"],
+  ['ship-ticket/scripts/engine-test-fixture.mjs', 'import(fx.moduleUrl(file, ticket))',
+    "test fixture runModule: moduleUrl allows only the literal script names in RUN_MODULES, in the run's verified copy or this checkout"],
 ];
 /**
  * [runtime module (relative to root), kind, detail] for every violation in the tree at root. Each runtime module's

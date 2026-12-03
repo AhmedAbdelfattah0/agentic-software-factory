@@ -91,9 +91,10 @@ test('A a provider-default builder matches every reviewer of its provider (prima
 test('B (D10) a proof runner that completed with a valid result but whose group cannot be proven gone: leftover_process note, proof recorded, no judgment', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: PROOF } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
   assert.equal(r.ok, true, JSON.stringify(r));
   const s = fx.readState();
   const a = s.attempts.find(x => x.kind === 'proof');
@@ -107,9 +108,10 @@ test('B (D10) a proof runner that completed with a valid result but whose group 
 test('B a proof runner WITHOUT a valid result whose group cannot be proven gone keeps today\'s strictness: no LOCAL_PROOF, quiescence_unknown', { skip: WIN_SKIP }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: 'definitely-not-a-real-binary-d10', args: [] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
   assert.equal(r.ok, false, JSON.stringify(r));
   assert.equal(r.code, 'quiescence_unknown');
   assert.equal(r.judgment_point, true);
@@ -126,8 +128,9 @@ test('B a proof runner WITHOUT a valid result whose group cannot be proven gone 
 test('B (D10) a RED runner that completed with a valid frame but whose group survives: leftover_process note, RED accepted, its lock released', { skip: WIN_SKIP }, async (t) => {
   const fx = redFixture(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
-  const r = await gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
   assert.equal(r.ok, true, JSON.stringify(r));
   const s = fx.readState();
   assert.ok(s.gates.red.r, 'RED evidence from the completed run');
@@ -139,8 +142,9 @@ test('B (D10) a RED runner that completed with a valid frame but whose group sur
 test('B a RED runner WITHOUT a valid result whose group survives keeps today\'s strictness: no evidence, its lock stays held', { skip: WIN_SKIP }, async (t) => {
   const fx = redFixture(t, { config: { testCommands: { unit: { ...TAP_RUNNER, cmd: 'definitely-not-a-real-binary-d10' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
-  const r = await gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'red', input: { node: 'r', command: 'unit' }, groupAlive: () => true }));
   assert.equal(r.code, 'quiescence_unknown', JSON.stringify(r));
   assert.equal(r.judgment_point, true);
   const s = fx.readState();
@@ -329,7 +333,7 @@ test('G a writeBeforeTimer handshake that never completes fails the drive and le
   // The run keeps the failure bound: the engine arms no timer while the handshake waits, so only the helper can kill.
   const fx = failed(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { fix: { hang: true } } });
   const hooks = writeBeforeTimer(t, () => false, 'a write the worker never makes', { ms: 1000 });
-  await assert.rejects(drive(fx.ctx({ hooks })), /handshake not observed within 1000 ms: a write the worker never makes; the worker's process group \d+ was killed and is gone/);
+  await assert.rejects((await fx.engine()).drive(fx.ctx({ hooks })), /handshake not observed within 1000 ms: a write the worker never makes; the worker's process group \d+ was killed and is gone/);
   assert.ok(Number.isInteger(hooks.pgid) && hooks.pgid > 0, 'the worker group was recorded before the handshake');
   assert.equal(groupGone(hooks.pgid), true, 'no process of the worker group is left');
   assert.ok(fx.runs('fix').length > 0, 'the worker had started');
@@ -347,7 +351,7 @@ async function forgedThenHangs(t, slow) {
   const fx = failed(t, { config: { timeoutMs: WORKER_FAILURE_BOUND_MS }, behaviour: { fix: { appendEvent: forged, delayMs: 2500, ...slow } } });
   const forgedIn = () => runStateEvents(fx.planFile).some(e => e.event === 'RETRY');
   fx.setRunTimeout(1000);
-  const r = await drive(fx.ctx({ hooks: writeBeforeTimer(t, forgedIn, 'the repair worker appended its forged RETRY') }));
+  const r = await (await fx.engine()).drive(fx.ctx({ hooks: writeBeforeTimer(t, forgedIn, 'the repair worker appended its forged RETRY') }));
   fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
   assert.equal(r.repairs[0].state, 'failed', JSON.stringify(r));
   assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'repair').map(a => a.status), ['exited'], 'never killed for its duration, never retried');
@@ -392,14 +396,14 @@ test('G a throw inside the dispatch loop still waits for every running sibling b
   // after-intent boundary; formerly the live admission probe, before that the D9 token-budget read) while a is still running.
   fx.behave({ a: { write: { 'src/a.txt': 'a1' }, waitFor: flag }, c: { write: { 'src/c.txt': 'c1' } }, b: { write: { 'src/b.txt': 'b1' } } });
   const cSettled = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts.some(x => x.node === 'c' && x.status === 'exited');
-  await init(fx.ctx());
+  await (await fx.engine()).init(fx.ctx());
   const hooks = { boundary: async (name, info) => {
     if (name === 'after-intent' && info.node === 'b' && cSettled()) throw Object.assign(new Error('injected dispatch fault'), { code: 'EISDIR' });
     if (name !== 'dir-fsync' || existsSync(flag)) return;
     if (JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts.some(x => x.node === 'c' && x.status === 'exited')) writeFileSync(flag, '');
   } };
   let thrown = null, result = null;
-  try { result = await drive(fx.ctx({ hooks })); } catch (e) { thrown = e; }
+  try { result = await (await fx.engine()).drive(fx.ctx({ hooks })); } catch (e) { thrown = e; }
   const timedOut = fx.readState().attempts.filter(x => x.status === 'timed_out').map(x => `${x.node} (${x.attempt_id})`);
   assert.deepEqual(timedOut, [], `attempt(s) exceeded the ${WORKER_FAILURE_BOUND_MS} ms failure bound (slow machine, or a release that never happened)`);
   assert.equal(thrown?.code, 'EISDIR', thrown ? String(thrown.stack ?? thrown) : `drive resolved without the expected EISDIR: ${JSON.stringify(result?.judgments ?? result)}`);
