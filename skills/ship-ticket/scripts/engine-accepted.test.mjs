@@ -60,6 +60,25 @@ function drive(fx) {
   writeFileSync(file, r.stdout);
   return { r, file };
 }
+/**
+ * ASTF-133 (B-08): a classed run's stop whose remedy is a new original review is the orchestrator's (a factory RETRY through
+ * run-engine retry), not the owner's; the same state without classed authority (a run from before) keeps the owner stop.
+ */
+function retryStopped(fx, n, again) {
+  assert.equal(n.out.stop_class, 'off_happy_path', n.stdout);
+  if (!n.out.facts.retry) { // a FAIL of this very candidate: the factory RETRY waits for changed work (engine-authority retryClass)
+    assert.match(n.out.reason, /not available yet/, n.stdout);
+    writeFileSync(join(fx.repo, 'src', 'reworked.txt'), 'changed work');
+    n = again();
+    assert.equal(n.out.stop_class, 'off_happy_path', n.stdout);
+  }
+  assert.deepEqual([n.out.facts.retry?.cmd, n.out.facts.retry?.by], ['retry', 'factory'], n.stdout);
+  fx.editState((s) => { delete s.authority_model; });
+  const legacy = again();
+  assert.equal(legacy.out.stop_class, 'owner', legacy.stdout);
+  assert.equal(legacy.out.facts.retry, undefined);
+  fx.editState((s) => { s.authority_model = 2; });
+}
 const phaseOf = (v, p) => v.phases.find(x => x.phase === p);
 const step = (n) => ({ phase: n.out?.phase, action: n.out?.action, cmd: n.out?.command?.cmd ?? null, role: n.out?.role ?? null });
 /** A STOP: exit 2, action stop, the code, and no command. */
@@ -216,7 +235,7 @@ test('T2 when the last BUILD node owes RED and only a PROVE node waits on it, th
 
 // ------------------------------------------------------------------ ok:true is not acceptance
 
-test('T3 an ok:true review_terminal is not REVIEW acceptance: next stops for the owner', { skip: WIN_SKIP }, async (t) => {
+test('T3 an ok:true review_terminal is not REVIEW acceptance: next stops for a Factory RETRY (the owner on a pre-ASTF-133 run)', { skip: WIN_SKIP }, async (t) => {
   const fx = flagged(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
   const d = drive(fx);
@@ -233,7 +252,7 @@ test('T3 an ok:true review_terminal is not REVIEW acceptance: next stops for the
   evidenceHolds(fx, phaseOf(v.out, 'REVIEW').evidence);
   const n = next(fx, { last: d.file });
   stopped(n, 'review_terminal', 'REVIEW');
-  assert.equal(n.out.stop_class, 'owner');
+  retryStopped(fx, n, () => next(fx, { last: d.file }));
 });
 
 test('T3 an accepted FAIL original is not acceptance; the repair and its confirmation are off the happy path until a PASS confirmation', { skip: WIN_SKIP }, async (t) => {
@@ -447,7 +466,7 @@ test('T6 hard stops: run mismatch, a candidate moved after review (RETRY authori
   writeFileSync(join(fx.repo, 'src', 'extra.txt'), 'moved');
   const moved = next(fx, { last: d.file });
   stopped(moved, 'candidate_moved', 'REVIEW');
-  assert.equal(moved.out.stop_class, 'owner');
+  retryStopped(fx, moved, () => next(fx, { last: d.file }));
   rmSync(join(fx.repo, 'src', 'extra.txt'));
 
   for (const [file, from, to, code] of [[fx.planFile, 'Approved narrative.', 'Edited after approval.', 'approval_mismatch'], [fx.dagFile, '"width": 2', '"width": 1', 'dag_mismatch']]) {
@@ -486,7 +505,7 @@ test('T6 an open engine judgment (a failed node) STOPs with its code', { skip: W
   assert.ok(n.out.facts.judgments.some(j => j.code === 'node_failed' && j.node === 'a'));
 });
 
-test('T6 an accepted FAIL original with no finding to fix opens no repair: an owner stop, not repair_owed', { skip: WIN_SKIP }, async (t) => {
+test('T6 an accepted FAIL original with no finding to fix opens no repair: a Factory RETRY stop (owner before ASTF-133), not repair_owed', { skip: WIN_SKIP }, async (t) => {
   const fx = flagged(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
   const d = drive(fx);
@@ -497,7 +516,7 @@ test('T6 an accepted FAIL original with no finding to fix opens no repair: an ow
   assert.deepEqual(fx.readState().repairs, [], 'no repair opened');
   const n = next(fx, { last: d.file });
   stopped(n, 'review_fail_no_repair', 'REVIEW');
-  assert.equal(n.out.stop_class, 'owner');
+  retryStopped(fx, n, () => next(fx, { last: d.file }));
 });
 
 test('T6 a cancelled RED-bearing node owes no RED: next goes on to review instead of naming drive forever', { skip: WIN_SKIP }, async (t) => {

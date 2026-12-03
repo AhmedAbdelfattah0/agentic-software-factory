@@ -56,7 +56,7 @@ import { enginePaths } from './lib/run-placement.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { securityOn, sha, planNarrativeDigest } from './engine-dag.mjs';
 import { securityPlan } from './engine-gates.mjs';
-import { securityEvents } from './engine-authority.mjs';
+import { securityEvents, classedAuthority, trustedEvents, authorizes, retryClass, actorClass } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 
@@ -217,19 +217,29 @@ function reassess({ S, X, at, sec }) {
 function review({ S, X, at }) {
   const chain = S.review_chain ?? [], i = chain.length - 1, last = chain[i];
   if (!last) return P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
+  // ASTF-133: in a classed run a trusted, unused RETRY after the last review makes the new original review owed (its id named)
+  const used = new Set(chain.map(r => r.review_execution));
+  // an owner line authorizes as before; a factory line only where a new original review is the remedy and not reserved (retryClass)
+  const rc = retryClass(S, X);
+  const retry = classedAuthority(S) ? trustedEvents(S, 'RETRY').find(e => e.run_id === S.run_id && e.predecessor === last.review_execution
+    && !used.has(e.review_execution) && authorizes(S, e.authorized_by) && (actorClass(e.authorized_by) === 'owner' || (rc.eligible && !rc.reserved))) : null;
+  // an owner line is honoured as the gate honours it; never over a PASS that covers the current candidate and plan
+  const covered = last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind) && last.candidate_id === X && S.freeze?.candidate === X;
+  if (retry && (rc.eligible || (actorClass(retry.authorized_by) === 'owner' && !covered)))
+    return P('REVIEW', 'not_accepted', `a RETRY (${retry.authorized_by}) authorizes the new original review ${retry.review_execution}`, [], { code: 'review_owed', review_execution: retry.review_execution });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
   if (['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS') {
     if (last.candidate_id === X && S.freeze?.candidate === X) return P('REVIEW', 'accepted', `${last.kind} PASS on the current candidate`, [...ev, at(['freeze', 'candidate'], S.freeze.candidate)]);
-    return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new review needs an owner RETRY`, ev, { code: 'candidate_moved' });
+    return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new review needs a RETRY`, ev, { code: 'candidate_moved' });
   }
   if (last.kind === 'original' && last.outcome === 'FAIL') {
-    if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only an owner RETRY continues', ev, { code: 'review_terminal' });
-    if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: only an owner RETRY continues', ev, { code: 'review_fail_no_repair' });
+    if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only a RETRY continues', ev, { code: 'review_terminal' });
+    if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: only a RETRY continues', ev, { code: 'review_fail_no_repair' });
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
-  if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only an owner RETRY continues', ev, { code: 'confirmation_fail' });
+  if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only a RETRY continues', ev, { code: 'confirmation_fail' });
   return P('REVIEW', 'not_accepted', `unrecognized last chain record ${last.kind}`, ev, { code: 'chain_unrecognized' });
 }
 
@@ -309,7 +319,10 @@ export function acceptedView(input) {
     freshness: { problems: freshnessProblems(input.freshness) }, blockers,
     phases: phases({ S, X, at, L, statusOut, sec: input.sec, freshness: input.freshness }),
     gates: Object.fromEntries(['red', 'reassess', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix)])),
-    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null } };
+    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null,
+      // ASTF-133: a classed run's RETRY of a new original review is routine (Factory) authority: run-engine retry
+      classed_authority: classedAuthority(S), last_review: (S.review_chain ?? []).at(-1)?.review_execution ?? null,
+      ...(({ eligible, reserved, why }) => ({ retry_eligible: eligible, retry_reserved: reserved, retry_why: why }))(retryClass(S, X)) } }; // a security FAIL's RETRY stays the owner's
 }
 
 // ---------------------------------------------------------------------------- next
@@ -318,6 +331,8 @@ const STOP_REASON = { owner: 'an owner-reserved decision', judgment: 'an open en
   off_happy_path: 'off the happy path: the orchestrator decides inside the approved plan', no_progress: 'the same refusal repeated with no progress',
   refused: 'the gate refused: the orchestrator reads the refusal and decides' };
 const BLOCKER_ORDER = ['owner', 'judgment', 'unknown', 'off_happy_path'];
+/** REVIEW stops whose remedy is a RETRY of a new original review (ASTF-133: Factory authority in a classed run). */
+const RETRY_STOPS = ['candidate_moved', 'review_terminal', 'review_fail_no_repair', 'confirmation_fail'];
 
 /** Pure: one step (or one STOP) from an accepted-view. */
 export function nextStep(v) {
@@ -358,7 +373,7 @@ export function nextStep(v) {
         return gated('REASSESS', 'reassess', go('REASSESS', 'run', cmd('gate reassess', {}), null,
           `${p.reason}: run gate reassess on the current candidate (add classifications/surfaces if it asks for them)`, p.evidence, { want: p.want }));
       case 'REVIEW':
-        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review'), 'reviewer',
+        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', p.review_execution ? cmd('gate review', { kind: 'original', review_execution: p.review_execution }) : cmd('gate review'), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
           { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the
@@ -368,6 +383,13 @@ export function nextStep(v) {
         if (p.code === 'confirmation_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', { kind: 'confirmation', review_execution: p.review_execution }), 'reviewer',
           'dispatch the targeted confirmation of the repaired candidate, then record it with gate review (kind confirmation)', p.evidence,
           { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
+        // ASTF-133 (B-08): a stop whose remedy is a new original review is the orchestrator's in a classed run: it records a
+        // factory RETRY (run-engine retry, the engine writes it while nothing is live) and dispatches the review; an older run's stays the owner's
+        if (v.facts.classed_authority && RETRY_STOPS.includes(p.code) && !v.facts.retry_reserved && !v.facts.retry_eligible) return stop('REVIEW', p.code, 'off_happy_path',
+          `${p.reason}; a factory RETRY is not available yet (${v.facts.retry_why}): change the work under the corrective-iteration rule, then record it`, p.evidence);
+        if (v.facts.classed_authority && RETRY_STOPS.includes(p.code) && !v.facts.retry_reserved) return stop('REVIEW', p.code, 'off_happy_path',
+          `${p.reason}; a new original review is routine: record it with run-engine retry --review-execution <new id> --reason <why> --by factory, then dispatch it`,
+          p.evidence, { retry: { script: 'run-engine.mjs', cmd: 'retry', predecessor: v.facts.last_review, by: 'factory' } });
         return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : 'owner', p.reason, p.evidence);
       case 'SHIP_READY': return gated('SHIP_READY', 'ship-ready', go('SHIP_READY', 'run', cmd('gate ship-ready', {}), null, p.reason, p.evidence));
       default: return stop(p.phase, 'unlisted_phase', 'unknown', p.reason, p.evidence);

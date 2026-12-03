@@ -37,7 +37,7 @@ import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note,
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
-import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
+import { observeAuthority, trustedEvents, malformedRunState, actorClass, classedAuthority, authorityQuiescent, retryClass, authorizes } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
 import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
@@ -605,6 +605,7 @@ async function initLocked(ctx, placement) {
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
+      authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),
@@ -820,6 +821,69 @@ export async function rebind(ctx) {
     await E.commit();
     await deliver(E);
     return view(E);
+  });
+}
+
+/**
+ * ASTF-133: authority commands need the trust rule's own proof that nothing dispatched could run (observeAuthority `through`),
+ * and, stricter than that rule, no terminal attempt whose leftover process group (engine-quiesce leftover_process) is not
+ * proven gone now (alive, or unknown as on Windows): only these two commands; the trust rule itself is unchanged.
+ */
+function requireQuiescent(S, code, isAlive) {
+  const live = S.attempts.filter(a => LIVE.includes(a.status) || (a.leftover_process && isAlive(a.pgid) !== false)).map(a => a.attempt_id);
+  if (live.length || !authorityQuiescent(S)) throw coded(code, `nothing dispatched may still run (attempts not proven quiescent: ${live.join(', ') || 'unobserved'})`);
+}
+
+/** Whether a RUN-STATE event's serialized line carries a fence, a comment marker or a plan-block keyword (a plan reader scans every line). */
+const unsafeEvent = (ev) => /`|~~~|<!--|-->|scope\x2dcontract/i.test(JSON.stringify(ev));
+/** A reason written into RUN-STATE: one line, no fence and no plan-block keyword a plan reader scans the whole file for. */
+const safeReason = (r) => typeof r === 'string' && r.trim().length > 0 && r.length <= 2000 && !/[\r\n`~]|scope\x2dcontract|<!--|-->/i.test(r);
+/** Whether event `ev` reached the plan's RUN-STATE (the authority sink; an engine-log append failure alone does not matter here). */
+const inRunState = (E, ev) => runStateEvents(io.readIfExists(E.P.plan) ?? '').some(e => e.event_id === ev.event_id);
+
+/**
+ * ASTF-133 (B-08): `retry --review-execution <id> --reason <text> --by owner|factory[:<detail>]` records a RUN-STATE RETRY for a
+ * new original review after one already ran (predecessor: the last review of the chain), the RETRY a review stop or a
+ * post-freeze drift needs. A new original review is routine technical work (it must pass on its own), so a factory actor may
+ * record it; it is written by the engine through its outbox while nothing is live, so the next observation trusts it. Waivers,
+ * addenda and every other owner-reserved event are never written here.
+ */
+export async function retry(ctx) {
+  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !['reason', 'by', 'reviewExecution'].includes(k));
+  if (extra.length || !safeReason(ctx.reason) || !actorClass(ctx.by) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ctx.reviewExecution ?? ''))
+    throw coded('retry_refused', 'retry takes --review-execution <safe id>, --reason (non-empty) and --by owner|factory[:<detail>]');
+  return locked(ctx, async (E) => {
+    const S = E.S;
+    if (!classedAuthority(S)) throw coded('retry_unsupported', 'this run was initialized before classed authority (ASTF-133): the owner appends the RETRY');
+    const unbound = verifyBinding(E);
+    if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
+    requireQuiescent(S, 'retry_attempts_live', E.alive);
+    const predecessor = S.review_chain.filter(r => r.kind === 'original').at(-1)?.review_execution;
+    if (!predecessor) throw coded('retry_refused', 'no review has run: the first original review needs no RETRY');
+    const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    if (!c.candidate_id) throw coded('candidate_unavailable', `the RETRY's eligibility needs the current candidate: ${c.reason ?? 'unknown'}`);
+    const rc = retryClass(S, c.candidate_id);
+    if (!rc.eligible) throw coded('retry_refused', `a new original review is not the remedy now: ${rc.why}`);
+    if (rc.reserved && actorClass(ctx.by) !== 'owner') throw coded('retry_reserved', 'a review of this execution failed its security outcome: its RETRY is the owner\'s');
+    // idempotent: an undelivered RETRY of this predecessor (a failed RUN-STATE append) is delivered again, never duplicated
+    const usedRx = new Set(S.review_chain.map(r => r.review_execution));
+    const recorded = trustedEvents(S, 'RETRY').find(e => e.run_id === S.run_id && e.predecessor === predecessor && !usedRx.has(e.review_execution) && authorizes(S, e.authorized_by));
+    if (recorded) return { ...view(E), retry: recorded, delivered: true }; // already observed and unused: reuse it, never a second RETRY
+    const pending = S.outbox.find(e => e.event === 'RETRY' && e.predecessor === predecessor);
+    if (pending) {
+      await deliver(E);
+      return { ...view(E), retry: pending, delivered: inRunState(E, pending) };
+    }
+    const usedIds = JSON.stringify([S.review_chain, S.unit_reviews ?? {}]);
+    if (usedIds.includes(JSON.stringify(ctx.reviewExecution))) throw coded('retry_refused', `review ${ctx.reviewExecution} is already used: name a fresh id`);
+    const ev = { run_id: S.run_id, event: 'RETRY', review_execution: ctx.reviewExecution, predecessor, authorized_by: ctx.by, reason: ctx.reason,
+      event_id: 'retry-' + randomUUID(), timestamp: new Date().toISOString() };
+    if (unsafeEvent(ev)) throw coded('retry_refused', 'a field of the RETRY carries text a plan reader treats as a plan block');
+    note(S, 'RETRY_RECORDED', { review_execution: ev.review_execution, predecessor, actor: actorClass(ctx.by) });
+    S.outbox.push(ev);
+    await E.commit();
+    await deliver(E);
+    return { ...view(E), retry: ev, delivered: inRunState(E, ev) };
   });
 }
 
@@ -1067,6 +1131,17 @@ export function hostClaimAuthorizer(cmd, gateKind) {
 export async function main(argv) {
   const [cmd, ...rest] = argv;
   const gateKind = cmd === 'gate' ? rest.shift() : undefined;
+  if (cmd === 'retry') { // ASTF-133: its own flags, so every other command's usage is unchanged
+    const f = {};
+    for (let i = 0; i < rest.length; i += 2) {
+      const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null, v = rest[i + 1];
+      if (!k || v === undefined) throw new Error('Usage: run-engine.mjs retry --repo <dir> --ticket <key> --run-id <id> --review-execution <id> --reason <text> --by owner|factory[:<detail>]');
+      if (!['repo', 'ticket', 'run-id', 'reason', 'by', 'review-execution'].includes(k) || f[k] !== undefined) throw new Error(`retry: unknown or repeated flag --${k}`);
+      f[k] = v;
+    }
+    if (!f.repo || !f.ticket || !f['run-id']) throw new Error('Usage: run-engine.mjs retry --repo <dir> --ticket <key> --run-id <id> ...');
+    return retry({ repoRoot: resolve(f.repo), ticket: f.ticket, runId: f['run-id'], reason: f.reason, by: f.by, reviewExecution: f['review-execution'] });
+  }
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined || Object.hasOwn(flags, rest[i].slice(2))) throw new Error('bad or repeated flag: ' + rest[i]);
