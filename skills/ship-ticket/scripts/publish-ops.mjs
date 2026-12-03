@@ -603,16 +603,21 @@ export function publishProofRefusal(state, spec) {
 }
 
 /**
- * B59: the run state read right before a push or a PR is created, and its proof refusal (or null). LIMIT (stated): publication is not
+ * B59: the run state read right before a push or a PR is created, and its proof refusal as a wait (or null); an unreadable or
+ * vanished state is not_applied. LIMIT (stated): publication is not
  * serialized with engine commands, so a gate that records a failure after this read and before the act is not seen; the merge
  * step and `next` re-check it.
  */
 function actProofRefusal(s) {
   let state = null;
   try { state = readRunState(s.worktree, s.ticket, import.meta.url).S; } catch (e) {
-    if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
+    return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
   }
-  return publishProofRefusal(state, s);
+  // the run's state vanished (archived, retired) between the supervisor's read and the act: nothing proves the candidate now
+  if (!state) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone at the act: nothing was pushed' };
+  const r = publishProofRefusal(state, s);
+  // a WAIT, not a refusal: a gate in flight (a prove that unbound the proof) may restore it; the next tick's preconditions decide
+  return r ? { ...r, outcome: 'waiting' } : null;
 }
 
 export function child(mode, spec) {
