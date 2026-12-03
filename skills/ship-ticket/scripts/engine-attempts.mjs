@@ -498,6 +498,9 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
+          // ASTF-133: a node with a recorded deviation never overlaps another attempt (the shared work tree's ownership check could
+          // not attribute the deviated file to it while another node runs), and nothing joins one that is running
+          if (running.size && (n.deviations?.length || [...running.keys()].some(id => S.nodes[id]?.deviations?.length))) continue;
           // ASTF-133: a node may also write its recorded deviations (run-engine.mjs amend). Another node's deviation is never
           // excluded from this node's ownership check (amend refuses a path any other node writes or reads), so touching it fails.
           // a deviation is exactly one file (never a directory prefix)

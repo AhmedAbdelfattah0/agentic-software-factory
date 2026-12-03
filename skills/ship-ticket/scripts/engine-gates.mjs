@@ -285,7 +285,10 @@ async function reviewGate(E, input, candidate) {
     S.review_chain.push({ review_execution: input.review_execution, kind: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by });
     for (const r of S.repairs) if (r.review_execution === retry.predecessor && ['pending', 'failed'].includes(r.state)) { r.state = 'cancelled'; r.reason = 'superseded by retry'; }
   }
-  if ((S.plan_amendments ?? []).length) v.record.plan_revision = S.plan_amendments.length; // ASTF-133: the plan revision the review covered
+  // ASTF-133: the plan revision the review covered: an original's is the current one; a confirmation inherits its original's (it
+  // re-checks only the original's findings), so a plan amended in between leaves it stale (ship-ready: plan_amended_since_review)
+  if ((S.plan_amendments ?? []).length) v.record.plan_revision = input.kind === 'original' ? S.plan_amendments.length
+    : S.review_chain.find(r => r.kind === 'original' && r.review_execution === input.review_execution)?.plan_revision ?? 0;
   if (successionOn(S)) recordReviewed(E, v.record, candidate, baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []); // PR-4b
   if (byGeneration) recordRenewal(S, 'review', null, input.review_execution);
   S.review_chain.push(v.record);

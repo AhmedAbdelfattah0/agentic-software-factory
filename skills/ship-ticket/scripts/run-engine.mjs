@@ -846,7 +846,8 @@ const safeDeviationPath = (p) => typeof p === 'string' && p.length <= 512 && p.s
 const overlaps = (a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x === y || x.startsWith(y + '/') || y.startsWith(x + '/'); };
 /** ASTF-133: authority commands need the trust rule's own proof that nothing dispatched could run (observeAuthority `through`). */
 function requireQuiescent(S, code) {
-  const live = S.attempts.filter(a => LIVE.includes(a.status) || a.leftover_process).map(a => a.attempt_id);
+  // a leftover process group counts until an observation re-probes it gone (observeAuthority advances `through` only then)
+  const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
   if (live.length || !authorityQuiescent(S)) throw coded(code, `nothing dispatched may still run (attempts not proven quiescent: ${live.join(', ') || 'unobserved'})`);
 }
 const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
@@ -901,7 +902,8 @@ export async function amend(ctx) {
     // the whole proposed set is validated before anything is recorded: against every node's writes, reads and deviations
     // (a DAG write may be a glob: its literal prefix before the first wildcard is compared) and against the other proposals
     const literal = (w) => w.split('/').filter((seg, i, a) => !/[*?[\]{}]/.test(seg) && a.slice(0, i).every(x => !/[*?[\]{}]/.test(x))).join('/');
-    const held = (p, field) => Object.entries(S.nodes).filter(([, n]) => (n[field] ?? []).some(w => { const l = literal(w); return l && overlaps(p, l); })).map(([id]) => id);
+    // a glob with no literal prefix (a wildcard first segment) covers every path
+    const held = (p, field) => Object.entries(S.nodes).filter(([, n]) => (n[field] ?? []).some(w => { const l = literal(w); return !l || overlaps(p, l); })).map(([id]) => id);
     const added = [];
     for (const { node, path } of deviations) {
       if (!Object.hasOwn(S.nodes, node)) throw coded('amend_refused', `no node ${node} in the bound DAG`);

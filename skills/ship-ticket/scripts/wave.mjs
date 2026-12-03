@@ -266,7 +266,7 @@ export function waveLines(planText) {
  * ticket's own START verified by the existing brief.mjs check. { ok, reason } with reason one of wave_line_missing, wave_line_duplicate,
  * wave_line_malformed, wave_id_mismatch, wave_digest_mismatch, start_check_failed:<codes>, plan_invalid.
  */
-export function checkPlanBinding(planText, { waveId, digest, runId, now }) {
+export function checkPlanBinding(planText, { waveId, digest, runId, now, boundDigest = null }) {
   const { lines, malformed } = waveLines(planText);
   if (malformed) return { ok: false, reason: 'wave_line_malformed' };
   if (lines.length === 0) return { ok: false, reason: 'wave_line_missing' };
@@ -274,20 +274,29 @@ export function checkPlanBinding(planText, { waveId, digest, runId, now }) {
   if (lines[0].wave_id !== waveId) return { ok: false, reason: 'wave_id_mismatch' };
   if (lines[0].digest !== digest) return { ok: false, reason: 'wave_digest_mismatch' };
   let sc;
-  try { sc = startCheck(planText, { runId, ...(now === undefined ? {} : { now }) }); } catch (e) { return { ok: false, reason: String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed:' + e.message }; }
+  try { sc = startCheck(planText, { runId, boundDigest, ...(now === undefined ? {} : { now }) }); } catch (e) { return { ok: false, reason: String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed:' + e.message }; }
   if (!sc.ok) return { ok: false, reason: 'start_check_failed:' + sc.errors.map((x) => x.code).join(',') };
   return { ok: true, reason: null, plan_digest: sc.digest };
+}
+
+/** ASTF-133: the plan digest a ticket's engine state binds (an audited amendment moves it), or null when there is no state of its run. */
+export function boundDigestOf(t) {
+  try {
+    const p = enginePaths(t.worktree, t.key);
+    const S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null;
+    return S && S.run_id === t.run_id && typeof S.plan_digest === 'string' ? S.plan_digest : null;
+  } catch { return null; }
 }
 
 /**
  * Whole-wave binding: `plans` maps ticket key -> plan text (null/undefined = unreadable), `unlisted` is the text of other plans found
  * next to the wave (a plan claiming this wave that the manifest does not list is refused). Returns { ok, code: null|'wave_unapproved', tickets: {key: {ok, reason}}, unlisted: [name...] }.
  */
-export function checkBinding(manifest, digest, plans, { unlisted = {}, now } = {}) {
+export function checkBinding(manifest, digest, plans, { unlisted = {}, now, bound = () => null } = {}) {
   const tickets = {};
   for (const t of manifest.tickets) {
     const text = plans[t.key];
-    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now }) : { ok: false, reason: 'plan_unreadable' };
+    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now, boundDigest: bound(t) }) : { ok: false, reason: 'plan_unreadable' };
   }
   const claimed = Object.entries(unlisted).filter(([, text]) => typeof text === 'string' && waveLines(text).lines.some((l) => l.wave_id === manifest.wave_id)).map(([name]) => name);
   const ok = Object.values(tickets).every((x) => x.ok) && claimed.length === 0;
@@ -510,7 +519,7 @@ export function verifyWave(manifestPath) {
     const copy = resolve(t.worktree, o.plan);
     if (listed.has(copy)) continue;
     const text = readText(copy);
-    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id, boundDigest: boundDigestOf(o) }).ok) listed.add(copy);
   }
 
   const unlisted = {};
@@ -518,7 +527,7 @@ export function verifyWave(manifestPath) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
     for (const n of names) if (n.endsWith('.md') && !listed.has(join(dir, n))) unlisted[join(dir, n)] = readText(join(dir, n));
   }
-  const b = checkBinding(manifest, digest, plans, { unlisted });
+  const b = checkBinding(manifest, digest, plans, { unlisted, bound: boundDigestOf });
   return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [] };
 }
 

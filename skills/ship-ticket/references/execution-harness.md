@@ -480,8 +480,9 @@ mutates nothing.
 **Technical authority (ASTF-133).** `init` records `authority_model: 2`, the plan's
 `objective_digest` (engine-dag.mjs `objectiveDigest`: the text before the first `## ` heading,
 `## 1.` what & why, `### Integration contract`, `### 3a`, `### 3b`, `## 5.` not in this ticket,
-`## 7.` the debate and `## 8.` routing, plus the security-plan block, the security-pairs line and
-the debate-dispositions line wherever they sit; `#` lines inside a code fence are not headings; a
+`## 7.` the debate and `## 8.` routing, plus the security-plan block, the security-pairs line, the
+debate-dispositions line, every fenced block (the approved scope contract among them) and the
+`contract body:` line wherever they sit; `#` lines inside a code fence are not headings; a
 plan missing a protected heading or holding one twice is all objective) and the bound narrative.
 `## 4.` (how it is proved) is add-only: a proof line may be added, never removed or changed. Three
 commands then let the Factory act on routine technical authority without a new START:
@@ -500,12 +501,17 @@ commands then let the Factory act on routine technical authority without a new S
   to the engine log and RUN-STATE. The bound plan digest moves, so a reassessment of the old
   one is stale, and a review records the plan revision it covered (`plan_revision`): after an
   amendment REVIEW is `plan_amended` and ship-ready refuses `plan_amended_since_review` until a
-  new original review. A deviation joins its node's ownership as that exact file, the Design
+  new original review; a confirmation inherits its original's revision, so a plan amended
+  between a repair and its confirmation needs a new original review. A node with a deviation
+  never runs beside another attempt (the shared work tree's ownership check must attribute every
+  write). A deviation joins its node's ownership as that exact file, the Design
   Contract at reassess (its surface signals still apply) and, from the engine's STATE (never a
   raw RUN-STATE line), the scope check's planned paths. The raw readers (check-pr-scope, brief
-  start-check) resolve the digest through run-state.mjs `approvedChain`; check-pr-scope accepts
-  an amended narrative only when the engine state binds it, and start-check verifies the debate
-  against the START's digest. An unrecorded edit is still `approval_mismatch`.
+  start-check) resolve the digest through run-state.mjs `approvedChain` and accept an amended
+  narrative only when the engine state binds it (check-pr-scope reads the state; start-check takes
+  `boundDigest`, which wave.mjs reads from each ticket's state: `start_amendment_unbound`), and a
+  narrative restored after an amendment is refused; start-check verifies the debate against the
+  START's digest. An unrecorded edit is still `approval_mismatch`.
 - `retry --review-execution <new id> --reason <why> --by owner|factory[:<detail>]` writes, through
   the engine's outbox while nothing is live, the RUN-STATE `RETRY` of a new original review after
   the last one, only where a new original review is the remedy (engine-authority `retryClass`: an
@@ -516,7 +522,11 @@ commands then let the Factory act on routine technical authority without a new S
   carries a security finding from either reviewer under a PASS security outcome is still the
   owner's by the rule above, and the orchestrator records no factory RETRY for it); the review gate re-checks both for a factory line however it
   was appended. `engine-accepted.mjs next` names it (`stop_class: off_happy_path`, `facts.retry`)
-  and then dispatches the review the trusted RETRY authorizes.
+  and then dispatches the review the trusted RETRY authorizes; post-freeze drift alone is routed the
+  same way before the generic judgment stop. The supervisor records the Factory RETRY itself only
+  after a PASS whose candidate or plan moved or post-freeze drift; after a FAIL it asks
+  (`requestAuthority`), because whether the findings carry a security concern is a judgment the
+  engine cannot record.
 - `authorized_by` is a recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`:
   `owner` or `factory`, optionally `:<detail>`), not proof of identity: whether a line is authority
   at all stays the trust rule's (appended while nothing dispatched could run). A label outside

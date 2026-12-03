@@ -17,11 +17,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, passReview, failReview, primaryReview, secondOpinion, sha, narrativeDigest } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, secondOpinion, sha, narrativeDigest } from './engine-test-fixture.mjs';
 import { approvedChain, parseRunState } from './run-state.mjs';
 import { objectiveDigest, lineDiff, additiveKept } from './engine-dag.mjs';
 import { actorClass, authorizes, retryEvent, securityEvents, waiverState } from './engine-authority.mjs';
 import { retryViaEngine } from './supervisor.mjs';
+import { startCheck } from './brief.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const SCOPE_CLI = fileURLToPath(new URL('./check-pr-scope.mjs', import.meta.url));
@@ -71,6 +72,10 @@ test('(b)(f) a technical plan edit continues as a recorded, audited amendment; a
   const ev = runState(fx).find(e => e.event === 'PLAN_AMENDED');
   assert.ok(ev && ev.to === a.out.amendment.to && ev.authorized_by === 'factory:orchestrator', 'PLAN_AMENDED reaches RUN-STATE');
   assert.equal(approvedChain(runState(fx), 'run-1').digest, a.out.amendment.to, 'raw RUN-STATE readers resolve the same digest');
+  // start-check approves the amended narrative only with the engine state's binding, never from the raw chain alone
+  const sc = (boundDigest) => startCheck(readFileSync(fx.planFile, 'utf8'), { runId: 'run-1', boundDigest }).errors.map(e => e.code);
+  assert.ok(sc(null).includes('start_amendment_unbound'), JSON.stringify(sc(null)));
+  assert.ok(!sc(a.out.amendment.to).some(c => /start_amendment|start_digest_stale/.test(c)), JSON.stringify(sc(a.out.amendment.to)));
   const after = fx.cli('drive');
   assert.equal(after.status, 0, after.stdout);
   assert.deepEqual(codes(after), [], 'the run continues on the amended plan');
@@ -142,6 +147,11 @@ test('(a) a technical path outside the Design Contract proceeds as a recorded de
   assert.deepEqual(codes(rerun), []);
   assert.deepEqual(fx.readState().nodes.a.deviations, ['src/a-helper.txt']);
 
+  // the approved scope contract is objective: widening its supporting entries is the owner's
+  edit(fx, '"supporting":[]', '"supporting":["src"]');
+  refusedWith(amend(fx, { reason: 'widen supporting', by: 'factory' }), 'amend_objective_changed');
+  edit(fx, '"supporting":["src"]', '"supporting":[]');
+
   // the scope check takes deviations from the ENGINE's state, never from a raw RUN-STATE line dispatched code could append
   const tip = fx.readState().plan_digest;
   fx.appendRunState({ run_id: 'run-1', event: 'PLAN_AMENDED', from: tip, to: tip, deviations: [{ node: 'a', path: 'src/forged.txt' }] });
@@ -153,6 +163,41 @@ test('(a) a technical path outside the Design Contract proceeds as a recorded de
   const cls = Object.fromEntries((rec.files ?? rec.record?.files ?? []).map(f => [f.path, f.class]));
   assert.equal(cls['src/forged.txt'], 'material', scope.stdout);
   assert.equal(cls['src/a-helper.txt'], 'planned', scope.stdout);
+
+  // a technical amendment, then the original narrative restored: the scope check refuses the obsolete narrative
+  edit(fx, '| rounding | wrong total | test it |', '| rounding | wrong total | test it twice |');
+  assert.equal(amend(fx, { reason: 'risk note', by: 'factory' }).status, 0);
+  edit(fx, '| rounding | wrong total | test it twice |', '| rounding | wrong total | test it |');
+  const stale = spawnSync(process.execPath, [SCOPE_CLI, 'check', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--base', 'HEAD', '--plan', fx.planFile,
+    '--dag', fx.dagFile], { encoding: 'utf8', env: fx.env });
+  assert.match(stale.stdout + stale.stderr, /approval_mismatch/, stale.stdout + stale.stderr);
+});
+
+test('(a) a node with a deviation never runs beside another node, so the shared work tree check attributes every write', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, config: { width: 2 },
+    nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'c', writes: ['src/c.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/a-helper.txt': 'helper' } }, c: { write: { 'src/c.txt': 'c1' } } } });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.ok(codes(fx.cli('drive')).includes('ownership_violation'));
+  assert.equal(amend(fx, { reason: 'helper', by: 'factory' }, ['a=src/a-helper.txt']).status, 0);
+  for (const id of ['a', 'c']) if (fx.readState().nodes[id].state === 'failed') fx.cli('mark', { node: id, transition: 'failed->pending', reason: 'rerun' });
+  const r = fx.cli('drive');
+  assert.equal(r.out.outcome, 'done', r.stdout);
+  assert.deepEqual(codes(r), []);
+});
+
+test('a confirmation inherits its original\'s plan revision: a plan amended between the repair and the confirmation needs a new original review', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').out.outcome, 'done');
+  assert.equal(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))).out?.code, 'review_accepted');
+  assert.equal(fx.cli('drive').out.outcome, 'done', 'the repair runs');
+  edit(fx, '- a unit test of the total', '- a unit test of the total\n- a new proof obligation');
+  assert.equal(amend(fx, { reason: 'a new proof', by: 'factory' }).status, 0);
+  const conf = fx.gate('review', confirmReview('rx-1', fx.candidate()));
+  assert.equal(conf.out?.code, 'review_accepted', conf.stdout);
+  assert.equal(fx.readState().review_chain.at(-1).plan_revision, 0, 'the confirmation carries its original\'s revision');
+  assert.match(fx.gate('ship-ready', {}).stdout, /plan_amended_since_review/);
 });
 
 test('B-08 probe P4: a RETRY records its actor class; a factory RETRY of a new original review is accepted, an unclassed label is not', { skip: WIN_SKIP }, (t) => {
@@ -312,8 +357,18 @@ test('probe P3/P4: real post-freeze drift on an owned, fingerprinted file is set
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'hand edit after the freeze'); // node a's own output
   const drifted = fx.cli('drive');
   assert.ok(codes(drifted).includes('post_freeze_drift'), drifted.stdout);
+  const next = () => {
+    const last = join(fx.root, `drift-${Math.random()}.json`);
+    writeFileSync(last, fx.cli('drive').stdout);
+    return JSON.parse(spawnSync(process.execPath, [fileURLToPath(new URL('./engine-accepted.mjs', import.meta.url)), 'next', '--repo', fx.repo, '--ticket', 'T-1',
+      '--run-id', 'run-1', '--last', last], { encoding: 'utf8', env: fx.env }).stdout);
+  };
+  const before = next(); // what the supervisor reads: a Factory RETRY is named before the generic judgment stop
+  assert.deepEqual([before.code, before.stop_class, before.facts.retry?.by], ['post_freeze_drift', 'off_happy_path', 'factory'], JSON.stringify(before));
   const r = fx.cli('retry', { 'review-execution': 'rx-2', reason: 'post-freeze drift: review the drifted work', by: 'factory:bounded-retry' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
+  const after = next(); // then the review it authorizes, not another RETRY (no loop)
+  assert.deepEqual([after.action, after.command?.input?.review_execution], ['dispatch', 'rx-2'], JSON.stringify(after));
   const accepted = fx.gate('review', passReview('rx-2', fx.candidate()));
   assert.equal(accepted.out?.code, 'review_accepted', accepted.stdout);
   assert.equal(fx.readState().review_chain.find(x => x.kind === 'retry').authorized_by, 'factory:bounded-retry');

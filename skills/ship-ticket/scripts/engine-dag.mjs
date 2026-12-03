@@ -53,8 +53,9 @@ export function planNarrativeDigest(text) {
  * this ticket), `## 7.` (the planning debate and its owner dispositions) and `## 8.` (proof and review routing). Each
  * section runs to the next heading of its level or higher; a `#` line inside a code fence is not a heading. `## 4.` (how
  * it is proved) is ADD-ONLY (planSections `additive`: a line may be added, never removed or changed). The rest (`### Execution
- * DAG` with its scope contract block, `## 3.` risks, `## 6.`, any other section) is technical. The security-plan block, the
- * security-pairs line and the debate-dispositions line are objective wherever they sit. A narrative missing any protected
+ * DAG` prose, `## 3.` risks, `## 6.`, any other section) is technical. The security-plan block, the security-pairs line, the
+ * debate-dispositions line, every fenced block (the approved scope contract among them: scope grows only through exact-file
+ * deviations) and the `contract body:` line are objective wherever they sit. A narrative missing any protected
  * heading, or holding one twice, is all objective (fail closed: every edit is a business edit).
  */
 export const OBJECTIVE_SECTIONS = [/^## 1\b/, /^### Integration contract\b/, /^### 3a\b/, /^### 3b\b/, /^## 5\b/, /^## 7\b/, /^## 8\b/];
@@ -70,9 +71,13 @@ function narrativeLines(text) {
 export function planSections(text) {
   const lines = narrativeLines(text);
   let fence = null;
+  // ASTF-133: every fenced block is machine content the owner approved (the scope contract among them), and so is the
+  // `contract body:` line: objective wherever they sit
+  const pinned = [];
   const level = lines.map((l) => {
     const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
-    if (f) { if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; return 0; }
+    if (f) { pinned.push(l); if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; return 0; }
+    if (fence || /^contract body:/.test(l)) pinned.push(l);
     return fence ? 0 : /^(#{1,6}) /.exec(l)?.[1].length ?? 0;
   });
   const span = (i) => { let j = i + 1; while (j < lines.length && !(level[j] && level[j] <= level[i])) j++; return lines.slice(i, j); };
@@ -81,7 +86,7 @@ export function planSections(text) {
   const whole = OBJECTIVE_SECTIONS.some(re => lines.filter((l, i) => level[i] && re.test(l)).length !== 1);
   const first = level.findIndex(lv => lv === 2);
   return { whole, lines, preamble: lines.slice(0, first < 0 ? lines.length : first).join('\n'),
-    objective: [...heads(OBJECTIVE_SECTIONS).map(i => span(i).join('\n')), ...lines.filter(l => OBJECTIVE_LINES.test(l))],
+    objective: [...heads(OBJECTIVE_SECTIONS).map(i => span(i).join('\n')), ...lines.filter(l => OBJECTIVE_LINES.test(l)), ...pinned],
     additive: heads(ADDITIVE_SECTIONS).map(span) };
 }
 export function objectiveDigest(text) {

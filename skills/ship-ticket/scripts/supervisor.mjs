@@ -814,11 +814,11 @@ async function stepTicket(J, ctx, t) {
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) {
-    // ASTF-133: engine-accepted names a Factory RETRY for a classed run (facts.retry); an older run's stays the owner's
-    if (n.facts?.retry?.by === 'factory') return retryViaEngine(J, t, S, `review stop ${n.code}`); // next names the review once it is trusted
-    return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
-  }
+  // ASTF-133: after a PASS whose candidate or plan moved, or post-freeze drift, the supervisor records the Factory RETRY next names
+  // (the engine writes it; next then dispatches the review it authorizes). After a FAIL it does not: whether the findings carry a
+  // security concern is a judgment the engine cannot record, so that RETRY stays with the orchestrator or the owner.
+  if (['candidate_moved', 'plan_amended', 'post_freeze_drift'].includes(n.code) && n.facts?.retry?.by === 'factory') return retryViaEngine(J, t, S, `review stop ${n.code}`);
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'plan_amended'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };

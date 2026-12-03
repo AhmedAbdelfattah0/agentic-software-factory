@@ -103,7 +103,7 @@ export const APPROVAL_SURFACES = Object.freeze(['terminal', 'desktop', 'plannota
  * a block the engine calls malformed is `run_state_malformed`, CRLF is not normalised (a CRLF plan and its LF twin differ).
  * `ok` is NECESSARY, NOT SUFFICIENT: the engine also applies its trusted-START (quiescence) rule, which this check cannot see.
  */
-export function startCheck(planText, { runId, now = Date.now(), bundleDir = null, repo = null } = {}) {
+export function startCheck(planText, { runId, now = Date.now(), bundleDir = null, repo = null, boundDigest = null } = {}) {
   if (typeof runId !== 'string' || !SAFE_RUN_ID.test(runId)) throw Object.assign(new Error('start-check needs a safe --run-id'), { usage: true });
   const digest = planDigest(planText); // throws plan_invalid
   const errors = [], warnings = [];
@@ -131,8 +131,11 @@ export function startCheck(planText, { runId, now = Date.now(), bundleDir = null
     if (/^sha256-[0-9a-f]{64}$/.test(d)) { canon = d.replace(/^sha256-/, 'sha256:'); warnings.push({ code: 'start_digest_legacy', message: 'approved_plan_digest uses the legacy sha256- prefix; write sha256:<hex>' }); }
     if (/^(sha256[:-])?[0-9a-f]{8,63}$/.test(d)) add('start_digest_truncated', 'approved_plan_digest is truncated (shasum | cut); use `brief.mjs plan-digest`');
     else if (!DIGEST_FORMAT.test(canon)) add('start_digest_format', 'approved_plan_digest must match ^sha256:[0-9a-f]{64}$ (use `brief.mjs plan-digest`, not shasum)');
-    else if ((tip = approvedChain(R.events, runId)?.digest) !== canon && tip === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
-    else if (tip !== canon) add('start_amendment_reverted', `recorded PLAN_AMENDED amendments approve ${tip}, but the narrative is ${digest}`);
+    // ASTF-133: an amended narrative is approved only when the ENGINE's state binds it (`boundDigest`, the caller's read of
+    // state.plan_digest); a raw PLAN_AMENDED line alone (dispatched code could append one) never approves anything
+    else if ((tip = approvedChain(R.events, runId)?.digest) !== canon && tip === digest && boundDigest === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
+    else if (tip !== canon && tip === digest) add('start_amendment_unbound', `the narrative is the PLAN_AMENDED chain's ${digest}, which no engine state of the run binds`);
+    else if (tip !== canon || (boundDigest && boundDigest !== digest)) add('start_amendment_reverted', `the run's approval is at ${boundDigest ?? tip}, but the narrative is ${digest}`);
     else if (canon !== digest) {
       if (wholeFileHashes(planText).has(canon)) add('start_digest_whole_file', 'approved_plan_digest hashes the whole file; the START binds the narrative digest (RUN-STATE body removed): use `brief.mjs plan-digest`');
       else add('start_digest_stale', `approved_plan_digest does not equal the current narrative digest ${digest}; the narrative changed after hashing or the digest was computed another way`);
@@ -980,7 +983,7 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   if (added || v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return;
   const need = [...v.outstanding, ...(v.needsLimit ? [LIMIT_ID] : [])];
   for (const id of need) {
-    const p = dispositionProblem(id, v.byId.get(id), v.D, v.rounds, digest);
+    const p = dispositionProblem(id, v.byId.get(id), v.D, v.rounds, v.digest); // ASTF-133: the START's digest, as the debate check
     if (p) add(p[0], p[1]);
   }
 }

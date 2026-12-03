@@ -506,7 +506,7 @@ function engineAmendments(repo, ticket, runId, approved, mode) {
   let S = null;
   try { const p = enginePaths(repo, ticket); S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null; } catch { S = null; }
   const mine = S && S.run_id === runId ? S : null;
-  if (approved.amended && (mode !== 'engine' || !mine || normDigest(mine.plan_digest ?? '') !== approved.digest))
+  if ((approved.amended || mine) && (mode !== 'engine' ? approved.amended : !mine || normDigest(mine.plan_digest ?? '') !== approved.digest))
     refuse('approval_mismatch', 'the narrative differs from the START: only an engine run\'s recorded amendment (its state binds this digest) is accepted');
   return mode === 'engine' && mine ? (mine.plan_amendments ?? []).flatMap(a => (a.deviations ?? []).map(d => d.path)).filter(p => typeof p === 'string') : [];
 }
