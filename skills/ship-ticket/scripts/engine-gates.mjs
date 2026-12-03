@@ -411,22 +411,8 @@ function leafRedRefusal(E) {
   return owed.length ? gateNo('red_missing', [`done RED-bearing node(s) without accepted RED: ${owed.join(', ')} (run gate red)`]) : null;
 }
 
-/**
- * B59: a proof_diagnosis the call did not apply (the gate refused before a proof could run, or the diagnosis named no open failure)
- * is refused proof_diagnosis_invalid, the gate's own code and reasons kept (red_missing included), so the answer never depends on
- * which refusal came first.
- */
-async function shipReadyGate(E, input, candidate) {
-  const before = E.S.events?.length ?? 0;
-  const v = await shipReadyDecision(E, input, candidate);
-  if (input.proof_diagnosis === undefined || v.ok || v.code === 'proof_diagnosis_invalid') return v;
-  const applied = (E.S.events ?? []).slice(before).some(e => e.type === 'PROOF_DIAGNOSED');
-  return applied ? v : { ...v, code: 'proof_diagnosis_invalid', judgment_point: true,
-    reasons: [v.code, ...(v.reasons ?? []).filter(r => r !== v.code), 'proof_diagnosis not applied: the gate refused before any proof could run'] };
-}
-
 /** Ship-ready: exclusions pinned, artifact digests and red_accepted derived; local proof run by the engine when it is all that is missing. */
-async function shipReadyDecision(E, input, candidate) {
+async function shipReadyGate(E, input, candidate) {
   const S = E.S;
   const units = unitShipRefusal(E);
   if (units) return units;
@@ -449,11 +435,11 @@ async function shipReadyDecision(E, input, candidate) {
   if (securityOn(S)) {
     sec = await securityContext(E, candidate);
     const refusal = shipSecurityRefusal(S, sec);
-    if (refusal) return refusal;
+    if (refusal) return owed ? { ...refusal, reasons: [...refusal.reasons, ...owed.reasons] } : refusal; // ASTF-124: an owed RED is never hidden
     // F12a: a format-3 run ships only with a complete obligation matrix, which the decision prints.
     const shipped = shipObligations(sec);
     obligations = shipped.obligations;
-    if (shipped.refusal) return shipped.refusal;
+    if (shipped.refusal) return owed ? { ...shipped.refusal, reasons: [...shipped.refusal.reasons, ...owed.reasons] } : shipped.refusal; // ASTF-124
   }
   // ASTF-124: owed RED (leafRedRefusal ran before rebind) runs no S1 evidence runner; gateShipReady then reports red_missing among
   // every other reason, and a verdict that carries it never reaches the proof (only a lone missing_local_proof does)

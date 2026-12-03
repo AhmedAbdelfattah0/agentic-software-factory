@@ -17,7 +17,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tick } from './supervisor.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishProofRefusal } from './publish-ops.mjs';
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
@@ -263,6 +263,15 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'],
     [{ ...ok, proof_failures: [{ id: 'f', candidate_id: X, merge_base: null, failed: [{ name: 'unit', class: 'verification' }] }] }, n, 'B59: an unresolved failure of X'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
+});
+
+test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the candidate in the state read at the act', () => {
+  const S = { events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 8 }], ship_ready: { candidate_id: X, seq: 8 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] } };
+  assert.equal(publishProofRefusal(S, { op: 'push', candidate: X }), null, 'control: the proof holds');
+  const later = { ...S, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } };
+  for (const op of ['push', 'pr']) assert.equal(publishProofRefusal(later, { op, candidate: X })?.code, 'publish_proof_not_holding', `${op}: a later failed prove of X`);
+  assert.equal(publishProofRefusal(later, { op: 'commit', candidate: X }), null, 'the commit adoption pushes nothing');
+  assert.equal(publishProofRefusal(null, { op: 'push', candidate: X }), null, 'no state (not a repository): the earlier checks decide');
 });
 
 test('source: publication never forces, never merges, never runs a shell; no tags or submodules ride the push; gh is host-pinned', () => {

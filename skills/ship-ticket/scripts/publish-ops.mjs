@@ -590,15 +590,27 @@ function commitChild(mode, s) {
   return b.ok ? { outcome: 'adopted', facts: b.facts } : { outcome: b.outcome, code: b.code, reason: b.reason, ...(b.facts ? { facts: b.facts } : {}) };
 }
 
+/** B59 (ASTF-183), pure: the refusal of a push or PR whose candidate's proof no longer holds in the state read at the act, or null. */
+export function publishProofRefusal(state, spec) {
+  if (!state || !['push', 'pr'].includes(spec?.op) || typeof spec.candidate !== 'string') return null;
+  const ok = (state.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready' && e.ok === true).at(-1);
+  const blocked = proofShipBlock(state, spec.candidate, ok?.seq ?? state.ship_ready?.seq);
+  return blocked ? { outcome: 'refused', code: 'publish_proof_not_holding', reason: `${blocked} (B59): nothing was pushed` } : null;
+}
+
 export function child(mode, spec) {
   if (!['run', 'probe'].includes(mode) || !isObj(spec) || !['commit', 'push', 'pr'].includes(spec.op)) return { outcome: 'not_applied', code: 'bad_spec' };
   // ASTF-131: a pinned run is published only by its pinned copy (the supervisor of that copy wrote the spec); nothing ran.
   // A spec that does not name its run (hand-written, or written before ASTF-131) is never published.
   if (typeof spec.ticket !== 'string' || typeof spec.worktree !== 'string')
     return { outcome: 'not_applied', code: 'bad_spec', reason: 'the publication spec names no ticket and worktree (written before ASTF-131, or by hand): publish it again from the supervisor' };
-  try { readRunState(spec.worktree, spec.ticket, import.meta.url); } catch (e) {
+  let state = null;
+  try { state = readRunState(spec.worktree, spec.ticket, import.meta.url).S; } catch (e) {
     if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
   }
+  // B59 (ASTF-183): right before the push or the PR, the proof of the reviewed candidate must still hold (a later failed gate prove
+  // of the same candidate, an open failure); the supervisor's earlier read is not enough
+  if (mode === 'run') { const r = publishProofRefusal(state, spec); if (r) return r; }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);

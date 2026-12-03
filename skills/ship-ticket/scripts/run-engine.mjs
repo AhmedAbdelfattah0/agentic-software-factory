@@ -1029,9 +1029,16 @@ export async function gate(ctx) {
       if (ctx.gate === 'reassess') E.candidatePaths = c.paths ?? [];
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
-      const v = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
+      const evBefore = E.S.events?.length ?? 0;
+      const decided = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
         : c.candidate_id ? await GATES[ctx.gate](E, input, c.candidate_id)
         : gateNo('candidate_unavailable', [c.reason], { judgment_point: true });
+      // B59 (ASTF-183): a proof_diagnosis the call did not apply (the gate refused before a proof could run, or it named no open
+      // failure) is always refused proof_diagnosis_invalid, the gate's own code and reasons kept (red_missing included)
+      const applied = (E.S.events ?? []).slice(evBefore).some(e => e.type === 'PROOF_DIAGNOSED');
+      const v = input.proof_diagnosis === undefined || decided.ok || decided.code === 'proof_diagnosis_invalid' || applied ? decided
+        : { ...decided, code: 'proof_diagnosis_invalid', judgment_point: true,
+          reasons: [decided.code, ...(decided.reasons ?? []).filter(r => r !== decided.code), 'proof_diagnosis not applied: the gate refused before any proof could run'] };
       const S = E.S;
       // W3-record: appended after the existing keys only with config.auditRecord (the binding-drift return above records nothing).
       const audit = auditOn(S) ? () => gateAuditFields(ctx.gate, input, v) : () => ({});

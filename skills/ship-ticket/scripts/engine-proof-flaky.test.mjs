@@ -24,6 +24,7 @@
  *       ship-time check (proofShipBlock) finds nothing open (no stranded older record).
  *   F17 (pure) recordResult: a typed refusal before the launcher started (no pid) is infrastructure; after it started, verification.
  *   F18 (pure) openFailure: an unreadable merge base on either side holds (fails closed); a new merge base releases.
+ *   F19 ASTF-124 kept: an owed RED is reported beside a security refusal, a diagnosis given or not.
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
  */
 import test from 'node:test';
@@ -304,4 +305,19 @@ test('F18 openFailure (pure): a merge base that could not be read, on the record
   assert.equal(openFailure({ proof_failures: [r('M', { rerun: { seq: 1 } })] }, 'X', 'M'), null);
   assert.equal(openFailure({ proof_failures: [r('M', { superseded_by: 'r2' })] }, 'X', 'M'), null);
   assert.equal(openFailure({ proof_failures: [{ ...r('M'), failed: [{ name: 'u', class: 'infrastructure' }] }] }, 'X', 'M'), null);
+});
+
+test('F19 ASTF-124 kept: an owed RED is reported beside a security refusal (reassess_stale), with or without a diagnosis', { skip: WIN_SKIP }, (t) => {
+  const SPEC = 'src/leaf.test.mjs', p = policy2();
+  const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: node('process.exit(0)') }, ...p.config },
+    nodes: [{ id: 'r', writes: [SPEC], redSpecs: [{ file: SPEC, name: 'leaf' }] }], behaviour: { r: { write: { [SPEC]: "import test from 'node:test';\ntest('leaf', () => {});\n" } } } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const plain = fx.gate('ship-ready', {});
+  assert.ok(plain.out?.ok === false && plain.out.reasons.some(r => /without accepted RED: r/.test(r)), JSON.stringify(plain.out));
+  const withDiag = fx.gate('ship-ready', diag('proof-failure-1-00000000', 'transient_infrastructure'));
+  assert.equal(withDiag.out?.code, 'proof_diagnosis_invalid', JSON.stringify(withDiag.out));
+  assert.ok(withDiag.out.reasons.some(r => /without accepted RED: r/.test(r)), JSON.stringify(withDiag.out.reasons));
 });
