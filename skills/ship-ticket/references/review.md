@@ -537,8 +537,9 @@ progress). A Factory retry is allowed after the first no-progress round; stop af
 total round count is reported, never a stop (D11). Owner approval is required when two consecutive rounds
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
-review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, for an
-overflow FAIL (`review_terminal`), and for a `RETRY` that serves a moved base or drift outside the approved writes. An
+review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, and for a
+`RETRY` that serves a moved base or drift outside the approved writes (the security and base cases move to the Factory in
+ASTF-134/ASTF-135). An overflow FAIL (`review_terminal`) is routine: change the work, then a factory RETRY. An
 in-scope post-freeze drift `RETRY` is the Factory's in a run with `authority_model` 2 (`factory:bounded-retry`, probe P4;
 ASTF-133); in an older run all drift stays the owner's. For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.

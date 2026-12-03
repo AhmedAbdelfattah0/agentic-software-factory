@@ -589,6 +589,8 @@ test('2b clear: a persisted storm is cleared only by a trusted owner UNIT_CLEAR 
   assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'a UNIT_CLEAR linked to other evidence is refused');
   fx.appendRunState(unitClear('u', predecessor, { authorized_by: '' }));
   assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'authorized_by is required');
+  fx.appendRunState(unitClear('u', predecessor, { authorized_by: 'factory:recovery' }));
+  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'ASTF-133: a clear discards failed evidence: the owner\'s, never a factory line');
   assert.match(fx.cli('clear-unit', { unit: 'nope' }).stderr, /unit_clear_refused: no unit nope/);
   fx.appendRunState(unitClear('u', predecessor));
   const c = fx.cli('clear-unit', { unit: 'u' });

@@ -23,7 +23,7 @@ import * as io from './engine-io.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { retryEvent } from './engine-authority.mjs';
+import { retryEvent, classedAuthority, actorClass } from './engine-authority.mjs';
 import { unitStates, spendCeiling, ceiling, dict, releaseHold, releaseSlot, ceilingHolds } from './engine-units.mjs';
 
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
@@ -192,6 +192,11 @@ function original(E, input, u, rv, v, bind, candidate) {
       + 'once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return no('retry_unauthorized', [`unit ${u} review ${rv.review_execution} is terminal; a new unit review needs a RUN-STATE RETRY `
       + `{ review_execution: ${rx}, predecessor: ${rv.review_execution}, authorized_by }`]);
+    // ASTF-133: as at the final gate, a factory RETRY never re-reviews unit evidence that already FAILed (change the work first)
+    const evidence = S.unit_checks?.[u]?.evidence?.id;
+    if (classedAuthority(S) && actorClass(retry.authorized_by) === 'factory'
+      && (R.chain ?? []).some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.evidence_id === evidence))
+      return no('retry_unauthorized', [`the factory RETRY for ${rx} would re-review unit ${u} evidence ${evidence}, which already FAILed review: change the work first`]);
   }
   if (!v.ok) return { judgment_point: false, ...v };
   const write_set = v.record.write_set;
