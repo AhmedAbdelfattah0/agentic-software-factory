@@ -21,8 +21,9 @@
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
  * dependents hold and independent tickets continue), within the batch's agreed ticket slots (ASTF-143: `heavy_slots`; a started,
- * unfinished ticket keeps its slot, a not-started one is admitted into a free slot whose `owns` it does not overlap, and a slot freed
- * in this tick is refilled in this tick; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
+ * unfinished ticket keeps its reserved slot (journal `slots`) until it finishes, waits for the owner, fails, is Blocked or parks with
+ * nothing running; another is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is
+ * refilled in this tick; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
  *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-claim adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
@@ -83,7 +84,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, holdsSlot, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, holdsSlot, slotAccounting, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -870,16 +871,27 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
       const publishable = ctx.publication === 'pull_request'
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
-      // ASTF-143: the batch's agreed task slots (`heavy_slots`, the owner's number, never a host reading). A ticket holding a slot
-      // (holdsSlot: started and not yet ship_ready, waiting for the owner, failed or blocked) is stepped as before; a ready ticket
-      // not yet started is admitted only into a free slot and only when its `owns` overlaps no slot holder's (planAdmissions). A
-      // slot freed by this tick's settle, or by a ticket that ends this tick, is refilled in this same tick; a ready ticket whose
-      // step started nothing (parked) frees its place for the next one. Everything is recomputed from the journal every tick.
+      // ASTF-143: the batch's agreed task slots (`heavy_slots`, the owner's number, never a host reading), as reservations in this
+      // journal (`J.doc.slots`). A ready ticket holding a reservation continues (stepped first); a ready ticket without one is admitted
+      // only into a free slot whose `owns` overlaps no occupying ticket's (planAdmissions), and reserves it before its step acts. A
+      // reservation ends when the ticket finishes, waits for the owner, fails, is Blocked or stops at a park with nothing running
+      // (slotAccounting, and the release after a parked step); that slot is refilled in this same tick, and a paused ticket that
+      // returns is admitted again within the agreed number. Restarts read the same reservations: none is ever taken twice.
       const slots = w.manifest.heavy_slots;
       const readySet = new Set(ready);
       const stepped = new Set();
-      const step = async (key) => {
+      const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
+      // a journal from before reservations existed: its started tickets keep the slots they hold (holdsSlot)
+      if (!J.doc.slots) J.doc.slots = Object.fromEntries(nodes.filter((x) => holdsSlot(stateNow(x), opsOf(J, x.id), { ready: readySet.has(x.id) })).map((x) => [x.id, true]));
+      const account = () => {
+        const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x) })), reserved: new Set(Object.keys(J.doc.slots)), opsOf: (k) => opsOf(J, k), ready: readySet,
+          groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false });
+        J.doc.slots = Object.fromEntries([...a.reserved].map((k) => [k, true]));
+        return a;
+      };
+      const step = async (key, { reserve = true } = {}) => {
         stepped.add(key);
+        if (reserve) J.doc.slots[key] = true; // reserved before any effect: the op's intent commit persists it with the journal
         // ASTF-142: a first dispatch left at intent by an interrupted tick is released now, after the gate admitted the ticket
         const deferred = opsOf(J, key).find((o) => o.state === 'intent' && !o.pid && (o.op === 'drive' || o.op.startsWith('gate.')));
         if (deferred && !dispatchedOf(J, key)) {
@@ -889,25 +901,24 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        // stopped at a park with nothing of it running: the slot goes to the next ready ticket; it is re-admitted when it can move
+        if (reserve && out.tickets[key]?.parked && !opsOf(J, key).some(live)) delete J.doc.slots[key];
       };
-      const slotView = () => nodes.map((x) => {
-        // this tick's own outcomes count at once: a ticket Blocked, or recorded ship-ready, in this tick frees its slot now
-        const state = J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state;
-        return { ...x, state: holdsSlot(state, opsOf(J, x.id), { ready: readySet.has(x.id) }) ? 'running' : state };
-      });
-      const holders = new Set(slotView().filter((x) => x.state === 'running').map((x) => x.id));
-      for (const key of admissionOrder(nodes, ready)) if (holders.has(key)) await step(key); // started work continues in its slot
+      const reservedNow = account().reserved;
+      for (const key of admissionOrder(nodes, ready)) if (reservedNow.has(key)) await step(key); // started work continues in its slot
       let round = 0, held = [];
       for (;;) {
-        const plan = planAdmissions(slotView(), { capacity: { heavy: slots }, skips: J.doc.admission_skips ?? {}, exclude: [...stepped] });
+        const { occupying } = account();
+        const view = nodes.map((x) => ({ ...x, state: occupying.has(x.id) ? 'running' : stateNow(x) }));
+        const plan = planAdmissions(view, { capacity: { heavy: slots }, skips: J.doc.admission_skips ?? {}, exclude: [...stepped] });
         if (round++ === 0) J.doc.admission_skips = plan.skips; // starvation bound: counted once per tick
         held = plan.held;
         if (!plan.admit.length) break;
         for (const key of plan.admit) await step(key);
       }
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
-      out.slots = { agreed: slots, held_by: slotView().filter((x) => x.state === 'running').map((x) => x.id) };
-      for (const key of publishable) if (!stepped.has(key)) await step(key);
+      out.slots = { agreed: slots, held_by: [...account().occupying] };
+      for (const key of publishable) if (!stepped.has(key)) await step(key, { reserve: false }); // a done ticket's publication needs no task slot
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;
       J.doc.tick = null;

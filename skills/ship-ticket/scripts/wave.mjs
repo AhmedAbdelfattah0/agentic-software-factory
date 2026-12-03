@@ -304,7 +304,7 @@ const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
  * Returns { state: NODE_STATES, reason }. Order is fail-closed: a defect is `corrupt` before anything else.
  * (S-14a `next_action` is honoured only for owner === 'human' until that schema is pinned.)
  */
-export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null } = {}) {
+export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false } = {}) {
   if (statusError === 'no_state') return workspace?.length ? { state: 'corrupt', reason: workspace[0] } : { state: 'pending', reason: 'not_started' };
   if (statusError) return { state: 'corrupt', reason: `status_${statusError}` };
   if (status === null || typeof status !== 'object' || Array.isArray(status)) return { state: 'corrupt', reason: 'status_unreadable' };
@@ -320,9 +320,10 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };
   if (shipReady === 'verified') return { state: 'ship_ready', reason: 'ship_ready' };
   if (Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running')) return { state: 'running', reason: 'work_live' };
-  // ASTF-189: an `init`ed run nothing ever acted on (every node pending with no attempt, no repair) is `initialized`, not
+  // ASTF-189: an `init`ed run nothing ever acted on (no node attempt, every node pending or cancelled, no repair, no gate event) is `initialized`, not
   // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
-  if (Object.values(status.nodes).every((n) => n?.state === 'pending' && !(n?.attempts > 0)) && status.repairs.length === 0) return { state: 'pending', reason: 'initialized' };
+  if (gateRan !== true && Object.values(status.nodes).every((n) => (n?.state === 'pending' || n?.state === 'cancelled') && !(n?.attempts > 0))
+    && status.repairs.length === 0) return { state: 'pending', reason: 'initialized' };
   return { state: 'pending', reason: 'resumable' };
 }
 
@@ -396,18 +397,24 @@ export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [] } 
   const held = [], admit = [];
   const order = admissionOrder(rawNodes, ready, skips);
   let heavyBusy = nodes.filter((n) => n.state === 'running' && n.class === 'heavy').length;
-  const owned = new Set(nodes.filter((n) => n.state === 'running').flatMap((n) => n.owns));
+  const owned = nodes.filter((n) => n.state === 'running').flatMap((n) => n.owns);
   for (const id of order) {
     const n = by.get(id);
-    if (n.owns.some((o) => owned.has(o))) { held.push({ id, reason: 'held_reservation' }); continue; }
+    if (n.owns.some((o) => owned.some((p) => ownsOverlap(o, p)))) { held.push({ id, reason: 'held_reservation' }); continue; }
     if (n.class === 'heavy' && heavyBusy >= slots) { held.push({ id, reason: 'held_slot' }); continue; }
     if (n.class === 'heavy') heavyBusy += 1;
-    for (const o of n.owns) owned.add(o);
+    owned.push(...n.owns);
     admit.push(id);
   }
   const next = {};
   for (const h of held) next[h.id] = (skips[h.id] > 0 ? skips[h.id] : 0) + (admit.length ? 1 : 0);
   return { admit, held, skips: next };
+}
+/** Two owned paths conflict when equal or when one contains the other (`src` and `src/a.txt`); compared by path segment. */
+export function ownsOverlap(a, b) {
+  const seg = (p) => String(p).split('/').filter((s) => s !== '' && s !== '.');
+  const x = seg(a), y = seg(b), n = Math.min(x.length, y.length);
+  return x.slice(0, n).every((s, i) => s === y[i]);
 }
 const pick = (obj, keep) => Object.fromEntries(Object.entries(obj).filter(([k]) => keep.has(k)));
 
@@ -482,7 +489,10 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
       shipReady = logText !== null && checkShipReady(planText, logText, { runId: t.run_id }).ok ? 'verified' : 'unverified';
     }
   }
-  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id }), plan_text: planText };
+  // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`
+  let gateRan = true;
+  try { const S = JSON.parse(readFileSync(statePath, 'utf8')); gateRan = !Array.isArray(S?.events) || S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = true; }
+  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
@@ -512,6 +522,11 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
+  // a copy of listed ticket `o`'s plan: it binds to THIS wave digest for o's own run AND carries o's approved narrative (the same
+  // plan digest as o's listed plan, when that is readable), so another plan with o's run id is still a claim
+  const narrative = (text) => { try { return planDigest(text); } catch { return null; } };
+  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok
+    && (plans[o.key] === null || narrative(text) === narrative(plans[o.key]));
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
   // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
   // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
@@ -520,7 +535,7 @@ export function verifyWave(manifestPath) {
     const copy = resolve(t.worktree, o.plan);
     if (listed.has(copy)) continue;
     const text = readText(copy);
-    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+    if (sameTicketPlan(text, o)) listed.add(copy);
   }
   // ASTF-189: a manifest kept in a checkout's plans directory (the main worktree, say) sees a merged ticket's committed plan land beside
   // it. That file is the listed ticket's copy by the same rule: it binds to THIS wave digest for THAT ticket's own run; never by name alone.
@@ -529,7 +544,7 @@ export function verifyWave(manifestPath) {
     const copy = join(manifestDir, basename(o.plan));
     if (listed.has(copy)) continue;
     const text = readText(copy);
-    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+    if (sameTicketPlan(text, o)) listed.add(copy);
   }
 
   const unlisted = {};
@@ -568,16 +583,18 @@ export function baseGated(state, { dispatched = null } = {}) {
 
 /**
  * ASTF-142/143: whether a ticket's work was really launched, from its supervisor journal ops: an op of it has a pid and did not
- * prove that nothing ran (a hold, a refusal before any effect). The supervisor journal is the authority; an engine that looks
+ * prove that nothing ran (`nothing_ran`, or `held`: a claim the host claim store held, exit 75). The supervisor journal is the authority; an engine that looks
  * untouched (a first launch that was a gate) never overrides it.
  */
 export function dispatchedOps(ops) {
-  return ops.some((o) => o.pid && o.result?.outcome !== 'nothing_ran');
+  return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));
 }
+/** Recorded launch outcomes that prove the work never ran: a refusal before any effect, a host-claim hold (exit 75). */
+const NOT_RUN = new Set(['nothing_ran', 'held']);
 
 /**
- * ASTF-143: whether a ticket holds one of the batch's agreed task slots (`heavy_slots`). A ticket holds its slot from its first
- * admission until it stops needing one: running work (the engine reports a live node or repair), or a pending ticket the
+ * ASTF-143: whether a ticket would hold one of the batch's agreed task slots (`heavy_slots`) by its journal alone: the seed of the
+ * supervisor's reservations for a journal written before they existed (slotAccounting decides every later tick). It holds one: running work (the engine reports a live node or repair), or a pending ticket the
  * supervisor dispatched or holds an unsettled op of (an intent not yet released included while the ticket is ready, so a restart
  * never reserves twice).
  * ship_ready, merged, waiting_owner, failed, corrupt and blocked tickets hold none: a ticket waiting for the owner, or stuck,
@@ -591,6 +608,28 @@ export function holdsSlot(state, ops, { ready = true } = {}) {
   // a first intent never released (no pid) reserves only while its ticket is still admissible: one the stacked-base gate now
   // holds (ASTF-142) waits without a slot, so an owner's rebase never stalls the rest of the batch
   return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);
+}
+
+/**
+ * ASTF-143: one tick's slot accounting over the supervisor's persisted reservations (`reserved`: ticket ids). A reservation is
+ * taken when the supervisor admits a ticket into a free slot and ends when the ticket no longer needs one: its state is no longer
+ * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked), or it is pending but neither ready
+ * nor dispatched (an unreleased first intent the stacked-base gate now holds). A ticket that paused this way and comes back is
+ * admitted again like any other, so the agreed number is never exceeded by a returning ticket. `occupying` also counts work
+ * the reservations do not cover (the engine reports live work, or a launched op of an unfinished ticket may still run), so a
+ * slot is never handed out beside it. `nodes`: [{ id, state }] (this tick's states); `opsOf(id)`: that ticket's journal ops; `groupAlive(op)`: whether
+ * that op's process group still exists (an unsettled op whose group is gone runs nothing).
+ */
+export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () => true }) {
+  const keep = new Set(), occupying = new Set();
+  for (const { id, state } of nodes) {
+    const ops = opsOf(id);
+    if (reserved.has(id) && (state === 'running' || (state === 'pending' && (ready.has(id) || dispatchedOps(ops))))) keep.add(id);
+    // launched work still running holds its place whatever the ticket's state now reads (a status read that failed once, a Block):
+    // only a done ticket's light publication and merge ops are not task work
+    if (keep.has(id) || state === 'running' || (state !== 'ship_ready' && state !== 'merged' && ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o)))) occupying.add(id);
+  }
+  return { reserved: keep, occupying };
 }
 
 /**
