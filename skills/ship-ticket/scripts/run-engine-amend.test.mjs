@@ -376,3 +376,19 @@ test('probe P4: real post-freeze drift on an owned, fingerprinted file: the engi
   assert.equal(accepted.out?.code, 'review_accepted', accepted.stdout);
   assert.equal(fx.readState().review_chain.find(x => x.kind === 'retry').authorized_by, 'factory:bounded-retry');
 });
+
+test('wave binding: an amended ticket plan binds only when its engine state binds the amended digest (checkBinding bound)', async () => {
+  const { checkBinding, manifestDigest } = await import('./wave.mjs');
+  const { planDigest } = await import('./brief.mjs');
+  const t = { key: 'T1', plan: '.specs/plans/T1.md', run_id: 'run-T1', worktree: '/work/T1', branch: 'feat/T1', deps: [], dep_mode: 'ship_ready', resources: [] };
+  const m = { schema: 'ship-ticket-wave-v2', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets: [t] };
+  const d = manifestDigest(JSON.stringify(m, null, 2) + '\n');
+  const B = '<!-- RUN-STATE:BEGIN -->', E = '<!-- RUN-STATE:END -->';
+  const plan = (narr, events) => `${narr}${[B, ...events.map(e => JSON.stringify(e)), E, ''].join('\n')}`;
+  const before = `# T1\n\nDo it.\nwave: W-A ${d}\n\n`, after = before.replace('Do it.', 'Do it, amended.');
+  const from = planDigest(plan(before, [])), to = planDigest(plan(after, []));
+  const start = { run_id: 'run-T1', event: 'START', approved_plan_digest: from, approved_at: '2026-11-01T10:00:00Z', approved_by: 'owner' };
+  const amended = plan(after, [start, { run_id: 'run-T1', event: 'PLAN_AMENDED', from, to }]);
+  assert.equal(checkBinding(m, d, { T1: amended }, { bound: () => to }).tickets.T1.ok, true);
+  assert.match(checkBinding(m, d, { T1: amended }, { bound: () => null }).tickets.T1.reason, /start_amendment_unbound/, 'a raw line alone binds nothing');
+});
