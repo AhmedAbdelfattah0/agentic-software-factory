@@ -68,7 +68,7 @@ import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
 import { runStateEvents } from './run-state.mjs';
-import { trustedEvents } from './engine-authority.mjs';
+import { trustedEvents, authorizes } from './engine-authority.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -292,9 +292,10 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);
   // ship.md: "The PR body lists every applicable row that is not verified": the plan-3b waivers recorded for this candidate, and
   // every stage obligation deferred past this stage (still open)
-  // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate
+  // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate;
+  // ASTF-133: a waiver is the owner's (a factory-signed one waives nothing)
   let waivers = [];
-  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === t.run_id); } catch { waivers = []; } // the PUBLISHED run's
+  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === t.run_id && authorizes(S, w.authorized_by, { reserved: true })); } catch { waivers = []; } // the PUBLISHED run's
   out.push(waivers.length ? `Security rows not verified (waived): ${joinCapped(capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)), '; ')}.`
     : 'Security rows not verified (waived): none recorded.');
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
