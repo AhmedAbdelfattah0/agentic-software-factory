@@ -1006,6 +1006,9 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   // ASTF-133: in a classed run a waiver is the owner's; a factory-signed one waives nothing and is not disclosed as one
   const classed = publishBody(t, pre, target, { ...S, authority_model: 2, authority: { trusted: [waiver({ control: 'owner-ok' }), waiver({ control: 'factory-signed', authorized_by: 'factory:x' })] } }, withEvents);
   assert.ok(classed.includes('plan-3b:owner-ok by owner') && !classed.includes('factory-signed'), 'only the owner\'s waiver is disclosed in a classed run');
+  // a waiver the engine ignores (wrong policy_version, no reason) is never disclosed as one
+  const invalid = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({ control: 'v1', policy_version: 1 }), waiver({ control: 'no-reason', reason: '' })] } }, withEvents);
+  assert.ok(!invalid.includes('plan-3b:v1') && !invalid.includes('no-reason') && invalid.includes('Security rows not verified (waived): none recorded.'), 'an invalid waiver is not disclosed');
   // the shared publication step parks any state that is not the published run's (absent, null, other, case-different)
   for (const run_id of [undefined, null, 7, 'RUN-T1', 'other']) {
     const st = { ...S, run_id, ship_ready: { candidate_id: X, seq: 1 } };
