@@ -131,7 +131,7 @@ function approvedPlan(ctx, P, S = null) {
   const start = (S ? trustedEvents(S, 'START') : events.filter(e => e.event === 'START')).filter(e => e.run_id === ctx.runId).at(-1);
   if (!start || (S ? amendedDigest(S, start) : normDigest(start.approved_plan_digest)) !== digest)
     throw coded('approval_mismatch', `plan narrative does not match START of ${ctx.runId}${S?.plan_amendments?.length ? ' or its recorded amendments' : ''}`
-      + (S && classedAuthority(S) ? ' (an unrecorded edit: record a technical one with `run-engine amend`; a business-objective edit needs re-approval)' : ''));
+      + (S && classedAuthority(S) ? ' (an unrecorded edit: before the first review record a technical one with `run-engine amend`; a business-objective edit needs re-approval)' : ''));
   return { text, digest, events, start };
 }
 
@@ -312,7 +312,7 @@ function verifyBinding(E) {
   } catch (e) {
     if (e.code === 'run_state_malformed') out.push(judgment(e.code, null, e.message));
     else if (e.code === 'approval_mismatch') out.push(judgment('approval_mismatch', null, 'plan narrative no longer matches the approved START'
-      + (classedAuthority(S) ? ' or its recorded amendments: record a technical edit with `run-engine amend`; a business-objective edit needs re-approval (a new START)' : '')));
+      + (classedAuthority(S) ? ' or its recorded amendments: before the first review record a technical edit with `run-engine amend`; a business-objective edit needs re-approval (a new START)' : '')));
     else throw e;
   }
   const raw = io.readIfExists(ctx.dagFile ?? S.dag_file);
@@ -844,10 +844,13 @@ const SAFE_SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,255}$/;
 const safeDeviationPath = (p) => typeof p === 'string' && p.length <= 512 && p.split('/').every(seg => SAFE_SEGMENT.test(seg));
 /** Whether repository paths `a` and `b` overlap (equal, or one below the other), case-insensitively (a case-folding file system). */
 const overlaps = (a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x === y || x.startsWith(y + '/') || y.startsWith(x + '/'); };
-/** ASTF-133: authority commands need the trust rule's own proof that nothing dispatched could run (observeAuthority `through`). */
-function requireQuiescent(S, code) {
-  // a leftover process group counts until an observation re-probes it gone (observeAuthority advances `through` only then)
-  const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
+/**
+ * ASTF-133: authority commands need the trust rule's own proof that nothing dispatched could run (observeAuthority `through`),
+ * and, stricter than that rule, no terminal attempt whose leftover process group (engine-quiesce leftover_process) is not
+ * proven gone now (alive, or unknown as on Windows): only these two commands; the trust rule itself is unchanged.
+ */
+function requireQuiescent(S, code, isAlive) {
+  const live = S.attempts.filter(a => LIVE.includes(a.status) || (a.leftover_process && isAlive(a.pgid) !== false)).map(a => a.attempt_id);
   if (live.length || !authorityQuiescent(S)) throw coded(code, `nothing dispatched may still run (attempts not proven quiescent: ${live.join(', ') || 'unobserved'})`);
 }
 const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
@@ -884,7 +887,7 @@ export async function amend(ctx) {
     // the review freeze is the boundary: a review, its confirmation, ship-ready and publication bind the plan they saw
     if (S.freeze || (S.review_chain ?? []).length) throw coded('amend_frozen', 'the plan is frozen once a review ran: a later technical change '
       + 'is a new run, and a business change is the owner\'s re-approval');
-    requireQuiescent(S, 'amend_attempts_live');
+    requireQuiescent(S, 'amend_attempts_live', E.alive);
     const text = io.readIfExists(E.P.plan);
     if (text === null || text.indexOf(BEGIN) < 0) throw coded('approval_mismatch', `${E.P.plan} is missing or has no RUN-STATE block`);
     const malformed = malformedRunState(text);
@@ -970,7 +973,7 @@ export async function retry(ctx) {
     if (!classedAuthority(S)) throw coded('retry_unsupported', 'this run was initialized before classed authority (ASTF-133): the owner appends the RETRY');
     const unbound = verifyBinding(E);
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
-    requireQuiescent(S, 'retry_attempts_live');
+    requireQuiescent(S, 'retry_attempts_live', E.alive);
     const predecessor = S.review_chain.filter(r => r.kind === 'original').at(-1)?.review_execution;
     if (!predecessor) throw coded('retry_refused', 'no review has run: the first original review needs no RETRY');
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);

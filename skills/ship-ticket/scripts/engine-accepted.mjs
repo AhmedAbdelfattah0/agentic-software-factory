@@ -224,15 +224,12 @@ function review({ S, X, at }) {
   const retry = classedAuthority(S) ? trustedEvents(S, 'RETRY').find(e => e.run_id === S.run_id && e.predecessor === last.review_execution
     && !used.has(e.review_execution) && authorizes(S, e.authorized_by) && (actorClass(e.authorized_by) === 'owner' || (rc.eligible && !rc.reserved))) : null;
   // an owner line is honoured as the gate honours it; never over a PASS that covers the current candidate and plan
-  const covered = last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind) && last.candidate_id === X && S.freeze?.candidate === X
-    && (last.plan_revision ?? 0) === (S.plan_amendments ?? []).length;
+  const covered = last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind) && last.candidate_id === X && S.freeze?.candidate === X;
   if (retry && (rc.eligible || (actorClass(retry.authorized_by) === 'owner' && !covered)))
     return P('REVIEW', 'not_accepted', `a RETRY (${retry.authorized_by}) authorizes the new original review ${retry.review_execution}`, [], { code: 'review_owed', review_execution: retry.review_execution });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
   if (['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS') {
-    if (last.candidate_id === X && S.freeze?.candidate === X && (last.plan_revision ?? 0) !== (S.plan_amendments ?? []).length)
-      return P('REVIEW', 'not_accepted', `the plan was amended after review ${last.review_execution}: a new review needs a RETRY`, ev, { code: 'plan_amended' });
     if (last.candidate_id === X && S.freeze?.candidate === X) return P('REVIEW', 'accepted', `${last.kind} PASS on the current candidate`, [...ev, at(['freeze', 'candidate'], S.freeze.candidate)]);
     return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new review needs a RETRY`, ev, { code: 'candidate_moved' });
   }
@@ -336,7 +333,7 @@ const STOP_REASON = { owner: 'an owner-reserved decision', judgment: 'an open en
   refused: 'the gate refused: the orchestrator reads the refusal and decides' };
 const BLOCKER_ORDER = ['owner', 'judgment', 'unknown', 'off_happy_path'];
 /** REVIEW stops whose remedy is a RETRY of a new original review (ASTF-133: Factory authority in a classed run). */
-const RETRY_STOPS = ['candidate_moved', 'plan_amended', 'review_terminal', 'review_fail_no_repair', 'confirmation_fail'];
+const RETRY_STOPS = ['candidate_moved', 'review_terminal', 'review_fail_no_repair', 'confirmation_fail'];
 
 /** Pure: one step (or one STOP) from an accepted-view. */
 export function nextStep(v) {

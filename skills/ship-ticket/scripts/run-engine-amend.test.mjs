@@ -296,8 +296,15 @@ test('approvedChain follows only a contiguous chain of PLAN_AMENDED from the las
 
   const plan = (one, four) => `# P\n\n${SECTIONS.replace('The customer sees the total.', one).replace('- a unit test of the total', four)}<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;
   assert.equal(objectiveDigest(plan('A', 'x')), objectiveDigest(plan('A', 'y')), '§4 is not objective (it is add-only)');
-  const undotted = (t) => t.replace("## 4. How I'll prove it works", '## 4 Proof');
-  assert.equal(additiveKept(undotted(plan('A', 'x')), undotted(plan('A', 'y'))), false, 'an undotted §4 heading is still add-only');
+  const retitled = (t) => t.replace("## 4. How I'll prove it works", '## 4 Proof');
+  assert.notEqual(objectiveDigest(retitled(plan('A', 'x'))), objectiveDigest(retitled(plan('A', 'y'))), 'a section the allowlist does not name is objective');
+  const renumbered = (t) => t.replace('## 5. Not in this ticket', '## 6. Not in this ticket').replace('## 6. Rejected alternative', '## 5. Rejected alternative');
+  assert.notEqual(objectiveDigest(renumbered(plan('A', 'x')).replace('- refunds', '- nothing')), objectiveDigest(renumbered(plan('A', 'x'))),
+    'sections are matched by title, never by number: a renumbered Not-in-this-ticket stays objective');
+  assert.equal(objectiveDigest(plan('A', 'x').replace('| rounding | wrong total | test it |', '| rounding | wrong total | test twice |')), objectiveDigest(plan('A', 'x')),
+    'the risk table is technical');
+  assert.notEqual(objectiveDigest(plan('A', 'x').replace('No security-relevant surface: read-only total.', 'No security-relevant surface.')), objectiveDigest(plan('A', 'x')),
+    '### 3a nested in the technical Risks section is objective again');
   assert.equal(additiveKept(plan('A', 'x'), plan('A', 'x\n- more')), true, 'adding a proof line is allowed');
   assert.notEqual(objectiveDigest(plan('A', 'x')), objectiveDigest(plan('B', 'x')), '§1 is the objective');
   const bare = (s) => `# P\n\n${s}\n<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;

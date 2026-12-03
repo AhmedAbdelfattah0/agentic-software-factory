@@ -241,8 +241,8 @@ table, and an in-flight worker is not one of them.
   not approval.
 - Branch before the first repository write, including the plan artifact. Never
   implement on the default branch.
-- The approved Design Contract names every file that may change. On an engine run, another
-  path that adds no business surface is a technical deviation the Factory records itself
+- The approved Design Contract names every file that may change. On an engine run before its first
+  review, another path that adds no business surface is a technical deviation the Factory records itself
   (`run-engine.mjs amend --deviation <node>=<path> --reason <why> --by factory`, ASTF-133) and
   that is reviewed with the candidate. A path that raises a business surface (a new route, auth or
   migration: `amend_business_surface`), a path another node owns, a change to the business objective,
@@ -972,8 +972,8 @@ message look like completion.
   missing idempotent external operation. Never rerun REVIEW.
 - Changed business scope or objective, a business-surface Design Contract expansion, or an
   approved plan whose objective sections changed: return to human approval. A technical adjustment of
-  an initialized run (a technical plan section: the integration contract, DAG table prose, risks, proof,
-  routing; or a path deviation) is not this case: the Factory records it with `run-engine.mjs amend`
+  an initialized run before its first review (the Execution DAG prose, the risk table, the rejected
+  alternative, an added proof line, or a path deviation) is not this case: the Factory records it with `run-engine.mjs amend`
   (an audited amendment bound to the objective digest, the candidate and its actor class; no new START).
   On Claude that means re-entering Plan Mode (`EnterPlanMode`), updating the plan
   file and presenting the revised plan with `ExitPlanMode`; on Codex, the host's
@@ -989,10 +989,11 @@ message look like completion.
   review profile change; even a deterministic completion goes through
   `ExitPlanMode`, and derived sections are never auto-approved. After `init`, any
   narrative change needs a new approved START/run unless it is a recorded technical
-  amendment (`run-engine.mjs amend`; an unrecorded edit is `approval_mismatch`, an
-  objective edit `amend_objective_changed`; [execution-harness.md](references/execution-harness.md)):
-  a Factory-internal defect or corrective work in a technical section of an initialized run is
-  amended and recorded without `ExitPlanMode`; otherwise the bullet above applies.
+  amendment (`run-engine.mjs amend`, before the first review; an unrecorded edit is `approval_mismatch`,
+  an objective edit `amend_objective_changed`, any edit once a review ran `amend_frozen`;
+  [execution-harness.md](references/execution-harness.md)): a Factory-internal defect or corrective
+  work in a technical section of an initialized run is amended and recorded without `ExitPlanMode`
+  until the first review; otherwise the bullet above applies.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.

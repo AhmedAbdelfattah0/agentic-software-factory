@@ -23,8 +23,7 @@ import { isProxy } from 'node:util/types';
 const BOUND_ON_INIT = ['START', 'DAG_BOUND'];
 
 /** Whether attempt `a` may still be running code ('unknown' is re-probed on its group). */
-// ASTF-133: a terminal attempt that left its process group unproven gone (engine-quiesce leftover_process) may still run code
-const mayRun = (a, isAlive) => (a.status === 'unknown' || a.leftover_process ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
+const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
 /** ASTF-133: whether the last observation proved nothing dispatched could run (the trust rule's own predicate, `through`). */
 export const authorityQuiescent = (S) => (S.authority?.through ?? -1) === (S.attempts ?? []).length;
 
@@ -85,7 +84,7 @@ export function authorizes(S, by, { reserved = false } = {}) {
 /**
  * ASTF-133 (B-08): whether a RETRY of a new original review may follow the last review of run `S` at `candidate`, and
  * whether it is reserved for the owner. Eligible only when a new original review is the remedy: an accepted PASS whose
- * candidate moved or whose plan was amended since, a terminal (overflow) or repair-less original FAIL or a FAILed
+ * candidate moved since, a terminal (overflow) or repair-less original FAIL or a FAILed
  * confirmation once the candidate changed. A FAIL with its repair or confirmation still owed is not eligible (the bounded
  * loop continues). Reserved when a review of the current execution failed its security or attack outcome.
  * -> { eligible, reserved, why }
@@ -95,10 +94,9 @@ export function retryClass(S, candidate) {
   if (!last) return { eligible: false, reserved: false, why: 'no review has run' };
   const start = chain.map(r => r.kind).lastIndexOf('original');
   const reserved = chain.slice(Math.max(0, start)).some(r => r.security_failed === true);
-  const revision = (S.plan_amendments ?? []).length;
   const out = (eligible, why) => ({ eligible, reserved, why });
   if (last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind))
-    return last.candidate_id !== candidate || (last.plan_revision ?? 0) !== revision ? out(true, 'the reviewed candidate or plan moved')
+    return last.candidate_id !== candidate ? out(true, 'the reviewed candidate moved')
       : out(false, 'the last review PASSed on the current candidate and plan');
   // a FAIL's new review must judge changed work (the progress rule): re-sampling a reviewer on the same candidate is the owner's
   const changed = last.candidate_id !== candidate ? null : 'the candidate is the one that FAILed: change the work first (a re-review of the same candidate is the owner\'s)';

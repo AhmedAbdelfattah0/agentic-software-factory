@@ -116,6 +116,7 @@ import { requiredArtifacts } from './stage-obligations.mjs';
 import { parseRunState, malformedReason, approvedChain } from './run-state.mjs';
 import { gitPath, writeStateAtomic } from './lib/durable-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { readRunState } from './engine-runtime.mjs';
 import { isEntrypoint } from './harness.mjs';
 
 export const SCHEMA = 'ship-ticket-scope-v1';
@@ -504,8 +505,9 @@ function approvedPlan(planFile, runId) {
 function engineAmendments(repo, ticket, runId, approved, mode) {
   if (!approved.amended && mode !== 'engine') return [];
   let S = null;
-  try { const p = enginePaths(repo, ticket); S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null; }
-  catch (e) { refuse('state_unreadable', `the run's engine state cannot be read (${e.code ?? e.message}): the amendment authority is unknown`); }
+  // the guarded read (ASTF-131): a pinned run's state is read only by its pinned version (this CLI's entry rule routes there)
+  try { S = readRunState(repo, ticket, import.meta.url).S; }
+  catch (e) { refuse(e.code === 'runtime_mismatch' ? 'runtime_mismatch' : 'state_unreadable', `the run's engine state cannot be read (${e.code ?? e.message}): the amendment authority is unknown`); }
   const mine = S && S.run_id === runId ? S : null;
   if ((approved.amended || mine) && (mode !== 'engine' ? approved.amended : !mine || normDigest(mine.plan_digest ?? '') !== approved.digest))
     refuse('approval_mismatch', 'the narrative differs from the START: only an engine run\'s recorded amendment (its state binds this digest) is accepted');

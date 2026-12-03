@@ -478,13 +478,18 @@ START. Digests are written `sha256:<hex>` (the skill's form); the legacy
 mutates nothing.
 
 **Technical authority (ASTF-133).** `init` records `authority_model: 2`, the plan's
-`objective_digest` (engine-dag.mjs `objectiveDigest`: the text before the first `## ` heading,
-`## 1.` what & why, `### Integration contract`, `### 3a`, `### 3b`, `## 5.` not in this ticket,
-`## 7.` the debate and `## 8.` routing, plus the security-plan block, the security-pairs line, the
-debate-dispositions line, the `wave:` batch binding line, every fenced block (the approved scope contract among them) and the
-`contract body:` line wherever they sit; `#` lines inside a code fence are not headings; a
-plan missing a protected heading or holding one twice is all objective) and the bound narrative.
-`## 4.` (how it is proved) is add-only: a proof line may be added, never removed or changed. Three
+`objective_digest` (engine-dag.mjs `objectiveDigest`: the whole narrative EXCEPT an allowlist of
+technical sections matched by heading title, never by number: `### Execution DAG`, `## <n>. Risks...`
+(a `### 3a`/`### 3b` nested in it is objective again) and `## <n>. Rejected alternative`; every
+fenced block (the approved scope contract among them) and every owner-approved machine line (the
+security-plan block, the security-pairs line, the debate-dispositions line, the `wave:` binding, the
+`contract body:` line) stays objective wherever it sits; `#` lines inside a fence are not headings;
+a plan without exactly one `What & why` and one `Not in this ticket` heading is all objective) and
+the bound narrative. `## <n>. How I'll prove it works` is add-only: a proof line may be added, never
+removed or changed. `authority_model` is a state flag, not a policy version: a state without it (a run
+initialized before ASTF-133) keeps the earlier rule, and has no `amend` or `retry`; a new run's rules
+are those of the engine copy it pinned at init (ASTF-131), so an installed rollback never reinterprets
+it. Three
 commands then let the Factory act on routine technical authority without a new START:
 - `amend --reason <why> --by owner|factory[:<detail>] [--deviation <node>=<path>]...` records an
   audited amendment while nothing is live and before the first review (after it the plan is frozen:
@@ -1060,7 +1065,7 @@ not list goes to the OWNER (fail closed).
 | `repair_outside_findings` | Factory | a repair is bound to its findings' paths (never a deviation): revert the repair's own out-of-finding writes, or record the work as a new review round (`retry`) under the progress rule |
 | `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `review_terminal` (an overflow FAIL), `post_freeze_drift` | Factory | a bounded new review: write the root-cause assessment, change the work, then record the `RETRY` with `retry --by factory` under the progress rule (a moved candidate and post-freeze drift included, a moved base the owner's until ASTF-135; the engine refuses it while a repair is owed or for the candidate that FAILed). The owner when a review of the execution failed its security or attack outcome (`retry_reserved`), when the FAIL carries a security finding on any ticket tier, or when the plan's business objective must change. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
-| `approval_mismatch` | Factory, or Owner | an unrecorded plan edit: a technical one is recorded with `amend --by factory`; an objective edit (`amend_objective_changed`) is the owner's re-approval |
+| `approval_mismatch` | Factory, or Owner | an unrecorded plan edit: before the first review a technical one is recorded with `amend --by factory`; an objective edit (`amend_objective_changed`) and any edit after a review ran (`amend_frozen`) are the owner's re-approval |
 | `run_mismatch`, `dag_mismatch` | Owner | the run or the bound DAG changed, which is a material change |
 | unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
