@@ -20,7 +20,7 @@
  *       (proof_remediation_required) and nothing runs; a code change then proves the new candidate.
  *   F9  a branch base whose tip advances while HEAD, the merge base and the candidate stay put does not release the hold.
  *   F10 a run recorded before B59 (a failing local proof of this code, no S.proof_failures) is held by an upgraded engine.
- *   F12 a failure is kept even when a later entry of the same run ends in quiescence_unknown (no record lost to a refusal).
+ *   F12 a failure is kept even when an entry of the same run ends in quiescence_unknown, that entry's own exit included.
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
  */
 import test from 'node:test';
@@ -266,5 +266,6 @@ test('F12 a failed entry is recorded even when a later entry of the same run end
   assert.equal(r.code, 'quiescence_unknown', JSON.stringify(r));
   const S = fx.readState();
   assert.equal(S.proof_failures?.length, 1, 'the failure of a survived the refusal');
-  assert.deepEqual(S.proof_failures[0].failed.map(f => [f.name, f.class]), [['a', 'verification']]);
+  assert.deepEqual(S.proof_failures[0].failed.map(f => [f.name, f.class, f.exit_code]), [['a', 'verification', 1], ['b', 'verification', 2]],
+    'b returned exit 2 before its group went unproven: its own failure is kept too');
 });

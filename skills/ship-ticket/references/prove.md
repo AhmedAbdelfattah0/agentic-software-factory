@@ -269,10 +269,10 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   of a completed generation.
 - **The bounded proof** is the same `testCommands` run ship-ready performs, in declaration order. An entry may set its
   own duration estimate `timeoutMs` (1 s to 1 h; default `config.timeoutMs`), recorded and never enforced (D10: no
-  entry is ended by elapsed time; `proof_entry_timeout` is no longer produced). A failed entry is named and kept in
-  `S.proof_failures`; the next `gate prove` on unchanged code refuses `proof_failure_unresolved` until the code changes or
-  a `proof_diagnosis` of `transient_infrastructure` names it (B59, execution-harness.md; a command that never started is
-  infrastructure and runs again without one). A re-running `gate prove` runs the entries without a reusable pass and their dependency closure: their declared `after` setups, every entry that declares `after` on a re-run entry, and every setup,
+  entry is ended by elapsed time; `proof_entry_timeout` is no longer produced). A failed entry, a failed early check and (policy 2) an unproven control are named and kept in `S.proof_failures`; the
+  next `gate prove` on unchanged code refuses `proof_failure_unresolved` until the code changes or a `proof_diagnosis` of
+  `transient_infrastructure` names it (B59, execution-harness.md; what never started is infrastructure and runs again
+  without one). A re-running `gate prove` runs the entries without a reusable pass and their dependency closure: their declared `after` setups, every entry that declares `after` on a re-run entry, and every setup,
   consumer and teardown of a resource any re-run entry declares. A consumer that passed against an earlier setup
   execution is therefore re-run with the new one, never reused. Under security policy 2 every entry re-runs, and prove
   (and REVIEW) also refuse `control_unproven` while an effective, unwaived pair spec is not `pass` (skipped, missing or
@@ -282,9 +282,10 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   gone stays `unknown` (`quiescence_unknown`), as before.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, walked physically, the first regular file with the execute bit; no PATH: unresolved), that
-  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content), and the engine runs that
-  resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
-  is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: a script's interpreter and files reached
+  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content, plus a `#!` script's
+  interpreter, one level), and the engine runs that resolved path. Each early check's executable is fingerprinted the same
+  way when it runs, and ship-ready requires a fresh prove when it changed. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
+  is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: an interpreter's own interpreter and files reached
   through its arguments; the file can still change between the fingerprint and the exec.
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs

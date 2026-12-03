@@ -4,7 +4,7 @@
  *       PRE_EARLY_CHECKS_SEMANTICS) refuses to resume it, and a version/config disagreement is never resumed.
  *   R2  re-running a declared setup re-runs every consumer of its resource: no verdict is assembled from two setup executions.
  *   S3  security policy 2: prove (and REVIEW) refuse while a pair spec is skipped, missing or truncated (control_unproven); B59: the
- *       unproven spec is a recorded failure, so the next prove on unchanged code is held (proof_failure_unresolved).
+ *       unproven control is a recorded failure, so the next prove on unchanged code is held (proof_failure_unresolved).
  *   F4  an early check's output is never written to disk, also when its runner ends in quiescence_unknown; the refusal unbinds
  *       the earlier passing records (MINOR-5) and blocks later work.
  *   K5  a timed-out runner whose kill fails is reported a survivor within a bounded time (no lock held forever).
@@ -133,11 +133,11 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
     writeFileSync(join(fx.repo, file), file === 'src/flood.txt' ? 'yes' : fx.ids[2]);
     const p = refused(fx.gate('prove', {}), 'control_unproven');
     assert.ok(fx.readState().local_proof.commands.every(c => c.result === 'pass') || label === 'truncated', `${label}: the command itself passed`);
-    // B59 (ASTF-183): an unproven mandatory spec is a verification failure: the next prove does not re-run the unchanged code
+    // B59 (ASTF-183): an unproven control (RED binds, its spec did not pass) is a verification failure: the next prove is held
     const attempts = fx.readState().attempts.length;
     refused(fx.gate('prove', {}), 'proof_failure_unresolved');
     assert.equal(fx.readState().attempts.length, attempts, `${label}: nothing re-ran`);
-    assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('spec ') && f.class === 'verification'), `${label}: the spec is recorded`);
+    assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('control ') && f.class === 'verification'), `${label}: the control is recorded`);
     assert.match(p.out.reasons.join(' '), /is not proven by this proof/, label);
     ok(fx.gate('reassess', {}), 'reassess');
     refused(fx.gate('review', secReview(fx)), 'prove_required');
@@ -147,6 +147,23 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
   ok(good.gate('prove', {}), 'every pair spec passes');
   ok(good.gate('reassess', {}));
   ok(good.gate('review', secReview(good)));
+});
+
+// ------------------------------------------------------------------ B59 (ASTF-183): a failed early check is not re-run to a pass
+
+test('B59 an early check that failed is held on the unchanged candidate: the next prove refuses until diagnosed, then runs once', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
+  const count = join(fx.root, 'lint-count');
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [NODE, 'tools/once.mjs'], files: false, timeout_ms: 30000 }],
+    { 'tools/once.mjs': `import fs from 'node:fs';\nconst f=${J(count)};const n=(fs.existsSync(f)?+fs.readFileSync(f,'utf8'):0)+1;fs.writeFileSync(f,String(n));process.exit(n>=2?0:1);\n` });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  refused(fx.gate('prove', {}), 'early_check_failed');
+  const rec = fx.readState().proof_failures[0];
+  assert.deepEqual(rec.failed.map(f => [f.name, f.class, f.exit_code]), [['early-check lint', 'verification', 1]]);
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  assert.equal(readFileSync(count, 'utf8'), '1', 'the failed early check did not run again');
+  ok(fx.gate('prove', { proof_diagnosis: { failure: rec.id, classification: 'transient_infrastructure', diagnosis: 'lint cache was locked by another process', remediation: 'released the lock' } }));
+  assert.equal(readFileSync(count, 'utf8'), '2');
 });
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks

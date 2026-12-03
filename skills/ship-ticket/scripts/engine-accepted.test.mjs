@@ -779,7 +779,7 @@ test('T8 pure core: SHIP_READY needs every leg on the current candidate: the lat
     i.S.freeze = { candidate: X, seq: 1 };
     i.S.events = [{ seq: 2, type: 'SHIP_READY', candidate_id: X }, { seq: 3, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }];
     i.S.ship_ready = { candidate_id: X, seq: 2 };
-    i.S.local_proof = { candidate_id: X, commands: [], seq: 1 };
+    i.S.local_proof = { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }], seq: 1 }; // B59: a proof that ran and passed
   };
   assert.equal(pureNext(shipped).code, 'owner_publish', 'control: every leg names X');
   const other = 'e'.repeat(64);
@@ -828,4 +828,9 @@ test('B59 (ASTF-183) pure core: SHIP_READY is accepted only while the local proo
   assert.equal(failed.state, 'not_accepted');
   assert.equal(failed.code, 'ship_ready_stale');
   assert.equal(ship(shipped([])).state, 'not_accepted', 'a proof that ran nothing proves nothing');
+  // a prove generation of X completed after SHIP_READY without passing (early check, entry or control), its command rows passing
+  const gen = (completed_seq, ok) => (i) => { shipped([{ name: 'unit', result: 'pass' }])(i); i.S.prove_generation = { id: 'prove-1', state: 'completed', candidate_id: X, ok, completed_seq }; };
+  assert.equal(ship(gen(5, false)).state, 'not_accepted', 'a later failed prove generation');
+  assert.equal(ship(gen(5, true)).state, 'accepted', 'control: a later passing generation');
+  assert.equal(ship(gen(1, false)).state, 'accepted', 'a failed generation BEFORE the SHIP_READY that a later ship-ready proof superseded');
 });

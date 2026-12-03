@@ -171,7 +171,7 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
     writeState(dir, key, { ...S, seq: 9, events: [{ seq: 8, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }],
       config: { ...S.config, pinnedBase: { remote: 'origin' }, base: 'main' }, pinned_exclusions: exclusions,
       review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X }],
-      freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X }, ship_ready: { candidate_id: X, seq: 8, base: mb },
+      freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { candidate_id: X, seq: 8, base: mb }, // B59: a proof that ran and passed
       base: { ...mb, pinned_at_seq: 1 }, ...state });
     tickets[key] = { wt, commit: head, X };
   }
@@ -257,7 +257,8 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: Y }] }, n, 'PASS of another candidate'],
     [{ ...ok, freeze: { candidate: Y } }, n, 'freeze of another candidate'], [{ ...ok, local_proof: { candidate_id: Y } }, n, 'local proof of another'],
     [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'fail' }] } }, n, 'B59: a later proof of X failed'],
-    [{ ...ok, local_proof: { candidate_id: X, commands: [] } }, n, 'B59: a proof that ran nothing'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
+    [{ ...ok, local_proof: { candidate_id: X, commands: [] } }, n, 'B59: a proof that ran nothing'],
+    [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
 });
 
@@ -777,7 +778,7 @@ test('kill between the act marker and the push: ambiguous, probes find nothing a
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
   // a successor candidate (the engine state moves to another X) does not erase the predecessor ambiguity
   const S = readState(w.dir, 'T1'); const Y = 'e'.repeat(64);
-  writeState(w.dir, 'T1', { ...S, review_chain: [{ ...S.review_chain[0], candidate_id: Y }], freeze: { ...S.freeze, candidate: Y }, local_proof: { candidate_id: Y }, ship_ready: { ...S.ship_ready, candidate_id: Y } });
+  writeState(w.dir, 'T1', { ...S, review_chain: [{ ...S.review_chain[0], candidate_id: Y }], freeze: { ...S.freeze, candidate: Y }, local_proof: { ...S.local_proof, candidate_id: Y }, ship_ready: { ...S.ship_ready, candidate_id: Y } });
   const pushAttempts = () => effects(w.dir).filter((e) => e.kind === 'git:push').length;
   assert.equal(pushAttempts(), 1, 'the one killed attempt');
   const J2 = await runTicks(w.dir, 6);
