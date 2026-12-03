@@ -314,6 +314,16 @@ function verifyBinding(E) {
   return out;
 }
 
+/**
+ * B59 (ASTF-183): a proof_diagnosis the call did not apply (the gate refused before a proof could run, or it named no open failure)
+ * is always refused proof_diagnosis_invalid, the gate's own code and reasons kept (red_missing included).
+ */
+function unapplied(input, v, applied) {
+  if (input?.proof_diagnosis === undefined || v.ok || v.code === 'proof_diagnosis_invalid' || applied) return v;
+  return { ...v, code: 'proof_diagnosis_invalid', judgment_point: true,
+    reasons: [v.code, ...(v.reasons ?? []).filter(r => r !== v.code), 'proof_diagnosis not applied: the gate refused before any proof could run'] };
+}
+
 /** Done nodes whose read/write fingerprints changed: stale with their closure, or post_freeze_drift judgments. */
 function drift(E, { mutate = true } = {}) {
   const { S, ctx } = E;
@@ -1026,7 +1036,7 @@ export async function gate(ctx) {
     return await locked(ctx, async (E) => {
       if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
       const unbound = verifyBinding(E);
-      if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }) };
+      if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
       if ((ctx.gate === 'reassess' || input.addendum !== undefined) && !securityOn(E.S)) throw coded('bad_input', `gate ${ctx.gate}: needs a DAG with config.securityPolicy 2`);
       if (ctx.gate === 'prove' && !earlyChecksOn(E.S)) throw coded('bad_input', 'gate prove: needs a DAG with config.earlyChecks { version: 1 } (S5)');
@@ -1036,9 +1046,11 @@ export async function gate(ctx) {
       if (ctx.gate === 'reassess') E.candidatePaths = c.paths ?? [];
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
-      const v = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
+      const evBefore = E.S.events?.length ?? 0;
+      const decided = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
         : c.candidate_id ? await GATES[ctx.gate](E, input, c.candidate_id)
         : gateNo('candidate_unavailable', [c.reason], { judgment_point: true });
+      const v = unapplied(input, decided, (E.S.events ?? []).slice(evBefore).some(e => e.type === 'PROOF_DIAGNOSED'));
       const S = E.S;
       // W3-record: appended after the existing keys only with config.auditRecord (the binding-drift return above records nothing).
       const audit = auditOn(S) ? () => gateAuditFields(ctx.gate, input, v) : () => ({});

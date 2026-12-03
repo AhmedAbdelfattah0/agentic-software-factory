@@ -39,6 +39,8 @@ test('AC1 (ASTF-154): only the recorded `automatic` choice covers a ticket; clas
   assert.equal(nodeStateOf({ merge: 'needs-owner-authority' }), 'waiting_owner');
   assert.equal(nodeStateOf({ merge: 'merged' }), 'merged');
   assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
+  assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge', shipped: true }), 'ship_ready');
+  assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge', shipped: false }), 'waiting_owner', 'ASTF-143: a hand-off without SHIPPED is never counted as done');
 });
 
 test('R1 #1: the sensitive classes come from the engine\'s REAL label fields (config.riskLabels + every node\'s risk), not a made-up top-level field', async () => {
@@ -567,6 +569,8 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['CI red', { world: (() => { const w = greenWorld(); w.check_runs[0].conclusion = 'failure'; w.jobs['900-1'][0].conclusion = 'failure'; w.jobs['900-1'][0].steps[0].conclusion = 'failure'; return w; })() }, 'ci_failed', 'prevented'],
     ['CI neither green nor a qualified equivalent (billing)', { world: billing(greenWorld()) }, 'ci_billing_blocked', 'held'],
     ['stale evidence (engine state moved)', { input: { state_sha256: '0'.repeat(64) } }, 'engine_state_moved', 'held'],
+    ['B59: the state moved AND carries a hard engine failure (a gate in flight): still only a hold', { input: { state_sha256: '0'.repeat(64) }, state: { local_proof: { candidate_id: null, commands: [{ name: 'db', result: 'pass', exit_code: 0 }] } } }, 'engine_state_moved', 'held'],
+    ['B59: an open proof failure of X read right before the act', { state: { proof_failures: [{ id: 'proof-failure-1-x', candidate_id: X, merge_base: null, failed: [{ name: 'db', class: 'verification' }] }] } }, 'proof_not_holding', 'held'],
     ['open current-stage obligation', { state: { stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage: 'merge', status: 'open' }] } } }, 'current_stage_obligation_open', 'prevented'],
     ['deploy coupling undetermined (org required workflows)', { world: { rules: [{ type: 'workflows' }] } }, 'deploy_coupling_undetermined', 'needs_owner_authority'],
     ['deploy coupling unreadable (fail closed)', { world: { fail: { [`repos/${REPO}/environments`]: true } } }, 'deploy_coupling_unreadable', 'held'],
@@ -665,7 +669,7 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
     { key: 'T1' },                                                        // green -> merged
     { key: 'T2', world: { rules: [{ type: 'workflows' }] } },            // deploy coupling undetermined -> needs-owner-authority
     { key: 'T3', world: { rules: [{ type: 'workflows' }] } },            // the same, independently
-    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // gate red -> prevented
+    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // proof red -> never SHIP_READY (B59)
     { key: 'T5', published: false },                                     // PR-6a has not recorded push + PR -> never armed
   ]);
   const J = await runWith(dir);
@@ -674,13 +678,18 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
   assert.equal(J.ship_ready.T2.merge, 'needs-owner-authority');
   assert.deepEqual(J.ship_ready.T2.reasons, ['deploy_coupling_undetermined']);
   assert.equal(J.ship_ready.T3.merge, 'needs-owner-authority');
-  assert.equal(J.ship_ready.T4.merge, 'prevented');
-  assert.ok(J.ship_ready.T4.failures.some((f) => f.code === 'local_gates_not_green'));
+  // B59 (ASTF-183): a failing local proof is never published (publish-ops) nor accepted as SHIP_READY, so T4 never reaches merge; merge-ops' own
+  // local_gates_not_green stays covered by the pure merge preconditions tests
+  assert.equal(J.ship_ready.T4, undefined, 'a failing proof is never ship-ready-recorded');
+  assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T4' && o.op.startsWith('merge')), 'no merge op on a failing proof');
   assert.equal(J.ship_ready.T5, undefined, 'a held ticket is not ship-ready-recorded: it is stepped again every tick');
   assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T5' && o.op.startsWith('merge')), 'no merge op without the publication');
   assert.equal(J.binding.merge_strategy, 'automatic', 'the run is never switched to Owner Merge');
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'exactly one merge command, for T1 only');
-  assert.deepEqual(J.blocked, {});
+  // B59: this fake `next` says owner_publish for T4 although its proof failed (the real `next` never does on the same state): the
+  // proof refusal is read as a gate in flight between the two reads and PARKED, re-checked every tick, never journal-Blocked
+  assert.deepEqual(J.blocked, {}, 'nothing is journal-Blocked');
+
   await runWith(dir, 3);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
 });
@@ -1018,6 +1027,9 @@ test('D11: a migration-order hold (journal-local cause) parks no_progress when n
   assert.ok(runs <= 3, `the same journal-local cause twice with nothing changed parks (${runs} runs)`);
   const r = await tick(opts(dir), deps(dir, over));
   assert.equal(r.out.tickets.T1.parked, 'no_progress');
+  // ASTF-143: a ticket waiting on another ticket's merge (its merge op re-armed at intent) is no running work: its task slot is
+  // released, so the ticket it waits for can take it (one slot never deadlocks on a merge order)
+  assert.deepEqual((journal(dir).slots ?? []).map((e) => e.id), [], `the waiting ticket released its slot: ${JSON.stringify(journal(dir).slots)}`);
   const J = journal(dir); J.ship_ready.T0 = { merge: 'merged' }; writeFileSync(journalFile(dir), JSON.stringify(J));
   const before = runs;
   await tick(opts(dir), deps(dir, over));
@@ -1247,4 +1259,40 @@ test('supervisor ASTF-154: a v1 manifest whose Automatic choice predates the cha
   const Jx = await runWith(x.dir);
   assert.deepEqual([Jx.ship_ready.T1.merge, Jx.ship_ready.T1.deploy_obligations], ['merged', 'unknown']);
   assert.deepEqual(perTicketMerges(x.dir), {});
+});
+
+async function shippedOnGreenCi(t, tick) {
+  const validateRuns = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge.validate').length;
+  const runUntil = async (dir, over, pred) => { for (let i = 0; i < 40 && !pred(); i++) { await tick(opts(dir), deps(dir, over)); } };
+  const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
+  let n = 0;
+  const over = fakeDeps((input) => (input.mode === 'validate' ? (++n <= 2 ? { outcome: 'validated', failures: [{ code: 'ci_runs_in_progress', kind: 'pending', detail: 'build' }] } : { outcome: 'validated', failures: [] }) : HELD));
+  await runUntil(dir, over, () => validateRuns(dir) >= 2);
+  assert.equal(journal(dir).ship_ready.T1, undefined, 'CI still running: nothing recorded, the ticket keeps its task slot');
+  await runUntil(dir, over, () => journal(dir).ship_ready.T1);
+  assert.deepEqual([journal(dir).ship_ready.T1.merge, journal(dir).ship_ready.T1.shipped, validateRuns(dir) >= 3], ['awaiting_owner_merge', true, true], 'green: SHIPPED, handed over to the owner');
+  await tick(opts(dir), deps(dir, over));
+  assert.deepEqual((journal(dir).slots ?? []).map((e) => e.id), [], 'SHIPPED releases the task slot');
+  const b = await wave(t, [{ key: 'T2' }], { strategy: 'owner' });
+  const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
+  await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
+  assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
+  for (const [code, shipped] of [['rules_unreadable', false], ['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
+    const w = await wave(t, [{ key: 'T3' }], { strategy: 'owner' });
+    const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }] } : HELD));
+    await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);
+    assert.equal(journal(w.dir).ship_ready.T3.shipped, shipped, `${code}: ${shipped ? 'an owner merge precondition only' : 'unproven assurance is never SHIPPED'}`);
+  }
+}
+
+test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, (t) => shippedOnGreenCi(t, tick));
+test('ASTF-143: supervisor mutant shipped-flag-ignored is killed by an assertion', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const from = 'shipped: Boolean(J.doc.ship_ready[x.id])';
+  const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(src.split(from).length - 1, 1, 'mutation site matches exactly once');
+  const file = join(HERE, `supervisor.mutant-shipped-flag-ignored.${process.pid}.mjs`);
+  writeFileSync(file, src.replace(from, 'shipped: false'));
+  t.after(() => rmSync(file, { force: true }));
+  const mutant = await import(pathToFileURL(file).href);
+  await assert.rejects(shippedOnGreenCi(t, mutant.tick), (e) => e instanceof assert.AssertionError, 'the mutant survived');
 });

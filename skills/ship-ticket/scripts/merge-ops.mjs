@@ -128,7 +128,7 @@ import { classifySnapshot } from './ci-classify.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { publishLaunchFailed } from './publish-ops.mjs';
+import { publishLaunchFailed, actRefusal } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
 
@@ -137,6 +137,8 @@ export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
 export const MERGE_OP = 'merge';
 export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
+/** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
+const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
@@ -754,6 +756,9 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
+  // B59 (ASTF-183): the state moved since the tick decided owner_publish (a gate ran in between): a hold, and nothing derived from the
+  // newer state is terminal here; the next tick decides again from one consistent read
+  if (failures.some((f) => f.code === 'engine_state_moved')) return out({ acted: false, outcome: 'held', failures: [...failures] });
   // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
   if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));
@@ -833,6 +838,12 @@ export async function runMerge(input, inputFile, io = {}) {
   const last = readValidated(gh, 'branch', `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
   if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
   if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
+  // B59 (ASTF-183): the engine state re-read right before the act: a gate that recorded a failing proof (or a failed review, a
+  // refused ship-ready) of this candidate while the provider reads ran is a hold (re-checked next tick). LIMIT (stated): a gate writing after this read is not seen.
+  let late;
+  try { late = actRefusal(JSON.parse(readFileSync(input.state_file, 'utf8')), input.candidate_id); } // review, decision and proof, as publication
+  catch (e) { late = `the engine state cannot be read: ${e.message}`; }
+  if (late) return unclaim({ acted: false, outcome: 'held', failures: [pending('proof_not_holding', late)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
   const [owner, name] = input.repo.split('/');
@@ -869,7 +880,8 @@ export async function runProbe(input, io = {}) {
 
 export const isMergeOp = (o) => o?.kind === 'launch' && OPS.has(o.op);
 /** The wave node state of a terminal ship-ready record. */
-export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.merge === 'needs-owner-authority' ? 'waiting_owner' : 'ship_ready');
+// ASTF-143: an Owner Merge hand-off recorded without SHIPPED (CI not green, no PR) is the owner's to act on: never counted as done
+export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.merge === 'needs-owner-authority' || rec?.shipped === false ? 'waiting_owner' : 'ship_ready');
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : 0);
 const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
 
@@ -885,16 +897,29 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
   // never a second merge. ASTF-154: the deployment obligations native policy attaches to it (ship.md "Complete the tracker
   // item"); a merge recorded without that reading (merged externally) is `unknown`, never "none"
-  if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
+  if (merged) return write({ merge: 'merged', shipped: true, op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
   const pub = publicationOf(published);
   const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: childInput(ctx, J, t, S, pub, mode) });
   if (ctx.strategy !== 'automatic') { // Owner Merge (the default): validate a published PR, record, never merge
     // a wave without publication keeps the pre-PR-6b record exactly; nothing to validate
-    if (!pub.ok) return write(published === null ? { merge: 'awaiting_owner_merge' } : { merge: 'awaiting_owner_merge', validation: `not validated: ${pub.reason}` });
-    const v = J.op(opId(repoKey, key, VALIDATE_OP, `h${pub.head_sha}.v`));
+    // ASTF-143 (PO 2026-12-03): Manual SHIPPED = the PR published and its required CI passed, ready for the owner's handover. No
+    // PR (a wave without publication) or a CI that did not pass is recorded too (the ticket stops here: the owner's), but never as
+    // `shipped`. While CI runs are still in progress nothing is recorded: the validation runs again (a new op each tick) and the
+    // ticket keeps its task slot until CI concludes
+    if (!pub.ok) return write(published === null ? { merge: 'awaiting_owner_merge', shipped: false } : { merge: 'awaiting_owner_merge', shipped: false, validation: `not validated: ${pub.reason}` });
+    const vOps = ops.filter((o) => o.op === VALIDATE_OP && o.gen.startsWith(`h${pub.head_sha}.v`));
+    const v = vOps.at(-1) ?? null;
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
-    return write({ merge: 'awaiting_owner_merge', validation: v.result?.outcome === 'validated' ? { failures: v.result.failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
+    const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
+    if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
+      return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
+    if (v.state !== 'recorded') return { validating: v.op_id };
+    // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
+    // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
+    // unreadable rules or checks, an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED
+    const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
+    return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
   }
   const cov = coverage(ctx.manifest, t, S);

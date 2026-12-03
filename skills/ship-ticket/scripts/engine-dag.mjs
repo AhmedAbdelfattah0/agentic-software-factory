@@ -562,14 +562,42 @@ const surfaceShape = (s) => isObj(s) && Object.keys(s).length === 4 && ['boundar
   && typeof s.boundary_id === 'string' && BOUNDARY_ID.test(s.boundary_id) && pairRoundTrips(s.boundary_id, 'VAPT-API-01')
   && nonEmptyString(s.kind) && nonEmptyString(s.path) && Array.isArray(s.principals) && s.principals.length > 0 && s.principals.every(nonEmptyString);
 
+/**
+ * B59 (ASTF-183), pure: why the accepted SHIP_READY of X must not ship on its proof, or null. `okSeq` is the seq of the latest
+ * accepted ship-ready decision (a same-candidate re-acceptance keeps S.ship_ready.seq, so the decision orders, not the record).
+ *   - the local proof is not bound to X, did not run, or a command of it did not pass;
+ *   - a prove generation of X completed without passing after that decision (an early check, an entry or a control);
+ *   - a failure of X on the proof's merge base is recorded and unresolved (an interrupted later run left it without a verdict).
+ */
+export function proofShipBlock(S, X, okSeq) {
+  const lp = S?.local_proof, g = S?.prove_generation;
+  if (lp?.candidate_id !== X) return `the local proof is not bound to ${X}`;
+  if (!(Array.isArray(lp?.commands) && lp.commands.length && lp.commands.every(c => c?.result === 'pass'))) return `the local proof of ${X} did not pass`;
+  if (g?.candidate_id === X && g.state === 'completed' && g.ok === false && (g.completed_seq ?? Infinity) >= (okSeq ?? 0)) return `prove generation ${g.id} of ${X} did not pass after SHIP_READY`;
+  const open = openFailure(S, X, lp.inputs?.merge_base);
+  return open ? `proof failure ${open.id} of ${X} is unresolved` : null;
+}
+
+/**
+ * B59, pure: THE predicate of a failure that holds the code (candidate, merge base): a verification row, no diagnosed re-run
+ * consumed it, no newer failure of the same code superseded it. A merge base that could not be read, on the record or in the
+ * query, matches any (fails closed). The latest such record, or null. Used by the hold (engine-prove.mjs) and proofShipBlock.
+ */
+export function openFailure(S, candidate, mergeBase) {
+  return (S?.proof_failures ?? []).findLast(r => r?.candidate_id === candidate && (r.merge_base == null || mergeBase == null || r.merge_base === mergeBase)
+    && (r.failed ?? []).some(f => f?.class === 'verification') && !r.rerun && !r.superseded_by) ?? null;
+}
+
+/** B59 (ASTF-183): how a failed proof is diagnosed; only transient_infrastructure re-runs unchanged code (engine-prove.mjs proofHoldRefusal). */
+export const PROOF_CLASSIFICATIONS = ['transient_infrastructure', 'flaky_test', 'implementation_defect'];
 /** The accepted input fields of each gate (exported for the supervisor, which passes only these to gate review). */
 export const GATE_FIELDS = {
   red: ['node', 'command', 'specs', 'addendum'],
   reassess: ['classifications', 'surfaces'],
   review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
     'units_consumed'],
-  'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id'],
-  prove: [], // S5: everything prove runs comes from the bound DAG and the base's early-check declaration
+  'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id', 'proof_diagnosis'],
+  prove: ['proof_diagnosis'], // S5: everything prove runs comes from the bound DAG and the base's early-check declaration; B59: a failure's diagnosis
   'unit-review': ['unit', 'review_execution', 'kind', 'approved_plan_digest', 'dag_digest', 'base_commit', 'primary', 'second_opinion',
     'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file'],
 };
@@ -601,6 +629,13 @@ export function gateInput(kind, doc) {
   if (['review', 'unit-review'].includes(kind) && doc.repair_ownership !== undefined && !strings(doc.repair_ownership)) bad('repair_ownership must be paths');
   if (kind === 'unit-review') {
     for (const k of ['unit', 'approved_plan_digest', 'dag_digest', 'base_commit']) if (typeof doc[k] !== 'string' || !doc[k]) bad(`${k} is a required string`);
+  }
+  if (doc.proof_diagnosis !== undefined) { // B59 (ASTF-183, engine-prove.mjs proofHoldRefusal): the shape; whom it names is the gate's
+    const d = doc.proof_diagnosis;
+    if (!isObj(d) || Object.keys(d).some(k => !['failure', 'classification', 'diagnosis', 'remediation'].includes(k))) bad('proof_diagnosis must be { failure, classification, diagnosis, remediation }');
+    if (typeof d.failure !== 'string' || !d.failure) bad('proof_diagnosis.failure names a proof failure record (S.proof_failures[].id)');
+    if (!PROOF_CLASSIFICATIONS.includes(d.classification)) bad(`proof_diagnosis.classification must be one of ${PROOF_CLASSIFICATIONS.join(', ')}`);
+    for (const k of ['diagnosis', 'remediation']) if (typeof d[k] !== 'string' || !d[k].trim() || d[k].length > 4000) bad(`proof_diagnosis.${k} must be a non-empty string of at most 4000 characters`);
   }
   if (kind === 'ship-ready') {
     if (doc.exclusions !== undefined && !strings(doc.exclusions)) bad('exclusions must be strings');

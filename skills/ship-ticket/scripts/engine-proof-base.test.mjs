@@ -394,3 +394,4 @@ test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is
   assert.equal(prove.resolveExecutable('cmdx', { PATH: loop + ':' + later }, fx.repo, 'darwin'), null);
   assert.equal(prove.resolveExecutable('cmdx', { PATH: later }, fx.repo, 'darwin')?.path, later + '/cmdx', 'control');
 });
+

@@ -66,7 +66,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
-import { planNarrativeDigest } from './engine-dag.mjs';
+import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
 import { runStateEvents } from './run-state.mjs';
 import { trustedEvents, authorizes } from './engine-authority.mjs';
 
@@ -116,6 +116,8 @@ export function publishPreconditions(S, n) {
   if (S.local_proof?.candidate_id !== X) return no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`);
   const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
+  const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
+  if (blocked) return no(`${blocked} (B59)`);
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 
@@ -475,6 +477,11 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const owned = claimPublication(ctx, t);
   if (owned) return owned;
   const pre = publishPreconditions(S, n);
+  // B59 (ASTF-183): every precondition here mirrors what `next` (engine-accepted.mjs) itself requires for owner_publish (the review
+  // PASS and freeze on X, the accepted ship-ready decision, a proof of X that still holds). `next` is fresh this tick and said
+  // owner_publish, so a refusal from the snapshot read BEFORE it means a gate ran between the two reads: re-checked next tick
+  // (parked), never a journal Block. Only a refusal of the step itself (next is not owner_publish) blocks.
+  if (!pre.ok && n?.code === 'owner_publish') return { parked: 'snapshot_moved', reason: pre.reason };
   if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
   const target = publishTarget(S, t);
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
@@ -701,6 +708,8 @@ function pushChild(mode, s) {
     if (anc.status === 1 || !known) return { outcome: 'refused', code: 'push_requires_force', reason: `refs/heads/${s.branch} on ${s.identity} is ${before.oid}, not an ancestor of ${s.oid}: a non-force push cannot publish it, and force needs explicit owner authority` };
     if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
   } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
+  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long)
+  if (late) return late;
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
   // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
   // concurrent `remote set-url` between the check and the push cannot redirect it); same-user `insteadOf` stays the stated limit
@@ -753,6 +762,8 @@ function prChild(mode, s) {
   const p2 = remoteRef(s, rc.url);
   if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
   if (p2.state !== 'present') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p2.state}` };
+  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the create
+  if (late) return late;
   writeDurable(s.act_file, { op: 'pr', repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
   const c = gh(['pr', 'create', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--base', s.base, `--title=${s.title}`, '--body-file', s.body_file], s.worktree);
   const number = Number(/\/pull\/(\d+)\s*$/m.exec(c.stdout)?.[1] ?? NaN);
@@ -776,6 +787,42 @@ function commitChild(mode, s) {
   return b.ok ? { outcome: 'adopted', facts: b.facts } : { outcome: b.outcome, code: b.code, reason: b.reason, ...(b.facts ? { facts: b.facts } : {}) };
 }
 
+/** B59 (ASTF-183), pure: the refusal of a push or PR whose candidate's proof no longer holds in the state read at the act, or null. */
+export function publishProofRefusal(state, spec) {
+  if (!state || !['push', 'pr'].includes(spec?.op)) return null;
+  if (typeof spec.candidate !== 'string') return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec names no candidate (B59)' };
+  const why = actRefusal(state, spec.candidate);
+  return why ? { outcome: 'refused', code: 'publish_proof_not_holding', reason: `${why} (B59): nothing was pushed` } : null;
+}
+
+/**
+ * B59, pure: what the act still requires of the state read right before it, or null: every publication precondition (the review
+ * PASS and freeze on the candidate, the accepted ship-ready decision, a proof of it that still holds), for THIS candidate.
+ */
+export function actRefusal(state, candidate) {
+  const pre = publishPreconditions(state, { code: 'owner_publish' });
+  if (!pre.ok) return pre.reason;
+  return pre.candidate === candidate ? null : `SHIP_READY now names ${pre.candidate}, not ${candidate}`;
+}
+
+/**
+ * B59: the run state read right before a push or a PR is created, and its proof refusal as a wait (or null); an unreadable or
+ * vanished state is not_applied. LIMIT (stated): publication is not
+ * serialized with engine commands, so a gate that records a failure after this read and before the act is not seen; the merge
+ * step and `next` re-check it.
+ */
+function actProofRefusal(s) {
+  let state = null;
+  try { state = readRunState(s.worktree, s.ticket, import.meta.url).S; } catch (e) {
+    return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
+  }
+  // the run's state vanished (archived, retired) between the supervisor's read and the act: nothing proves the candidate now
+  if (!state) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone at the act: nothing was pushed' };
+  const r = publishProofRefusal(state, s);
+  // a WAIT, not a refusal: a gate in flight (a prove that unbound the proof) may restore it; the next tick's preconditions decide
+  return r ? { ...r, outcome: 'waiting' } : null;
+}
+
 export function child(mode, spec) {
   if (!['run', 'probe'].includes(mode) || !isObj(spec) || !['commit', 'push', 'pr'].includes(spec.op)) return { outcome: 'not_applied', code: 'bad_spec' };
   // ASTF-131: a pinned run is published only by its pinned copy (the supervisor of that copy wrote the spec); nothing ran.
@@ -786,7 +833,8 @@ export function child(mode, spec) {
     if (e.code !== 'not_a_repo') return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
   }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
-  if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
+  if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))
+    || typeof spec.candidate !== 'string' || !CANDIDATE.test(spec.candidate)) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed (B59: it names the reviewed candidate)' };
   return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);
 }
 

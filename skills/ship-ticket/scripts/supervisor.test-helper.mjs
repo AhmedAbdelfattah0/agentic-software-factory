@@ -135,16 +135,16 @@ export const CODEX_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'co
 export const FABLE_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'claude', model: 'claude-fable-5' });
 
 /** Create a world: tickets [{ key, deps?, phase?, behaviour? }]; `routes` = the manifest's review_routes; `publication` (PR-6a). Returns { dir, manifest }. */
-export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication } = {}) {
+export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication, slots } = {}) {
   mkdirSync(join(dir, 'state'), { recursive: true });
   mkdirSync(join(dir, 'runs'), { recursive: true });
   writeFileSync(join(dir, 'fake-engine.cjs'), FAKE_ENGINE);
   writeFileSync(join(dir, 'fake-agent.cjs'), FAKE_AGENT);
   writeFileSync(join(dir, 'effects.jsonl'), '');
   writeFileSync(join(dir, 'clock'), '1000000000');
-  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: 1, ...(merge_strategy ? { merge_strategy } : {}),
+  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: slots ?? Math.min(32, Math.max(1, tickets.length)), ...(merge_strategy ? { merge_strategy } : {}),
     ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}),
-    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [], ...(t.wave ? { wave: t.wave } : {}) })) };
+    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'merged', resources: [], ...(t.wave ? { wave: t.wave } : {}), ...(t.owns ? { owns: t.owns } : {}) })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   writeFileSync(join(dir, 'world.json'), JSON.stringify({ behaviour: Object.fromEntries(tickets.map((t) => [t.key, t.behaviour ?? {}])) }));
@@ -171,6 +171,8 @@ function fakeNext(dir, t) {
     case 'confirmation_owed': return go('dispatch', 'gate review', { kind: 'confirmation', review_execution: 'rx-1' });
     case 'ship_owed': return go('run', 'gate ship-ready', {});
     case 'published': return stop('owner_publish', 'owner');
+    // ASTF-143: SHIP_READY evidence the supervisor never saw driven: the engine names a settle drive (acceptance_unknown)
+    case 'accept_unknown': return { ...stop('acceptance_unknown', 'unknown'), facts: { settle_with: { cmd: 'drive' } } };
     case 'confirmation_fail': return stop('confirmation_fail', 'owner');
     case 'owner_stop': return stop('run_mismatch', 'owner');
     case 'terminal': return stop('review_terminal', 'owner');
@@ -188,9 +190,10 @@ export function worldDeps(dir, over = {}) {
   return {
     verifyWave: () => ({ ok: true, digest }),
     readManifest: () => ({ ok: true, manifest, digest, problems: [] }),
-    readTicket: () => ({ state: 'pending', reason: 'resumable' }),
-    // ASTF-142: the fake worktrees are not repositories; the world stacks every dependent on its ship_ready dependencies unless a
-    // test removes that (`unstacked` lists the dependents whose branch does not yet hold their dependencies' committed heads)
+    // ASTF-143: a test sets one ticket's engine-derived state with `ticket-state-<key>.json` (a crashed child tick reads it too)
+    readTicket: (t) => (existsSync(join(dir, `ticket-state-${t.key}.json`)) ? JSON.parse(readFileSync(join(dir, `ticket-state-${t.key}.json`), 'utf8')) : { state: 'pending', reason: 'resumable' }),
+    // ASTF-142: the fake worktrees are not repositories; the world stacks every dependent on its merged dependencies unless a
+    // test removes that (`unstacked-<key>`: the dependent's branch does not yet hold its dependencies' recorded merge results)
     stackedDeps: (t) => (existsSync(join(dir, `unstacked-${t.key}`)) ? [] : t.deps),
     readState: (t) => readState(dir, t.key),
     runDir: (t) => join(dir, 'runs', t.key),
@@ -211,6 +214,17 @@ export function worldDeps(dir, over = {}) {
 export const opts = (dir) => ({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') });
 export const journalFile = (dir) => join(dir, 'journal', WAVE_ID, 'journal.json');
 export const journal = (dir) => (existsSync(journalFile(dir)) ? JSON.parse(readFileSync(journalFile(dir), 'utf8')) : null);
+/**
+ * ASTF-143: the owner merged `key`'s published work: its journal ship-ready record gains the merge result, as an Automatic Merge
+ * records it. A stand-in, between ticks, for the supervisor observing an Owner Merge (ASTF-157, not built): under Owner Merge
+ * nothing else turns a SHIPPED dependency into a merged one, and only a merged dependency satisfies a dependent.
+ */
+export function recordOwnerMerge(dir, key, sha = 'c'.repeat(40)) {
+  const J = journal(dir);
+  if (!J?.ship_ready?.[key]) throw new Error(`no ship-ready record of ${key} to merge`);
+  J.ship_ready[key] = { ...J.ship_ready[key], merge: 'merged', merge_commit_sha: sha };
+  writeFileSync(journalFile(dir), JSON.stringify(J));
+}
 
 /**
  * Hooks that SIGKILL (or hang) this process at the n-th hit of `boundary`, counted ACROSS processes (the count persists in

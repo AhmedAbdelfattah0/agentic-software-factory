@@ -54,11 +54,16 @@ or the repository's Git metadata); never add them to the reviewed candidate.
 
 Host admission is removed at every entry point: the engine's dispatch, the `host-admit.mjs` wrapper and these
 instructions. Nothing samples the host before work starts, and no CPU count, free memory, memory estimate
-(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or heavy-slot count holds,
+(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or host-derived heavy-slot count holds,
 delays or refuses a permitted operation. Earlier measurement (Pilot, 297 decisions, 2026-11-28 to 2026-12-01) found 44%
 of decisions were holds and none shown to prevent a failure. What still makes work wait:
 
-- the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule;
+- the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule, and the wave manifest's
+  `heavy_slots` for the tickets the supervisor runs at once (ASTF-143: one reserved slot per admitted ticket, kept between
+  its steps until it is SHIPPED, with publication, CI validation and an Automatic merge inside the slot, or until the
+  engine's SHIP_READY in a wave without publication; an owner wait, a park with nothing running, a failure or a Block ends
+  it once its launched work has ended, the freed slot is refilled in the same tick, and a returning ticket is admitted
+  again within the agreed number);
 - a genuine ownership conflict: write/write or write/read paths, a named exclusive lock, a durable engine lock;
 - in the host claim store: a conflicting R/W or W/W resource claim (`held_resource`, an unreadable or unproven holder
   included), a duplicate op id (`claim_exists`) and a claimer whose own identity cannot be recorded
@@ -1053,7 +1058,8 @@ the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
 `repair_outside_findings`, `repair_unauthorized`, `round_limit`,
-`red_invalidated`, `red_required`, `candidate_unavailable` and `repair_failed` (computed: a final-review
+`red_invalidated`, `red_required`, `candidate_unavailable`, `proof_failure_unresolved`, `proof_remediation_required`,
+`proof_diagnosis_invalid` (B59: a failing proof held on unchanged code) and `repair_failed` (computed: a final-review
 repair that failed; it is terminal for its review execution, and a RETRY of that review (see the table below for whose)
 cancels it as `superseded by retry`). The gate adds
 unsupported RED runner output, `dispatched_before_red` and a terminal overflow FAIL
@@ -1182,7 +1188,41 @@ provider facts, not token budgets.
   version and the inherited environment, and the command identities, as `gate prove` does), and
   `gate ship-ready` reuses a proof only while they all still hold and every executable resolved and was
   fingerprinted; otherwise it unbinds it (`PROOF_INPUTS_CHANGED`, `dropped: ["proof_inputs_changed"]`)
-  and runs the proof again. A proof recorded without inputs is never reused. A proof that moved any of
+  and runs the proof again. A proof recorded without inputs is never reused. A failing verification is not run again on
+  unchanged code until it passes (B59, ASTF-183). Every run that observed a failure appends a record to `S.proof_failures`
+  (append-only, unique ids, event `PROOF_FAILED`) bound to the code it ran on (candidate and merge base; the base tip beside
+  it). An attempt's failure is written and committed where its result first exists, before its runner is retired, so no
+  later refusal (`quiescence_unknown`, its own included), drift drop or crash loses it. Its rows: a `testCommands` entry that
+  did not pass; with `config.earlyChecks`, an early check that ran and failed; and (security policy 2) an effective,
+  unwaived control whose RED binds but whose spec the run did not pass (a control evaluation that cannot complete is a
+  failure too). A command the runner could not start (a spawn error, or a typed refusal before the launcher started) is
+  `infrastructure`, and the next gate simply runs it again (no control row comes from a run in which a command never ran);
+  anything that ran and did not pass (an exit, a signal, a timeout, a typed refusal) is `verification`. A newer failure of
+  the same code supersedes the older unresolved one. While a verification failure of the current code is unresolved,
+  `gate ship-ready` and `gate prove` refuse `proof_failure_unresolved` (a judgment point) without running the proof or the
+  early checks. It resolves when the code changes (a fixed defect or flaky test: a new candidate, or a new merge base after
+  a rebase) or with the input `proof_diagnosis: { failure, classification, diagnosis, remediation }` naming that record
+  (`PROOF_DIAGNOSED`; given to `gate ship-ready` it runs the proof afresh even when the stored one is bound, as for a
+  control-only failure). Only `classification: "transient_infrastructure"` re-runs the unchanged code, once, spent when
+  that run completes; `flaky_test` and `implementation_defect` are final for the record (no later diagnosis relabels it)
+  and refused `proof_remediation_required`, since their remediation changes the code. A diagnosis that names no unresolved
+  failure of the current code is refused `proof_diagnosis_invalid` (with the gate's other reasons, `red_missing`
+  included); a malformed one is a usage error. A base tip that advanced without HEAD moving, an environment change or an
+  executable change alone does not release the hold; a merge base that could not be read (on the record or now) holds
+  the candidate on any, and a control evaluation that cannot complete (the catalog unreadable) is a failure. A diagnosis
+  the call did not apply is always refused `proof_diagnosis_invalid`, the gate's own code and reasons kept. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed, no prove
+  generation of it completed without passing after the latest accepted ship-ready decision, and no failure of it on the
+  proof's merge base is open (engine-dag.mjs `proofShipBlock`, `openFailure`); the push and PR children, and the merge child, re-read
+  this right before they act and wait (re-checked next tick) while it does not hold, or refuse when the run state is gone (a publication precondition the
+  supervisor's earlier snapshot fails while `next`, fresh, says owner_publish is parked and re-checked each tick, never a
+  journal Block; a merge child whose engine state moved since the tick decided holds, whatever that newer state says)
+  (publication is not serialized with engine commands: a failure recorded after that read is caught by
+  `next` and the merge step, a stated limit). A diagnosed re-run unbinds the stored proof in the commit that spends the
+  diagnosis, so a crash leaves no proof rather than the old result. An adopted archive brings its records,
+  deduplicated by id. Failures observed before B59 are not reconstructed: a run pinned since ASTF-131 never runs this
+  code, and an unpinned older run may re-run its last failed proof once before its next failure is recorded (reconstructing
+  them from the older records produced false holds). No count or duration limits any of this; the engine records a
+  diagnosis but cannot verify it (stated limit). A proof that moved any of
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
