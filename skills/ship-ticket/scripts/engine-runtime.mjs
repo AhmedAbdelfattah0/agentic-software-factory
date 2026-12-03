@@ -58,10 +58,11 @@ function treeFiles(root, start) {
   const out = [];
   const walk = (dir) => {
     for (const name of readdirSync(dir).sort()) {
-      // by name first: a test artifact can vanish between the listing and a stat (wave.test.mjs mutants)
-      if (SKIPPED_NAMES.has(name) || isTestFile(name)) continue;
+      if (SKIPPED_NAMES.has(name)) continue;
       const abs = join(dir, name);
-      const st = lstatSync(abs);
+      let st;
+      // a test artifact can vanish between the listing and the stat (wave.test.mjs mutants): only that is tolerated
+      try { st = lstatSync(abs); } catch (e) { if (e?.code === 'ENOENT' && isTestFile(name)) continue; throw e; }
       if (st.isSymbolicLink()) throw coded('runtime_symlink', `${abs} is a symbolic link`);
       if (st.isDirectory()) walk(abs);
       else if (st.isFile() && !isTestFile(name)) out.push({ rel: relative(root, abs).split(sep).join('/'), abs, exec: (st.mode & 0o111) !== 0 });
