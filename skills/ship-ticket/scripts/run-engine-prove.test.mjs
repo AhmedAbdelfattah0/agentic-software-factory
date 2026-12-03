@@ -192,7 +192,11 @@ test('E4 (D10) an entry past its own duration estimate is never killed; a failed
   assert.deepEqual(['lint', 'seed', 'unit'].map(n => row(n).result), ['pass', 'pass', 'pass'], 'the other entries ran to completion');
   assert.deepEqual(proofLog(holder), ['lint', 'seed', 'slow', 'unit']);
   writeFileSync(release, '');
-  ok(fx.gate('prove', {}), 'the re-run passes');
+  // B59 (ASTF-183): the failed entry is held on the unchanged candidate until diagnosed (the release marker is outside it)
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  assert.deepEqual(proofLog(holder), ['lint', 'seed', 'slow', 'unit'], 'nothing re-ran without a diagnosis');
+  const failure = fx.readState().proof_failures[0].id;
+  ok(fx.gate('prove', { proof_diagnosis: { failure, classification: 'transient_infrastructure', diagnosis: 'the entry waited for a release marker', remediation: 'released it' } }), 'the diagnosed re-run passes');
   assert.deepEqual(proofLog(holder), ['lint', 'seed', 'slow', 'unit', 'seed', 'slow'], 'only the hung entry and its declared setup re-ran');
   const again = fx.readState().local_proof;
   assert.deepEqual(again.commands.map(c => [c.name, c.result, c.reused === true]),

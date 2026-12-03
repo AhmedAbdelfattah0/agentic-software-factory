@@ -3,7 +3,8 @@
  *   P1  an opted-in run records an early-checks policy version (core + EARLY_CHECKS_OFFSET); an engine without S5 (its table is
  *       PRE_EARLY_CHECKS_SEMANTICS) refuses to resume it, and a version/config disagreement is never resumed.
  *   R2  re-running a declared setup re-runs every consumer of its resource: no verdict is assembled from two setup executions.
- *   S3  security policy 2: prove (and REVIEW) refuse while a pair spec is skipped, missing or truncated (control_unproven).
+ *   S3  security policy 2: prove (and REVIEW) refuse while a pair spec is skipped, missing or truncated (control_unproven); B59: the
+ *       unproven control is a recorded failure, so the next prove on unchanged code is held (proof_failure_unresolved).
  *   F4  an early check's output is never written to disk, also when its runner ends in quiescence_unknown; the refusal unbinds
  *       the earlier passing records (MINOR-5) and blocks later work.
  *   K5  a timed-out runner whose kill fails is reported a survivor within a bounded time (no lock held forever).
@@ -13,7 +14,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -87,7 +88,10 @@ test('R2 a re-run setup re-runs every consumer of its resource, so both consumer
   ok(fx.cli('drive'));
   refused(fx.gate('prove', {}), 'proof_failed');
   writeFileSync(release, '');
-  ok(fx.gate('prove', {}));
+  // B59 (ASTF-183): the failed consumer is held on the unchanged candidate until diagnosed
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  const failure = fx.readState().proof_failures[0].id;
+  ok(fx.gate('prove', { proof_diagnosis: { failure, classification: 'transient_infrastructure', diagnosis: 'c2 waited for a release marker', remediation: 'released it' } }));
   assert.deepEqual(readFileSync(log, 'utf8').split('\n').filter(Boolean), ['seed', 'c1', 'c2', 'lint', 'seed', 'c1', 'c2'], 'the setup re-ran with BOTH consumers; lint was reused');
   const last = readFileSync(seen, 'utf8').split('\n').filter(Boolean).slice(-2).map(l => l.split(':')[1]);
   assert.equal(last[0], last[1], 'the accepted c1 and c2 verdicts read the same setup execution');
@@ -99,19 +103,19 @@ test('R2 a re-run setup re-runs every consumer of its resource, so both consumer
 const CATALOG = SP.loadCatalog();
 const BOOLS = Object.entries(CATALOG.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
 const SPEC_FILE = 'spec/sec.test.mjs';
-/** One test per pair: fails until src/impl.txt exists; src/skip.txt names a skipped pair, src/omit.txt an undefined one, src/flood.txt floods stdout past the cap. */
+/** One test per pair: fails until src/impl.txt exists; src/skip.txt (or ../skip-pair, outside the candidate) names a skipped pair, src/omit.txt an undefined one, src/flood.txt floods stdout past the cap. */
 const specText = (ids) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
-  + `const rd = (f) => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim() : '';\nconst skip = rd('src/skip.txt'), omit = rd('src/omit.txt');\n`
+  + `const rd = (f) => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim() : '';\nconst skip = rd('src/skip.txt') || rd('../skip-pair'), omit = rd('src/omit.txt');\n`
   + `if (rd('src/flood.txt')) { const chunk = 'x'.repeat(1024 * 1024) + '\\n'; for (let i = 0; i < 34; i++) process.stdout.write(chunk); }\n`
   + `for (const id of ${J(ids)}) if (id !== omit) test(id, { skip: id === skip }, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
-function secFx(t) {
+function secFx(t, { early = true } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2, surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
   assert.equal(sel.ok, true);
   const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SPEC_FILE, name: p.pair_id }] }));
   const ids = sel.pairs.map(p => p.pair_id);
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { ...EARLY, width: 1, testCommands: { unit: { cmd: NODE, args: ['--test', '--test-reporter=tap', SPEC_FILE], format: 'tap' } },
+    config: { ...(early ? EARLY : {}), width: 1, testCommands: { unit: { cmd: NODE, args: ['--test', '--test-reporter=tap', SPEC_FILE], format: 'tap' } },
       securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
     behaviour: { api: { write: { [SPEC_FILE]: specText(ids) } }, impl: { write: { 'src/impl.txt': 'done' } } } });
@@ -129,6 +133,11 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
     writeFileSync(join(fx.repo, file), file === 'src/flood.txt' ? 'yes' : fx.ids[2]);
     const p = refused(fx.gate('prove', {}), 'control_unproven');
     assert.ok(fx.readState().local_proof.commands.every(c => c.result === 'pass') || label === 'truncated', `${label}: the command itself passed`);
+    // B59 (ASTF-183): an unproven control (RED binds, its spec did not pass) is a verification failure: the next prove is held
+    const attempts = fx.readState().attempts.length;
+    refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+    assert.equal(fx.readState().attempts.length, attempts, `${label}: nothing re-ran`);
+    assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('control ') && f.class === 'verification'), `${label}: the control is recorded`);
     assert.match(p.out.reasons.join(' '), /is not proven by this proof/, label);
     ok(fx.gate('reassess', {}), 'reassess');
     refused(fx.gate('review', secReview(fx)), 'prove_required');
@@ -138,6 +147,61 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
   ok(good.gate('prove', {}), 'every pair spec passes');
   ok(good.gate('reassess', {}));
   ok(good.gate('review', secReview(good)));
+});
+
+// ------------------------------------------------------------------ B59 (ASTF-183): a failed early check is not re-run to a pass
+
+test('B59 an early check that failed is held on the unchanged candidate: the next prove refuses until diagnosed, then runs once', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
+  const count = join(fx.root, 'lint-count');
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [NODE, 'tools/once.mjs'], files: false, timeout_ms: 30000 }],
+    { 'tools/once.mjs': `import fs from 'node:fs';\nconst f=${J(count)};const n=(fs.existsSync(f)?+fs.readFileSync(f,'utf8'):0)+1;fs.writeFileSync(f,String(n));process.exit(n>=2?0:1);\n` });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  refused(fx.gate('prove', {}), 'early_check_failed');
+  const rec = fx.readState().proof_failures[0];
+  assert.deepEqual(rec.failed.map(f => [f.name, f.class, f.exit_code]), [['early-check lint', 'verification', 1]]);
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  assert.equal(readFileSync(count, 'utf8'), '1', 'the failed early check did not run again');
+  ok(fx.gate('prove', { proof_diagnosis: { failure: rec.id, classification: 'transient_infrastructure', diagnosis: 'lint cache was locked by another process', remediation: 'released the lock' } }));
+  assert.equal(readFileSync(count, 'utf8'), '2');
+});
+
+test('B59 [security policy 2, no earlyChecks] a control-only failure is held at ship-ready; a transient diagnosis re-runs the bound proof once', { skip: WIN_SKIP }, async (t) => {
+  const fx = secFx(t, { early: false });
+  ok(fx.gate('reassess', {}));
+  ok(fx.gate('review', secReview(fx)));
+  const marker = join(fx.root, 'skip-pair'); // ../skip-pair from the repository: outside the candidate
+  writeFileSync(marker, fx.ids[2]);
+  refused(fx.gate('ship-ready', {}), 'control_unproven');
+  const S = fx.readState();
+  assert.ok(S.local_proof.commands.every(c => c.result === 'pass'), 'the command passed; only the control is unproven');
+  const rec = S.proof_failures.at(-1);
+  assert.ok(rec.failed.some(f => f.name.startsWith('control ') && f.class === 'verification'), J(rec));
+  rmSync(marker);
+  refused(fx.gate('ship-ready', {}), 'control_unproven'); // the bound proof is not re-run by itself
+  const attempts = fx.readState().attempts.length;
+  ok(fx.gate('ship-ready', { proof_diagnosis: { failure: rec.id, classification: 'transient_infrastructure', diagnosis: 'the runner skipped the spec on a stale cache', remediation: 'cleared the cache' } }));
+  assert.ok(fx.readState().attempts.length > attempts, 'the diagnosed run ran');
+});
+
+test('B59 a signalled early check ran: it is a verification failure, held on the unchanged candidate', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [NODE, '-e', "process.kill(process.pid, 'SIGKILL')"], files: false, timeout_ms: 30000 }]);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  refused(fx.gate('prove', {}), 'early_check_failed');
+  const row = fx.readState().proof_failures[0].failed[0];
+  assert.deepEqual([row.name, row.exit_code, row.class], ['early-check lint', null, 'verification'], J(row));
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+});
+
+test('B59 an early check that exits 1 and whose group cannot be proven gone keeps its failure with the judgment', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [NODE, '-e', 'process.exit(1)'], files: false, timeout_ms: 30000 }]);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const r = await inProc(fx, 'prove', {}, { groupAlive: () => true });
+  assert.equal(r.code, 'quiescence_unknown', J(r));
+  const rec = fx.readState().proof_failures?.[0];
+  assert.deepEqual(rec?.failed.map(f => [f.name, f.class, f.exit_code]), [['early-check lint', 'verification', 1]], 'recorded before the judgment');
 });
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks

@@ -567,6 +567,8 @@ test('child: each mandatory condition failed in turn -> not merged, the conditio
     ['CI red', { world: (() => { const w = greenWorld(); w.check_runs[0].conclusion = 'failure'; w.jobs['900-1'][0].conclusion = 'failure'; w.jobs['900-1'][0].steps[0].conclusion = 'failure'; return w; })() }, 'ci_failed', 'prevented'],
     ['CI neither green nor a qualified equivalent (billing)', { world: billing(greenWorld()) }, 'ci_billing_blocked', 'held'],
     ['stale evidence (engine state moved)', { input: { state_sha256: '0'.repeat(64) } }, 'engine_state_moved', 'held'],
+    ['B59: the state moved AND carries a hard engine failure (a gate in flight): still only a hold', { input: { state_sha256: '0'.repeat(64) }, state: { local_proof: { candidate_id: null, commands: [{ name: 'db', result: 'pass', exit_code: 0 }] } } }, 'engine_state_moved', 'held'],
+    ['B59: an open proof failure of X read right before the act', { state: { proof_failures: [{ id: 'proof-failure-1-x', candidate_id: X, merge_base: null, failed: [{ name: 'db', class: 'verification' }] }] } }, 'proof_not_holding', 'held'],
     ['open current-stage obligation', { state: { stage: { stages: ['merge'], merge_stage: 'merge', obligations: [{ row: 'R1', deferred_stage: 'merge', status: 'open' }] } } }, 'current_stage_obligation_open', 'prevented'],
     ['deploy coupling undetermined (org required workflows)', { world: { rules: [{ type: 'workflows' }] } }, 'deploy_coupling_undetermined', 'needs_owner_authority'],
     ['deploy coupling unreadable (fail closed)', { world: { fail: { [`repos/${REPO}/environments`]: true } } }, 'deploy_coupling_unreadable', 'held'],
@@ -665,7 +667,7 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
     { key: 'T1' },                                                        // green -> merged
     { key: 'T2', world: { rules: [{ type: 'workflows' }] } },            // deploy coupling undetermined -> needs-owner-authority
     { key: 'T3', world: { rules: [{ type: 'workflows' }] } },            // the same, independently
-    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // gate red -> prevented
+    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // proof red -> never SHIP_READY (B59)
     { key: 'T5', published: false },                                     // PR-6a has not recorded push + PR -> never armed
   ]);
   const J = await runWith(dir);
@@ -674,13 +676,18 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
   assert.equal(J.ship_ready.T2.merge, 'needs-owner-authority');
   assert.deepEqual(J.ship_ready.T2.reasons, ['deploy_coupling_undetermined']);
   assert.equal(J.ship_ready.T3.merge, 'needs-owner-authority');
-  assert.equal(J.ship_ready.T4.merge, 'prevented');
-  assert.ok(J.ship_ready.T4.failures.some((f) => f.code === 'local_gates_not_green'));
+  // B59 (ASTF-183): a failing local proof is never published (publish-ops) nor accepted as SHIP_READY, so T4 never reaches merge; merge-ops' own
+  // local_gates_not_green stays covered by the pure merge preconditions tests
+  assert.equal(J.ship_ready.T4, undefined, 'a failing proof is never ship-ready-recorded');
+  assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T4' && o.op.startsWith('merge')), 'no merge op on a failing proof');
   assert.equal(J.ship_ready.T5, undefined, 'a held ticket is not ship-ready-recorded: it is stepped again every tick');
   assert.ok(!Object.values(J.ops).some((o) => o.ticket === 'T5' && o.op.startsWith('merge')), 'no merge op without the publication');
   assert.equal(J.binding.merge_strategy, 'automatic', 'the run is never switched to Owner Merge');
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'exactly one merge command, for T1 only');
-  assert.deepEqual(J.blocked, {});
+  // B59: this fake `next` says owner_publish for T4 although its proof failed (the real `next` never does on the same state): the
+  // proof refusal is read as a gate in flight between the two reads and PARKED, re-checked every tick, never journal-Blocked
+  assert.deepEqual(J.blocked, {}, 'nothing is journal-Blocked');
+
   await runWith(dir, 3);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
 });
