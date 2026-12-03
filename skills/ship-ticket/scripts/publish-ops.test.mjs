@@ -9,7 +9,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync, symlinkSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,7 @@ import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTi
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
+import { durablePaths } from './lib/run-placement.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
@@ -170,9 +171,14 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
     const S = readState(dir, key);
     writeState(dir, key, { ...S, seq: 9, events: [{ seq: 8, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }],
       config: { ...S.config, pinnedBase: { remote: 'origin' }, base: 'main' }, pinned_exclusions: exclusions,
-      review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X }],
+      review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }], // a complete PASS (the merge child now reads this state)
       freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { candidate_id: X, seq: 8, base: mb }, // B59: a proof that ran and passed
       base: { ...mb, pinned_at_seq: 1 }, ...state });
+    // B59 (ASTF-183): the push and PR children read the run state at the act from where the engine keeps it in the worktree's
+    // repository; the world's state file is linked there, so the child sees exactly what the supervisor and the test write
+    const at = durablePaths(wt, key).state;
+    mkdirSync(dirname(at), { recursive: true });
+    symlinkSync(join(dir, 'state', `${key}.json`), at);
     tickets[key] = { wt, commit: head, X };
   }
   const bin = join(dir, 'bin');

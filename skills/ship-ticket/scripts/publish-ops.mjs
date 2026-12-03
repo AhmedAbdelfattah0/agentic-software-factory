@@ -115,7 +115,7 @@ export function publishPreconditions(S, n) {
   const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
   const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
-  if (blocked) return no(`${blocked} (B59)`);
+  if (blocked) return { ...no(`${blocked} (B59)`), proof: true };
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 
@@ -307,6 +307,9 @@ function blockIn(J, ticket, code, reason, extra = {}) {
  */
 export async function publishStep(J, ctx, t, S, n, sup) {
   const pre = publishPreconditions(S, n);
+  // B59: `next` (fresh this tick) said owner_publish, so its state's proof holds; a proof refusal from the snapshot read earlier is a
+  // gate in flight between the two reads: re-checked next tick (parked), never a journal Block. Any other unmet precondition blocks.
+  if (!pre.ok && pre.proof) return { parked: 'proof_snapshot_moved', reason: pre.reason };
   if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
   const target = publishTarget(S, t);
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
