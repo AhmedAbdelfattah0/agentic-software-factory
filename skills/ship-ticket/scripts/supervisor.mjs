@@ -22,7 +22,11 @@
  * identity and duration record (D10: telemetry, never a bound), bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
- * dependents hold and independent tickets continue): readRun + nextStep and at most one effect:
+ * dependents hold and independent tickets continue), within the batch's agreed ticket slots (ASTF-143: `heavy_slots`; a started,
+ * unfinished ticket keeps its reserved slot (journal `slots`) until it finishes, waits for the owner, fails, is Blocked or parks with
+ * nothing running, and work still running for it (a launched op whose group lives, a worker the engine reports live) keeps its place
+ * until it ends; another is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is
+ * refilled in this tick for tickets ready when it began; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
  *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-claim adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
@@ -84,7 +88,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, evaluateReadiness, admissionOrder, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -287,7 +291,7 @@ function reviewRoutesCheck(m) {
 const live = (o) => o.state !== 'recorded';
 const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === key);
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
-const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key)); // wave.mjs: pure, mutation-tested (ASTF-189)
+const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
 /** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). */
 export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
@@ -466,11 +470,16 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   }
   if (o.state === 'intent' && !o.pid) {
     const t = ctx.ticket(o.ticket);
-    // never released: re-act under the same id, unless the engine state moved past the generation it was decided at
-    if (t && !o.collect && (o.op === 'drive' || o.op.startsWith('gate.')) && genSeq(o.gen) !== seqOf(deps.readState(t)))
-      return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the engine state moved since' } });
-    // ASTF-142: a never-released FIRST dispatch is re-acted only after this tick's readiness (the stacked-base gate) admits it
-    if (t && !gateChecked && (o.op === 'drive' || o.op.startsWith('gate.')) && !dispatchedOf(J, o.ticket)) return o;
+    // never released: re-act under the same id, unless the engine state moved past the generation it was decided at. An
+    // unreadable state (null) is no evidence that it moved (ASTF-143: a transient read never cancels a reserved successor)
+    if (t && !o.collect && (o.op === 'drive' || o.op.startsWith('gate.'))) {
+      const S = deps.readState(t);
+      if (S === null || S === undefined) return o;
+      if (genSeq(o.gen) !== seqOf(S)) return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the engine state moved since' } });
+    }
+    // ASTF-142/143: any never-released task intent is released only by its ticket's step, after this tick's readiness (the
+    // stacked-base gate) and slot admission (heavy_slots, owns) admitted it; never from the settle pass that precedes them
+    if (t && !gateChecked) return o;
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
@@ -758,12 +767,14 @@ async function stepTicket(J, ctx, t) {
   // a ticket of another version is parked, never driven, published or merged by this code
   try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
   const rounds = failedRounds(S);
-  if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
+  if (rounds >= MAX_FAILED_ROUNDS) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
   const engineRun = async (cmd, input) => {
     const op = cmd === 'drive' ? 'drive' : `gate.${cmd.split(' ')[1]}`;
     if (!LAUNCHED.includes(cmd)) return { parked: `${cmd}_not_supervised` };
+    const gated = ctx.taskGate?.(t.key); // ASTF-143: every task launch holds a slot entry and passes the launch rule
+    if (gated) return gated;
     const base = `s${seqOf(S)}`;
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
@@ -783,7 +794,7 @@ async function stepTicket(J, ctx, t) {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
     if (kind === 'original' && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
@@ -850,12 +861,20 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const nodeStates = {};
       for (const t of w.manifest.tickets) {
         let state, reason = null;
+        // ASTF-143: slot evidence comes from the raw engine read (a journal-recorded ship-ready ticket is done and not read): a
+        // worker the engine still reports keeps its slot and its `owns`, whatever the journal overlay decides for readiness
+        let read = null, failed = false;
+        try { read = J.doc.ship_ready[t.key] ? null : deps.readTicket(t); } catch { failed = true; }
+        const evidence = J.doc.ship_ready[t.key] ? 'idle'
+          : read?.state === 'running' || read?.work_live === true || read?.attempts_live === true ? 'runs' // positive evidence first
+            : failed || read?.state === 'corrupt' ? 'unknown' : 'idle';
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
-        else { try { ({ state, reason } = deps.readTicket(t)); } catch { state = 'corrupt'; } }
+        else if (read) ({ state, reason } = read);
+        else state = 'corrupt';
         const rec = J.doc.ship_ready[t.key], adopted = rec?.publication?.commit, merge = rec?.merge_commit_sha; // the published commit (candidate-bound), the merge result
-        nodeStates[t.key] = { state, reason, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
+        nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
@@ -875,17 +894,79 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
       const publishable = ctx.publication === 'pull_request'
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
-      for (const key of [...admissionOrder(nodes, ready), ...publishable]) {
-        // ASTF-142: a first dispatch left at intent by an interrupted tick is released now, after the gate admitted the ticket
-        const deferred = opsOf(J, key).find((o) => o.state === 'intent' && !o.pid && (o.op === 'drive' || o.op.startsWith('gate.')));
-        if (deferred && !dispatchedOf(J, key)) {
-          try { out.tickets[key] = { released: (await settle(J, ctx, deferred, { gateChecked: true }))?.state ?? null }; }
-          catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: deferred.op_id }) }; }
-          continue;
+      // ASTF-143: the batch's agreed task slots (`heavy_slots`, the owner's number, never a host reading). ONE authoritative state:
+      // the ordered reservation entries in this journal (`J.doc.slots`, reconciled by wave.mjs reconcileSlots). Every new task launch
+      // needs its ticket to hold an entry and to pass mayLaunch (the other RUNNING entries + this one within the agreed number, no
+      // `owns` overlap with them); entries are granted only by admission (grantable / planAdmissions over the entries). A slot freed
+      // in this tick is refilled in this tick for tickets ready when it began; a restart reads the same entries.
+      const slots = w.manifest.heavy_slots;
+      const readySet = new Set(ready);
+      const stepped = new Set();
+      const ownsOf = (k) => byKey.get(k)?.owns ?? [];
+      const taskOp = (o) => !(o.spec_kind === 'publish' || isMergeOp(o)); // publication and merge ops are no task work
+      const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;
+      const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
+      const reconcile = () => {
+        J.doc.slots = reconcileSlots({ entries: Array.isArray(J.doc.slots) ? J.doc.slots : [], nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x),
+          evidence: nodeStates[x.id].evidence })), opsOf: (k) => opsOf(J, k), ready: readySet, slots, groupAlive, taskOp });
+        return J.doc.slots;
+      };
+      const isRunning = (k) => (J.doc.slots.find((e) => e.id === k)?.running === true) || opsOf(J, k).some((o) => taskOp(o) && o.state !== 'recorded' && o.pid && groupAlive(o));
+      const reserve = (k) => { if (!J.doc.slots.some((e) => e.id === k)) J.doc.slots.push({ id: k, running: false }); };
+      const release = (k) => { J.doc.slots = J.doc.slots.filter((e) => e.id !== k); };
+      // the launch rule for a ticket that holds (or, in the publication pass, may be granted) an entry
+      const launchGate = (key) => {
+        const grant = grantable({ id: key, entries: J.doc.slots, slots, ownsOf });
+        if (grant) return { held: grant };
+        reserve(key); // reserved before any effect: the op's intent commit persists it with the journal
+        const held = mayLaunch({ id: key, entries: J.doc.slots, slots, ownsOf, isRunning });
+        return held ? { held } : null;
+      };
+      ctx.taskGate = launchGate; // every task launch path in stepTicket (engineRun, review, recover) and every deferred release
+      const step = async (key) => {
+        stepped.add(key);
+        // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
+        const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && taskOp(o));
+        if (deferred.length) {
+          const gated = launchGate(key);
+          if (gated) { out.tickets[key] = gated; return; }
+          const released = [];
+          for (const o of deferred) {
+            try { released.push((await settle(J, ctx, o, { gateChecked: true }))?.state ?? null); }
+            catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }) }; return; }
+          }
+          out.tickets[key] = { released: released.length === 1 ? released[0] : released };
+          return;
         }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
+        if (out.tickets[key]?.parked && !opsOf(J, key).some(live) && nodeStates[key].evidence === 'idle') release(key);
+      };
+      reconcile();
+      // 1. tickets holding an entry continue (their launches still pass mayLaunch inside stepTicket)
+      for (const key of admissionOrder(nodes, ready)) if (J.doc.slots.some((e) => e.id === key)) await step(key);
+      // 2. ready tickets without an entry are granted free slots, in admission order (priority, starvation bound), without `owns`
+      // overlap with any entry; a step that started nothing frees its place for the next in this same tick
+      let round = 0, held = [];
+      for (;;) {
+        reconcile();
+        const view = nodes.map((x) => ({ ...x, state: stateNow(x) })); // real states: an entry never changes what a dependency satisfies
+        const holders = J.doc.slots.map((e) => e.id);
+        const plan = planAdmissions(view, { capacity: { heavy: slots }, skips: J.doc.admission_skips ?? {}, occupied: holders,
+          exclude: [...stepped, ...holders, ...nodes.filter((x) => !readySet.has(x.id)).map((x) => x.id)] });
+        if (round++ === 0) J.doc.admission_skips = plan.skips; // starvation bound: counted once per tick
+        held = plan.held;
+        if (!plan.admit.length) break;
+        for (const key of plan.admit) { reserve(key); await step(key); }
       }
+      if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
+      // a done ticket's publication needs no task slot; any TASK launch its step would make (a settle drive, say) goes through
+      // launchGate like any other: granted only into a free slot without `owns` overlap, then mayLaunch
+      for (const key of publishable) if (!stepped.has(key)) await step(key);
+      ctx.taskGate = null;
+      reconcile();
+      out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id) };
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;
       J.doc.tick = null;

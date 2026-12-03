@@ -54,11 +54,14 @@ or the repository's Git metadata); never add them to the reviewed candidate.
 
 Host admission is removed at every entry point: the engine's dispatch, the `host-admit.mjs` wrapper and these
 instructions. Nothing samples the host before work starts, and no CPU count, free memory, memory estimate
-(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or heavy-slot count holds,
+(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or host-derived heavy-slot count holds,
 delays or refuses a permitted operation. Earlier measurement (Pilot, 297 decisions, 2026-11-28 to 2026-12-01) found 44%
 of decisions were holds and none shown to prevent a failure. What still makes work wait:
 
-- the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule;
+- the agreed slots: `config.width` for an engine run, `maxConcurrency` for a hand-run schedule, and the wave manifest's
+  `heavy_slots` for the tickets the supervisor runs at once (ASTF-143: one reserved slot per admitted ticket, kept between
+  its steps; an owner wait, a park with nothing running, a failure or a Block ends it once its launched work has ended,
+  the freed slot is refilled in the same tick, and a returning ticket is admitted again within the agreed number);
 - a genuine ownership conflict: write/write or write/read paths, a named exclusive lock, a durable engine lock;
 - in the host claim store: a conflicting R/W or W/W resource claim (`held_resource`, an unreadable or unproven holder
   included), a duplicate op id (`claim_exists`) and a claimer whose own identity cannot be recorded

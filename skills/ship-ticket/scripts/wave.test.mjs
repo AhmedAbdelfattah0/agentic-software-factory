@@ -220,6 +220,13 @@ const S = {
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 0 }, b: { state: 'cancelled', attempts: 0 } } }) }), { state: 'pending', reason: 'initialized' }, 'an owner-cancelled node that never ran is no work');
     assert.deepEqual(d({ status: st(), gateRan: true }), { state: 'pending', reason: 'resumable' }, 'a first gate (RED) is engine work');
     assert.deepEqual(d({ status: st(), gateRan: null }), { state: 'corrupt', reason: 'state_events_unreadable' }, 'an unreadable event record is never taken for either answer');
+    // ASTF-143: live work beside another state is reported; a running record whose attempt groups are all gone is work_lost
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }) }),
+      { state: 'failed', reason: 'node_failed', work_live: true }, 'a failed run whose sibling still runs reports that live work');
+    const runningNode = st({ nodes: { a: { state: 'running', attempts: 1 } } });
+    assert.deepEqual(d({ status: runningNode, workAlive: false }), { state: 'waiting_owner', reason: 'work_lost' });
+    assert.deepEqual(d({ status: runningNode, workAlive: null }), { state: 'running', reason: 'work_live' }, 'unknown liveness is live');
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }), workAlive: false }), { state: 'failed', reason: 'node_failed' });
   },
   // ASTF-142/189: whether a ticket was dispatched (journal ops), and the stacked-base gate by entry point
   dispatch_and_gate(m) {
@@ -247,7 +254,56 @@ const S = {
     assert.equal(m.gateRanOf({ run_id: 'r2', events: [{ type: 'GATE', ok: true }] }, 'r1'), null, 'another run\'s state is no answer');
     assert.equal(m.gateRanOf({ run_id: 'r1' }, 'r1'), null);
     assert.equal(m.baseGated({ state: 'running', reason: 'work_live' }, { dispatched: false }), false);
+  },  // ASTF-143: the one reservation state (reconcileSlots), its grant rule and its launch rule
+  reservations(m) {
+    for (const f of ['reconcileSlots', 'grantable', 'mayLaunch', 'ownsOverlap']) assert.equal(typeof m[f], 'function', `wave.mjs exports ${f}`);
+    const op = (o) => ({ op_id: 'x', state: 'recorded', ...o });
+    const ran = [op({ pid: 7, result: { outcome: 'ran' } })], liveOp = [op({ state: 'acted', pid: 8, pgid: 8 })], intent = [op({ state: 'intent' })];
+    const R = (entries, nodes, ops = {}, { ready = nodes.map((n) => n.id), slots = 2, alive = () => true, taskOp } = {}) =>
+      m.reconcileSlots({ entries, nodes, opsOf: (id) => ops[id] ?? [], ready: new Set(ready), slots, groupAlive: alive, ...(taskOp ? { taskOp } : {}) });
+    const E = (id, running = false) => ({ id, running });
+    const N = (id, state = 'pending', evidence = 'idle') => ({ id, state, evidence });
+    assert.deepEqual(R([E('A')], [N('A')], { A: ran }), [E('A')], 'started, between ops: kept');
+    for (const s of ['ship_ready', 'merged', 'waiting_owner', 'failed', 'prepared']) assert.deepEqual(R([E('A')], [N('A', s)], { A: ran }), [], `${s} with positive idle evidence: released`);
+    assert.deepEqual(R([E('A', true)], [N('A', 'corrupt', 'unknown')], { A: ran }), [E('A', true)], 'an unreadable ticket keeps its entry AND its last running value');
+    assert.deepEqual(R([E('A', true)], [N('A', 'waiting_owner', 'unknown')], { A: ran }), [E('A', true)], 'an overlay (unbound, Blocked) never erases an unknown read');
+    assert.deepEqual(R([], [N('A', 'corrupt', 'unknown')], { A: ran }), [], 'unknown without an entry takes none');
+    assert.deepEqual(R([], [N('A', 'running', 'runs')]), [E('A', true)], 'running work without an entry is adopted');
+    assert.deepEqual(R([], [N('A', 'failed', 'idle')], { A: liveOp }), [E('A', true)], 'a launched task op still running is adopted whatever the state reads');
+    assert.deepEqual(R([], [N('A', 'failed', 'idle')], { A: liveOp }, { alive: () => false }), [], 'an op whose group is gone runs nothing');
+    assert.deepEqual(R([E('A')], [N('A')], { A: intent }), [E('A')], 'an admitted first intent keeps its entry across a restart');
+    assert.deepEqual(R([E('A')], [N('A')], { A: intent }, { ready: [] }), [], 'a gated, never-dispatched ticket gives its entry up');
+    assert.deepEqual(R([E('A')], [N('A')], { A: [op({ pid: 9, result: { outcome: 'held' } })] }), [], 'a first launch held by the claim store keeps no entry');
+    assert.deepEqual(R([E('A')], [N('A')], { A: ran }, { ready: [] }), [], 'started, then a dependency failed: released');
+    assert.deepEqual(R([E('A')], [N('A')], { A: [op({ state: 'intent', spec_kind: 'publish' })] }, { taskOp: (o) => o.spec_kind !== 'publish' }), [], 'an in-flight publication op is no task work');
+    // adoption above the agreed number: idle entries go, newest first; running entries drain by themselves
+    assert.deepEqual(R([E('A'), E('B')], [N('A'), N('B'), N('C', 'running', 'runs')], { A: ran, B: ran }), [E('A'), E('C', true)], 'the newest idle entry gives way');
+    assert.deepEqual(R([E('A', true), E('B', true)], [N('A', 'running', 'runs'), N('B', 'running', 'runs'), N('C', 'running', 'runs')], {}, { slots: 2 }).length, 3, 'running work is never undone');
+    // grant and launch
+    const owns = { A: ['src'], B: ['src/b'], C: ['c'] }, ownsOf = (k) => owns[k] ?? [];
+    assert.equal(m.grantable({ id: 'C', entries: [E('A')], slots: 1, ownsOf }), 'held_slot');
+    assert.equal(m.grantable({ id: 'B', entries: [E('A')], slots: 2, ownsOf }), 'held_reservation', 'an entry (idle too) holds its paths against a NEW grant');
+    assert.equal(m.grantable({ id: 'C', entries: [E('A')], slots: 2, ownsOf }), null);
+    assert.equal(m.grantable({ id: 'A', entries: [E('A')], slots: 1, ownsOf }), null, 'a holder needs no grant');
+    const run = (ids) => (k) => ids.includes(k);
+    assert.equal(m.mayLaunch({ id: 'C', entries: [E('A')], slots: 2, ownsOf, isRunning: run([]) }), 'held_slot', 'no entry, no launch');
+    assert.equal(m.mayLaunch({ id: 'A', entries: [E('A'), E('B')], slots: 1, ownsOf, isRunning: run([]) }), null, 'idle holders never block a launch (no circular wait)');
+    assert.equal(m.mayLaunch({ id: 'A', entries: [E('A'), E('C')], slots: 1, ownsOf, isRunning: run(['C']) }), 'held_slot', 'a running entry fills the agreed number');
+    assert.equal(m.mayLaunch({ id: 'A', entries: [E('A'), E('B')], slots: 2, ownsOf, isRunning: run(['B']) }), 'held_reservation', 'a running entry owns its paths');
+    assert.equal(m.mayLaunch({ id: 'A', entries: [E('A'), E('C')], slots: 2, ownsOf, isRunning: run(['C']) }), null);
+    // owns: equal or containing, by segment, case- and normalization-folded
+    assert.equal(m.ownsOverlap('src', 'src/a.txt'), true); assert.equal(m.ownsOverlap('src/a', 'src/a'), true);
+    assert.equal(m.ownsOverlap('src/a', 'src/ab'), false); assert.equal(m.ownsOverlap('src/a', 'lib/a'), false);
+    assert.equal(m.ownsOverlap('skills', 'SKILLS/ship-ticket'), true); assert.equal(m.ownsOverlap('src/Σ', 'src/ς/file'), true);
+    assert.equal(m.ownsOverlap('src/café', 'src/café/x'), true);
+    // planAdmissions: `occupied` holds slots and owns without changing what a dependency satisfies; `exclude` skips stepped ids
+    assert.deepEqual(m.planAdmissions([node('R', { state: 'running', owns: ['src'] }), node('B', { owns: ['src/file'] })], { capacity: { heavy: 2 } }).held, [{ id: 'B', reason: 'held_reservation' }]);
+    const occ = [node('A', { state: 'ship_ready', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
+    const r2 = m.planAdmissions(occ, { capacity: { heavy: 2 }, occupied: ['A'] });
+    assert.deepEqual([r2.admit, r2.held], [['B'], [{ id: 'C', reason: 'held_reservation' }]]);
+    assert.deepEqual(m.planAdmissions([node('A'), node('B')], { capacity: { heavy: 1 }, exclude: ['A'] }).admit, ['B']);
   },
+
   // WA-13: blocked parent -> independent ticket ready, dependant blocked
   work_conserving_three_ticket_dag(m) {
     const dag = (a) => [node('A', { state: a }), node('B'), node('C', { deps: ['A'] })];
@@ -349,7 +405,7 @@ const S = {
     assert.deepEqual(m.planAdmissions(nodes, { capacity: { heavy: 9 } }).admit, ['hi', 'mid', 'mid2', 'lo']);
     const one = m.planAdmissions(nodes, { capacity: { heavy: 1 } });
     assert.deepEqual(one.admit, ['hi']);
-    assert.deepEqual(one.held.map((h) => [h.id, h.reason]), [['mid', 'held_heavy'], ['mid2', 'held_heavy'], ['lo', 'held_heavy']]);
+    assert.deepEqual(one.held.map((h) => [h.id, h.reason]), [['mid', 'held_slot'], ['mid2', 'held_slot'], ['lo', 'held_slot']]);
   },
   // WA-15 bounded starvation (STARVATION_BOUND rounds, then the passed-over node goes first)
   starvation_is_bounded(m) {
@@ -374,7 +430,7 @@ const S = {
   },
   heavy_slots_and_reservations(m) {
     const running = node('R', { state: 'running', owns: ['src/a'] });
-    assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 1 } }).held, [{ id: 'A', reason: 'held_heavy' }]);
+    assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 1 } }).held, [{ id: 'A', reason: 'held_slot' }]);
     assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 2 } }).admit, ['A']);
     assert.deepEqual(m.planAdmissions([running, node('L', { class: 'light' })], { capacity: { heavy: 1 } }).admit, ['L'], 'a light node needs no heavy slot');
     const clash = m.planAdmissions([running, node('A', { owns: ['src/a'] })], { capacity: { heavy: 2 } });
@@ -624,6 +680,28 @@ const MUTANTS = [
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
   ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };", '', ['ticket_state_from_status']],
   ['failure-hidden', 'if (failed) return { state: \'failed\', reason: failed };', '', ['ticket_state_from_status']],
+  ['idle-entry-blocks-launch', "const others = entries.filter((e) => e.id !== id && isRunning(e.id));", "const others = entries.filter((e) => e.id !== id);", ['reservations']],
+  ['launch-ignores-capacity', "if (others.length + 1 > slots) return 'held_slot';", '', ['reservations']],
+  ['launch-ignores-owns', "return others.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;", 'return null;', ['reservations']],
+  ['launch-without-entry', "if (!entries.some((e) => e.id === id)) return 'held_slot';\n  const others", "  const others", ['reservations']],
+  ['grant-ignores-capacity', "if (entries.length >= slots) return 'held_slot';", '', ['reservations']],
+  ['grant-ignores-idle-owns', "return entries.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;\n}", "return null;\n}", ['reservations']],
+  ['unknown-drops-entry', "const needed = running || unknown || (", "const needed = running || (", ['reservations']],
+  ['unknown-forgets-running', ": unknown ? (prior.get(id)?.running === true) : false;", ": false;", ['reservations']],
+  ['no-adoption', "for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true });", '', ['reservations']],
+  ['no-overflow-trim', "for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running) out.splice(i, 1);", '', ['reservations']],
+  ['trim-running', "if (!out[i].running) out.splice(i, 1);", "out.splice(i, 1);", ['reservations']],
+  ['stranded-entry', "(n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops))))", "(n.state === 'pending' && (inFlight || dispatchedOps(ops)))", ['reservations']],
+  ['gated-intent-kept', "const inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));", "const inFlight = ops.some((o) => o.state !== 'recorded');", ['reservations']],
+  ['dead-group-runs', "o.pid && groupAlive(o));\n    const unknown", "o.pid);\n    const unknown", ['reservations']],
+  ['publication-is-task', "const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id).filter(taskOp);", "const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id);", ['reservations']],
+  ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['reservations']],
+  ['owns-case-sensitive', ".toUpperCase().toLowerCase().split('/')", ".split('/')", ['reservations']],
+  ['owns-unnormalized', "String(p).normalize('NFD').toUpperCase()", "String(p).toUpperCase()", ['reservations']],
+  ['occupied-ignored', "const busy = nodes.filter((n) => n.state === 'running' || occupied.includes(n.id));", "const busy = nodes.filter((n) => n.state === 'running');", ['reservations']],
+  ['stepped-ticket-readmitted', 'const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));', 'const ready = evaluateReadiness(rawNodes).ready;', ['reservations']],
+  ['stale-work-is-live', "const live = recorded && workAlive !== false;", 'const live = recorded;', ['ticket_state_from_status']],
+  ['live-sibling-hidden', "const withLive = (r) => (live ? { ...r, work_live: true } : r);", 'const withLive = (r) => r;', ['ticket_state_from_status']],
   ['heavy-slots-ignored', "if (n.class === 'heavy' && heavyBusy >= slots)", 'if (false)', ['heavy_slots_and_reservations', 'priority_orders_admission']],
   ['reservation-ignored', 'if (n.owns.some((o) => owned.has(o)))', 'if (false)', ['heavy_slots_and_reservations']],
 ];
