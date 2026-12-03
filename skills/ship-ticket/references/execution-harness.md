@@ -1174,7 +1174,8 @@ provider facts, not token budgets.
   verification failure of the current code is unresolved, `gate ship-ready` and `gate prove` refuse
   `proof_failure_unresolved` (a judgment point) without running the proof or the early checks. It resolves when the code
   changes (a fixed defect or flaky test: a new candidate, or a new merge base after a rebase) or with the input
-  `proof_diagnosis: { failure, classification, diagnosis, remediation }` naming that record (`PROOF_DIAGNOSED`). Only
+  `proof_diagnosis: { failure, classification, diagnosis, remediation }` naming that record (`PROOF_DIAGNOSED`; given to
+  `gate ship-ready` it runs the proof afresh even when the stored one is bound, as for a control-only failure). Only
   `classification: "transient_infrastructure"` re-runs the unchanged code, once, spent when that run completes (a failure
   of it is a new record needing a new diagnosis); `flaky_test` and `implementation_defect` are final for the record (no
   later diagnosis relabels it) and refused `proof_remediation_required`, since their remediation changes the code. A
@@ -1183,16 +1184,18 @@ provider facts, not token budgets.
   environment change or an executable change alone does not release the hold. A state written before B59 (no
   `S.proof_failures`) has its failing local proof, or its failed prove generation, of the current code taken in as a
   `legacy` record before anything can unbind it; an adopted archive brings its records (deduplicated) or that legacy record
-  along. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed and no prove
-  generation of it completed without passing after SHIP_READY. No count or duration limits any of this; the engine records
+  along. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed, no prove
+  generation of it completed without passing after the latest accepted ship-ready decision, and no failure of it on the
+  proof's merge base is unresolved (an interrupted later run). A command or early check killed by a signal ran: it is a
+  verification failure. No count or duration limits any of this; the engine records
   a diagnosis but cannot verify it (stated limit). A proof that moved any of
   these while it ran binds nothing (`proof_inputs_changed`; outside `config.earlyChecks` checked after the leaf-RED and S2 checks,
   so their more specific refusals come first); an executable that could not be fingerprinted (Windows,
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
   from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
   executable is found by walking PATH as the OS does (no PATH: unresolved) and fingerprinted by its path, physical
-  path and whole content, whatever its size, plus the interpreter a `#!` script names (one level; `#!/usr/bin/env node` is
-  resolved on PATH); the default path runs the declared command (argv[0] unchanged), which
+  path and whole content, whatever its size, plus the interpreter a `#!` script names (one level; `#!/usr/bin/env node` and `env -S node` are
+  resolved on PATH; an `env` line with an assignment or another option leaves the script unresolved); the default path runs the declared command (argv[0] unchanged), which
   that lookup resolves to the same file (a change between fingerprint and exec is the stated limit).
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
@@ -1202,8 +1205,9 @@ provider facts, not token budgets.
   `THREAD_ID` or `_PID`); every other variable, provider and tool configuration included, is passed and
   bound. An identifier the list misses costs a re-run (or, with `config.earlyChecks`, a `gate prove` from the
   same session as ship-ready); it never lets a stale proof through. With `config.earlyChecks`, early checks
-  that ran on another merge base or environment, or whose executable identity changed since, make ship-ready refuse
-  `prove_required` (a rebase can add a declared check; a tool can be replaced), so `gate prove` runs again. Git-ignored
+  that ran on another merge base or environment, or whose executable identity changed since, make REVIEW and ship-ready refuse
+  `prove_required` (a rebase can add a declared check; a tool can be replaced; a check that ran without a recorded
+  fingerprint, from before B59, counts as changed), so `gate prove` runs again. Git-ignored
   inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof
