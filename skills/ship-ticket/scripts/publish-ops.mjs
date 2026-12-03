@@ -66,6 +66,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { proofShipBlock } from './engine-dag.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -111,11 +112,10 @@ export function publishPreconditions(S, n) {
   if (last.candidate_id !== X) return no(`the latest review PASS is of ${last.candidate_id ?? 'no candidate'}, SHIP_READY of ${X}`);
   if (S.freeze?.candidate !== X) return no(`the freeze names ${S.freeze?.candidate ?? 'nothing'}, SHIP_READY ${X}`);
   if (S.local_proof?.candidate_id !== X) return no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`);
-  if (!(Array.isArray(S.local_proof.commands) && S.local_proof.commands.length && S.local_proof.commands.every((c) => c?.result === 'pass'))) return no(`the local proof of ${X} did not pass (B59: a later failed proof is not shipped)`);
-  const g = S.prove_generation;
-  if (g?.candidate_id === X && g.state === 'completed' && g.ok === false && (g.completed_seq ?? Infinity) >= (S.ship_ready.seq ?? 0)) return no(`prove generation ${g.id} of ${X} did not pass after SHIP_READY (B59)`);
   const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
+  const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
+  if (blocked) return no(`${blocked} (B59)`);
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 

@@ -833,4 +833,12 @@ test('B59 (ASTF-183) pure core: SHIP_READY is accepted only while the local proo
   assert.equal(ship(gen(5, false)).state, 'not_accepted', 'a later failed prove generation');
   assert.equal(ship(gen(5, true)).state, 'accepted', 'control: a later passing generation');
   assert.equal(ship(gen(1, false)).state, 'accepted', 'a failed generation BEFORE the SHIP_READY that a later ship-ready proof superseded');
+  // round 3: a same-candidate re-acceptance keeps S.ship_ready.seq; the LATEST accepted decision orders
+  const reaccepted = (i) => { gen(5, false)(i); i.S.events.push({ seq: 7, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }); };
+  assert.equal(ship(reaccepted).state, 'accepted', 'a diagnosed ship-ready re-run that passed after the failed generation ships');
+  // round 3: an unresolved failure of X on the proof's merge base (an interrupted later run left no verdict) blocks it
+  const open = (rerun) => (i) => { shipped([{ name: 'unit', result: 'pass' }])(i); i.S.local_proof.inputs = { merge_base: 'm1' };
+    i.S.proof_failures = [{ id: 'proof-failure-1-x', candidate_id: X, merge_base: 'm1', failed: [{ name: 'control b:VAPT-API-01', class: 'verification' }], ...(rerun ? { rerun: { seq: 9 } } : {}) }]; };
+  assert.equal(ship(open(false)).state, 'not_accepted', 'an unresolved failure of X');
+  assert.equal(ship(open(true)).state, 'accepted', 'control: a failure resolved by a diagnosed re-run');
 });

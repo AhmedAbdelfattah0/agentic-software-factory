@@ -33,6 +33,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
+import * as prove from './engine-prove.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 
@@ -287,4 +288,35 @@ test('F13 a B59 generation that failed without a failure row is never taken in a
   assert.equal(again.out?.code, 'proof_failed', 'it ran again: ' + JSON.stringify(again.out));
   assert.notEqual(fx.readState().prove_generation.id, g1, 'a new generation ran');
   assert.equal(fx.readState().proof_failures, undefined, 'no legacy record was invented');
+});
+
+test('F14 legacy records (pure): only an observed verification failure is taken in; early-check outcomes are used when on record', () => {
+  const lp = (commands, extra = {}) => ({ candidate_id: 'X', commands, inputs: { merge_base: 'm' }, ...extra });
+  const gen = (ok = false) => ({ id: 'g1', state: 'completed', candidate_id: 'X', ok });
+  const classes = (st) => prove.legacyFailures(st).flatMap(r => r.failed.map(f => `${f.name}:${f.class}`));
+  // lint (an early check) exited 1 while a command never started: the lint failure is kept (round 3: the infra row no longer hides it)
+  assert.deepEqual(classes({ local_proof: lp([{ name: 'unit', result: 'fail', exit_code: null, error: 'command failed to start (ENOENT)' }]), prove_generation: gen(),
+    early_checks: { generation: 'g1', checks: [{ name: 'lint', result: 'fail', exit_code: 1, attempt_id: 'a1' }] } }), ['unit:infrastructure', 'early-check lint:verification']);
+  // early checks could not prepare (no check ran) and every command passed: nothing observed failing, no record invented
+  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: gen(), early_checks: { generation: 'g1', checks: [] } }), []);
+  // a failed generation without an early-check record of it, commands passing: one generic row (fails closed)
+  assert.deepEqual(classes({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: gen() }), ['prove generation g1:verification']);
+  // a B59 generation or a B59 state is never legacy
+  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'pass' }]), prove_generation: { ...gen(), b59: true } }), []);
+  assert.deepEqual(prove.legacyFailures({ local_proof: lp([{ name: 'unit', result: 'fail', exit_code: 1 }]), proof_failures: [] }), []);
+  // an archived proof recorded without inputs (before B02) holds its candidate on any merge base
+  const old = prove.legacyFailures({ local_proof: { candidate_id: 'X', commands: [{ name: 'unit', result: 'fail', exit_code: 1 }] } });
+  assert.equal(old[0].merge_base, null);
+  assert.equal(prove.proofFailureHold({ proof_failures: old }, { candidate_id: 'X', merge_base: 'any' })?.id, old[0].id);
+  assert.equal(prove.proofFailureHold({ proof_failures: old }, { candidate_id: 'Y', merge_base: 'any' }), null);
+});
+
+test('F15 an env shebang whose lookup the resolver cannot model (an assignment, another option) leaves the script unresolved', { skip: WIN_SKIP }, (t) => {
+  const dir = scratch(t);
+  const script = (line) => { const f = join(dir, 's' + Math.random().toString(36).slice(2)); writeFileSync(f, `${line}\nexit 0\n`); chmodSync(f, 0o755); return f; };
+  const env = { PATH: process.env.PATH };
+  assert.ok(prove.resolveExecutable(script('#!/usr/bin/env sh'), env, dir, 'darwin')?.interpreter, 'control: env sh is resolved on PATH');
+  assert.ok(prove.resolveExecutable(script('#!/usr/bin/env -S sh -e'), env, dir, 'darwin')?.interpreter, 'env -S sh: the command after -S');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S PATH=/opt/tools sh'), env, dir, 'darwin'), null, 'an assignment changes the lookup');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -i sh'), env, dir, 'darwin'), null, 'another option');
 });

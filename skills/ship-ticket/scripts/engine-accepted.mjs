@@ -54,7 +54,7 @@ import { resolvePinned, isSelf } from './engine-runtime.mjs'; // ASTF-131
 import { gitPath, fingerprints } from './engine-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { securityOn, sha, planNarrativeDigest } from './engine-dag.mjs';
+import { securityOn, sha, planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
@@ -240,10 +240,8 @@ function shipReady({ S, X, at }, rev) {
   const [note, idx] = k;
   const ev = [at(['events', idx, 'ok'], note.ok, { seq: note.seq })];
   if (note.ok !== true) return P('SHIP_READY', 'not_accepted', `the latest ship-ready decision refused: ${note.code}`, ev, { code: note.code });
-  // B59 (ASTF-183): the local proof must still be a PASS of X: a later `gate prove` that failed on X rebinds a failing proof to it
-  // ...and no prove generation of X that completed without passing (an early check, an entry or a control) came after SHIP_READY
-  const lp = S.local_proof, g = S.prove_generation, proofPass = Array.isArray(lp?.commands) && lp.commands.length > 0 && lp.commands.every(c => c?.result === 'pass')
-    && !(g?.candidate_id === X && g.state === 'completed' && g.ok === false && (g.completed_seq ?? Infinity) >= (S.ship_ready?.seq ?? 0));
+  // B59 (ASTF-183): the proof of X must still hold at ship time (engine-dag.mjs proofShipBlock), ordered by this decision's seq
+  const lp = S.local_proof, proofPass = proofShipBlock(S, X, note.seq) === null;
   const ok = S.ship_ready?.candidate_id === X && lp?.candidate_id === X && proofPass && rev.state === 'accepted';
   if (!ok) return P('SHIP_READY', 'not_accepted', 'the latest ship-ready accepted another candidate, or the review or local proof no longer names the current one', ev, { code: 'ship_ready_stale' });
   return P('SHIP_READY', 'accepted', 'the latest ship-ready decision accepted the current candidate', [...ev,

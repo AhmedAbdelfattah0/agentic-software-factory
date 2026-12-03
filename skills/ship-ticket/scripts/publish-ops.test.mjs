@@ -250,6 +250,8 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
   const ok = { ship_ready: { candidate_id: X, seq: 8 }, freeze: { candidate: X }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
   const n = { action: 'stop', code: 'owner_publish' };
   assert.equal(publishPreconditions(ok, n).ok, true);
+  assert.equal(publishPreconditions({ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 12 }], prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n).ok, true,
+    'B59: a later accepted ship-ready decision (seq 12) supersedes a failed generation (9) though S.ship_ready.seq stays 8');
   const Y = 'd'.repeat(64);
   for (const [S, nn, why] of [[ok, { action: 'stop', code: 'ship_ready_stale' }, 'next is not owner_publish'],
     [{ ...ok, review_chain: [{ kind: 'original', outcome: 'FAIL', candidate_id: X }] }, n, 'latest review FAIL'],
@@ -258,7 +260,8 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, freeze: { candidate: Y } }, n, 'freeze of another candidate'], [{ ...ok, local_proof: { candidate_id: Y } }, n, 'local proof of another'],
     [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'fail' }] } }, n, 'B59: a later proof of X failed'],
     [{ ...ok, local_proof: { candidate_id: X, commands: [] } }, n, 'B59: a proof that ran nothing'],
-    [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
+    [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'],
+    [{ ...ok, proof_failures: [{ id: 'f', candidate_id: X, merge_base: null, failed: [{ name: 'unit', class: 'verification' }] }] }, n, 'B59: an unresolved failure of X'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
 });
 

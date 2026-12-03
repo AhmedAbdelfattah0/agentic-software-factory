@@ -562,6 +562,22 @@ const surfaceShape = (s) => isObj(s) && Object.keys(s).length === 4 && ['boundar
   && typeof s.boundary_id === 'string' && BOUNDARY_ID.test(s.boundary_id) && pairRoundTrips(s.boundary_id, 'VAPT-API-01')
   && nonEmptyString(s.kind) && nonEmptyString(s.path) && Array.isArray(s.principals) && s.principals.length > 0 && s.principals.every(nonEmptyString);
 
+/**
+ * B59 (ASTF-183), pure: why the accepted SHIP_READY of X must not ship on its proof, or null. `okSeq` is the seq of the latest
+ * accepted ship-ready decision (a same-candidate re-acceptance keeps S.ship_ready.seq, so the decision orders, not the record).
+ *   - the local proof of X did not run, or a command of it did not pass;
+ *   - a prove generation of X completed without passing after that decision (an early check, an entry or a control);
+ *   - a failure of X on the proof's merge base is recorded and unresolved (an interrupted later run left it without a verdict).
+ */
+export function proofShipBlock(S, X, okSeq) {
+  const lp = S?.local_proof, g = S?.prove_generation;
+  if (!(Array.isArray(lp?.commands) && lp.commands.length && lp.commands.every(c => c?.result === 'pass'))) return `the local proof of ${X} did not pass`;
+  if (g?.candidate_id === X && g.state === 'completed' && g.ok === false && (g.completed_seq ?? Infinity) >= (okSeq ?? 0)) return `prove generation ${g.id} of ${X} did not pass after SHIP_READY`;
+  const open = (S.proof_failures ?? []).find(r => r?.candidate_id === X && (r.merge_base == null || r.merge_base === lp.inputs?.merge_base)
+    && (r.failed ?? []).some(f => f?.class === 'verification') && !r.rerun);
+  return open ? `proof failure ${open.id} of ${X} is unresolved` : null;
+}
+
 /** B59 (ASTF-183): how a failed proof is diagnosed; only transient_infrastructure re-runs unchanged code (engine-prove.mjs proofHoldRefusal). */
 export const PROOF_CLASSIFICATIONS = ['transient_infrastructure', 'flaky_test', 'implementation_defect'];
 /** The accepted input fields of each gate (exported for the supervisor, which passes only these to gate review). */
