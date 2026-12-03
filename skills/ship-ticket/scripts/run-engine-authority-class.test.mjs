@@ -142,3 +142,13 @@ test('B-08: the factory-RETRY scope check matches a glob write one way (never it
   assert.equal(globMatch('src/*.ts', 'src/sub/file.ts'), false);
   assert.equal(globMatch('src/gen/**', 'src/gen/a/b.txt'), true);
 });
+
+test('B-08: an addendum with an invalid id never blocks a classed run, and its diagnostic never interpolates the raw value', () => {
+  const S = { run_id: 'run-1', authority_model: 2, config: { controlCoverage: [] }, nodes: {} };
+  const weird = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: { toString: 'x' }, authorized_by: 'factory', reason: 'r', pairs: [] });
+  const untrustedWeird = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: '../bad', authorized_by: 'owner', reason: 'r', pairs: [] });
+  const sec = securityEvents({ ...S, authority: { through: 0, trusted: [weird], untrusted: [{ line: untrustedWeird, seq: 1 }] } });
+  assert.equal(sec.unclassed[0].addendum_id, null);
+  assert.match(sec.unclassed[0].reason, /invalid addendum_id/);
+  assert.deepEqual(sec.forged.addenda, [], 'an untrusted line with an invalid id awaits nothing');
+});

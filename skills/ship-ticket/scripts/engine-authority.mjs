@@ -144,7 +144,8 @@ export function securityEvents(S) {
     // ASTF-133: in a classed run the actor class comes first: a non-owner line (well formed or not) adds nothing and is reported,
     // never a lasting conflict, so a later owner line with the same id applies
     if (classedAuthority(S) && !authorizes(S, e.authorized_by, { reserved: true })) {
-      unclassed.push({ addendum_id: typeof id === 'string' && SAFE_ADDENDUM.test(id) ? id : null, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
+      const safeId = typeof id === 'string' && SAFE_ADDENDUM.test(id) ? id : null; // the diagnostic never interpolates an unvalidated value
+      unclassed.push({ addendum_id: safeId, reason: `addendum ${safeId ?? '(invalid addendum_id)'} is not signed by the owner: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
       continue;
     }
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {
@@ -180,7 +181,8 @@ export function securityEvents(S) {
     addenda.push({ addendum_id: id, pairs: added });
   }
   return { pairs, addenda, waivers: trustedEvents(S, 'SECURITY_WAIVER').filter(mine),
-    forged: { addenda: untrustedEvents(S, 'SECURITY_ADDENDUM').filter(mine), waivers: untrustedEvents(S, 'SECURITY_WAIVER').filter(mine) },
+    // ASTF-133: in a classed run an untrusted addendum awaits the owner's re-append only with a valid id (no line can share an invalid one)
+    forged: { addenda: untrustedEvents(S, 'SECURITY_ADDENDUM').filter(e => mine(e) && (!classedAuthority(S) || (typeof e.addendum_id === 'string' && SAFE_ADDENDUM.test(e.addendum_id)))), waivers: untrustedEvents(S, 'SECURITY_WAIVER').filter(mine) },
     conflicts, outside, ...(classedAuthority(S) ? { unclassed } : {}) }; // an older state's shape is unchanged
 }
 
