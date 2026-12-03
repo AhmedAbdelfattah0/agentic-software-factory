@@ -51,7 +51,7 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
-import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, linkSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
@@ -230,7 +230,11 @@ export function planSection(planText, re) {
 const NR = '_not recorded_';
 /** ASTF-155: every rendered list is capped so the required sections always fit (BODY_MAX is a last-resort bound only). */
 const LIST_MAX = 100;
-const capList = (items) => (items.length > LIST_MAX ? [...items.slice(0, LIST_MAX), `… and ${items.length - LIST_MAX} more (the full list is in the run's records)`] : items);
+const OVERFLOW = Symbol('overflow'); // the cap marker is never a record value (a string record is rendered as a record)
+const capList = (items) => (items.length > LIST_MAX ? [...items.slice(0, LIST_MAX), { [OVERFLOW]: items.length - LIST_MAX }] : items);
+const overflowLine = (x) => `… and ${x[OVERFLOW]} more (the full list is in the run's records)`;
+const isOverflow = (x) => isObj(x) && OVERFLOW in x;
+const joinCapped = (items, sep) => items.map((x) => (isOverflow(x) ? overflowLine(x) : x)).join(sep);
 // the plan template's own headings (plan.md: "## 1. What & why", "## 3. Risks & unknowns") first, then common synonyms
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
@@ -248,23 +252,23 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('## Objective', '', objective || NR, '');
   const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string'))].sort();
   out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
-    writes.length ? `Approved write set: ${capList(writes.map((w) => `\`${w}\``)).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);
+    writes.length ? `Approved write set: ${joinCapped(capList(writes.map((w) => `\`${w}\``)), ', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);
   // ship.md "the PR body lists the supporting and flagged paths": the PROVE event's scope record (RUN-STATE of the approved plan)
   const events = planText ? (() => { try { return runStateEvents(String(planText).replace(/\r\n/g, '\n')); } catch { return []; } })() : [];
   const scope = events.filter((e) => e?.event === 'PROVE' && e.run_id === t.run_id && isObj(e.scope)).at(-1)?.scope;
   if (scope) {
     const mat = Array.isArray(scope.material) ? scope.material.map((m) => (typeof m === 'string' ? m : `${String(m?.path ?? '?')}${m?.flag ? ` (${String(m.flag)})` : ''}`)) : [];
-    out.push(`Scope check: ${String(scope.outcome ?? 'outcome not recorded')}${mat.length ? `; supporting and flagged paths: ${capList(mat.map((x) => `\`${x}\``)).join(', ')}` : ''}.`);
+    out.push(`Scope check: ${String(scope.outcome ?? 'outcome not recorded')}${mat.length ? `; supporting and flagged paths: ${joinCapped(capList(mat.map((x) => `\`${x}\``)), ', ')}` : ''}.`);
   } else out.push(`Scope check (supporting and flagged paths): ${NR}.`);
   out.push('');
   const lp = S.local_proof;
   const cmds = lp?.candidate_id === X && Array.isArray(lp.commands) ? lp.commands : [];
   out.push('## Verification', '');
   if (!cmds.length) out.push(`Local proof of this candidate: ${NR}.`);
-  else for (const c of capList(cmds)) if (typeof c === 'string') out.push(`- ${c}`); else out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
+  else for (const c of capList(cmds)) if (isOverflow(c)) out.push(`- ${overflowLine(c)}`); else out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
   // ASTF-183: a proof of this candidate that failed before SHIP_READY stays visible with its diagnosis (append-only record)
   for (const f of capList((Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((x) => x?.candidate_id === X))) {
-    if (typeof f === 'string') { out.push(`- ${f}`); continue; }
+    if (isOverflow(f)) { out.push(`- ${overflowLine(f)}`); continue; }
     const names = (Array.isArray(f.failed) ? f.failed : []).map((x) => `\`${String(x?.name ?? '?')}\` (${String(x?.class ?? 'unclassified')})`).join(', ') || 'unnamed';
     const dx = (Array.isArray(f.diagnoses) ? f.diagnoses : []).map((d) => String(d?.classification ?? 'undiagnosed')).join(', ');
     out.push(`- earlier failed proof ${String(f.id ?? '')} (${String(f.phase ?? 'unknown phase')}): ${names}; diagnosis: ${dx || 'none recorded'}${f.rerun ? '; re-run' : ''}`);
@@ -281,7 +285,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   if (findings.length) {
     const by = {};
     for (const f of findings) { const k = `${String(f?.severity ?? 'unknown')} ${String(f?.disposition ?? 'undisposed')}`; by[k] = (by[k] ?? 0) + 1; }
-    out.push(`Findings across the review rounds: ${capList(Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`)).join(', ')}.`);
+    out.push(`Findings across the review rounds: ${joinCapped(capList(Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`)), ', ')}.`);
   }
   out.push('');
   const re = S.security?.reassessed;
@@ -291,10 +295,10 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate
   let waivers = [];
   try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === t.run_id); } catch { waivers = []; } // the PUBLISHED run's
-  out.push(waivers.length ? `Security rows not verified (waived): ${capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)).join('; ')}.`
+  out.push(waivers.length ? `Security rows not verified (waived): ${joinCapped(capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)), '; ')}.`
     : 'Security rows not verified (waived): none recorded.');
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
-  out.push(open.length ? `Open obligations deferred to a later stage: ${capList(open.map((o) => `${String(o.row ?? '?')} -> ${String(o.deferred_stage ?? '?')}`)).join(', ')}.` : 'Open obligations deferred to a later stage: none recorded.', '');
+  out.push(open.length ? `Open obligations deferred to a later stage: ${joinCapped(capList(open.map((o) => `${String(o.row ?? '?')} -> ${String(o.deferred_stage ?? '?')}`)), ', ')}.` : 'Open obligations deferred to a later stage: none recorded.', '');
   const limits = firstSection(planText, LIMITS);
   out.push('## Limitations', '', limits || `None stated in the plan (${NR}).`, '');
   out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
@@ -449,7 +453,14 @@ export function claimPublication(ctx, t) {
   const o = ctx?.publicationOwner;
   if (!o || typeof o.file !== 'function') return null;
   const file = o.file(t);
-  try { mkdirSync(dirname(file), { recursive: true }); writeDurable(file, { owner: o.id, ticket: t.key, run_id: t.run_id ?? null }); return null; }
+  // published ATOMICALLY (a complete temp file hard-linked to the claim name: never visible empty, as merge-ops' claims)
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeDurable(tmp, { owner: o.id, ticket: t.key, run_id: t.run_id ?? null });
+    try { linkSync(tmp, file); } finally { try { unlinkSync(tmp); } catch { /* gone */ } }
+    return null;
+  }
   catch (e) {
     if (e.code !== 'EEXIST') return { parked: 'publication_claim_unwritable', reason: e.message };
     const cur = readJson(file);

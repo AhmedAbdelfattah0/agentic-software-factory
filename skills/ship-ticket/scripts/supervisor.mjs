@@ -1184,7 +1184,7 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
     if (B.candidate !== pre.candidate && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) {
       // a Block raised by the PREDECESSOR's commit check (its candidate's generation) is that candidate's, not the successor's
       const bl = J.doc.blocked[ticket], bop = bl?.op_id ? J.doc.ops[bl.op_id] : null;
-      if (!bl || (bop?.op === 'commit' && !String(bop.gen).startsWith(`c${pre.candidate}`))) {
+      if (!bl || (bop?.op === 'commit' && !(bop.gen === `c${pre.candidate}` || String(bop.gen).startsWith(`c${pre.candidate}.`)))) {
         if (bl) delete J.doc.blocked[ticket];
         B.candidate = pre.candidate; await J.commit('after-publish-rebind');
       }
@@ -1201,10 +1201,10 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
       // a Block the PREDECESSOR's commit check raised (another candidate generation; settled only now, e.g. after a crash) is
       // that candidate's: with nothing pushed it is cleared for the successor the journal follows
       const bl = J.doc.blocked[ticket], bop = bl?.op_id ? J.doc.ops[bl.op_id] : null;
-      if (bl && bop?.op === 'commit' && !String(bop.gen).startsWith(`c${B.candidate}`) && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) {
+      if (bl && bop?.op === 'commit' && !(bop.gen === `c${B.candidate}` || String(bop.gen).startsWith(`c${B.candidate}.`)) && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) {
         delete J.doc.blocked[ticket]; await J.commit('after-predecessor-block-cleared');
       }
-      if (J.doc.blocked[ticket]) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket], journal: paths.file });
+      if (J.doc.blocked[ticket]) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket], journal: paths.file, op_dir: ownDeps.runDir(t) });
       // a released child not yet proven gone (settle's own identity check, not a raw group id): wait a bounded time, then
       // return `publishing` and release the lock; settlePublish classifies it on the next call (no kill, owner D10)
       // only RELEASED ops (state acted), never an ambiguous one with an old pgid; a group not yet proven gone is waited for
@@ -1233,7 +1233,7 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
         await J.commit('after-publish-record');
         return result(0, { outcome: 'published', publication: p.published, journal: paths.file });
       }
-      if (p.blocked) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket] ?? p.blocked, journal: paths.file });
+      if (p.blocked) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket] ?? p.blocked, journal: paths.file, op_dir: ownDeps.runDir(t) });
       if (p.parked) return result(2, { outcome: 'parked', ...p, journal: paths.file });
     }
     return result(2, { outcome: 'publishing', reason: `stopped after ${PUBLISH_STEPS_MAX} steps: run publish again to continue`, journal: paths.file });

@@ -214,9 +214,9 @@ Outcomes: exit 0 `published` returns the PR. `publishing` means a child is still
 running or the call took its step limit: run the same command again. `parked` waits
 for its cause (fix the work tree or the commit message, then run again). `refused`
 or `blocked` names a code for the owner: a Block stays in the journal until the owner
-resolves it. To continue after fixing its cause, the owner moves that journal
-directory (`<state-dir>/publish.<KEY>.<run id>.<repo>`) aside and runs the command
-again: every step adopts what already exists (the pushed ref, a PR on that head with
+resolves it. To continue after fixing its cause, the owner moves aside BOTH paths the
+`blocked` result prints, the journal (`journal`) directory and the operation directory
+(`op_dir`), and runs the command again: every step adopts what already exists (the pushed ref, a PR on that head with
 that body) by a direct read before acting, so nothing is duplicated; an earlier act whose
 effect could not be observed may be repeated once, and GitHub allows one open PR per
 head and base. Otherwise publish by hand. `publish_candidate_changed` means SHIP_READY
