@@ -422,9 +422,10 @@ export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [], o
   for (const h of held) next[h.id] = (skips[h.id] > 0 ? skips[h.id] : 0) + (admit.length ? 1 : 0);
   return { admit, held, skips: next };
 }
-/** Two owned paths conflict when equal or when one contains the other (`src` and `src/a.txt`); compared by path segment. */
+/** Two owned paths conflict when equal or when one contains the other (`src` and `src/a.txt`); compared by path segment, case
+ * folded (a case-insensitive filesystem makes `SRC` and `src` one path; folding errs toward holding). */
 export function ownsOverlap(a, b) {
-  const seg = (p) => String(p).split('/').filter((s) => s !== '' && s !== '.');
+  const seg = (p) => String(p).toLowerCase().split('/').filter((s) => s !== '' && s !== '.');
   const x = seg(a), y = seg(b), n = Math.min(x.length, y.length);
   return x.slice(0, n).every((s, i) => s === y[i]);
 }
@@ -439,7 +440,7 @@ export function waveVerdict(decisions) {
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
 // ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
 const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
   maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
@@ -544,7 +545,7 @@ function pinnedWave(cmd, manifestPath) {
   try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
 }
 
-export function verifyWave(manifestPath, { approved = {} } = {}) {
+export function verifyWave(manifestPath) {
   const handed = pinnedWave('verify', manifestPath);
   if (handed) return handed;
   const text = readText(manifestPath);
@@ -555,16 +556,9 @@ export function verifyWave(manifestPath, { approved = {} } = {}) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
-  // a copy of listed ticket `o`'s plan: it binds to THIS wave digest for o's own run AND carries o's approved narrative: the plan
-  // digest of o's listed plan, or (its worktree removed) the one the supervisor recorded when the wave was bound (`approved`). With
-  // neither, no copy is accepted: another plan with o's run id is always a claim
-  const narrative = (text) => { try { return planDigest(text); } catch { return null; } };
-  const narratives = Object.fromEntries(manifest.tickets.map((t) => [t.key, plans[t.key] === null ? null : narrative(plans[t.key])]));
-  const sameTicketPlan = (text, o) => {
-    // the narrative recorded at binding wins over the listed file: an edit of the listed plan never re-identifies its copies
-    const want = (typeof approved[o.key] === 'string' ? approved[o.key] : null) ?? narratives[o.key];
-    return text !== null && want !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok && narrative(text) === want;
-  };
+  // a copy of listed ticket `o`'s plan binds to THIS wave digest for o's own run (its one wave line and a START for that run that
+  // its own narrative verifies). A different plan meeting that needs a hand-written approval record: the documented same-user residual
+  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok;
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
   // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
   // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
@@ -585,14 +579,20 @@ export function verifyWave(manifestPath, { approved = {} } = {}) {
     if (sameTicketPlan(text, o)) listed.add(copy);
   }
 
-  const unlisted = {};
+  const unlisted = {}, unreadable = [];
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
-    for (const n of names) if (n.endsWith('.md') && !listed.has(join(dir, n))) unlisted[join(dir, n)] = readText(join(dir, n));
+    for (const n of names) {
+      if (!n.endsWith('.md') || listed.has(join(dir, n))) continue;
+      const text = readText(join(dir, n));
+      // ASTF-189: a plan file that cannot be read cannot be shown NOT to claim the wave: refused (fail closed), never skipped
+      if (text === null) unreadable.push(join(dir, n)); else unlisted[join(dir, n)] = text;
+    }
   }
   const b = checkBinding(manifest, digest, plans, { unlisted });
-  return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [],
-    narratives };
+  if (unreadable.length) return { ok: false, code: 'wave_unapproved', digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets,
+    unlisted: [...b.unlisted, ...unreadable], problems: unreadable.map((p) => ({ code: 'plan_unreadable', detail: p })) };
+  return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [] };
 }
 
 /**
@@ -600,7 +600,7 @@ export function verifyWave(manifestPath, { approved = {} } = {}) {
  * every ticket, which charged a heavy slot for a ticket's whole life, LLM think time included); heavy is a per-OPERATION class,
  * admitted when the operation starts through the host claim store (`host-admit.mjs run`), so a ticket node is `light` here.
  * The batch's agreed TICKET slots (`heavy_slots`, ASTF-143) are the supervisor's: it alone knows, from its journal, which ticket
- * holds one (holdsSlot); this read-only status reports readiness, not slot use.
+ * holds one (slotAccounting); this read-only status reports readiness, not slot use.
  */
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
@@ -632,30 +632,14 @@ export function dispatchedOps(ops) {
 const NOT_RUN = new Set(['nothing_ran', 'held']);
 
 /**
- * ASTF-143: whether a ticket would hold one of the batch's agreed task slots (`heavy_slots`) by its journal alone: the seed of the
- * supervisor's reservations for a journal written before they existed (slotAccounting decides every later tick). It holds one: running work (the engine reports a live node or repair), or a pending ticket the
- * supervisor dispatched or holds an unsettled op of (an intent not yet released included while the ticket is ready, so a restart
- * never reserves twice).
- * ship_ready, merged, waiting_owner, failed, corrupt and blocked tickets hold none: a ticket waiting for the owner, or stuck,
- * never stalls the rest of the batch.
- */
-export function holdsSlot(state, ops, { ready = true } = {}) {
-  if (state === 'running') return true;
-  if (state !== 'pending') return false;
-  if (dispatchedOps(ops)) return true;
-  const unsettled = ops.filter((o) => o.state !== 'recorded');
-  // a first intent never released (no pid) reserves only while its ticket is still admissible: one the stacked-base gate now
-  // holds (ASTF-142) waits without a slot, so an owner's rebase never stalls the rest of the batch
-  return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);
-}
-
-/**
  * ASTF-143: one tick's slot accounting over the supervisor's persisted reservations (`reserved`: ticket ids). A reservation is
  * taken when the supervisor admits a ticket into a free slot and ends when the ticket no longer needs one: its state is no longer
- * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked) and the engine reports no live work
+ * pending, running or unknown (ship_ready, merged, waiting_owner, failed, prepared, Blocked) and the engine reports no live work
  * of it, or it is pending with nothing in flight and is either not ready (a dependency failed after it started: it cannot reach
  * a park that would release it) or never dispatched (a first launch that was held or ran nothing; an unreleased first intent the
- * stacked-base gate now holds). A ticket that paused this way and comes back is
+ * stacked-base gate now holds). An unreadable ticket (corrupt) keeps its reservation: a slot is freed only on positive evidence
+ * that nothing of the ticket runs, so a ticket that stays unreadable holds its slot until the owner acts (visible in the
+ * supervisor's `out.slots`). A ticket that paused this way and comes back is
  * admitted again like any other, so the agreed number is never exceeded by a returning ticket. `occupying` also counts work
  * the reservations do not cover (the engine reports live work, or a launched op of an unfinished ticket may still run), so a
  * slot is never handed out beside it. `nodes`: [{ id, state }] (this tick's states); `opsOf(id)`: that ticket's journal ops; `groupAlive(op)`: whether
@@ -666,7 +650,9 @@ export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () 
   for (const { id, state, live = false } of nodes) {
     // in flight: an unsettled op that was launched, or that is still admissible (an unreleased intent of a ready ticket)
     const ops = opsOf(id), inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));
-    if (reserved.has(id) && (state === 'running' || live || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))))
+    // freed only on positive evidence that nothing of it runs: an unreadable ticket (corrupt) keeps the reservation it holds, and
+    // work the engine reports running is reserved even when the supervisor did not launch it (an adopted run)
+    if (state === 'running' || live || (reserved.has(id) && (state === 'corrupt' || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops)))))))
       keep.add(id);
     // launched task work still running holds its place whatever the ticket's state now reads (a status read that failed once, a
     // Block, ship_ready): only publication and merge ops (`taskOp` false) are not task work; `live`: the engine reports a running

@@ -85,7 +85,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, holdsSlot, slotAccounting, ownsOverlap, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, slotAccounting, ownsOverlap, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -249,16 +249,8 @@ function runEngine(argv, timeout) {
  * e.g. a finished ticket's worktree removed) is `partial`: those tickets are listed in `unbound` and parked, the others
  * continue. The caller accepts a partial wave only after a fully verified first tick bound the same digest.
  */
-/** ASTF-189: the approved plan narratives this wave's journal recorded at binding ({} without one); a lock-free read. */
-function approvedNarratives(manifestPath, stateDir, deps) {
-  try {
-    const m = deps.readManifest(manifestPath);
-    return m.ok ? readJournal(journalPaths(stateDir, m.manifest.wave_id), m.manifest.wave_id).binding?.narratives ?? {} : {};
-  } catch { return {}; }
-}
-
-function loadWave(manifestPath, deps, { routes: checkRoutes = true, approved = {} } = {}) {
-  const v = deps.verifyWave(manifestPath, { approved });
+function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
+  const v = deps.verifyWave(manifestPath);
   const partial = !v.ok && v.code === 'wave_unapproved' && typeof v.digest === 'string' && !(v.unlisted ?? []).length && isObj(v.tickets);
   if (!v.ok && !partial) return { ok: false, code: v.code ?? 'wave_unverified', problems: v.problems ?? [] };
   const p = deps.readManifest(manifestPath);
@@ -273,7 +265,7 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true, approved = {
   if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
     return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
   return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
-    publication: publicationOf(p.manifest), narratives: isObj(v.narratives) ? v.narratives : {} };
+    publication: publicationOf(p.manifest) };
 }
 
 /**
@@ -472,11 +464,16 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   }
   if (o.state === 'intent' && !o.pid) {
     const t = ctx.ticket(o.ticket);
-    // never released: re-act under the same id, unless the engine state moved past the generation it was decided at
-    if (t && !o.collect && (o.op === 'drive' || o.op.startsWith('gate.')) && genSeq(o.gen) !== seqOf(deps.readState(t)))
-      return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the engine state moved since' } });
-    // ASTF-142: a never-released FIRST dispatch is re-acted only after this tick's readiness (the stacked-base gate) admits it
-    if (t && !gateChecked && (o.op === 'drive' || o.op.startsWith('gate.')) && !dispatchedOf(J, o.ticket)) return o;
+    // never released: re-act under the same id, unless the engine state moved past the generation it was decided at. An
+    // unreadable state (null) is no evidence that it moved (ASTF-143: a transient read never cancels a reserved successor)
+    if (t && !o.collect && (o.op === 'drive' || o.op.startsWith('gate.'))) {
+      const S = deps.readState(t);
+      if (S === null || S === undefined) return o;
+      if (genSeq(o.gen) !== seqOf(S)) return J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'never released; the engine state moved since' } });
+    }
+    // ASTF-142/143: any never-released task intent is released only by its ticket's step, after this tick's readiness (the
+    // stacked-base gate) and slot admission (heavy_slots, owns) admitted it; never from the settle pass that precedes them
+    if (t && !gateChecked) return o;
     return t ? act(J, ctx, o) : o;
   }
   if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'crashed between the pid record and the release record' });
@@ -824,9 +821,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const pinnedRun = waveRuntime('tick', manifestPath, stateDir, depsIn); // ASTF-131: before the wave is read or the journal touched
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
-  // ASTF-189: the approved plan narratives recorded when this wave was bound (a lock-free read: a busy journal ends this tick
-  // anyway), so a plan copy is recognised by its approved narrative even after its own ticket's worktree was removed
-  const w = loadWave(manifestPath, deps, { approved: approvedNarratives(manifestPath, stateDir, deps) });
+  const w = loadWave(manifestPath, deps);
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code, problems: w.problems } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   mkdirSync(paths.dir, { recursive: true });
@@ -850,10 +845,6 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
-      // ASTF-189: each ticket's approved narrative, recorded once from its readable listed plan (never replaced afterwards)
-      const known = J.doc.binding.narratives ?? {};
-      for (const [k, d] of Object.entries(w.narratives)) if (typeof d === 'string' && !(k in known)) known[k] = d;
-      if (Object.keys(known).length) J.doc.binding.narratives = known;
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live)) {
@@ -903,8 +894,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const readySet = new Set(ready);
       const stepped = new Set();
       const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
-      // a journal from before reservations existed: its started tickets keep the slots they hold (holdsSlot)
-      if (!J.doc.slots) J.doc.slots = Object.fromEntries(nodes.filter((x) => holdsSlot(stateNow(x), opsOf(J, x.id), { ready: readySet.has(x.id) })).map((x) => [x.id, true]));
+      J.doc.slots ??= {}; // the supervisor was never activated before ASTF-143 (execution-harness.md): no older journal to migrate
       const account = () => {
         const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x), live: nodeStates[x.id].live === true })), reserved: new Set(Object.keys(J.doc.slots)),
           opsOf: (k) => opsOf(J, k), ready: readySet, groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,
@@ -915,13 +905,17 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const step = async (key, { reserve = true } = {}) => {
         stepped.add(key);
         if (reserve) J.doc.slots[key] = true; // reserved before any effect: the op's intent commit persists it with the journal
-        // ASTF-142: a first dispatch left at intent by an interrupted tick is released now, after the gate admitted the ticket
-        const deferred = opsOf(J, key).find((o) => o.state === 'intent' && !o.pid && (o.op === 'drive' || o.op.startsWith('gate.')));
-        const gated = deferred ? ctx.taskGate?.(key) : null; // ASTF-143: a deferred task launch of the publication pass is admitted too
+        // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
+        const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && o.spec_kind !== 'publish' && !isMergeOp(o));
+        const gated = deferred.length ? ctx.taskGate?.(key) : null; // the publication pass admits a deferred task launch too
         if (gated) { out.tickets[key] = gated; return; }
-        if (deferred && !dispatchedOf(J, key)) {
-          try { out.tickets[key] = { released: (await settle(J, ctx, deferred, { gateChecked: true }))?.state ?? null }; }
-          catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: deferred.op_id }) }; }
+        if (deferred.length) {
+          const released = [];
+          for (const o of deferred) {
+            try { released.push((await settle(J, ctx, o, { gateChecked: true }))?.state ?? null); }
+            catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }) }; return; }
+          }
+          out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
@@ -978,7 +972,7 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   const pinnedRun = waveRuntime('sweep', manifestPath, stateDir, depsIn); // ASTF-131: as tick
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
-  const w = loadWave(manifestPath, deps, { routes: false, approved: approvedNarratives(manifestPath, stateDir, deps) });
+  const w = loadWave(manifestPath, deps, { routes: false });
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   const doc = readJournal(paths, w.manifest.wave_id);
@@ -1053,8 +1047,7 @@ export function plistXml({ waveId, job, manifestPath, stateDir, home, workdir })
 
 /** install/uninstall: print by default; `write` writes or removes ONLY the two label files under <home>/Library/LaunchAgents. Never runs launchctl. */
 export function installPlan({ manifestPath, stateDir, home = homedir(), remove = false, write = false }, deps = {}) {
-  const D = withDefaults(deps);
-  const w = loadWave(manifestPath, D, { routes: !remove, approved: stateDir ? approvedNarratives(manifestPath, stateDir, D) : {} }); // uninstall never needs valid routes
+  const w = loadWave(manifestPath, withDefaults(deps), { routes: !remove }); // uninstall never needs valid routes
   if (!w.ok) return { code: 2, out: { outcome: 'refused', code: w.code } };
   const dir = join(home, 'Library', 'LaunchAgents');
   const jobs = ['tick', 'sweep'].map((job) => ({ job, label: label(w.manifest.wave_id, job), path: join(dir, `${label(w.manifest.wave_id, job)}.plist`),

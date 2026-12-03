@@ -682,14 +682,29 @@ test('ASTF-143: a ticket parked by a failing plan binding keeps its slot and own
   assert.equal(Object.values(journal(dir).ops).filter((o) => o.ticket === 'B').length, 0);
 });
 
-test('ASTF-189: recording the approved narratives never disables the plan-change check', { skip: SKIP }, async (t) => {
+test('ASTF-143: a changed slot count after binding is a plan change (wave_plan_changed)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A' }]);
   await tick(opts(dir), worldDeps(dir));
-  assert.ok(journal(dir).binding.narratives?.A, 'narratives recorded at binding');
   const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, heavy_slots: 7 })); // a different approved plan, same wave id
   const r = await tick(opts(dir), worldDeps(dir));
   assert.deepEqual([r.code, r.out.code], [2, 'wave_plan_changed']);
+});
+
+test('ASTF-143: any task intent an interrupted tick left unreleased (a review leg) is released only by its ticket\'s admitted step, never by the settle pass', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', phase: 'review_owed' }], { slots: 1 });
+  let killed = false;
+  for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-intent:1 kill').signal === 'SIGKILL';
+  assert.ok(killed, 'the tick died right after recording A\'s first review-leg intent');
+  const leg = Object.values(journal(dir).ops).find((o) => o.ticket === 'A');
+  assert.match(leg?.op ?? '', /^review\./); assert.equal(leg.pid ?? null, null);
+  setTicketState(dir, 'A', { state: 'waiting_owner', reason: 'owner_stop' }); // meanwhile A stopped being admissible
+  await tick(opts(dir), worldDeps(dir));
+  assert.equal(journal(dir).ops[leg.op_id].pid ?? null, null, 'the settle pass never releases it before readiness and admission');
+  rmSync(join(dir, 'ticket-state-A.json'));
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.ok(r.out.tickets.A?.released, JSON.stringify(r.out.tickets));
+  assert.ok(journal(dir).ops[leg.op_id].pid, 'released by A\'s admitted step');
 });
 
 // Source mutants of the supervisor's slot loop: each must die on an assertion of the scenarios above.
@@ -699,7 +714,7 @@ const SUP_MUTANTS = [
   ['park-keeps-slot', "if (reserve && out.tickets[key]?.parked && !opsOf(J, key).some(live)) delete J.doc.slots[key];", '', 'pause'],
   ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) await step(key);\n", "        for (const key of plan.admit) await step(key);\n        break;\n", 'owns'],
   ['publication-pass-ungated', "    const gated = ctx.taskGate?.(t.key); // ASTF-143", "    const gated = null; // ASTF-143", 'publish'],
-  ['live-groups-ignored', "groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,", "groupAlive: () => false,", 'pause'],
+  ['live-groups-ignored', "groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,", "groupAlive: () => false,", 'owns'],
 ];
 for (const [name, from, to, scenario] of SUP_MUTANTS) {
   test(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {

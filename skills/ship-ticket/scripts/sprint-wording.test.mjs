@@ -50,7 +50,7 @@ test('wave split rules', () => {
   has(sprint, '3-4 tickets per wave is a target; 2 for a large ticket. A single-ticket wave is allowed when a dependency forces it.');
   // ASTF-142: waves are presentation labels over one approved batch graph; the per-wave ELEVATED count is gone
   has(sprint, 'Waves are presentation labels over ONE approved batch graph, never execution barriers.');
-  has(sprint, 'a ticket\'s wave label never delays it, only its declared dependencies do.');
+  has(sprint, 'a ticket\'s wave label never delays it; only its declared dependencies decide readiness, and the agreed ticket slots and `owns` conflicts decide when a ready ticket starts (below).'); // ASTF-143
   has(sprint, 'There is no per-wave count of ELEVATED tickets.');
   assert.ok(!sprint.includes('At most 2 ELEVATED tickets per wave'), 'the per-wave ELEVATED rule is removed');
   assert.ok(!sprint.includes('go in different waves'), 'sharing is a dependency, not a wave placement');
@@ -172,7 +172,7 @@ test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, M
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
-  has(sprint, 'A ticket starts as soon as its dependencies hold (`dep_mode`), whatever its wave label. Under `dep_mode: merged` a dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
+  has(sprint, 'A ticket is ready as soon as its dependencies hold (`dep_mode`), whatever its wave label, and starts when a slot is free and its `owns` overlaps no running ticket\'s. Under `dep_mode: merged` a dependent ticket waits for its dependency to have MERGED, and its `init` (base pinning) is deferred until then, with its branch synchronized to the new base first.');
   has(sprint, 'until then readiness reports `dep_not_stacked` and its `init` is deferred.');
   has(sprint, 'first rebases its branch onto that committed head: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
   // the entry and the PLAN reference give the same dep_mode rule (no merged-only instruction left)

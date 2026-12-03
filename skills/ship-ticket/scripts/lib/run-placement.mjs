@@ -26,7 +26,7 @@ export const RUNS_SUBDIR = 'runs';
 
 // ASTF-189: an ambient GIT_* variable (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR ...) would point placement at another repository than
 // the one `repoRoot` names, so every engine file would be read or written there; the resolver is defined by the directory alone
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
 
 function rev(repoRoot, args) {
   const r = spawnSync('git', ['rev-parse', ...args], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: gitEnv() });
