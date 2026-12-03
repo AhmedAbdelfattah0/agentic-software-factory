@@ -592,7 +592,9 @@ started on.
 - **Boundary.** The guarantee covers the documented invocations (SKILL.md and these references),
   the launchd jobs and what they spawn. A program that imports this skill's modules in-process (an
   in-process library `init` is unpinned), or hand-writes their inputs, is outside it, as is a
-  same-user edit of `state.json` (above).
+  same-user edit of `state.json` (above) or of the permissions of the run's files and directories.
+  A state that may exist but cannot be examined is refused (`state_unreadable`), never taken for
+  "no run".
 - **Trust.** The bytes are verified when a command starts. Later loads (lazy imports, spawned
   scripts) re-read the files and are not re-verified. The store sits in the same user-writable git
   dir as `state.json` and has the same trust level: a same-user process can rewrite either.
