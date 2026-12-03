@@ -636,7 +636,7 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
     // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
     const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
     // a repository-identity-bound run (PR-6a publishTarget): the pinned base names the remote, the github.com identity, the ref
-    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState({ base: { remote: 'origin', identity: `github.com/${REPO}`, ref: 'main', merge_base: MB }, ...x.state })).replaceAll(`"${X}"`, JSON.stringify(cand))));
+    writeState(dir, x.key, JSON.parse(JSON.stringify(greenState({ base: { remote: 'origin', identity: `github.com/${REPO}`, ref: 'main', merge_base: MB }, run_id: `run-${x.key}`, ...x.state })).replaceAll(`"${X}"`, JSON.stringify(cand))));
     cands[x.key] = cand;
     const w = greenWorld({ ...world, ...x.world });
     const set = (o) => JSON.parse(JSON.stringify(o).replaceAll(HEAD, heads[x.key]));

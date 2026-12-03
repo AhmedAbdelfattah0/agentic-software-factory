@@ -158,8 +158,8 @@ The commit contains:
 - documentation changes;
 - the ticket-keyed session-log entry.
 
-Create one commit and push once. Do not create a WIP commit or amend later merely
-to record external results.
+Create one commit, then publish it once ("Open and link the PR"). Do not create a
+WIP commit or amend later merely to record external results.
 
 Commit, push, PR, CI and tracker results do not exist before the commit. Report
 them to the user and tracker as an external completion projection keyed by run ID
@@ -184,8 +184,62 @@ It keeps one branch, one final commit and one PR, with these additions:
 
 ## Open and link the PR
 
-Use the repository's actual host. For Azure Repos use its repository tools; for
-GitHub use gh. Commit, push and PR creation remain serial dependencies. After the
+On GitHub, a single-ticket engine run publishes through the Factory's one
+publication path, never a hand-written `git push` and `gh pr create`. After the one
+commit, run a fresh `run-engine.mjs drive` and save its JSON (the accepted view needs
+it after the commit, as for `engine-accepted.mjs next --last`), then:
+
+```
+node <skill-dir>/scripts/supervisor.mjs publish --repo <work tree> --ticket <KEY> \
+  --run-id <run id> --last <drive output JSON> [--remote <name>]
+```
+
+It acts only when the engine accepts SHIP_READY for the current candidate (a premature
+call writes nothing). Authority comes from the run, never the caller: the plan is
+`.specs/plans/<KEY>.md` and is rendered only when its digest is the approved one; the
+pushed branch is the checked-out ticket branch, whose name must carry the ticket key;
+the base is the pinned base or `config.base` (a run measured against `HEAD` cannot be
+published after its commit and is refused `publish_base_unnamed`; publish it by hand).
+On a run without a pinned repository identity, the remote's github.com repository and
+`config.base` are bound in the journal at the first call, the recorded merge base must
+be in that remote branch (`publish_base_unverified` otherwise: fetch the base, or fix
+the branch), and a re-pointed remote is refused. It adopts the one SHIP commit (never
+creates or amends one; a dirty work tree, or a commit message carrying a closing
+reference or a Smart Commit command, parks it and nothing is touched), pushes that
+exact commit without force and opens one PR. The PR body is built from the approved plan and the engine's records:
+objective, changes, verification, review, security and limitations; a missing record
+is printed as not recorded, and closing keywords are defused, so the PR never closes a
+ticket. The title is defused too. Every step is journaled under the state directory,
+one journal per repository, ticket, run and candidate, and a PR is recorded only when
+it is on the pushed head with exactly that body (`pr_body_mismatch` otherwise).
+Outcomes: exit 0 `published` returns the PR. `publishing` means a child is still
+running or the call took its step limit: run the same command again. `parked` waits
+for its cause (fix the work tree or the commit message, then run again). `refused`
+or `blocked` names a code for the owner: a Block stays in the journal until the owner
+resolves it. To continue after fixing its cause, the owner moves aside BOTH paths the
+`blocked` result prints, the journal (`journal`) directory and the operation directory
+(`op_dir`), and runs the command again: every step adopts what already exists (the pushed ref, a PR on that head with
+that body) by a direct read before acting, so nothing is duplicated; an earlier act whose
+effect could not be observed may be repeated once, and GitHub allows one open PR per
+head and base. Otherwise publish by hand. `publish_candidate_changed` means SHIP_READY
+moved to a successor candidate after a push or PR of the earlier one (before any, the
+journal follows the successor): that successor is a separate publication (a correction
+generation's follow-up commit, or the owner's). After a crash or interruption run the same command again: it settles what
+already happened and continues, so an effect that can be observed (the pushed ref, the
+created PR) is adopted and never repeated: one push and one PR. An interruption after
+the act marker whose effect cannot be observed stays ambiguous; it is probed, never
+replayed, and needs the owner. It never merges, deploys or changes a tracker item. One
+publication owner per ticket: a ticket in a supervised wave with
+`publication: pull_request` is published by that wave, not by this command.
+Limits: the remote URL is checked by its configured value; a same-user Git URL
+rewrite (`url.<x>.insteadOf`) is trusted, as in every engine base read.
+
+A manual-flow run, a degraded run and a multi-ticket stack (one PR for several
+tickets) keep the hand route below with their recorded confirmations: create the PR
+with the same sections from the plan and the run's records, and non-closing links only.
+
+On another host use its tools: for Azure Repos its repository tools. Commit, push and
+PR creation remain serial dependencies. After the
 PR exists, link/comment it in the tracker while polling the required CI checks;
 these operations are independent and may overlap. Use the tracker's supported
 artifact link, development-panel integration or description/comment convention.
