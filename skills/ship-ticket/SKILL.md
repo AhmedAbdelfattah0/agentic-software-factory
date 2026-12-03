@@ -398,7 +398,7 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); on an engine run it is recorded with
   `run-engine.mjs retry --review-execution <new id> --reason <why> --by factory`, and so is the `RETRY` an overflow
-  FAIL (`review_terminal`), a confirmation FAIL, a moved candidate, post-freeze drift or a moved base needs
+  FAIL (`review_terminal`), a confirmation FAIL, a moved candidate or post-freeze drift needs (a moved base stays the owner's until ASTF-135)
   (ASTF-133: `authorized_by` is `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing). Any
   security review, a stale or disputed security review and any FAIL carrying a security finding on any ticket tier
   stay with the owner, as do a security waiver and a security addendum (the engine refuses a `factory` one).
@@ -678,7 +678,7 @@ by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
 non-security confirmation FAIL gets a Factory `RETRY` (`run-engine.mjs retry --by factory:bounded-retry` once the work changed,
 bounded by the progress rule; the round total is telemetry) under the corrective-iteration rule, and so do an overflow FAIL,
-post-freeze drift, a moved base or candidate and an audited plan amendment (ASTF-133; the engine refuses a factory RETRY while a
+post-freeze drift and a moved candidate (ASTF-133; a moved base stays the owner's until ASTF-135; the engine refuses a factory RETRY while a
 repair is owed or of the very candidate that FAILed). A failed security or attack review, units and an ownership conflict stay
 with the owner. There is
 no third repair cycle inside one review execution (see
@@ -963,7 +963,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, drift, a moved base and a plan amendment included; the owner's for security) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, drift and a moved candidate included; the owner's for a moved base until ASTF-135 and for security) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay

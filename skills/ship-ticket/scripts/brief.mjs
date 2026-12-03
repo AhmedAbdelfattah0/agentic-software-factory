@@ -38,6 +38,7 @@ import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
 import { parseRunState, malformedReason, splitLines, eventLine, approvedChain } from './run-state.mjs';
+import { enginePaths } from './lib/run-placement.mjs';
 
 export const SECTIONS = [
   'Task', 'Approved plan and digest', 'Ownership', 'Forbidden paths', 'Dependencies and reads',
@@ -95,6 +96,15 @@ function wholeFileHashes(planText) {
 
 /** Where the owner gave the plan decision. Recorded only; never evidence (see startCheck). Qualified surfaces are named in plan.md. */
 export const APPROVAL_SURFACES = Object.freeze(['terminal', 'desktop', 'plannotator']);
+
+/** ASTF-133: the plan digest a ticket's engine state binds (an audited amendment moves it), or null when there is no state of its run. */
+export function boundDigestOf(t) {
+  try {
+    const p = enginePaths(t.worktree, t.key);
+    const S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null;
+    return S && S.run_id === t.run_id && typeof S.plan_digest === 'string' ? S.plan_digest : null;
+  } catch { return null; }
+}
 
 /**
  * Validate the START event of one run in a plan's RUN-STATE block. Read-only. Returns { ok, errors, warnings, run_id, digest }
@@ -1646,8 +1656,8 @@ export function main(argv) {
       return 0;
     }
     if (command === 'start-check') {
-      const { opts, positional } = parseFlags(rest, ['plan', 'run-id', 'repo']);
-      if (!opts.plan || !opts['run-id'] || positional.length) throw Object.assign(new Error('start-check needs --plan and --run-id and takes no other argument'), { usage: true });
+      const { opts, positional } = parseFlags(rest, ['plan', 'run-id', 'repo', 'ticket']);
+      if (!opts.plan || !opts['run-id'] || positional.length) throw Object.assign(new Error('start-check needs --plan and --run-id (optional --repo, --ticket) and takes no other argument'), { usage: true });
       let text;
       try { text = readFileSync(opts.plan, 'utf8'); } catch (err) {
         process.stdout.write(`${JSON.stringify({ ok: false, errors: [{ code: 'plan_unreadable', message: `cannot read plan: ${err.code ?? err.message}` }], warnings: [] })}\n`);
@@ -1655,7 +1665,10 @@ export function main(argv) {
       }
       // The retained debate bundle is located from the repository (default: the plan's directory), never from scratch paths.
       const repo = resolve(opts.repo ?? dirname(resolve(opts.plan)));
-      const r = startCheck(text, { runId: opts['run-id'], bundleDir: retainedDirFor(text, repo)?.dir ?? null, repo });
+      // ASTF-133: the engine state's binding of an amended narrative (ticket: --ticket, else the plan file's name)
+      const top = spawnSync('git', ['-C', dirname(resolve(opts.plan)), 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout?.trim();
+      const boundDigest = top ? boundDigestOf({ worktree: top, key: opts.ticket ?? basename(opts.plan).replace(/\.md$/, ''), run_id: opts['run-id'] }) : null;
+      const r = startCheck(text, { runId: opts['run-id'], bundleDir: retainedDirFor(text, repo)?.dir ?? null, repo, boundDigest });
       process.stdout.write(`${JSON.stringify(r)}\n`);
       return r.ok ? 0 : 1;
     }

@@ -667,7 +667,8 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
   // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
   const fields = Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file'));
-  return collect(J, ctx, t, { prefix, kind, rx, input: fields, provenance });
+  // ASTF-133: an amended plan's review names the plan digest it was dispatched on (next facts.plan_digest)
+  return collect(J, ctx, t, { prefix, kind, rx, input: { ...fields, ...(facts.plan_digest ? { plan_digest: facts.plan_digest } : {}) }, provenance });
 }
 
 /** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */
@@ -814,11 +815,11 @@ async function stepTicket(J, ctx, t) {
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
-  // ASTF-133: after a PASS whose candidate or plan moved, or post-freeze drift, the supervisor records the Factory RETRY next names
-  // (the engine writes it; next then dispatches the review it authorizes). After a FAIL it does not: whether the findings carry a
-  // security concern is a judgment the engine cannot record, so that RETRY stays with the orchestrator or the owner.
-  if (['candidate_moved', 'plan_amended', 'post_freeze_drift'].includes(n.code) && n.facts?.retry?.by === 'factory') return retryViaEngine(J, t, S, `review stop ${n.code}`);
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'plan_amended'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  // ASTF-133: after a PASS whose candidate moved, the supervisor records the Factory RETRY next names (the engine writes it; next then
+  // dispatches the review it authorizes). After a FAIL it does not: whether the findings carry a security concern is a judgment the
+  // engine cannot record, so that RETRY stays with the orchestrator or the owner. Drift and base recovery are ASTF-135's.
+  if (n.code === 'candidate_moved' && n.facts?.retry?.by === 'factory') return retryViaEngine(J, t, S, `review stop ${n.code}`);
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };

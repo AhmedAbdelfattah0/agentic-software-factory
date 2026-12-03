@@ -216,7 +216,7 @@ function record(E, a, item, env) {
  */
 function completeRepair(E, repair, a, paths) {
   const { S, ctx } = E;
-  const hit = Object.entries(S.nodes).filter(([, n]) => [...n.reads, ...n.writes].some(p => paths.some(q => overlap(p, q)))).map(([id]) => id);
+  const hit = Object.entries(S.nodes).filter(([, n]) => [...n.reads, ...n.writes, ...(n.deviations ?? [])].some(p => paths.some(q => overlap(p, q)))).map(([id]) => id);
   const ids = closure(S, hit);
   for (const id of ids) if (S.nodes[id].fps) S.nodes[id].fps = io.fingerprints(ctx.repoRoot, Object.keys(S.nodes[id].fps));
   if (repair.kind === 'unit-review') return recordUnitRepair(E, repair, a); // pre-freeze: no freeze, no final confirmation

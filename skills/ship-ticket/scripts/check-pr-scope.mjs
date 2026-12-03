@@ -504,7 +504,8 @@ function approvedPlan(planFile, runId) {
 function engineAmendments(repo, ticket, runId, approved, mode) {
   if (!approved.amended && mode !== 'engine') return [];
   let S = null;
-  try { const p = enginePaths(repo, ticket); S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null; } catch { S = null; }
+  try { const p = enginePaths(repo, ticket); S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null; }
+  catch (e) { refuse('state_unreadable', `the run's engine state cannot be read (${e.code ?? e.message}): the amendment authority is unknown`); }
   const mine = S && S.run_id === runId ? S : null;
   if ((approved.amended || mine) && (mode !== 'engine' ? approved.amended : !mine || normDigest(mine.plan_digest ?? '') !== approved.digest))
     refuse('approval_mismatch', 'the narrative differs from the START: only an engine run\'s recorded amendment (its state binds this digest) is accepted');

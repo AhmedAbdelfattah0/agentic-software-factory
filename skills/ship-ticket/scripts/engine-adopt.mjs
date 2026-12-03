@@ -232,7 +232,7 @@ export function adoptable({ newS, oldS, fingerprints, redChanges }) {
       }
       red[id] = r.ev;
     }
-    const paths = [...new Set([...n.reads, ...n.writes])].sort();
+    const paths = [...new Set([...n.reads, ...n.writes, ...(n.deviations ?? [])])].sort();
     if (!isObj(o.fps) || canon(Object.keys(o.fps).sort()) !== canon(paths)) { verdict[id] = { code: 'node_files_changed', changed: paths }; continue; }
     const now = fingerprints(paths);
     const changed = paths.filter(p => now[p] !== o.fps[p]);

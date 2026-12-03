@@ -325,6 +325,7 @@ export function acceptedView(input) {
     facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null,
       // ASTF-133: a classed run's RETRY of a new original review is routine (Factory) authority: run-engine retry
       classed_authority: classedAuthority(S), last_review: (S.review_chain ?? []).at(-1)?.review_execution ?? null,
+      amended: (S.plan_amendments ?? []).length > 0, plan_digest: S.plan_digest ?? null,
       ...(({ eligible, reserved, why }) => ({ retry_eligible: eligible, retry_reserved: reserved, retry_why: why }))(retryClass(S, X)) } }; // a security FAIL's RETRY stays the owner's
 }
 
@@ -347,19 +348,6 @@ export function nextStep(v) {
   if (!v.exists) return go('INIT', 'run', { ...cmd('init'), flags: { ...cmd('init').flags, dag: null } }, null,
     'no engine state: init the approved plan and DAG (init itself refuses without the owner\'s START)');
   const blocker = [...v.blockers].sort((a, b) => BLOCKER_ORDER.indexOf(a.class) - BLOCKER_ORDER.indexOf(b.class))[0];
-  // ASTF-133 (probe P3/P4): post-freeze drift alone is settled by a new original review under a RETRY (a factory one in a
-  // classed run): next dispatches the review a trusted, eligible RETRY authorizes, else names the factory RETRY. The later
-  // rebind of the drifted node stays a separate step (ship-ready refuses the drift until then).
-  const driftOnly = (b) => (b.facts?.judgments ?? [{ code: b.code }]).every(j => j.code === 'post_freeze_drift');
-  if (blocker && v.facts.classed_authority && v.blockers.every(driftOnly)) {
-    const rp = v.phases.find(p => p.phase === 'REVIEW');
-    if (rp?.code === 'review_owed' && rp.review_execution) return go('REVIEW', 'dispatch', cmd('gate review', { kind: 'original', review_execution: rp.review_execution }), 'reviewer',
-      `post-freeze drift: dispatch the new original review ${rp.review_execution} the RETRY authorizes, then record it with gate review`, rp.evidence,
-      { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers });
-    if (v.facts.retry_eligible && !v.facts.retry_reserved) return stop(null, blocker.code, 'off_happy_path',
-      `${blocker.reason}: post-freeze drift is settled by a new original review; record it with run-engine retry --review-execution <new id> --reason <why> --by factory`,
-      blocker.evidence, { ...blocker.facts, retry: { script: 'run-engine.mjs', cmd: 'retry', predecessor: v.facts.last_review, by: 'factory' } });
-  }
   if (blocker) return stop(null, blocker.code, blocker.class, blocker.reason, blocker.evidence, blocker.facts);
   const gated = (phase, gate, step) => {
     const r = v.gates[gate];
@@ -391,7 +379,7 @@ export function nextStep(v) {
       case 'REVIEW':
         if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', p.review_execution ? cmd('gate review', { kind: 'original', review_execution: p.review_execution }) : cmd('gate review'), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
-          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
+          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(v.facts.amended ? { plan_digest: v.facts.plan_digest } : {}) }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the
         // finding-bound repair the engine enqueued (runRepairs). confirmation_owed: the targeted confirmation of that same
         // review execution is dispatched (gate review kind confirmation). Every other REVIEW code stays a stop.

@@ -539,8 +539,7 @@ total round count is reported, never a stop (D11). Owner approval is required wh
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
 review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier. An
-overflow FAIL (`review_terminal`) and a `RETRY` that serves post-freeze drift, a moved base, a moved candidate or an
-audited plan amendment are the Factory's once the work changed (ASTF-133; the engine refuses a factory RETRY while a
+overflow FAIL (`review_terminal`) and a `RETRY` that serves post-freeze drift or a moved candidate are the Factory's (a moved base the owner's until ASTF-135) once the work changed (ASTF-133; the engine refuses a factory RETRY while a
 repair is owed, of the candidate that FAILed, or after a failed security or attack review: `retry_reserved`). For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
 Never waive a failing
@@ -603,7 +602,7 @@ as every model of that provider: a reviewer of that provider is `reviewer_is_bui
 finding-bound repair, records it, and the confirmation reviews the repaired candidate.
 Any other accepted FAIL (an overflow FAIL, or one with no finding to fix) opens no
 repair. A new original review after a FAIL needs
-a RUN-STATE `RETRY` event (the Factory's under the progress rule above, drift, a moved base and a moved candidate included; the owner's for security) naming its predecessor execution, appended while nothing
+a RUN-STATE `RETRY` event (the Factory's under the progress rule above, drift and a moved candidate included; the owner's for a moved base until ASTF-135 and for security) naming its predecessor execution, appended while nothing
 dispatched is live (a line that appears while a worker or runner could run is never honoured). Without the engine, the manual
 record above is the fallback. Details: [execution-harness.md](execution-harness.md).
 

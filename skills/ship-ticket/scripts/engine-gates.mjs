@@ -15,7 +15,7 @@ import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, waiverState, retryClass, classedAuthority, actorClass } from './engine-authority.mjs';
-import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
+import { normDigest, note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
@@ -203,7 +203,7 @@ const CONFIRM_SECOND_OPINION = ['concurrency', 'security'];
 function confirmationPolicy(S, rx) {
   const ws = S.review_chain.findLast(r => r.review_execution === rx && r.kind === 'repair')?.write_set ?? [];
   const risky = Object.values(S.nodes).some(n => (n.risk ?? []).some(l => CONFIRM_SECOND_OPINION.includes(l))
-    && [...n.reads, ...n.writes].some(p => ws.some(q => overlap(p, q))));
+    && [...n.reads, ...n.writes, ...(n.deviations ?? [])].some(p => ws.some(q => overlap(p, q)))); // ASTF-133: a deviation is the node's
   // Policy 2: a repair touching any effective pair's spec file needs the second opinion too.
   const pairSpec = securityOn(S) && securityEvents(S).pairs.some(p => p.specs.some(s => ws.some(q => overlap(s.file, q))));
   return risky || pairSpec ? 'required' : 'optional';
@@ -252,7 +252,11 @@ async function reviewGate(E, input, candidate) {
   const tk = await ensureEvidence(E, input.kind === 'confirmation' ? 'F4' : 'F1');
   if (tk && !tk.ok) return tk; // F1/F4 (S-01b2 P5r): before gateReview, so a refusal writes none of the protected fields
   const frozen = retry || byGeneration || !S.freeze ? candidate : S.freeze.candidate;
-  const { units_consumed: consumedUnits, generation: _generation, ...review } = input;
+  const { units_consumed: consumedUnits, generation: _generation, plan_digest: reviewedPlan, ...review } = input;
+  // ASTF-133: once the plan was amended, an original review names the plan digest it was dispatched on (next facts.plan_digest),
+  // so reviewers sent before a later amendment are never credited with it
+  if (input.kind === 'original' && (S.plan_amendments ?? []).length && normDigest(reviewedPlan ?? '') !== S.plan_digest)
+    return gateNo('review_plan_stale', [`the plan was amended: the review must name plan_digest ${S.plan_digest} (it names ${reviewedPlan ?? 'none'}); dispatch the reviewers on the amended plan`]);
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },

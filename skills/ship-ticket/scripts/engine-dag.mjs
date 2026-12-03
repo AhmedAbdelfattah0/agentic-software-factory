@@ -54,13 +54,13 @@ export function planNarrativeDigest(text) {
  * section runs to the next heading of its level or higher; a `#` line inside a code fence is not a heading. `## 4.` (how
  * it is proved) is ADD-ONLY (planSections `additive`: a line may be added, never removed or changed). The rest (`### Execution
  * DAG` prose, `## 3.` risks, `## 6.`, any other section) is technical. The security-plan block, the security-pairs line, the
- * debate-dispositions line, every fenced block (the approved scope contract among them: scope grows only through exact-file
+ * debate-dispositions line, the `wave:` batch binding line, every fenced block (the approved scope contract among them: scope grows only through exact-file
  * deviations) and the `contract body:` line are objective wherever they sit. A narrative missing any protected
  * heading, or holding one twice, is all objective (fail closed: every edit is a business edit).
  */
 export const OBJECTIVE_SECTIONS = [/^## 1\b/, /^### Integration contract\b/, /^### 3a\b/, /^### 3b\b/, /^## 5\b/, /^## 7\b/, /^## 8\b/];
 /** Owner-approved machine lines, protected wherever they sit (the §3a security block and pairs line, the debate dispositions). */
-const OBJECTIVE_LINES = /^(?:\s*<!-- security-plan:|security-pairs\b|debate-dispositions-v1:)/;
+const OBJECTIVE_LINES = /^(?:\s*<!-- security-plan:|security-pairs\b|debate-dispositions-v1:|\s*wave:)/; // wave: the batch binding (wave.mjs)
 export const ADDITIVE_SECTIONS = [/^## 4\b/];
 function narrativeLines(text) {
   const b = text.indexOf(BEGIN), e = text.indexOf(END);
@@ -641,7 +641,7 @@ const surfaceShape = (s) => isObj(s) && Object.keys(s).length === 4 && ['boundar
 export const GATE_FIELDS = {
   red: ['node', 'command', 'specs', 'addendum'],
   reassess: ['classifications', 'surfaces'],
-  review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
+  review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file', 'plan_digest',
     'units_consumed'],
   'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id'],
   prove: [], // S5: everything prove runs comes from the bound DAG and the base's early-check declaration

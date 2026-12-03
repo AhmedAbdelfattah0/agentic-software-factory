@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 import { validate } from './lib/shape.mjs';
 import { isEntrypoint } from './harness.mjs';
 import { BEGIN, END, parseRunState } from './run-state.mjs';
-import { planDigest, startCheck } from './brief.mjs';
+import { planDigest, startCheck, boundDigestOf } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { resolvePinned, isSelf, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
@@ -277,15 +277,6 @@ export function checkPlanBinding(planText, { waveId, digest, runId, now, boundDi
   try { sc = startCheck(planText, { runId, boundDigest, ...(now === undefined ? {} : { now }) }); } catch (e) { return { ok: false, reason: String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed:' + e.message }; }
   if (!sc.ok) return { ok: false, reason: 'start_check_failed:' + sc.errors.map((x) => x.code).join(',') };
   return { ok: true, reason: null, plan_digest: sc.digest };
-}
-
-/** ASTF-133: the plan digest a ticket's engine state binds (an audited amendment moves it), or null when there is no state of its run. */
-export function boundDigestOf(t) {
-  try {
-    const p = enginePaths(t.worktree, t.key);
-    const S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null;
-    return S && S.run_id === t.run_id && typeof S.plan_digest === 'string' ? S.plan_digest : null;
-  } catch { return null; }
 }
 
 /**

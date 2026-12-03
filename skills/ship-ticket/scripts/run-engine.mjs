@@ -851,6 +851,8 @@ function requireQuiescent(S, code) {
   if (live.length || !authorityQuiescent(S)) throw coded(code, `nothing dispatched may still run (attempts not proven quiescent: ${live.join(', ') || 'unobserved'})`);
 }
 const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
+/** A reason written into RUN-STATE: one line, no fence and no plan-block keyword a plan reader scans the whole file for. */
+const safeReason = (r) => typeof r === 'string' && r.trim().length > 0 && r.length <= 2000 && !/[\r\n`~]|scope\x2dcontract|<!--|-->/i.test(r);
 
 /**
  * ASTF-133 (B-13a/b/f): `amend --reason <text> --by owner|factory[:<detail>] [--deviation <node>=<path>]...` records an audited
@@ -869,7 +871,7 @@ const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
 export async function amend(ctx) {
   const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !AMEND_KEYS.has(k));
   const deviations = ctx.deviations ?? [];
-  if (extra.length || typeof ctx.reason !== 'string' || !ctx.reason.trim() || !actorClass(ctx.by) || !Array.isArray(deviations)
+  if (extra.length || !safeReason(ctx.reason) || !actorClass(ctx.by) || !Array.isArray(deviations)
     || !deviations.every(d => typeof d?.node === 'string' && typeof d?.path === 'string'))
     throw coded('amend_refused', 'amend takes --reason (non-empty), --by owner|factory[:<detail>] and optional --deviation <node>=<path>'
       + (extra.length ? ` (got ${extra})` : ''));
@@ -879,6 +881,9 @@ export async function amend(ctx) {
       throw coded('amend_unsupported', 'this run was initialized before audited amendments (ASTF-133): a plan change is re-approved through ExitPlanMode');
     if (S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${S.run_id}, not ${ctx.runId}`);
     if (hasUnits(S)) throw coded('amend_units', 'amend does not cover runs with units (their evidence and unit reviews bind the plan as approved)');
+    // the review freeze is the boundary: a review, its confirmation, ship-ready and publication bind the plan they saw
+    if (S.freeze || (S.review_chain ?? []).length) throw coded('amend_frozen', 'the plan is frozen once a review ran: a later technical change '
+      + 'is a new run, and a business change is the owner\'s re-approval');
     requireQuiescent(S, 'amend_attempts_live');
     const text = io.readIfExists(E.P.plan);
     if (text === null || text.indexOf(BEGIN) < 0) throw coded('approval_mismatch', `${E.P.plan} is missing or has no RUN-STATE block`);
@@ -910,7 +915,7 @@ export async function amend(ctx) {
       const top = path.split('/')[0].toLowerCase();
       let isDir = false;
       try { isDir = lstatSync(join(ctx.repoRoot, path)).isDirectory(); } catch { /* absent: a new file */ }
-      if (!safeDeviationPath(path) || isDir || ['.git', '.github', '.claude', '.codex', '.agents'].includes(top) || overlaps(path, '.specs/plans') || overlaps(path, E.P.planRel)
+      if (!safeDeviationPath(path) || isDir || ['.git', '.github', '.claude', '.codex', '.agents', '.specs', '.spec'].includes(top) || overlaps(path, E.P.planRel)
         || (S.pinned_exclusions ?? []).some(x => overlaps(path, x)))
         throw coded('amend_refused', `deviation path ${JSON.stringify(path)} is not one plain repository file a worker may write (never a directory, a plan, git or excluded path)`);
       const writers = [...new Set([...held(path, 'writes'), ...held(path, 'deviations')])];
@@ -938,8 +943,9 @@ export async function amend(ctx) {
     if (changed) { S.plan_digest = digest; S.plan_narrative = narrative; }
     for (const d of added) (S.nodes[d.node].deviations ??= []).push(d.path);
     const ev = { run_id: S.run_id, event: 'PLAN_AMENDED', event_id: 'amend-' + randomUUID(), from: rec.from, to: rec.to, objective_digest: rec.objective_digest,
-      authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added, diff, diff_truncated: truncated,
-      timestamp: rec.at };
+      authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added,
+      // the diff stays in the state record; RUN-STATE carries its digest (a plan reader scans the whole file, diff text included)
+      diff_sha256: sha(diff), diff_truncated: truncated, timestamp: rec.at };
     note(S, 'PLAN_AMENDED', { event_id: ev.event_id, from: rec.from, to: rec.to, actor: rec.actor, deviations: added.length, diff_lines: diff ? diff.split('\n').length : 0 });
     S.outbox.push(ev);
     await E.commit();
@@ -957,7 +963,7 @@ export async function amend(ctx) {
  */
 export async function retry(ctx) {
   const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !['reason', 'by', 'reviewExecution'].includes(k));
-  if (extra.length || typeof ctx.reason !== 'string' || !ctx.reason.trim() || !actorClass(ctx.by) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ctx.reviewExecution ?? ''))
+  if (extra.length || !safeReason(ctx.reason) || !actorClass(ctx.by) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ctx.reviewExecution ?? ''))
     throw coded('retry_refused', 'retry takes --review-execution <safe id>, --reason (non-empty) and --by owner|factory[:<detail>]');
   return locked(ctx, async (E) => {
     const S = E.S;
