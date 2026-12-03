@@ -39,6 +39,8 @@ test('AC1 (ASTF-154): only the recorded `automatic` choice covers a ticket; clas
   assert.equal(nodeStateOf({ merge: 'needs-owner-authority' }), 'waiting_owner');
   assert.equal(nodeStateOf({ merge: 'merged' }), 'merged');
   assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge' }), 'ship_ready');
+  assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge', shipped: true }), 'ship_ready');
+  assert.equal(nodeStateOf({ merge: 'awaiting_owner_merge', shipped: false }), 'waiting_owner', 'ASTF-143: a hand-off without SHIPPED is never counted as done');
 });
 
 test('R1 #1: the sensitive classes come from the engine\'s REAL label fields (config.riskLabels + every node\'s risk), not a made-up top-level field', async () => {

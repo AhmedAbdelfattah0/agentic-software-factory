@@ -880,7 +880,8 @@ export async function runProbe(input, io = {}) {
 
 export const isMergeOp = (o) => o?.kind === 'launch' && OPS.has(o.op);
 /** The wave node state of a terminal ship-ready record. */
-export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.merge === 'needs-owner-authority' ? 'waiting_owner' : 'ship_ready');
+// ASTF-143: an Owner Merge hand-off recorded without SHIPPED (CI not green, no PR) is the owner's to act on: never counted as done
+export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.merge === 'needs-owner-authority' || rec?.shipped === false ? 'waiting_owner' : 'ship_ready');
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : 0);
 const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
 

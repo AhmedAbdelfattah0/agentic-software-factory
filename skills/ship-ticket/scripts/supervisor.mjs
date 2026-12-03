@@ -982,7 +982,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       out.held = held.length ? Object.fromEntries(held.map((h) => [h.id, h.reason])) : undefined;
       ctx.taskGate = null;
       reconcile();
-      out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id) };
+      // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
+      const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
+      out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id), ...(unread.length ? { unknown: unread } : {}) };
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;
       J.doc.tick = null;

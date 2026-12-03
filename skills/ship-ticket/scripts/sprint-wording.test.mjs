@@ -172,7 +172,7 @@ test('merge mode (H6 Group M, ASTF-154): one recorded Automatic/Manual choice, M
 });
 
 test('execution rules: dependency trigger, blocked tickets, base drift, extended-run limits', () => {
-  has(sprint, 'A ticket is ready as soon as its dependencies hold (`dep_mode`), whatever its wave label, and starts when a slot is free and its `owns` overlaps no running ticket\'s.');
+  has(sprint, 'A ticket is ready as soon as its dependencies hold (`dep_mode`), whatever its wave label, and starts when a slot is free and its `owns` overlaps no slot holder\'s.');
   // ASTF-143 (PO 2026-12-03): a code dependency needs the merge; SHIP_READY or an unmerged SHIPPED never satisfies it
   has(sprint, 'A code dependency requires its prerequisite to be actually MERGED into the required base (`dep_mode: merged`, the only mode): SHIP_READY, or a SHIPPED dependency still awaiting the owner\'s merge, never satisfies it, and deployment is not a dependency unless the plan explicitly requires it.');
   has(sprint, 'A manifest declaring the retired `dep_mode: ship_ready` is refused at validation (`wave_dep_mode_retired`).');
