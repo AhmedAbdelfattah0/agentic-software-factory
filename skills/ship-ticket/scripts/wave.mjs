@@ -38,7 +38,7 @@
  * CLI (exit 0 ok, 2 refused/not ok, 1 usage): wave.mjs verify|status --wave <manifest> [--skills-dir <dir>]
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -304,7 +304,7 @@ const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
  * Returns { state: NODE_STATES, reason }. Order is fail-closed: a defect is `corrupt` before anything else.
  * (S-14a `next_action` is honoured only for owner === 'human' until that schema is pinned.)
  */
-export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null } = {}) {
+export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false } = {}) {
   if (statusError === 'no_state') return workspace?.length ? { state: 'corrupt', reason: workspace[0] } : { state: 'pending', reason: 'not_started' };
   if (statusError) return { state: 'corrupt', reason: `status_${statusError}` };
   if (status === null || typeof status !== 'object' || Array.isArray(status)) return { state: 'corrupt', reason: 'status_unreadable' };
@@ -320,6 +320,10 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };
   if (shipReady === 'verified') return { state: 'ship_ready', reason: 'ship_ready' };
   if (Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running')) return { state: 'running', reason: 'work_live' };
+  // ASTF-189: an `init`ed run nothing ever acted on (no node attempt, every node pending or cancelled, no repair, no gate event) is `initialized`, not
+  // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
+  if (gateRan !== true && Object.values(status.nodes).every((n) => (n?.state === 'pending' || n?.state === 'cancelled') && !(n?.attempts > 0))
+    && status.repairs.length === 0) return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };
   return { state: 'pending', reason: 'resumable' };
 }
 
@@ -415,17 +419,28 @@ export function waveVerdict(decisions) {
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
 // ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
 const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
   maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
-/** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
+/** ASTF-189: `worktree_not_a_repo` (git cannot place `dir`, a transient failure included), `worktree_not_toplevel` (a directory
+ * inside another checkout) or null (`dir` is its repository's top level). Never null on a failed probe. */
+function topLevelProblem(dir) {
+  const top = git(dir, ['rev-parse', '--show-toplevel']);
+  if (top.status !== 0) return 'worktree_not_a_repo';
+  try { return realpathSync(top.stdout.replace(/\r?\n$/, '')) === realpathSync(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; } // only git's newline: a name may end in a space
+}
+
+/** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean, its repository's top level. Returns problem codes ([] = ok). */
 export function worktreeProblems(t) {
   if (!existsSync(t.worktree) || !statSync(t.worktree).isDirectory()) return ['worktree_missing'];
   const head = git(t.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (head.status !== 0) return ['worktree_not_a_repo'];
   if (head.stdout.trim() !== t.branch) return ['worktree_wrong_branch'];
-  const st = git(t.worktree, ['status', '--porcelain']);
+  // ASTF-189: the listed worktree must be the repository's top level, not a directory inside some other checkout
+  const top = topLevelProblem(t.worktree);
+  if (top) return [top];
+  const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);
   if (st.status !== 0) return ['worktree_status_failed'];
   return st.stdout.trim() === '' ? [] : ['worktree_dirty'];
 }
@@ -442,6 +457,9 @@ function enginePath(worktree, key, ext) {
 /** Read one ticket's state through the engine CLI `status` (no lock) and the plan's RUN-STATE; never writes. */
 export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs') } = {}) {
   const plan = join(t.worktree, t.plan);
+  // ASTF-189: a listed worktree inside another checkout would read that checkout's run: refused before any state is read
+  const top = existsSync(t.worktree) ? topLevelProblem(t.worktree) : null;
+  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };
   // ASTF-131: a pinned run is read (status, SHIP_READY evidence, derived state) by its pinned copy's readTicket, via its CLI
   if (existsSync(t.worktree)) {
     let found = null;
@@ -472,7 +490,11 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
       shipReady = logText !== null && checkShipReady(planText, logText, { runId: t.run_id }).ok ? 'verified' : 'unverified';
     }
   }
-  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id }), plan_text: planText };
+  // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`; an
+  // unreadable record is unknown (null): it matters only when no node ever ran, and there it is corrupt, never a guess
+  let gateRan = null;
+  try { const S = JSON.parse(readFileSync(statePath, 'utf8')); if (Array.isArray(S?.events)) gateRan = S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = null; }
+  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
@@ -500,8 +522,11 @@ export function verifyWave(manifestPath) {
   if (!parsed.ok) return { ok: false, code: parsed.problems[0].code, problems: parsed.problems, digest: parsed.digest };
   const { manifest, digest } = parsed;
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
-  const plans = {}, listed = new Set();
+  const plans = {}, listed = new Set(), unlistedAt = {};
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
+  // a copy of listed ticket `o`'s plan binds to THIS wave digest for o's own run (its one wave line and a START for that run that
+  // its own narrative verifies). A different plan meeting that needs a hand-written approval record: the documented same-user residual
+  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok;
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
   // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
   // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
@@ -510,15 +535,34 @@ export function verifyWave(manifestPath) {
     const copy = resolve(t.worktree, o.plan);
     if (listed.has(copy)) continue;
     const text = readText(copy);
-    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+    if (sameTicketPlan(text, o)) listed.add(copy);
+    else if (text !== null) unlistedAt[copy] = text; // at a listed ticket's plan path but no copy of it (yet): a possible claim
+  }
+  // ASTF-189: a manifest kept in a checkout's plans directory (the main worktree, say) sees a merged ticket's committed plan land beside
+  // it. That file is the listed ticket's copy by the same rule: it binds to THIS wave digest for THAT ticket's own run; never by name alone.
+  const manifestDir = dirname(resolve(manifestPath));
+  for (const o of manifest.tickets) {
+    const copy = join(manifestDir, basename(o.plan));
+    if (listed.has(copy)) continue;
+    const text = readText(copy);
+    if (sameTicketPlan(text, o)) listed.add(copy);
   }
 
-  const unlisted = {};
+  // a file another ticket's run accepted as its copy (the same path may serve several tickets' plan paths) is no claim
+  const unlisted = Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p))), unreadable = [];
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
-    let names = []; try { names = readdirSync(dir); } catch { /* an absent plans dir has no plans to claim the wave */ }
-    for (const n of names) if (n.endsWith('.md') && !listed.has(join(dir, n))) unlisted[join(dir, n)] = readText(join(dir, n));
+    let names = [];
+    try { names = readdirSync(dir); } catch (e) { if (e?.code !== 'ENOENT') unreadable.push(dir); } // absent: no plans; unreadable: fail closed
+    for (const n of names) {
+      if (!n.endsWith('.md') || listed.has(join(dir, n))) continue;
+      const text = readText(join(dir, n));
+      // ASTF-189: a plan file that cannot be read cannot be shown NOT to claim the wave: refused (fail closed), never skipped
+      if (text === null) unreadable.push(join(dir, n)); else unlisted[join(dir, n)] = text;
+    }
   }
   const b = checkBinding(manifest, digest, plans, { unlisted });
+  if (unreadable.length) return { ok: false, code: 'wave_unapproved', digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets,
+    unlisted: [...b.unlisted, ...unreadable], problems: unreadable.map((p) => ({ code: 'plan_unreadable', detail: p })) };
   return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [] };
 }
 
@@ -530,17 +574,31 @@ export function verifyWave(manifestPath) {
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
   return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
-    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key], { dispatched: true }) ? stacked(t, byKey, states) : t.deps }));
+    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
 }
 
 /**
  * ASTF-142: the stacked-base check applies until a ticket's first dispatch: before `init`, and after an `init` nobody has yet acted on
  * (`dispatched` false: the supervisor's journal has no op of it), so an `init` run early cannot skip it. A dispatched ticket is never
- * re-gated. Without a journal (`wave status`) only a not-started ticket is gated.
+ * re-gated. Without a journal (`wave status`, `dispatched` null) a not-started ticket and an `initialized` one are gated (ASTF-189).
  */
-export function baseGated(state, { dispatched = false } = {}) {
-  return state?.state === 'pending' && (state.reason === 'not_started' || (state.reason === 'resumable' && !dispatched));
+export function baseGated(state, { dispatched = null } = {}) {
+  if (state?.state !== 'pending' || dispatched === true) return false; // a dispatched ticket is never re-gated, whatever a read says
+  if (state.reason === 'not_started') return true;
+  if (dispatched !== null) return state.reason === 'initialized' || state.reason === 'resumable'; // the journal says: never dispatched
+  return state.reason === 'initialized'; // ASTF-189: no journal (`wave status`): the engine's own record of a run nobody acted on
 }
+
+/**
+ * ASTF-142/143: whether a ticket's work was really launched, from its supervisor journal ops: an op of it has a pid and did not
+ * prove that nothing ran (`nothing_ran`, or `held`: a claim the host claim store held, exit 75). The supervisor journal is the authority; an engine that looks
+ * untouched (a first launch that was a gate) never overrides it.
+ */
+export function dispatchedOps(ops) {
+  return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));
+}
+/** Recorded launch outcomes that prove the work never ran: a refusal before any effect, a host-claim hold (exit 75). */
+const NOT_RUN = new Set(['nothing_ran', 'held']);
 
 /**
  * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND are in `t`'s base by HISTORY, so a
