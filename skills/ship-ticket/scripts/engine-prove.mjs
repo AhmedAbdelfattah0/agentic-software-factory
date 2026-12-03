@@ -138,8 +138,9 @@ function interpreterOf(p, env, cwd, platform) {
     try { line = buf.subarray(0, readSync(fd, buf, 0, 256, 0)).toString('utf8'); } finally { closeSync(fd); }
   } catch { return null; }
   if (!line.startsWith('#!')) return null;
-  const [interp, arg] = line.slice(2).split('\n')[0].trim().split(/\s+/);
-  const target = /(^|\/)env$/.test(interp ?? '') && arg && !arg.startsWith('-') ? arg : interp;
+  const [interp, ...rest] = line.slice(2).split('\n')[0].trim().split(/\s+/);
+  // `env [-S] [-i] [VAR=value ...] cmd`: the command is the first token that is neither an option nor an assignment
+  const target = /(^|\/)env$/.test(interp ?? '') ? rest.find(x => x && !x.startsWith('-') && !x.includes('=')) : interp;
   return target ? resolveExecutable(target, env, cwd, platform, false) : null;
 }
 
@@ -270,9 +271,10 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
  */
 /** Pure: the legacy failure record of an ARCHIVED pre-B59 state (adoption), from its failing local proof and the merge base it recorded. */
 export function legacyFailures(state) {
-  const lp = state?.local_proof;
+  const lp = state?.local_proof, g = state?.prove_generation;
   if (state?.proof_failures !== undefined || !lp?.candidate_id || !Array.isArray(lp.commands)) return [];
   const failed = lp.commands.filter(c => c?.result !== 'pass' && c?.reused !== true).map(c => failureRow(c, c.attempt_id));
+  if (!failed.length && g?.state === 'completed' && g.ok === false && g.b59 !== true && g.candidate_id === lp.candidate_id) failed.push({ name: `prove generation ${g.id}`, exit_code: null, class: 'verification' });
   if (!failed.length) return [];
   return [{ id: `proof-failure-legacy-${randomUUID().slice(0, 8)}`, phase: 'legacy', legacy: true, seq: lp.seq ?? null, candidate_id: lp.candidate_id,
     base_commit: lp.inputs?.base_commit ?? null, merge_base: lp.inputs?.merge_base ?? null, environment_digest: lp.inputs?.environment_digest ?? null,
@@ -283,7 +285,9 @@ export function migrateLegacyFailure(E, candidate) {
   const S = E.S, lp = S.local_proof, g = S.prove_generation;
   if (S.proof_failures !== undefined) return; // a B59 engine records every failure: no array means none was ever recorded
   const rows = lp?.candidate_id === candidate && Array.isArray(lp.commands) ? lp.commands.filter(c => c?.result !== 'pass' && c?.reused !== true).map(c => failureRow(c, c.attempt_id)) : [];
-  if (g?.state === 'completed' && g.ok === false && g.candidate_id === candidate && !rows.length) rows.push({ name: `prove generation ${g.id}`, exit_code: null, class: 'verification' });
+  // a generation of a B59 engine (b59) recorded its own failures, and one that failed without a row (a RED that no longer binds, an
+  // unresolved executable) is not a failure of the code: only a pre-B59 generation is taken in
+  if (g?.state === 'completed' && g.ok === false && g.b59 !== true && g.candidate_id === candidate && !rows.length) rows.push({ name: `prove generation ${g.id}`, exit_code: null, class: 'verification' });
   if (!rows.length) return;
   const at = lp?.inputs ?? {};
   // no recorded merge base (a proof from before B02): the current one (fails closed: it holds until the code changes or a diagnosis)
@@ -431,7 +435,7 @@ export async function proveGate(E, input, candidate, hooks) {
   const prior = last?.state === 'completed' && S.local_proof?.generation === last.id ? S.local_proof : null;
   // The marker is durable BEFORE any command is released: from here until this generation completes, no earlier early-check or
   // proof record is bound to a candidate, so a crash, a kill or a refusal at any point leaves nothing eligible for REVIEW.
-  const gen = { id: 'prove-' + randomUUID(), state: 'running', candidate_id: candidate, started_seq: S.seq ?? 0 };
+  const gen = { id: 'prove-' + randomUUID(), state: 'running', candidate_id: candidate, started_seq: S.seq ?? 0, b59: true }; // b59: its failures are recorded (never legacy)
   S.prove_generation = gen;
   if (S.early_checks) S.early_checks = { ...S.early_checks, candidate_id: null, superseded_by: gen.id };
   if (S.local_proof) S.local_proof = { ...S.local_proof, candidate_id: null, superseded_by: gen.id };

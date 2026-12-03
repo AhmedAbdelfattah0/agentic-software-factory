@@ -21,6 +21,8 @@
  *   F9  a branch base whose tip advances while HEAD, the merge base and the candidate stay put does not release the hold.
  *   F10 a run recorded before B59 (a failing local proof of this code, no S.proof_failures) is held by an upgraded engine.
  *   F12 a failure is kept even when an entry of the same run ends in quiescence_unknown, that entry's own exit included.
+ *   F13 a B59 prove generation that failed without a failure row (nothing proves the candidate) is not taken in as legacy: the
+ *       next prove runs, and no record is invented (Opus round 3).
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
  */
 import test from 'node:test';
@@ -268,4 +270,21 @@ test('F12 a failed entry is recorded even when a later entry of the same run end
   assert.equal(S.proof_failures?.length, 1, 'the failure of a survived the refusal');
   assert.deepEqual(S.proof_failures[0].failed.map(f => [f.name, f.class, f.exit_code]), [['a', 'verification', 1], ['b', 'verification', 2]],
     'b returned exit 2 before its group went unproven: its own failure is kept too');
+});
+
+test('F13 a B59 generation that failed without a failure row is never taken in as legacy: the next prove runs', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: {} } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const first = fx.gate('prove', {});
+  assert.equal(first.out?.code, 'proof_failed', JSON.stringify(first.out));
+  assert.match(first.out.reasons.join(' '), /declares no testCommands entry/);
+  assert.equal(fx.readState().prove_generation.b59, true);
+  const g1 = fx.readState().prove_generation.id;
+  const again = fx.gate('prove', {});
+  assert.equal(again.out?.code, 'proof_failed', 'it ran again: ' + JSON.stringify(again.out));
+  assert.notEqual(fx.readState().prove_generation.id, g1, 'a new generation ran');
+  assert.equal(fx.readState().proof_failures, undefined, 'no legacy record was invented');
 });
