@@ -488,10 +488,27 @@ function approvedPlan(planFile, runId) {
   if (malformed) refuse('run_state_malformed', malformed);
   const digest = planNarrativeDigest(text);
   const events = runStateEvents(text);
-  // ASTF-133: the last START of the run, advanced by the engine's recorded technical amendments (PLAN_AMENDED)
+  // ASTF-133: the last START of the run, or (engine mode only, checked in checkScope against the engine's own state) the
+  // digest its recorded technical amendments (PLAN_AMENDED) advance to
   const chain = approvedChain(events, runId);
-  if (!chain || chain.digest !== digest) refuse('approval_mismatch', `plan narrative does not match the last START of ${runId} or its recorded amendments`);
-  return { text, digest, events, deviations: chain.deviations.map(d => d.path) };
+  if (!chain || (chain.digest !== digest && normDigest(chain.start.approved_plan_digest) !== digest))
+    refuse('approval_mismatch', `plan narrative does not match the last START of ${runId} or its recorded amendments`);
+  return { text, digest, events, amended: normDigest(chain.start.approved_plan_digest) !== digest };
+}
+
+/**
+ * ASTF-133: an engine run's audited amendments, from the ENGINE's state (never from raw RUN-STATE lines, which dispatched code
+ * could append): the narrative must be the one the state binds, and the deviations are the ones the engine recorded. A
+ * manual-mode contract has no amendment authority. -> [deviation path]
+ */
+function engineAmendments(repo, ticket, runId, approved, mode) {
+  if (!approved.amended && mode !== 'engine') return [];
+  let S = null;
+  try { const p = enginePaths(repo, ticket); S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null; } catch { S = null; }
+  const mine = S && S.run_id === runId ? S : null;
+  if (approved.amended && (mode !== 'engine' || !mine || normDigest(mine.plan_digest ?? '') !== approved.digest))
+    refuse('approval_mismatch', 'the narrative differs from the START: only an engine run\'s recorded amendment (its state binds this digest) is accepted');
+  return mode === 'engine' && mine ? (mine.plan_amendments ?? []).flatMap(a => (a.deviations ?? []).map(d => d.path)).filter(p => typeof p === 'string') : [];
 }
 
 /** A DAG file's digest and validated document; refuses dag_invalid. */
@@ -540,6 +557,7 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   const c = block.contract;
   // D5/D14: a ui run's own design-parity artifact (exact path, this ticket) is a required artifact: accepted, never material
   const required = requiredArtifacts(bindMode(c, { repo, ticket, runId, events: approved.events, dag }), ticket);
+  const deviations = engineAmendments(repo, ticket, runId, approved, c.mode);
   const exclusions = [`.specs/plans/${ticket}.md`, 'session-log.md'];
   const r = spawnSync(process.execPath, [CANDIDATE_CLI, '--repo', repo, '--base', base, ...exclusions.flatMap(x => ['--exclude', x])],
     { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
@@ -558,7 +576,8 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   for (let i = 0; i + 1 < raw.length; i += 2) { const m = /^:\d{6} (\d{6}) /.exec(raw[i]); if (m && m[1] === '100755') exec.add(raw[i + 1]); }
   // ASTF-133: an engine run's recorded deviations (PLAN_AMENDED, never the scope-contract block, which stays equal to the DAG writes) are planned
   const files = classify(cand.paths.map(p => ({ path: p.path, kind: p.kind, mode: exec.has(p.path) ? '100755' : p.mode })), { mode: c.mode,
-    planned: c.mode === 'engine' ? [...new Set([...c.planned, ...approved.deviations])] : c.planned, supporting: c.supporting, required, readlink: (p) => readlinkSync(join(top, p)), readHead });
+    // a deviation covers exactly one file: one that became a directory covers nothing (its contents stay material)
+    planned: c.mode === 'engine' ? [...new Set([...c.planned, ...deviations.filter(d => !cand.paths.some(p => p.path.startsWith(d + '/')))])] : c.planned, supporting: c.supporting, required, readlink: (p) => readlinkSync(join(top, p)), readHead });
   // candidate-id excludes by prefix, so a path below an exclusion FILE (session-log.md/x, the plan path used as a
   // directory) is missing from its set; enumerate the same way (tracked diff + untracked, non-ignored) and flag it.
   const changed = [...gitZ(top, ['diff', '--name-only', '-z', '--no-renames', cand.merge_base, '--']),

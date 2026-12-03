@@ -397,9 +397,9 @@ export function clearUnit(E, u) {
   if (!storm && !(failed && S.freeze)) throw coded('unit_clear_refused', `unit ${u} is not at a dead end (a post-freeze unit_check_failed or a `
     + `unit_invalidation_storm)${failed ? '; before the freeze, mark failed->pending one of its nodes' : ''}`);
   const predecessor = rec.evidence.id;
-  // ASTF-133: clearing a unit's dead end is routine recovery: an owner or a factory line (authorizes), with a reason
+  // ASTF-133: units are opt-in and their clear stays the owner's (units.md): an owner line in a classed run
   const match = (e) => e.run_id === S.run_id && e.unit === u && e.predecessor === predecessor
-    && authorizes(S, e.authorized_by) && typeof e.reason === 'string' && e.reason.trim();
+    && authorizes(S, e.authorized_by, { reserved: true }) && typeof e.reason === 'string' && e.reason.trim();
   const clear = trustedEvents(S, 'UNIT_CLEAR').find(match);
   if (!clear && untrustedEvents(S, 'UNIT_CLEAR').some(match)) throw coded('unit_clear_unauthorized', `a UNIT_CLEAR for ${u} appeared while `
     + 'dispatched work could run, so it is not owner authority; once status shows nothing live, the owner re-appends a distinct UNIT_CLEAR (e.g. with a timestamp)');

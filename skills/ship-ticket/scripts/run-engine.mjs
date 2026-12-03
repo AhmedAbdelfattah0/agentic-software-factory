@@ -22,7 +22,7 @@
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
  */
-import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readdirSync, renameSync, rmSync, realpathSync, cpSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readdirSync, renameSync, rmSync, realpathSync, cpSync, lstatSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,11 +34,11 @@ import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts,
-  objectiveDigest, lineDiff } from './engine-dag.mjs';
+  objectiveDigest, additiveKept, lineDiff } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
-import { observeAuthority, trustedEvents, malformedRunState, actorClass, classedAuthority } from './engine-authority.mjs';
+import { observeAuthority, trustedEvents, malformedRunState, actorClass, classedAuthority, authorityQuiescent, retryClass } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
 import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
@@ -839,7 +839,16 @@ export async function rebind(ctx) {
   });
 }
 
-const SAFE_PATH = /^(?!\.{1,2}(?:\/|$))(?!.*\/\.{1,2}(?:\/|$))[A-Za-z0-9._@+-][A-Za-z0-9._@+\/-]{0,511}$/;
+const SAFE_SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,255}$/;
+/** A plain repository file path a deviation may name: relative, '/'-separated non-empty safe segments, no trailing slash. */
+const safeDeviationPath = (p) => typeof p === 'string' && p.length <= 512 && p.split('/').every(seg => SAFE_SEGMENT.test(seg));
+/** Whether repository paths `a` and `b` overlap (equal, or one below the other), case-insensitively (a case-folding file system). */
+const overlaps = (a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x === y || x.startsWith(y + '/') || y.startsWith(x + '/'); };
+/** ASTF-133: authority commands need the trust rule's own proof that nothing dispatched could run (observeAuthority `through`). */
+function requireQuiescent(S, code) {
+  const live = S.attempts.filter(a => LIVE.includes(a.status) || a.leftover_process).map(a => a.attempt_id);
+  if (live.length || !authorityQuiescent(S)) throw coded(code, `nothing dispatched may still run (attempts not proven quiescent: ${live.join(', ') || 'unobserved'})`);
+}
 const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
 
 /**
@@ -868,8 +877,8 @@ export async function amend(ctx) {
     if (!classedAuthority(S) || typeof S.objective_digest !== 'string' || typeof S.plan_narrative !== 'string')
       throw coded('amend_unsupported', 'this run was initialized before audited amendments (ASTF-133): a plan change is re-approved through ExitPlanMode');
     if (S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${S.run_id}, not ${ctx.runId}`);
-    const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
-    if (live.length) throw coded('amend_attempts_live', `attempts still live: ${live.join(', ')}`);
+    if (hasUnits(S)) throw coded('amend_units', 'amend does not cover runs with units (their evidence and unit reviews bind the plan as approved)');
+    requireQuiescent(S, 'amend_attempts_live');
     const text = io.readIfExists(E.P.plan);
     if (text === null || text.indexOf(BEGIN) < 0) throw coded('approval_mismatch', `${E.P.plan} is missing or has no RUN-STATE block`);
     const malformed = malformedRunState(text);
@@ -883,19 +892,32 @@ export async function amend(ctx) {
     if (changed) {
       if (objectiveDigest(text) !== S.objective_digest) throw coded('amend_objective_changed', 'the business objective differs from the approved plan '
         + '(title and header, §1 What & why, §3a, §3b, §5 Not in this ticket or §7 debate): a business change is the owner\'s, re-approved through ExitPlanMode (a new START)');
+      if (!additiveKept(S.plan_narrative.replace(END, BEGIN + END), text)) throw coded('amend_objective_changed', 'an amendment may only add to §4 (how it is proved): '
+        + 'a removed or changed proof line weakens an approved obligation, which is the owner\'s');
       if (S.binding === 'plan' && !narrative.includes(S.dag_digest) && !narrative.includes(S.dag_digest.replace(/^sha256:/, 'sha256-')))
         throw coded('amend_refused', 'the amended narrative no longer lists the bound DAG digest');
       if (S.stage) { const why = stageBindingRefusal(S, narrative); if (why) throw coded('stage_policy_mismatch', why); }
     }
-    const owner = (p) => Object.entries(S.nodes).find(([, n]) => [...n.writes, ...(n.deviations ?? [])].some(w => p === w || p.startsWith(w + '/') || w.startsWith(p + '/')))?.[0] ?? null;
+    // the whole proposed set is validated before anything is recorded: against every node's writes, reads and deviations
+    // (a DAG write may be a glob: its literal prefix before the first wildcard is compared) and against the other proposals
+    const literal = (w) => w.split('/').filter((seg, i, a) => !/[*?[\]{}]/.test(seg) && a.slice(0, i).every(x => !/[*?[\]{}]/.test(x))).join('/');
+    const held = (p, field) => Object.entries(S.nodes).filter(([, n]) => (n[field] ?? []).some(w => { const l = literal(w); return l && overlaps(p, l); })).map(([id]) => id);
     const added = [];
     for (const { node, path } of deviations) {
       if (!Object.hasOwn(S.nodes, node)) throw coded('amend_refused', `no node ${node} in the bound DAG`);
-      if (!SAFE_PATH.test(path) || /[*?[\]{}\\]/.test(path) || path === '.git' || path.startsWith('.git/') || path === E.P.planRel || path.startsWith('.specs/plans/'))
-        throw coded('amend_refused', `deviation path ${JSON.stringify(path)} is not a plain repository path a worker may write`);
-      const held = owner(path);
-      if (held === node) continue; // already writable by that node
-      if (held) throw coded('amend_path_owned', `${path} is inside node ${held}'s write set: a deviation never moves another node's files`);
+      const top = path.split('/')[0].toLowerCase();
+      let isDir = false;
+      try { isDir = lstatSync(join(ctx.repoRoot, path)).isDirectory(); } catch { /* absent: a new file */ }
+      if (!safeDeviationPath(path) || isDir || ['.git', '.claude', '.codex', '.agents'].includes(top) || overlaps(path, '.specs/plans') || overlaps(path, E.P.planRel)
+        || (S.pinned_exclusions ?? []).some(x => overlaps(path, x)))
+        throw coded('amend_refused', `deviation path ${JSON.stringify(path)} is not one plain repository file a worker may write (never a directory, a plan, git or excluded path)`);
+      const writers = [...new Set([...held(path, 'writes'), ...held(path, 'deviations')])];
+      if (writers.length === 1 && writers[0] === node && (S.nodes[node].deviations ?? []).includes(path)) continue; // already recorded
+      if (writers.length) throw coded('amend_path_owned', `${path} overlaps node ${writers.join(', ')}'s write set: a deviation never moves or shares a node's files`);
+      const readers = held(path, 'reads').filter(id => id !== node);
+      if (readers.length) throw coded('amend_path_owned', `${path} is read by node ${readers.join(', ')}: a deviation never changes another node's inputs`);
+      const twin = added.find(d => overlaps(d.path, path));
+      if (twin) throw coded('amend_refused', `deviations ${twin.path} and ${path} overlap`);
       added.push({ node, path });
     }
     if (added.length) {
@@ -906,14 +928,16 @@ export async function amend(ctx) {
     }
     if (!changed && !added.length) throw coded('amend_nothing', 'the plan narrative equals the bound one and no new deviation is named');
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    if (!c.candidate_id) throw coded('candidate_unavailable', `the amendment binds the current candidate, which cannot be computed: ${c.reason ?? 'unknown'}`);
     const { diff, truncated } = changed ? lineDiff(S.plan_narrative, narrative) : { diff: '', truncated: false };
     const rec = { seq: S.seq, from: S.plan_digest, to: digest, objective_digest: S.objective_digest, authorized_by: ctx.by, actor: actorClass(ctx.by),
-      reason: ctx.reason, candidate_id: c.candidate_id ?? null, deviations: added, diff, diff_truncated: truncated, at: new Date().toISOString() };
+      reason: ctx.reason, candidate_id: c.candidate_id, deviations: added, diff, diff_truncated: truncated, at: new Date().toISOString() };
     S.plan_amendments = [...(S.plan_amendments ?? []), rec];
     if (changed) { S.plan_digest = digest; S.plan_narrative = narrative; }
     for (const d of added) (S.nodes[d.node].deviations ??= []).push(d.path);
     const ev = { run_id: S.run_id, event: 'PLAN_AMENDED', event_id: 'amend-' + randomUUID(), from: rec.from, to: rec.to, objective_digest: rec.objective_digest,
-      authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added, timestamp: rec.at };
+      authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added, diff, diff_truncated: truncated,
+      timestamp: rec.at };
     note(S, 'PLAN_AMENDED', { event_id: ev.event_id, from: rec.from, to: rec.to, actor: rec.actor, deviations: added.length, diff_lines: diff ? diff.split('\n').length : 0 });
     S.outbox.push(ev);
     await E.commit();
@@ -938,11 +962,15 @@ export async function retry(ctx) {
     if (!classedAuthority(S)) throw coded('retry_unsupported', 'this run was initialized before classed authority (ASTF-133): the owner appends the RETRY');
     const unbound = verifyBinding(E);
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
-    const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
-    if (live.length) throw coded('retry_attempts_live', `attempts still live: ${live.join(', ')}`);
-    const predecessor = S.review_chain.at(-1)?.review_execution;
+    requireQuiescent(S, 'retry_attempts_live');
+    const predecessor = S.review_chain.filter(r => r.kind === 'original').at(-1)?.review_execution;
     if (!predecessor) throw coded('retry_refused', 'no review has run: the first original review needs no RETRY');
-    if (S.review_chain.some(r => r.review_execution === ctx.reviewExecution)) throw coded('retry_refused', `review ${ctx.reviewExecution} already ran: name a fresh id`);
+    const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    const rc = retryClass(S, c.candidate_id);
+    if (!rc.eligible) throw coded('retry_refused', `a new original review is not the remedy now: ${rc.why}`);
+    if (rc.reserved && actorClass(ctx.by) !== 'owner') throw coded('retry_reserved', 'a review of this execution failed its security outcome: its RETRY is the owner\'s');
+    const usedIds = JSON.stringify([S.review_chain, S.unit_reviews ?? {}]);
+    if (usedIds.includes(JSON.stringify(ctx.reviewExecution))) throw coded('retry_refused', `review ${ctx.reviewExecution} is already used: name a fresh id`);
     const ev = { run_id: S.run_id, event: 'RETRY', review_execution: ctx.reviewExecution, predecessor, authorized_by: ctx.by, reason: ctx.reason,
       event_id: 'retry-' + randomUUID(), timestamp: new Date().toISOString() };
     note(S, 'RETRY_RECORDED', { review_execution: ev.review_execution, predecessor, actor: actorClass(ctx.by) });

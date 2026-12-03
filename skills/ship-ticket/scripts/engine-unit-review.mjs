@@ -186,7 +186,7 @@ function original(E, input, u, rv, v, bind, candidate) {
     + (rv.awaiting === 'confirmation' ? ': record its targeted confirmation (kind confirmation)' : ': drive runs it')]);
   let retry = null;
   if (rv.terminal) {
-    const found = retryEvent(S, rx, rv.review_execution);
+    const found = retryEvent(S, rx, rv.review_execution, { reserved: true }); // ASTF-133: a unit's RETRY is the owner's
     retry = found.retry;
     if (!retry && found.forged) return no('retry_unauthorized', [`a RETRY for ${rx} appeared while dispatched work could run, so it is not owner authority; `
       + 'once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });

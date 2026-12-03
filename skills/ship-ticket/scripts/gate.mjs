@@ -528,6 +528,8 @@ export function gateReview(input, policy = {}) {
     paths: [...pathsOf(f)], disposition: dispOf(f.id, pr).disposition }));
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
+    // ASTF-133: a RETRY after a failed security or attack review is the owner's (engine-authority retryClass)
+    ...(p.security_outcome === 'FAIL' || p.attack_review_outcome === 'FAIL' ? { security_failed: true } : {}),
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
       second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) } : {}) };
   if (overflow) {
@@ -635,6 +637,8 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
   const accepted = last && (last.kind === 'original' || last.kind === 'confirmation') && last.outcome === 'PASS';
   if (!accepted) add('review_not_accepted');
   if (accepted && current.candidate_id !== last.candidate_id) add('candidate_mismatch');
+  // ASTF-133: a review covers the plan revision it saw; an audited amendment after it (engine `amend`) needs a new review
+  if (accepted && (last.plan_revision ?? 0) !== (state.plan_amendments ?? []).length) add('plan_amended_since_review');
   if (accepted) {
     const graded = last.graded_artifacts ?? chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original')?.graded_artifacts ?? {};
     for (const [k, digest] of Object.entries(graded)) if (current.artifact_digests?.[k] !== digest) add('artifact_changed');

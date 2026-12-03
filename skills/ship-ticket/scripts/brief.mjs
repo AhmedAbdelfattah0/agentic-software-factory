@@ -124,13 +124,15 @@ export function startCheck(planText, { runId, now = Date.now(), bundleDir = null
   }
   // digest
   const d = start.approved_plan_digest;
+  let tip = null; // ASTF-133: the digest the START's recorded amendments advance to
   if (typeof d !== 'string' || !d) add('start_digest_missing', 'START has no approved_plan_digest');
   else {
     let canon = d;
     if (/^sha256-[0-9a-f]{64}$/.test(d)) { canon = d.replace(/^sha256-/, 'sha256:'); warnings.push({ code: 'start_digest_legacy', message: 'approved_plan_digest uses the legacy sha256- prefix; write sha256:<hex>' }); }
     if (/^(sha256[:-])?[0-9a-f]{8,63}$/.test(d)) add('start_digest_truncated', 'approved_plan_digest is truncated (shasum | cut); use `brief.mjs plan-digest`');
     else if (!DIGEST_FORMAT.test(canon)) add('start_digest_format', 'approved_plan_digest must match ^sha256:[0-9a-f]{64}$ (use `brief.mjs plan-digest`, not shasum)');
-    else if (canon !== digest && approvedChain(R.events, runId)?.digest === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
+    else if ((tip = approvedChain(R.events, runId)?.digest) !== canon && tip === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
+    else if (tip !== canon) add('start_amendment_reverted', `recorded PLAN_AMENDED amendments approve ${tip}, but the narrative is ${digest}`);
     else if (canon !== digest) {
       if (wholeFileHashes(planText).has(canon)) add('start_digest_whole_file', 'approved_plan_digest hashes the whole file; the START binds the narrative digest (RUN-STATE body removed): use `brief.mjs plan-digest`');
       else add('start_digest_stale', `approved_plan_digest does not equal the current narrative digest ${digest}; the narrative changed after hashing or the digest was computed another way`);
@@ -677,8 +679,9 @@ function deriveLedger(rounds, perRound, add) {
  * is a transport label: the same checks apply. Documented limit: this detects inconsistency, replay and stale or
  * unrelated results; it cannot authenticate against a host able to fabricate every input.
  */
-function verifyDebate(planText, { bundleDir, repo = null }) {
-  const digest = planDigest(planText); // throws plan_invalid
+function verifyDebate(planText, { bundleDir, repo = null, approvedDigest = null }) {
+  // ASTF-133: the debate confirmed the narrative the START approved; a recorded technical amendment moves the current digest only
+  const digest = approvedDigest ?? planDigest(planText); // throws plan_invalid
   const errors = [], warnings = [];
   const add = (code, message) => errors.push({ code, message });
   const base = { digest, outcome: null, debate_qualified: false, outstanding: [], pending: [], carrier: null, diversity: null, attestation_sha256: null, run_log_metrics: [] };
@@ -972,7 +975,7 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   const lineFile = evidenceBytes(bundleDir, 'attestation.line', want.length);
   if (!lineFile.bytes) { put(lineFile.code, `the retained bundle's attestation.line: ${lineFile.why}`); return; }
   if (!lineFile.bytes.equals(want)) { put('debate_evidence_mismatch', 'the retained attestation.line is not byte-identical to the plan line'); return; }
-  const v = verifyDebate(planText, { bundleDir, repo });
+  const v = verifyDebate(planText, { bundleDir, repo, approvedDigest: typeof start.approved_plan_digest === 'string' ? start.approved_plan_digest.replace(/^sha256-/, 'sha256:') : null });
   for (const e of v.errors) put(e.code, e.message);
   if (added || v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return;
   const need = [...v.outstanding, ...(v.needsLimit ? [LIMIT_ID] : [])];

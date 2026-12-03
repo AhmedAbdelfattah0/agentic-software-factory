@@ -123,7 +123,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
-  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; delete st.authority_model; }); // ASTF-131: nor the runtime pin; ASTF-133: nor the classed authority
+  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; delete st.authority_model; delete st.objective_digest; delete st.plan_narrative; }); // ASTF-131: nor the runtime pin; ASTF-133: nor the classed authority
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -144,6 +144,8 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.match(record.state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete record.state.policy_version; delete record.state.skill_commit;
   assert.equal(record.state.authority_model, 2, 'ASTF-133: init records classed authority'); delete record.state.authority_model;
+  assert.match(record.state.objective_digest, /^sha256:[0-9a-f]{64}$/, 'and the objective digest'); delete record.state.objective_digest;
+  assert.equal(typeof record.state.plan_narrative, 'string', 'and the bound narrative'); delete record.state.plan_narrative;
   record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
   dropProofInputs(record.state);
   const got = normalizer(fx.root)(record);

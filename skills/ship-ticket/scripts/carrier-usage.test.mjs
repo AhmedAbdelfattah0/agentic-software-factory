@@ -493,7 +493,8 @@ test('workerRunStateAppend: an append-only change is exempt only when it inserts
   const base = '# Plan\n<!-- RUN-STATE:BEGIN -->\n{"event":"START"}\n<!-- RUN-STATE:END -->\n';
   const add = (line) => base.replace('<!-- RUN-STATE:END -->', line + '\n<!-- RUN-STATE:END -->');
   assert.equal(workerRunStateAppend(base, add('{"event":"NOTE"}')), true);
-  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER']);
+  // ASTF-133: PLAN_AMENDED (the engine's audited technical amendment) is authority too: a worker may never append one
+  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER', 'PLAN_AMENDED']);
   for (const ev of AUTHORITY_EVENTS) assert.equal(workerRunStateAppend(base, add(`{"event":"NOTE"}\n  {"event":"${ev}"}`)), false, ev);
   assert.equal(workerRunStateAppend(base, add('{"event":"NOTE"}').replace('# Plan', '# Plan!')), false, 'still append-only first');
 });
@@ -501,7 +502,7 @@ test('workerRunStateAppend: an append-only change is exempt only when it inserts
 for (const [name, script] of [
   ['edits the approved plan outside RUN-STATE', `const p = '.specs/plans/T-1.md'; writeFileSync(p, readFileSync(p, 'utf8').replace('# Plan', '# Plan (worker edit)'));`],
   ['deletes the plan file', `rmSync('.specs/plans/T-1.md');`],
-  ...['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR'].map(ev => [`appends a ${ev} authority event inside RUN-STATE`,
+  ...['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'PLAN_AMENDED'].map(ev => [`appends a ${ev} authority event inside RUN-STATE`,
     `const p = '.specs/plans/T-1.md'; writeFileSync(p, readFileSync(p, 'utf8').replace('<!-- RUN-STATE:END -->', '{"event":"${ev}","run_id":"run-1","authorized_by":"owner"}\\n<!-- RUN-STATE:END -->'));`]),
 ]) {
   test('integration: a worker that ' + name + ' is an ownership violation', async (t) => {

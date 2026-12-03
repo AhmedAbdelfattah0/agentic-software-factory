@@ -183,7 +183,7 @@ function record(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !under(p, a.allowed));
+    const outside = changed.filter(p => !under(p, a.allowed) && !(a.exact ?? []).includes(p)); // ASTF-133: a deviation is one exact file
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
@@ -300,7 +300,7 @@ export function completedValid(E, a, env) {
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
-  return changed.every(p => under(p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+  return changed.every(p => under(p, a.allowed) || (a.exact ?? []).includes(p) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
 }
 
 /**
@@ -421,7 +421,7 @@ async function runAttempt(E, job) {
   if (planBefore !== null) writeFileSync(planBeforeFile, planBefore, { mode: 0o600 });
   const a = { attempt_id: id, kind: job.kind, node: item.id, phase: job.phase, provider: cfg.provider, model: plan.model, role: plan.role,
     status: 'intent', resources: [...(job.resources ?? [])], pre_snapshot: pre, pre_snapshot_digest: io.sha(JSON.stringify(pre)),
-    plan_before_file: planBefore === null ? null : planBeforeFile, allowed: job.allowed, excluded: [...job.othersOwned],
+    plan_before_file: planBefore === null ? null : planBeforeFile, allowed: job.allowed, ...(job.exact?.length ? { exact: [...job.exact] } : {}), excluded: [...job.othersOwned],
     envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString() };
   for (const b of E.live.values()) { b.excluded.push(...job.writes); a.excluded.push(...b.writes); }
   E.live.set(id, Object.assign(a, { writes: job.writes }));
@@ -498,11 +498,11 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
-          // ASTF-133: a node may also write its recorded deviations (run-engine.mjs amend); another node's are owned by it
-          const own = [...n.writes, ...(n.deviations ?? [])];
-          const others = [...n.othersOwned, ...Object.values(S.nodes).filter(o => o.id !== n.id).flatMap(o => o.deviations ?? [])];
-          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: own, othersOwned: others,
-            allowed: own, promptFile: n.promptFile, resources: n.resources })
+          // ASTF-133: a node may also write its recorded deviations (run-engine.mjs amend). Another node's deviation is never
+          // excluded from this node's ownership check (amend refuses a path any other node writes or reads), so touching it fails.
+          // a deviation is exactly one file (never a directory prefix)
+          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: [...n.writes, ...(n.deviations ?? [])], othersOwned: n.othersOwned,
+            allowed: n.writes, exact: n.deviations ?? [], promptFile: n.promptFile, resources: n.resources })
             .catch(e => { failure ??= e; }).finally(() => running.delete(n.id)));
         }
       }

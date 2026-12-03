@@ -23,7 +23,10 @@ import { isProxy } from 'node:util/types';
 const BOUND_ON_INIT = ['START', 'DAG_BOUND'];
 
 /** Whether attempt `a` may still be running code ('unknown' is re-probed on its group). */
-const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
+// ASTF-133: a terminal attempt that left its process group unproven gone (engine-quiesce leftover_process) may still run code
+const mayRun = (a, isAlive) => (a.status === 'unknown' || a.leftover_process ? isAlive(a.pgid) !== false : LIVE.includes(a.status));
+/** ASTF-133: whether the last observation proved nothing dispatched could run (the trust rule's own predicate, `through`). */
+export const authorityQuiescent = (S) => (S.authority?.through ?? -1) === (S.attempts ?? []).length;
 
 /**
  * Classify every authority line of `planText` not seen before (trusted or untrusted), then advance
@@ -79,6 +82,32 @@ export function authorizes(S, by, { reserved = false } = {}) {
   return c === 'owner' || (c === 'factory' && !reserved);
 }
 
+/**
+ * ASTF-133 (B-08): whether a RETRY of a new original review may follow the last review of run `S` at `candidate`, and
+ * whether it is reserved for the owner. Eligible only when a new original review is the remedy: an accepted PASS whose
+ * candidate moved or whose plan was amended since, a terminal (overflow) or repair-less original FAIL or a FAILed
+ * confirmation once the candidate changed. A FAIL with its repair or confirmation still owed is not eligible (the bounded
+ * loop continues). Reserved when a review of the current execution failed its security or attack outcome.
+ * -> { eligible, reserved, why }
+ */
+export function retryClass(S, candidate) {
+  const chain = S.review_chain ?? [], last = chain.at(-1);
+  if (!last) return { eligible: false, reserved: false, why: 'no review has run' };
+  const start = chain.map(r => r.kind).lastIndexOf('original');
+  const reserved = chain.slice(Math.max(0, start)).some(r => r.security_failed === true);
+  const revision = (S.plan_amendments ?? []).length;
+  const out = (eligible, why) => ({ eligible, reserved, why });
+  if (last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind))
+    return last.candidate_id !== candidate || (last.plan_revision ?? 0) !== revision ? out(true, 'the reviewed candidate or plan moved')
+      : out(false, 'the last review PASSed on the current candidate and plan');
+  // a FAIL's new review must judge changed work (the progress rule): re-sampling a reviewer on the same candidate is the owner's
+  const changed = last.candidate_id !== candidate ? null : 'the candidate is the one that FAILed: change the work first (a re-review of the same candidate is the owner\'s)';
+  if (last.kind === 'original' && last.outcome === 'FAIL') return !(last.overflow || !(last.fix_findings ?? []).length) ? out(false, 'the FAIL\'s finding-bound repair is owed')
+    : changed ? out(false, changed) : out(true, 'a terminal or repair-less FAIL, on changed work');
+  if (last.kind === 'confirmation' && last.outcome === 'FAIL') return changed ? out(false, changed) : out(true, 'a FAILed confirmation, on changed work');
+  return out(false, `the ${last.kind} record still owes its next step`);
+}
+
 /** Trusted authority events of `kind` (parsed), in observation order. */
 export const trustedEvents = (S, kind) => (S.authority?.trusted ?? []).map(l => JSON.parse(l)).filter(e => e.event === kind);
 
@@ -89,9 +118,9 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
  * The trusted RETRY of this run authorizing original review `rx` after `predecessor` (a final or a
  * unit review execution), or null; `forged` counts untrusted matches.
  */
-export function retryEvent(S, rx, predecessor) {
-  // a RETRY authorizes a new original review only: routine technical work (the review must still pass), so `factory` suffices
-  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by);
+export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
+  // a RETRY of a final review is routine (the gate re-checks retryClass for a factory one); a unit's RETRY is the owner's (`reserved`)
+  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
   return { retry: trustedEvents(S, 'RETRY').find(match) ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }
 
@@ -260,12 +289,12 @@ export function testKindWaivers(S, candidate, sets) {
       const subject = own(e, 'requirement');
       const fields = TK_FIELDS.map(k => own(e, k));
       if (!(typeof subject === 'string' && TK_SUBJECT.test(subject)) || !fields.every(nonEmpty)) { if (l.trusted) ignored.malformed++; continue; }
-      // ASTF-133: a waiver is reserved for the owner; a classed run's line of another class is reported unauthorized
-      if (classedAuthority(S) && !authorizes(S, own(e, 'authorized_by'), { reserved: true })) { forged.add(subject); continue; }
       const [run, cand, dig] = fields;
       if (run !== runId || cand !== candidate || normDigest(dig) !== wantDigest) { if (l.trusted) ignored.foreign++; continue; }
       if (!req.has(subject)) { if (l.trusted) ignored.not_required++; continue; }
       if (!l.trusted) { forged.add(subject); continue; }
+      // ASTF-133: a waiver is reserved for the owner; a classed run's matching line of another class is reported unauthorized
+      if (classedAuthority(S) && !authorizes(S, own(e, 'authorized_by'), { reserved: true })) { forged.add(subject); continue; }
       // design: P2 applies protection first (the caller's recomputed set); a protected subject is never waived by a trusted line
       if (protectedSet.has(subject)) { ignored.protected++; continue; }
       waived.add(subject);

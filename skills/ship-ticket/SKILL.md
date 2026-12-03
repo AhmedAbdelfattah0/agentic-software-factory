@@ -676,9 +676,11 @@ The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
-under the corrective-iteration rule; a security finding, drift, a moved base,
-units, an ownership conflict or an overflow FAIL stays with the owner. There is
+non-security confirmation FAIL gets a Factory `RETRY` (`run-engine.mjs retry --by factory:bounded-retry` once the work changed,
+bounded by the progress rule; the round total is telemetry) under the corrective-iteration rule, and so do an overflow FAIL,
+post-freeze drift, a moved base or candidate and an audited plan amendment (ASTF-133; the engine refuses a factory RETRY while a
+repair is owed or of the very candidate that FAILed). A failed security or attack review, units and an ownership conflict stay
+with the owner. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
@@ -961,7 +963,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, the owner's for drift, security or a moved base) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, drift, a moved base and a plan amendment included; the owner's for security) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay

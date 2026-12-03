@@ -106,7 +106,7 @@ test('journal: fixed op ids, intent before effect, ambiguous never replayed, bou
 });
 
 test('journal: every authority event is refused anywhere in a record (§8 P3: SECURITY_WAIVER append refused)', async (t) => {
-  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER']);
+  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER', 'PLAN_AMENDED']); // ASTF-133
   for (const ev of AUTHORITY_EVENTS) {
     assert.throws(() => assertNoAuthority({ a: [{ event: ev }] }), /authority_refused/, ev);
     assert.throws(() => assertNoAuthority({ kind: ev }), /authority_refused/, ev);

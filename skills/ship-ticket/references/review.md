@@ -539,8 +539,9 @@ total round count is reported, never a stop (D11). Owner approval is required wh
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
 review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier. An
-overflow FAIL (`review_terminal`) and a `RETRY` that serves post-freeze drift, a moved base or a moved candidate are
-the Factory's (ASTF-133). For Factory-dev
+overflow FAIL (`review_terminal`) and a `RETRY` that serves post-freeze drift, a moved base, a moved candidate or an
+audited plan amendment are the Factory's once the work changed (ASTF-133; the engine refuses a factory RETRY while a
+repair is owed, of the candidate that FAILed, or after a failed security or attack review: `retry_reserved`). For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
 Never waive a failing
 mandatory gate, never downgrade a severity to meet the limit, and never treat the escalation as approval to

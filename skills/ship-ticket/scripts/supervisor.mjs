@@ -167,20 +167,6 @@ export async function requestAuthority(J, key, event, why) {
   return { refused: true, needs: event };
 }
 
-/**
- * ASTF-133 (B-08): the review execution a trusted, not yet used RETRY of a classed run authorizes after the last review of the
- * chain (`retry --by factory` or the owner's line), or null.
- */
-export function pendingRetry(S) {
-  const chain = S?.review_chain ?? [], last = chain.at(-1)?.review_execution;
-  if (S?.authority_model !== 2 || !last) return null;
-  const used = new Set(chain.map(r => r.review_execution));
-  for (const line of S.authority?.trusted ?? []) {
-    let e; try { e = JSON.parse(line); } catch { continue; }
-    if (e.event === 'RETRY' && e.run_id === S.run_id && e.predecessor === last && !used.has(e.review_execution)) return e.review_execution;
-  }
-  return null;
-}
 /** The bound of each `run-engine retry` call (it reads the state and appends one RUN-STATE line). */
 export const RETRY_BOUND_MS = 60 * 1000;
 /**
@@ -189,9 +175,10 @@ export const RETRY_BOUND_MS = 60 * 1000;
  * rx-<chain length + 1>. A refusal Blocks the ticket alone. -> { retried: <id> } | { blocked }.
  */
 export async function retryViaEngine(J, t, S, why, { run = spawnSync, timeout = RETRY_BOUND_MS } = {}) {
-  const used = new Set((S?.review_chain ?? []).map(r => r.review_execution));
-  let n = used.size + 1;
-  while (used.has(`rx-${n}`)) n++;
+  // ids already used by the final chain or any unit review (the engine refuses a used id too)
+  const text = JSON.stringify([S?.review_chain ?? [], S?.unit_reviews ?? {}]);
+  let n = (S?.review_chain ?? []).length + 1;
+  while (text.includes(JSON.stringify(`rx-${n}`))) n++;
   const rx = `rx-${n}`;
   const r = run(process.execPath, [RUN_ENGINE, 'retry', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--review-execution', rx,
     '--reason', why, '--by', 'factory:supervisor'], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
@@ -811,10 +798,8 @@ async function stepTicket(J, ctx, t) {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
     if (kind === 'original' && (S?.review_chain ?? []).length) {
-      // ASTF-133: a classed run reviews under its trusted RETRY, or records a Factory one first; an older run asks the owner
-      const authorized = pendingRetry(S);
-      if (authorized) return review(J, ctx, t, S, { kind, rx: authorized, facts: n.facts ?? {} });
-      if (S?.authority_model === 2) return retryViaEngine(J, t, S, 'a new original review after one already ran');
+      // ASTF-133: next names the execution a trusted, eligible RETRY authorizes (engine-accepted review_owed); the gate re-checks it
+      if (S?.authority_model === 2 && n.command.input?.review_execution) return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
       return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
     }
     return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });

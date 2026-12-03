@@ -47,30 +47,52 @@ export function planNarrativeDigest(text) {
 }
 
 /**
- * ASTF-133: the approved business objective of a plan narrative, the part no technical amendment may change. It covers the
- * text before the first `## ` heading (title, header, shape), `## 1.` (what & why), `### 3a.` (security risk assessment),
- * `### 3b.` (impact and check applicability), `## 5.` (not in this ticket) and `## 7.` (the planning debate and its owner
- * dispositions); each section runs to the next heading of its level or higher. Everything else (`## 2.` integration contract,
- * DAG table and scope contract, `## 3.` risks, `## 4.` proof, `## 6.`, `## 8.` routing) is technical. A narrative without a
- * `## 1.` or a `## 5.` heading is all objective (fail closed: every edit is a business edit).
+ * ASTF-133: the approved business objective of a plan narrative, the part no technical amendment may change: the text
+ * before the first `## ` heading (title, header, shape), `## 1.` (what & why), `### Integration contract` (the operations
+ * the change exposes), `### 3a` (security risk assessment), `### 3b` (impact and check applicability), `## 5.` (not in
+ * this ticket), `## 7.` (the planning debate and its owner dispositions) and `## 8.` (proof and review routing). Each
+ * section runs to the next heading of its level or higher; a `#` line inside a code fence is not a heading. `## 4.` (how
+ * it is proved) is ADD-ONLY (planSections `additive`: a line may be added, never removed or changed). The rest (`### Execution
+ * DAG` with its scope contract block, `## 3.` risks, `## 6.`, any other section) is technical. The security-plan block, the
+ * security-pairs line and the debate-dispositions line are objective wherever they sit. A narrative missing any protected
+ * heading, or holding one twice, is all objective (fail closed: every edit is a business edit).
  */
-export const OBJECTIVE_SECTIONS = [/^## 1\./, /^### 3a\./, /^### 3b\./, /^## 5\./, /^## 7\./];
-export function objectiveDigest(text) {
+export const OBJECTIVE_SECTIONS = [/^## 1\b/, /^### Integration contract\b/, /^### 3a\b/, /^### 3b\b/, /^## 5\b/, /^## 7\b/, /^## 8\b/];
+/** Owner-approved machine lines, protected wherever they sit (the §3a security block and pairs line, the debate dispositions). */
+const OBJECTIVE_LINES = /^(?:\s*<!-- security-plan:|security-pairs\b|debate-dispositions-v1:)/;
+export const ADDITIVE_SECTIONS = [/^## 4\./];
+function narrativeLines(text) {
   const b = text.indexOf(BEGIN), e = text.indexOf(END);
   if (b < 0 || e < b) throw coded('plan_invalid', 'plan has no RUN-STATE block');
-  const narrative = text.slice(0, b) + text.slice(e + END.length);
-  const lines = narrative.split('\n');
-  const level = (l) => /^(#{1,6}) /.exec(l)?.[1].length ?? 0;
-  if (!lines.some(l => /^## 1\./.test(l)) || !lines.some(l => /^## 5\./.test(l))) return sha(JSON.stringify(['whole', narrative]));
-  const parts = [lines.slice(0, Math.max(0, lines.findIndex(l => level(l) === 2))).join('\n')];
-  lines.forEach((l, i) => {
-    if (!OBJECTIVE_SECTIONS.some(re => re.test(l))) return;
-    const lv = level(l);
-    let j = i + 1;
-    while (j < lines.length && !(level(lines[j]) && level(lines[j]) <= lv)) j++;
-    parts.push(lines.slice(i, j).join('\n'));
+  return (text.slice(0, b) + text.slice(e + END.length)).split('\n').map(l => l.replace(/\r$/, ''));
+}
+/** -> { whole, preamble, objective: [section text], additive: [[line]] } of a plan text (see OBJECTIVE_SECTIONS). */
+export function planSections(text) {
+  const lines = narrativeLines(text);
+  let fence = null;
+  const level = lines.map((l) => {
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
+    if (f) { if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; return 0; }
+    return fence ? 0 : /^(#{1,6}) /.exec(l)?.[1].length ?? 0;
   });
-  return sha(JSON.stringify(['sections', parts]));
+  const span = (i) => { let j = i + 1; while (j < lines.length && !(level[j] && level[j] <= level[i])) j++; return lines.slice(i, j); };
+  const heads = (res) => lines.map((l, i) => (level[i] && res.some(re => re.test(l)) ? i : -1)).filter(i => i >= 0);
+  // fail closed: every protected heading must be present exactly once, or the whole narrative is the objective
+  const whole = OBJECTIVE_SECTIONS.some(re => lines.filter((l, i) => level[i] && re.test(l)).length !== 1);
+  const first = level.findIndex(lv => lv === 2);
+  return { whole, lines, preamble: lines.slice(0, first < 0 ? lines.length : first).join('\n'),
+    objective: [...heads(OBJECTIVE_SECTIONS).map(i => span(i).join('\n')), ...lines.filter(l => OBJECTIVE_LINES.test(l))],
+    additive: heads(ADDITIVE_SECTIONS).map(span) };
+}
+export function objectiveDigest(text) {
+  const p = planSections(text);
+  return p.whole ? sha(JSON.stringify(['whole', p.lines.join('\n')])) : sha(JSON.stringify(['sections', p.preamble, p.objective]));
+}
+/** ASTF-133: whether `after` keeps every add-only section of `before` (same count, each old line kept in order). */
+export function additiveKept(before, after) {
+  const a = planSections(before).additive, b = planSections(after).additive;
+  if (a.length !== b.length) return false;
+  return a.every((old, k) => { let j = 0; for (const l of b[k]) if (j < old.length && l === old[j]) j++; return j === old.length && b[k][0] === old[0]; });
 }
 
 /** ASTF-133: a line diff of two texts for an amendment record: ['-old', '+new', '@@ <line>'] lines, at most `max` bytes. */
