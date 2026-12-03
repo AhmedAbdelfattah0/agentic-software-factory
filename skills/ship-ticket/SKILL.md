@@ -241,8 +241,8 @@ table, and an in-flight worker is not one of them.
   not approval.
 - Branch before the first repository write, including the plan artifact. Never
   implement on the default branch.
-- The approved Design Contract names every file that may change. On an engine run before its first
-  review, another path that adds no business surface is a technical deviation the Factory records itself
+- The approved Design Contract names every file that may change. On an engine run during its build,
+  another path that adds no business surface is a technical deviation the Factory records itself
   (`run-engine.mjs amend --deviation <node>=<path> --reason <why> --by factory`, ASTF-133) and
   that is reviewed with the candidate. A path that raises a business surface (a new route, auth or
   migration: `amend_business_surface`), a path another node owns, a change to the business objective,
@@ -870,8 +870,8 @@ data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
 owner for an owner-reserved class (security, a business-objective or business-surface change,
-a security `RETRY`, a security waiver or addendum, any security review or finding; a drift, base or
-moved-candidate `RETRY` and a technical amendment are the Factory's, ASTF-133), for any category listed above, when the cause
+a security or moved-base `RETRY`, a security waiver or addendum, any security review or finding; a drift
+or moved-candidate `RETRY` and a technical amendment during the build are the Factory's, ASTF-133), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
@@ -972,7 +972,7 @@ message look like completion.
   missing idempotent external operation. Never rerun REVIEW.
 - Changed business scope or objective, a business-surface Design Contract expansion, or an
   approved plan whose objective sections changed: return to human approval. A technical adjustment of
-  an initialized run before its first review (the Execution DAG prose, the risk table, the rejected
+  an initialized run during its build (the Execution DAG prose, the risk table, the rejected
   alternative, an added proof line, or a path deviation) is not this case: the Factory records it with `run-engine.mjs amend`
   (an audited amendment bound to the objective digest, the candidate and its actor class; no new START).
   On Claude that means re-entering Plan Mode (`EnterPlanMode`), updating the plan
@@ -989,11 +989,11 @@ message look like completion.
   review profile change; even a deterministic completion goes through
   `ExitPlanMode`, and derived sections are never auto-approved. After `init`, any
   narrative change needs a new approved START/run unless it is a recorded technical
-  amendment (`run-engine.mjs amend`, before the first review; an unrecorded edit is `approval_mismatch`,
-  an objective edit `amend_objective_changed`, any edit once a review ran `amend_frozen`;
+  amendment (`run-engine.mjs amend`, during the build; an unrecorded edit is `approval_mismatch`,
+  an objective edit `amend_objective_changed`, any edit once the build is complete `amend_frozen`;
   [execution-harness.md](references/execution-harness.md)): a Factory-internal defect or corrective
   work in a technical section of an initialized run is amended and recorded without `ExitPlanMode`
-  until the first review; otherwise the bullet above applies.
+  while the build runs; otherwise the bullet above applies.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.

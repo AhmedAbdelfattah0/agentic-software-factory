@@ -75,14 +75,16 @@ export function planSections(text) {
     if (f) { if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; return true; }
     return fence !== null;
   });
-  const level = lines.map((l, i) => (fenced[i] ? 0 : /^(#{1,6}) /.exec(l)?.[1].length ?? 0));
-  const whole = REQUIRED_SECTIONS.some(re => lines.filter((l, i) => level[i] && re.test(l)).length !== 1);
+  // a Markdown ATX heading: up to three spaces of indentation, 1-6 '#', then a space, a tab or the end of the line
+  const level = lines.map((l, i) => (fenced[i] ? 0 : /^ {0,3}(#{1,6})(?:[ \t]|$)/.exec(l)?.[1].length ?? 0));
+  const title = (l) => l.replace(/^ {0,3}(#{1,6})[ \t]*/, '$1 ').replace(/[ \t]+/g, ' ');
+  const whole = REQUIRED_SECTIONS.some(re => lines.filter((l, i) => level[i] && re.test(title(l))).length !== 1);
   // the class of each line: the innermost enclosing heading decides (technical, additive, or objective)
   const kind = [], stack = [];
   lines.forEach((l, i) => {
     if (level[i]) {
       while (stack.length && stack.at(-1).lv >= level[i]) stack.pop();
-      const k = TECHNICAL_SECTIONS.some(re => re.test(l)) ? 'technical' : ADDITIVE_SECTIONS.some(re => re.test(l)) ? 'additive' : 'objective';
+      const k = TECHNICAL_SECTIONS.some(re => re.test(title(l))) ? 'technical' : ADDITIVE_SECTIONS.some(re => re.test(title(l))) ? 'additive' : 'objective';
       stack.push({ lv: level[i], k });
       kind.push(k === 'additive' ? 'objective' : k); // the heading line itself stays objective
       return;
@@ -90,7 +92,7 @@ export function planSections(text) {
     kind.push(fenced[i] || OBJECTIVE_LINES.test(l) ? 'objective' : stack.at(-1)?.k ?? 'objective');
   });
   const additive = [];
-  lines.forEach((l, i) => { if (level[i] && ADDITIVE_SECTIONS.some(re => re.test(l))) additive.push([]); else if (kind[i] === 'additive' && additive.length) additive.at(-1).push(l); });
+  lines.forEach((l, i) => { if (level[i] && ADDITIVE_SECTIONS.some(re => re.test(title(l)))) additive.push([]); else if (kind[i] === 'additive' && additive.length) additive.at(-1).push(l); });
   return { whole, lines, objective: lines.map((l, i) => (kind[i] === 'objective' ? l : null)), additive };
 }
 export function objectiveDigest(text) {

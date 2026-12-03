@@ -223,7 +223,8 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   const canon = (p) => { const c = canonPath(p); if (c === null) invalid ??= String(p); return c; };
   const R = candidateReader(root, commit, S.pinned_exclusions ?? []);
   const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
-  const own = (n.writes ?? []).map(w => canonPath(w) ?? w), impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []).map(w => canonPath(w) ?? w);
+  // ASTF-133: a recorded deviation (one exact file) is part of its node's ownership
+  const own = [...(n.writes ?? []), ...(n.deviations ?? [])].map(w => canonPath(w) ?? w), impl = transitiveDependents(S, node).flatMap(d => [...(S.nodes[d].writes ?? []), ...(S.nodes[d].deviations ?? [])]).map(w => canonPath(w) ?? w);
   const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];
   const add = (path, from) => { if (path === null || from === null || overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
@@ -605,8 +606,8 @@ function redInvalid(X, N, d, t) {
   if (!ev) return null;
   if (t.kind === 'base') return { changed: [], moved: true };
   if (!ev.base_commit) return { changed: [], moved: true };
-  const impl = transitiveDependents(N, d).flatMap(k => N.nodes[k].writes ?? []).map(w => canonPath(w) ?? w);
-  const own = (N.nodes[d].writes ?? []).map(w => canonPath(w) ?? w); // unfiltered: the implementation exclusion is per changed path (below), as in redOverlay
+  const impl = transitiveDependents(N, d).flatMap(k => [...(N.nodes[k].writes ?? []), ...(N.nodes[k].deviations ?? [])]).map(w => canonPath(w) ?? w);
+  const own = [...(N.nodes[d].writes ?? []), ...(N.nodes[d].deviations ?? [])].map(w => canonPath(w) ?? w); // unfiltered: the implementation exclusion is per changed path (below), as in redOverlay
   const touched = t.candidate_delta.map(x => x.path).filter(p => own.some(w => overlap(p, w)) && !impl.some(i => overlap(p, i)));
   const what = redChanges(X, ev);
   if (!what && !touched.length) return null;
@@ -716,7 +717,9 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   }
   {
     const writes = Object.values(S.nodes).flatMap(n => [...(n.writes ?? []), ...(n.redSpecs ?? []).map(s => (isObj(s) ? s.file : s)).filter(nonEmpty)]);
-    const exact = requiredArtifacts(S.risk_labels, S.ticket); // D-13: a ui run's own design-parity artifact, matched by EXACT path (never overlap/prefix); no node may write under .specs
+    // D-13: a ui run's own design-parity artifact, matched by EXACT path (never overlap/prefix); no node may write under .specs.
+    // ASTF-133: so are the recorded deviations (each one exact file)
+    const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...Object.values(S.nodes).flatMap(n => n.deviations ?? [])];
     const outside = changed.filter(p => !exact.includes(p) && !writes.some(w => overlap(p, w)));
     if (outside.length) return no('succession_out_of_scope', [`changed path(s) outside every node's approved writes: ${outside.join(', ')}: out-of-scope drift is the owner's (unchanged route)`]);
   }

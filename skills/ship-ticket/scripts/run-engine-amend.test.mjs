@@ -33,6 +33,9 @@ const SECTIONS = '## 1. What & why (read this first)\nThe customer sees the tota
   + '## 4. How I\'ll prove it works\n- a unit test of the total\n\n'
   + '## 5. Not in this ticket\n- refunds\n\n## 6. Rejected alternative\nnone\n\n## 7. Cross-model planning debate\nConverged.\n\n'
   + '## 8. Proof and review routing\n| builder | sonnet |\n\n';
+/** Two nodes (b after a), so a drive --until a leaves the build open: amend's window (it is frozen once every node is done). */
+const BUILD = { nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }],
+  behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'b1' } } } };
 const codes = (r) => (r.out?.judgments ?? []).map(j => j.code);
 const edit = (fx, from, to) => writeFileSync(fx.planFile, readFileSync(fx.planFile, 'utf8').replace(from, to));
 const amend = (fx, flags = {}, devs = []) => {
@@ -47,16 +50,16 @@ const refusedWith = (r, code) => { assert.notEqual(r.status, 0, r.stdout); asser
 const runState = (fx) => parseRunState(readFileSync(fx.planFile, 'utf8')).events;
 
 test('(b)(f) a technical plan edit continues as a recorded, audited amendment; an unrecorded edit and an objective edit stop', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS });
+  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, ...BUILD });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.cli('drive').out.outcome, 'done');
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
   const S0 = fx.readState();
   assert.equal(S0.authority_model, 2, 'init records classed authority');
   assert.equal(S0.objective_digest, objectiveDigest(readFileSync(fx.planFile, 'utf8')));
 
   // an unrecorded technical edit is still an approval_mismatch (the 690fb03 behaviour, now with its remedy named)
   edit(fx, '- a unit test of the total', '- a unit test of the total\n- a property test of rounding');
-  const unrecorded = fx.cli('drive');
+  const unrecorded = fx.cli('drive', { until: 'a' });
   assert.deepEqual(codes(unrecorded), ['approval_mismatch'], unrecorded.stdout);
   assert.match(unrecorded.stdout, /run-engine amend/);
 
@@ -82,7 +85,7 @@ test('(b)(f) a technical plan edit continues as a recorded, audited amendment; a
   assert.ok(!cliCheck.errors.some(e => /start_amendment/.test(e.code)), JSON.stringify(cliCheck));
   assert.equal(boundDigestOf({ worktree: fx.repo, key: 'T-1', run_id: 'run-1' }), a.out.amendment.to);
   assert.equal(boundDigestOf({ worktree: fx.repo, key: 'T-1', run_id: 'run-2' }), null, 'another run\'s state binds nothing');
-  const after = fx.cli('drive');
+  const after = fx.cli('drive', { until: 'a' });
   assert.equal(after.status, 0, after.stdout);
   assert.deepEqual(codes(after), [], 'the run continues on the amended plan');
 
@@ -93,7 +96,7 @@ test('(b)(f) a technical plan edit continues as a recorded, audited amendment; a
 
   // a second unrecorded edit after the amendment stops again
   edit(fx, 'Node a writes src/a.txt.', 'Node a writes src/a.txt (twice).');
-  assert.deepEqual(codes(fx.cli('drive')), ['approval_mismatch']);
+  assert.deepEqual(codes(fx.cli('drive', { until: 'a' })), ['approval_mismatch']);
   edit(fx, 'Node a writes src/a.txt (twice).', 'Node a writes src/a.txt.');
 
   // the business objective: every protected section refuses a recorded amendment too
@@ -110,11 +113,15 @@ test('(b)(f) a technical plan edit continues as a recorded, audited amendment; a
     edit(fx, from, to);
     refusedWith(amend(fx, { reason: 'try to widen', by: 'factory' }), 'amend_objective_changed');
     refusedWith(amend(fx, { reason: 'owner widening', by: 'owner' }), 'amend_objective_changed'); // re-approval, not an amendment
-    assert.deepEqual(codes(fx.cli('drive')), ['approval_mismatch'], from);
+    assert.deepEqual(codes(fx.cli('drive', { until: 'a' })), ['approval_mismatch'], from);
     edit(fx, to, from);
   }
-  assert.deepEqual(codes(fx.cli('drive')), [], 'restored: the amended plan is bound again');
+  assert.deepEqual(codes(fx.cli('drive', { until: 'a' })), [], 'restored: the amended plan is bound again');
   refusedWith(amend(fx, { reason: 'nothing changed', by: 'factory' }), 'amend_nothing');
+  // once the build is complete the plan is frozen: reviewers are dispatched on it (they are not engine attempts)
+  assert.equal(fx.cli('drive').out.outcome, 'done');
+  edit(fx, '- a unit test of the total', '- a unit test of the total\n- one more');
+  refusedWith(amend(fx, { reason: 'too late', by: 'factory' }), 'amend_frozen');
 });
 
 test('(a) a technical path outside the Design Contract proceeds as a recorded deviation; a route or another node\'s path stops', { skip: WIN_SKIP }, (t) => {
@@ -148,16 +155,19 @@ test('(a) a technical path outside the Design Contract proceeds as a recorded de
   assert.equal(d.out.amendment.from, d.out.amendment.to, 'a deviation alone keeps the plan digest');
   assert.deepEqual(approvedChain(runState(fx), 'run-1').deviations, [{ node: 'a', path: 'src/a-helper.txt' }]);
 
+  // the approved scope contract is objective: widening its supporting entries is the owner's
+  edit(fx, '"supporting":[]', '"supporting":["src"]');
+  refusedWith(amend(fx, { reason: 'widen supporting', by: 'factory' }), 'amend_objective_changed');
+  edit(fx, '"supporting":["src"]', '"supporting":[]');
+
+  // a technical amendment while the build is open (node a failed): the risk table
+  edit(fx, '| rounding | wrong total | test it |', '| rounding | wrong total | test it twice |');
+  assert.equal(amend(fx, { reason: 'risk note', by: 'factory' }).status, 0);
   assert.equal(fx.cli('mark', { node: 'a', transition: 'failed->pending', reason: 'rerun after the recorded deviation' }).status, 0);
   const rerun = fx.cli('drive');
   assert.equal(rerun.out.outcome, 'done', rerun.stdout);
   assert.deepEqual(codes(rerun), []);
   assert.deepEqual(fx.readState().nodes.a.deviations, ['src/a-helper.txt']);
-
-  // the approved scope contract is objective: widening its supporting entries is the owner's
-  edit(fx, '"supporting":[]', '"supporting":["src"]');
-  refusedWith(amend(fx, { reason: 'widen supporting', by: 'factory' }), 'amend_objective_changed');
-  edit(fx, '"supporting":["src"]', '"supporting":[]');
 
   // the scope check takes deviations from the ENGINE's state, never from a raw RUN-STATE line dispatched code could append
   const tip = fx.readState().plan_digest;
@@ -171,9 +181,7 @@ test('(a) a technical path outside the Design Contract proceeds as a recorded de
   assert.equal(cls['src/forged.txt'], 'material', scope.stdout);
   assert.equal(cls['src/a-helper.txt'], 'planned', scope.stdout);
 
-  // a technical amendment, then the original narrative restored: the scope check refuses the obsolete narrative
-  edit(fx, '| rounding | wrong total | test it |', '| rounding | wrong total | test it twice |');
-  assert.equal(amend(fx, { reason: 'risk note', by: 'factory' }).status, 0);
+  // the original narrative restored after the technical amendment: the scope check refuses the obsolete narrative
   edit(fx, '| rounding | wrong total | test it twice |', '| rounding | wrong total | test it |');
   const stale = spawnSync(process.execPath, [SCOPE_CLI, 'check', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--base', 'HEAD', '--plan', fx.planFile,
     '--dag', fx.dagFile], { encoding: 'utf8', env: fx.env });
@@ -194,9 +202,9 @@ test('(a) a node with a deviation never runs beside another node, so the shared 
 });
 
 test('an amended plan binds the first review to the plan it was dispatched on; audit text never carries a plan-block keyword', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS });
+  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, ...BUILD });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.cli('drive').out.outcome, 'done');
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
   refusedWith(amend(fx, { reason: 'mentions the scope-contract block', by: 'factory' }), 'amend_refused');
   refusedWith(amend(fx, { reason: 'two\nlines', by: 'factory' }), 'amend_refused');
   edit(fx, '- a unit test of the total', '- a unit test of the total\n- a new proof obligation');
@@ -204,6 +212,8 @@ test('an amended plan binds the first review to the plan it was dispatched on; a
   assert.equal(a.status, 0, a.stderr);
   const ev = runState(fx).find(e => e.event === 'PLAN_AMENDED');
   assert.ok(ev.diff_sha256 && !('diff' in ev), 'RUN-STATE carries the diff digest; the state record keeps the diff');
+  refusedWith(amend(fx, { reason: 'a docs helper', by: 'factory' }, ['a=docs/scope-contract.md']), 'amend_refused'); // a keyword in any field
+  assert.equal(fx.cli('drive').out.outcome, 'done');
   const c = fx.candidate();
   assert.equal(fx.gate('review', passReview('rx-1', c)).out?.code, 'review_plan_stale', 'reviewers dispatched before the amendment are not credited');
   assert.equal(fx.gate('review', { ...passReview('rx-1', c), plan_digest: a.out.amendment.to }).status, 0);
@@ -391,4 +401,40 @@ test('wave binding: an amended ticket plan binds only when its engine state bind
   const amended = plan(after, [start, { run_id: 'run-T1', event: 'PLAN_AMENDED', from, to }]);
   assert.equal(checkBinding(m, d, { T1: amended }, { bound: () => to }).tickets.T1.ok, true);
   assert.match(checkBinding(m, d, { T1: amended }, { bound: () => null }).tickets.T1.reason, /start_amendment_unbound/, 'a raw line alone binds nothing');
+});
+
+test('round-4 regressions: an indented objective heading stays objective; a done node that gains a deviation re-runs; RETRY delivery is idempotent; an unreadable binding fails', { skip: WIN_SKIP }, async (t) => {
+  const { BOUND_UNREADABLE } = await import('./brief.mjs');
+  const { chmodSync } = await import('node:fs');
+  const base = `# P\n\n${SECTIONS}<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;
+  const indented = base.replace('### 3b. Impact', ' ### 3b. Impact'); // valid Markdown: up to three spaces
+  assert.notEqual(objectiveDigest(indented.replace('| pricing changes | planned |', '| never | planned |')), objectiveDigest(indented),
+    'an indented ### 3b under Risks is objective, not technical');
+
+  const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, ...BUILD });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
+  assert.equal(fx.readState().nodes.a.state, 'done');
+  assert.equal(amend(fx, { reason: 'helper', by: 'factory' }, ['a=src/a-helper.txt']).status, 0);
+  assert.equal(fx.readState().nodes.a.state, 'stale', 'its evidence never covered the new file: it re-runs');
+  assert.equal(fx.cli('drive').out.outcome, 'done');
+
+  assert.ok(startCheck(readFileSync(fx.planFile, 'utf8'), { runId: 'run-1', boundDigest: BOUND_UNREADABLE }).errors.some(e => e.code === 'start_binding_unreadable'));
+
+  // RETRY delivery fails (the plan file cannot be written): the second call re-delivers the same event, never a duplicate
+  const c = fx.candidate();
+  assert.equal(fx.gate('review', { ...passReview('rx-1', c), plan_digest: fx.readState().plan_digest }).status, 0); // an amended run names its plan
+  writeFileSync(join(fx.repo, 'src', 'late.txt'), 'moved');
+  const plansDir = join(fx.repo, '.specs', 'plans');
+  chmodSync(plansDir, 0o555); // the append writes a temp file and renames it: a read-only directory fails it
+  try {
+    const first = fx.cli('retry', { 'review-execution': 'rx-2', reason: 'moved', by: 'factory' });
+    assert.equal(first.out?.delivered, false, first.stdout + first.stderr);
+    const again = fx.cli('retry', { 'review-execution': 'rx-2', reason: 'moved', by: 'factory' });
+    assert.equal(again.out?.retry?.event_id, first.out.retry.event_id, 'the same pending event');
+    assert.equal(fx.readState().outbox.filter(e => e.event === 'RETRY').length, 1);
+  } finally { chmodSync(plansDir, 0o755); }
+  const delivered = fx.cli('retry', { 'review-execution': 'rx-2', reason: 'moved', by: 'factory' });
+  assert.equal(delivered.out?.delivered, true, delivered.stdout + delivered.stderr);
+  assert.equal(runState(fx).filter(e => e.event === 'RETRY').length, 1, 'exactly one RETRY reaches RUN-STATE');
 });

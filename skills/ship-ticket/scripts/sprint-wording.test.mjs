@@ -77,7 +77,7 @@ test('M1: a dependent ticket is planned up front and approved once; waiting is a
   has(sprint, 'A dependent ticket is planned up front in the same unified plan and approved in the same single approval, with its START written like the others.');
   has(sprint, 'Its queue state is `waiting` until its dependency holds (`dep_mode`); it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
   // ASTF-133: a technical adjustment after the merge is a recorded Factory amendment; only a business change returns to the owner
-  has(sprint, 'a technical adjustment (contract detail, files, test plan, proof) is recorded by the Factory as an audited amendment (`run-engine amend`, ASTF-133) and the ticket continues');
+  has(sprint, 'a technical adjustment during its build (the Execution DAG prose, a risk, an added proof line, a path deviation) is recorded by the Factory as an audited amendment (`run-engine amend`, ASTF-133) and the ticket continues');
   has(sprint, 'a change to the business objective, a new business surface or a security waiver returns the ticket to the owner for reapproval.');
   has(sprint, 'A ticket whose plan cannot be written before its dependency exists is not plannable in the batch and needs its own plan approval later.');
   has(plan, 'A dependent ticket is planned UP FRONT, in the same unified plan and the same single approval, with its START written like the others.');
@@ -88,7 +88,7 @@ test('M1: a dependent ticket is planned up front and approved once; waiting is a
 
 test('M2: only genuine owner stops and capability blockers park; routine failures are the Factory\'s; state mapping', () => {
   has(sprint, 'In an extended run any spine WAIT_FOR_USER (destructive or shared-state actions, missing acceptance criteria or unresolved product behaviour, an unproven billing route, a non-security blocker after bounded recovery, SKILL.md "When execution may yield") parks that ticket and its genuine dependents, and the Factory never answers it with a default.');
-  has(sprint, 'Only routine engineering inside the approved scope (a failing test, a gate refusal, a fixable review FAIL, a rebase, a technical plan amendment or path deviation before the first review recorded with `run-engine amend`, a `RETRY` for drift or a moved candidate recorded with `run-engine retry --by factory`) is Factory-resolved and recorded.');
+  has(sprint, 'Only routine engineering inside the approved scope (a failing test, a gate refusal, a fixable review FAIL, a rebase, a technical plan amendment or path deviation during the build recorded with `run-engine amend`, a `RETRY` for drift or a moved candidate recorded with `run-engine retry --by factory`) is Factory-resolved and recorded.');
   assert.ok(!sprint.includes('a `RETRY` for drift, security or a moved base'), 'ASTF-133: a drift or moved-base RETRY is no longer an owner stop');
   has(sprint, 'any security review (a stale or disputed one, or any FAIL carrying a security finding, on any ticket tier)');
   has(sprint, 'Any spine WAIT_FOR_USER (destructive or shared-state actions, missing acceptance criteria or unresolved product behaviour, an unproven billing route');

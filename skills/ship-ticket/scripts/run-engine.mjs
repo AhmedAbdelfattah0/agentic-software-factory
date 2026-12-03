@@ -131,7 +131,7 @@ function approvedPlan(ctx, P, S = null) {
   const start = (S ? trustedEvents(S, 'START') : events.filter(e => e.event === 'START')).filter(e => e.run_id === ctx.runId).at(-1);
   if (!start || (S ? amendedDigest(S, start) : normDigest(start.approved_plan_digest)) !== digest)
     throw coded('approval_mismatch', `plan narrative does not match START of ${ctx.runId}${S?.plan_amendments?.length ? ' or its recorded amendments' : ''}`
-      + (S && classedAuthority(S) ? ' (an unrecorded edit: before the first review record a technical one with `run-engine amend`; a business-objective edit needs re-approval)' : ''));
+      + (S && classedAuthority(S) ? ' (an unrecorded edit: during the build record a technical one with `run-engine amend`; a business-objective edit needs re-approval)' : ''));
   return { text, digest, events, start };
 }
 
@@ -312,7 +312,7 @@ function verifyBinding(E) {
   } catch (e) {
     if (e.code === 'run_state_malformed') out.push(judgment(e.code, null, e.message));
     else if (e.code === 'approval_mismatch') out.push(judgment('approval_mismatch', null, 'plan narrative no longer matches the approved START'
-      + (classedAuthority(S) ? ' or its recorded amendments: before the first review record a technical edit with `run-engine amend`; a business-objective edit needs re-approval (a new START)' : '')));
+      + (classedAuthority(S) ? ' or its recorded amendments: during the build record a technical edit with `run-engine amend`; a business-objective edit needs re-approval (a new START)' : '')));
     else throw e;
   }
   const raw = io.readIfExists(ctx.dagFile ?? S.dag_file);
@@ -855,6 +855,8 @@ function requireQuiescent(S, code, isAlive) {
 }
 const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
 /** A reason written into RUN-STATE: one line, no fence and no plan-block keyword a plan reader scans the whole file for. */
+/** Whether a RUN-STATE event's serialized line carries a fence, a comment marker or a plan-block keyword (a plan reader scans every line). */
+const unsafeEvent = (ev) => /`|~~~|<!--|-->|scope\x2dcontract/i.test(JSON.stringify(ev));
 const safeReason = (r) => typeof r === 'string' && r.trim().length > 0 && r.length <= 2000 && !/[\r\n`~]|scope\x2dcontract|<!--|-->/i.test(r);
 
 /**
@@ -885,8 +887,11 @@ export async function amend(ctx) {
     if (S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${S.run_id}, not ${ctx.runId}`);
     if (hasUnits(S)) throw coded('amend_units', 'amend does not cover runs with units (their evidence and unit reviews bind the plan as approved)');
     // the review freeze is the boundary: a review, its confirmation, ship-ready and publication bind the plan they saw
-    if (S.freeze || (S.review_chain ?? []).length) throw coded('amend_frozen', 'the plan is frozen once a review ran: a later technical change '
-      + 'is a new run, and a business change is the owner\'s re-approval');
+    // the window is the build: once every node is done (or cancelled) the review may be dispatched, and reviewers (never engine
+    // attempts) must judge the plan they were sent; so is a review, ship-ready and publication. After it the plan is frozen.
+    if (S.freeze || (S.review_chain ?? []).length || Object.values(S.nodes).every(n => ['done', 'cancelled'].includes(n.state)))
+      throw coded('amend_frozen', 'the plan is frozen once the build is complete or a review ran: a later technical change is a new run, '
+        + 'and a business change is the owner\'s re-approval');
     requireQuiescent(S, 'amend_attempts_live', E.alive);
     const text = io.readIfExists(E.P.plan);
     if (text === null || text.indexOf(BEGIN) < 0) throw coded('approval_mismatch', `${E.P.plan} is missing or has no RUN-STATE block`);
@@ -945,10 +950,13 @@ export async function amend(ctx) {
     S.plan_amendments = [...(S.plan_amendments ?? []), rec];
     if (changed) { S.plan_digest = digest; S.plan_narrative = narrative; }
     for (const d of added) (S.nodes[d.node].deviations ??= []).push(d.path);
+    // a done node whose ownership grew is re-run with its closure (its evidence never covered the new file)
+    for (const id of closure(S, [...new Set(added.map(d => d.node))])) if (S.nodes[id].state === 'done') S.nodes[id].state = 'stale';
     const ev = { run_id: S.run_id, event: 'PLAN_AMENDED', event_id: 'amend-' + randomUUID(), from: rec.from, to: rec.to, objective_digest: rec.objective_digest,
       authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added,
       // the diff stays in the state record; RUN-STATE carries its digest (a plan reader scans the whole file, diff text included)
       diff_sha256: sha(diff), diff_truncated: truncated, timestamp: rec.at };
+    if (unsafeEvent(ev)) throw coded('amend_refused', 'a field of the amendment (a path, the actor detail or the reason) carries text a plan reader treats as a plan block: rename it');
     note(S, 'PLAN_AMENDED', { event_id: ev.event_id, from: rec.from, to: rec.to, actor: rec.actor, deviations: added.length, diff_lines: diff ? diff.split('\n').length : 0 });
     S.outbox.push(ev);
     await E.commit();
@@ -981,15 +989,22 @@ export async function retry(ctx) {
     const rc = retryClass(S, c.candidate_id);
     if (!rc.eligible) throw coded('retry_refused', `a new original review is not the remedy now: ${rc.why}`);
     if (rc.reserved && actorClass(ctx.by) !== 'owner') throw coded('retry_reserved', 'a review of this execution failed its security outcome: its RETRY is the owner\'s');
+    // idempotent: an undelivered RETRY of this predecessor (a failed RUN-STATE append) is delivered again, never duplicated
+    const pending = S.outbox.find(e => e.event === 'RETRY' && e.predecessor === predecessor);
+    if (pending) {
+      await deliver(E);
+      return { ...view(E), retry: pending, delivered: !E.S.outbox.includes(pending) };
+    }
     const usedIds = JSON.stringify([S.review_chain, S.unit_reviews ?? {}]);
     if (usedIds.includes(JSON.stringify(ctx.reviewExecution))) throw coded('retry_refused', `review ${ctx.reviewExecution} is already used: name a fresh id`);
     const ev = { run_id: S.run_id, event: 'RETRY', review_execution: ctx.reviewExecution, predecessor, authorized_by: ctx.by, reason: ctx.reason,
       event_id: 'retry-' + randomUUID(), timestamp: new Date().toISOString() };
+    if (unsafeEvent(ev)) throw coded('retry_refused', 'a field of the RETRY carries text a plan reader treats as a plan block');
     note(S, 'RETRY_RECORDED', { review_execution: ev.review_execution, predecessor, actor: actorClass(ctx.by) });
     S.outbox.push(ev);
     await E.commit();
     await deliver(E);
-    return { ...view(E), retry: ev };
+    return { ...view(E), retry: ev, delivered: !E.S.outbox.includes(ev) };
   });
 }
 

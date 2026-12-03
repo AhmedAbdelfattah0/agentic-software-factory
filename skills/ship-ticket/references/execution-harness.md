@@ -492,8 +492,8 @@ are those of the engine copy it pinned at init (ASTF-131), so an installed rollb
 it. Three
 commands then let the Factory act on routine technical authority without a new START:
 - `amend --reason <why> --by owner|factory[:<detail>] [--deviation <node>=<path>]...` records an
-  audited amendment while nothing is live and before the first review (after it the plan is frozen:
-  `amend_frozen`; a review, ship-ready and publication bind the plan they saw): the current narrative (its objective digest must be
+  audited amendment while nothing is live and during the build (once every node is done or a review
+  ran the plan is frozen: `amend_frozen`; reviewers, ship-ready and publication bind the plan they saw): the current narrative (its objective digest must be
   unchanged and §4 only extended, else `amend_objective_changed`; a `plan` DAG binding and a
   stage line must still hold) and/or path deviations (exactly one file outside every node's
   writes that one node may now write; refused when another node writes or reads it
@@ -1065,7 +1065,7 @@ not list goes to the OWNER (fail closed).
 | `repair_outside_findings` | Factory | a repair is bound to its findings' paths (never a deviation): revert the repair's own out-of-finding writes, or record the work as a new review round (`retry`) under the progress rule |
 | `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `review_terminal` (an overflow FAIL), `post_freeze_drift` | Factory | a bounded new review: write the root-cause assessment, change the work, then record the `RETRY` with `retry --by factory` under the progress rule (a moved candidate and post-freeze drift included, a moved base the owner's until ASTF-135; the engine refuses it while a repair is owed or for the candidate that FAILed). The owner when a review of the execution failed its security or attack outcome (`retry_reserved`), when the FAIL carries a security finding on any ticket tier, or when the plan's business objective must change. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
-| `approval_mismatch` | Factory, or Owner | an unrecorded plan edit: before the first review a technical one is recorded with `amend --by factory`; an objective edit (`amend_objective_changed`) and any edit after a review ran (`amend_frozen`) are the owner's re-approval |
+| `approval_mismatch` | Factory, or Owner | an unrecorded plan edit: during the build a technical one is recorded with `amend --by factory`; an objective edit (`amend_objective_changed`) and any edit once the build is complete (`amend_frozen`) are the owner's re-approval |
 | `run_mismatch`, `dag_mismatch` | Owner | the run or the bound DAG changed, which is a material change |
 | unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |

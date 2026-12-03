@@ -97,13 +97,16 @@ function wholeFileHashes(planText) {
 /** Where the owner gave the plan decision. Recorded only; never evidence (see startCheck). Qualified surfaces are named in plan.md. */
 export const APPROVAL_SURFACES = Object.freeze(['terminal', 'desktop', 'plannotator']);
 
+/** boundDigestOf's answer when the state exists but cannot be resolved or read (never treated as "no state"). */
+export const BOUND_UNREADABLE = 'unreadable';
 /** ASTF-133: the plan digest a ticket's engine state binds (an audited amendment moves it), or null when there is no state of its run. */
 export function boundDigestOf(t) {
   try {
     const p = enginePaths(t.worktree, t.key);
-    const S = p?.state && existsSync(p.state) ? JSON.parse(readFileSync(p.state, 'utf8')) : null;
+    if (!p?.state || !existsSync(p.state)) return null; // confirmed absence: no state, the START alone binds
+    const S = JSON.parse(readFileSync(p.state, 'utf8'));
     return S && S.run_id === t.run_id && typeof S.plan_digest === 'string' ? S.plan_digest : null;
-  } catch { return null; }
+  } catch { return BOUND_UNREADABLE; } // a lookup or parse failure is never read as absence
 }
 
 /**
@@ -135,6 +138,7 @@ export function startCheck(planText, { runId, now = Date.now(), bundleDir = null
   // digest
   const d = start.approved_plan_digest;
   let tip = null; // ASTF-133: the digest the START's recorded amendments advance to
+  if (boundDigest === BOUND_UNREADABLE) add('start_binding_unreadable', 'the run\'s engine state exists but cannot be read: its approval binding is unknown');
   if (typeof d !== 'string' || !d) add('start_digest_missing', 'START has no approved_plan_digest');
   else {
     let canon = d;
