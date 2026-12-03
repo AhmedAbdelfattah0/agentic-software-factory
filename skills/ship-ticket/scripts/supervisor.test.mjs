@@ -644,7 +644,7 @@ const SLOT = {
     assert.deepEqual([r.out.held?.A, r.out.tickets.A, r.out.slots.held_by], ['held_slot', undefined, ['B']], `a reserved ticket never continues past the agreed number: ${JSON.stringify(r.out)}`);
     assert.equal(Object.values(journal(dir).ops).filter((o) => o.ticket === 'A').length, opsA, 'A launched nothing beside the adopted run');
     // two idle reserved holders with overlapping paths never wait on each other: the first in order continues
-    const dir2 = world(t, [{ key: 'X', owns: ['src'] }, { key: 'Y', owns: ['src/y'] }], { slots: 2 });
+    const dir2 = world(t, [{ key: 'X', owns: ['src'], behaviour: { slow: { primary: 'hang' } } }, { key: 'Y', owns: ['src/y'] }], { slots: 2 });
     setTicketState(dir2, 'Y', { state: 'waiting_owner', reason: 'owner_stop' });
     await tk(opts(dir2), worldDeps(dir2)); await idleExcept(dir2); // X admitted and dispatched
     setTicketState(dir2, 'X', { state: 'waiting_owner', reason: 'owner_stop' });
@@ -654,10 +654,12 @@ const SLOT = {
     await tk(opts(dir2), worldDeps(dir2)); await idleExcept(dir2);
     assert.deepEqual(journal(dir2).slots.map((e) => e.id).sort(), ['X', 'Y']);
     rmSync(join(dir2, 'ticket-state-X.json')); // X idle again: both reserved, both between ops, paths overlapping
-    const before = Object.keys(journal(dir2).ops).length;
+    const before = Object.keys(journal(dir2).ops).length, opsOf2 = (k) => Object.values(journal(dir2).ops).filter((o) => o.ticket === k).length;
+    const beforeY = opsOf2('Y');
     const r2 = await tk(opts(dir2), worldDeps(dir2));
-    assert.ok(Object.keys(journal(dir2).ops).length > before, `idle overlapping holders never deadlock: ${JSON.stringify(r2.out.tickets)}`);
-    assert.ok(['held_reservation'].includes(r2.out.tickets.Y?.held) || !r2.out.tickets.X?.launched, 'and they never launch together');
+    assert.ok(Object.keys(journal(dir2).ops).length > before && r2.out.tickets.X?.dispatched, `idle overlapping holders never deadlock: the first in order continues: ${JSON.stringify(r2.out.tickets)}`);
+    // X's review legs launched in this very tick run on src: Y (src/y) waits for them, never launching beside them
+    assert.deepEqual([r2.out.tickets.Y, opsOf2('Y')], [{ held: 'held_reservation' }, beforeY], `and they never launch together: ${JSON.stringify(r2.out.tickets)}`);
   },
   async shipReady(t, tk) {
     // no publication: the engine's SHIP_READY hands the ticket to the owner and releases its slot; an independent ticket of another
@@ -863,6 +865,7 @@ const SUP_MUTANTS = [
   ['publication-pass-ungated', "        const held = launchGate(key);\n        if (held) { out.tickets[key] = held; continue; }\n", '', 'publishGate'],
   ['park-keeps-slot', "        if (out.tickets[key]?.parked && !opsOf(J, key).some(live) && nodeStates[key].evidence === 'idle') release(key);", '', 'pause'],
   ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) { reserve(key); await step(key); }\n", "        for (const key of plan.admit) { reserve(key); await step(key); }\n        break;\n", 'owns'],
+  ['is-running-ignores-live-ops', "|| opsOf(J, k).some((o) => taskOp(o) && o.state !== 'recorded' && o.pid && groupAlive(o));", ';', 'overcap'],
   ['live-groups-ignored', "const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;", 'const groupAlive = () => false;', 'owns'],
   // the shipped and publishing flags: hard-wiring publishing on keeps a non-publishing SHIP_READY ticket's slot (the other
   // direction and the shipped flag die in publish-ops.test.mjs, whose world publishes for real)
