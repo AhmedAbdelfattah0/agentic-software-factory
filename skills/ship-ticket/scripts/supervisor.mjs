@@ -185,7 +185,7 @@ export async function retryViaEngine(J, t, S, why, { run = spawnSync, timeout = 
   if (r.status === 0) {
     let out = null; try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
     if (out?.delivered === false) return { blocked: await J.block(t.key, 'retry_undelivered', `${why}: the RETRY ${out.retry?.review_execution ?? rx} is recorded but RUN-STATE could not be appended (telemetry_degraded); fix the plan file's directory`) };
-    return { retried: rx };
+    return { retried: out?.retry?.review_execution ?? rx }; // a re-delivered pending RETRY keeps its own id
   }
   return { blocked: await J.block(t.key, 'retry_refused', `${why}: run-engine retry exited ${r.status}: ${String(r.stderr ?? '').trim().slice(0, 2000)}`) };
 }

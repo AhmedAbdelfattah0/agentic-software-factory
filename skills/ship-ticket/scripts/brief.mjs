@@ -149,7 +149,7 @@ export function startCheck(planText, { runId, now = Date.now(), bundleDir = null
     // state.plan_digest); a raw PLAN_AMENDED line alone (dispatched code could append one) never approves anything
     else if ((tip = approvedChain(R.events, runId)?.digest) !== canon && tip === digest && boundDigest === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
     else if (tip !== canon && tip === digest) add('start_amendment_unbound', `the narrative is the PLAN_AMENDED chain's ${digest}, which no engine state of the run binds`);
-    else if (tip !== canon || (boundDigest && boundDigest !== digest)) add('start_amendment_reverted', `the run's approval is at ${boundDigest ?? tip}, but the narrative is ${digest}`);
+    else if (boundDigest !== BOUND_UNREADABLE && (tip !== canon || (boundDigest && boundDigest !== digest))) add('start_amendment_reverted', `the run's approval is at ${boundDigest ?? tip}, but the narrative is ${digest}`);
     else if (canon !== digest) {
       if (wholeFileHashes(planText).has(canon)) add('start_digest_whole_file', 'approved_plan_digest hashes the whole file; the START binds the narrative digest (RUN-STATE body removed): use `brief.mjs plan-digest`');
       else add('start_digest_stale', `approved_plan_digest does not equal the current narrative digest ${digest}; the narrative changed after hashing or the digest was computed another way`);

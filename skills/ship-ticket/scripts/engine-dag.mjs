@@ -89,7 +89,10 @@ export function planSections(text) {
       kind.push(k === 'additive' ? 'objective' : k); // the heading line itself stays objective
       return;
     }
-    kind.push(fenced[i] || OBJECTIVE_LINES.test(l) ? 'objective' : stack.at(-1)?.k ?? 'objective');
+    // a line that renders as a heading the ATX parser does not see (a setext underline, an HTML heading) is objective: a
+    // technical section can never grow what reads as a new section
+    const looksHeading = /^ {0,3}(=+|-+)[ \t]*$/.test(l) && i > 0 && lines[i - 1].trim() !== '' || /<h[1-6]\b/i.test(l);
+    kind.push(fenced[i] || OBJECTIVE_LINES.test(l) || looksHeading ? 'objective' : stack.at(-1)?.k ?? 'objective');
   });
   const additive = [];
   lines.forEach((l, i) => { if (level[i] && ADDITIVE_SECTIONS.some(re => re.test(title(l)))) additive.push([]); else if (kind[i] === 'additive' && additive.length) additive.at(-1).push(l); });

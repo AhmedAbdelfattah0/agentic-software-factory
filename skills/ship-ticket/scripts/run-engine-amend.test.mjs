@@ -410,6 +410,8 @@ test('round-4 regressions: an indented objective heading stays objective; a done
   const indented = base.replace('### 3b. Impact', ' ### 3b. Impact'); // valid Markdown: up to three spaces
   assert.notEqual(objectiveDigest(indented.replace('| pricing changes | planned |', '| never | planned |')), objectiveDigest(indented),
     'an indented ### 3b under Risks is objective, not technical');
+  for (const heading of ['Not in this ticket (more)\n---', '<h2>Not in this ticket</h2>']) // what renders as a heading, inside a technical section
+    assert.notEqual(objectiveDigest(base.replace('none\n', `none\n${heading}\n- refunds after all\n`)), objectiveDigest(base), heading);
 
   const fx = fixture(t, { commit: true, narrativeExtra: SECTIONS, ...BUILD });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
