@@ -23,6 +23,7 @@ import { driveWeight } from './engine-dag.mjs';
 import { DEFAULT_MAX_CONCURRENCY } from './harness.mjs';
 import { listClaims, storeDir, groupAlive, boundedOpId } from './host-claims.mjs';
 import { groupIdentity, processInfo } from './engine-quiesce.mjs';
+import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 
 /** The environment variable through which `host-admit run` names its claim to the command it launches. */
 export const CLAIM_OP_ENV = 'AI_SKILLS_HOST_CLAIM_OP';
@@ -69,6 +70,8 @@ export function engineClaimSpec(argv) {
   let P = null, S = null;
   try { P = enginePaths(resolve(e.repo), e.ticket); } catch (err) { return { error: err.message }; }
   if (P && existsSync(P.state)) { try { S = JSON.parse(readFileSync(P.state, 'utf8')); } catch { S = null; } }
+  // ASTF-131: a pinned run's claim is computed by its own copy (host-admit hands such a command over: harness isEntrypoint)
+  if (S) try { checkRuntime(S, import.meta.url); } catch (err) { return { error: err.message }; }
   const weight = S ? requiredWeight(S, e.cmd, e.gateKind) : heavyCommand(e.cmd, e.gateKind) ? 1 : 0;
   return { cls: weight > 0 ? 'heavy' : 'light', weight, runState: P && existsSync(P.state) ? realpathSync(P.state) : null,
     runId: typeof S?.run_id === 'string' ? S.run_id : null, runCreatedAt: typeof S?.created_at === 'string' ? S.created_at : null,

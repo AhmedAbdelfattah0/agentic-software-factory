@@ -852,9 +852,8 @@ export async function runMerge(input, inputFile, io = {}) {
 export async function runProbe(input, io = {}) {
   // ASTF-131: a pinned run's merge is reconciled only by its pinned copy; any other code reports a wait, never a verdict
   if (typeof input?.ticket?.key === 'string' && typeof input.ticket.worktree === 'string') {
-    try { readRunState(input.ticket.worktree, input.ticket.key, import.meta.url); } catch (e) {
-      if (e.code !== 'not_a_repo') return out({ outcome: 'unreadable', reason: e.message });
-    }
+    // a worktree that is gone cannot show the run's version either: a wait, never a verdict
+    try { readRunState(input.ticket.worktree, input.ticket.key, import.meta.url); } catch (e) { return out({ outcome: 'unreadable', reason: e.message }); }
   }
   const gh = io.gh ?? ghRunner();
   const [owner, name] = String(input.repo).split('/');

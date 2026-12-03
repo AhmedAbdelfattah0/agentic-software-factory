@@ -217,6 +217,11 @@ export function holderState(c, deps = {}, docker) {
   const { info = processInfo, isAlive = groupAlive, host = hostname() } = deps;
   if (!c) return { state: 'unknown', why: 'malformed' };
   if (c.claimer.host !== host) return { state: 'unknown', why: 'foreign_host' };
+  // ASTF-131: a claim of a run pinned to a Factory version is judged by that version's copy only, on every path below
+  if (c.run_state) {
+    const pinned = proofFor(c);
+    if (pinned.S) try { checkRuntime(pinned.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
+  }
   if (c.pgid === null) {
     const o = info(c.claimer.pid) ?? { alive: false, startTime: null };
     if (!o.alive || recordDiffers(o, c.claimer)) return { state: 'reclaimable', why: 'claimer_dead_never_bound' };

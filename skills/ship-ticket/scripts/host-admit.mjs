@@ -129,7 +129,7 @@ async function runClaimed(argv, deps, platform, usage) {
   return { line, code: st.code ?? 1 };
 }
 
-if (isEntrypoint(import.meta.url)) {
+if (isEntrypoint(import.meta.url, { wrapped: true })) { // ASTF-131: a wrapped engine command of a pinned run: its copy's host-admit
   const argv = process.argv.slice(2);
   const toStderr = argv[0] === 'run';
   run(argv).then(({ line, code }) => { if (!toStderr) process.stdout.write(JSON.stringify(line) + '\n'); process.exitCode = code; },

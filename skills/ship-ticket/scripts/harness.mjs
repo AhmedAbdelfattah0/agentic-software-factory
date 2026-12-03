@@ -26,14 +26,14 @@ const RESOURCE_PREFIXES = ['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'gen
  * stderr when the pin cannot be resolved). `{ pinned: false }`: run-engine.mjs, which hands over in-process itself.
  * Not a pure predicate: call it only in a script's CLI entry block.
  */
-export function isEntrypoint(moduleUrl, { pinned = true, rebuild = true } = {}) {
+export function isEntrypoint(moduleUrl, { pinned = true, rebuild = true, wrapped = false } = {}) {
   const script = process.argv[1];
   if (!script) return false;
   let resolved = script;
   try { resolved = realpathSync(script); } catch { /* fall back to the given path */ }
   if (!(pathToFileURL(resolved).href === moduleUrl || pathToFileURL(script).href === moduleUrl)) return false;
   if (!pinned) return true;
-  const handed = redirectToPinned(moduleUrl, process.argv.slice(2), { rebuild });
+  const handed = redirectToPinned(moduleUrl, process.argv.slice(2), { rebuild, wrapped });
   if (handed === null) return true;
   if (handed.signal) process.kill(process.pid, handed.signal); // the copy was signalled: so is this process (cancellation stays visible)
   process.exitCode = handed.code;

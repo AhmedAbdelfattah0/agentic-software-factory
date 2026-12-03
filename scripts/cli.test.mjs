@@ -1802,3 +1802,19 @@ test('install.sh turns on update notifications by default, not unattended instal
   assert.match(r.stdout, /update notifications/i, r.stdout);
   assert.doesNotMatch(r.stdout + read(join(REPO, 'install.sh')), /turns on automatic updates/);
 });
+
+// ASTF-131: the updater survives while its git pull is killed mid-checkout: the pull fails and leaves its lock; nothing is
+// synced from that tree.
+test('a pull killed mid-checkout while the updater lives: the update refuses after it, nothing synced', unixOnly, (t) => {
+  const w = cloneBehind(t, 'copy');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const bin = join(w.root, 'kill-bin');
+  put(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" pull "*) '${realGit}' -C '${w.lib}' checkout origin/main -- skills/alpha/SKILL.md 2>/dev/null; : > '${join(w.lib, '.git', 'index.lock')}'; exit 1;; esac\nexec '${realGit}' "$@"\n`);
+  spawnSync('chmod', ['755', join(bin, 'git')]);
+  gitIn(w.lib, ['fetch', '-q']);
+  const installed = read(w.claudeDir('alpha', 'SKILL.md'));
+  const r = w.run(['update'], { PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /index\.lock exists .* Nothing synced/);
+  assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
+});

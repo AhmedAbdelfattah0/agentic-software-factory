@@ -816,6 +816,8 @@ function runUpdate(args) {
     ? { status: sourceIsEphemeral() ? 'ephemeral' : 'no-pull', branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) }
     : refreshSource({ check });
   reportSource(pull, say);
+  // a pull that failed may have been killed mid-checkout and left its lock: nothing is synced from that tree either
+  if (!check && sourceLocked()) { reportSource({ status: 'git-busy' }, say); process.exitCode = 1; return; }
   // A half-done git operation in the source: nothing is synced from a tree that may be torn (ASTF-131).
 
   // Read the library only AFTER the refresh: a skill that arrives with the pull

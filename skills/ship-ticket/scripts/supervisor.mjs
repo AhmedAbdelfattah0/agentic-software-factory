@@ -1024,7 +1024,9 @@ function unsettledWithoutWorktree(manifestPath, stateDir) {
   let m, doc;
   try { m = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch { return []; }
   try { doc = JSON.parse(readFileSync(journalPaths(stateDir, m?.wave_id).file, 'utf8')); } catch { return []; }
-  const missing = new Set((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.worktree === 'string' && !existsSync(t.worktree)).map((t) => t.key));
+  // gone, or no longer a repository (an empty directory recreated at the old path): its run cannot be located
+  const unlocatable = (t) => { if (!existsSync(t.worktree)) return true; try { enginePaths(t.worktree, t.key); return false; } catch (e) { return e.code === 'not_a_repo'; } };
+  const missing = new Set((Array.isArray(m?.tickets) ? m.tickets : []).filter((t) => typeof t?.worktree === 'string' && typeof t?.key === 'string' && unlocatable(t)).map((t) => t.key));
   return [...new Set(Object.values(doc?.ops ?? {}).filter((o) => missing.has(o?.ticket) && o?.state !== 'recorded').map((o) => o.ticket))].sort();
 }
 

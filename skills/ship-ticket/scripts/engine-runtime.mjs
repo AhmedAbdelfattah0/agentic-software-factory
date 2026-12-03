@@ -391,9 +391,11 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
  * (`--plan` or `--run-state`, `<repo>/.specs/plans/<ticket>.md` or `.spec/plans/`: the plan names its ticket, its repository
  * is the one it is in). null when the argv names no run (a plan-time or wave-level command).
  */
-export function runLocator(argvIn) {
-  // only this command's own flags: after `--` come a wrapped command's (host-admit.mjs run ... -- node run-engine.mjs ...)
-  const argv = argvIn.includes('--') ? argvIn.slice(0, argvIn.indexOf('--')) : argvIn;
+export function runLocator(argvIn, { wrapped = false } = {}) {
+  // only this command's own flags: after `--` come a wrapped command's (host-admit.mjs run ... -- node run-engine.mjs ...),
+  // which name the run only for a wrapper that acts for it (`wrapped`: host-admit computes and records that run's claim)
+  const cut = argvIn.indexOf('--');
+  const argv = cut < 0 ? argvIn : wrapped ? argvIn.slice(cut + 1) : argvIn.slice(0, cut);
   const flag = (f) => { const i = argv.indexOf(f); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('--') ? argv[i + 1] : null; };
   const repo = flag('--repo'), ticket = flag('--ticket');
   if (repo !== null && ticket !== null) return { repo, ticket };
@@ -402,10 +404,11 @@ export function runLocator(argvIn) {
   if (!m) return null;
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
   const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dirname(resolve(plan)), env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
-  return r.status === 0 ? { repo: r.stdout.trim(), ticket: m[1] } : null;
+  // a plan path that names a ticket but whose repository cannot be read is not "no run": the caller refuses
+  return r.status === 0 ? { repo: r.stdout.trim(), ticket: m[1] } : { unresolved: `the repository of ${plan} cannot be read` };
 }
 
-export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m), rebuild = true } = {}) {
+export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m), rebuild = true, wrapped = false } = {}) {
   const script = fileURLToPath(moduleUrl);
   const name = script.split(/[\\/]/).pop().replace(/\.mjs$/, '');
   // a run named twice could be routed by one occurrence and executed by another: refused outright
@@ -418,8 +421,9 @@ export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stde
     stderr(`${name}: --plan and --run-state may be given once each; nothing was run\n`);
     return { code: 2 };
   }
-  const run = runLocator(argv);
+  const run = runLocator(argv, { wrapped });
   if (run === null) return null;
+  if (run.unresolved) { stderr(`${name}: ${run.unresolved}, so its run's Factory version cannot be established; nothing was run\n`); return { code: 2 }; }
   let found;
   try { found = resolvePinned(run.repo, run.ticket, moduleUrl, { rebuild }); } catch (e) {
     stderr(`${name}: ${e.message}\n`);
