@@ -31,7 +31,6 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
-import { gate as gateCmd } from './run-engine.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 
@@ -262,6 +261,7 @@ test('F12 a failed entry is recorded even when a later entry of the same run end
   assert.equal(fx.cli('drive').status, 0);
   assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
   const seen = []; // the first runner group (a) is proven gone; the second (b) never is
+  const { gate: gateCmd } = await fx.engine(); // the run's pinned engine copy (ASTF-131)
   const r = await gateCmd({ ...fx.ctx({ groupAlive: (pg) => { if (!seen.includes(pg)) seen.push(pg); return seen.indexOf(pg) > 0; } }), gate: 'ship-ready', input: {} });
   assert.equal(r.code, 'quiescence_unknown', JSON.stringify(r));
   const S = fx.readState();
