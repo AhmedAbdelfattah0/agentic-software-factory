@@ -29,7 +29,8 @@ const DIGEST = /^sha256:([0-9a-f]{64})$/;
 /** The provenance file inside a pinned copy: published with it in the same rename, never part of its digest. */
 const PROVENANCE = '.ship-ticket-runtime.json';
 const SKIPPED_NAMES = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db', 'desktop.ini', PROVENANCE]);
-const isTestFile = (name) => /\.test\.mjs$|\.test-helper\.mjs$/.test(name);
+// test files, and test artifacts that a test writes beside the scripts for a moment (wave.test.mjs mutants): never a runtime
+const isTestFile = (name) => /\.test\.mjs$|\.test-helper\.mjs$|\.mutant-[^/\\]*\.mjs$/.test(name);
 /** Commands that never read an existing run's state: they are always served by the installed engine. */
 const UNPINNED = new Set(['preflight']);
 
@@ -431,6 +432,9 @@ export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stde
   if (run.unresolved) { stderr(`${name}: ${run.unresolved}, so its run's Factory version cannot be established; nothing was run\n`); return { code: 2 }; }
   let found;
   try { found = resolvePinned(run.repo, run.ticket, moduleUrl, { rebuild }); } catch (e) {
+    // the run's state cannot be located or read: the script runs and reports it itself; one that acts on a run refuses
+    // through its own guarded read (readRunState / checkRuntime), which meets the same state
+    if (e?.code === 'state_unreadable' || e?.code === 'state_placement_ambiguous') return null;
     stderr(`${name}: ${e.message}\n`);
     return { code: 2 }; // a refusal, as every refused gate and step of this skill (never 1: for some scripts 1 means a finding)
   }
