@@ -853,18 +853,20 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       const nodeStates = {};
       for (const t of w.manifest.tickets) {
-        let state, reason = null, live = false;
-        let read = null;
-        try { read = J.doc.ship_ready[t.key] ? null : deps.readTicket(t); } catch { read = null; }
-        // ASTF-143: a worker the engine still reports running keeps its slot and its `owns`, whatever this tick decides for the ticket
-        live = read?.work_live === true || read?.state === 'running';
+        let state, reason = null;
+        // ASTF-143: slot evidence comes from the raw engine read (a journal-recorded ship-ready ticket is done and not read): a
+        // worker the engine still reports keeps its slot and its `owns`, whatever the journal overlay decides for readiness
+        let read = null, failed = false;
+        try { read = J.doc.ship_ready[t.key] ? null : deps.readTicket(t); } catch { failed = true; }
+        const evidence = J.doc.ship_ready[t.key] ? 'idle' : failed || read?.state === 'corrupt' ? 'unknown'
+          : read?.state === 'running' || read?.work_live === true || read?.attempts_live === true ? 'runs' : 'idle';
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else if (read) ({ state, reason } = read);
         else state = 'corrupt';
         const rec = J.doc.ship_ready[t.key], adopted = rec?.publication?.commit, merge = rec?.merge_commit_sha; // the published commit (candidate-bound), the merge result
-        nodeStates[t.key] = { state, reason, ...(live ? { live } : {}), ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
+        nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
@@ -896,7 +898,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
       J.doc.slots ??= {}; // the supervisor was never activated before ASTF-143 (execution-harness.md): no older journal to migrate
       const account = () => {
-        const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x), live: nodeStates[x.id].live === true })), reserved: new Set(Object.keys(J.doc.slots)),
+        const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x), evidence: nodeStates[x.id].evidence })), reserved: new Set(Object.keys(J.doc.slots)),
           opsOf: (k) => opsOf(J, k), ready: readySet, groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,
           taskOp: (o) => !(o.spec_kind === 'publish' || isMergeOp(o)) }); // publication and merge ops of a done ticket are no task
         J.doc.slots = Object.fromEntries([...a.reserved].map((k) => [k, true]));
@@ -924,8 +926,22 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         // move (a never-dispatched ticket whose first launch was held or ran nothing is released by slotAccounting in the next round)
         if (reserve && out.tickets[key]?.parked && !opsOf(J, key).some(live)) delete J.doc.slots[key];
       };
+      // ONE launch check for every path that steps a ticket outside planAdmissions (continuations, the publication pass): its `owns`
+      // never overlaps another occupying ticket's, and a ticket that occupies no slot needs a free one
+      const launchGate = (key) => {
+        const { occupying } = account();
+        const mine = byKey.get(key)?.owns ?? [];
+        const theirs = [...occupying].filter((k) => k !== key).flatMap((k) => byKey.get(k)?.owns ?? []);
+        if (mine.some((a) => theirs.some((b) => ownsOverlap(a, b)))) return { held: 'held_reservation' };
+        return !occupying.has(key) && occupying.size >= slots ? { held: 'held_slot' } : null;
+      };
       const reservedNow = account().reserved;
-      for (const key of admissionOrder(nodes, ready)) if (reservedNow.has(key)) await step(key); // started work continues in its slot
+      for (const key of admissionOrder(nodes, ready)) { // started work continues in its slot, unless another holder now owns its paths
+        if (!reservedNow.has(key)) continue;
+        const held = launchGate(key);
+        if (held) { out.tickets[key] = held; stepped.add(key); continue; }
+        await step(key);
+      }
       let round = 0, held = [];
       for (;;) {
         const { occupying } = account();
@@ -942,14 +958,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
       // a done ticket's publication needs no task slot; any TASK launch its step would make (a settle drive, say) is admitted like a
       // new ticket's: only into a free slot, and only without an `owns` overlap with an occupying ticket
-      ctx.taskGate = (key) => {
-        const { occupying } = account();
-        if (occupying.has(key)) return null;
-        if (occupying.size >= slots) return { held: 'held_slot' };
-        const mine = byKey.get(key)?.owns ?? [];
-        const theirs = [...occupying].flatMap((k) => byKey.get(k)?.owns ?? []);
-        return mine.some((a) => theirs.some((b) => ownsOverlap(a, b))) ? { held: 'held_reservation' } : null;
-      };
+      ctx.taskGate = launchGate;
       for (const key of publishable) if (!stepped.has(key)) await step(key, { reserve: false });
       ctx.taskGate = null;
       out.slots = { agreed: slots, held_by: [...account().occupying] };

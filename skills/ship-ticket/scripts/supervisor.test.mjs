@@ -602,6 +602,23 @@ const SLOT = {
     const r2 = await tk(opts(dir), worldDeps(dir));
     assert.ok(r2.out.tickets.A?.launched, `the freed slot takes A's settle drive: ${JSON.stringify(r2.out.tickets)}`);
   },
+  async adopted(t, tk) {
+  const dir = world(t, [{ key: 'A', owns: ['src'] }, { key: 'B', owns: ['src/b'] }, { key: 'C' }], { slots: 3 });
+  setTicketState(dir, 'B', { state: 'waiting_owner', reason: 'owner_stop' });
+  setTicketState(dir, 'C', { state: 'waiting_owner', reason: 'owner_stop' });
+  await tk(opts(dir), worldDeps(dir));
+  assert.deepEqual(inFlight(dir), ['A']); await idleExcept(dir);
+  // B's run was started outside the supervisor and the engine reports it running; A (reserved, between ops) must not continue on src
+  setTicketState(dir, 'B', { state: 'running', reason: 'work_live' });
+  const r = await tk(opts(dir), worldDeps(dir));
+  assert.deepEqual(r.out.tickets.A, { held: 'held_reservation' }, JSON.stringify(r.out));
+  assert.equal(Object.values(journal(dir).ops).filter((o) => o.ticket === 'A').length, 1, 'A launched nothing new');
+  // C's engine reports no running node but a live proof attempt (attempts_live): it occupies a slot like any running work
+  setTicketState(dir, 'B', { state: 'waiting_owner', reason: 'owner_stop' });
+  setTicketState(dir, 'C', { state: 'pending', reason: 'resumable', attempts_live: true });
+  const r2 = await tk(opts(dir), worldDeps(dir));
+  assert.ok(r2.out.slots.held_by.includes('C'), JSON.stringify(r2.out.slots));
+},
   async pause(t, tk) {
     // a dispatched A at an owner stop (an engine stop that is no judgment): its slot goes to B, and A waits behind B on its return
     const dir = world(t, [{ key: 'A' }, { key: 'B', behaviour: { drive: 'hang' } }], { slots: 1 });
@@ -664,7 +681,7 @@ test('ASTF-143: a publication-pass settle drive interrupted at its intent is adm
   rmSync(join(dir, 'ticket-state-B.json')); // the owner resolved B's stop: B is ready and takes the only slot
   const r = await tick(opts(dir), worldDeps(dir));
   assert.ok(r.out.tickets.B?.launched, JSON.stringify(r.out.tickets));
-  assert.deepEqual(r.out.tickets.A, { held: 'held_slot' }, 'A\'s deferred drive waits for the slot B holds');
+  assert.ok(['held_slot', 'held_reservation'].includes(r.out.tickets.A?.held), `A's deferred drive waits for B (slot and src/x): ${JSON.stringify(r.out.tickets.A)}`);
   assert.equal(journal(dir).ops[a.op_id].pid ?? null, null);
 });
 
@@ -707,6 +724,8 @@ test('ASTF-143: any task intent an interrupted tick left unreleased (a review le
   assert.ok(journal(dir).ops[leg.op_id].pid, 'released by A\'s admitted step');
 });
 
+test('ASTF-143: a reserved ticket continues only while no other occupant owns its paths (an adopted run); work the engine reports beyond the nodes occupies', { skip: SKIP }, (t) => SLOT.adopted(t, tick));
+
 // Source mutants of the supervisor's slot loop: each must die on an assertion of the scenarios above.
 const SUP_MUTANTS = [
   ['capacity-ignored', "planAdmissions(view, { capacity: { heavy: slots },", "planAdmissions(view, { capacity: { heavy: 99 },", 'refill'],
@@ -714,6 +733,7 @@ const SUP_MUTANTS = [
   ['park-keeps-slot', "if (reserve && out.tickets[key]?.parked && !opsOf(J, key).some(live)) delete J.doc.slots[key];", '', 'pause'],
   ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) await step(key);\n", "        for (const key of plan.admit) await step(key);\n        break;\n", 'owns'],
   ['publication-pass-ungated', "    const gated = ctx.taskGate?.(t.key); // ASTF-143", "    const gated = null; // ASTF-143", 'publish'],
+  ['continuation-owns-unchecked', "        const held = launchGate(key);\n        if (held) { out.tickets[key] = held; stepped.add(key); continue; }\n", '', 'adopted'],
   ['live-groups-ignored', "groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,", "groupAlive: () => false,", 'owns'],
 ];
 for (const [name, from, to, scenario] of SUP_MUTANTS) {

@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -246,9 +246,9 @@ const S = {
     };
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: ran }), [['A'], ['A']], 'started, between ops: keeps its slot');
     for (const s of ['ship_ready', 'merged', 'waiting_owner', 'failed', 'prepared']) assert.deepEqual(acct([{ id: 'A', state: s }], ['A'], { A: ran }), [[], []], `${s}: the reservation ends`);
-    assert.deepEqual(acct([{ id: 'A', state: 'corrupt' }], ['A'], { A: ran }), [['A'], ['A']], 'unreadable is no evidence that nothing runs: the reservation is kept');
-    assert.deepEqual(acct([{ id: 'A', state: 'corrupt' }], [], { A: ran }), [[], []], 'an unreadable ticket without a reservation takes none');
-    assert.deepEqual(acct([{ id: 'A', state: 'running' }], [], {}), [['A'], ['A']], 'an adopted running run is reserved, so a later unreadable read keeps it');
+    assert.deepEqual(acct([{ id: 'A', state: 'corrupt', evidence: 'unknown' }], ['A'], { A: ran }), [['A'], ['A']], 'unreadable is no evidence that nothing runs: the reservation is kept');
+    assert.deepEqual(acct([{ id: 'A', state: 'corrupt', evidence: 'unknown' }], [], { A: ran }), [[], []], 'an unreadable ticket without a reservation takes none');
+    assert.deepEqual(acct([{ id: 'A', state: 'running', evidence: 'runs' }], [], {}), [['A'], ['A']], 'an adopted running run is reserved, so a later unreadable read keeps it');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], [], { A: ran }), [[], []], 'a paused ticket that returns has no slot until admitted again');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: intent }), [['A'], ['A']], 'an admitted first intent keeps its reservation across a restart');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: intent }, []), [[], []], 'a gated, never-dispatched ticket gives its reservation up');
@@ -256,10 +256,14 @@ const S = {
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: held }), [[], []], 'a first launch the host claim store held: no slot during its backoff');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: none }), [[], []], 'a first launch that ran nothing holds no slot');
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }), [[], ['A']], 'a failed ticket whose launched work still runs occupies its place');
-    assert.deepEqual(acct([{ id: 'A', state: 'corrupt' }], ['A'], { A: liveOp }), [['A'], ['A']], 'a status read that failed once never frees running work');
+    assert.deepEqual(acct([{ id: 'A', state: 'corrupt', evidence: 'unknown' }], ['A'], { A: liveOp }), [['A'], ['A']], 'a status read that failed once never frees running work');
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }, ['A'], () => false), [[], []], 'an op whose group is gone runs nothing');
 
-    assert.deepEqual(acct([{ id: 'A', state: 'failed', live: true }], [], {}), [['A'], ['A']], 'a failed run with a live sibling worker keeps (takes) its slot');
+    assert.deepEqual(acct([{ id: 'A', state: 'failed', evidence: 'runs' }], [], {}), [['A'], ['A']], 'a failed run with a live sibling worker keeps (takes) its slot');
+    assert.deepEqual(acct([{ id: 'A', state: 'waiting_owner', evidence: 'unknown' }], ['A'], { A: ran }), [['A'], ['A']], 'an overlay (unbound, Blocked) never erases an unknown read');
+    assert.deepEqual(acct([{ id: 'A', state: 'pending', evidence: 'runs' }], [], {}), [['A'], ['A']], 'a live proof runner after every node finished occupies');
+    const pubIntent = [op({ state: 'intent', spec_kind: 'publish' })];
+    assert.deepEqual([...m.slotAccounting({ nodes: [{ id: 'A', state: 'pending' }], reserved: new Set(['A']), opsOf: () => pubIntent, ready: new Set(['A']), taskOp: (o) => o.spec_kind !== 'publish' }).reserved], [], 'an in-flight publication op keeps no task slot');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: ran }, []), [[], []], 'started, then its dependency failed (not ready, nothing in flight): released');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: liveOp }, []), [['A'], ['A']], 'not ready but its launched work still runs: kept');
     const pub = [op({ state: 'acted', pid: 8, pgid: 8, spec_kind: 'publish' })];
@@ -269,6 +273,7 @@ const S = {
     assert.equal(m.ownsOverlap('src', 'src/a.txt'), true); assert.equal(m.ownsOverlap('src/a.txt', 'src/'), true); assert.equal(m.ownsOverlap('src/a', 'src/a'), true);
     assert.equal(m.ownsOverlap('src/a', 'src/ab'), false); assert.equal(m.ownsOverlap('src/a', 'lib/a'), false);
     assert.equal(m.ownsOverlap('skills', 'SKILLS/ship-ticket'), true, 'case aliases on a case-insensitive filesystem conflict');
+    assert.equal(m.ownsOverlap('src/Σ', 'src/ς/file'), true, 'final sigma folds like any sigma');
     assert.deepEqual(m.planAdmissions([node('R', { state: 'running', owns: ['src'] }), node('B', { owns: ['src/file'] })], { capacity: { heavy: 2 } }).held, [{ id: 'B', reason: 'held_reservation' }]);
     // `occupied`: a slot holder whose state reads ship_ready (a live settle drive) holds its slot and owns, and still satisfies dependents
     const occ = [node('A', { state: 'ship_ready', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
@@ -284,6 +289,7 @@ const S = {
     assert.equal(m.baseGated(P('resumable'), { dispatched: false }), true, 'supervisor: an early init with no dispatch is gated');
     assert.equal(m.baseGated(P('initialized'), { dispatched: true }), false, 'supervisor: a journal-dispatched ticket (a first gate) is never re-gated');
     assert.equal(m.baseGated(P('resumable'), { dispatched: true }), false);
+    assert.equal(m.baseGated(P('not_started'), { dispatched: true }), false, 'a failed placement read never re-gates a dispatched ticket');
     assert.equal(m.baseGated({ state: 'running', reason: 'work_live' }, { dispatched: false }), false);
     // later rounds of one tick never re-admit a ticket already stepped
     assert.deepEqual(m.planAdmissions([node('A'), node('B')], { capacity: { heavy: 1 }, exclude: ['A'] }).admit, ['B']);
@@ -455,6 +461,15 @@ const S = {
   },
   // ASTF-189: a manifest kept in a checkout's plans directory: a merged ticket's bound plan landing beside it is that ticket's copy
   manifest_beside_merged_plans(m) {
+    // tickets in different plan directories: a file at A's plan path inside B's worktree that is no copy of A's plan is scanned
+    const w2 = waveRepo([{ key: 'A' }, { key: 'B', plan: 'docs/B.md' }]);
+    try {
+      const [, b] = w2.tickets;
+      assert.equal(m.verifyWave(w2.manifestPath).ok, true);
+      mkdirSync(join(b.worktree, '.specs/plans'), { recursive: true });
+      writeFileSync(join(b.worktree, '.specs/plans/A.md'), readFileSync(join(b.worktree, b.plan), 'utf8')); // B's own plan at A's path
+      assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'a wrong-run file at a listed ticket\'s plan path is a claim');
+    } finally { rmSync(w2.root, { recursive: true, force: true }); }
     const w = waveRepo([{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
     try {
       const [t1] = w.tickets, dir = dirname(w.manifestPath);
@@ -469,6 +484,11 @@ const S = {
       mkdirSync(join(dir, 'T9.md')); // listed by name, unreadable as a file (EISDIR): on every platform and as root
       assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'an unreadable plan beside the manifest');
       rmSync(join(dir, 'T9.md'), { recursive: true });
+      if (process.platform !== 'win32' && process.getuid?.() !== 0) { // a plans directory that cannot be listed fails closed too
+        chmodSync(dir, 0o300);
+        try { assert.equal(m.verifyWave(w.manifestPath).code, 'wave_manifest_unreadable'); } catch (e) { if (!(e instanceof assert.AssertionError)) throw e; const v = m.verifyWave(w.manifestPath); assert.notEqual(v.ok, true, 'an unlistable plans directory never verifies'); }
+        finally { chmodSync(dir, 0o755); }
+      }
       writeFileSync(join(dir, 'T1.md'), planFor(tk('OTHER'), `wave: W-A ${w.digest}`));
       assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'another run claiming the wave beside the manifest is still refused');
     } finally { rmSync(w.root, { recursive: true, force: true }); }
@@ -481,7 +501,7 @@ for (const [name, fn] of Object.entries(S)) test(`wave: ${name}`, () => fn(real)
 const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout; };
 function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tickets, digest }
   const root = mkdtempSync(join(tmpdir(), 'wave-w1-'));
-  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [] }));
+  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}) }));
   const m = manifest(tickets);
   const text = JSON.stringify(m, null, 2) + '\n';
   const digest = real.manifestDigest(text);
@@ -489,7 +509,7 @@ function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tic
   const manifestPath = join(root, 'plans', 'W-A.wave.json');
   writeFileSync(manifestPath, text);
   for (const t of tickets) {
-    mkdirSync(join(t.worktree, '.specs/plans'), { recursive: true });
+    mkdirSync(join(t.worktree, dirname(t.plan)), { recursive: true });
     git(t.worktree, 'init', '-q', '-b', t.branch);
     writeFileSync(join(t.worktree, t.plan), planFor(t, `wave: W-A ${digest}`));
     git(t.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A');
@@ -587,24 +607,26 @@ const MUTANTS = [
   ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
   ['started-ticket-regated', "stacked: baseGated(states[t.key]) ? stacked", "stacked: (states[t.key]?.state === 'pending') ? stacked", ['stacked_base_is_checked']],
   ['status-initialized-ungated', "return state.reason === 'initialized'; // ASTF-189", "return false; // ASTF-189", ['stacked_base_is_checked', 'slot_holding']],
-  ['journal-dispatch-ignored', "if (dispatched !== null) return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable');", "if (dispatched !== null) return state.reason === 'initialized' || state.reason === 'resumable';", ['slot_holding']],
   ['initialized-is-resumable', "if (gateRan !== true && Object.values(status.nodes).every(", "if (false && Object.values(status.nodes).every(", ['ticket_state_from_status']],
   ['gate-is-no-work', "if (gateRan !== true && Object.values", "if (Object.values", ['ticket_state_from_status']],
   ['cancelled-node-is-work', "(n?.state === 'pending' || n?.state === 'cancelled')", "(n?.state === 'pending')", ['ticket_state_from_status']],
   ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['slot_holding']],
-  ['reservation-outlives-pause', "if (state === 'running' || live || (reserved.has(id) && (state === 'corrupt' || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops)))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
+  ['reservation-outlives-pause', "if (evidence === 'runs' || (reserved.has(id) && (evidence === 'unknown' || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops)))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
   ['gated-reservation-kept', "inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));", "inFlight = ops.some((o) => o.state !== 'recorded');", ['slot_holding']],
   ['undispatched-reservation-kept', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending')", ['slot_holding']],
-  ['running-work-uncounted', "ops.some((o) => o.state !== 'recorded' && o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", 'false) occupying.add(id);', ['slot_holding']],
-  ['dead-group-counted', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && taskOp(o))) occupying.add(id);", ['slot_holding']],
-  ['owns-case-sensitive', "String(p).toLowerCase().split('/')", "String(p).split('/')", ['slot_holding']],
+  ['running-work-uncounted', "if (keep.has(id) || ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o))) occupying.add(id);", 'if (keep.has(id)) occupying.add(id);', ['slot_holding']],
+  ['dead-group-counted', "o.state !== 'recorded' && o.pid && groupAlive(o))) occupying.add(id);", "o.state !== 'recorded' && o.pid)) occupying.add(id);", ['slot_holding']],
+  ['owns-case-sensitive', "String(p).toUpperCase().toLowerCase().split('/')", "String(p).split('/')", ['slot_holding']],
+  ['owns-fold-lower-only', "String(p).toUpperCase().toLowerCase().split('/')", "String(p).toLowerCase().split('/')", ['slot_holding']],
+  ['dispatched-regated', "if (state?.state !== 'pending' || dispatched === true) return false;", "if (state?.state !== 'pending') return false;", ['slot_holding']],
+  ['wrong-run-copy-unscanned', "    else if (text !== null) unlistedAt[copy] = text;", '', ['manifest_beside_merged_plans']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['slot_holding']],
   ['stale-work-is-live', "const live = recorded && workAlive !== false;", 'const live = recorded;', ['ticket_state_from_status']],
   ['live-sibling-hidden', "const withLive = (r) => (live ? { ...r, work_live: true } : r);", 'const withLive = (r) => r;', ['ticket_state_from_status']],
-  ['live-flag-ignored', "if (state === 'running' || live || (reserved.has(id)", "if (state === 'running' || (reserved.has(id)", ['slot_holding']],
-  ['corrupt-frees-slot', "(reserved.has(id) && (state === 'corrupt' || (state", "(reserved.has(id) && ((state", ['slot_holding']],
+  ['live-flag-ignored', "if (evidence === 'runs' || (reserved.has(id)", "if ((reserved.has(id)", ['slot_holding']],
+  ['corrupt-frees-slot', "(reserved.has(id) && (evidence === 'unknown' || (state", "(reserved.has(id) && ((state", ['slot_holding']],
   ['stranded-reservation', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending' && (inFlight || dispatchedOps(ops)))", ['slot_holding']],
-  ['publication-is-task', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && groupAlive(o))) occupying.add(id);", ['slot_holding']],
+  ['publication-is-task', "const ops = opsOf(id).filter(taskOp), inFlight", "const ops = opsOf(id), inFlight", ['slot_holding']],
   ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
   ['toplevel-unchecked-with-state', "  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };", '', ['worktree_root_and_untracked']],
   ['occupied-ignored', "const busy = nodes.filter((n) => n.state === 'running' || occupied.includes(n.id));", "const busy = nodes.filter((n) => n.state === 'running');", ['slot_holding']],
