@@ -312,18 +312,22 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (runId !== null && status.run_id !== runId) return { state: 'corrupt', reason: 'status_run_id_mismatch' };
   if (!Array.isArray(status.judgments) || typeof status.nodes !== 'object' || status.nodes === null || !Array.isArray(status.repairs)) return { state: 'corrupt', reason: 'status_shape_invalid' };
   const codes = status.judgments.map((j) => j?.code).filter((c) => typeof c === 'string');
+  // ASTF-143: a node or repair still running is reported beside any other state (`work_live`), so a failed or waiting run whose
+  // sibling worker still runs keeps its task slot and its `owns` until that work ends
+  const live = Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running');
+  const withLive = (r) => (live ? { ...r, work_live: true } : r);
   const failed = codes.find((c) => FAILED_CODES.has(c));
-  if (failed) return { state: 'failed', reason: failed };
-  if (codes.length) return { state: 'waiting_owner', reason: codes[0] };
-  if (status.next_action?.owner === 'human') return { state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') };
-  if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return { state: 'waiting_owner', reason: 'authority_untrusted' };
-  if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };
-  if (shipReady === 'verified') return { state: 'ship_ready', reason: 'ship_ready' };
-  if (Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running')) return { state: 'running', reason: 'work_live' };
+  if (failed) return withLive({ state: 'failed', reason: failed });
+  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
+  if (status.next_action?.owner === 'human') return withLive({ state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') });
+  if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return withLive({ state: 'waiting_owner', reason: 'authority_untrusted' });
+  if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });
+  if (shipReady === 'verified') return withLive({ state: 'ship_ready', reason: 'ship_ready' });
+  if (live) return { state: 'running', reason: 'work_live' };
   // ASTF-189: an `init`ed run nothing ever acted on (no node attempt, every node pending or cancelled, no repair, no gate event) is `initialized`, not
   // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
   if (gateRan !== true && Object.values(status.nodes).every((n) => (n?.state === 'pending' || n?.state === 'cancelled') && !(n?.attempts > 0))
-    && status.repairs.length === 0) return { state: 'pending', reason: 'initialized' };
+    && status.repairs.length === 0) return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };
   return { state: 'pending', reason: 'resumable' };
 }
 
@@ -432,16 +436,20 @@ const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-lock
   maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
+/** ASTF-189: whether `dir` is a git work tree whose top level is somewhere else (a subdirectory of another checkout). */
+function notTopLevel(dir) {
+  const top = git(dir, ['rev-parse', '--show-toplevel']);
+  if (top.status !== 0) return false; // not a repository: reported by the caller's own check
+  try { return realpathSync(top.stdout.trim()) !== realpathSync(dir); } catch { return true; }
+}
+
 export function worktreeProblems(t) {
   if (!existsSync(t.worktree) || !statSync(t.worktree).isDirectory()) return ['worktree_missing'];
   const head = git(t.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (head.status !== 0) return ['worktree_not_a_repo'];
   if (head.stdout.trim() !== t.branch) return ['worktree_wrong_branch'];
   // ASTF-189: the listed worktree must be the repository's top level, not a directory inside some other checkout
-  const top = git(t.worktree, ['rev-parse', '--show-toplevel']);
-  let same = false;
-  try { same = top.status === 0 && realpathSync(top.stdout.trim()) === realpathSync(t.worktree); } catch { same = false; }
-  if (!same) return ['worktree_not_toplevel'];
+  if (notTopLevel(t.worktree)) return ['worktree_not_toplevel'];
   const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);
   if (st.status !== 0) return ['worktree_status_failed'];
   return st.stdout.trim() === '' ? [] : ['worktree_dirty'];
@@ -459,6 +467,8 @@ function enginePath(worktree, key, ext) {
 /** Read one ticket's state through the engine CLI `status` (no lock) and the plan's RUN-STATE; never writes. */
 export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs') } = {}) {
   const plan = join(t.worktree, t.plan);
+  // ASTF-189: a listed worktree inside another checkout would read that checkout's run: refused before any state is read
+  if (existsSync(t.worktree) && notTopLevel(t.worktree)) return { ...deriveTicketState({ statusError: 'no_state', workspace: ['worktree_not_toplevel'] }), plan_text: readText(plan) };
   // ASTF-131: a pinned run is read (status, SHIP_READY evidence, derived state) by its pinned copy's readTicket, via its CLI
   if (existsSync(t.worktree)) {
     let found = null;
@@ -489,9 +499,10 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
       shipReady = logText !== null && checkShipReady(planText, logText, { runId: t.run_id }).ok ? 'verified' : 'unverified';
     }
   }
-  // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`
-  let gateRan = true;
-  try { const S = JSON.parse(readFileSync(statePath, 'utf8')); gateRan = !Array.isArray(S?.events) || S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = true; }
+  // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`; an
+  // unreadable record is unknown (null), never taken for either answer
+  let gateRan = null;
+  try { const S = JSON.parse(readFileSync(statePath, 'utf8')); if (Array.isArray(S?.events)) gateRan = S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = null; }
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
@@ -511,7 +522,7 @@ function pinnedWave(cmd, manifestPath) {
   try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
 }
 
-export function verifyWave(manifestPath) {
+export function verifyWave(manifestPath, { approved = {} } = {}) {
   const handed = pinnedWave('verify', manifestPath);
   if (handed) return handed;
   const text = readText(manifestPath);
@@ -522,11 +533,15 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set();
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
-  // a copy of listed ticket `o`'s plan: it binds to THIS wave digest for o's own run AND carries o's approved narrative (the same
-  // plan digest as o's listed plan, when that is readable), so another plan with o's run id is still a claim
+  // a copy of listed ticket `o`'s plan: it binds to THIS wave digest for o's own run AND carries o's approved narrative: the plan
+  // digest of o's listed plan, or (its worktree removed) the one the supervisor recorded when the wave was bound (`approved`). With
+  // neither, no copy is accepted: another plan with o's run id is always a claim
   const narrative = (text) => { try { return planDigest(text); } catch { return null; } };
-  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok
-    && (plans[o.key] === null || narrative(text) === narrative(plans[o.key]));
+  const narratives = Object.fromEntries(manifest.tickets.map((t) => [t.key, plans[t.key] === null ? null : narrative(plans[t.key])]));
+  const sameTicketPlan = (text, o) => {
+    const want = narratives[o.key] ?? (typeof approved[o.key] === 'string' ? approved[o.key] : null);
+    return text !== null && want !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok && narrative(text) === want;
+  };
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
   // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
   // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.
@@ -553,7 +568,8 @@ export function verifyWave(manifestPath) {
     for (const n of names) if (n.endsWith('.md') && !listed.has(join(dir, n))) unlisted[join(dir, n)] = readText(join(dir, n));
   }
   const b = checkBinding(manifest, digest, plans, { unlisted });
-  return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [] };
+  return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [],
+    narratives };
 }
 
 /**
@@ -598,7 +614,7 @@ const NOT_RUN = new Set(['nothing_ran', 'held']);
  * supervisor dispatched or holds an unsettled op of (an intent not yet released included while the ticket is ready, so a restart
  * never reserves twice).
  * ship_ready, merged, waiting_owner, failed, corrupt and blocked tickets hold none: a ticket waiting for the owner, or stuck,
- * never stalls the rest of the batch. Recomputed from the journal every tick, so there is no reservation record to repair.
+ * never stalls the rest of the batch.
  */
 export function holdsSlot(state, ops, { ready = true } = {}) {
   if (state === 'running') return true;
@@ -613,23 +629,26 @@ export function holdsSlot(state, ops, { ready = true } = {}) {
 /**
  * ASTF-143: one tick's slot accounting over the supervisor's persisted reservations (`reserved`: ticket ids). A reservation is
  * taken when the supervisor admits a ticket into a free slot and ends when the ticket no longer needs one: its state is no longer
- * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked), or it is pending, was never
- * dispatched and has no op in flight that is still admissible (a first launch that was held or ran nothing; an unreleased first
- * intent the stacked-base gate now holds). A ticket that paused this way and comes back is
+ * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked) and the engine reports no live work
+ * of it, or it is pending with nothing in flight and is either not ready (a dependency failed after it started: it cannot reach
+ * a park that would release it) or never dispatched (a first launch that was held or ran nothing; an unreleased first intent the
+ * stacked-base gate now holds). A ticket that paused this way and comes back is
  * admitted again like any other, so the agreed number is never exceeded by a returning ticket. `occupying` also counts work
  * the reservations do not cover (the engine reports live work, or a launched op of an unfinished ticket may still run), so a
  * slot is never handed out beside it. `nodes`: [{ id, state }] (this tick's states); `opsOf(id)`: that ticket's journal ops; `groupAlive(op)`: whether
  * that op's process group still exists (an unsettled op whose group is gone runs nothing).
  */
-export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () => true }) {
+export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () => true, taskOp = () => true }) {
   const keep = new Set(), occupying = new Set();
-  for (const { id, state } of nodes) {
-    const ops = opsOf(id);
-    if (reserved.has(id) && (state === 'running' || (state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))))
+  for (const { id, state, live = false } of nodes) {
+    // in flight: an unsettled op that was launched, or that is still admissible (an unreleased intent of a ready ticket)
+    const ops = opsOf(id), inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));
+    if (reserved.has(id) && (state === 'running' || live || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))))
       keep.add(id);
-    // launched work still running holds its place whatever the ticket's state now reads (a status read that failed once, a Block):
-    // only a done ticket's light publication and merge ops are not task work
-    if (keep.has(id) || state === 'running' || (state !== 'ship_ready' && state !== 'merged' && ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o)))) occupying.add(id);
+    // launched task work still running holds its place whatever the ticket's state now reads (a status read that failed once, a
+    // Block, ship_ready): only publication and merge ops (`taskOp` false) are not task work; `live`: the engine reports a running
+    // node or repair beside another state (work_live)
+    if (keep.has(id) || state === 'running' || live || ops.some((o) => o.state !== 'recorded' && o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);
   }
   return { reserved: keep, occupying };
 }

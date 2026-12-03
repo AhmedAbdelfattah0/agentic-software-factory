@@ -171,6 +171,8 @@ function fakeNext(dir, t) {
     case 'confirmation_owed': return go('dispatch', 'gate review', { kind: 'confirmation', review_execution: 'rx-1' });
     case 'ship_owed': return go('run', 'gate ship-ready', {});
     case 'published': return stop('owner_publish', 'owner');
+    // ASTF-143: SHIP_READY evidence the supervisor never saw driven: the engine names a settle drive (acceptance_unknown)
+    case 'accept_unknown': return { ...stop('acceptance_unknown', 'unknown'), facts: { settle_with: { cmd: 'drive' } } };
     case 'confirmation_fail': return stop('confirmation_fail', 'owner');
     case 'owner_stop': return stop('run_mismatch', 'owner');
     case 'terminal': return stop('review_terminal', 'owner');

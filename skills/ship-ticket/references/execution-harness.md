@@ -54,7 +54,7 @@ or the repository's Git metadata); never add them to the reviewed candidate.
 
 Host admission is removed at every entry point: the engine's dispatch, the `host-admit.mjs` wrapper and these
 instructions. Nothing samples the host before work starts, and no CPU count, free memory, memory estimate
-(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or heavy-slot count holds,
+(`estimatedMemoryMb`, a legacy `config.memoryBudgetMb`), memory pressure, load, swap or host-derived heavy-slot count holds,
 delays or refuses a permitted operation. Earlier measurement (Pilot, 297 decisions, 2026-11-28 to 2026-12-01) found 44%
 of decisions were holds and none shown to prevent a failure. What still makes work wait:
 

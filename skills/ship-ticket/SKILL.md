@@ -143,8 +143,9 @@ decision, and an ownership violation fails that node into bounded repair.
 `node <SHIP_TICKET_SKILL>/scripts/host-admit.mjs run --class heavy [--resource <path>:R|W]... -- <command>` (an engine command,
 `run -- node .../run-engine.mjs drive ...`, derives its own class and weight), which records a claim in the shared
 host claim store before the command starts. **There is no host admission (ASTF-129):** nothing samples the host, and
-memory pressure, load, swap, CPU count, memory estimates and host-derived heavy slots never hold or delay work (the
-only slot counts are the owner-agreed `config.width` and, under the supervisor, the wave's `heavy_slots` ticket slots). A claim waits
+memory pressure, load, swap, CPU count, memory estimates and host-derived heavy slots never hold or delay work (slot
+counts are only ever agreed ones: `config.width`, a hand-run schedule's `maxConcurrency`, and under the supervisor the
+wave's `heavy_slots` ticket slots). A claim waits
 (exit 75, nothing started) only for a conflicting resource claim (R/W or W/W on the same resource, an unreadable or
 unproven holder included), a duplicate op id, or a claimer whose identity cannot be recorded. On Windows `run` prints
 `platform_unsupported` (exit 2): host claims need POSIX process groups. Details in execution-harness.md.

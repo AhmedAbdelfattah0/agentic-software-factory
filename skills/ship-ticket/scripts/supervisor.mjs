@@ -84,7 +84,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, holdsSlot, slotAccounting, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, holdsSlot, slotAccounting, ownsOverlap, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -248,8 +248,8 @@ function runEngine(argv, timeout) {
  * e.g. a finished ticket's worktree removed) is `partial`: those tickets are listed in `unbound` and parked, the others
  * continue. The caller accepts a partial wave only after a fully verified first tick bound the same digest.
  */
-function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
-  const v = deps.verifyWave(manifestPath);
+function loadWave(manifestPath, deps, { routes: checkRoutes = true, approved = {} } = {}) {
+  const v = deps.verifyWave(manifestPath, { approved });
   const partial = !v.ok && v.code === 'wave_unapproved' && typeof v.digest === 'string' && !(v.unlisted ?? []).length && isObj(v.tickets);
   if (!v.ok && !partial) return { ok: false, code: v.code ?? 'wave_unverified', problems: v.problems ?? [] };
   const p = deps.readManifest(manifestPath);
@@ -264,7 +264,7 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
     return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
   return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
-    publication: publicationOf(p.manifest) };
+    publication: publicationOf(p.manifest), narratives: isObj(v.narratives) ? v.narratives : {} };
 }
 
 /**
@@ -755,12 +755,14 @@ async function stepTicket(J, ctx, t) {
   // a ticket of another version is parked, never driven, published or merged by this code
   try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
   const rounds = failedRounds(S);
-  if (rounds >= MAX_FAILED_ROUNDS) return recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
+  if (rounds >= MAX_FAILED_ROUNDS) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
   const engineRun = async (cmd, input) => {
     const op = cmd === 'drive' ? 'drive' : `gate.${cmd.split(' ')[1]}`;
     if (!LAUNCHED.includes(cmd)) return { parked: `${cmd}_not_supervised` };
+    const gated = ctx.taskGate?.(t.key); // ASTF-143: the publication pass admits task work only within the agreed slots
+    if (gated) return gated;
     const base = `s${seqOf(S)}`;
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
@@ -780,7 +782,7 @@ async function stepTicket(J, ctx, t) {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
     if (kind === 'original' && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
@@ -813,7 +815,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const pinnedRun = waveRuntime('tick', manifestPath, stateDir, depsIn); // ASTF-131: before the wave is read or the journal touched
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
-  const w = loadWave(manifestPath, deps);
+  // ASTF-189: the approved plan narratives recorded when this wave was bound (a lock-free read: a busy journal ends this tick
+  // anyway), so a plan copy is recognised by its approved narrative even after its own ticket's worktree was removed
+  let approved = {};
+  try { const m = deps.readManifest(manifestPath); if (m.ok) approved = readJournal(journalPaths(stateDir, m.manifest.wave_id), m.manifest.wave_id).binding?.narratives ?? {}; } catch { approved = {}; }
+  const w = loadWave(manifestPath, deps, { approved });
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code, problems: w.problems } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   mkdirSync(paths.dir, { recursive: true });
@@ -832,6 +838,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
       if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
+      // ASTF-189: each ticket's approved narrative, recorded once from its readable listed plan (never replaced afterwards)
+      const known = J.doc.binding.narratives ?? {};
+      for (const [k, d] of Object.entries(w.narratives)) if (typeof d === 'string' && !(k in known)) known[k] = d;
+      if (Object.keys(known).length) J.doc.binding.narratives = known;
       else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
         || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes) || (J.doc.binding.publication ?? 'none') !== w.publication) {
         J.doc.tick = null; await J.commit();
@@ -845,13 +855,13 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       const nodeStates = {};
       for (const t of w.manifest.tickets) {
-        let state, reason = null;
+        let state, reason = null, live = false;
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
-        else { try { ({ state, reason } = deps.readTicket(t)); } catch { state = 'corrupt'; } }
+        else { try { const r = deps.readTicket(t); ({ state, reason } = r); live = r.work_live === true; } catch { state = 'corrupt'; } }
         const rec = J.doc.ship_ready[t.key], adopted = rec?.publication?.commit, merge = rec?.merge_commit_sha; // the published commit (candidate-bound), the merge result
-        nodeStates[t.key] = { state, reason, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
+        nodeStates[t.key] = { state, reason, ...(live ? { live } : {}), ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
       // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
@@ -884,8 +894,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // a journal from before reservations existed: its started tickets keep the slots they hold (holdsSlot)
       if (!J.doc.slots) J.doc.slots = Object.fromEntries(nodes.filter((x) => holdsSlot(stateNow(x), opsOf(J, x.id), { ready: readySet.has(x.id) })).map((x) => [x.id, true]));
       const account = () => {
-        const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x) })), reserved: new Set(Object.keys(J.doc.slots)), opsOf: (k) => opsOf(J, k), ready: readySet,
-          groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false });
+        const a = slotAccounting({ nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x), live: nodeStates[x.id].live === true })), reserved: new Set(Object.keys(J.doc.slots)),
+          opsOf: (k) => opsOf(J, k), ready: readySet, groupAlive: (o) => !o.pgid || deps.isAlive(o.pgid) !== false,
+          taskOp: (o) => !(o.spec_kind === 'publish' || isMergeOp(o)) }); // publication and merge ops of a done ticket are no task
         J.doc.slots = Object.fromEntries([...a.reserved].map((k) => [k, true]));
         return a;
       };
@@ -911,7 +922,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       for (;;) {
         const { occupying } = account();
         const view = nodes.map((x) => ({ ...x, state: occupying.has(x.id) ? 'running' : stateNow(x) }));
-        const plan = planAdmissions(view, { capacity: { heavy: slots }, skips: J.doc.admission_skips ?? {}, exclude: [...stepped] });
+        // readiness is this tick's (decided once, before any step): a dependent of a ticket that finished in this tick waits for the next
+        // tick, which reads that dependency's recorded head (ASTF-142)
+        const plan = planAdmissions(view, { capacity: { heavy: slots }, skips: J.doc.admission_skips ?? {}, exclude: [...stepped, ...nodes.filter((x) => !readySet.has(x.id)).map((x) => x.id)] });
         if (round++ === 0) J.doc.admission_skips = plan.skips; // starvation bound: counted once per tick
         held = plan.held;
         if (!plan.admit.length) break;
@@ -919,7 +932,18 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
       out.slots = { agreed: slots, held_by: [...account().occupying] };
-      for (const key of publishable) if (!stepped.has(key)) await step(key, { reserve: false }); // a done ticket's publication needs no task slot
+      // a done ticket's publication needs no task slot; any TASK launch its step would make (a settle drive, say) is admitted like a
+      // new ticket's: only into a free slot, and only without an `owns` overlap with an occupying ticket
+      ctx.taskGate = (key) => {
+        const { occupying } = account();
+        if (occupying.has(key)) return null;
+        if (occupying.size >= slots) return { held: 'held_slot' };
+        const mine = byKey.get(key)?.owns ?? [];
+        const theirs = [...occupying].flatMap((k) => byKey.get(k)?.owns ?? []);
+        return mine.some((a) => theirs.some((b) => ownsOverlap(a, b))) ? { held: 'held_reservation' } : null;
+      };
+      for (const key of publishable) if (!stepped.has(key)) await step(key, { reserve: false });
+      ctx.taskGate = null;
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;
       J.doc.tick = null;

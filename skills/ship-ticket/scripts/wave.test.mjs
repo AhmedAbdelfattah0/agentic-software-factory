@@ -219,6 +219,9 @@ const S = {
     assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'done' }] }) }), { state: 'pending', reason: 'resumable' });
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 0 }, b: { state: 'cancelled', attempts: 0 } } }) }), { state: 'pending', reason: 'initialized' }, 'an owner-cancelled node that never ran is no work');
     assert.deepEqual(d({ status: st(), gateRan: true }), { state: 'pending', reason: 'resumable' }, 'a first gate (RED) is engine work');
+    assert.deepEqual(d({ status: st(), gateRan: null }), { state: 'corrupt', reason: 'state_events_unreadable' }, 'an unreadable event record is never taken for either answer');
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }) }),
+      { state: 'failed', reason: 'node_failed', work_live: true }, 'a failed run whose sibling still runs reports that live work');
   },
   // ASTF-142/143/189: whether a ticket was dispatched (journal ops) and whether it holds a task slot
   slot_holding(m) {
@@ -247,8 +250,13 @@ const S = {
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }), [[], ['A']], 'a failed ticket whose launched work still runs occupies its place');
     assert.deepEqual(acct([{ id: 'A', state: 'corrupt' }], ['A'], { A: liveOp }), [[], ['A']], 'a status read that failed once never frees running work');
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }, ['A'], () => false), [[], []], 'an op whose group is gone runs nothing');
-    assert.deepEqual(acct([{ id: 'A', state: 'ship_ready' }], [], { A: liveOp }), [[], []], 'a done ticket\'s publication ops are no task');
     assert.deepEqual(acct([{ id: 'A', state: 'running' }], [], {}), [[], ['A']], 'engine-reported live work occupies a slot');
+    assert.deepEqual(acct([{ id: 'A', state: 'failed', live: true }], ['A'], {}), [['A'], ['A']], 'a failed run with a live sibling worker keeps its slot');
+    assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: ran }, []), [[], []], 'started, then its dependency failed (not ready, nothing in flight): released');
+    assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: liveOp }, []), [['A'], ['A']], 'not ready but its launched work still runs: kept');
+    const pub = [op({ state: 'acted', pid: 8, pgid: 8, spec_kind: 'publish' })];
+    assert.deepEqual([...m.slotAccounting({ nodes: [{ id: 'A', state: 'ship_ready' }], reserved: new Set(), opsOf: () => pub, ready: new Set(), taskOp: (o) => o.spec_kind !== 'publish' }).occupying], [], 'publication is no task');
+    assert.deepEqual([...m.slotAccounting({ nodes: [{ id: 'A', state: 'ship_ready' }], reserved: new Set(), opsOf: () => liveOp, ready: new Set(), taskOp: (o) => o.spec_kind !== 'publish' }).occupying], ['A'], 'a done ticket\'s settle drive is task work');
     // owns: a path conflicts with itself and with anything inside it, by segment
     assert.equal(m.ownsOverlap('src', 'src/a.txt'), true); assert.equal(m.ownsOverlap('src/a.txt', 'src/'), true); assert.equal(m.ownsOverlap('src/a', 'src/a'), true);
     assert.equal(m.ownsOverlap('src/a', 'src/ab'), false); assert.equal(m.ownsOverlap('src/a', 'lib/a'), false);
@@ -425,6 +433,10 @@ const S = {
       assert.deepEqual(m.worktreeProblems(A), []);
       mkdirSync(join(A.worktree, 'sub'));
       assert.deepEqual(m.worktreeProblems({ ...A, worktree: join(A.worktree, 'sub') }), ['worktree_not_toplevel'], 'a directory inside a checkout is not that ticket\'s worktree');
+      const stateFile = join(r.main, '.git', 'ai-skills', 'ship-ticket', 'runs', 'A', 'state.json'); // A's run exists in the enclosing repository
+      mkdirSync(dirname(stateFile), { recursive: true }); writeFileSync(stateFile, '{}');
+      const sub = m.readTicket({ ...A, worktree: join(A.worktree, 'sub') });
+      assert.deepEqual([sub.state, sub.reason], ['corrupt', 'worktree_not_toplevel'], 'readTicket refuses it before reading any run state');
       git(A.worktree, 'config', 'status.showUntrackedFiles', 'no');
       writeFileSync(join(A.worktree, 'stray.txt'), 'x\n');
       assert.deepEqual(m.worktreeProblems(A), ['worktree_dirty'], 'an untracked file is dirt even when git hides it by configuration');
@@ -445,6 +457,15 @@ const S = {
       // a different plan with T1's run id, its own valid START and this wave's line is no copy of T1's approved plan
       writeFileSync(join(dir, 'T1.md'), planFor({ ...t1, key: 'T1 (another plan)' }, `wave: W-A ${w.digest}`));
       assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'same run id and wave, different narrative: a claim, not a copy');
+      // T1's worktree removed after its merge: its copy is recognised only by the narrative recorded at binding (`approved`)
+      const own = readFileSync(join(t1.worktree, t1.plan), 'utf8'), approved = { T1: m.verifyWave(w.manifestPath).narratives?.T1 };
+      assert.match(String(approved.T1), /^sha256:/, 'verify reports each listed plan\'s narrative digest');
+      writeFileSync(join(dir, 'T1.md'), own);
+      rmSync(t1.worktree, { recursive: true, force: true });
+      assert.deepEqual(m.verifyWave(w.manifestPath, { approved }).unlisted, [], 'the recorded narrative still identifies T1\'s copy');
+      assert.equal(m.verifyWave(w.manifestPath).unlisted.length, 1, 'without a recorded narrative an unreadable original accepts no copy');
+      writeFileSync(join(dir, 'T1.md'), planFor({ ...t1, key: 'T1 (another plan)' }, `wave: W-A ${w.digest}`));
+      assert.equal(m.verifyWave(w.manifestPath, { approved }).unlisted.length, 1, 'another narrative with T1\'s run id is a claim even after the worktree is gone');
       writeFileSync(join(dir, 'T1.md'), planFor(tk('OTHER'), `wave: W-A ${w.digest}`));
       assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'another run claiming the wave beside the manifest is still refused');
     } finally { rmSync(w.root, { recursive: true, force: true }); }
@@ -568,20 +589,26 @@ const MUTANTS = [
   ['gate-is-no-work', "if (gateRan !== true && Object.values", "if (Object.values", ['ticket_state_from_status']],
   ['cancelled-node-is-work', "(n?.state === 'pending' || n?.state === 'cancelled')", "(n?.state === 'pending')", ['ticket_state_from_status']],
   ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['slot_holding']],
-  ['reservation-outlives-pause', "if (reserved.has(id) && (state === 'running' || (state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
-  ['gated-reservation-kept', "(ready.has(id) && ops.some((o) => o.state !== 'recorded'))", "ready.has(id)", ['slot_holding']],
-  ['undispatched-reservation-kept', "(state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))", "(state === 'pending')", ['slot_holding']],
-  ['running-work-uncounted', "(state !== 'ship_ready' && state !== 'merged' && ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o)))", '(false)', ['slot_holding']],
-  ['dead-group-counted', "o.pid && groupAlive(o)))) occupying.add(id);", "o.pid))) occupying.add(id);", ['slot_holding']],
+  ['reservation-outlives-pause', "if (reserved.has(id) && (state === 'running' || live || (state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
+  ['gated-reservation-kept', "inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));", "inFlight = ops.some((o) => o.state !== 'recorded');", ['slot_holding']],
+  ['undispatched-reservation-kept', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending')", ['slot_holding']],
+  ['running-work-uncounted', "ops.some((o) => o.state !== 'recorded' && o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", 'false) occupying.add(id);', ['slot_holding']],
+  ['dead-group-counted', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && taskOp(o))) occupying.add(id);", ['slot_holding']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['slot_holding']],
-  ['copy-narrative-unchecked', "    && (plans[o.key] === null || narrative(text) === narrative(plans[o.key]));", ';', ['manifest_beside_merged_plans']],
+  ['copy-narrative-unchecked', "checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok && narrative(text) === want;", "checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok;", ['manifest_beside_merged_plans']],
+  ['live-sibling-hidden', "const withLive = (r) => (live ? { ...r, work_live: true } : r);", 'const withLive = (r) => r;', ['ticket_state_from_status']],
+  ['live-flag-ignored', "if (reserved.has(id) && (state === 'running' || live ||", "if (reserved.has(id) && (state === 'running' ||", ['slot_holding']],
+  ['stranded-reservation', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending' && (inFlight || dispatchedOps(ops)))", ['slot_holding']],
+  ['publication-is-task', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && groupAlive(o))) occupying.add(id);", ['slot_holding']],
+  ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
+  ['toplevel-unchecked-with-state', "if (existsSync(t.worktree) && notTopLevel(t.worktree)) return", "if (false) return", ['worktree_root_and_untracked']],
   ['dispatch-counts-nothing-ran', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", 'return ops.some((o) => o.pid);', ['slot_holding']],
   ['dispatch-without-pid', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", "return ops.some((o) => !NOT_RUN.has(o.result?.outcome));", ['slot_holding']],
   ['live-work-holds-no-slot', "if (state === 'running') return true;", '', ['slot_holding']],
   ['started-ticket-loses-slot', '  if (dispatchedOps(ops)) return true;\n  const unsettled', '  const unsettled', ['slot_holding']],
   ['unsettled-intent-holds-nothing', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.some((o) => o.pid);', ['slot_holding']],
   ['gated-intent-reserves', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.length > 0;', ['slot_holding']],
-  ['worktree-root-unchecked', "if (!same) return ['worktree_not_toplevel'];", '', ['worktree_root_and_untracked']],
+  ['worktree-root-unchecked', "if (notTopLevel(t.worktree)) return ['worktree_not_toplevel'];", '', ['worktree_root_and_untracked']],
   ['untracked-hidden-by-config', "const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);", "const st = git(t.worktree, ['status', '--porcelain']);", ['worktree_root_and_untracked']],
   ['manifest-dir-copies-unlisted', "    const copy = join(manifestDir, basename(o.plan));\n    if (listed.has(copy)) continue;", "    const copy = join(manifestDir, basename(o.plan));\n    if (true) continue;", ['manifest_beside_merged_plans']],
   ['manifest-dir-copies-by-name', "    if (sameTicketPlan(text, o)) listed.add(copy);\n  }\n\n  const unlisted", "    if (text !== null) listed.add(copy);\n  }\n\n  const unlisted", ['manifest_beside_merged_plans']],
@@ -606,8 +633,8 @@ const MUTANTS = [
   ['start-not-verified', "if (!sc.ok) return { ok: false, reason: 'start_check_failed:' + sc.errors.map((x) => x.code).join(',') };", '', ['binding_line_rules']],
   ['unlisted-plan-ignored', 'const ok = Object.values(tickets).every((x) => x.ok) && claimed.length === 0;', 'const ok = Object.values(tickets).every((x) => x.ok);', ['unlisted_plan_claiming_the_wave_is_refused']],
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
-  ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };", '', ['ticket_state_from_status']],
-  ['failure-hidden', 'if (failed) return { state: \'failed\', reason: failed };', '', ['ticket_state_from_status']],
+  ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });", '', ['ticket_state_from_status']],
+  ['failure-hidden', "if (failed) return withLive({ state: 'failed', reason: failed });", '', ['ticket_state_from_status']],
   ['heavy-slots-ignored', "if (n.class === 'heavy' && heavyBusy >= slots)", 'if (false)', ['heavy_slots_and_reservations', 'priority_orders_admission']],
   ['reservation-ignored', 'if (n.owns.some((o) => owned.some((p) => ownsOverlap(o, p))))', 'if (false)', ['heavy_slots_and_reservations', 'slot_holding']],
 ];
@@ -860,14 +887,15 @@ test('ASTF-142: squash merges and later base commits: every configuration has an
 test('ASTF-189: engine-state placement and the pinned runtime store are resolved from the ticket directory alone; an ambient GIT_DIR never redirects them', async () => {
   const { durablePaths, legacyPaths } = await import('./lib/run-placement.mjs');
   const { runtimeRoot } = await import('./engine-runtime.mjs');
+  const { commonGitDir } = await import('./engine-io.mjs');
   const r = batchRepo(), other = mkdtempSync(join(tmpdir(), 'wave-astf189-other-'));
   const saved = { GIT_DIR: process.env.GIT_DIR, GIT_COMMON_DIR: process.env.GIT_COMMON_DIR };
   try {
     const A = r.ticket('A');
     git(other, 'init', '-q');
-    const before = [durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree)];
+    const before = [durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree), commonGitDir(A.worktree)];
     process.env.GIT_DIR = join(other, '.git'); process.env.GIT_COMMON_DIR = join(other, '.git');
-    assert.deepEqual([durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree)], before, 'engine state and the pinned runtime store');
+    assert.deepEqual([durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir, runtimeRoot(A.worktree), commonGitDir(A.worktree)], before, 'engine state, the pinned runtime store and the archive/succession common dir');
     assert.ok(!before.some((d) => d.includes(other)), JSON.stringify(before));
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
