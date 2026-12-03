@@ -120,3 +120,16 @@ test('B-08: a factory RETRY after an overflow FAIL, or one that would freeze a p
   assert.equal(out.out?.code, 'retry_unauthorized', out.stdout);
   assert.match(out.stdout, /src\/extra\.txt/);
 });
+
+test('B-08 confirmation: a malformed non-owner addendum is never a lasting conflict; legacy RETRY attribution keeps the first match', () => {
+  const classed = { run_id: 'run-1', authority_model: 2, config: { controlCoverage: [] }, nodes: {} };
+  const bad = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'ad-1', authorized_by: 'factory', reason: 'r', pairs: [] });
+  const sec = securityEvents({ ...classed, authority: { through: 0, trusted: [bad], untrusted: [] } });
+  assert.deepEqual(sec.conflicts, [], 'a non-owner line is checked for its class first');
+  assert.equal(sec.unclassed.length, 1);
+  const lines = ['ahmed', 'owner'].map(by => JSON.stringify(retryLine('rx-2', 'rx-1', by)));
+  assert.equal(retryEvent({ run_id: 'run-1', authority: { through: 0, trusted: lines, untrusted: [] } }, 'rx-2', 'rx-1').retry.authorized_by, 'ahmed',
+    'a legacy run records the first match, as before');
+  assert.equal(retryEvent({ run_id: 'run-1', authority_model: 2, authority: { through: 0, trusted: [JSON.stringify(retryLine('rx-2', 'rx-1', 'factory')), lines[1]], untrusted: [] } },
+    'rx-2', 'rx-1').retry.authorized_by, 'owner', 'a classed run prefers the owner line');
+});

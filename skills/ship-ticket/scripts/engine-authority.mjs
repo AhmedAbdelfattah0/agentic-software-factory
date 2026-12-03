@@ -110,7 +110,8 @@ export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
   const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
   const trusted = trustedEvents(S, 'RETRY').filter(match);
   // an owner line wins over a factory line for the same execution (the owner's rescue of a reserved review is never shadowed)
-  return { retry: trusted.find(e => actorClass(e.authorized_by) === 'owner') ?? trusted[0] ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
+  const first = classedAuthority(S) ? trusted.find(e => actorClass(e.authorized_by) === 'owner') ?? trusted[0] : trusted[0]; // legacy: first match, as before
+  return { retry: first ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }
 
 // ---- security policy 2: SECURITY_ADDENDUM and SECURITY_WAIVER (AIS-HARNESS-4 Wave B) -----------------
@@ -140,6 +141,12 @@ export function securityEvents(S) {
     const e = JSON.parse(line);
     if (e.event !== 'SECURITY_ADDENDUM' || !mine(e)) continue;
     const id = e.addendum_id;
+    // ASTF-133: in a classed run the actor class comes first: a non-owner line (well formed or not) adds nothing and is reported,
+    // never a lasting conflict, so a later owner line with the same id applies
+    if (classedAuthority(S) && !authorizes(S, e.authorized_by, { reserved: true })) {
+      unclassed.push({ addendum_id: typeof id === 'string' ? id : null, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
+      continue;
+    }
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {
       conflicts.push({ addendum_id: id ?? null, reason: 'an addendum needs a safe addendum_id, authorized_by, a reason and non-empty pairs' });
       continue;

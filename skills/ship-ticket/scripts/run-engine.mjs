@@ -1034,6 +1034,7 @@ export async function gate(ctx) {
       reconcileReviews(E);
       const c = baseCandidate(ctx.repoRoot, E.S, E.S.pinned_exclusions);
       if (ctx.gate === 'reassess') E.candidatePaths = c.paths ?? [];
+      if (ctx.gate === 'review') E.candidatePaths = c.paths ?? null; // ASTF-133: the paths of the SAME snapshot as the candidate digest
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
       const v = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })

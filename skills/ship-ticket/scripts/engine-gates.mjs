@@ -228,11 +228,13 @@ async function reviewGate(E, input, candidate) {
   if (byGeneration && !byGeneration.ok) return byGeneration;
   // ASTF-133: a succession generation never opens a new review after a reserved stop (a security failure, an overflow FAIL)
   // unless the owner's RETRY names it
-  if (byGeneration && classedAuthority(S) && retryReserved(S) && input.kind === 'original' && originals.length
-    && !retryEvent(S, input.review_execution, originals.at(-1).review_execution, { reserved: true }).retry)
-    return gateNo('retry_unauthorized', ['a review of this execution failed its security or attack outcome or ended in an overflow FAIL: '
-      + 'a succession generation does not open a new review; the owner\'s RETRY does']);
   let retry = null;
+  if (byGeneration && classedAuthority(S) && retryReserved(S) && input.kind === 'original' && originals.length) {
+    const owner = retryEvent(S, input.review_execution, originals.at(-1).review_execution, { reserved: true }).retry;
+    if (!owner) return gateNo('retry_unauthorized', ['a review of this execution failed its security or attack outcome or ended in an overflow FAIL: '
+      + 'a succession generation does not open a new review; the owner\'s RETRY does']);
+    retry = owner; // recorded in the chain like any RETRY (its predecessor and actor)
+  }
   if (input.kind === 'original' && originals.length && !byGeneration) {
     const predecessor = originals.at(-1).review_execution;
     const found = retryEvent(E.S, input.review_execution, predecessor);
@@ -252,7 +254,11 @@ async function reviewGate(E, input, candidate) {
       // expansion, including an edit to a declared input, is the owner's
       const writes = Object.values(S.nodes).flatMap(n => n.writes);
       const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])];
-      const outside = (baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []).filter(p => !exact.includes(p) && !writes.some(w => overlap(p, w)));
+      // the paths of the same snapshot the candidate digest came from (run-engine.mjs gate); unreadable is refused, never empty
+      if (!Array.isArray(E.candidatePaths)) return gateNo('retry_unauthorized', ['the candidate\'s paths could not be read: a factory RETRY cannot prove its scope']);
+      // a path is in scope when it IS a write or lies under one (a literal write never covers its ancestor); a glob write by overlap
+      const covers = (w, p) => (/[*?[\]{}]/.test(w) ? overlap(p, w) : p === w || p.startsWith(w.replace(/\/+$/, '') + '/'));
+      const outside = E.candidatePaths.filter(p => !exact.includes(p) && !writes.some(w => covers(w, p)));
       if (outside.length) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would freeze path(s) outside every node's `
         + `writes: ${outside.join(', ')}; scope expansion needs the owner's RETRY or a re-approved plan`]);
     }
