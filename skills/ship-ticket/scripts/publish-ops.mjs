@@ -60,7 +60,7 @@ import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState } from './engine-runtime.mjs'; // ASTF-131
 import { authGit } from './engine-base.mjs';
-import { remoteIdentity, remoteUrl } from './remote-identity.mjs';
+import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -68,6 +68,7 @@ import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
 import { runStateEvents } from './run-state.mjs';
+import { trustedEvents } from './engine-authority.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -250,7 +251,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
     writes.length ? `Approved write set: ${capList(writes.map((w) => `\`${w}\``)).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);
   // ship.md "the PR body lists the supporting and flagged paths": the PROVE event's scope record (RUN-STATE of the approved plan)
   const events = planText ? (() => { try { return runStateEvents(String(planText).replace(/\r\n/g, '\n')); } catch { return []; } })() : [];
-  const scope = events.filter((e) => e?.type === 'PROVE' && isObj(e.scope)).at(-1)?.scope;
+  const scope = events.filter((e) => e?.event === 'PROVE' && e.run_id === t.run_id && isObj(e.scope)).at(-1)?.scope;
   if (scope) {
     const mat = Array.isArray(scope.material) ? scope.material.map((m) => (typeof m === 'string' ? m : `${String(m?.path ?? '?')}${m?.flag ? ` (${String(m.flag)})` : ''}`)) : [];
     out.push(`Scope check: ${String(scope.outcome ?? 'outcome not recorded')}${mat.length ? `; supporting and flagged paths: ${capList(mat.map((x) => `\`${x}\``)).join(', ')}` : ''}.`);
@@ -287,7 +288,9 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);
   // ship.md: "The PR body lists every applicable row that is not verified": the plan-3b waivers recorded for this candidate, and
   // every stage obligation deferred past this stage (still open)
-  const waivers = events.filter((e) => e?.type === 'SECURITY_WAIVER' && (e.candidate === undefined || e.candidate === X));
+  // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate
+  let waivers = [];
+  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X); } catch { waivers = []; }
   out.push(waivers.length ? `Security rows not verified (waived): ${capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)).join('; ')}.`
     : 'Security rows not verified (waived): none recorded.');
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
@@ -295,8 +298,15 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   const limits = firstSection(planText, LIMITS);
   out.push('## Limitations', '', limits || `None stated in the plan (${NR}).`, '');
   out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
-  const body = defuseClosingKeywords(out.join('\n'));
-  return body.length > BODY_MAX ? `${body.slice(0, BODY_MAX)}\n\n(truncated at ${BODY_MAX} characters; the full record is in the run's engine state and the approved plan)\n` : body;
+  // every section gets its own character budget, so a long record shortens ITS section and never removes another (the six
+  // sections and the header always survive; BODY_MAX bounds the whole)
+  const parts = [];
+  let cur = [];
+  for (const line of out) { if (/^## /.test(line) || line === '---') { parts.push(cur); cur = []; } cur.push(line); }
+  parts.push(cur);
+  const budget = Math.floor(BODY_MAX / (parts.length + 1));
+  const capped = parts.map((p) => { const txt = p.join('\n'); return txt.length > budget ? `${txt.slice(0, budget)}\n\n(this section is truncated; the full record is in the run's engine state and the approved plan)\n` : txt; });
+  return defuseClosingKeywords(capped.join('\n'));
 }
 /** ASTF-155: the digest a PR body is verified by. Only transport differences are normalized: CRLF and terminal newlines. */
 export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '')).digest('hex');
@@ -641,9 +651,9 @@ function checkRemote(s) {
   if (!r.ok) return { ok: false, code: 'publish_identity_mismatch', reason: r.reasons?.[0] ?? r.code };
   const slug = strictGithub(r.identity?.url ?? '')?.slug;
   if (slug !== s.identity) return { ok: false, code: 'publish_identity_mismatch', reason: `remote ${s.remote} names ${slug ?? 'no github.com repository'}, the run is bound to ${s.identity}` };
-  const u = remoteUrl(s.worktree, s.remote);
-  if (!u.ok) return { ok: false, code: 'publish_identity_mismatch', reason: u.reasons?.[0] ?? u.code };
-  return { ok: true, url: u.url };
+  // ASTF-155 (Codex R3 #3): the URL whose identity was just checked is THE destination (one config read, never a second)
+  if (typeof r.identity?.url !== 'string' || r.identity.url.startsWith('-')) return { ok: false, code: 'publish_identity_mismatch', reason: `remote ${s.remote} has no usable URL` };
+  return { ok: true, url: r.identity.url };
 }
 
 function remoteRef(s, url) {

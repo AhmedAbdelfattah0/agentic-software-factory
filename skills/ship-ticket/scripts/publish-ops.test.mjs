@@ -294,7 +294,8 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), w.commit, 'the remote branch is the exact commit');
   const [push] = pushes(w.dir);
   assert.equal(pushes(w.dir).length, 1);
-  assert.deepEqual(push.argv.slice(-4), ['--no-follow-tags', '--recurse-submodules=no', 'origin', `${w.commit}:refs/heads/feat/T1`]);
+  // ASTF-155: the push targets the URL whose identity was checked (one config read), never the remote NAME
+  assert.deepEqual(push.argv.slice(-4), ['--no-follow-tags', '--recurse-submodules=no', URL, `${w.commit}:refs/heads/feat/T1`]);
   assert.ok(push.argv.includes(`${w.commit}:refs/heads/feat/T1`) && !push.argv.some((a) => /^(-f|--force.*|\+.*)$/.test(a)), `non-force exact refspec: ${push.argv}`);
   const creates = effects(w.dir).filter((e) => e.kind === 'gh:create');
   assert.equal(creates.length, 1);
@@ -916,7 +917,8 @@ const publishOnce = (w, key = 'T1', over = {}, deps = {}) => publishTicket({ rep
   stateDir: join(w.dir, 'pubstate'), ...over }, { ...worldDeps(w.dir), ...deps });
 const remoteHead = (w, key = 'T1') => sh(w.dir, '--git-dir', w.bare, 'rev-parse', `refs/heads/feat/${key}`);
 const prsOf = (w) => JSON.parse(readFileSync(join(w.dir, 'gh.json'), 'utf8')).prs;
-const pubJournal = (w, key = 'T1') => JSON.parse(readFileSync(join(w.dir, 'pubstate', `publish.${key}.run-${key}.rtest`, 'journal.json'), 'utf8'));
+const pubDir = (w, key = 'T1') => { const d = join(w.dir, 'pubstate'); const n = existsSync(d) ? readdirSync(d).find((x) => x.startsWith(`publish.${key}.`)) : null; return n ? join(d, n) : null; };
+const pubJournal = (w, key = 'T1') => JSON.parse(readFileSync(join(pubDir(w, key), 'journal.json'), 'utf8'));
 
 test('ASTF-155 pure: the PR body carries objective, changes, verification, review, security and limitations from the plan and the engine records; deterministic; defused', () => {
   // the review record as gate.mjs builds it (second_opinion_route, findings; no security field), the reassessment as engine-gates records it
@@ -954,10 +956,20 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.ok(!/: pass\b/.test(bare), 'a missing proof is never printed as a pass');
   const huge = publishBody(t, pre, target, { nodes: { n: { writes: Array.from({ length: 9000 }, (_, i) => `src/file-${i}.ts`) } } }, '');
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(huge.includes(`\n${h}\n`), `a huge record keeps every section: ${h}`);
-  assert.ok(huge.includes('… and 8900 more') && huge.length < 20000, String(huge.length));
-  const withEvents = PLAN_155.replace('<!-- RUN-STATE:END -->', `${JSON.stringify({ type: 'PROVE', scope: { outcome: 'FLAGGED', material: ['src/helper.ts', { path: 'src/z.ts', flag: 'flagged' }] } })}\n`
-    + `${JSON.stringify({ type: 'SECURITY_WAIVER', boundary: 'plan-3b', control: 'rate-limit', candidate: X, authorized_by: 'owner', reason: 'internal only' })}\n<!-- RUN-STATE:END -->`);
-  const d = publishBody(t, pre, target, { ...S, stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
+  assert.ok(huge.includes('… and 8900 more') && huge.length <= 61000, String(huge.length));
+  // 100 LONG paths (about 650 characters each): the Changes section is truncated, every other section survives
+  const long = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'x'.repeat(640)}-${i}.ts`) } } }, PLAN_155);
+  for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(long.includes(`\n${h}\n`), `long entries keep every section: ${h}`);
+  assert.ok(long.includes('(this section is truncated') && long.length <= 61000 && long.includes('- `unit`: pass (exit 0)'), String(long.length));
+  // the PRODUCTION shapes: RUN-STATE objects carry `event` and `run_id` (ship.md "The execution record"); waivers are the engine's
+  // TRUSTED authority lines (S.authority.trusted, engine-authority.mjs), an untrusted one is never disclosed as a waiver
+  const ev = (o) => JSON.stringify({ run_id: 'run-T1', timestamp: '2026-12-03T00:00:00Z', ...o });
+  const withEvents = PLAN_155.replace('<!-- RUN-STATE:END -->', `${ev({ event: 'PROVE', scope: { outcome: 'FLAGGED', material: ['src/helper.ts', { path: 'src/z.ts', flag: 'flagged' }] } })}\n`
+    + `${ev({ event: 'PROVE', run_id: 'other-run', scope: { outcome: 'CLEAN', material: [] } })}\n<!-- RUN-STATE:END -->`);
+  const waiver = (o) => ev({ event: 'SECURITY_WAIVER', boundary: 'plan-3b', control: 'rate-limit', candidate: X, policy_version: 2, authorized_by: 'owner', reason: 'internal only', ...o });
+  const d = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({}), waiver({ control: 'other', candidate: 'b'.repeat(64) })], untrusted: [{ line: waiver({ control: 'forged' }) }] },
+    stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
+  assert.ok(!d.includes('forged') && !d.includes('plan-3b:other'), 'only trusted waivers of this candidate');
   assert.ok(d.includes('Scope check: FLAGGED; supporting and flagged paths: `src/helper.ts`, `src/z.ts (flagged)`.'), 'ship.md: the supporting and flagged paths');
   assert.ok(d.includes('Security rows not verified (waived): plan-3b:rate-limit by owner (internal only).'), 'ship.md: every applicable row not verified');
   assert.ok(d.includes('Open obligations deferred to a later stage: R1 -> deploy.'));
@@ -1023,7 +1035,7 @@ test('ASTF-155: a premature call writes nothing; dirty user work parks the commi
   writeState(p.dir, 'T1', { ...S, ship_ready: null });
   const r = await publishOnce(p);
   assert.deepEqual([r.code, r.out.code], [2, 'publish_preconditions_unmet']);
-  assert.ok(!existsSync(join(p.dir, 'pubstate', 'publish.T1.run-T1.rtest')), 'no journal, no Block before SHIP_READY');
+  assert.equal(pubDir(p), null, 'no journal, no Block before SHIP_READY');
   const d = pubWorld(t);
   writeFileSync(join(d.wt, 'src', 'scratch.txt'), 'the owner\'s unsaved work\n');
   const rd = await publishOnce(d);
@@ -1048,14 +1060,14 @@ test('ASTF-155 refusals: an unapproved branch, a HEAD-measured run and a candida
   sh(i.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
   const ri = await publishOnce(i);
   assert.deepEqual([ri.code, ri.out.code, zero(i)], [2, 'publish_identity_mismatch', 0]);
-  assert.ok(!existsSync(join(i.dir, 'pubstate', 'publish.T1.run-T1.rtest')), 'no journal: restoring the remote is enough');
+  assert.equal(pubDir(i), null, 'no journal: restoring the remote is enough');
   const h = pubWorld(t);
   const S = readState(h.dir, 'T1');
   delete S.base; delete S.config.pinnedBase; delete S.config.base;
   writeState(h.dir, 'T1', S);
   const rh = await publishOnce(h);
   assert.deepEqual([rh.code, rh.out.code, zero(h)], [2, 'publish_base_unnamed', 0]);
-  assert.ok(!existsSync(join(h.dir, 'pubstate', 'publish.T1.run-T1.rtest')), 'no journal');
+  assert.equal(pubDir(h), null, 'no journal');
   const m = pubWorld(t);
   sh(m.wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--amend', '-m', 'T1: widget\n\nFixes #12');
   const rm = await publishOnce(m);
@@ -1132,7 +1144,7 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     await waitFor(pushed, 'the push reached the remote');
     cli.kill('SIGKILL');
     await new Promise((r) => cli.on('exit', r));
-    const jdir = join(stateDir, readdirSync(stateDir).find((d) => d.startsWith('publish.T-1.run-1.')));
+    const jdir = join(stateDir, readdirSync(stateDir).find((d) => d.startsWith('publish.T-1.')));
     assert.ok(existsSync(join(jdir, 'journal.lock')), 'the journal owner died holding its lock (a real crash at a journal boundary)');
     const jBefore = JSON.parse(readFileSync(join(jdir, 'journal.json'), 'utf8'));
     assert.equal(jBefore.ship_ready?.['T-1'], undefined, 'the crash left the publication unrecorded: the resume must finish it');
@@ -1168,6 +1180,12 @@ test('ASTF-155: one publication owner per run: after a wave published the ticket
   assert.deepEqual([r.out.outcome, r.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(r.out));
   assert.equal(count(w.dir, 'gh:create'), 1, 'no second create');
   assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 1, 'no second push');
+  // two single entries with DIFFERENT state directories (two journals, two locks) for the same run: the second never acts
+  const two = pubWorld(t);
+  assert.equal((await publishOnce(two)).out.outcome, 'published');
+  const other = await publishOnce(two, 'T1', { stateDir: join(two.dir, 'other-state') });
+  assert.deepEqual([other.out.outcome, other.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(other.out));
+  assert.deepEqual([count(two.dir, 'gh:create'), effects(two.dir).filter((e) => e.kind === 'git:push').length], [1, 1]);
   // an unpinned run's recorded publication is returned before any live base read
   const u = pubWorld(t);
   const S = readState(u.dir, 'T1');

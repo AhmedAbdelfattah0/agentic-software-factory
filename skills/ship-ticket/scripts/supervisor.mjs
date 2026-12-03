@@ -77,6 +77,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
@@ -822,7 +823,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
-    publicationOwner: { id: `wave:${w.manifest.wave_id}`, file: (x) => join(deps.runDir(x), 'publication.owner') }, // ASTF-155: one owner per run
+    publicationOwner: { id: `wave:${join(stateDir, w.manifest.wave_id)}`, file: (x) => join(deps.runDir(x), 'publication.owner') }, // ASTF-155: one owner per run (by journal path)
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -1122,18 +1123,15 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
   // the base mode first: a HEAD-measured run is never this path's (its own accepted view reports the moved candidate)
   if (!pinned && !isObj(S0.config?.pinnedBase) && !(typeof S0.config?.base === 'string' && S0.config.base !== 'HEAD'))
     return refused('publish_base_unnamed', 'the run measures its candidate against HEAD (no config.base, no config.pinnedBase): the SHIP commit moves it, so it cannot be published by this path; publish by hand (ship.md "Open and link the PR")');
-  const next = () => deps.next(t, last);
-  // never a journal, an op or a Block before SHIP_READY is accepted for the current candidate: a premature call writes nothing
-  const pre = publishPreconditions(S0, await next());
-  if (!pre.ok) return refused('publish_preconditions_unmet', pre.reason);
   // the remote must name the run's repository NOW, before any journal write or cached return (a re-pointed remote of a pinned
   // run is refused here, repairably, never Blocked later by the push child)
   if (pinned) {
     const pi = publishIdentity(worktree, S0.base.remote);
     if (!pi.ok || pi.identity.toLowerCase() !== S0.base.identity.toLowerCase()) return refused('publish_identity_mismatch', pi.ok ? `remote ${S0.base.remote} names ${pi.identity}, the run is bound to ${S0.base.identity}` : pi.reason);
   }
-  const repoKey = String(deps.repoOf(t)).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
-  const id = `publish.${ticket}.${runId}.${repoKey}`.slice(0, 128);
+  // ONE journal per (repository, ticket, run): its name carries a digest of the WHOLE tuple, so no truncation can make two runs share it
+  const repoId = String(deps.repoOf(t));
+  const id = `publish.${ticket}.${createHash('sha256').update(JSON.stringify([repoId, ticket, runId])).digest('hex').slice(0, 24)}`;
   const paths = journalPaths(stateDir, id);
   let fresh = null;
   if (!pinned) {
@@ -1143,17 +1141,23 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
     fresh = { remote: rem, identity: idr.identity };
   }
   // the earlier call's journal (read-only peek; everything is checked again under the lock): a re-run keeps its bound base, and a
-  // publication already recorded for THIS candidate is returned before any live base read (a renamed base strands nothing)
+  // publication already recorded for this FULL binding and the engine's SHIP_READY candidate is returned before any live read
+  // (next()'s status, a base ls-remote): a renamed base or an outage strands nothing
   let peek = null;
   try { peek = JSON.parse(readFileSync(paths.file, 'utf8')); } catch { /* first call */ }
   const bound = peek?.binding?.publish_target ?? null;
   const done = peek?.ship_ready?.[ticket]?.publication;
-  const sameRun = peek?.binding?.worktree === worktree && peek?.binding?.branch === branch && peek?.binding?.candidate === pre.candidate;
+  const X0 = S0.ship_ready?.candidate_id ?? null;
+  const fullBinding = (b) => b?.kind === 'publish' && b.ticket === ticket && b.run_id === runId && b.repo === repoId && b.worktree === worktree && b.branch === branch;
   const target = fresh ? { ...fresh, base: bound?.base ?? S0.config.base } : null;
   if (fresh && bound && (bound.remote !== fresh.remote || bound.identity !== fresh.identity))
     return refused('publish_target_changed', `bound to ${bound.identity} through ${bound.remote}; the work tree now names ${fresh.identity} through ${fresh.remote}: the remote was re-pointed`);
   if (target) t.publish_target = target;
-  if (sameRun && done?.candidate === pre.candidate) return result(0, { outcome: 'published', publication: done, journal: paths.file });
+  if (X0 && fullBinding(peek?.binding) && peek.binding.candidate === X0 && done?.candidate === X0) return result(0, { outcome: 'published', publication: done, journal: paths.file });
+  const next = () => deps.next(t, last);
+  // never a journal, an op or a Block before SHIP_READY is accepted for the current candidate: a premature call writes nothing
+  const pre = publishPreconditions(S0, await next());
+  if (!pre.ok) return refused('publish_preconditions_unmet', pre.reason);
   const where = publishTarget(S0, t); // every target check BEFORE the journal is written (a refusal Blocks nothing)
   if (!where.ok) return refused('publish_target_unbound', where.reason);
   if (!pinned) {
@@ -1164,9 +1168,9 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
   // its own op-file directory: a wave tick of the same ticket can never overwrite this entry's spec, marker or result files
   const ownDeps = { ...deps, runDir: (x) => join(deps.runDir(x), 'publish') };
   const ctx = { deps: ownDeps, publication: 'pull_request', ticket: (k) => (k === ticket ? t : null), manifest: null, launch, act, repo: (x) => deps.repoOf(x),
-    publicationOwner: { id: `single:${id}`, file: (x) => join(deps.runDir(x), 'publication.owner') } };
+    publicationOwner: { id: `single:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), 'publication.owner') } };
   return withJournal(paths, id, async (J) => {
-    const binding = { kind: 'publish', ticket, run_id: runId, repo: deps.repoOf(t), worktree, branch, candidate: pre.candidate, ...(target ? { publish_target: target } : {}) };
+    const binding = { kind: 'publish', ticket, run_id: runId, repo: repoId, worktree, branch, candidate: pre.candidate, ...(target ? { publish_target: target } : {}) };
     if (!J.doc.binding) { J.doc.binding = binding; await J.commit('after-publish-bind'); }
     const B = J.doc.binding;
     for (const k of ['kind', 'ticket', 'run_id', 'repo', 'worktree', 'branch']) if (B[k] !== binding[k]) return refused('publish_binding_changed', `the journal ${paths.file} binds ${k} ${JSON.stringify(B[k])}, this call ${JSON.stringify(binding[k])}`);
@@ -1174,12 +1178,18 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
       return refused('publish_target_changed', `the journal binds ${JSON.stringify(B.publish_target)}, this call resolves ${JSON.stringify(target)}`);
     // a successor candidate before ANY push or PR op exists (the earlier one only parked at the commit check) rebinds the journal:
     // nothing of the earlier candidate left the machine. After a push or PR op it is refused (a successor is another publication).
-    if (B.candidate !== pre.candidate && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op)) && !J.doc.blocked[ticket]) {
-      B.candidate = pre.candidate; await J.commit('after-publish-rebind');
+    if (B.candidate !== pre.candidate && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) {
+      // a Block raised by the PREDECESSOR's commit check (its candidate's generation) is that candidate's, not the successor's
+      const bl = J.doc.blocked[ticket], bop = bl?.op_id ? J.doc.ops[bl.op_id] : null;
+      if (!bl || (bop?.op === 'commit' && !String(bop.gen).startsWith(`c${pre.candidate}`))) {
+        if (bl) delete J.doc.blocked[ticket];
+        B.candidate = pre.candidate; await J.commit('after-publish-rebind');
+      }
     }
     if (B.candidate !== pre.candidate) return refused('publish_candidate_changed', `the journal published or is publishing candidate ${B.candidate}; SHIP_READY now names ${pre.candidate}: a successor candidate is not this publication`);
     const rec = J.doc.ship_ready[ticket];
     if (rec?.publication?.candidate === pre.candidate) return result(0, { outcome: 'published', publication: rec.publication, journal: paths.file });
+    let moves = 0;
     const until = performance.now() + (Number.isFinite(depsIn.publishWaitMs) ? depsIn.publishWaitMs : PUBLISH_WAIT_MS); // a test seam only
     for (let steps = 0; steps < PUBLISH_STEPS_MAX;) { // a step is one publishStep call; waiting is bounded by time alone
       for (const o of Object.values(J.doc.ops).filter(live)) {
@@ -1194,11 +1204,15 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
         if (performance.now() >= until) return result(2, { outcome: 'publishing', reason: 'a publication child is still running: run publish again', ops: running.map((o) => o.op_id), journal: paths.file });
         await delay(100); continue;
       }
+      // ONE consistent view per step: the state, the accepted view of THAT state, and the state again unchanged (a successor
+      // accepted while next() ran can never authorize a step taken with the predecessor's state)
       const S = deps.readState(t);
+      const n = await next();
+      if (JSON.stringify(deps.readState(t)) !== JSON.stringify(S)) { if (++moves > 3) return result(2, { outcome: 'publishing', reason: 'the engine state kept moving: run publish again', journal: paths.file }); continue; }
       // a successor candidate accepted DURING this call is never published under this journal's binding
       if (S?.ship_ready?.candidate_id !== B.candidate) return refused('publish_candidate_changed', `SHIP_READY moved to ${S?.ship_ready?.candidate_id ?? 'nothing'} during publication of ${B.candidate}`);
       steps += 1;
-      const p = await publishStep(J, ctx, t, S, await next(), SUP);
+      const p = await publishStep(J, ctx, t, S, n, SUP);
       if (p.published) {
         J.doc.ship_ready[ticket] = { at_seq: seqOf(S), publication: p.published };
         await J.commit('after-publish-record');
