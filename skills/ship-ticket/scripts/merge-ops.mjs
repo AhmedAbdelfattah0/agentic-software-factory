@@ -137,6 +137,8 @@ export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
 export const MERGE_OP = 'merge';
 export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
+/** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
+const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
@@ -912,7 +914,10 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
     if (v.state !== 'recorded') return { validating: v.op_id };
-    const ciPassed = failures !== null && !failures.some((f) => typeof f?.code === 'string' && (f.code.startsWith('ci_') || f.code === 'required_check_missing'));
+    // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
+    // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
+    // unreadable rules or checks, an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED
+    const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
     return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
   }

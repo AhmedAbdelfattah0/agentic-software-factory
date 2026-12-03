@@ -1273,4 +1273,10 @@ test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes gre
   const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
   await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
   assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
+  for (const [code, shipped] of [['rules_unreadable', false], ['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
+    const w = await wave(t, [{ key: 'T3' }], { strategy: 'owner' });
+    const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }] } : HELD));
+    await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);
+    assert.equal(journal(w.dir).ship_ready.T3.shipped, shipped, `${code}: ${shipped ? 'an owner merge precondition only' : 'unproven assurance is never SHIPPED'}`);
+  }
 });
