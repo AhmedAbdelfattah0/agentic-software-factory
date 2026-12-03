@@ -10,7 +10,7 @@
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
  *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
- *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'ship_ready'|'merged', resources[],
+ *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
  * PR-5 adds two optional keys: `merge_strategy` ('owner' | 'automatic', absent = owner) and `width_reason` (one line).
@@ -30,8 +30,12 @@
  * a planning wave is never an execution barrier: only a ticket's declared dependencies delay it.
  *
  * READINESS (WA-13/14/15/17), pure and stateless: `evaluateReadiness` recomputes everything from its input on every call
- * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (dep_mode 'ship_ready': merged, or ship_ready
- * with its committed head already in the dependent's base, `stacked` (stackedDeps; else `dep_not_stacked`); 'merged': merged only) and it is not owner_required without `owner_approved`. `prepared` (stacked) is a distinct
+ * (nothing cached). A node is `ready` only when it is `pending`, every dep is satisfied (MERGED, with its recorded merge result
+ * already in the dependent's base, `stacked` (stackedDeps; else `dep_not_stacked`)) and it is not owner_required without `owner_approved`.
+ * A code dependency needs its prerequisite actually MERGED into the required base (PO 2026-12-03): SHIP_READY, or a recorded but
+ * unmerged Manual SHIPPED (awaiting_owner_merge), never satisfies one, and the former `dep_mode: 'ship_ready'` is refused at
+ * validation (`wave_dep_mode_retired`). Deployment is not a dependency. Under Owner Merge a dependent waits until a merge is
+ * recorded (the supervisor observing an owner's merge is ASTF-157, not built). `prepared` (stacked) is a distinct
  * state and never satisfies a dep. `planAdmissions` orders ready nodes by priority with a STARVATION BOUND: a node passed over
  * for STARVATION_BOUND admission rounds is promoted ahead of every priority.
  *
@@ -85,7 +89,9 @@ export const PUBLICATIONS = Object.freeze(['none', 'pull_request']);
 export const DEFAULT_PUBLICATION = 'none';
 /** `width_reason` (optional): why the wave runs at its heavy_slots width; one line of at most 500 characters. */
 export const WIDTH_REASON_MAX = 500;
-export const DEP_MODES = Object.freeze(['ship_ready', 'merged']);
+export const DEP_MODES = Object.freeze(['merged']);
+/** ASTF-143 (PO 2026-12-03): accepted by the closed schema only so validation names it (`wave_dep_mode_retired`), never run. */
+export const RETIRED_DEP_MODES = Object.freeze(['ship_ready']);
 /** The agreed slots of a wave: the same 1..32 range as `config.width` (ASTF-129: no host-derived heavy-slot ceiling). */
 export const HEAVY_SLOTS_MAX = 32;
 /** PINNED: an eligible node passed over for this many admission rounds is promoted ahead of every priority (WA-15). */
@@ -103,7 +109,7 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
-  dep_mode: { enum: DEP_MODES }, resources: { arrayOf: 'string' },
+  dep_mode: { enum: [...DEP_MODES, ...RETIRED_DEP_MODES] }, resources: { arrayOf: 'string' },
   priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string' } };
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
@@ -195,6 +201,7 @@ export function validateManifest(m) {
     const tk = t.key;
     if (!SAFE_ID.test(tk)) add('wave_key_invalid', 'ticket key must be a safe id', String(tk));
     if (!SAFE_ID.test(t.run_id)) add('wave_run_id_invalid', 'run_id must be a safe id', tk);
+    if (RETIRED_DEP_MODES.includes(t.dep_mode)) add('wave_dep_mode_retired', `dep_mode ${t.dep_mode} is retired: a code dependency needs its prerequisite MERGED into the required base, never SHIP_READY or an unmerged SHIPPED (PO 2026-12-03); declare dep_mode merged`, tk);
     if (t.wave !== undefined && !SAFE_WAVE_ID.test(t.wave)) add('wave_label_invalid', 'wave (a presentation label) must be a safe id', tk);
     if (!safeRelPath(t.plan) || !t.plan.endsWith('.md')) add('wave_path_unsafe', `plan ${JSON.stringify(t.plan)} must be a safe repo-relative .md path`, tk);
     if (!safeWorktree(t.worktree)) add('wave_path_unsafe', `worktree ${JSON.stringify(t.worktree)} must be an absolute POSIX or drive path with no empty, . or .. segment`, tk);
@@ -221,7 +228,7 @@ export function validateManifest(m) {
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_class_invalid',
-  'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid']);
+  'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid', 'wave_dep_mode_retired']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */
 export function findCycle(nodes) {
@@ -349,7 +356,7 @@ function normaliseNodes(nodes) {
     const priority = n.priority ?? 0;
     if (!Number.isSafeInteger(priority)) throw bad(`node ${n.id} priority must be an integer`);
     if (n.stacked !== undefined && (!Array.isArray(n.stacked) || n.stacked.some((d) => typeof d !== 'string'))) throw bad(`node ${n.id} stacked must be an array of ids`);
-    return { id: n.id, deps: n.deps, state: n.state, dep_mode: n.dep_mode === 'merged' ? 'merged' : 'ship_ready', owner_required: n.owner_required === true, owner_approved: n.owner_approved === true,
+    return { id: n.id, deps: n.deps, state: n.state, dep_mode: 'merged', owner_required: n.owner_required === true, owner_approved: n.owner_approved === true,
       class: n.class === 'light' ? 'light' : 'heavy', priority, owns: Array.isArray(n.owns) ? n.owns : [], stacked: new Set(n.stacked ?? []), order };
   });
 }
@@ -357,7 +364,7 @@ function normaliseNodes(nodes) {
 /**
  * Pure readiness over a node DAG. Returns { decisions: { id: { state, reason, blockers[] } }, ready: [id...] } with `ready` unordered by priority
  * (see `planAdmissions`). Reads ONLY its argument; every call recomputes (WA-14). States: blocked_dep | ready | running | waiting_owner | failed |
- * ship_ready | merged | prepared | corrupt. A node is `ready` only when pending, every dep satisfied for ITS dep_mode, and not owner-gated (WA-17).
+ * ship_ready | merged | prepared | corrupt. A node is `ready` only when pending, every dep MERGED (and stacked), and not owner-gated (WA-17).
  */
 export function evaluateReadiness(rawNodes) {
   const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));
@@ -367,7 +374,7 @@ export function evaluateReadiness(rawNodes) {
     const blockers = [];
     for (const d of n.deps) {
       const dep = by.get(d);
-      const held = dep && (dep.state === 'merged' || (n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));
+      const held = dep && dep.state === 'merged'; // only a merge satisfies a code dependency (SHIP_READY never does)
       if (!held || !n.stacked.has(d)) blockers.push({ id: d, state: dep ? dep.state : 'unknown', ...(held ? { reason: 'dep_not_stacked' } : {}) });
     }
     if (blockers.length) decisions[n.id] = { state: 'blocked_dep', reason: blockers.some((b) => b.state === 'unknown') ? 'dep_unknown'
@@ -720,46 +727,24 @@ export function mayLaunch({ id, entries, slots, ownsOf, isRunning }) {
 }
 
 /**
- * ASTF-142: the dependencies of `t` that hold for its `dep_mode` (ship_ready or merged) AND are in `t`'s base by HISTORY, so a
- * dependent starts on a correctly stacked or rebased base, never on a stale one. Checked until the dependent's first dispatch
- * (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its declared
- * branch, and the evidence must be an ancestor of that branch:
- *   merged      the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash alike).
- *               Nothing else counts: a branch stacked on the dependency's head but not rebased onto the merged base waits.
- *   ship_ready  the dependency's head: its PUBLISHED commit (`states[dep].head`, the journal's candidate-bound commit) when one is
- *               recorded, else `refs/heads/<branch>` from its worktree when it exists (then clean, git-ignored files aside: work
- *               not yet in its one SHIP commit is no head), else from the dependent's repository (a removed worktree; shared refs).
- * The action that satisfies it is always available: rebase (or merge) the dependent onto that commit. Anything unprovable is not
- * stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
- * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a dependency ref reset
- * before publication, a revert committed onto the dependent's branch, a worktree switched after the check) is a documented
- * residual, as for the engine's base checks (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is
- * inside its own review range. Read-only git, scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
+ * ASTF-142: the dependencies of `t` that are MERGED (the only state that satisfies a code dependency, PO 2026-12-03) AND are in
+ * `t`'s base by HISTORY, so a dependent starts on a correctly rebased base, never on a stale one. Checked until the dependent's
+ * first dispatch (`baseGated`); after that its base is its own work and is never re-gated. The dependent's worktree must be on its
+ * declared branch, and the recorded merge result (`states[dep].merge`: the supervisor journal's merge_commit_sha; merge or squash
+ * alike) must be an ancestor of that branch. Nothing else counts: a branch stacked on the dependency's head but not rebased onto
+ * the merged base waits. The action that satisfies it is always available: rebase (or merge) the dependent onto that commit.
+ * Anything unprovable is not stacked: readiness reports `dep_not_stacked` and the supervisor tick lists it under `stack_needed`.
+ * Contract: this prevents the ACCIDENTAL wrong base and fails closed when unprovable. Same-user tampering (a revert committed onto
+ * the dependent's branch, a worktree switched after the check) is a documented residual, as for the engine's base checks
+ * (engine-base.mjs); whatever the dependent's branch carries beyond the remote base is inside its own review range. Read-only git,
+ * scrubbed GIT_* env, no replace objects; refs are validated branches, shas checked.
  */
 export function stackedDeps(t, byKey, states) {
   const out = [], mine = `refs/heads/${t.branch}`;
   const on = git(t.worktree, ['symbolic-ref', '-q', 'HEAD']);
   if (on.status !== 0 || on.stdout.trim() !== mine) return out;
   const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;
-  for (const d of t.deps) {
-    const dep = byKey.get(d), st = states[d]?.state;
-    if (!dep) continue;
-    if (st === 'merged') { if (ancestor(states[d].merge)) out.push(d); continue; }
-    if (st !== 'ship_ready' || t.dep_mode === 'merged') continue;
-    let head;
-    if (typeof states[d].head === 'string') head = states[d].head;
-    else {
-      const ref = `refs/heads/${dep.branch}^{commit}`;
-      let r;
-      if (existsSync(dep.worktree)) {
-        const ws = git(dep.worktree, ['status', '--porcelain', '--untracked-files=all']); // never the repo's showUntrackedFiles=no
-        if (ws.status !== 0 || ws.stdout.trim() !== '') continue;
-        r = git(dep.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-      } else r = git(t.worktree, ['rev-parse', '--verify', '--quiet', ref]);
-      head = r.status === 0 ? r.stdout.trim() : '';
-    }
-    if (ancestor(head)) out.push(d);
-  }
+  for (const d of t.deps) if (byKey.get(d) && states[d]?.state === 'merged' && ancestor(states[d].merge)) out.push(d);
   return out;
 }
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;

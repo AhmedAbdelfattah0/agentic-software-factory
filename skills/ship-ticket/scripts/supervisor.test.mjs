@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
 import * as SUP_ATT from './engine-attempts.mjs';
 import { prepareAgentTask } from './carrier.mjs';
@@ -272,8 +272,13 @@ test('a reconciler that alters a reviewer artifact is refused (no laundering); t
 
 test('owner stop on X while Y and Z continue; a Blocked ticket holds only its dependents (§14.4 #8)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'X', phase: 'owner_stop' }, { key: 'Y' }, { key: 'Z' }, { key: 'B', phase: 'judgment' }, { key: 'D', deps: ['B'] }, { key: 'E', deps: ['Y'] }]);
+  const J0 = await settleAll(dir);
+  assert.ok(J0.ship_ready.Y && J0.ship_ready.Z, JSON.stringify(J0.ship_ready));
+  assert.equal(J0.ship_ready.Y.merge, 'awaiting_owner_merge');
+  assert.equal(count(dir, (e) => e.ticket === 'E'), 0, 'a SHIPPED dependency awaiting the owner\'s merge never satisfies a code dependency');
+  recordOwnerMerge(dir, 'Y');
   const J = await settleAll(dir);
-  assert.ok(J.ship_ready.Y && J.ship_ready.Z && J.ship_ready.E, JSON.stringify(J.ship_ready));
+  assert.ok(J.ship_ready.E, `E starts once Y is merged: ${JSON.stringify(J.ship_ready)}`);
   assert.equal(J.blocked.X, undefined, 'an owner stop parks X (recomputed every tick), it is not a failure');
   assert.equal(count(dir, (e) => e.ticket === 'X'), 0);
   assert.equal(J.blocked.B, undefined, 'an engine judgment is parked (the engine owns it), not journal-Blocked');
@@ -296,13 +301,17 @@ test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and i
     assert.fail(`never reached: ${what}`);
   };
   await until((J) => J.ship_ready.C, 'C ship_ready');
+  const unmerged = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(unmerged.out.decisions.B, 'blocked_dep', 'C is SHIPPED, awaiting the owner\'s merge: no code dependency holds yet');
+  assert.equal(unmerged.out.stack_needed, undefined, 'nothing to stack on before the merge');
+  recordOwnerMerge(dir, 'C');
   const held = await tick(opts(dir), worldDeps(dir, over));
-  assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s head missing from its base');
+  assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s merge result missing from its base');
   assert.deepEqual(held.out.stack_needed, { B: ['C'] }, 'the tick names the rebase B needs');
-  assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s committed head');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s merge result');
   rmSync(join(dir, 'unstacked-B'));
   await until((x) => Object.values(x.ops).some((o) => o.ticket === 'B' && o.pid), 'B dispatched');
-  // a STARTED dependent is never re-gated: C's head moving (here: reported unstacked again) does not freeze B's run mid-flight
+  // a STARTED dependent is never re-gated: its base check failing again (here: reported unstacked) does not freeze B's run mid-flight
   writeFileSync(join(dir, 'unstacked-B'), '');
   const moved = await tick(opts(dir), worldDeps(dir, over));
   assert.equal(moved.out.stack_needed, undefined);
@@ -319,12 +328,13 @@ test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and i
 test('ASTF-142: a first dispatch interrupted before its release is re-released only after the stacked-base gate admits it', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'C', phase: 'published' }, { key: 'B', deps: ['C'] }]);
   await tick(opts(dir), worldDeps(dir)); // C: ship-ready record
+  recordOwnerMerge(dir, 'C'); // the owner merged it
   let killed = false;
   for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-receipt:1 kill').signal === 'SIGKILL';
   assert.ok(killed, 'a session died after writing B\'s first receipt, before the launcher started');
   const pending = Object.values(journal(dir).ops).find((o) => o.ticket === 'B' && o.op === 'drive');
   assert.equal(pending.state, 'intent'); assert.equal(pending.pid ?? null, null);
-  writeFileSync(join(dir, 'unstacked-B'), ''); // meanwhile B's base no longer carries C's head
+  writeFileSync(join(dir, 'unstacked-B'), ''); // meanwhile B's base no longer carries C's merge result
   const held = await tick(opts(dir), worldDeps(dir));
   assert.deepEqual(held.out.stack_needed, { B: ['C'] });
   assert.equal(journal(dir).ops[pending.op_id].pid ?? null, null, 'the interrupted first dispatch is not re-released past the gate');
@@ -877,7 +887,7 @@ test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive
   // T-2: a committed, clean checkout with no engine run yet (not started)
   for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-2 base']]) assert.equal(spawnSync('git', args, { cwd: fx2.repo }).status, 0);
   const branchOf = (repo) => spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const tk = (key, repo) => ({ key, plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: repo, branch: branchOf(repo), deps: [], dep_mode: 'ship_ready', resources: [] });
+  const tk = (key, repo) => ({ key, plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: repo, branch: branchOf(repo), deps: [], dep_mode: 'merged', resources: [] });
   const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
     tickets: [{ ...tk('T-1', fx.repo), wave: 'W1' }, { ...tk('T-2', fx2.repo), wave: 'W2' }] };
   const D = 'sha256:' + '2'.repeat(64);
@@ -1040,7 +1050,7 @@ function realWave(t, config = {}, behaviour = undefined) {
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
-    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'main', deps: [], dep_mode: 'ship_ready', resources: [] }] };
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'main', deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '1'.repeat(64);
   const arts = join(fx.root, 'arts');
   spawnSync('mkdir', ['-p', arts]);

@@ -22,11 +22,13 @@
  * identity and duration record (D10: telemetry, never a bound), bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
  * a plan change), settle every unsettled op (envelopes, probes), then for each READY ticket in admission order
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
- * dependents hold and independent tickets continue), within the batch's agreed ticket slots (ASTF-143: `heavy_slots`; a started,
- * unfinished ticket keeps its reserved slot (journal `slots`) until it finishes, waits for the owner, fails, is Blocked or parks with
- * nothing running, and work still running for it (a launched op whose group lives, a worker the engine reports live) keeps its place
- * until it ends; another is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is
- * refilled in this tick for tickets ready when it began; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
+ * dependents hold and independent tickets continue; a dependency holds only once MERGED), within the batch's agreed ticket slots
+ * (ASTF-143: `heavy_slots`; a started ticket keeps its reservation entry (journal `slots`) until it is SHIPPED (the journal
+ * ship-ready record: in a publishing wave publication, CI validation and an Automatic merge run inside the slot; without
+ * publication the engine's SHIP_READY hands over), waits for the owner, fails, is Blocked or parks with nothing running; work
+ * still running for it (a launched op whose group lives, a worker the engine reports live) keeps its place until it ends; another
+ * is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is refilled in this tick for
+ * tickets ready when it began; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
  *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-claim adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once
@@ -876,8 +878,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         const rec = J.doc.ship_ready[t.key], adopted = rec?.publication?.commit, merge = rec?.merge_commit_sha; // the published commit (candidate-bound), the merge result
         nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
-      // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a ship_ready-mode dependent of an
-      // unmerged dependency is ready only once that dependency's committed work is in its base (stackedDeps; else dep_not_stacked)
+      // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
+      // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
+      // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
       const nodes = w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
         if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
@@ -886,11 +889,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       });
       const { decisions, ready } = evaluateReadiness(nodes);
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
-      // ASTF-142: a not-started dependent whose base lacks its ship_ready dependency's committed head: rebase it onto that head
+      // ASTF-142: a not-started dependent whose base lacks its merged dependency's merge result: rebase it onto that commit
       const stack = Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
       if (stack.length) out.stack_needed = Object.fromEntries(stack);
-      // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE, so readiness counts
-      // it as done for its dependents) is still stepped for publication when the wave authorizes it, until the journal records
+      // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE; no dependent counts
+      // it as done before its merge) is still stepped for publication when the wave authorizes it, until the journal records
       // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
       const publishable = ctx.publication === 'pull_request'
         ? nodes.filter((x) => x.state === 'ship_ready' && !J.doc.ship_ready[x.id] && !J.doc.blocked[x.id]).map((x) => x.id) : [];
@@ -963,10 +966,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         for (const key of plan.admit) { reserve(key); await step(key); }
       }
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
-      // a done ticket's publication needs no task slot; any TASK launch its step would make (a settle drive, say) goes through
-      // launchGate like any other: granted only into a free slot without `owns` overlap, then mayLaunch
       // a ticket the engine reports SHIP_READY publishes inside its task slot (PO: the slot is released at SHIPPED, not SHIP_READY):
-      // a holder continues; one without an entry is granted a free slot first, like any task
+      // a holder continues; one without an entry is granted a free slot first (grantable, then mayLaunch), like any task
       for (const key of publishable) {
         if (stepped.has(key)) continue;
         const held = launchGate(key);

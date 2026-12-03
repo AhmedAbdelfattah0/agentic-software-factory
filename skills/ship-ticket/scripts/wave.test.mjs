@@ -19,7 +19,7 @@ const SRC = join(HERE, 'wave.mjs');
 const B = '<!-- RUN-STATE:BEGIN -->', E = '<!-- RUN-STATE:END -->';
 
 // ---- fixtures ----------------------------------------------------------------------------------------------------------
-const tk = (key, over = {}) => ({ key, plan: `.specs/plans/${key}.md`, run_id: `run-${key}`, worktree: `/work/${key}`, branch: `feat/${key}`, deps: [], dep_mode: 'ship_ready', resources: [], ...over });
+const tk = (key, over = {}) => ({ key, plan: `.specs/plans/${key}.md`, run_id: `run-${key}`, worktree: `/work/${key}`, branch: `feat/${key}`, deps: [], dep_mode: 'merged', resources: [], ...over });
 const manifest = (tickets = [tk('T1'), tk('T2'), tk('T3', { deps: ['T1'] })], over = {}) => ({ schema: 'ship-ticket-wave-v2', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets, ...over });
 const codesOf = (m, mod = real) => mod.validateManifest(m).problems.map((p) => p.code);
 const plan = (narrative, events = []) => `${narrative}${[B, ...events.map((e) => JSON.stringify(e)), E, ''].join('\n')}`;
@@ -54,6 +54,16 @@ const S = {
     assert.deepEqual(codesOf(manifest([tk('T1', { deps: ['T9'] })]), m), ['wave_dep_unknown']);
     assert.deepEqual(codesOf(manifest([tk('T1'), tk('T1', { worktree: '/work/x', branch: 'feat/x' })]), m), ['wave_ticket_duplicate']);
     assert.deepEqual(codesOf(manifest([tk('T1'), tk('T2', { deps: ['T1', 'T1'] })]), m), ['wave_dep_duplicate']);
+  },
+  // ASTF-143 (PO 2026-12-03): a code dependency needs the merge; the former ship_ready mode is refused, never run
+  dep_mode_merged_only(m) {
+    assert.deepEqual([...m.DEP_MODES], ['merged']);
+    const r = m.validateManifest(manifest([tk('T1'), tk('T2', { deps: ['T1'], dep_mode: 'ship_ready' })]));
+    assert.deepEqual(r.problems.map((p) => [p.code, p.ticket]), [['wave_dep_mode_retired', 'T2']]);
+    assert.match(r.problems[0].detail, /MERGED/);
+    assert.ok(m.MANIFEST_CODES.includes('wave_dep_mode_retired'));
+    assert.deepEqual(codesOf(manifest([tk('T1', { dep_mode: 'deployed' })]), m), ['wave_schema_invalid'], 'deployment is no dependency mode');
+    assert.deepEqual(codesOf(manifest([tk('T1'), tk('T2', { deps: ['T1'] })]), m), []);
   },
   shared_branch_or_worktree_is_a_stack(m) {
     assert.deepEqual(codesOf(manifest([tk('T1'), tk('T2', { branch: 'feat/T1' })]), m), ['wave_stack_unsupported']);
@@ -304,7 +314,7 @@ const S = {
     assert.equal(m.ownsOverlap('src/café', 'src/café/x'), true);
     // planAdmissions: `occupied` holds slots and owns without changing what a dependency satisfies; `exclude` skips stepped ids
     assert.deepEqual(m.planAdmissions([node('R', { state: 'running', owns: ['src'] }), node('B', { owns: ['src/file'] })], { capacity: { heavy: 2 } }).held, [{ id: 'B', reason: 'held_reservation' }]);
-    const occ = [node('A', { state: 'ship_ready', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
+    const occ = [node('A', { state: 'merged', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
     const r2 = m.planAdmissions(occ, { capacity: { heavy: 2 }, occupied: ['A'] });
     assert.deepEqual([r2.admit, r2.held], [['B'], [{ id: 'C', reason: 'held_reservation' }]]);
     assert.deepEqual(m.planAdmissions([node('A'), node('B')], { capacity: { heavy: 1 }, exclude: ['A'] }).admit, ['B']);
@@ -320,35 +330,40 @@ const S = {
     assert.deepEqual(states(m, dag('running')), { A: 'running', B: 'ready', C: 'blocked_dep' });
     assert.deepEqual(states(m, dag('pending')), { A: 'ready', B: 'ready', C: 'blocked_dep' });
     assert.deepEqual(m.evaluateReadiness(dag('pending')).decisions.C.blockers, [{ id: 'A', state: 'pending' }]);
-    // ASTF-142: a ship_ready (unmerged) dependency satisfies a ship_ready-mode dependent only when its head is in the dependent's base
+    // ASTF-143 (PO 2026-12-03): SHIP_READY never satisfies a code dependency; a MERGED one does once its merge result is in the
+    // dependent's base (ASTF-142)
     assert.deepEqual(states(m, dag('ship_ready')), { A: 'ship_ready', B: 'ready', C: 'blocked_dep' });
-    assert.deepEqual(m.evaluateReadiness(dag('ship_ready')).decisions.C, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'A', state: 'ship_ready', reason: 'dep_not_stacked' }] });
-    const stacked = [node('A', { state: 'ship_ready' }), node('B'), node('C', { deps: ['A'], stacked: ['A'] })];
-    assert.deepEqual(states(m, stacked), { A: 'ship_ready', B: 'ready', C: 'ready' });
+    assert.deepEqual(m.evaluateReadiness(dag('ship_ready')).decisions.C, { state: 'blocked_dep', reason: 'dep_not_satisfied', blockers: [{ id: 'A', state: 'ship_ready' }] });
+    assert.deepEqual(m.evaluateReadiness(dag('merged')).decisions.C, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'A', state: 'merged', reason: 'dep_not_stacked' }] });
+    const stacked = (a) => [node('A', { state: a }), node('B'), node('C', { deps: ['A'], stacked: ['A'] })];
+    assert.deepEqual(states(m, stacked('merged')), { A: 'merged', B: 'ready', C: 'ready' });
+    assert.deepEqual(states(m, stacked('ship_ready')), { A: 'ship_ready', B: 'ready', C: 'blocked_dep' }, 'stacked on an unmerged head is no merge');
   },
   // WA-14: nothing cached across calls
   readiness_recomputed_on_every_call(m) {
     const before = [node('A'), node('C', { deps: ['A'] })];
     assert.deepEqual(m.evaluateReadiness(before).ready, ['A']);
-    const after = [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], stacked: ['A'] })];
+    const after = [node('A', { state: 'merged' }), node('C', { deps: ['A'], stacked: ['A'] })];
     assert.deepEqual(m.evaluateReadiness(after).ready, ['C']);
     assert.deepEqual(m.evaluateReadiness(before).ready, ['A']);
     assert.deepEqual(before[0].state, 'pending', 'the input is never mutated');
   },
   // WA-17: truthful readiness
-  ready_only_when_every_dep_is_ship_ready(m) {
-    for (const s of ['prepared', 'pending', 'running', 'failed', 'waiting_owner', 'corrupt']) assert.equal(states(m, [node('A', { state: s }), node('C', { deps: ['A'] })]).C, 'blocked_dep', s);
+  ready_only_when_every_dep_is_merged(m) {
+    // only MERGED satisfies a code dependency: SHIP_READY (an unmerged SHIPPED reads the same) never does, stacked or not
+    for (const st of ['prepared', 'pending', 'running', 'failed', 'waiting_owner', 'corrupt', 'ship_ready']) {
+      assert.equal(states(m, [node('A', { state: st }), node('C', { deps: ['A'] })]).C, 'blocked_dep', st);
+      assert.equal(states(m, [node('A', { state: st }), node('C', { deps: ['A'], stacked: ['A'] })]).C, 'blocked_dep', `${st}, stacked`);
+    }
     assert.equal(states(m, [node('A', { state: 'prepared' })]).A, 'prepared', 'prepared is a distinct state');
     assert.deepEqual(m.evaluateReadiness([node('A', { state: 'prepared' })]).ready, []);
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('B', { state: 'prepared' }), node('C', { deps: ['A', 'B'], stacked: ['A', 'B'] })]).C, 'blocked_dep');
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], stacked: ['A'] })]).C, 'ready');
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'] })]).C, 'blocked_dep', 'ASTF-142: an unstacked ship_ready dep is no base');
-    // dep_mode merged: ship_ready is not enough
-    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], dep_mode: 'merged', stacked: ['A'] })]).C, 'blocked_dep');
-    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged', stacked: ['A'] })]).C, 'ready');
+    assert.equal(states(m, [node('A', { state: 'merged' }), node('B', { state: 'prepared' }), node('C', { deps: ['A', 'B'], stacked: ['A', 'B'] })]).C, 'blocked_dep');
+    assert.equal(states(m, [node('A', { state: 'merged' }), node('B', { state: 'ship_ready' }), node('C', { deps: ['A', 'B'], stacked: ['A', 'B'] })]).C, 'blocked_dep');
     assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], stacked: ['A'] })]).C, 'ready');
+    assert.equal(states(m, [node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'ship_ready', stacked: ['A'] })]).C, 'ready', 'a node\'s dep_mode never widens what satisfies it');
+    assert.equal(states(m, [node('A', { state: 'ship_ready' }), node('C', { deps: ['A'], dep_mode: 'ship_ready', stacked: ['A'] })]).C, 'blocked_dep', 'a retired mode in a raw node is ignored');
     // ASTF-142: a merged dependency is no base either until the dependent's branch carries it (a stale pre-merge base waits)
-    assert.equal(m.evaluateReadiness([node('A', { state: 'merged' }), node('C', { deps: ['A'], dep_mode: 'merged' })]).decisions.C.reason, 'dep_not_stacked');
+    assert.equal(m.evaluateReadiness([node('A', { state: 'merged' }), node('C', { deps: ['A'] })]).decisions.C.reason, 'dep_not_stacked');
     assert.equal(m.evaluateReadiness([node('C', { deps: ['ghost'] })]).decisions.C.reason, 'dep_unknown');
     assert.equal(m.evaluateReadiness([node('C', { deps: ['ghost'] })]).decisions.C.state, 'blocked_dep');
   },
@@ -365,39 +380,41 @@ const S = {
     assert.deepEqual(m.findCycle([{ id: 'A', deps: ['B'] }, { id: 'B', deps: ['A'] }]), ['A', 'B', 'A']);
     assert.equal(m.findCycle([{ id: 'A', deps: ['B'] }, { id: 'B', deps: [] }]), null);
   },
-  // ASTF-142: a ship_ready-mode dependent starts only on a base holding its dependency's committed head; a started one is not re-gated
+  // ASTF-142/143: a dependent starts only once its dependency is MERGED and the recorded merge result is in its base, on its
+  // declared branch, by history; a started one is not re-gated
   stacked_base_is_checked(m) {
     const r = batchRepo();
     try {
       const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
       r.commit(C, 'c.txt');
+      const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
+      git(r.main, 'merge', '-q', '--no-ff', '--no-edit', C.branch); // the merge of C into the base (recorded as merge_commit_sha)
+      const mergeSha = git(r.main, 'rev-parse', 'HEAD').trim();
       const mf = manifest([C, B]);
-      const st = { C: { state: 'ship_ready' }, B: { state: 'pending', reason: 'not_started' } };
+      const st = { C: { state: 'merged', head: cHead, merge: mergeSha }, B: { state: 'pending', reason: 'not_started' } };
       const dec = (x = st, mm = mf) => m.evaluateReadiness(m.waveNodes(mm, x)).decisions.B;
-      assert.equal(dec().reason, 'dep_not_stacked');
+      assert.equal(dec().reason, 'dep_not_stacked', 'B is still on the pre-merge base');
       assert.equal(dec({ ...st, B: { state: 'pending', reason: 'resumable' } }).state, 'ready', 'a started ticket is never re-gated');
       assert.equal(dec({ ...st, B: { state: 'pending', reason: 'initialized' } }).reason, 'dep_not_stacked', 'ASTF-189: wave status gates an init nobody acted on');
-      git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
+      git(B.worktree, 'merge', '-q', '--ff-only', 'main');
       assert.equal(dec().state, 'ready');
-      writeFileSync(join(C.worktree, 'c.txt'), 'changed\n');
-      assert.equal(dec().reason, 'dep_not_stacked', 'uncommitted dependency work is no head');
-      git(C.worktree, 'checkout', '-q', '--', 'c.txt');
-      // history, not content: a cherry-picked copy is not C's commit; stacking on C's head is the action that satisfies it
-      // B gets its own commit first, so the cherry-pick never recreates C's exact commit (same parent, identity and second)
-      git(B.worktree, 'reset', '-q', '--hard', 'main'); r.commit(B, 'b-own.txt');
-      git(B.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', C.branch);
+      // history, not content: C's change cherry-picked onto the old base is not the merge result; rebasing onto it satisfies it
+      git(B.worktree, 'reset', '-q', '--hard', 'main~1'); r.commit(B, 'b-own.txt');
+      git(B.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', cHead);
       assert.equal(dec().reason, 'dep_not_stacked');
+      // stacked on C's head (its PR head) but not on the merge result: still waits
       git(B.worktree, 'merge', '-q', '--no-edit', C.branch);
+      assert.equal(dec().reason, 'dep_not_stacked', 'the dependency\'s head is no merge result');
+      git(B.worktree, 'merge', '-q', '--no-edit', 'main');
       assert.equal(dec().state, 'ready');
       // the dependent's worktree must be on its declared branch
       git(B.worktree, 'checkout', '-q', '-b', 'elsewhere');
       assert.equal(dec().reason, 'dep_not_stacked', 'a worktree off its declared branch proves nothing');
       git(B.worktree, 'checkout', '-q', B.branch);
-      // merged: only the recorded merge result counts, never the dependency's head (stacked on the PR head is not rebased)
-      const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
+      // only the recorded merge result counts, never the dependency's head
       assert.equal(dec({ ...st, C: { state: 'merged', head: cHead } }).reason, 'dep_not_stacked');
-      assert.equal(dec({ ...st, C: { state: 'merged', head: cHead, merge: cHead } }).state, 'ready');
-      assert.equal(dec(st, manifest([C, { ...B, dep_mode: 'merged' }])).state, 'blocked_dep', 'merged mode needs the merge');
+      // SHIP_READY, or SHIPPED awaiting the owner's merge (the journal record reads ship_ready), never satisfies it, stacked or not
+      assert.deepEqual(dec({ ...st, C: { state: 'ship_ready', head: cHead } }), { state: 'blocked_dep', reason: 'dep_not_satisfied', blockers: [{ id: 'C', state: 'ship_ready' }] });
     } finally { rmSync(r.root, { recursive: true, force: true }); }
   },
   readiness_input_is_checked(m) {
@@ -632,14 +649,14 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
 
 // ---- mutants: each source mutation must die by an AssertionError on a named scenario ---------------------------------------
 const MUTANTS = [
-  ['launch-ignoring-deps', "if (!held || !n.stacked.has(d)) blockers.push(", 'if (false) blockers.push(', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
-  ['prepared-counts-as-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready'));", "(n.dep_mode === 'ship_ready' && (dep.state === 'ship_ready' || dep.state === 'prepared')));", ['ready_only_when_every_dep_is_ship_ready']],
-  ['merged-mode-accepts-ship-ready', "(n.dep_mode === 'ship_ready' && dep.state === 'ship_ready')", "(dep.state === 'ship_ready')", ['ready_only_when_every_dep_is_ship_ready']],
-  ['unstacked-dep-accepted', "if (!held || !n.stacked.has(d))", "if (!held)", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_ship_ready']],
+  ['launch-ignoring-deps', "if (!held || !n.stacked.has(d)) blockers.push(", 'if (false) blockers.push(', ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_merged']],
+  ['prepared-satisfies', "const held = dep && dep.state === 'merged';", "const held = dep && (dep.state === 'merged' || dep.state === 'prepared');", ['ready_only_when_every_dep_is_merged']],
+  ['ship-ready-satisfies', "const held = dep && dep.state === 'merged';", "const held = dep && (dep.state === 'merged' || dep.state === 'ship_ready');", ['ready_only_when_every_dep_is_merged', 'work_conserving_three_ticket_dag', 'stacked_base_is_checked']],
+  ['retired-mode-accepted', "    if (RETIRED_DEP_MODES.includes(t.dep_mode)) add(", "    if (false) add(", ['dep_mode_merged_only']],
+  ['unstacked-dep-accepted', "if (!held || !n.stacked.has(d))", "if (!held)", ['work_conserving_three_ticket_dag', 'ready_only_when_every_dep_is_merged']],
   ['ancestry-unchecked', "const ancestor = (sha) => OID.test(sha ?? '') && git(t.worktree, ['merge-base', '--is-ancestor', sha, mine]).status === 0;", "const ancestor = (sha) => OID.test(sha ?? '');", ['stacked_base_is_checked']],
-  ['merged-reads-head', "if (ancestor(states[d].merge)) out.push(d); continue; }", "if (ancestor(states[d].merge ?? states[d].head)) out.push(d); continue; }", ['stacked_base_is_checked']],
+  ['merged-reads-head', "ancestor(states[d].merge)) out.push(d);", "ancestor(states[d].merge ?? states[d].head)) out.push(d);", ['stacked_base_is_checked']],
   ['worktree-branch-unchecked', "if (on.status !== 0 || on.stdout.trim() !== mine) return out;", '', ['stacked_base_is_checked']],
-  ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
   ['started-ticket-regated', "stacked: baseGated(states[t.key]) ? stacked", "stacked: (states[t.key]?.state === 'pending') ? stacked", ['stacked_base_is_checked']],
   ['status-initialized-ungated', "return state.reason === 'initialized'; // ASTF-189", "return false; // ASTF-189", ['stacked_base_is_checked', 'dispatch_and_gate']],
   ['initialized-is-resumable', "if (gateRan !== true && Object.values(status.nodes).every(", "if (false && Object.values(status.nodes).every(", ['ticket_state_from_status']],
@@ -794,40 +811,30 @@ test('ASTF-142: two planning waves, A slow, B (wave 2) depends on C (wave 1): on
     // C still running: B waits for C (a real prerequisite), never for A or for wave 1 as a whole
     const NS = { state: 'pending', reason: 'not_started' };
     assert.deepEqual(decisionStates(run({ A: { state: 'running' }, C: { state: 'running' }, B: NS })), { A: 'running', C: 'running', B: 'blocked_dep' });
-    // C SHIP_READY with its work uncommitted: no base to stack on, so B is held and told why
-    writeFileSync(join(C.worktree, 'c.txt'), 'C\n');
-    const st = { A: { state: 'running' }, C: { state: 'ship_ready' }, B: NS };
-    assert.deepEqual(run(st).decisions.B, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'C', state: 'ship_ready', reason: 'dep_not_stacked' }] });
-    // C committed on its branch, B not yet rebased onto it: still not stacked
-    git(C.worktree, 'add', '-A'); git(C.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'C');
-    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
-    // B stacked on C's committed head: B starts while A (wave 1, slow) is still running
+    // C SHIP_READY and committed, B even stacked on C's head: no merge, so no dependency holds (PO 2026-12-03)
+    r.commit(C, 'c.txt');
     git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
-    assert.deepEqual(decisionStates(run(st)), { A: 'running', C: 'ship_ready', B: 'ready' });
+    const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
+    assert.deepEqual(run({ A: { state: 'running' }, C: { state: 'ship_ready', head: cHead }, B: NS }).decisions.B,
+      { state: 'blocked_dep', reason: 'dep_not_satisfied', blockers: [{ id: 'C', state: 'ship_ready' }] });
+    // C merged into the base; B not yet rebased onto the merge result: not stacked, and told why
+    git(B.worktree, 'reset', '-q', '--hard', 'main');
+    git(r.main, 'merge', '-q', '--no-ff', '--no-edit', C.branch);
+    const st = { A: { state: 'running' }, C: { state: 'merged', head: cHead, merge: git(r.main, 'rev-parse', 'HEAD').trim() }, B: NS };
+    assert.deepEqual(run(st).decisions.B, { state: 'blocked_dep', reason: 'dep_not_stacked', blockers: [{ id: 'C', state: 'merged', reason: 'dep_not_stacked' }] });
+    // B rebased onto the merged base: B starts while A (wave 1, slow) is still running
+    git(B.worktree, 'merge', '-q', '--ff-only', 'main');
+    assert.deepEqual(decisionStates(run(st)), { A: 'running', C: 'merged', B: 'ready' });
     assert.deepEqual(run(st).ready, ['B']);
-    // C moves after B stacked (a new commit B lacks): B is no longer on C's head
-    r.commit(C, 'c2.txt');
-    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
-    // ...but a STARTED B (its base pinned at init) is never re-gated
-    assert.equal(run({ ...st, B: { state: 'pending', reason: 'resumable' } }).decisions.B.state, 'ready');
-    // B rebased again; git-ignored artifacts in C's worktree do not matter, a stray untracked file does (uncommitted work)
-    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
-    writeFileSync(join(C.worktree, '.gitignore'), 'cov/\n'); git(C.worktree, 'add', '-A'); git(C.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'ignore');
-    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
-    mkdirSync(join(C.worktree, 'cov')); writeFileSync(join(C.worktree, 'cov', 'x'), '1');
-    assert.equal(run(st).decisions.B.state, 'ready', 'ignored artifacts are not work');
-    writeFileSync(join(C.worktree, 'stray.txt'), '1');
-    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked', 'an untracked file may be uncommitted work');
-    rmSync(join(C.worktree, 'stray.txt'));
-    // C's worktree removed after it finished: its branch is read from B's repository (shared refs); B stays stacked
+    // C's worktree removed after the merge: the merge result is read from B's own history; B stays ready
     git(r.main, 'worktree', 'remove', '--force', C.worktree);
-    assert.equal(run(st).decisions.B.state, 'ready', 'a removed dependency worktree does not stall a stacked dependent');
-    // merged mode needs the merge itself, stacking is not enough; merged satisfies either mode with no git read
-    const mm = manifest([A, C, { ...B, dep_mode: 'merged' }], { wave_id: 'BATCH-1' });
-    assert.equal(real.evaluateReadiness(real.waveNodes(mm, st)).decisions.B.state, 'blocked_dep');
-    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged' } })).decisions.B.reason, 'dep_not_stacked', 'merged with no recorded merge result proves nothing');
-    const mergeSha = git(r.main, 'rev-parse', C.branch).trim(); // a merge result in B's history (here C's head itself)
-    assert.equal(real.evaluateReadiness(real.waveNodes(mm, { ...st, C: { state: 'merged', merge: mergeSha } })).decisions.B.state, 'ready');
+    assert.equal(run(st).decisions.B.state, 'ready', 'a removed dependency worktree does not stall a rebased dependent');
+    // ...and a STARTED B (its base pinned at init) is never re-gated, even when its base check would now fail
+    git(B.worktree, 'reset', '-q', '--hard', 'main~1');
+    assert.equal(run(st).decisions.B.reason, 'dep_not_stacked');
+    assert.equal(run({ ...st, B: { state: 'pending', reason: 'resumable' } }).decisions.B.state, 'ready');
+    // merged with no recorded merge result proves nothing
+    assert.equal(run({ ...st, C: { state: 'merged' } }).decisions.B.reason, 'dep_not_stacked');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
 
@@ -899,29 +906,31 @@ test('ASTF-142: a dependent stacked on its dependency carries that plan file: ve
   } finally { rmSync(w.root, { recursive: true, force: true }); }
 });
 
-test('ASTF-142: the stacking check reads the dependent\'s declared branch, the journal\'s published commit, and ignores ambient GIT_* variables', () => {
+test('ASTF-142: the stacking check reads the dependent\'s declared branch, the journal\'s recorded merge result, and ignores ambient GIT_* variables', () => {
   const r = batchRepo();
   const saved = process.env.GIT_DIR;
   try {
     const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] });
     r.commit(C, 'c.txt');
-    const cOld = git(C.worktree, 'rev-parse', 'HEAD').trim();
+    git(r.main, 'merge', '-q', '--no-ff', '--no-edit', C.branch);
+    const merge1 = git(r.main, 'rev-parse', 'HEAD').trim();
     const m = manifest([C, B]);
     const NS = { state: 'pending', reason: 'not_started' };
     const dec = (st) => real.evaluateReadiness(real.waveNodes(m, st)).decisions.B;
-    // B's worktree switched to another branch that holds C: B's declared branch still lacks it
-    git(B.worktree, 'checkout', '-q', '-b', 'other', C.branch);
-    assert.equal(dec({ C: { state: 'ship_ready' }, B: NS }).reason, 'dep_not_stacked');
+    const merged = (sha) => ({ C: { state: 'merged', merge: sha }, B: NS });
+    // B's worktree switched to another branch that holds the merge: B's declared branch still lacks it
+    git(B.worktree, 'checkout', '-q', '-b', 'other', 'main');
+    assert.equal(dec(merged(merge1)).reason, 'dep_not_stacked');
     git(B.worktree, 'checkout', '-q', B.branch);
-    git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
-    assert.equal(dec({ C: { state: 'ship_ready' }, B: NS }).state, 'ready');
-    // the published commit wins over C's branch: C's branch moving on does not matter, a published commit B lacks does
-    r.commit(C, 'c2.txt');
-    assert.equal(dec({ C: { state: 'ship_ready', head: cOld }, B: NS }).state, 'ready');
-    assert.equal(dec({ C: { state: 'ship_ready', head: git(C.worktree, 'rev-parse', 'HEAD').trim() }, B: NS }).reason, 'dep_not_stacked');
+    git(B.worktree, 'merge', '-q', '--ff-only', 'main');
+    assert.equal(dec(merged(merge1)).state, 'ready');
+    // the recorded merge result decides: the base moving on does not matter, a recorded merge B lacks does
+    r.commit({ ...C, worktree: r.main, key: 'X' }, 'x.txt');
+    assert.equal(dec(merged(merge1)).state, 'ready');
+    assert.equal(dec(merged(git(r.main, 'rev-parse', 'HEAD').trim())).reason, 'dep_not_stacked');
     // an ambient GIT_DIR pointing elsewhere is not followed
     process.env.GIT_DIR = join(r.root, 'nowhere');
-    assert.equal(dec({ C: { state: 'ship_ready', head: cOld }, B: NS }).state, 'ready');
+    assert.equal(dec(merged(merge1)).state, 'ready');
   } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; rmSync(r.root, { recursive: true, force: true }); }
 });
 
@@ -932,7 +941,7 @@ test('ASTF-142: squash merges and later base commits: every configuration has an
     const commitAll = (wt, m) => { git(wt, 'add', '-A'); git(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', m); };
     const log = (wt, line) => { const p = join(wt, 'session-log.md'); let t = ''; try { t = readFileSync(p, 'utf8'); } catch { /* new */ } writeFileSync(p, t + line + '\n'); };
     log(r.main, '# log'); commitAll(r.main, 'log');
-    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'], dep_mode: 'merged' }), S = r.ticket('S', { deps: ['C'] });
+    const C = r.ticket('C'), B = r.ticket('B', { deps: ['C'] }), S = r.ticket('S', { deps: ['C'] });
     log(C.worktree, 'C shipped'); r.commit(C, 'c.txt');
     const cHead = git(C.worktree, 'rev-parse', 'HEAD').trim();
     git(r.main, 'merge', '-q', '--squash', C.branch); commitAll(r.main, 'squash C');
@@ -949,14 +958,12 @@ test('ASTF-142: squash merges and later base commits: every configuration has an
     // stacked on C's PR head but not rebased onto the merged base: still waits (the merge result is the evidence)
     git(B.worktree, 'merge', '-q', '--no-edit', C.branch);
     assert.equal(dec(manifest([C, B]), { C: merged, B: NS }, 'B').reason, 'dep_not_stacked');
-    // squash-merged by the owner outside the supervisor (the journal still says ship_ready): rebasing S onto main alone proves
-    // nothing (C's head is not in its history); the base already holds C's squashed change, so the action is to record C's published
-    // head in S's history without re-applying it (`git merge -s ours`), then S is ready
+    // squash-merged by the owner outside the supervisor while the journal still records C SHIPPED, awaiting the owner's merge
+    // (reads ship_ready): S waits even on the new base, since only a RECORDED merge satisfies a code dependency (the supervisor
+    // observing an owner's merge is ASTF-157); once recorded, S on the current base is ready
     git(S.worktree, 'reset', '-q', '--hard', 'main');
-    const cst = { C: { state: 'ship_ready', head: cHead }, S: NS };
-    assert.equal(dec(manifest([C, S]), cst, 'S').reason, 'dep_not_stacked');
-    git(S.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '-s', 'ours', '--no-edit', cHead);
-    assert.equal(dec(manifest([C, S]), cst, 'S').state, 'ready');
+    assert.equal(dec(manifest([C, S]), { C: { state: 'ship_ready', head: cHead }, S: NS }, 'S').reason, 'dep_not_satisfied');
+    assert.equal(dec(manifest([C, S]), { C: merged, S: NS }, 'S').state, 'ready');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
 
