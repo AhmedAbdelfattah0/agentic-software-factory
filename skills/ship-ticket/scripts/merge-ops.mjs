@@ -894,16 +894,26 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
   // never a second merge. ASTF-154: the deployment obligations native policy attaches to it (ship.md "Complete the tracker
   // item"); a merge recorded without that reading (merged externally) is `unknown`, never "none"
-  if (merged) return write({ merge: 'merged', op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
+  if (merged) return write({ merge: 'merged', shipped: true, op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
   const pub = publicationOf(published);
   const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: childInput(ctx, J, t, S, pub, mode) });
   if (ctx.strategy !== 'automatic') { // Owner Merge (the default): validate a published PR, record, never merge
     // a wave without publication keeps the pre-PR-6b record exactly; nothing to validate
-    if (!pub.ok) return write(published === null ? { merge: 'awaiting_owner_merge' } : { merge: 'awaiting_owner_merge', validation: `not validated: ${pub.reason}` });
-    const v = J.op(opId(repoKey, key, VALIDATE_OP, `h${pub.head_sha}.v`));
+    // ASTF-143 (PO 2026-12-03): Manual SHIPPED = the PR published and its required CI passed, ready for the owner's handover. No
+    // PR (a wave without publication) or a CI that did not pass is recorded too (the ticket stops here: the owner's), but never as
+    // `shipped`. While CI runs are still in progress nothing is recorded: the validation runs again (a new op each tick) and the
+    // ticket keeps its task slot until CI concludes
+    if (!pub.ok) return write(published === null ? { merge: 'awaiting_owner_merge', shipped: false } : { merge: 'awaiting_owner_merge', shipped: false, validation: `not validated: ${pub.reason}` });
+    const vOps = ops.filter((o) => o.op === VALIDATE_OP && o.gen.startsWith(`h${pub.head_sha}.v`));
+    const v = vOps.at(-1) ?? null;
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
-    return write({ merge: 'awaiting_owner_merge', validation: v.result?.outcome === 'validated' ? { failures: v.result.failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
+    const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
+    if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
+      return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
+    if (v.state !== 'recorded') return { validating: v.op_id };
+    const ciPassed = failures !== null && !failures.some((f) => typeof f?.code === 'string' && (f.code.startsWith('ci_') || f.code === 'required_check_missing'));
+    return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
   }
   const cov = coverage(ctx.manifest, t, S);

@@ -700,6 +700,12 @@ const SLOT = {
     const r2 = await tk(opts(dir), worldDeps(dir));
     assert.deepEqual([r2.out.tickets.A, r2.out.slots.held_by, journal(dir).blocked.A], [{ held: 'held_slot' }, ['B'], undefined], `an idle holder's slot is never granted twice: ${JSON.stringify(r2.out)}`);
   },
+  async parks(t, tk) {
+    // one slot; two ready tickets ahead in order park at an owner stop without launching; Z behind them starts in the same tick
+    const dir = world(t, [{ key: 'P1', phase: 'owner_stop' }, { key: 'P2', phase: 'owner_stop' }, { key: 'Z', behaviour: { drive: 'hang' } }], { slots: 1 });
+    const r = await tk(opts(dir), worldDeps(dir));
+    assert.ok(r.out.tickets.Z?.launched, `each park frees its place at once, round after round: ${JSON.stringify(r.out)}`);
+  },
   async pause(t, tk) {
     // a dispatched A at an owner stop (an engine stop that is no judgment): its slot goes to B, and A waits behind B on its return
     const dir = world(t, [{ key: 'A' }, { key: 'B', behaviour: { drive: 'hang' } }], { slots: 1 });
@@ -732,6 +738,7 @@ test('ASTF-143: the publication pass launches a done ticket\'s task work (a sett
 test('ASTF-143: without publication the engine\'s SHIP_READY releases the slot; an independent ticket of another wave label takes it in the same tick', { skip: SKIP }, (t) => SLOT.shipReady(t, tick));
 test('ASTF-143: a slot holder Blocked in a tick frees its slot for the next ready ticket in that tick', { skip: SKIP }, (t) => SLOT.blocked(t, tick));
 test('ASTF-143: the publication pass grants a SHIP_READY ticket only a free slot: never beside a running or an idle holder', { skip: SKIP }, (t) => SLOT.publishGate(t, tick));
+test('ASTF-143: tickets that park without launching hand their place on, round after round, in one tick', { skip: SKIP }, (t) => SLOT.parks(t, tick));
 test('ASTF-143: a ticket that paused (owner stop, a failed status read) gives up its slot and returns only within the agreed number; an owner stop never stalls the batch', { skip: SKIP }, (t) => SLOT.pause(t, tick));
 
 test('ASTF-143: a crash after the successor\'s first intent: restarted ticks (fresh processes) start exactly one successor, once', { skip: SKIP }, async (t) => {
@@ -863,8 +870,8 @@ const SUP_MUTANTS = [
   ['launch-gate-grants-any', "        if (grant) return { held: grant };\n", '', 'publishGate'],
   ['launch-gate-ignores-running', "        return held ? { held } : null;", '        return null;', 'adopted'],
   ['publication-pass-ungated', "        const held = launchGate(key);\n        if (held) { out.tickets[key] = held; continue; }\n", '', 'publishGate'],
-  ['park-keeps-slot', "        if (out.tickets[key]?.parked && !opsOf(J, key).some(live) && nodeStates[key].evidence === 'idle') release(key);", '', 'pause'],
-  ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) { reserve(key); await step(key); }\n", "        for (const key of plan.admit) { reserve(key); await step(key); }\n        break;\n", 'owns'],
+  ['park-keeps-slot', "        if (out.tickets[key]?.parked && !opsOf(J, key).some((o) => live(o) && o.pid && groupAlive(o)) && nodeStates[key].evidence === 'idle') release(key);", '', 'pause'],
+  ['one-admission-round', "        if (!plan.admit.length) break;\n        for (const key of plan.admit) { reserve(key); await step(key); }\n      } };", "        for (const key of plan.admit) { reserve(key); await step(key); }\n        break;\n      } };", 'parks'],
   ['is-running-ignores-live-ops', "|| opsOf(J, k).some((o) => taskOp(o) && o.state !== 'recorded' && o.pid && groupAlive(o));", ';', 'overcap'],
   ['live-groups-ignored', "const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;", 'const groupAlive = () => false;', 'owns'],
   // the shipped and publishing flags: hard-wiring publishing on keeps a non-publishing SHIP_READY ticket's slot (the other

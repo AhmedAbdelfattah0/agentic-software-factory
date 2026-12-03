@@ -946,7 +946,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
         // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
-        if (out.tickets[key]?.parked && !opsOf(J, key).some(live) && nodeStates[key].evidence === 'idle') release(key);
+        // (a re-armed op waiting at intent, a merge waiting on another ticket's merge, is no running work: the slot is released and the
+        // ticket queues again, so a ticket waiting on another never holds the slot that other needs)
+        if (out.tickets[key]?.parked && !opsOf(J, key).some((o) => live(o) && o.pid && groupAlive(o)) && nodeStates[key].evidence === 'idle') release(key);
       };
       reconcile();
       // 1. tickets holding an entry continue (their launches still pass mayLaunch inside stepTicket)
@@ -954,7 +956,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // 2. ready tickets without an entry are granted free slots, in admission order (priority, starvation bound), without `owns`
       // overlap with any entry; a step that started nothing frees its place for the next in this same tick
       let round = 0, held = [];
-      for (;;) {
+      const admitRounds = async () => { for (;;) {
         reconcile();
         const view = nodes.map((x) => ({ ...x, state: stateNow(x) })); // real states: an entry never changes what a dependency satisfies
         const holders = J.doc.slots.map((e) => e.id);
@@ -964,7 +966,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         held = plan.held;
         if (!plan.admit.length) break;
         for (const key of plan.admit) { reserve(key); await step(key); }
-      }
+      } };
+      await admitRounds();
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
       // a ticket the engine reports SHIP_READY publishes inside its task slot (PO: the slot is released at SHIPPED, not SHIP_READY):
       // a holder continues; one without an entry is granted a free slot first (grantable, then mayLaunch), like any task
@@ -974,6 +977,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         if (held) { out.tickets[key] = held; continue; }
         await step(key);
       }
+      // a slot released by SHIPPED in the publication pass goes to a ticket ready at tick start in this same tick
+      await admitRounds();
+      out.held = held.length ? Object.fromEntries(held.map((h) => [h.id, h.reason])) : undefined;
       ctx.taskGate = null;
       reconcile();
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id) };

@@ -1025,6 +1025,9 @@ test('D11: a migration-order hold (journal-local cause) parks no_progress when n
   assert.ok(runs <= 3, `the same journal-local cause twice with nothing changed parks (${runs} runs)`);
   const r = await tick(opts(dir), deps(dir, over));
   assert.equal(r.out.tickets.T1.parked, 'no_progress');
+  // ASTF-143: a ticket waiting on another ticket's merge (its merge op re-armed at intent) is no running work: its task slot is
+  // released, so the ticket it waits for can take it (one slot never deadlocks on a merge order)
+  assert.deepEqual((journal(dir).slots ?? []).map((e) => e.id), [], `the waiting ticket released its slot: ${JSON.stringify(journal(dir).slots)}`);
   const J = journal(dir); J.ship_ready.T0 = { merge: 'merged' }; writeFileSync(journalFile(dir), JSON.stringify(J));
   const before = runs;
   await tick(opts(dir), deps(dir, over));
@@ -1254,4 +1257,20 @@ test('supervisor ASTF-154: a v1 manifest whose Automatic choice predates the cha
   const Jx = await runWith(x.dir);
   assert.deepEqual([Jx.ship_ready.T1.merge, Jx.ship_ready.T1.deploy_obligations], ['merged', 'unknown']);
   assert.deepEqual(perTicketMerges(x.dir), {});
+});
+
+test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const validateRuns = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge.validate').length;
+  const runUntil = async (dir, over, pred) => { for (let i = 0; i < 40 && !pred(); i++) { await tick(opts(dir), deps(dir, over)); } };
+  const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
+  let n = 0;
+  const over = fakeDeps((input) => (input.mode === 'validate' ? (++n <= 2 ? { outcome: 'validated', failures: [{ code: 'ci_runs_in_progress', kind: 'pending', detail: 'build' }] } : { outcome: 'validated', failures: [] }) : HELD));
+  await runUntil(dir, over, () => validateRuns(dir) >= 2);
+  assert.equal(journal(dir).ship_ready.T1, undefined, 'CI still running: nothing recorded, the ticket keeps its task slot');
+  await runUntil(dir, over, () => journal(dir).ship_ready.T1);
+  assert.deepEqual([journal(dir).ship_ready.T1.merge, journal(dir).ship_ready.T1.shipped, validateRuns(dir) >= 3], ['awaiting_owner_merge', true, true], 'green: SHIPPED, handed over to the owner');
+  const b = await wave(t, [{ key: 'T2' }], { strategy: 'owner' });
+  const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
+  await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
+  assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
 });

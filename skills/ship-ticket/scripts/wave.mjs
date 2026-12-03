@@ -699,12 +699,13 @@ export function reconcileSlots({ entries, nodes, opsOf, ready, slots, groupAlive
     // shipped (`shipped`: its journal ship-ready record). Without publication nothing follows SHIP_READY: the owner hands over
     const executing = !n.shipped && ((n.state === 'ship_ready' && publishing) || (n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops)))));
     const needed = running || unknown || executing;
-    if (needed) out.push({ id: e.id, running });
+    if (needed) out.push({ id: e.id, running, ...(unknown ? { unknown: true } : {}) });
   }
   for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true }); // adopted: it already runs
   // above the agreed number (adoption): idle entries go, newest first; running ones cannot be undone and drain by themselves
-  for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running) out.splice(i, 1);
-  return out;
+  // (an unreadable entry is never trimmed: its work may run, and its ownership protection stays)
+  for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running && !out[i].unknown) out.splice(i, 1);
+  return out.map(({ id, running }) => ({ id, running }));
 }
 
 /** ASTF-143: whether a ticket holding no entry may be granted one now: a free slot and no `owns` overlap with any entry's ticket. */

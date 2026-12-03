@@ -295,6 +295,8 @@ const S = {
     // adoption above the agreed number: idle entries go, newest first; running entries drain by themselves
     assert.deepEqual(R([E('A'), E('B')], [N('A'), N('B'), N('C', 'running', 'runs')], { A: ran, B: ran }), [E('A'), E('C', true)], 'the newest idle entry gives way');
     assert.deepEqual(R([E('A', true), E('B', true)], [N('A', 'running', 'runs'), N('B', 'running', 'runs'), N('C', 'running', 'runs')], {}, { slots: 2 }).length, 3, 'running work is never undone');
+    // an unreadable idle holder is never trimmed (its work may run: its ownership protection stays)
+    assert.deepEqual(R([E('B'), E('A')], [N('A', 'corrupt', 'unknown'), N('B'), N('C', 'running', 'runs')], { A: ran, B: ran }), [E('A'), E('C', true)], 'the newest entry is unreadable: the older readable idle holder gives way instead');
     // grant and launch
     const owns = { A: ['src'], B: ['src/b'], C: ['c'] }, ownsOf = (k) => owns[k] ?? [];
     assert.equal(m.grantable({ id: 'C', entries: [E('A')], slots: 1, ownsOf }), 'held_slot');
@@ -712,8 +714,9 @@ const MUTANTS = [
   ['unknown-drops-entry', "const needed = running || unknown || executing;", "const needed = running || executing;", ['reservations']],
   ['unknown-forgets-running', ": unknown ? (prior.get(id)?.running === true) : false;", ": false;", ['reservations']],
   ['no-adoption', "for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true });", '', ['reservations']],
-  ['no-overflow-trim', "for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running) out.splice(i, 1);", '', ['reservations']],
-  ['trim-running', "if (!out[i].running) out.splice(i, 1);", "out.splice(i, 1);", ['reservations']],
+  ['no-overflow-trim', "for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running && !out[i].unknown) out.splice(i, 1);", '', ['reservations']],
+  ['trim-unknown', "if (!out[i].running && !out[i].unknown) out.splice(i, 1);", "if (!out[i].running) out.splice(i, 1);", ['reservations']],
+  ['trim-running', "if (!out[i].running && !out[i].unknown) out.splice(i, 1);", "if (!out[i].unknown) out.splice(i, 1);", ['reservations']],
   ['released-at-ship-ready', "const executing = !n.shipped && ((n.state === 'ship_ready' && publishing) ||", "const executing = !n.shipped && ((false) ||", ['reservations']],
   ['shipped-ignored', "const executing = !n.shipped && (", "const executing = (", ['reservations']],
   ['stranded-entry', "(n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops))))", "(n.state === 'pending' && (inFlight || dispatchedOps(ops)))", ['reservations']],
