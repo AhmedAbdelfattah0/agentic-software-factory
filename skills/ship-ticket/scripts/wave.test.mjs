@@ -222,6 +222,11 @@ const S = {
     assert.deepEqual(d({ status: st(), gateRan: null }), { state: 'corrupt', reason: 'state_events_unreadable' }, 'an unreadable event record is never taken for either answer');
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }) }),
       { state: 'failed', reason: 'node_failed', work_live: true }, 'a failed run whose sibling still runs reports that live work');
+    // a running record whose every live attempt's process group is proven gone (a SIGKILL, an OOM kill) is stale: no slot, the owner resumes
+    const runningNode = st({ nodes: { a: { state: 'running', attempts: 1 } } });
+    assert.deepEqual(d({ status: runningNode, workAlive: false }), { state: 'waiting_owner', reason: 'work_lost' });
+    assert.deepEqual(d({ status: runningNode, workAlive: null }), { state: 'running', reason: 'work_live' }, 'unknown liveness is live');
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }), workAlive: false }), { state: 'failed', reason: 'node_failed' });
   },
   // ASTF-142/143/189: whether a ticket was dispatched (journal ops) and whether it holds a task slot
   slot_holding(m) {
@@ -610,6 +615,7 @@ const MUTANTS = [
   ['dead-group-counted', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && taskOp(o))) occupying.add(id);", ['slot_holding']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['slot_holding']],
   ['copy-narrative-unchecked', "checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok && narrative(text) === want;", "checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok;", ['manifest_beside_merged_plans']],
+  ['stale-work-is-live', "const live = recorded && workAlive !== false;", 'const live = recorded;', ['ticket_state_from_status']],
   ['live-sibling-hidden', "const withLive = (r) => (live ? { ...r, work_live: true } : r);", 'const withLive = (r) => r;', ['ticket_state_from_status']],
   ['live-flag-ignored', "if (reserved.has(id) && (state === 'running' || live ||", "if (reserved.has(id) && (state === 'running' ||", ['slot_holding']],
   ['stranded-reservation', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending' && (inFlight || dispatchedOps(ops)))", ['slot_holding']],
@@ -918,4 +924,20 @@ test('ASTF-189: engine-state placement and the pinned runtime store are resolved
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(r.root, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true });
   }
+});
+
+test('ASTF-143: readTicket tells a running record whose attempt process group is gone (work_lost) from live work', { skip: process.platform === 'win32' }, async () => {
+  // the status reader's own liveness check over the engine's live_attempts: a real, then a killed, process group
+  const { spawn } = await import('node:child_process');
+  const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { detached: true, stdio: 'ignore' });
+  try {
+    const att = { attempt_id: 'x', status: 'running', pid: kid.pid, pgid: kid.pid };
+    const status = { schema: 'ship-ticket-engine-status-v1', ticket: 'T1', run_id: 'r1', nodes: { a: { state: 'running', attempts: 1 } }, repairs: [], judgments: [], authority_untrusted: [], live_attempts: [att] };
+    const viaReader = (s) => real.deriveTicketState({ status: s, runId: 'r1', workAlive: real.liveAttemptsAlive(s) });
+    assert.deepEqual(viaReader(status), { state: 'running', reason: 'work_live' });
+    process.kill(-kid.pid, 'SIGKILL');
+    for (let i = 0; i < 100; i++) { try { process.kill(-kid.pid, 0); await new Promise((r) => setTimeout(r, 20)); } catch { break; } }
+    assert.deepEqual(viaReader(status), { state: 'waiting_owner', reason: 'work_lost' });
+    assert.deepEqual(viaReader({ ...status, live_attempts: undefined }), { state: 'running', reason: 'work_live' }, 'no attempt list: never declared lost');
+  } finally { try { process.kill(-kid.pid, 'SIGKILL'); } catch { /* gone */ } }
 });

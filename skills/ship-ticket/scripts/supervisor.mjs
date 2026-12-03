@@ -22,8 +22,9 @@
  * (evaluateReadiness/admissionOrder over the engine-derived states, with journal-Blocked tickets overlaid as failed so their
  * dependents hold and independent tickets continue), within the batch's agreed ticket slots (ASTF-143: `heavy_slots`; a started,
  * unfinished ticket keeps its reserved slot (journal `slots`) until it finishes, waits for the owner, fails, is Blocked or parks with
- * nothing running; another is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is
- * refilled in this tick; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
+ * nothing running, and work still running for it (a launched op whose group lives, a worker the engine reports live) keeps its place
+ * until it ends; another is admitted only into a free slot whose `owns` it does not overlap, and a slot freed in this tick is
+ * refilled in this tick for tickets ready when it began; `out.held`, `out.slots`): readRun + nextStep and at most one effect:
  *   run drive | gate red | gate reassess | gate ship-ready -> a launch op through the host-claim adapter (admittedCommand)
  *   dispatch review original                -> three read-only launch ops (primary, second opinion, reconcile), then ONE
  *                                              collect op that records the assembled input with `gate review` once

@@ -304,7 +304,7 @@ const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
  * Returns { state: NODE_STATES, reason }. Order is fail-closed: a defect is `corrupt` before anything else.
  * (S-14a `next_action` is honoured only for owner === 'human' until that schema is pinned.)
  */
-export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false } = {}) {
+export function deriveTicketState({ status = null, statusError = null, shipReady = null, runId = null, workspace = null, gateRan = false, workAlive = null } = {}) {
   if (statusError === 'no_state') return workspace?.length ? { state: 'corrupt', reason: workspace[0] } : { state: 'pending', reason: 'not_started' };
   if (statusError) return { state: 'corrupt', reason: `status_${statusError}` };
   if (status === null || typeof status !== 'object' || Array.isArray(status)) return { state: 'corrupt', reason: 'status_unreadable' };
@@ -314,7 +314,10 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   const codes = status.judgments.map((j) => j?.code).filter((c) => typeof c === 'string');
   // ASTF-143: a node or repair still running is reported beside any other state (`work_live`), so a failed or waiting run whose
   // sibling worker still runs keeps its task slot and its `owns` until that work ends
-  const live = Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running');
+  const recorded = Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running');
+  // `workAlive` false: every attempt the engine records as live has a process group proven gone (a SIGKILL, an OOM kill): the record
+  // is stale, nothing resumes it by itself, and it holds no task slot (`work_lost`: the owner resumes or reconciles the run)
+  const live = recorded && workAlive !== false;
   const withLive = (r) => (live ? { ...r, work_live: true } : r);
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
@@ -324,6 +327,7 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });
   if (shipReady === 'verified') return withLive({ state: 'ship_ready', reason: 'ship_ready' });
   if (live) return { state: 'running', reason: 'work_live' };
+  if (recorded) return { state: 'waiting_owner', reason: 'work_lost' };
   // ASTF-189: an `init`ed run nothing ever acted on (no node attempt, every node pending or cancelled, no repair, no gate event) is `initialized`, not
   // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
   if (gateRan !== true && Object.values(status.nodes).every((n) => (n?.state === 'pending' || n?.state === 'cancelled') && !(n?.attempts > 0))
@@ -510,9 +514,20 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   // unreadable record is unknown (null): it matters only when no node ever ran, and there it is corrupt, never a guess
   let gateRan = null;
   try { const S = JSON.parse(readFileSync(statePath, 'utf8')); if (Array.isArray(S?.events)) gateRan = S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = null; }
-  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
+  return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan, workAlive: status && !statusError ? liveAttemptsAlive(status) : null }), plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+/**
+ * ASTF-143: whether any attempt the engine status lists as live (`live_attempts`) may still run: false only when every one has a
+ * recorded process group proven gone (no member exists: a signal-0 probe answers ESRCH); null (unknown) without the list or on a
+ * platform without process groups. A reused group id reads as alive: the safe direction (the slot stays held). Probe only, never
+ * a signal (the read-only rule: no engine module is imported).
+ */
+export function liveAttemptsAlive(status) {
+  if (process.platform === 'win32' || !Array.isArray(status?.live_attempts) || status.live_attempts.length === 0) return null;
+  const gone = (pgid) => { if (!Number.isInteger(pgid) || pgid <= 0) return false; try { process.kill(-pgid, 0); return false; } catch (e) { return e?.code === 'ESRCH'; } };
+  return status.live_attempts.some((a) => !gone(a?.pgid));
+}
 
 /** Full read-only verification of a manifest file: parse + validate + digest + binding + unlisted-plan scan. */
 /**
