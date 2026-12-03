@@ -299,3 +299,18 @@ test('B-08: a factory RETRY only where a new original review is the remedy; a se
   assert.equal(fx.gate('review', passReview('rx-5', c3)).status, 0);
   assert.equal(fx.readState().review_chain.at(-1).plan_revision, 1, 'the review records the plan revision it covered');
 });
+
+test('probe P3/P4: real post-freeze drift on an owned, fingerprinted file is settled by a factory RETRY and a new original review (no owner)', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').out.outcome, 'done');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).status, 0);
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'hand edit after the freeze'); // node a's own output
+  const drifted = fx.cli('drive');
+  assert.ok(codes(drifted).includes('post_freeze_drift'), drifted.stdout);
+  const r = fx.cli('retry', { 'review-execution': 'rx-2', reason: 'post-freeze drift: review the drifted work', by: 'factory:bounded-retry' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const accepted = fx.gate('review', passReview('rx-2', fx.candidate()));
+  assert.equal(accepted.out?.code, 'review_accepted', accepted.stdout);
+  assert.equal(fx.readState().review_chain.find(x => x.kind === 'retry').authorized_by, 'factory:bounded-retry');
+});
