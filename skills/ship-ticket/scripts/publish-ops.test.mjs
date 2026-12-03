@@ -9,7 +9,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync, symlinkSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -18,11 +18,12 @@ import { fileURLToPath } from 'node:url';
 import { tick, publishTicket, verifyRemoteBase } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection, publishStep } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection, publishStep, publishProofRefusal } from './publish-ops.mjs';
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
+import { durablePaths } from './lib/run-placement.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
@@ -175,9 +176,14 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
     const S = readState(dir, key);
     writeState(dir, key, { ...S, seq: 9, events: [{ seq: 8, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }],
       config: { ...S.config, pinnedBase: { remote: 'origin' }, base: 'main' }, pinned_exclusions: exclusions,
-      review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X }],
-      freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X }, ship_ready: { candidate_id: X, seq: 8, base: mb },
+      review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }], // a complete PASS (the merge child now reads this state)
+      freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { candidate_id: X, seq: 8, base: mb }, // B59: a proof that ran and passed
       base: { ...mb, pinned_at_seq: 1 }, plan_digest: planNarrativeDigest(planText), run_id: `run-${key}`, ...state });
+    // B59 (ASTF-183): the push and PR children read the run state at the act from where the engine keeps it in the worktree's
+    // repository; the world's state file is linked there, so the child sees exactly what the supervisor and the test write
+    const at = durablePaths(wt, key).state;
+    mkdirSync(dirname(at), { recursive: true });
+    symlinkSync(join(dir, 'state', `${key}.json`), at);
     tickets[key] = { wt, commit: head, X };
   }
   const bin = join(dir, 'bin');
@@ -252,17 +258,39 @@ test('pure: ls-remote is read for the EXACT ref; PR adoption needs repo, head, b
 });
 
 test('pure: no publication before exact-candidate review PASS and SHIP_READY on the same candidate (publish_preconditions_unmet)', () => {
-  const ok = { ship_ready: { candidate_id: X, seq: 8 }, freeze: { candidate: X }, local_proof: { candidate_id: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
+  const ok = { ship_ready: { candidate_id: X, seq: 8 }, freeze: { candidate: X }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
   const n = { action: 'stop', code: 'owner_publish' };
   assert.equal(publishPreconditions(ok, n).ok, true);
+  assert.equal(publishPreconditions({ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 12 }], prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n).ok, true,
+    'B59: a later accepted ship-ready decision (seq 12) supersedes a failed generation (9) though S.ship_ready.seq stays 8');
   const Y = 'd'.repeat(64);
   for (const [S, nn, why] of [[ok, { action: 'stop', code: 'ship_ready_stale' }, 'next is not owner_publish'],
     [{ ...ok, review_chain: [{ kind: 'original', outcome: 'FAIL', candidate_id: X }] }, n, 'latest review FAIL'],
     [{ ...ok, review_chain: [...ok.review_chain, { kind: 'repair' }] }, n, 'a repair after the PASS'],
     [{ ...ok, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: Y }] }, n, 'PASS of another candidate'],
     [{ ...ok, freeze: { candidate: Y } }, n, 'freeze of another candidate'], [{ ...ok, local_proof: { candidate_id: Y } }, n, 'local proof of another'],
-    [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
+    [{ ...ok, ship_ready: undefined }, n, 'no SHIP_READY'], [{ ...ok, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'fail' }] } }, n, 'B59: a later proof of X failed'],
+    [{ ...ok, local_proof: { candidate_id: X, commands: [] } }, n, 'B59: a proof that ran nothing'],
+    [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'],
+    [{ ...ok, proof_failures: [{ id: 'f', candidate_id: X, merge_base: null, failed: [{ name: 'unit', class: 'verification' }] }] }, n, 'B59: an unresolved failure of X'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
+});
+
+test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the candidate in the state read at the act', () => {
+  const S = { events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 8 }], ship_ready: { candidate_id: X, seq: 8 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] },
+    freeze: { candidate: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
+  assert.equal(publishProofRefusal(S, { op: 'push', candidate: X }), null, 'control: the proof holds');
+  const later = { ...S, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } };
+  for (const op of ['push', 'pr']) assert.equal(publishProofRefusal(later, { op, candidate: X })?.code, 'publish_proof_not_holding', `${op}: a later failed prove of X`);
+  assert.equal(publishProofRefusal(later, { op: 'commit', candidate: X }), null, 'the commit adoption pushes nothing');
+  assert.equal(publishProofRefusal(null, { op: 'push', candidate: X }), null, 'no state (not a repository): the earlier checks decide');
+  assert.equal(publishProofRefusal(S, { op: 'pr' })?.code, 'bad_spec', 'a PR spec that names no candidate never creates a PR');
+  const full = { ...S, freeze: { candidate: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
+  assert.equal(publishProofRefusal(full, { op: 'push', candidate: X }), null, 'control: every precondition holds');
+  assert.equal(publishProofRefusal({ ...full, review_chain: [...full.review_chain, { kind: 'original', outcome: 'FAIL', candidate_id: X }] }, { op: 'pr', candidate: X })?.code,
+    'publish_proof_not_holding', 'a review that turned FAIL between the reads stops the act too');
+  assert.equal(publishProofRefusal({ ...S, local_proof: { ...S.local_proof, candidate_id: null } }, { op: 'push', candidate: X })?.code, 'publish_proof_not_holding',
+    'a proof unbound by a later gate prove (its old passing rows kept) does not publish');
 });
 
 test('source: publication never forces, never merges, never runs a shell; no tags or submodules ride the push; gh is host-pinned', () => {
@@ -508,10 +536,13 @@ test('M1b: alternating wait / no-result launch 100 times keeps ONE record: const
   assert.ok(grew <= 2, `the journal grew ${grew} bytes over 100 wait/failure cycles`);
 });
 
-test('publication before exact-candidate review PASS + SHIP_READY is refused: publish_preconditions_unmet, zero push or PR', { skip: SKIP }, async (t) => {
+test('publication before exact-candidate review PASS + SHIP_READY is refused: never published, zero push or PR', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { state: { review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'e'.repeat(64) }] } });
   const J = await settleAll(w.dir);
-  assert.equal(J.blocked.T1.code, 'publish_preconditions_unmet');
+  // B59 (ASTF-183): this world's fake `next` says owner_publish whatever the state holds (the real `next` never does on this state);
+  // the step reads that disagreement as a gate in flight and PARKS (re-checked each tick) instead of journal-Blocking
+  assert.equal(J.blocked.T1, undefined, 'parked, not Blocked');
+  assert.notEqual(J.ship_ready.T1?.publication, 'published');
   assert.equal(effects(w.dir).filter((e) => /^(git|gh):/.test(e.kind)).length, 0);
   assert.equal(Object.keys(J.ops).length, 0);
   const u = pubWorld(t, { state: { base: undefined } });
@@ -785,7 +816,7 @@ test('kill between the act marker and the push: ambiguous, probes find nothing a
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
   // a successor candidate (the engine state moves to another X) does not erase the predecessor ambiguity
   const S = readState(w.dir, 'T1'); const Y = 'e'.repeat(64);
-  writeState(w.dir, 'T1', { ...S, review_chain: [{ ...S.review_chain[0], candidate_id: Y }], freeze: { ...S.freeze, candidate: Y }, local_proof: { candidate_id: Y }, ship_ready: { ...S.ship_ready, candidate_id: Y } });
+  writeState(w.dir, 'T1', { ...S, review_chain: [{ ...S.review_chain[0], candidate_id: Y }], freeze: { ...S.freeze, candidate: Y }, local_proof: { ...S.local_proof, candidate_id: Y }, ship_ready: { ...S.ship_ready, candidate_id: Y } });
   const pushAttempts = () => effects(w.dir).filter((e) => e.kind === 'git:push').length;
   assert.equal(pushAttempts(), 1, 'the one killed attempt');
   const J2 = await runTicks(w.dir, 6);
@@ -1088,7 +1119,7 @@ test('ASTF-155 refusals: an unapproved branch, a HEAD-measured run and a candida
   const c = pubWorld(t);
   assert.equal((await publishOnce(c)).out.outcome, 'published');
   const Y = 'd'.repeat(64), SC = readState(c.dir, 'T1');
-  writeState(c.dir, 'T1', { ...SC, ship_ready: { ...SC.ship_ready, candidate_id: Y }, freeze: { ...SC.freeze, candidate: Y }, local_proof: { candidate_id: Y },
+  writeState(c.dir, 'T1', { ...SC, ship_ready: { ...SC.ship_ready, candidate_id: Y }, freeze: { ...SC.freeze, candidate: Y }, local_proof: { candidate_id: Y, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, // B59: a passing proof of Y
     review_chain: [{ review_execution: 'rx-2', kind: 'original', outcome: 'PASS', candidate_id: Y }] });
   const rc = await publishOnce(c);
   assert.deepEqual([rc.code, rc.out.code, count(c.dir, 'gh:create')], [2, 'publish_candidate_changed', 1]);

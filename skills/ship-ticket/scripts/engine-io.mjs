@@ -319,7 +319,7 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
           throw Object.assign(coded('runner_survivor', `${open.join(' and ')} still open when the runner exited: another process held it, so its bytes are not the runner's alone`), { quiescent });
         }
       }
-      return { exitCode: h.exit_code, stdout: frame.stdout.toString('utf8'), stderr: '', timedOut, quiescent,
+      return { exitCode: h.exit_code, stdout: frame.stdout.toString('utf8'), stderr: '', timedOut, quiescent, ...(h.spawn_error ? { spawn_error: h.spawn_error } : {}), // B59: a start failure whose group is unproven (win32) stays visible
         ...(h.truncated ? { truncated: true, stdout_bytes: h.stdout_bytes } : {}),
         ...(report === true ? { report: frame.report, report_eof: true, ...(h.report_truncated ? { report_truncated: true, report_bytes: h.report_bytes } : {}) } : {}) };
     })();

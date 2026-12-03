@@ -457,6 +457,7 @@ test('[S14] review: a missing pair row, an unwaived NOT_APPLICABLE row and NOT_T
   ok(fx.gate('review', secReview(fx, 'rx-1', { over: { [id]: { outcome: 'NOT_APPLICABLE' } } })), 'a trusted waiver for this candidate');
   const r = fx.gate('ship-ready', {});
   ok(r, 'the waived pair needs no proof');
+  assert.equal(fx.readState().proof_failures, undefined, 'B59 (ASTF-183): a waived pair is no failure record, so nothing holds a later proof');
 });
 
 test('[S15] review and ship-ready need a reassessment of the current tuple (reassess_stale); an empty assessment still reassesses', { skip: WIN_SKIP }, (t) => {

@@ -128,7 +128,7 @@ import { classifySnapshot } from './ci-classify.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { publishLaunchFailed } from './publish-ops.mjs';
+import { publishLaunchFailed, actRefusal } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
 
@@ -754,6 +754,9 @@ export async function runMerge(input, inputFile, io = {}) {
     if (typeof input.state_sha256 !== 'string' || sha256(bytes) !== input.state_sha256) failures.push(pending('engine_state_moved', 'the engine state changed since the tick evaluated owner_publish'));
     S = JSON.parse(bytes.toString('utf8'));
   } catch { failures.push(pending('engine_state_unreadable')); }
+  // B59 (ASTF-183): the state moved since the tick decided owner_publish (a gate ran in between): a hold, and nothing derived from the
+  // newer state is terminal here; the next tick decides again from one consistent read
+  if (failures.some((f) => f.code === 'engine_state_moved')) return out({ acted: false, outcome: 'held', failures: [...failures] });
   // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
   if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
   if (S) failures.push(...engineFailures(S, input.candidate_id));
@@ -833,6 +836,12 @@ export async function runMerge(input, inputFile, io = {}) {
   const last = readValidated(gh, 'branch', `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
   if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
   if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
+  // B59 (ASTF-183): the engine state re-read right before the act: a gate that recorded a failing proof (or a failed review, a
+  // refused ship-ready) of this candidate while the provider reads ran is a hold (re-checked next tick). LIMIT (stated): a gate writing after this read is not seen.
+  let late;
+  try { late = actRefusal(JSON.parse(readFileSync(input.state_file, 'utf8')), input.candidate_id); } // review, decision and proof, as publication
+  catch (e) { late = `the engine state cannot be read: ${e.message}`; }
+  if (late) return unclaim({ acted: false, outcome: 'held', failures: [pending('proof_not_holding', late)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
   const [owner, name] = input.repo.split('/');
