@@ -16,7 +16,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -24,7 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
 import { skillCommit } from './engine-policy.mjs';
-import { runtimeRoot, pinnedDigest, pinRuntime, sourceDigest, runLocator } from './engine-runtime.mjs';
+import { runtimeRoot, pinnedDigest, pinRuntime, sourceDigest, runLocator, resolvePinned as resolvePinnedFn } from './engine-runtime.mjs';
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 const SKILL = join(SCRIPTS, '..');
@@ -550,3 +550,20 @@ test('runLocator names a run by flags or by an approved plan path, never by a wr
   assert.equal(runLocator(['run', '--class', 'heavy', '--', 'node', 'run-engine.mjs', 'drive', '--repo', fx.repo, '--ticket', 'T-1']), null);
   assert.equal(runLocator(['lint', join(fx.root, 'brief.md')]), null);
 });
+
+test('a state that may exist but cannot be examined (a directory on the way denies traversal) is never taken for "no run"', { skip: !POSIX || process.getuid?.() === 0 ? 'POSIX, non-root (root reads through any mode)' : false }, async (t) => {
+  const L = library(t, 'copy');
+  const fx = fixture(t, { commit: true });
+  assert.equal(engineCli(L.engine, fx, 'init', join(fx.root, 'b-ran'), { dag: fx.dagFile }).status, 0);
+  const runDir = dirname(fx.stateFile());
+  const stateFile = fx.stateFile();
+  const { exists } = await import('./lib/run-placement.mjs');
+  chmodSync(runDir, 0o000);
+  try {
+    assert.throws(() => exists(stateFile), /state_unreadable/);
+    assert.throws(() => resolvePinnedFor(fx), /state_unreadable/, 'never null (no run) for a state that may exist');
+    const r = engineCli(L.engine, fx, 'status', join(fx.root, 'b-ran'));
+    assert.notEqual(r.status, 0, 'refused, never run as a run without a pin');
+  } finally { chmodSync(runDir, 0o755); } // before the fixture's cleanup
+});
+const resolvePinnedFor = (fx) => resolvePinnedFn(fx.repo, 'T-1', pathToFileURL(join(SCRIPTS, 'run-engine.mjs')).href);

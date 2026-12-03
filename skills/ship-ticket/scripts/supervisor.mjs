@@ -89,7 +89,7 @@ import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './en
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
-import { enginePaths } from './lib/run-placement.mjs';
+import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
@@ -1041,7 +1041,7 @@ function unsettledWithoutWorktree(manifestPath, stateDir) {
     const stateFile = !dir ? null : basename(dir) === 'supervisor' ? join(dirname(dir), 'state.json')
       : basename(dir) === `${t.key}.supervisor` ? join(dirname(dir), `${t.key}.state.json`) : null;
     let S = null;
-    try { S = stateFile ? JSON.parse(readFileSync(stateFile, 'utf8')) : null; } catch { if (stateFile && existsSync(stateFile)) { out.add(t.key); continue; } } // present, unreadable: not shown
+    try { S = stateFile ? JSON.parse(readFileSync(stateFile, 'utf8')) : null; } catch { let there = true; try { there = exists(stateFile); } catch { /* cannot even tell */ } if (there) { out.add(t.key); continue; } } // present or unknowable: not shown
     if (S ? !runtimeIsOwn(S) : !existsSync(t.worktree)) out.add(t.key);
   }
   return [...out].sort();

@@ -16,7 +16,7 @@
  * run yet, and only `init` (which knows the DAG) chooses. In the main checkout both live under `.git`, at different names.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
 const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
@@ -29,6 +29,18 @@ function rev(repoRoot, args) {
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   const out = r.stdout.trim();
   return isAbsolute(out) ? out : resolve(repoRoot, out);
+}
+
+/**
+ * ASTF-131: whether `p` exists, telling absence from unreadability: false only for ENOENT/ENOTDIR; any other failure (a
+ * directory on the way that denies traversal, say) throws `state_unreadable`, so a state that may exist is never taken for
+ * "no run".
+ */
+export function exists(p) {
+  try { statSync(p); return true; } catch (e) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return false;
+    throw coded('state_unreadable', `${p} cannot be examined (${e?.code ?? e?.message}); the run's state cannot be shown`);
+  }
 }
 
 /** The legacy (per-worktree, `--git-path`) files of `ticket`. */
@@ -54,7 +66,7 @@ export function durablePaths(repoRoot, ticket) {
 export function enginePaths(repoRoot, ticket, { prefer = null } = {}) {
   if (!SAFE_ID.test(ticket ?? '')) throw coded('bad_context', 'a safe ticket id is required');
   const L = legacyPaths(repoRoot, ticket), D = durablePaths(repoRoot, ticket);
-  const l = existsSync(L.state), d = existsSync(D.state);
+  const l = exists(L.state), d = exists(D.state);
   if (l && d) throw coded('state_placement_ambiguous', `engine state of ${ticket} exists both at ${L.state} and at ${D.state}; archive one of them by hand`);
   if (l) return L;
   if (d) return D;
@@ -71,5 +83,5 @@ export function legacyStatesAnywhere(repoRoot, ticket) {
   const common = rev(repoRoot, ['--git-common-dir']);
   const dirs = [common];
   try { for (const d of readdirSync(join(common, 'worktrees'))) dirs.push(join(common, 'worktrees', d)); } catch { /* no linked worktree */ }
-  return dirs.map(d => join(d, 'ai-skills', 'ship-ticket', `${ticket}.state.json`)).filter(f => existsSync(f));
+  return dirs.map(d => join(d, 'ai-skills', 'ship-ticket', `${ticket}.state.json`)).filter(f => exists(f));
 }

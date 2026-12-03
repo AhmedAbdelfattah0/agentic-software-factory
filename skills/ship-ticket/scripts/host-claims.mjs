@@ -51,6 +51,7 @@ import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE
 import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
 import { createHash } from 'node:crypto';
 import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
+import { exists } from './lib/run-placement.mjs';
 
 export const STORE_ENV = 'AI_SKILLS_HOST_RESOURCES_DIR';
 export const CLAIM_SCHEMA = 'ship-ticket-host-claim-v1';
@@ -222,7 +223,7 @@ export function holderState(c, deps = {}, docker) {
     const pinned = proofFor(c);
     if (pinned.S) try { checkRuntime(pinned.S, import.meta.url); } catch { return { state: 'unknown', why: 'run_version_other' }; }
     // present but unreadable: its version (and attempts) cannot be shown, so the claim is kept
-    if (!pinned.S && existsSync(c.run_state)) { try { readFileSync(c.run_state); } catch { return { state: 'unknown', why: 'run_state_unreadable' }; } }
+    if (!pinned.S) { try { if (exists(c.run_state)) readFileSync(c.run_state); } catch { return { state: 'unknown', why: 'run_state_unreadable' }; } }
   }
   if (c.pgid === null) {
     const o = info(c.claimer.pid) ?? { alive: false, startTime: null };
