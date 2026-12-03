@@ -339,7 +339,8 @@ function mainEngine(t) {
 // runtime_digest beside source_execution_id): those new fields alone are dropped; the state's skill_commit stays compared as <v>
 const usageVersion = (k, o) => (k === 'runtime_digest' || k === 'skill_commit') && Object.hasOwn(o, 'source_execution_id');
 const runVersion = (k, o) => (k === 'runtime' && Object.hasOwn(o, 'skill_commit') && Object.hasOwn(o, 'run_id')) || usageVersion(k, o);
-const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'skill_commit', 'at', 'duration_ms', 'event_id']);
+const VOLATILE = new Set(['dag_digest', 'plan_digest', 'approved_plan_digest', 'dag_file', 'created_at', 'timestamp', 'started_at', 'ended_at', 'pid', 'pgid', 'leader_start', 'skill_commit', 'at', 'duration_ms', 'event_id',
+  'peak_cpu_pct', 'peak_rss_mb', 'resource_samples']); // the launcher's resource sampler: load-dependent telemetry (a sample may or may not land), never a behaviour difference
 // the NUL-prefixed pre-snapshot entries (HEAD/stash integrity) did not exist on origin/main: not part of the differential
 function normal(v, root) {
   if (Array.isArray(v)) return v.map(x => normal(x, root));
