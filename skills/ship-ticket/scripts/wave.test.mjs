@@ -240,7 +240,12 @@ const S = {
     assert.equal(m.baseGated(P('resumable'), { dispatched: false }), true, 'supervisor: an early init with no dispatch is gated');
     assert.equal(m.baseGated(P('initialized'), { dispatched: true }), false, 'supervisor: a journal-dispatched ticket (a first gate) is never re-gated');
     assert.equal(m.baseGated(P('resumable'), { dispatched: true }), false);
-    assert.equal(m.baseGated(P('not_started'), { dispatched: true }), false, 'a failed placement read never re-gates a dispatched ticket');
+    assert.equal(m.baseGated(P('not_started'), { dispatched: true }), true, 'not_started for a dispatched ticket is a failed read: gated this tick (safe)');
+    // a gate counts as work only when it RAN for this run
+    assert.equal(m.gateRanOf({ run_id: 'r1', events: [{ type: 'GATE', ok: true }] }, 'r1'), true);
+    assert.equal(m.gateRanOf({ run_id: 'r1', events: [{ type: 'GATE', ok: false, code: 'runner_unknown' }] }, 'r1'), false, 'a refused gate is no work');
+    assert.equal(m.gateRanOf({ run_id: 'r2', events: [{ type: 'GATE', ok: true }] }, 'r1'), null, 'another run\'s state is no answer');
+    assert.equal(m.gateRanOf({ run_id: 'r1' }, 'r1'), null);
     assert.equal(m.baseGated({ state: 'running', reason: 'work_live' }, { dispatched: false }), false);
   },
   // WA-13: blocked parent -> independent ticket ready, dependant blocked
@@ -425,6 +430,9 @@ const S = {
       writeFileSync(join(b.worktree, '.specs/plans/A.md'), readFileSync(join(b.worktree, b.plan), 'utf8')); // B's own plan at A's path
       assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'a wrong-run file at a listed ticket\'s plan path is a claim');
       rmSync(join(b.worktree, '.specs/plans/A.md'));
+      mkdirSync(join(b.worktree, '.specs/plans/A.md')); // a path at A's plan path that cannot be read as a file: refused, never skipped
+      assert.equal(m.verifyWave(w2.manifestPath).code, 'wave_unapproved', 'an unreadable file at a listed plan path fails closed');
+      rmSync(join(b.worktree, '.specs/plans/A.md'), { recursive: true });
     } finally { rmSync(w2.root, { recursive: true, force: true }); }
     // A and B share one plan path in their own worktrees; C carries B's bound copy there: checked against A first, it is still B's
     const w3 = waveRepo([{ key: 'A', plan: 'plans/task.md' }, { key: 'B', plan: 'plans/task.md' }, { key: 'C' }]);
@@ -578,7 +586,11 @@ const MUTANTS = [
   ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['dispatch_and_gate']],
   ['copy-rejected-by-first-check', "Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p)))", "{ ...unlistedAt }", ['manifest_beside_merged_plans']],
   ['root-name-trimmed', "canon(top.stdout.replace(/\\r?\\n$/, ''))", "canon(top.stdout.trim())", ['worktree_root_and_untracked']],
-  ['dispatched-regated', "if (state?.state !== 'pending' || dispatched === true) return false;", "if (state?.state !== 'pending') return false;", ['dispatch_and_gate']],
+  ['not-started-skips-gate-when-dispatched', "if (state.reason === 'not_started') return true;", "if (state.reason === 'not_started') return dispatched !== true;", ['dispatch_and_gate']],
+  ['journal-dispatch-ignored', "return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable');", "return state.reason === 'initialized' || state.reason === 'resumable';", ['dispatch_and_gate']],
+  ['refused-gate-counts', "S.events.some((e) => e?.type === 'GATE' && e.ok === true);", "S.events.some((e) => e?.type === 'GATE');", ['dispatch_and_gate']],
+  ['foreign-run-gate-counts', "if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;", "if (!Array.isArray(S?.events)) return null;", ['dispatch_and_gate']],
+  ['unreadable-copy-skipped', "if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') unreadable.push(p); return null;", "return null;", ['manifest_beside_merged_plans']],
   ['wrong-run-copy-unscanned', "    else if (text !== null) unlistedAt[copy] = text;", '', ['manifest_beside_merged_plans']],
   ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
   ['toplevel-unchecked-with-state', "  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };", '', ['worktree_root_and_untracked']],

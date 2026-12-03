@@ -496,10 +496,16 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`; an
   // unreadable record is unknown (null): it matters only when no node ever ran, and there it is corrupt, never a guess
   let gateRan = null;
-  try { const S = JSON.parse(readFileSync(statePath, 'utf8')); if (Array.isArray(S?.events)) gateRan = S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = null; }
+  // only a gate that RAN for THIS run counts (a refusal records a GATE note with ok false; a state of another run is no answer)
+  try { gateRan = gateRanOf(JSON.parse(readFileSync(statePath, 'utf8')), t.run_id); } catch { gateRan = null; }
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
 }
 const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+/** ASTF-189: whether engine state `S` records a gate that RAN (ok) for run `runId`: true | false, or null when `S` is not that run's. */
+export function gateRanOf(S, runId) {
+  if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;
+  return S.events.some((e) => e?.type === 'GATE' && e.ok === true);
+}
 
 /** Full read-only verification of a manifest file: parse + validate + digest + binding + unlisted-plan scan. */
 /**
@@ -525,7 +531,9 @@ export function verifyWave(manifestPath) {
   if (!parsed.ok) return { ok: false, code: parsed.problems[0].code, problems: parsed.problems, digest: parsed.digest };
   const { manifest, digest } = parsed;
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
-  const plans = {}, listed = new Set(), unlistedAt = {};
+  const plans = {}, listed = new Set(), unlistedAt = {}, unreadable = [];
+  // a path read for classification: its text, null when it does not exist, or (any other failure) recorded as unreadable: fail closed
+  const readCopy = (p) => { try { return readFileSync(p, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') unreadable.push(p); return null; } };
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
   // a copy of listed ticket `o`'s plan binds to THIS wave digest for o's own run (its one wave line and a START for that run that
   // its own narrative verifies). A different plan meeting that needs a hand-written approval record: the documented same-user residual
@@ -537,7 +545,7 @@ export function verifyWave(manifestPath) {
     if (o === t) continue;
     const copy = resolve(t.worktree, o.plan);
     if (listed.has(copy)) continue;
-    const text = readText(copy);
+    const text = readCopy(copy);
     if (sameTicketPlan(text, o)) listed.add(copy);
     else if (text !== null) unlistedAt[copy] = text; // at a listed ticket's plan path but no copy of it (yet): a possible claim
   }
@@ -547,12 +555,12 @@ export function verifyWave(manifestPath) {
   for (const o of manifest.tickets) {
     const copy = join(manifestDir, basename(o.plan));
     if (listed.has(copy)) continue;
-    const text = readText(copy);
+    const text = readCopy(copy);
     if (sameTicketPlan(text, o)) listed.add(copy);
   }
 
   // a file another ticket's run accepted as its copy (the same path may serve several tickets' plan paths) is no claim
-  const unlisted = Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p))), unreadable = [];
+  const unlisted = Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p)));
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
     let names = [];
     try { names = readdirSync(dir); } catch (e) { if (e?.code !== 'ENOENT') unreadable.push(dir); } // absent: no plans; unreadable: fail closed
@@ -564,8 +572,11 @@ export function verifyWave(manifestPath) {
     }
   }
   const b = checkBinding(manifest, digest, plans, { unlisted });
-  if (unreadable.length) return { ok: false, code: 'wave_unapproved', digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets,
-    unlisted: [...b.unlisted, ...unreadable], problems: unreadable.map((p) => ({ code: 'plan_unreadable', detail: p })) };
+  if (unreadable.length) {
+    const u = [...new Set(unreadable)];
+    return { ok: false, code: 'wave_unapproved', digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets,
+      unlisted: [...b.unlisted, ...u], problems: u.map((p) => ({ code: 'plan_unreadable', detail: p })) };
+  }
   return { ok: b.ok, code: b.code, digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets, unlisted: b.unlisted, problems: [] };
 }
 
@@ -586,9 +597,11 @@ export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
  * re-gated. Without a journal (`wave status`, `dispatched` null) a not-started ticket and an `initialized` one are gated (ASTF-189).
  */
 export function baseGated(state, { dispatched = null } = {}) {
-  if (state?.state !== 'pending' || dispatched === true) return false; // a dispatched ticket is never re-gated, whatever a read says
+  if (state?.state !== 'pending') return false;
+  // not_started is gated whatever the journal says: for a dispatched ticket it can only be a failed read, and gating it for this tick
+  // is the safe answer (a dependent never runs on an unchecked base)
   if (state.reason === 'not_started') return true;
-  if (dispatched !== null) return state.reason === 'initialized' || state.reason === 'resumable'; // the journal says: never dispatched
+  if (dispatched !== null) return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable'); // the journal decides
   return state.reason === 'initialized'; // ASTF-189: no journal (`wave status`): the engine's own record of a run nobody acted on
 }
 
