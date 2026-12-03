@@ -144,7 +144,7 @@ export function securityEvents(S) {
     // ASTF-133: in a classed run the actor class comes first: a non-owner line (well formed or not) adds nothing and is reported,
     // never a lasting conflict, so a later owner line with the same id applies
     if (classedAuthority(S) && !authorizes(S, e.authorized_by, { reserved: true })) {
-      unclassed.push({ addendum_id: typeof id === 'string' ? id : null, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
+      unclassed.push({ addendum_id: typeof id === 'string' && SAFE_ADDENDUM.test(id) ? id : null, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
       continue;
     }
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {

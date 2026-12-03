@@ -133,3 +133,12 @@ test('B-08 confirmation: a malformed non-owner addendum is never a lasting confl
   assert.equal(retryEvent({ run_id: 'run-1', authority_model: 2, authority: { through: 0, trusted: [JSON.stringify(retryLine('rx-2', 'rx-1', 'factory')), lines[1]], untrusted: [] } },
     'rx-2', 'rx-1').retry.authorized_by, 'owner', 'a classed run prefers the owner line');
 });
+
+test('B-08: the factory-RETRY scope check matches a glob write one way (never its ancestor)', async () => {
+  const { globMatch } = await import('./engine-gates.mjs');
+  assert.equal(globMatch('src/**/*.ts', 'src/sub/file.ts'), true);
+  assert.equal(globMatch('src/**/*.ts', 'src/file.ts'), true);
+  assert.equal(globMatch('src/**/*.ts', 'src'), false, 'a glob never covers its ancestor');
+  assert.equal(globMatch('src/*.ts', 'src/sub/file.ts'), false);
+  assert.equal(globMatch('src/gen/**', 'src/gen/a/b.txt'), true);
+});

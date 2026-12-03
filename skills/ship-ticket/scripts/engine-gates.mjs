@@ -257,7 +257,7 @@ async function reviewGate(E, input, candidate) {
       // the paths of the same snapshot the candidate digest came from (run-engine.mjs gate); unreadable is refused, never empty
       if (!Array.isArray(E.candidatePaths)) return gateNo('retry_unauthorized', ['the candidate\'s paths could not be read: a factory RETRY cannot prove its scope']);
       // a path is in scope when it IS a write or lies under one (a literal write never covers its ancestor); a glob write by overlap
-      const covers = (w, p) => (/[*?[\]{}]/.test(w) ? overlap(p, w) : p === w || p.startsWith(w.replace(/\/+$/, '') + '/'));
+      const covers = (w, p) => (/[*?]/.test(w) ? globMatch(w, p) || globMatch(`${w}/**`, p) : p === w || p.startsWith(w.replace(/\/+$/, '') + '/'));
       const outside = E.candidatePaths.filter(p => !exact.includes(p) && !writes.some(w => covers(w, p)));
       if (outside.length) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would freeze path(s) outside every node's `
         + `writes: ${outside.join(', ')}; scope expansion needs the owner's RETRY or a re-approved plan`]);
@@ -937,6 +937,23 @@ function changedFiles(E, paths) {
 export function designContract(nodes) {
   const contract = [...new Set(nodes.flatMap(n => n.writes.flatMap(w => [w, `${w}/**`])))].sort();
   return contract.length ? contract : ['\u0000no-design-contract'];
+}
+
+/**
+ * ASTF-133: whether repository path `p` matches the Design Contract glob `g` (the security-plan.mjs / check-pr-scope.mjs globRe
+ * grammar: `**` any depth, `*` and `?` within one segment; a trailing `/` means `/**`). One-way: a glob never covers an ancestor.
+ */
+export function globMatch(g, p) {
+  let s = String(g).replace(/^(\.\/)+/, ''), re = '';
+  if (s.endsWith('/')) s += '**';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '*' && s[i + 1] === '*') { i++; if (s[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*'; }
+    else if (ch === '*') re += '[^/]*';
+    else if (ch === '?') re += '[^/]';
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$').test(p);
 }
 
 /**

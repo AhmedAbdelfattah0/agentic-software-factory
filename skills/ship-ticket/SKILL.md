@@ -674,8 +674,8 @@ the Codex CLI (else Fable) and a separate subagent with the standard brief, tria
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
 non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
-under the corrective-iteration rule; a security finding, drift, a moved base,
-units, an ownership conflict or an overflow FAIL stays with the owner. There is
+under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133); a security finding,
+drift outside the approved writes, a moved base, units, an ownership conflict or an overflow FAIL stays with the owner. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
