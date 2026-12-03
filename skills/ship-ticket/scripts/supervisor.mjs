@@ -927,7 +927,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const step = async (key) => {
         stepped.add(key);
         // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
-        const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && taskOp(o));
+        // (publication and merge ops are not: a waiting one is re-armed at intent and decided by publishStep/mergeStep alone)
+        const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && (o.spec_kind === 'engine' || o.spec_kind === 'agent'));
         if (deferred.length) {
           const gated = launchGate(key);
           if (gated) { out.tickets[key] = gated; return; }
