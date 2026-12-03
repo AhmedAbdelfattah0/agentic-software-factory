@@ -152,3 +152,24 @@ test('B-08: an addendum with an invalid id never blocks a classed run, and its d
   assert.match(sec.unclassed[0].reason, /invalid addendum_id/);
   assert.deepEqual(sec.forged.addenda, [], 'an untrusted line with an invalid id awaits nothing');
 });
+
+test('B-08 probe P4 on a run with RED specs: the spec file is in scope (the succession set), so the factory drift RETRY is accepted', { skip: WIN_SKIP }, async (t) => {
+  const { mkdirSync } = await import('node:fs');
+  const SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\n`
+    + `test('fails on assertion', () => { assert.equal(existsSync('src/p.txt'), true); });\n`;
+  const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' } } },
+    nodes: [{ id: 'r', writes: ['src/r.txt'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'p', deps: ['r'], writes: ['src/p.txt'] }],
+    behaviour: { r: { write: { 'src/r.txt': 'r1' } }, p: { write: { 'src/p.txt': 'p1' } } } });
+  rmSync(join(fx.repo, 'docs'), { recursive: true });
+  mkdirSync(join(fx.repo, 'spec'), { recursive: true });
+  writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), SPEC);
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  fx.cli('drive');
+  assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).status, 0);
+  assert.equal(fx.cli('drive').out.outcome, 'done');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).status, 0);
+  writeFileSync(join(fx.repo, 'src', 'p.txt'), 'hand edit after the freeze');
+  fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
+  const r = fx.gate('review', passReview('rx-2', fx.candidate()));
+  assert.equal(r.out?.code, 'review_accepted', r.stdout);
+});

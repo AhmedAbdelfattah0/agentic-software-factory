@@ -252,7 +252,8 @@ async function reviewGate(E, input, candidate) {
         + '(authorized_by "owner" or "owner:<detail>")']);
       // a factory RETRY never brings paths outside the Design Contract (every node's writes) into the frozen candidate: scope
       // expansion, including an edit to a declared input, is the owner's
-      const writes = Object.values(S.nodes).flatMap(n => n.writes);
+      // the same in-scope set succession uses (engine-succession.mjs): every node's writes and its RED spec files
+      const writes = Object.values(S.nodes).flatMap(n => [...n.writes, ...(n.redSpecs ?? []).map(s => (s && typeof s === 'object' ? s.file : s)).filter(f => typeof f === 'string' && f)]);
       const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])];
       // the paths of the same snapshot the candidate digest came from (run-engine.mjs gate); unreadable is refused, never empty
       if (!Array.isArray(E.candidatePaths)) return gateNo('retry_unauthorized', ['the candidate\'s paths could not be read: a factory RETRY cannot prove its scope']);
