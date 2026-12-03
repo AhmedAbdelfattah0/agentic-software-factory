@@ -486,9 +486,9 @@ before the plan is read) trusts nothing new; a reused id or an unknown probe doe
 authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a `factory` RETRY
 authorizes a new original review under the review gate's unchanged rules (probe P4 drift, security
 remediation, an overflow FAIL), except that the engine refuses one that would re-review a candidate that
-already FAILed review (the work must change first: autonomy is never re-sampling reviewers until one
-passes) or freeze a path outside every node's writes (scope expansion; transitional until ASTF-133's
-recorded technical deviations); an additive `SECURITY_ADDENDUM` (add-only) and a unit's RETRY (same no-re-review rule) take `owner` or
+already FAILed review (the work must change first, or ASTF-183's evidence of a resolved environmental
+cause: autonomy is never re-sampling reviewers until one passes); scope stays with the existing
+downstream gates until ASTF-133's recorded technical deviations; an additive `SECURITY_ADDENDUM` (add-only) and a unit's RETRY (same no-re-review rule) take `owner` or
 `factory`; a `UNIT_CLEAR` discards failed check evidence without a change of work and stays the owner's. Reserved for the owner: a security exception, i.e. a
 `SECURITY_WAIVER` of a catalog pair or a `TEST_KIND_WAIVER` (only a requirement the policy lets be
 waived; a protected one is never waived); a non-owner one waives nothing and is reported. The
@@ -1015,7 +1015,7 @@ not list goes to the OWNER (fail closed).
 |---|---|---|
 | `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
 | `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (in-scope drift, probe P4; in a run without `authority_model` 2 the engine has no scope check, so drift, and a `candidate_moved` that drift caused, stays the owner's) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the base moved, when the drift is outside every node's writes (the engine refuses that factory RETRY), or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes is stopped by the downstream scope gates (reassess, check-pr-scope) until ASTF-133's recorded technical deviations. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `review_terminal` (an overflow FAIL) | Factory (Owner when it carries a security finding, until ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |

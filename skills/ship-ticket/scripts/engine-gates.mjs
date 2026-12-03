@@ -237,23 +237,12 @@ async function reviewGate(E, input, candidate) {
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
       + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
     // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
-    // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first) and never widens the scope.
+    // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
+    // existing downstream gates (reassess, check-pr-scope) until ASTF-133's recorded technical deviations.
     if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
       if (S.review_chain.some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
         return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would re-review candidate ${candidate}, which already FAILed `
           + 'review: change the work first (a re-review of the same failed work is never routine)']);
-      // a factory RETRY never brings paths outside the Design Contract (every node's writes) into the frozen candidate: scope
-      // expansion, including an edit to a declared input, is the owner's
-      // the same in-scope set succession uses (engine-succession.mjs): every node's writes and its RED spec files
-      const writes = Object.values(S.nodes).flatMap(n => [...n.writes, ...(n.redSpecs ?? []).map(s => (s && typeof s === 'object' ? s.file : s)).filter(f => typeof f === 'string' && f)]);
-      const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])];
-      // the paths of the same snapshot the candidate digest came from (run-engine.mjs gate); unreadable is refused, never empty
-      if (!Array.isArray(E.candidatePaths)) return gateNo('retry_unauthorized', ['the candidate\'s paths could not be read: a factory RETRY cannot prove its scope']);
-      // a path is in scope when it IS a write or lies under one (a literal write never covers its ancestor); a glob write by overlap
-      const covers = (w, p) => (/[*?]/.test(w) ? globMatch(w, p) || globMatch(`${w}/**`, p) : p === w || p.startsWith(w.replace(/\/+$/, '') + '/'));
-      const outside = E.candidatePaths.filter(p => !exact.includes(p) && !writes.some(w => covers(w, p)));
-      if (outside.length) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would freeze path(s) outside every node's `
-        + `writes: ${outside.join(', ')}; scope expansion needs the owner's RETRY or a re-approved plan`]);
     }
   }
   if (S.freeze && !retry && !byGeneration && candidate !== S.freeze.candidate) {
@@ -929,22 +918,6 @@ export function designContract(nodes) {
   return contract.length ? contract : ['\u0000no-design-contract'];
 }
 
-/**
- * ASTF-133: whether repository path `p` matches the Design Contract glob `g` (the security-plan.mjs / check-pr-scope.mjs globRe
- * grammar: `**` any depth, `*` and `?` within one segment; a trailing `/` means `/**`). One-way: a glob never covers an ancestor.
- */
-export function globMatch(g, p) {
-  let s = String(g).replace(/^(\.\/)+/, ''), re = '';
-  if (s.endsWith('/')) s += '**';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '*' && s[i + 1] === '*') { i++; if (s[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*'; }
-    else if (ch === '*') re += '[^/]*';
-    else if (ch === '?') re += '[^/]';
-    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp('^' + re + '$').test(p);
-}
 
 /**
  * gate reassess (policy 2): security-plan.mjs reassess over the candidate's changed files (paths and

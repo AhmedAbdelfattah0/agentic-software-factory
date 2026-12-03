@@ -3,8 +3,9 @@
  * from a closed vocabulary (`owner` | `factory`, optional `:<detail>`); in a run initialized since ASTF-133 (authority_model 2)
  * a label outside it authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a RETRY (probe P4 drift,
  * security remediation, overflow recovery), an additive SECURITY_ADDENDUM, a unit RETRY and UNIT_CLEAR. Reserved for the owner:
- * a security exception (SECURITY_WAIVER, TEST_KIND_WAIVER). Scope expansion is refused: a factory RETRY never freezes a path
- * outside every node's writes. Fails on 690fb03: any non-empty label authorizes and a factory waiver waives.
+ * a security exception (SECURITY_WAIVER, TEST_KIND_WAIVER). A factory RETRY never re-reviews work that already FAILed (BRD
+ * 17.10). Scope stays with the existing downstream gates until ASTF-133's recorded deviations. Fails on 690fb03: any non-empty
+ * label authorizes and a factory waiver waives.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -95,7 +96,7 @@ test('B-08: while a finished attempt\'s leftover group is proven the same live g
   assert.equal(T.authority.trusted.length, 1, 'gone (or not verified): the earlier rule');
 });
 
-test('B-08: a factory RETRY after an overflow FAIL is routine recovery; one that would freeze a path outside every node\'s writes is refused', { skip: WIN_SKIP }, (t) => {
+test('B-08: a factory RETRY after an overflow FAIL is routine recovery on changed work', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true });
   rmSync(join(fx.repo, 'docs'), { recursive: true });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
@@ -108,12 +109,7 @@ test('B-08: a factory RETRY after an overflow FAIL is routine recovery; one that
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'reworked');
   fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
   assert.equal(fx.gate('review', passReview('rx-2', fx.candidate())).out?.code, 'review_accepted');
-  // a later moved candidate with a path outside every node's writes: a factory RETRY is refused (scope expansion)
-  writeFileSync(join(fx.repo, 'src', 'extra.txt'), 'out of scope');
-  fx.appendRunState(retryLine('rx-3', 'rx-2', 'factory:bounded-retry'));
-  const out = fx.gate('review', passReview('rx-3', fx.candidate()));
-  assert.equal(out.out?.code, 'retry_unauthorized', out.stdout);
-  assert.match(out.stdout, /src\/extra\.txt/);
+
 });
 
 test('B-08 confirmation: a malformed non-owner addendum is never a lasting conflict; legacy RETRY attribution keeps the first match', () => {
@@ -129,14 +125,6 @@ test('B-08 confirmation: a malformed non-owner addendum is never a lasting confl
     'rx-2', 'rx-1').retry.authorized_by, 'owner', 'a classed run prefers the owner line');
 });
 
-test('B-08: the factory-RETRY scope check matches a glob write one way (never its ancestor)', async () => {
-  const { globMatch } = await import('./engine-gates.mjs');
-  assert.equal(globMatch('src/**/*.ts', 'src/sub/file.ts'), true);
-  assert.equal(globMatch('src/**/*.ts', 'src/file.ts'), true);
-  assert.equal(globMatch('src/**/*.ts', 'src'), false, 'a glob never covers its ancestor');
-  assert.equal(globMatch('src/*.ts', 'src/sub/file.ts'), false);
-  assert.equal(globMatch('src/gen/**', 'src/gen/a/b.txt'), true);
-});
 
 test('B-08: an addendum with an invalid id never blocks a classed run, and its diagnostic never interpolates the raw value', () => {
   const S = { run_id: 'run-1', authority_model: 2, config: { controlCoverage: [] }, nodes: {} };
@@ -148,7 +136,7 @@ test('B-08: an addendum with an invalid id never blocks a classed run, and its d
   assert.deepEqual(sec.forged.addenda, [], 'an untrusted line with an invalid id awaits nothing');
 });
 
-test('B-08 probe P4 on a run with RED specs: the spec file is in scope (the succession set), so the factory drift RETRY is accepted', { skip: WIN_SKIP }, async (t) => {
+test('B-08 probe P4 on a run with RED specs: the factory drift RETRY is accepted', { skip: WIN_SKIP }, async (t) => {
   const { mkdirSync } = await import('node:fs');
   const SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\n`
     + `test('fails on assertion', () => { assert.equal(existsSync('src/p.txt'), true); });\n`;
