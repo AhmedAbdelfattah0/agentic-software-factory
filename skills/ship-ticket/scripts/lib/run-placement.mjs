@@ -24,8 +24,12 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** The durable-run subdirectory of `<git-common-dir>/ai-skills/ship-ticket`. */
 export const RUNS_SUBDIR = 'runs';
 
+// ASTF-189: an ambient GIT_* variable (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR ...) would point placement at another repository than
+// the one `repoRoot` names, so every engine file would be read or written there; the resolver is defined by the directory alone
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+
 function rev(repoRoot, args) {
-  const r = spawnSync('git', ['rev-parse', ...args], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  const r = spawnSync('git', ['rev-parse', ...args], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: gitEnv() });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   const out = r.stdout.trim();
   return isAbsolute(out) ? out : resolve(repoRoot, out);

@@ -135,16 +135,16 @@ export const CODEX_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'co
 export const FABLE_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'claude', model: 'claude-fable-5' });
 
 /** Create a world: tickets [{ key, deps?, phase?, behaviour? }]; `routes` = the manifest's review_routes; `publication` (PR-6a). Returns { dir, manifest }. */
-export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication } = {}) {
+export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication, slots } = {}) {
   mkdirSync(join(dir, 'state'), { recursive: true });
   mkdirSync(join(dir, 'runs'), { recursive: true });
   writeFileSync(join(dir, 'fake-engine.cjs'), FAKE_ENGINE);
   writeFileSync(join(dir, 'fake-agent.cjs'), FAKE_AGENT);
   writeFileSync(join(dir, 'effects.jsonl'), '');
   writeFileSync(join(dir, 'clock'), '1000000000');
-  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: 1, ...(merge_strategy ? { merge_strategy } : {}),
+  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: slots ?? Math.min(32, Math.max(1, tickets.length)), ...(merge_strategy ? { merge_strategy } : {}),
     ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}),
-    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [], ...(t.wave ? { wave: t.wave } : {}) })) };
+    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'ship_ready', resources: [], ...(t.wave ? { wave: t.wave } : {}), ...(t.owns ? { owns: t.owns } : {}) })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   writeFileSync(join(dir, 'world.json'), JSON.stringify({ behaviour: Object.fromEntries(tickets.map((t) => [t.key, t.behaviour ?? {}])) }));
@@ -188,7 +188,8 @@ export function worldDeps(dir, over = {}) {
   return {
     verifyWave: () => ({ ok: true, digest }),
     readManifest: () => ({ ok: true, manifest, digest, problems: [] }),
-    readTicket: () => ({ state: 'pending', reason: 'resumable' }),
+    // ASTF-143: a test sets one ticket's engine-derived state with `ticket-state-<key>.json` (a crashed child tick reads it too)
+    readTicket: (t) => (existsSync(join(dir, `ticket-state-${t.key}.json`)) ? JSON.parse(readFileSync(join(dir, `ticket-state-${t.key}.json`), 'utf8')) : { state: 'pending', reason: 'resumable' }),
     // ASTF-142: the fake worktrees are not repositories; the world stacks every dependent on its ship_ready dependencies unless a
     // test removes that (`unstacked` lists the dependents whose branch does not yet hold their dependencies' committed heads)
     stackedDeps: (t) => (existsSync(join(dir, `unstacked-${t.key}`)) ? [] : t.deps),

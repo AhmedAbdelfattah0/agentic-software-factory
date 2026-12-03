@@ -517,6 +517,72 @@ test('install/uninstall: print by default; --write touches only two LaunchAgents
   assert.ok(plistXml({ waveId: 'W', job: 'tick', manifestPath: '/m', stateDir: '/s', home: '/h', workdir: '/w' }).includes('<string>/m</string>'));
 });
 
+// ------------------------------------------------------------------------------------------------- ASTF-143: agreed task slots
+
+/** Tickets with launched work that are not yet done (ship-ready record), Blocked or reported failed: the tasks really in flight. */
+const inFlight = (dir) => {
+  const J = journal(dir) ?? { ship_ready: {}, blocked: {} };
+  const failed = (k) => existsSync(join(dir, `ticket-state-${k}.json`));
+  return [...new Set(effects(dir).map((e) => e.ticket))].filter((k) => !J.ship_ready[k] && !J.blocked[k] && !failed(k)).sort();
+};
+const setTicketState = (dir, key, st) => writeFileSync(join(dir, `ticket-state-${key}.json`), JSON.stringify(st));
+
+test('ASTF-143: two waves, two slots: peak two tasks; a later-wave independent ticket starts in the tick that frees a slot while slow A runs', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'B', wave: 'W1' }, { key: 'C', wave: 'W2' }, { key: 'D', wave: 'W2' }], { slots: 2 });
+  const first = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(inFlight(dir), ['A', 'B'], 'two slots: exactly two tasks start');
+  assert.deepEqual(first.out.held, { C: 'held_slot', D: 'held_slot' });
+  assert.deepEqual(first.out.slots, { agreed: 2, held_by: ['A', 'B'] });
+  let peak = 0, freedAt = null;
+  for (let i = 0; i < 60 && !journal(dir).ship_ready.C; i++) {
+    await waitFor(() => Object.values(journal(dir).ops).every((o) => o.ticket === 'A' || !live(o) || !o.pgid || existsSync(o.files.envelope) || !alive(o.pgid)), 'B/C/D work');
+    const r = await tick(opts(dir), worldDeps(dir));
+    peak = Math.max(peak, inFlight(dir).length);
+    if (freedAt === null && journal(dir).ship_ready.B) {
+      freedAt = i;
+      assert.ok(r.out.tickets.C?.launched, `the tick that records B ship-ready refills its slot with C: ${JSON.stringify(r.out.tickets)}`);
+      assert.equal(count(dir, (e) => e.ticket === 'D'), 0, 'one freed slot, one successor');
+    }
+  }
+  assert.ok(freedAt !== null && journal(dir).ship_ready.C, 'B and then C finished while slow A kept its slot');
+  assert.equal(peak, 2, 'never more tasks in flight than the agreed slots');
+  assert.equal(count(dir, (e) => e.ticket === 'A' && e.kind === 'drive'), 1, 'A was never re-run or displaced');
+});
+
+test('ASTF-143: a crash after the successor\'s first intent: after restart exactly one successor starts, no slot is reserved twice', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }, { key: 'C', behaviour: { drive: 'hang' } }, { key: 'D' }, { key: 'E' }], { slots: 2 });
+  await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(inFlight(dir), ['A', 'C']);
+  setTicketState(dir, 'C', { state: 'failed', reason: 'node_failed' }); // C's engine reports a terminal failure: its slot is free
+  let killed = false;
+  for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-intent:1 kill').signal === 'SIGKILL';
+  assert.ok(killed, 'the tick died right after recording the successor\'s first intent');
+  const intent = Object.values(journal(dir).ops).find((o) => o.ticket === 'D');
+  assert.equal(intent?.state, 'intent', JSON.stringify(journal(dir).ops));
+  for (let i = 0; i < 3; i++) { await tick(opts(dir), worldDeps(dir)); await waitFor(() => count(dir, (e) => e.ticket === 'D' && e.kind === 'drive') >= 1, 'D drive'); }
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.equal(count(dir, (e) => e.ticket === 'D' && e.kind === 'drive') >= 1, true, 'the recorded successor started');
+  assert.equal(count(dir, (e) => e.ticket === 'E'), 0, 'exactly one successor: E still waits for a slot');
+  assert.equal(r.out.held?.E, 'held_slot');
+});
+
+test('ASTF-143: an ownership conflict holds only the conflicting ticket; a step that starts nothing frees its place in the same tick; Blocked frees a slot', { skip: SKIP }, async (t) => {
+  // X and Y own src/x; P is at an owner stop (parked, launches nothing); Z is independent; three slots
+  const dir = world(t, [{ key: 'P', phase: 'owner_stop' }, { key: 'X', owns: ['src/x'], behaviour: { drive: 'hang' } }, { key: 'Y', owns: ['src/x'] }, { key: 'Z', behaviour: { drive: 'hang' } }], { slots: 2 });
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(inFlight(dir), ['X', 'Z'], 'P parked without launching, so its place went to Z in the same tick');
+  assert.equal(r.out.held?.Y, 'held_reservation', JSON.stringify(r.out));
+  // repeated (restarted) ticks are idempotent: nothing new starts, nothing re-runs
+  const before = effects(dir).length;
+  await ticks(dir, 2);
+  assert.equal(effects(dir).length, before);
+  // X fails (engine judgment): the slot and the src/x reservation are released, Y starts
+  setTicketState(dir, 'X', { state: 'failed', reason: 'node_failed' });
+  const r2 = await tick(opts(dir), worldDeps(dir));
+  assert.ok(r2.out.tickets.Y?.launched, JSON.stringify(r2.out.tickets));
+  assert.deepEqual(inFlight(dir), ['Y', 'Z']);
+});
+
 // ------------------------------------------------------------------------------------------------- the real defaults
 
 test('real engine smoke: real next/readRun, state, readTicket, run dir and repo id; the drive output closes the --last loop to REVIEW', { skip: SKIP, timeout: 300000 }, async (t) => {
@@ -547,6 +613,40 @@ test('real engine smoke: real next/readRun, state, readTicket, run dir and repo 
   for (const leg of Object.values(J().ops).filter((x) => x.op.startsWith('review.'))) await waitFor(() => (existsSync(leg.files.envelope) && !leaderAlive(leg.pid)) || !alive(leg.pgid), leg.op_id);
   await (await fx.runModule('supervisor.mjs')).tick(o, deps);
   assert.equal(J().blocked['T-1'].code, 'second_opinion_unavailable', 'the stand-in reviewers wrote nothing (the only approved route is unusable): Blocked, never a gate call');
+});
+
+test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive and review; T-2 waits, and is admitted in the tick that Blocks T-1', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const cfg = { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } };
+  const fx = fixture(t, { commit: true, config: cfg }), fx2 = fixture(t, { commit: true, config: cfg });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  // T-2: a committed, clean checkout with no engine run yet (not started)
+  for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-2 base']]) assert.equal(spawnSync('git', args, { cwd: fx2.repo }).status, 0);
+  const branchOf = (repo) => spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+  const tk = (key, repo) => ({ key, plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: repo, branch: branchOf(repo), deps: [], dep_mode: 'ship_ready', resources: [] });
+  const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
+    tickets: [{ ...tk('T-1', fx.repo), wave: 'W1' }, { ...tk('T-2', fx2.repo), wave: 'W2' }] };
+  const D = 'sha256:' + '2'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+  const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
+  const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
+  const sup = await fx.runModule('supervisor.mjs');
+  const waitOps = async () => { for (const x of Object.values(J().ops)) if (x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); };
+  const t1 = await sup.tick(o, deps);
+  assert.ok(t1.out.tickets['T-1']?.launched, JSON.stringify(t1.out));
+  assert.deepEqual([t1.out.held, t1.out.slots], [{ 'T-2': 'held_slot' }, { agreed: 1, held_by: ['T-1'] }]);
+  await waitOps();
+  const t2 = await sup.tick(o, deps); // the real drive ran; T-1 (pending, between ops) keeps its slot for its review legs
+  assert.equal(J().ops[Object.values(J().ops).find((x) => x.op === 'drive').op_id].result.outcome, 'ran');
+  assert.ok(t2.out.tickets['T-1']?.dispatched, JSON.stringify(t2.out.tickets));
+  assert.equal(t2.out.held?.['T-2'], 'held_slot', 'one slot: T-2 waits while T-1 is in flight');
+  await waitOps();
+  const t3 = await sup.tick(o, deps); // the stand-in reviewers wrote nothing: T-1 is Blocked, and its slot is refilled in this tick
+  assert.equal(J().blocked['T-1']?.code, 'second_opinion_unavailable');
+  assert.deepEqual(t3.out.tickets['T-2'], { parked: 'init_not_supervised' }, 'T-2 was admitted at once; the real engine names init (the owner starts a run)');
+  assert.deepEqual(t3.out.slots.held_by, [], 'T-2 launched nothing, so it holds no slot');
+  assert.equal(Object.values(J().ops).filter((x) => x.ticket === 'T-2').length, 0);
 });
 
 // ------------------------------------------------------------------------------------------------- PR-5 review round 1 repairs

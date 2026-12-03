@@ -211,7 +211,42 @@ const S = {
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'drift' }] }), shipReady: 'verified' }), { state: 'waiting_owner', reason: 'drift' });
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running' } } }) }), { state: 'running', reason: 'work_live' });
     assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'running' }] }) }), { state: 'running', reason: 'work_live' });
-    assert.deepEqual(d({ status: st() }), { state: 'pending', reason: 'resumable' });
+    // ASTF-189: an `init`ed run nothing acted on is `initialized`; any node attempt, any started node or any repair makes it resumable
+    assert.deepEqual(d({ status: st() }), { state: 'pending', reason: 'initialized' });
+    assert.deepEqual(d({ status: st({ nodes: {} }) }), { state: 'pending', reason: 'initialized' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 1 } } }) }), { state: 'pending', reason: 'resumable' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'pending', attempts: 0 }, b: { state: 'done', attempts: 1 } } }) }), { state: 'pending', reason: 'resumable' });
+    assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'done' }] }) }), { state: 'pending', reason: 'resumable' });
+  },
+  // ASTF-142/143/189: whether a ticket was dispatched (journal ops) and whether it holds a task slot
+  slot_holding(m) {
+    const op = (o) => ({ op_id: 'x', state: 'recorded', ...o });
+    assert.equal(m.dispatchedOps([]), false);
+    assert.equal(m.dispatchedOps([op({ pid: 7, result: { outcome: 'ran' } })]), true);
+    assert.equal(m.dispatchedOps([op({ pid: 7, result: { outcome: 'nothing_ran' } })]), false, 'a hold or an early refusal dispatched nothing');
+    assert.equal(m.dispatchedOps([op({ result: { outcome: 'superseded' } })]), false, 'an intent never released has no pid');
+    assert.equal(m.dispatchedOps([op({ state: 'acted', pid: 7 })]), true, 'a launched op still running');
+    const H = (state, ops = [], o) => m.holdsSlot(state, ops, o);
+    assert.equal(H('running'), true, 'the engine reports live work');
+    assert.equal(H('pending'), false, 'ready, not started');
+    assert.equal(H('pending', [op({ pid: 7, result: { outcome: 'ran' } })]), true, 'started, between ops');
+    assert.equal(H('pending', [op({ pid: 7, result: { outcome: 'nothing_ran' } })]), false);
+    assert.equal(H('pending', [op({ state: 'intent' })]), true, 'an unreleased first intent of a ready ticket keeps its slot across a restart');
+    assert.equal(H('pending', [op({ state: 'intent' })], { ready: false }), false, 'one the stacked-base gate now holds waits without a slot');
+    assert.equal(H('pending', [op({ state: 'ambiguous', pid: 7 })], { ready: false }), true, 'a launched op may be running: it keeps its slot');
+    for (const s of ['ship_ready', 'merged', 'waiting_owner', 'failed', 'corrupt', 'prepared']) assert.equal(H(s, [op({ pid: 7, result: { outcome: 'ran' } })]), false, `${s} holds no slot`);
+    // the stacked-base gate (ASTF-142) by entry point: the supervisor passes its journal's answer; `wave status` passes none
+    const P = (reason) => ({ state: 'pending', reason });
+    assert.equal(m.baseGated(P('not_started')), true);
+    assert.equal(m.baseGated(P('initialized')), true, 'wave status: an init nobody acted on is still gated (ASTF-189)');
+    assert.equal(m.baseGated(P('resumable')), false, 'wave status: engine work exists, never re-gated');
+    assert.equal(m.baseGated(P('initialized'), { dispatched: false }), true);
+    assert.equal(m.baseGated(P('resumable'), { dispatched: false }), true, 'supervisor: an early init with no dispatch is gated');
+    assert.equal(m.baseGated(P('initialized'), { dispatched: true }), false, 'supervisor: a journal-dispatched ticket (a first gate) is never re-gated');
+    assert.equal(m.baseGated(P('resumable'), { dispatched: true }), false);
+    assert.equal(m.baseGated({ state: 'running', reason: 'work_live' }, { dispatched: false }), false);
+    // later rounds of one tick never re-admit a ticket already stepped
+    assert.deepEqual(m.planAdmissions([node('A'), node('B')], { capacity: { heavy: 1 }, exclude: ['A'] }).admit, ['B']);
   },
   // WA-13: blocked parent -> independent ticket ready, dependant blocked
   work_conserving_three_ticket_dag(m) {
@@ -279,6 +314,7 @@ const S = {
       const dec = (x = st, mm = mf) => m.evaluateReadiness(m.waveNodes(mm, x)).decisions.B;
       assert.equal(dec().reason, 'dep_not_stacked');
       assert.equal(dec({ ...st, B: { state: 'pending', reason: 'resumable' } }).state, 'ready', 'a started ticket is never re-gated');
+      assert.equal(dec({ ...st, B: { state: 'pending', reason: 'initialized' } }).reason, 'dep_not_stacked', 'ASTF-189: wave status gates an init nobody acted on');
       git(B.worktree, 'merge', '-q', '--ff-only', C.branch);
       assert.equal(dec().state, 'ready');
       writeFileSync(join(C.worktree, 'c.txt'), 'changed\n');
@@ -313,7 +349,7 @@ const S = {
     assert.deepEqual(m.planAdmissions(nodes, { capacity: { heavy: 9 } }).admit, ['hi', 'mid', 'mid2', 'lo']);
     const one = m.planAdmissions(nodes, { capacity: { heavy: 1 } });
     assert.deepEqual(one.admit, ['hi']);
-    assert.deepEqual(one.held.map((h) => [h.id, h.reason]), [['mid', 'held_heavy'], ['mid2', 'held_heavy'], ['lo', 'held_heavy']]);
+    assert.deepEqual(one.held.map((h) => [h.id, h.reason]), [['mid', 'held_slot'], ['mid2', 'held_slot'], ['lo', 'held_slot']]);
   },
   // WA-15 bounded starvation (STARVATION_BOUND rounds, then the passed-over node goes first)
   starvation_is_bounded(m) {
@@ -338,7 +374,7 @@ const S = {
   },
   heavy_slots_and_reservations(m) {
     const running = node('R', { state: 'running', owns: ['src/a'] });
-    assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 1 } }).held, [{ id: 'A', reason: 'held_heavy' }]);
+    assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 1 } }).held, [{ id: 'A', reason: 'held_slot' }]);
     assert.deepEqual(m.planAdmissions([running, node('A')], { capacity: { heavy: 2 } }).admit, ['A']);
     assert.deepEqual(m.planAdmissions([running, node('L', { class: 'light' })], { capacity: { heavy: 1 } }).admit, ['L'], 'a light node needs no heavy slot');
     const clash = m.planAdmissions([running, node('A', { owns: ['src/a'] })], { capacity: { heavy: 2 } });
@@ -353,6 +389,35 @@ const S = {
     assert.equal(m.waveVerdict(d('ship_ready', 'prepared')), 'INCOMPLETE');
     assert.equal(m.waveVerdict(d('ship_ready', 'blocked_dep')), 'INCOMPLETE');
     assert.equal(m.waveVerdict({}), 'INCOMPLETE');
+  },
+  // ASTF-189: a listed worktree is its repository's top level; untracked files count as dirt whatever status.showUntrackedFiles says
+  worktree_root_and_untracked(m) {
+    const r = batchRepo();
+    try {
+      const A = r.ticket('A');
+      assert.deepEqual(m.worktreeProblems(A), []);
+      mkdirSync(join(A.worktree, 'sub'));
+      assert.deepEqual(m.worktreeProblems({ ...A, worktree: join(A.worktree, 'sub') }), ['worktree_not_toplevel'], 'a directory inside a checkout is not that ticket\'s worktree');
+      git(A.worktree, 'config', 'status.showUntrackedFiles', 'no');
+      writeFileSync(join(A.worktree, 'stray.txt'), 'x\n');
+      assert.deepEqual(m.worktreeProblems(A), ['worktree_dirty'], 'an untracked file is dirt even when git hides it by configuration');
+    } finally { rmSync(r.root, { recursive: true, force: true }); }
+  },
+  // ASTF-189: a manifest kept in a checkout's plans directory: a merged ticket's bound plan landing beside it is that ticket's copy
+  manifest_beside_merged_plans(m) {
+    const w = waveRepo([{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
+    try {
+      const [t1] = w.tickets, dir = dirname(w.manifestPath);
+      assert.equal(m.verifyWave(w.manifestPath).ok, true);
+      writeFileSync(join(dir, 'T1.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8')); // T1 merged into the checkout holding the manifest
+      const v = m.verifyWave(w.manifestPath);
+      assert.deepEqual([v.ok, v.unlisted], [true, []], 'T1\'s own bound plan beside the manifest is no unlisted claim');
+      writeFileSync(join(dir, 'T2.md'), readFileSync(join(t1.worktree, t1.plan), 'utf8')); // T1's plan under T2's name binds for T1's run, not T2's
+      assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'a copy is classified by its own ticket\'s run, never by its name');
+      rmSync(join(dir, 'T2.md'));
+      writeFileSync(join(dir, 'T1.md'), planFor(tk('OTHER'), `wave: W-A ${w.digest}`));
+      assert.equal(m.verifyWave(w.manifestPath).code, 'wave_unapproved', 'another run claiming the wave beside the manifest is still refused');
+    } finally { rmSync(w.root, { recursive: true, force: true }); }
   },
 };
 
@@ -466,7 +531,21 @@ const MUTANTS = [
   ['merged-reads-head', "if (ancestor(states[d].merge)) out.push(d); continue; }", "if (ancestor(states[d].merge ?? states[d].head)) out.push(d); continue; }", ['stacked_base_is_checked']],
   ['worktree-branch-unchecked', "if (on.status !== 0 || on.stdout.trim() !== mine) return out;", '', ['stacked_base_is_checked']],
   ['dirty-dependency-trusted', "if (ws.status !== 0 || ws.stdout.trim() !== '') continue;", '', ['stacked_base_is_checked']],
-  ['started-ticket-regated', "stacked: baseGated(states[t.key], { dispatched: true })", "stacked: (states[t.key]?.state === 'pending')", ['stacked_base_is_checked']],
+  ['started-ticket-regated', "stacked: baseGated(states[t.key]) ? stacked", "stacked: (states[t.key]?.state === 'pending') ? stacked", ['stacked_base_is_checked']],
+  ['status-initialized-ungated', "return state.reason === 'initialized'; // ASTF-189", "return false; // ASTF-189", ['stacked_base_is_checked', 'slot_holding']],
+  ['journal-dispatch-ignored', "if (dispatched !== null) return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable');", "if (dispatched !== null) return state.reason === 'initialized' || state.reason === 'resumable';", ['slot_holding']],
+  ['initialized-is-resumable', "if (Object.values(status.nodes).every((n) => n?.state === 'pending' && !(n?.attempts > 0)) && status.repairs.length === 0)", 'if (false)', ['ticket_state_from_status']],
+  ['dispatch-counts-nothing-ran', "return ops.some((o) => o.pid && o.result?.outcome !== 'nothing_ran');", 'return ops.some((o) => o.pid);', ['slot_holding']],
+  ['dispatch-without-pid', "return ops.some((o) => o.pid && o.result?.outcome !== 'nothing_ran');", "return ops.some((o) => o.result?.outcome !== 'nothing_ran');", ['slot_holding']],
+  ['live-work-holds-no-slot', "if (state === 'running') return true;", '', ['slot_holding']],
+  ['started-ticket-loses-slot', '  if (dispatchedOps(ops)) return true;\n  const unsettled', '  const unsettled', ['slot_holding']],
+  ['unsettled-intent-holds-nothing', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.some((o) => o.pid);', ['slot_holding']],
+  ['gated-intent-reserves', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.length > 0;', ['slot_holding']],
+  ['worktree-root-unchecked', "if (!same) return ['worktree_not_toplevel'];", '', ['worktree_root_and_untracked']],
+  ['untracked-hidden-by-config', "const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);", "const st = git(t.worktree, ['status', '--porcelain']);", ['worktree_root_and_untracked']],
+  ['manifest-dir-copies-unlisted', "    const copy = join(manifestDir, basename(o.plan));\n    if (listed.has(copy)) continue;", "    const copy = join(manifestDir, basename(o.plan));\n    if (true) continue;", ['manifest_beside_merged_plans']],
+  ['manifest-dir-copies-by-name', "if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);\n  }\n\n  const unlisted", "if (text !== null) listed.add(copy);\n  }\n\n  const unlisted", ['manifest_beside_merged_plans']],
+  ['stepped-ticket-readmitted', 'const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));', 'const ready = evaluateReadiness(rawNodes).ready;', ['slot_holding']],
   ['not-stacked-reason-hidden', ": blockers.every((b) => b.reason === 'dep_not_stacked') ? 'dep_not_stacked'", ": false ? 'dep_not_stacked'", ['stacked_base_is_checked', 'work_conserving_three_ticket_dag']],
   ['stale-ready-set', 'const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', 'const nodes = (globalThis.__w1 ??= normaliseNodes(rawNodes)), by = new Map(nodes.map((n) => [n.id, n]));\n  const decisions = {}, ready = [];', ['readiness_recomputed_on_every_call']],
   ['priority-ignored', 'return nb.priority - na.priority || na.order - nb.order;', 'return na.order - nb.order;', ['priority_orders_admission', 'admission_holds_and_resumes']],
@@ -736,4 +815,21 @@ test('ASTF-142: squash merges and later base commits: every configuration has an
     git(S.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '-s', 'ours', '--no-edit', cHead);
     assert.equal(dec(manifest([C, S]), cst, 'S').state, 'ready');
   } finally { rmSync(r.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-189: engine-state placement is resolved from the ticket directory alone; an ambient GIT_DIR never redirects it', async () => {
+  const { durablePaths, legacyPaths } = await import('./lib/run-placement.mjs');
+  const r = batchRepo(), other = mkdtempSync(join(tmpdir(), 'wave-astf189-other-'));
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_COMMON_DIR: process.env.GIT_COMMON_DIR };
+  try {
+    const A = r.ticket('A');
+    git(other, 'init', '-q');
+    const before = [durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir];
+    process.env.GIT_DIR = join(other, '.git'); process.env.GIT_COMMON_DIR = join(other, '.git');
+    assert.deepEqual([durablePaths(A.worktree, 'A').dir, legacyPaths(A.worktree, 'A').dir], before);
+    assert.ok(!before.some((d) => d.includes(other)), JSON.stringify(before));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    rmSync(r.root, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true });
+  }
 });

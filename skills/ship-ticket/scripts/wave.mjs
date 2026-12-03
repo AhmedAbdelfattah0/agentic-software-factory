@@ -38,7 +38,7 @@
  * CLI (exit 0 ok, 2 refused/not ok, 1 usage): wave.mjs verify|status --wave <manifest> [--skills-dir <dir>]
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -320,6 +320,9 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };
   if (shipReady === 'verified') return { state: 'ship_ready', reason: 'ship_ready' };
   if (Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running')) return { state: 'running', reason: 'work_live' };
+  // ASTF-189: an `init`ed run nothing ever acted on (every node pending with no attempt, no repair) is `initialized`, not
+  // `resumable`: `wave status`, which has no supervisor journal, can still tell that its base was never used (baseGated)
+  if (Object.values(status.nodes).every((n) => n?.state === 'pending' && !(n?.attempts > 0)) && status.repairs.length === 0) return { state: 'pending', reason: 'initialized' };
   return { state: 'pending', reason: 'resumable' };
 }
 
@@ -379,14 +382,16 @@ export function admissionOrder(rawNodes, readyIds, skips = {}) {
 }
 
 /**
- * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_heavy (every agreed slot
- * is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed slots }.
+ * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_slot (every agreed task
+ * slot is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed
+ * slots }. `exclude`: ready ids this round must not admit (the supervisor's later rounds of one tick: already stepped).
  * ASTF-129: no host reading holds a round; a legacy `capacity.hold` is ignored.
  * `skips` in -> `skips` out: a ready node passed over in a round that admitted someone else gains one; an admitted or no-longer-ready node is dropped. Light nodes need no slot.
  */
-export function planAdmissions(rawNodes, { capacity, skips = {} } = {}) {
+export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [] } = {}) {
   const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));
-  const { ready } = evaluateReadiness(rawNodes);
+  const out = new Set(exclude);
+  const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));
   const slots = Number.isSafeInteger(capacity?.heavy) ? capacity.heavy : 0;
   const held = [], admit = [];
   const order = admissionOrder(rawNodes, ready, skips);
@@ -395,7 +400,7 @@ export function planAdmissions(rawNodes, { capacity, skips = {} } = {}) {
   for (const id of order) {
     const n = by.get(id);
     if (n.owns.some((o) => owned.has(o))) { held.push({ id, reason: 'held_reservation' }); continue; }
-    if (n.class === 'heavy' && heavyBusy >= slots) { held.push({ id, reason: 'held_heavy' }); continue; }
+    if (n.class === 'heavy' && heavyBusy >= slots) { held.push({ id, reason: 'held_slot' }); continue; }
     if (n.class === 'heavy') heavyBusy += 1;
     for (const o of n.owns) owned.add(o);
     admit.push(id);
@@ -425,7 +430,12 @@ export function worktreeProblems(t) {
   const head = git(t.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (head.status !== 0) return ['worktree_not_a_repo'];
   if (head.stdout.trim() !== t.branch) return ['worktree_wrong_branch'];
-  const st = git(t.worktree, ['status', '--porcelain']);
+  // ASTF-189: the listed worktree must be the repository's top level, not a directory inside some other checkout
+  const top = git(t.worktree, ['rev-parse', '--show-toplevel']);
+  let same = false;
+  try { same = top.status === 0 && realpathSync(top.stdout.trim()) === realpathSync(t.worktree); } catch { same = false; }
+  if (!same) return ['worktree_not_toplevel'];
+  const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);
   if (st.status !== 0) return ['worktree_status_failed'];
   return st.stdout.trim() === '' ? [] : ['worktree_dirty'];
 }
@@ -512,6 +522,15 @@ export function verifyWave(manifestPath) {
     const text = readText(copy);
     if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
   }
+  // ASTF-189: a manifest kept in a checkout's plans directory (the main worktree, say) sees a merged ticket's committed plan land beside
+  // it. That file is the listed ticket's copy by the same rule: it binds to THIS wave digest for THAT ticket's own run; never by name alone.
+  const manifestDir = dirname(resolve(manifestPath));
+  for (const o of manifest.tickets) {
+    const copy = join(manifestDir, basename(o.plan));
+    if (listed.has(copy)) continue;
+    const text = readText(copy);
+    if (text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok) listed.add(copy);
+  }
 
   const unlisted = {};
   for (const dir of new Set([dirname(resolve(manifestPath)), ...manifest.tickets.map((t) => dirname(resolve(t.worktree, t.plan)))])) {
@@ -526,20 +545,52 @@ export function verifyWave(manifestPath) {
  * The readiness nodes of a wave's tickets. PR-2 (S2-min): a ticket is never ticket-wide heavy (frozen: `class: 'heavy'` for
  * every ticket, which charged a heavy slot for a ticket's whole life, LLM think time included); heavy is a per-OPERATION class,
  * admitted when the operation starts through the host claim store (`host-admit.mjs run`), so a ticket node is `light` here.
+ * The batch's agreed TICKET slots (`heavy_slots`, ASTF-143) are the supervisor's: it alone knows, from its journal, which ticket
+ * holds one (holdsSlot); this read-only status reports readiness, not slot use.
  */
 export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
   return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
-    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key], { dispatched: true }) ? stacked(t, byKey, states) : t.deps }));
+    class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
 }
 
 /**
  * ASTF-142: the stacked-base check applies until a ticket's first dispatch: before `init`, and after an `init` nobody has yet acted on
  * (`dispatched` false: the supervisor's journal has no op of it), so an `init` run early cannot skip it. A dispatched ticket is never
- * re-gated. Without a journal (`wave status`) only a not-started ticket is gated.
+ * re-gated. Without a journal (`wave status`, `dispatched` null) a not-started ticket and an `initialized` one are gated (ASTF-189).
  */
-export function baseGated(state, { dispatched = false } = {}) {
-  return state?.state === 'pending' && (state.reason === 'not_started' || (state.reason === 'resumable' && !dispatched));
+export function baseGated(state, { dispatched = null } = {}) {
+  if (state?.state !== 'pending') return false;
+  if (state.reason === 'not_started') return true;
+  if (dispatched !== null) return dispatched !== true && (state.reason === 'initialized' || state.reason === 'resumable');
+  return state.reason === 'initialized'; // ASTF-189: no journal (`wave status`): the engine's own record of a run nobody acted on
+}
+
+/**
+ * ASTF-142/143: whether a ticket's work was really launched, from its supervisor journal ops: an op of it has a pid and did not
+ * prove that nothing ran (a hold, a refusal before any effect). The supervisor journal is the authority; an engine that looks
+ * untouched (a first launch that was a gate) never overrides it.
+ */
+export function dispatchedOps(ops) {
+  return ops.some((o) => o.pid && o.result?.outcome !== 'nothing_ran');
+}
+
+/**
+ * ASTF-143: whether a ticket holds one of the batch's agreed task slots (`heavy_slots`). A ticket holds its slot from its first
+ * admission until it stops needing one: running work (the engine reports a live node or repair), or a pending ticket the
+ * supervisor dispatched or holds an unsettled op of (an intent not yet released included while the ticket is ready, so a restart
+ * never reserves twice).
+ * ship_ready, merged, waiting_owner, failed, corrupt and blocked tickets hold none: a ticket waiting for the owner, or stuck,
+ * never stalls the rest of the batch. Recomputed from the journal every tick, so there is no reservation record to repair.
+ */
+export function holdsSlot(state, ops, { ready = true } = {}) {
+  if (state === 'running') return true;
+  if (state !== 'pending') return false;
+  if (dispatchedOps(ops)) return true;
+  const unsettled = ops.filter((o) => o.state !== 'recorded');
+  // a first intent never released (no pid) reserves only while its ticket is still admissible: one the stacked-base gate now
+  // holds (ASTF-142) waits without a slot, so an owner's rebase never stalls the rest of the batch
+  return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);
 }
 
 /**
