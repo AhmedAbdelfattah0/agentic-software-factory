@@ -459,7 +459,7 @@ export function claimPublication(ctx, t) {
 
 export async function publishStep(J, ctx, t, S, n, sup) {
   // the engine state read for this step is the PUBLISHED run's (state lookup is by ticket; a later run is another publication)
-  if (typeof S?.run_id === 'string' && typeof t?.run_id === 'string' && S.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${S.run_id}, the publication is run ${t.run_id}` };
+  if (typeof t?.run_id === 'string' && S?.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${JSON.stringify(S?.run_id ?? null)}, the publication is run ${t.run_id}` };
   const owned = claimPublication(ctx, t);
   if (owned) return owned;
   const pre = publishPreconditions(S, n);

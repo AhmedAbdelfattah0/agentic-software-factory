@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { tick, publishTicket, verifyRemoteBase } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection, publishStep } from './publish-ops.mjs';
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
@@ -920,7 +920,7 @@ const prsOf = (w) => JSON.parse(readFileSync(join(w.dir, 'gh.json'), 'utf8')).pr
 const pubDir = (w, key = 'T1') => { const d = join(w.dir, 'pubstate'); const n = existsSync(d) ? readdirSync(d).find((x) => x.startsWith(`publish.${key}.`)) : null; return n ? join(d, n) : null; };
 const pubJournal = (w, key = 'T1') => JSON.parse(readFileSync(join(pubDir(w, key), 'journal.json'), 'utf8'));
 
-test('ASTF-155 pure: the PR body carries objective, changes, verification, review, security and limitations from the plan and the engine records; deterministic; defused', () => {
+test('ASTF-155 pure: the PR body carries objective, changes, verification, review, security and limitations from the plan and the engine records; deterministic; defused', async () => {
   // the review record as gate.mjs builds it (second_opinion_route, findings; no security field), the reassessment as engine-gates records it
   const S = { nodes: { api: { writes: ['src/a.ts', 'src/b.ts'] }, ui: { writes: ['src/a.ts'] } },
     local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }, { name: 'lint', result: 'pass', exit_code: 0 }] },
@@ -972,6 +972,12 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.ok(!d.includes('forged') && !d.includes('plan-3b:other'), 'only trusted waivers of this candidate');
   const otherRun = publishBody(t, pre, target, { ...S, run_id: 'old-run', authority: { trusted: [waiver({ run_id: 'old-run', control: 'old-exception' })] } }, withEvents);
   assert.ok(!otherRun.includes('old-exception'), 'a trusted waiver of ANOTHER run is not this run\'s');
+  // the shared publication step parks any state that is not the published run's (absent, null, other, case-different)
+  for (const run_id of [undefined, null, 7, 'RUN-T1', 'other']) {
+    const st = { ...S, run_id, ship_ready: { candidate_id: X, seq: 1 } };
+    const r = await publishStep({ doc: { ops: {}, blocked: {} }, op: () => null }, { repo: () => 'r' }, { key: 'T1', run_id: 'run-T1' }, st, { code: 'owner_publish' }, {});
+    assert.equal(r.parked, 'publish_run_mismatch', String(run_id));
+  }
   // the final body stays bounded AFTER defusal and notices (defusal lengthens `#word` tokens)
   const tokens = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'#a '.repeat(300)}-${i}.ts`) } } }, PLAN_155);
   assert.ok(tokens.length <= 60000, `final length ${tokens.length}`);
