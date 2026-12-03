@@ -428,7 +428,10 @@ const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-lock
 function topLevelProblem(dir) {
   const top = git(dir, ['rev-parse', '--show-toplevel']);
   if (top.status !== 0) return 'worktree_not_a_repo';
-  try { return realpathSync(top.stdout.replace(/\r?\n$/, '')) === realpathSync(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; } // only git's newline: a name may end in a space
+  // only git's newline is stripped (a name may end in a space). realpathSync.native expands Windows 8.3 short names (RUNNER~1) the
+  // way git does (carrier.mjs); Windows paths compare case-insensitively
+  const canon = (p) => { const r = realpathSync.native(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+  try { return canon(top.stdout.replace(/\r?\n$/, '')) === canon(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; }
 }
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean, its repository's top level. Returns problem codes ([] = ok). */

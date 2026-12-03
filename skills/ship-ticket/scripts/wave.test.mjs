@@ -577,7 +577,7 @@ const MUTANTS = [
   ['cancelled-node-is-work', "(n?.state === 'pending' || n?.state === 'cancelled')", "(n?.state === 'pending')", ['ticket_state_from_status']],
   ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['dispatch_and_gate']],
   ['copy-rejected-by-first-check', "Object.fromEntries(Object.entries(unlistedAt).filter(([p]) => !listed.has(p)))", "{ ...unlistedAt }", ['manifest_beside_merged_plans']],
-  ['root-name-trimmed', "top.stdout.replace(/\\r?\\n$/, '')", "top.stdout.trim()", ['worktree_root_and_untracked']],
+  ['root-name-trimmed', "canon(top.stdout.replace(/\\r?\\n$/, ''))", "canon(top.stdout.trim())", ['worktree_root_and_untracked']],
   ['dispatched-regated', "if (state?.state !== 'pending' || dispatched === true) return false;", "if (state?.state !== 'pending') return false;", ['dispatch_and_gate']],
   ['wrong-run-copy-unscanned', "    else if (text !== null) unlistedAt[copy] = text;", '', ['manifest_beside_merged_plans']],
   ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
