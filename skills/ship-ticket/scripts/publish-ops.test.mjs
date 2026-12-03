@@ -272,13 +272,18 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
 });
 
 test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the candidate in the state read at the act', () => {
-  const S = { events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 8 }], ship_ready: { candidate_id: X, seq: 8 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] } };
+  const S = { events: [{ type: 'GATE', gate: 'ship-ready', ok: true, seq: 8 }], ship_ready: { candidate_id: X, seq: 8 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass' }] },
+    freeze: { candidate: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
   assert.equal(publishProofRefusal(S, { op: 'push', candidate: X }), null, 'control: the proof holds');
   const later = { ...S, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } };
   for (const op of ['push', 'pr']) assert.equal(publishProofRefusal(later, { op, candidate: X })?.code, 'publish_proof_not_holding', `${op}: a later failed prove of X`);
   assert.equal(publishProofRefusal(later, { op: 'commit', candidate: X }), null, 'the commit adoption pushes nothing');
   assert.equal(publishProofRefusal(null, { op: 'push', candidate: X }), null, 'no state (not a repository): the earlier checks decide');
   assert.equal(publishProofRefusal(S, { op: 'pr' })?.code, 'bad_spec', 'a PR spec that names no candidate never creates a PR');
+  const full = { ...S, freeze: { candidate: X }, review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }] };
+  assert.equal(publishProofRefusal(full, { op: 'push', candidate: X }), null, 'control: every precondition holds');
+  assert.equal(publishProofRefusal({ ...full, review_chain: [...full.review_chain, { kind: 'original', outcome: 'FAIL', candidate_id: X }] }, { op: 'pr', candidate: X })?.code,
+    'publish_proof_not_holding', 'a review that turned FAIL between the reads stops the act too');
   assert.equal(publishProofRefusal({ ...S, local_proof: { ...S.local_proof, candidate_id: null } }, { op: 'push', candidate: X })?.code, 'publish_proof_not_holding',
     'a proof unbound by a later gate prove (its old passing rows kept) does not publish');
 });
@@ -525,10 +530,13 @@ test('M1b: alternating wait / no-result launch 100 times keeps ONE record: const
   assert.ok(grew <= 2, `the journal grew ${grew} bytes over 100 wait/failure cycles`);
 });
 
-test('publication before exact-candidate review PASS + SHIP_READY is refused: publish_preconditions_unmet, zero push or PR', { skip: SKIP }, async (t) => {
+test('publication before exact-candidate review PASS + SHIP_READY is refused: never published, zero push or PR', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { state: { review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'e'.repeat(64) }] } });
   const J = await settleAll(w.dir);
-  assert.equal(J.blocked.T1.code, 'publish_preconditions_unmet');
+  // B59 (ASTF-183): this world's fake `next` says owner_publish whatever the state holds (the real `next` never does on this state);
+  // the step reads that disagreement as a gate in flight and PARKS (re-checked each tick) instead of journal-Blocking
+  assert.equal(J.blocked.T1, undefined, 'parked, not Blocked');
+  assert.notEqual(J.ship_ready.T1?.publication, 'published');
   assert.equal(effects(w.dir).filter((e) => /^(git|gh):/.test(e.kind)).length, 0);
   assert.equal(Object.keys(J.ops).length, 0);
   const u = pubWorld(t, { state: { base: undefined } });

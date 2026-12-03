@@ -603,9 +603,18 @@ function commitChild(mode, s) {
 export function publishProofRefusal(state, spec) {
   if (!state || !['push', 'pr'].includes(spec?.op)) return null;
   if (typeof spec.candidate !== 'string') return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec names no candidate (B59)' };
-  const ok = (state.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready' && e.ok === true).at(-1);
-  const blocked = proofShipBlock(state, spec.candidate, ok?.seq ?? state.ship_ready?.seq);
-  return blocked ? { outcome: 'refused', code: 'publish_proof_not_holding', reason: `${blocked} (B59): nothing was pushed` } : null;
+  const why = actRefusal(state, spec.candidate);
+  return why ? { outcome: 'refused', code: 'publish_proof_not_holding', reason: `${why} (B59): nothing was pushed` } : null;
+}
+
+/**
+ * B59, pure: what the act still requires of the state read right before it, or null: every publication precondition (the review
+ * PASS and freeze on the candidate, the accepted ship-ready decision, a proof of it that still holds), for THIS candidate.
+ */
+export function actRefusal(state, candidate) {
+  const pre = publishPreconditions(state, { code: 'owner_publish' });
+  if (!pre.ok) return pre.reason;
+  return pre.candidate === candidate ? null : `SHIP_READY now names ${pre.candidate}, not ${candidate}`;
 }
 
 /**
@@ -637,7 +646,7 @@ export function child(mode, spec) {
   }
   if (spec.op === 'commit') return BRANCH.test(spec.branch ?? '') ? commitChild(mode, spec) : { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed' };
   if (!OID.test(spec.oid ?? '') || !BRANCH.test(spec.branch ?? '') || (spec.op === 'pr' && !BRANCH.test(spec.base ?? ''))
-    || !CANDIDATE.test(spec.candidate ?? '')) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed (B59: it names the reviewed candidate)' };
+    || typeof spec.candidate !== 'string' || !CANDIDATE.test(spec.candidate)) return { outcome: 'refused', code: 'bad_spec', reason: 'the publication spec is malformed (B59: it names the reviewed candidate)' };
   return spec.op === 'push' ? pushChild(mode, spec) : prChild(mode, spec);
 }
 

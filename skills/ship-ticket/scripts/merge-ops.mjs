@@ -128,10 +128,9 @@ import { classifySnapshot } from './ci-classify.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { publishLaunchFailed } from './publish-ops.mjs';
+import { publishLaunchFailed, actRefusal } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
-import { proofShipBlock } from './engine-dag.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -837,11 +836,11 @@ export async function runMerge(input, inputFile, io = {}) {
   const last = readValidated(gh, 'branch', `repos/${input.repo}/branches/${encodeURIComponent(pr.base.ref)}`);
   if (!last.ok || !SHA40.test(last.value?.commit?.sha ?? '')) return unclaim({ acted: false, outcome: 'held', failures: [pending('base_tip_unreadable', last.reason ?? null)] });
   if (B1 && last.value.commit.sha !== B1.sha) return unclaim({ acted: false, outcome: 'prevented', failures: [hard('base_moved', `live base tip ${last.value.commit.sha}, recorded ${B1.sha}`)] });
-  // B59 (ASTF-183): the engine state re-read right before the act: a gate that recorded a failing proof of this candidate while the
-  // provider reads ran is a hold (re-checked next tick). LIMIT (stated): a gate writing after this read is not seen.
+  // B59 (ASTF-183): the engine state re-read right before the act: a gate that recorded a failing proof (or a failed review, a
+  // refused ship-ready) of this candidate while the provider reads ran is a hold (re-checked next tick). LIMIT (stated): a gate writing after this read is not seen.
   let late;
-  try { const L = JSON.parse(readFileSync(input.state_file, 'utf8')); const ok = (L.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready' && e.ok === true).at(-1);
-    late = proofShipBlock(L, input.candidate_id, ok?.seq ?? L.ship_ready?.seq); } catch (e) { late = `the engine state cannot be read: ${e.message}`; }
+  try { late = actRefusal(JSON.parse(readFileSync(input.state_file, 'utf8')), input.candidate_id); } // review, decision and proof, as publication
+  catch (e) { late = `the engine state cannot be read: ${e.message}`; }
   if (late) return unclaim({ acted: false, outcome: 'held', failures: [pending('proof_not_holding', late)] });
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
