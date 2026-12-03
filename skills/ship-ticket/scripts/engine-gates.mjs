@@ -760,7 +760,8 @@ export function securityRefusal(sec) {
   // ASTF-133: a trusted line of another actor class waives nothing; the owner's line (authorized_by "owner" or "owner:<detail>") does
   if ((sec.unclassed ?? []).length) return gateNo('waiver_unauthorized', sec.unclassed.map(k => `the SECURITY_WAIVER of ${k} is not signed by the owner: `
     + 'a waiver needs authorized_by "owner" or "owner:<detail>"; the owner appends it'), jp);
-  const pendingClass = (sec.events.unclassed ?? []).filter(u => !trustedIds.has(u.addendum_id));
+  // an id-less non-owner line adds nothing and blocks nothing (no owner line could ever share its id)
+  const pendingClass = (sec.events.unclassed ?? []).filter(u => typeof u.addendum_id === 'string' && !trustedIds.has(u.addendum_id));
   if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; the owner appends it (the same addendum_id applies)`), jp);
   return null;
 }
