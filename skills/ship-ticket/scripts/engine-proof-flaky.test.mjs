@@ -23,6 +23,7 @@
  *   F16 a diagnosed re-run that fails again supersedes the record it was diagnosed for: once the next diagnosed run passes, the
  *       ship-time check (proofShipBlock) finds nothing open (no stranded older record).
  *   F17 (pure) recordResult: a typed refusal before the launcher started (no pid) is infrastructure; after it started, verification.
+ *   F18 (pure) openFailure: an unreadable merge base on either side holds (fails closed); a new merge base releases.
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
  */
 import test from 'node:test';
@@ -34,7 +35,7 @@ import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import * as prove from './engine-prove.mjs';
-import { proofShipBlock } from './engine-dag.mjs';
+import { proofShipBlock, openFailure } from './engine-dag.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 
@@ -169,6 +170,7 @@ test('F6 a diagnosis naming no unresolved failure of this code, or malformed, is
   const { fx } = run(t, { command: node('process.exit(1)') });
   const early = fx.gate('ship-ready', diag('proof-failure-1-00000000', 'transient_infrastructure'));
   assert.equal(early.out?.code, 'proof_diagnosis_invalid', JSON.stringify(early.out));
+  assert.ok(early.out.reasons.includes('missing_local_proof'), "the gate's own reasons are kept: " + JSON.stringify(early.out.reasons));
   assert.equal(proofs(fx), 0, 'nothing ran on a diagnosis given ahead of any failure');
   assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
   const wrong = fx.gate('ship-ready', diag('proof-failure-9-00000000', 'transient_infrastructure'));
@@ -288,4 +290,18 @@ test('F17 recordResult (pure): a typed refusal before the launcher started is in
   assert.equal(sink.rec.failed[0].class, 'verification', 'a signal: it ran');
   await prove.recordResult(E, sink, 'lint', { attempt_id: 'a4', pid: 8 }, { exitCode: 0, timedOut: false });
   assert.equal(sink.rec.failed.length, 1, 'a pass writes nothing');
+  await prove.recordResult(E, sink, 'win', { attempt_id: 'a5', pid: 9 }, { exitCode: null, timedOut: false, spawn_error: 'ENOENT' });
+  assert.equal(sink.rec.failed.at(-1).class, 'infrastructure', 'a start failure whose group stayed unproven (win32) is still a start failure');
+});
+
+test('F18 openFailure (pure): a merge base that could not be read, on the record or in the query, matches any (fails closed)', () => {
+  const r = (merge_base, extra = {}) => ({ id: 'r', candidate_id: 'X', merge_base, failed: [{ name: 'u', class: 'verification' }], ...extra });
+  assert.equal(openFailure({ proof_failures: [r('M')] }, 'X', 'M')?.id, 'r');
+  assert.equal(openFailure({ proof_failures: [r('M')] }, 'X', null)?.id, 'r', 'the lookup failed now: the hold is not released');
+  assert.equal(openFailure({ proof_failures: [r(null)] }, 'X', 'N')?.id, 'r');
+  assert.equal(openFailure({ proof_failures: [r('M')] }, 'X', 'N'), null, 'a new merge base (a rebase) is remediation');
+  assert.equal(openFailure({ proof_failures: [r('M')] }, 'Y', null), null, 'another candidate is never held');
+  assert.equal(openFailure({ proof_failures: [r('M', { rerun: { seq: 1 } })] }, 'X', 'M'), null);
+  assert.equal(openFailure({ proof_failures: [r('M', { superseded_by: 'r2' })] }, 'X', 'M'), null);
+  assert.equal(openFailure({ proof_failures: [{ ...r('M'), failed: [{ name: 'u', class: 'infrastructure' }] }] }, 'X', 'M'), null);
 });

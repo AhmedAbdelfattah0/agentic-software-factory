@@ -579,11 +579,11 @@ export function proofShipBlock(S, X, okSeq) {
 
 /**
  * B59, pure: THE predicate of a failure that holds the code (candidate, merge base): a verification row, no diagnosed re-run
- * consumed it, no newer failure of the same code superseded it. A record without a merge base (it could not be read) holds the
- * candidate on any (fails closed). The latest such record, or null. Used by the hold (engine-prove.mjs) and proofShipBlock.
+ * consumed it, no newer failure of the same code superseded it. A merge base that could not be read, on the record or in the
+ * query, matches any (fails closed). The latest such record, or null. Used by the hold (engine-prove.mjs) and proofShipBlock.
  */
 export function openFailure(S, candidate, mergeBase) {
-  return (S?.proof_failures ?? []).findLast(r => r?.candidate_id === candidate && (r.merge_base == null || r.merge_base === mergeBase)
+  return (S?.proof_failures ?? []).findLast(r => r?.candidate_id === candidate && (r.merge_base == null || mergeBase == null || r.merge_base === mergeBase)
     && (r.failed ?? []).some(f => f?.class === 'verification') && !r.rerun && !r.superseded_by) ?? null;
 }
 

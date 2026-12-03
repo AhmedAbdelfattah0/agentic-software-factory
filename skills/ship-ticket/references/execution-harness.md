@@ -1182,8 +1182,9 @@ provider facts, not token budgets.
   and refused `proof_remediation_required`, since their remediation changes the code. A diagnosis that names no unresolved
   failure of the current code is refused `proof_diagnosis_invalid` (with the gate's other reasons, `red_missing`
   included); a malformed one is a usage error. A base tip that advanced without HEAD moving, an environment change or an
-  executable change alone does not release the hold; a record whose merge base could not be read holds the candidate on
-  any. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed, no prove
+  executable change alone does not release the hold; a merge base that could not be read (on the record or now) holds
+  the candidate on any, and a control evaluation that cannot complete (the catalog unreadable) is a failure. A diagnosis
+  the call did not apply is always refused `proof_diagnosis_invalid`, the gate's own code and reasons kept. SHIP_READY is accepted (`next`) and published only while the local proof of the candidate passed, no prove
   generation of it completed without passing after the latest accepted ship-ready decision, and no failure of it on the
   proof's merge base is open (engine-dag.mjs `proofShipBlock`, `openFailure`). An adopted archive brings its records,
   deduplicated by id. Failures observed before B59 are not reconstructed: a run pinned since ASTF-131 never runs this
