@@ -43,15 +43,15 @@ async function waitUntil(pred, ms = 20000) {
 const engineArgv = (fx, ...cmd) => [process.execPath, ENGINE_CLI, ...cmd, '--repo', fx.repo, '--ticket', 'T-1', '--run-id', fx.runId ?? 'run-1'];
 /** `host-admit run` in-process (a temp store) wrapping `argv`; the command itself is a real process. */
 async function admitRun(fx, dir, argv, { flags = [], log = () => {} } = {}) {
-  const { run } = await admitCli();
+  const { run } = await fx.runModule('host-admit.mjs'); // ASTF-131: the run's own copy computes its claim
   return run(['run', ...flags, '--', ...argv], { platform: 'darwin', dir, env: fx.env, log, stdio: ['pipe', 'ignore', 'ignore'] });
 }
 /**
  * A foreign heavy claim that reconciles the store and reports what is still charged (`occupancy`, `unknown`), then gives its
  * own claim back. ASTF-129: a heavy claim is no longer held by capacity, so "still charged" is read from occupancy.
  */
-const heavyClaim = async (dir, opId) => {
-  const { claim, releaseClaim } = await store();
+const heavyClaim = async (dir, opId, fx = null) => { // ASTF-131: fx: reconcile as that run's own copy (a pinned run's claim is judged by it only)
+  const { claim, releaseClaim } = await (fx ? fx.runModule('host-claims.mjs') : store());
   const r = await claim({ dir, opId, cls: 'heavy' });
   if (r.admit) assert.equal((await releaseClaim({ dir, opId })).released, true, `probe ${opId} released`);
   return r;
@@ -139,7 +139,7 @@ test('A2 the claim must be ACTIVE for this process: another group, too little we
   fx.env.AI_SKILLS_HOST_RESOURCES_DIR = dir;
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   // (a) a live claim of ANOTHER process group (a sleeper), its op id handed to a direct drive
-  const { run } = await admitCli();
+  const { run } = await fx.runModule('host-admit.mjs'); // ASTF-131: the run's own copy
   const sleeper = run(['run', '--class', 'heavy', '--weight', '2', '--op-id', 'other-group', '--', process.execPath, '-e', 'setTimeout(() => {}, 4000)'],
     { platform: 'darwin', dir, env: fx.env, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
   assert.ok(await waitUntil(() => { try { return JSON.parse(readFileSync(join(dir, 'claims', 'other-group.json'), 'utf8')).pgid !== null; } catch { return false; } }));
@@ -202,13 +202,13 @@ test('A1 driver killed -9 while its DETACHED worker group lives: capacity stays 
   assert.ok(groupAlive(inner), 'the detached inner group still lives');
   assert.equal(done.line.released, false, `the owner did not release: ${JSON.stringify(done.line)}`);
   assert.equal(done.line.release_reason, 'attempt_live');
-  const held = await heavyClaim(dir, 'foreign-1');
+  const held = await heavyClaim(dir, 'foreign-1', fx);
   assert.equal(held.admit, true, `a foreign heavy claim is not capped by it (ASTF-129): ${held.reasons}`);
   assert.equal(held.occupancy, 1, 'the outer claim is still charged as occupancy');
   assert.ok(claimIds(dir).includes(opId), 'the outer claim is NOT reclaimed by the foreign reconcile');
   killGroup(inner);
   assert.ok(await waitUntil(() => !groupAlive(inner)));
-  const free = await heavyClaim(dir, 'foreign-2');
+  const free = await heavyClaim(dir, 'foreign-2', fx);
   assert.equal(free.occupancy, 0, `outer group gone AND every attempt's group gone: reclaimed (${free.reasons})`);
   assert.deepEqual(claimIds(dir), []);
   const rec = rows(dir).find(x => x.kind === 'reclaimed' && x.op_id === opId);
