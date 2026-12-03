@@ -123,7 +123,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
-  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; }); // ASTF-131: nor the runtime pin
+  if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; delete st.authority_model; }); // ASTF-131: nor the runtime pin; ASTF-133: nor the classed authority
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -143,6 +143,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.equal(record.state.policy_version, 1);
   assert.match(record.state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete record.state.policy_version; delete record.state.skill_commit;
+  assert.equal(record.state.authority_model, 2, 'ASTF-133: init records classed authority'); delete record.state.authority_model;
   record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
   dropProofInputs(record.state);
   const got = normalizer(fx.root)(record);
@@ -159,6 +160,7 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   assert.equal(Object.hasOwn(record.state, 'policy_version'), false, 'policy_version is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'skill_commit'), false, 'skill_commit is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'runtime'), false, 'runtime is not back-filled');
+  assert.equal(Object.hasOwn(record.state, 'authority_model'), false, 'ASTF-133: authority_model is not back-filled (a legacy run keeps its rule)');
   dropProofInputs(record.state); // ASTF-125's proof inputs only: the legacy run must otherwise equal the golden as it stands
   const got = normalizer(fx.root)(record);
   const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
@@ -587,6 +589,8 @@ test('2b clear: a persisted storm is cleared only by a trusted owner UNIT_CLEAR 
   assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'a UNIT_CLEAR linked to other evidence is refused');
   fx.appendRunState(unitClear('u', predecessor, { authorized_by: '' }));
   assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'authorized_by is required');
+  fx.appendRunState(unitClear('u', predecessor, { authorized_by: 'factory:recovery' }));
+  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'ASTF-133: a clear discards failed evidence: the owner\'s, never a factory line');
   assert.match(fx.cli('clear-unit', { unit: 'nope' }).stderr, /unit_clear_refused: no unit nope/);
   fx.appendRunState(unitClear('u', predecessor));
   const c = fx.cli('clear-unit', { unit: 'u' });

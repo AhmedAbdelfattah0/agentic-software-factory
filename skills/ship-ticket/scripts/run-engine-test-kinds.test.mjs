@@ -363,7 +363,7 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
     for (const r of [run('init', { dag: fx.dagFile }), run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));
     }
-    const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } // ASTF-125: the base engine may predate local_proof.inputs
+    const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs
     return { outs: normal(outs, fx.root), state: normal(st, fx.root), log: normal(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)), fx.root) };
   };
   const before = scenario(mainCli), after = scenario(join(SCRIPTS, 'run-engine.mjs'));

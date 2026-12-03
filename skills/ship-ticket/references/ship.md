@@ -37,8 +37,8 @@ Every event carries run_id, event and timestamp. Use only these event names:
 | **WAIT_FOR_USER** | phase, reason and the one action needed |
 | **FAIL** | phase, terminal evidence and remaining work |
 | **SHIP_READY** | reviewed candidate ID; the engine event carries `run_id`, `event_id`, `candidate_id` and a timestamp (plus `generation` on a succession run and the stage fields on a `stagePolicy` run), and the approved-plan digest is bound by the run's START event |
-| **SECURITY_ADDENDUM** | `run_id`, `addendum_id`, `pairs`, `authorized_by`, `reason`; authority event, add-only; each pair has boundary, control, node, specs |
-| **SECURITY_WAIVER** | `run_id`, `boundary`, `control`, `candidate`, `policy_version`, `authorized_by`, `reason`; authority event, policy_version 2, one candidate |
+| **SECURITY_ADDENDUM** | `run_id`, `addendum_id`, `pairs`, `authorized_by` (owner or factory, optionally `:<detail>`, ASTF-133; add-only), `reason`; authority event, add-only; each pair has boundary, control, node, specs |
+| **SECURITY_WAIVER** | `run_id`, `boundary`, `control`, `candidate`, `policy_version`, `authorized_by` (owner, optionally `:<detail>`, ASTF-133), `reason`; authority event, policy_version 2, one candidate |
 | **SECURITY_REASSESSED** | `run_id`, `event`, `event_id`, `candidate_id`, `plan_digest`, `catalog_digest`, `addendum_set`, `outcome`, `timestamp`; engine-recorded, not authority |
 
 This is an execution summary, not a source archive. Do not store copied source
@@ -115,9 +115,11 @@ concurrently, then join once:
   never be deferred. The acceptance is the owner
   authority of [security-risk.md](security-risk.md) section 5, recorded as a
   `SECURITY_WAIVER` event with `boundary: "plan-3b"`, `control: "<the 3b row's
-  check>"`, `candidate`, `policy_version: 2`, `authorized_by` and `reason`, and
-  appended only while nothing dispatched is live. It matches no catalog pair, so
-  the engine waives nothing with it; the orchestrator reads it here. The PR body
+  check>"`, `candidate`, `policy_version: 2`, `authorized_by` (`owner` or
+  `owner:<detail>`, ASTF-133; the orchestrator refuses any other label, `factory`
+  included) and `reason`, and appended only while nothing dispatched is live. It
+  matches no catalog pair, so the engine waives nothing with it; the orchestrator
+  reads it here. The PR body
   lists every applicable row that is not `verified`;
 - no unrelated user changes would enter the commit.
 

@@ -297,6 +297,9 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   assert.equal(fx.runs('fix').length, 1, 'no automatic second repair');
   assert.deepEqual(d.out.unit_ceiling, { limit: 4, used: 3 });
   refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' })), 'retry_unauthorized');
+  // ASTF-133: a factory RETRY never re-reviews unit evidence that already FAILed (the work must change first)
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'factory:bounded-retry' });
+  refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' })), 'retry_unauthorized');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'owner' });
   const again = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' }));
   ok(again);

@@ -14,7 +14,7 @@ import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { retryEvent, securityEvents, waiverState } from './engine-authority.mjs';
+import { retryEvent, securityEvents, waiverState, classedAuthority, actorClass } from './engine-authority.mjs';
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -234,7 +234,16 @@ async function reviewGate(E, input, candidate) {
     if (!retry && found.forged) return gateNo('retry_unauthorized', [`a RETRY for ${input.review_execution} appeared while dispatched work could run, `
       + 'so it is not owner authority; once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
-      + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused)`]);
+      + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
+      + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
+    // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
+    // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
+    // existing downstream scope gates (reassess and the PR scope check) until ASTF-133's recorded technical deviations.
+    if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
+      if (S.review_chain.some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
+        return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would re-review candidate ${candidate}, which already FAILed `
+          + 'review: change the work first (a re-review of the same failed work is never routine)']);
+    }
   }
   if (S.freeze && !retry && !byGeneration && candidate !== S.freeze.candidate) {
     return gateNo('stale_candidate', [`the work tree is ${candidate}, frozen is ${S.freeze.candidate}: unexpected drift after the freeze`]);
@@ -715,14 +724,14 @@ export async function securityContext(E, candidate) {
   const sp = await securityPlan();
   const catalog = sp.loadCatalog(catalogOptions(E.ctx));
   const events = securityEvents(E.S);
-  const { waived, unauthorized } = waiverState(E.S, events, candidate);
+  const { waived, unauthorized, unclassed } = waiverState(E.S, events, candidate);
   const tuple = { candidate_id: candidate, plan_digest: E.S.plan_digest, catalog_digest: catalog.ok ? catalog.digest : null,
     addendum_set: events.addenda.map(a => a.addendum_id).sort() };
   // F12a: the approved block (bound by the plan digest) and its dropped pairs still not effective (an addendum reopens one).
   const block = sp.parsePlanSecurityBlock(io.readIfExists(E.P.plan) ?? '');
   const na = pendingNa(block, events);
   const formatMismatch = (block?.policy === 3) !== (E.policy?.semantics?.securityObligations === true);
-  return { sp, catalog, events, waived, unauthorized, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
+  return { sp, catalog, events, waived, unauthorized, unclassed, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
 }
 const coverageOf = (sec) => ({ catalog_digest: sec.tuple.catalog_digest, addendum_set: [...sec.tuple.addendum_set] });
 const sameTuple = (a, b) => Boolean(a) && ['candidate_id', 'plan_digest', 'catalog_digest'].every(k => a[k] === b[k])
@@ -746,9 +755,15 @@ export function securityRefusal(sec) {
   const trustedIds = new Set(addenda.map(a => a.addendum_id));
   const open = forged.addenda.filter(e => !trustedIds.has(e.addendum_id));
   if (open.length) return gateNo('addendum_required', open.map(e => `SECURITY_ADDENDUM ${e.addendum_id} appeared while dispatched work could run, so it is not owner `
-    + 'authority and adds nothing; once status shows nothing live, the owner re-appends it as a distinct line'), jp);
+    + 'authority and adds nothing; once status shows nothing live (and no leftover process group of a finished attempt is alive), the owner re-appends it as a distinct line'), jp);
   if (sec.unauthorized.length) return gateNo('waiver_unauthorized', sec.unauthorized.map(k => `a SECURITY_WAIVER of ${k} appeared while dispatched work could run: `
-    + 'not owner authority; once nothing is live the owner re-appends a distinct line'), jp);
+    + 'not owner authority; once nothing is live (and no leftover process group of a finished attempt is alive) the owner re-appends a distinct line'), jp);
+  // ASTF-133: a trusted line of another actor class waives nothing; the owner's line (authorized_by "owner" or "owner:<detail>") does
+  if ((sec.unclassed ?? []).length) return gateNo('waiver_unauthorized', sec.unclassed.map(k => `the SECURITY_WAIVER of ${k} is not signed by the owner: `
+    + 'a waiver needs authorized_by "owner" or "owner:<detail>"; the owner appends it'), jp);
+  // an id-less non-owner line adds nothing and blocks nothing (no owner line could ever share its id)
+  const pendingClass = (sec.events.unclassed ?? []).filter(u => typeof u.addendum_id === 'string' && !trustedIds.has(u.addendum_id));
+  if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; the owner appends it (the same addendum_id applies)`), jp);
   return null;
 }
 
@@ -924,6 +939,7 @@ export function designContract(nodes) {
   const contract = [...new Set(nodes.flatMap(n => n.writes.flatMap(w => [w, `${w}/**`])))].sort();
   return contract.length ? contract : ['\u0000no-design-contract'];
 }
+
 
 /**
  * gate reassess (policy 2): security-plan.mjs reassess over the candidate's changed files (paths and

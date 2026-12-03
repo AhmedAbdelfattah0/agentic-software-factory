@@ -48,7 +48,7 @@ export const SECURITY_MUTANTS = [
   { tag: 'S9', name: 'addenda: a spec outside its node\'s writes is accepted', file: 'engine-authority.mjs',
     from: '      if (why.contract) { problem = { outside: why.contract }; break; }\n', to: '' },
   { tag: 'S10', name: 'waivers: an untrusted waiver waives', file: 'engine-authority.mjs',
-    from: 'const waived = [...new Set(sec.waivers.filter(match)', to: 'const waived = [...new Set([...sec.waivers, ...sec.forged.waivers].filter(match)' },
+    from: 'const waived = [...new Set(sec.waivers.filter(e => match(e) && owned(e))', to: 'const waived = [...new Set([...sec.waivers, ...sec.forged.waivers].filter(e => match(e) && owned(e))' },
   { tag: 'S11', name: 'C11: a pair RED whose spec changed since still proves', file: 'engine-gates.mjs',
     from: ' && !redChanges(E, ev);', to: ';' },
   { tag: 'S12', name: 'C3: every run is treated as policy 2', file: 'engine-dag.mjs',

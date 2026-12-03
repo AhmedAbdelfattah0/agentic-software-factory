@@ -30,7 +30,7 @@ import { WORKER_FAILURE_BOUND_MS, writeBeforeTimer } from './test-wait.test-help
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const END = '<!-- RUN-STATE:END -->';
 const FORGED = { run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' };
-const OWNER = { ...FORGED, authorized_by: 'owner (re-appended once nothing dispatched is live)' };
+const OWNER = { ...FORGED, authorized_by: 'owner:re-appended once nothing dispatched is live' };
 const RED_SPECS = [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }];
 const TAP_RUNNER = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
 

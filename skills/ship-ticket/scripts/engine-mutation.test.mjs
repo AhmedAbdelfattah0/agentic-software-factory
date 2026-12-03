@@ -35,7 +35,7 @@ export const MUTANTS = [
   { name: 'quiescence: retire() records an attempt without proving its group gone', property: 'P4', file: 'engine-quiesce.mjs',
     from: 'const quiet = unreleased ? false : await quiesce(a.pgid, isAlive);', to: 'const quiet = false;' },
   { name: 'retry authorization: an untrusted (dispatched) RETRY authorizes a review', property: 'P2', file: 'engine-authority.mjs',
-    from: "return { retry: trustedEvents(S, 'RETRY').find(match) ?? null,", to: "return { retry: [...trustedEvents(S, 'RETRY'), ...untrustedEvents(S, 'RETRY')].find(match) ?? null," },
+    from: "const trusted = trustedEvents(S, 'RETRY').filter(match);", to: "const trusted = [...trustedEvents(S, 'RETRY'), ...untrustedEvents(S, 'RETRY')].filter(match);" },
   // D11: the one-retry cap, the unit allowance refusals and the invalidation storm were demoted to telemetry. These mutants put
   // each back (or drop the cycle-integrity hold check that replaced the incidental ceiling refusal); the corrected oracle must
   // catch each on its own property.

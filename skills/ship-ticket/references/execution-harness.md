@@ -482,6 +482,27 @@ START. Digests are written `sha256:<hex>` (the skill's form); the legacy
 (`run_mismatch`) and both digests (`approval_mismatch`, `dag_mismatch`); a mismatch
 mutates nothing.
 
+**Authority classes (ASTF-133, B-08).** `init` records `authority_model: 2`. `authorized_by` is then a
+recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`: `owner` or `factory`,
+optionally `:<detail>`), not proof of identity: whether a line is authority at all stays the trust rule's
+(appended while nothing dispatched could run; in a classed run, an observation made while a finished
+attempt's leftover process group is still the same live group (its leader's start time verified, checked
+before the plan is read) trusts nothing new; a reused id or an unknown probe does not hold authority back). A label outside the vocabulary
+authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a `factory` RETRY
+authorizes a new original review under the review gate's unchanged rules (probe P4 drift, security
+remediation, an overflow FAIL), except that the engine refuses one that would re-review a candidate that
+already FAILed review (the work must change first: a review FAIL is a judgment of the work, so
+autonomy is never re-sampling reviewers until one passes); scope stays with the existing
+downstream gates until ASTF-133's recorded technical deviations; an additive `SECURITY_ADDENDUM` (add-only) and a unit's RETRY (same no-re-review rule) take `owner` or
+`factory`; a `UNIT_CLEAR` discards failed check evidence without a change of work and stays the owner's. Reserved for the owner: a security exception, i.e. a
+`SECURITY_WAIVER` of a catalog pair or a `TEST_KIND_WAIVER` (only a requirement the policy lets be
+waived; a protected one is never waived); a non-owner one waives nothing and is reported. The
+orchestrator applies the same rule to the plan-3b `SECURITY_WAIVER` it reads by hand (ship.md). The engine
+writes no authority line itself. `authority_model` is a state flag, not a policy version: a state without
+it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules
+are those of the engine copy it pinned at init (ASTF-131). The workflow's own owner stops for a security
+review or finding and a moved base (the table below) move to the Factory in ASTF-134 and ASTF-135.
+
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
 test kinds, `3` with a format-3 security block (security obligations), `4` with both, and `5` to `8`
@@ -999,11 +1020,11 @@ not list goes to the OWNER (fail closed).
 |---|---|---|
 | `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
 | `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit` | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the candidate moved because of post-freeze drift or a moved base, or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
-| `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
-| `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes is checked by the existing downstream scope gates (the reassess gate's out-of-plan check and the PR scope check), which ASTF-133's recorded technical deviations replace. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `review_terminal` (an overflow FAIL) | Factory (Owner when it carries a security finding, until ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
+| `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and a `unit_check_failed` before the freeze (`mark failed->pending`); Owner: a post-freeze `unit_check_failed` and a `unit_invalidation_storm` (a `UNIT_CLEAR`, which discards failed evidence) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); the clear stays the owner's ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 

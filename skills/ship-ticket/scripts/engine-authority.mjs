@@ -30,12 +30,14 @@ const mayRun = (a, isAlive) => (a.status === 'unknown' ? isAlive(a.pgid) !== fal
  * `through` when no attempt may still run. A state from before this record trusts only its
  * START/DAG_BOUND lines (both are re-checked against bound digests anyway); a RETRY or UNIT_CLEAR is re-appended.
  */
-export function observeAuthority(S, planText, isAlive) {
+export function observeAuthority(S, planText, isAlive, { leftoverLive = false } = {}) {
   const fresh = !S.authority;
   const A = (S.authority ??= { through: 0, trusted: [], untrusted: [] });
   const R = parseRunState(planText ?? '');
   const rewritten = Boolean(R && A.block && !blockExtends(A.block, R));
-  const tainted = (S.attempts ?? []).length > A.through || rewritten || malformedReason(R) !== null;
+  // ASTF-133: `leftoverLive` (the caller proved, BEFORE reading the plan, that a terminal attempt's leftover process group is
+  // still the same live group: engine-quiesce groupIdentity 'verified') taints this observation and holds `through`
+  const tainted = (S.attempts ?? []).length > A.through || rewritten || malformedReason(R) !== null || leftoverLive;
   for (const e of R?.events ?? []) {
     if (!AUTHORITY_EVENTS.includes(e.event)) continue;
     const line = JSON.stringify(e);
@@ -45,7 +47,7 @@ export function observeAuthority(S, planText, isAlive) {
   }
   if (rewritten) A.rewrites = (A.rewrites ?? 0) + 1;
   if (R) A.block = { length: R.length, digest: R.digest };
-  if (!(S.attempts ?? []).some(a => mayRun(a, isAlive))) A.through = (S.attempts ?? []).length;
+  if (!leftoverLive && !(S.attempts ?? []).some(a => mayRun(a, isAlive))) A.through = (S.attempts ?? []).length;
 }
 
 /** Judgments for a malformed RUN-STATE block in `planText` (empty when well formed or absent). */
@@ -53,6 +55,32 @@ export function malformedRunState(planText) {
   const reason = malformedReason(parseRunState(planText ?? ''));
   return reason ? [{ code: 'run_state_malformed', reason }] : [];
 }
+
+// ---- ASTF-133 (B-08): who an authority line declares it is from -----------------------------------------------------
+
+/**
+ * The closed vocabulary of `authorized_by`: `owner` or `factory`, optionally `:<detail>` (`owner:ahmed`, `factory:bounded-retry`).
+ * It is a recorded DECLARATION, not proof of identity: whether a line is authority at all is the trust rule's (observeAuthority:
+ * appended while nothing dispatched could run). What the class decides is which actions a line may authorize: the classes the
+ * Product Owner reserves (PO decision 3: security waivers, business scope, destructive operations, merge, deploy, credentials)
+ * accept an `owner` line only; a `factory` line authorizes routine technical work. Anything outside the vocabulary authorizes
+ * nothing.
+ */
+export const ACTOR = /^(owner|factory)(?::[A-Za-z0-9][A-Za-z0-9 ._@-]{0,79})?$/;
+/** 'owner' | 'factory' | null (outside the vocabulary). */
+export const actorClass = (by) => (typeof by === 'string' ? ACTOR.exec(by)?.[1] ?? null : null);
+/** Whether run `S` uses classed authority (init records authority_model 2 since ASTF-133; an older state keeps its meaning). */
+export const classedAuthority = (S) => S?.authority_model === 2;
+/**
+ * Whether `by` authorizes an action of run `S`: in a classed run an `owner` line authorizes anything, a `factory` line only a
+ * routine (not `reserved`) action, and anything else nothing; an older run keeps its rule (any non-empty label).
+ */
+export function authorizes(S, by, { reserved = false } = {}) {
+  if (!classedAuthority(S)) return typeof by === 'string' && by.length > 0; // the earlier rule, unchanged (callers keep their own checks)
+  const c = actorClass(by);
+  return c === 'owner' || (c === 'factory' && !reserved);
+}
+
 
 /** Trusted authority events of `kind` (parsed), in observation order. */
 export const trustedEvents = (S, kind) => (S.authority?.trusted ?? []).map(l => JSON.parse(l)).filter(e => e.event === kind);
@@ -64,10 +92,13 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
  * The trusted RETRY of this run authorizing original review `rx` after `predecessor` (a final or a
  * unit review execution), or null; `forged` counts untrusted matches.
  */
-export function retryEvent(S, rx, predecessor) {
-  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor
-    && typeof e.authorized_by === 'string' && e.authorized_by.length > 0;
-  return { retry: trustedEvents(S, 'RETRY').find(match) ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
+export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
+  // a RETRY is routine technical recovery (owner or factory); `reserved` is kept for a caller that needs the owner
+  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
+  const trusted = trustedEvents(S, 'RETRY').filter(match);
+  // an owner line wins over a factory line for the same execution (the owner's rescue of a reserved review is never shadowed)
+  const first = classedAuthority(S) ? trusted.find(e => actorClass(e.authorized_by) === 'owner') ?? trusted[0] : trusted[0]; // legacy: first match, as before
+  return { retry: first ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }
 
 // ---- security policy 2: SECURITY_ADDENDUM and SECURITY_WAIVER (AIS-HARNESS-4 Wave B) -----------------
@@ -91,14 +122,26 @@ export function securityEvents(S) {
   const nodes = S.nodes ?? {};
   const pairs = (S.config?.controlCoverage ?? []).map(p => structuredClone(p));
   const effective = new Set(pairs.map(pairKey)), specs = new Set(pairs.flatMap(p => p.specs.map(specKey)));
-  const addenda = [], conflicts = [], outside = [], seen = new Map();
+  const addenda = [], conflicts = [], outside = [], unclassed = [], seen = new Map();
   const mine = (e) => e.run_id === S.run_id;
   for (const line of S.authority?.trusted ?? []) {
     const e = JSON.parse(line);
     if (e.event !== 'SECURITY_ADDENDUM' || !mine(e)) continue;
     const id = e.addendum_id;
+    // ASTF-133: in a classed run the actor class comes first: an unclassed line (well formed or not) adds nothing and is reported,
+    // never a lasting conflict, so a later classed line with the same id applies
+    if (classedAuthority(S) && !authorizes(S, e.authorized_by)) {
+      const safeId = typeof id === 'string' && SAFE_ADDENDUM.test(id) ? id : null; // the diagnostic never interpolates an unvalidated value
+      unclassed.push({ addendum_id: safeId, reason: `addendum ${safeId ?? '(invalid addendum_id)'} has no actor class: a security addendum needs authorized_by "owner" or "factory", optionally ":<detail>"` });
+      continue;
+    }
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {
       conflicts.push({ addendum_id: id ?? null, reason: 'an addendum needs a safe addendum_id, authorized_by, a reason and non-empty pairs' });
+      continue;
+    }
+    // ASTF-133: an addendum only ADDS controls (add-only, checked below): routine Factory authority within the objective (PO 2026-12-03)
+    if (!authorizes(S, e.authorized_by)) { // adds nothing, never a permanent conflict: a later classed line with this id applies
+      unclassed.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "factory", optionally ":<detail>"` });
       continue;
     }
     if (seen.has(id)) {
@@ -125,8 +168,9 @@ export function securityEvents(S) {
     addenda.push({ addendum_id: id, pairs: added });
   }
   return { pairs, addenda, waivers: trustedEvents(S, 'SECURITY_WAIVER').filter(mine),
-    forged: { addenda: untrustedEvents(S, 'SECURITY_ADDENDUM').filter(mine), waivers: untrustedEvents(S, 'SECURITY_WAIVER').filter(mine) },
-    conflicts, outside };
+    // ASTF-133: in a classed run an untrusted addendum awaits the owner's re-append only with a valid id (no line can share an invalid one)
+    forged: { addenda: untrustedEvents(S, 'SECURITY_ADDENDUM').filter(e => mine(e) && (!classedAuthority(S) || (typeof e.addendum_id === 'string' && SAFE_ADDENDUM.test(e.addendum_id)))), waivers: untrustedEvents(S, 'SECURITY_WAIVER').filter(mine) },
+    conflicts, outside, ...(classedAuthority(S) ? { unclassed } : {}) }; // an older state's shape is unchanged
 }
 
 /**
@@ -138,9 +182,13 @@ export function waiverState(S, sec, candidate) {
   const keys = new Set(sec.pairs.map(pairKey));
   const match = (e) => e.candidate === candidate && e.policy_version === 2 && nonEmpty(e.authorized_by) && nonEmpty(e.reason)
     && keys.has(`${e.boundary}:${e.control}`);
-  const waived = [...new Set(sec.waivers.filter(match).map(e => `${e.boundary}:${e.control}`))].sort();
+  // ASTF-133: a waiver is reserved for the owner; a trusted line of another class waives nothing and is reported unauthorized
+  const owned = (e) => authorizes(S, e.authorized_by, { reserved: true });
+  const waived = [...new Set(sec.waivers.filter(e => match(e) && owned(e)).map(e => `${e.boundary}:${e.control}`))].sort();
   const unauthorized = [...new Set(sec.forged.waivers.filter(match).map(e => `${e.boundary}:${e.control}`))].filter(k => !waived.includes(k)).sort();
-  return { waived, unauthorized };
+  // a trusted line of another class (ASTF-133): not owner authority, reported with its own reason
+  const unclassed = [...new Set(sec.waivers.filter(e => match(e) && !owned(e)).map(e => `${e.boundary}:${e.control}`))].filter(k => !waived.includes(k)).sort();
+  return { waived, unauthorized, ...(classedAuthority(S) ? { unclassed } : {}) }; // an older state's shape is unchanged
 }
 
 // ---- S-01b2 test-kind waivers: TEST_KIND_WAIVER (design rev 5 §4) -----------------------------------
@@ -231,6 +279,8 @@ export function testKindWaivers(S, candidate, sets) {
       if (run !== runId || cand !== candidate || normDigest(dig) !== wantDigest) { if (l.trusted) ignored.foreign++; continue; }
       if (!req.has(subject)) { if (l.trusted) ignored.not_required++; continue; }
       if (!l.trusted) { forged.add(subject); continue; }
+      // ASTF-133: a waiver is reserved for the owner; a classed run's matching line of another class is reported unauthorized
+      if (classedAuthority(S) && !authorizes(S, own(e, 'authorized_by'), { reserved: true })) { forged.add(subject); continue; }
       // design: P2 applies protection first (the caller's recomputed set); a protected subject is never waived by a trusted line
       if (protectedSet.has(subject)) { ignored.protected++; continue; }
       waived.add(subject);

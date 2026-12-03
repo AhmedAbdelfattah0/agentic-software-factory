@@ -313,7 +313,7 @@ async function s8(meter) {
     reconciliation: { dispositions: [dispose('F1', 'primary', 'not applicable')] } }));
   const first = reuse('rx-1'), second = reuse('rx-2');
   // The refusal above is the only way a second original review is reached, so the id can repeat only behind an owner RETRY.
-  w3.fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'bench-owner' });
+  w3.fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner:bench' }); // ASTF-133: a classed actor (engine-authority.mjs ACTOR)
   const authorized = reuse('rx-2');
   const reused = { first: refusalOf(first), second_without_retry: refusalOf(second), second_with_owner_retry: refusalOf(authorized),
     chain_after: chainOf(w3), finding_ids_in_chain: chainOf(w3).flatMap(r => r.findings.map(f => `${r.review_execution}:${f.id}`)) };

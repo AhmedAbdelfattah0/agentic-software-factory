@@ -45,7 +45,7 @@ import { POSIX, fixture, waitUntil, passReview, failReview, codes } from './engi
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const FORGED = { run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' };
-const OWNER = { ...FORGED, authorized_by: 'owner (re-appended once nothing dispatched is live)' };
+const OWNER = { ...FORGED, authorized_by: 'owner:re-appended once nothing dispatched is live' };
 const R = JSON.stringify(FORGED);
 const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
 const authority = (fx) => fx.readState().authority ?? { trusted: [], untrusted: [] };

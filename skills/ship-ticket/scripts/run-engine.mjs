@@ -37,7 +37,7 @@ import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note,
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
-import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
+import { observeAuthority, trustedEvents, malformedRunState, classedAuthority } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
 import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
@@ -222,7 +222,13 @@ function open(ctx, prefer) {
       return E.S;
     },
     /** Classify new RUN-STATE authority lines (the one writer of state.authority). */
-    observe() { observeAuthority(E.S, io.readIfExists(P.plan), E.alive); },
+    observe() {
+      // ASTF-133: in a classed run, a finished attempt whose leftover process group is still the same live group (leader start time
+      // verified; a reused id or an unknown probe is not) may still write: checked BEFORE the plan is read, so no line it wrote
+      // between the read and the check is trusted
+      const leftoverLive = classedAuthority(E.S) && (E.S.attempts ?? []).some(a => a.leftover_process && groupIdentity(a, E.alive) === 'verified');
+      observeAuthority(E.S, io.readIfExists(P.plan), E.alive, { leftoverLive });
+    },
     async commit() {
       // Persistence guard: no attempt leaves the live set except through engine-quiesce.mjs retire().
       const bad = unretired(E.S);
@@ -615,6 +621,7 @@ async function initLocked(ctx, placement) {
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
+      authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),

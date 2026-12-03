@@ -346,6 +346,7 @@ function goldenRun(t, config) {
   assert.equal(state.policy_version, 1);
   assert.match(state.skill_commit, /^(?:[0-9a-f]{40}|unknown)$/);
   delete state.policy_version; delete state.skill_commit;
+  assert.equal(state.authority_model, 2, 'ASTF-133: init records classed authority'); delete state.authority_model; // the golden predates it
   dropProofInputs(state);
   return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }

@@ -111,6 +111,7 @@ jobs:
           skills/ship-ticket/scripts/run-engine-wave3.test.mjs
           skills/ship-ticket/scripts/run-engine-cr38.test.mjs
           skills/ship-ticket/scripts/run-engine-rebind.test.mjs
+          skills/ship-ticket/scripts/run-engine-authority-class.test.mjs
           skills/ship-ticket/scripts/run-engine-gap23.test.mjs
           skills/ship-ticket/scripts/gate-security.test.mjs
           skills/ship-ticket/scripts/engine-authority-test-kinds.test.mjs
