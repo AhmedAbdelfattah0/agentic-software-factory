@@ -15,9 +15,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tick } from './supervisor.mjs';
+import { tick, publishTicket } from './supervisor.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths } from './publish-ops.mjs';
+import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection } from './publish-ops.mjs';
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
@@ -548,9 +548,12 @@ test('several matching OPEN PRs are refused (pr_multiple_matches); an OPEN same 
   const Jc = await settleAll(c.dir);
   assert.equal(Jc.blocked.T1.code, 'pr_conflict_open');
   assert.equal(count(c.dir, 'gh:create'), 0);
+  // ASTF-155: one matching OPEN PR on the exact head is adopted only when its body is the recorded evidence body; another
+  // body (here none: a PR this publication did not create) is refused, never adopted, edited or duplicated
   const one = pubWorld(t, { prs: [{ number: 7, state: 'OPEN', headRefName: 'feat/T1', headRefOid: 'HEAD' }] });
   const Jo = await settleAll(one.dir);
-  assert.equal(Jo.ship_ready.T1.publication.pr.number, 7, 'exactly one matching OPEN PR is adopted');
+  assert.equal(Jo.blocked.T1.code, 'pr_body_mismatch');
+  assert.equal(Jo.ship_ready.T1, undefined);
   assert.equal(count(one.dir, 'gh:create'), 0);
 });
 
@@ -896,4 +899,109 @@ test('rearm clears the probe budget: three scattered non-quiescent settles durin
   const push = Object.values(J.ops).filter((o) => o.op === 'push');
   assert.equal(push.length, 1);
   assert.ok(!push[0].probes, 'the re-armed record carries no probe count');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-155 (B32): the normal SHIP handoff
+
+const PLAN_155 = '# Widget: add a\n\n## Objective\n\nAdd the widget a. Fixes #12; closes acme/other#3.\n\n## Design\n\nx\n\n## Limitations\n\nNo Windows run. ASTF-1 #close\n';
+/** The single-ticket publish entry on a pubWorld ticket (no wave tick): the real supervisor launch protocol, journal and children. */
+const publishOnce = (w, key = 'T1', over = {}) => publishTicket({ ticket: key, worktree: w.tickets[key].wt, plan: `.specs/plans/${key}.md`, runId: `run-${key}`,
+  branch: `feat/${key}`, stateDir: join(w.dir, 'pubstate'), ...over }, worldDeps(w.dir));
+const remoteHead = (w, key = 'T1') => sh(w.dir, '--git-dir', w.bare, 'rev-parse', `refs/heads/feat/${key}`);
+const prsOf = (w) => JSON.parse(readFileSync(join(w.dir, 'gh.json'), 'utf8')).prs;
+const pubJournal = (w, key = 'T1') => JSON.parse(readFileSync(join(w.dir, 'pubstate', `publish.${key}.run-${key}`, 'journal.json'), 'utf8'));
+
+test('ASTF-155 pure: the PR body carries objective, changes, verification, review, security and limitations from the plan and the engine records; deterministic; defused', () => {
+  const S = { nodes: { api: { writes: ['src/a.ts', 'src/b.ts'] }, ui: { writes: ['src/a.ts'] } },
+    local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }, { name: 'lint', result: 'pass', exit_code: 0 }] },
+    proof_failures: [{ id: 'pf-1', phase: 'ship-ready', candidate_id: X, failed: [{ name: 'unit', class: 'infrastructure' }], diagnoses: [{ classification: 'transient_infrastructure' }], rerun: { seq: 9 } },
+      { id: 'pf-0', candidate_id: 'b'.repeat(64), failed: [{ name: 'old' }] }],
+    review_chain: [{ kind: 'original', outcome: 'FAIL', candidate_id: 'c'.repeat(64) }, { kind: 'confirmation', outcome: 'PASS', candidate_id: X, review_execution: 'rx-2',
+      second_opinion_route: 'codex', second_opinion_outcome: 'PASS', security_outcome: 'NOT_TRIGGERED' }] };
+  const t = { key: 'T1', run_id: 'run-T1', plan: '.specs/plans/T1.md' }, pre = { candidate: X, ship_ready_seq: 12 }, target = { branch: 'feat/T1', base: 'main', identity: IDENTITY };
+  const b = publishBody(t, pre, target, S, PLAN_155);
+  for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(b.includes(`\n${h}\n`), h);
+  assert.ok(b.includes('Add the widget a.'));
+  assert.ok(b.includes('`src/a.ts`, `src/b.ts`'), 'the approved write set, deduplicated and sorted');
+  assert.ok(b.includes('- `unit`: pass (exit 0)') && b.includes('- `lint`: pass (exit 0)'));
+  assert.ok(b.includes('earlier failed proof pf-1 (ship-ready): `unit` (infrastructure); diagnosis: transient_infrastructure; re-run'), 'an earlier failure of THIS candidate stays visible');
+  assert.ok(!b.includes('pf-0'), 'another candidate\'s failure is not this PR\'s');
+  assert.ok(b.includes('confirmation review PASS (rx-2) of this candidate; earlier failed rounds: 1.'));
+  assert.ok(b.includes('Independent second opinion: PASS (codex).') && b.includes('Security outcome of the passing review: NOT_TRIGGERED.'));
+  assert.ok(b.includes('No Windows run.'));
+  assert.ok(!/\b(fixes|closes)\s+(acme\/other)?#\d/i.test(b) && !/\s#close\b/.test(b), 'no closing reference survives: the PR closes no ticket (ASTF-132)');
+  assert.equal(publishBody(t, pre, target, S, PLAN_155), b, 'deterministic for one candidate (the resume rebuilds the same bytes)');
+  assert.equal(bodyDigest(b.replace(/\n/g, '\r\n') + '\n\n'), bodyDigest(b), 'the digest ignores line-end and trailing-space rewrites');
+  // nothing recorded: every section says so, never a pass
+  const bare = publishBody(t, pre, target, {}, '# Widget\n');
+  assert.equal((bare.match(/_not recorded_/g) ?? []).length, 7, bare);
+  assert.ok(!/: pass\b/.test(bare), 'a missing proof is never printed as a pass');
+  assert.equal(defuseClosingKeywords('resolves https://github.com/a/b/issues/4'), 'resolves (reference only) https://github.com/a/b/issues/4');
+  assert.equal(planSection('## Limitations\nA\n## Next\nB', /^limitations?\b/i), 'A');
+});
+
+test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the push and again after PR creation resumes to exactly one push, one PR, one commit, a verified body and the journal record', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { kill_after: { push: 1 }, lost_create: true } });
+  writeFileSync(join(w.wt, '.specs', 'plans', 'T1.md'), PLAN_155); // an excluded path: the candidate is unchanged
+  const first = await publishOnce(w);
+  assert.ok(existsSync(join(w.dir, 'killed')), 'the publication child was SIGKILLed after an effect (a real crash)');
+  let r = first;
+  for (let i = 0; i < 4 && r.out.outcome !== 'published'; i++) r = await publishOnce(w); // resume: the orchestrator runs publish again
+  assert.equal(r.code, 0, JSON.stringify(r.out));
+  assert.equal(r.out.outcome, 'published');
+  assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push' && !e.failed).length, 1, 'exactly one push ATTEMPT');
+  assert.equal(count(w.dir, 'gh:create'), 1, 'exactly one PR create ATTEMPT');
+  assert.equal(prsOf(w).length, 1);
+  assert.equal(remoteHead(w), w.commit, 'the remote branch is the reviewed SHIP commit');
+  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..${w.commit}`), '1', 'exactly one commit');
+  const pr = prsOf(w)[0];
+  assert.equal(pr.headRefOid, w.commit, 'head-bound');
+  for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(pr.body.includes(h), h);
+  assert.ok(!/\bFixes #12/.test(pr.body), 'defused');
+  const J = pubJournal(w);
+  assert.equal(J.ship_ready.T1.publication.pr.number, pr.number, 'the delivery state is persisted in the journal');
+  assert.equal(J.ship_ready.T1.publication.commit, w.commit);
+  const prOp = Object.values(J.ops).find((o) => o.op === 'pr');
+  assert.equal(prOp.result.body_sha256, bodyDigest(pr.body), 'the recorded PR is verified against the evidence body');
+  assert.equal(prOp.publish_spec.body_sha256, bodyDigest(pr.body));
+  // no merge, deploy or tracker effect; no force push
+  assert.ok(effects(w.dir).every((e) => !/merge|deploy|tracker|transition/.test(e.kind)), JSON.stringify(effects(w.dir).map((e) => e.kind)));
+  for (const e of effects(w.dir).filter((x) => x.kind === 'git:push')) assert.ok(!e.argv.some((a) => a === '--force' || a === '-f' || a.startsWith('--force') || a.startsWith('+')), JSON.stringify(e.argv));
+  // an idempotent re-run reports the record and does nothing
+  const again = await publishOnce(w);
+  assert.deepEqual([again.code, again.out.outcome, count(w.dir, 'gh:create'), effects(w.dir).filter((e) => e.kind === 'git:push' && !e.failed).length], [0, 'published', 1, 1]);
+});
+
+test('ASTF-155: a default run (no pinned base or identity) is published to the target bound once in its journal; a re-pointed remote is refused', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  const S = readState(w.dir, 'T1');
+  delete S.base; delete S.ship_ready.base; delete S.freeze.base; delete S.config.pinnedBase;
+  S.local_proof = { ...S.local_proof, inputs: { merge_base: w.base, base_commit: w.base } }; // ASTF-125 records the proof's merge base
+  writeState(w.dir, 'T1', S);
+  assert.equal(publishTarget(S, { branch: 'feat/T1' }).ok, false, 'without a bound target the pure target is unbound');
+  const r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.deepEqual(pubJournal(w).binding.publish_target, { remote: 'origin', identity: IDENTITY, base: 'main' });
+  assert.equal(remoteHead(w), w.commit);
+  assert.equal(count(w.dir, 'gh:create'), 1);
+  sh(w.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
+  const moved = await publishOnce(w);
+  assert.deepEqual([moved.code, moved.out.code], [2, 'publish_target_changed']);
+  assert.equal(count(w.dir, 'gh:create'), 1);
+});
+
+test('ASTF-155: a premature call writes nothing; dirty user work parks the commit check, is retained, and nothing is pushed', { skip: SKIP }, async (t) => {
+  const p = pubWorld(t);
+  const S = readState(p.dir, 'T1');
+  writeState(p.dir, 'T1', { ...S, ship_ready: null });
+  const r = await publishOnce(p);
+  assert.deepEqual([r.code, r.out.code], [2, 'publish_preconditions_unmet']);
+  assert.ok(!existsSync(join(p.dir, 'pubstate', 'publish.T1.run-T1')), 'no journal, no Block before SHIP_READY');
+  const d = pubWorld(t);
+  writeFileSync(join(d.wt, 'src', 'scratch.txt'), 'the owner\'s unsaved work\n');
+  const rd = await publishOnce(d);
+  assert.equal(rd.out.outcome, 'parked', JSON.stringify(rd.out));
+  assert.equal(readFileSync(join(d.wt, 'src', 'scratch.txt'), 'utf8'), 'the owner\'s unsaved work\n', 'dirty user work is retained');
+  assert.equal(effects(d.dir).filter((e) => e.kind === 'git:push').length, 0, 'nothing pushed');
+  assert.equal(count(d.dir, 'gh:create'), 0);
 });

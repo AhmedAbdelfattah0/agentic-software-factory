@@ -156,8 +156,8 @@ The commit contains:
 - documentation changes;
 - the ticket-keyed session-log entry.
 
-Create one commit and push once. Do not create a WIP commit or amend later merely
-to record external results.
+Create one commit, then publish it once ("Open and link the PR"). Do not create a
+WIP commit or amend later merely to record external results.
 
 Commit, push, PR, CI and tracker results do not exist before the commit. Report
 them to the user and tracker as an external completion projection keyed by run ID
@@ -182,8 +182,32 @@ It keeps one branch, one final commit and one PR, with these additions:
 
 ## Open and link the PR
 
-Use the repository's actual host. For Azure Repos use its repository tools; for
-GitHub use gh. Commit, push and PR creation remain serial dependencies. After the
+On GitHub, publish with the Factory's one publication path, never a hand-written
+`git push` and `gh pr create`:
+
+```
+node <skill-dir>/scripts/supervisor.mjs publish --ticket <KEY> --run-id <run id> \
+  --worktree <work tree> --plan .specs/plans/<KEY>.md --branch <ticket branch> [--remote <name>]
+```
+
+It runs only after SHIP_READY is accepted for the current candidate (a premature call
+writes nothing). It adopts the one SHIP commit (never creates or amends one; a dirty
+work tree parks it and is left untouched), pushes that exact commit without force and
+opens one PR. The PR body is built from the approved plan and the engine's records:
+objective, changes, verification, review, security and limitations; a missing record
+is printed as not recorded, and closing keywords are defused, so the PR never closes a
+ticket. Every step is journaled under the state directory and a PR is recorded only
+when it is on the pushed head with that body. After a crash or interruption run the
+same command again: it settles what already happened and continues, so there is
+exactly one push and one PR. It never merges, deploys or changes a tracker item.
+Exit 0 with `published` returns the PR. `parked` (for example a dirty work tree) waits
+for its cause; `blocked` or `refused` names the code to resolve (the owner's when it
+is an authority, security or identity code). A run without a pinned repository
+identity is published to the remote and base branch resolved at the first call and
+bound in the journal; a re-pointed remote is refused.
+
+On another host use its tools: for Azure Repos its repository tools. Commit, push and
+PR creation remain serial dependencies. After the
 PR exists, link/comment it in the tracker while polling the required CI checks;
 these operations are independent and may overlap. Use the tracker's supported
 artifact link, development-panel integration or description/comment convention.

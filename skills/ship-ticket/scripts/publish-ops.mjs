@@ -71,7 +71,7 @@ export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
 /** The persisted bound of one publication child (the sweep enforces it like every launch op). */
 export const PUBLISH_BOUND_MS = 15 * 60 * 1000;
-export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,url';
+export const PR_FIELDS = 'number,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,url,body'; // body: ASTF-155 verification
 /**
  * Owner D11: no count Blocks a publication op. A GENUINE launch failure (nothing ran: a child that never spawned, died before
  * the act or left no result) re-arms the SAME op, its consecutive count kept in `failures` (telemetry). `parked` (no adoptable
@@ -121,7 +121,22 @@ export function publishPreconditions(S, n) {
  * merge base SHIP_READY recorded, plus the manifest branch. -> { ok: true, ... } | { ok: false, reason }
  */
 export function publishTarget(S, t) {
-  const B = S?.base, no = (reason) => ({ ok: false, reason });
+  const no = (reason) => ({ ok: false, reason });
+  // ASTF-155: a run without a pinned repository identity (the default config) publishes to the target the single-ticket
+  // publish entry resolved ONCE from the work tree and bound in its journal (supervisor.mjs publish); every child re-checks
+  // that the remote still names that repository. The merge base is the one the run recorded (ASTF-125 proof inputs).
+  if (!(isObj(S?.base) && typeof S.base.identity === 'string') && isObj(t?.publish_target)) {
+    const P = t.publish_target;
+    const g = strictGithub(`https://${P.identity}`);
+    if (!g || g.slug !== String(P.identity).toLowerCase()) return no(`the bound publication identity ${JSON.stringify(P.identity)} is not a github.com repository`);
+    if (typeof P.remote !== 'string' || !REMOTE_NAME.test(P.remote)) return no(`the bound remote ${JSON.stringify(P.remote)} is not a remote name`);
+    if (typeof P.base !== 'string' || !BRANCH.test(P.base)) return no('the bound publication names no base branch');
+    const mb = S?.ship_ready?.base?.merge_base ?? S?.freeze?.base?.merge_base ?? S?.local_proof?.inputs?.merge_base;
+    if (typeof mb !== 'string' || !OID.test(mb)) return no('no merge base is recorded for SHIP_READY (the local proof records none)');
+    if (typeof t?.branch !== 'string' || !BRANCH.test(t.branch) || t.branch === P.base) return no(`the ticket branch ${JSON.stringify(t?.branch)} is not a publishable branch`);
+    return { ok: true, remote: P.remote, identity: g.slug, owner: g.owner, repo: g.repo, base: P.base, merge_base: mb, branch: t.branch };
+  }
+  const B = S?.base;
   if (!isObj(B) || typeof B.identity !== 'string') return no('the run has no pinned repository identity (S.base.identity): publication needs a repository-identity-bound run');
   const gh = strictGithub(`https://${B.identity}`);
   if (!gh || gh.slug !== B.identity.toLowerCase()) return no(`S.base.identity ${JSON.stringify(B.identity)} is not a github.com repository`);
@@ -174,12 +189,65 @@ export function publishTitle(planText, key) {
   return title.slice(0, TITLE_MAX);
 }
 
-export function publishBody(t, pre, target) {
-  return [`Ticket ${t.key}, run ${t.run_id}.`, '',
-    `Candidate ${pre.candidate}: the latest review PASS, the local proof and SHIP_READY (engine seq ${pre.ship_ready_seq}) name it.`,
-    `Branch ${target.branch} into ${target.base} of ${target.identity}. Plan: ${t.plan}.`, '',
-    'Opened by the ship-ticket supervisor. The supervisor does not merge it.', ''].join('\n');
+/** ASTF-155: at most this many characters of one plan section in the PR body. */
+const SECTION_MAX = 4000;
+/**
+ * A GitHub closing reference ("Fixes #12", "closes owner/repo#3", "resolves https://github.com/o/r/issues/4") is defused by an
+ * inserted word: the PR never closes a ticket or issue by itself (ship.md "Complete the tracker item", ASTF-132).
+ */
+export const defuseClosingKeywords = (text) => String(text ?? '').replace(
+  /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)(?=(?:[\w.-]+\/[\w.-]+)?#\d|https?:\/\/\S+\/(?:issues|pull)\/\d)/gi, '$1 (reference only)$2')
+  // a Jira smart-commit transition command (`KEY-1 #close`, `#resolve`, `#done`) is defused the same way
+  .replace(/(^|\s)#(close[sd]?|resolve[sd]?|done)\b/gi, '$1(command defused: $2)');
+/** The body of the plan section whose `## ` heading matches `re` (up to the next `## ` heading), trimmed; '' when absent. */
+export function planSection(planText, re) {
+  const lines = String(planText ?? '').replace(/\r\n/g, '\n').split('\n');
+  const i = lines.findIndex((l) => /^##\s/.test(l) && re.test(l.replace(/^##\s+/, '')));
+  if (i < 0) return '';
+  const j = lines.findIndex((l, k) => k > i && /^##?\s/.test(l));
+  const body = lines.slice(i + 1, j < 0 ? undefined : j).join('\n').trim();
+  return body.length > SECTION_MAX ? `${body.slice(0, SECTION_MAX)}\n\n(truncated; the full section is in ${'the approved plan'})` : body;
 }
+const NR = '_not recorded_';
+/**
+ * ASTF-155 (B32): the PR body, built ONLY from the approved plan and the engine's own records, deterministic for one candidate
+ * (no clock, no host data), so a resumed publication re-creates byte-identical text and the PR can be verified against it.
+ * Sections: objective, changes, verification, review, security, limitations. A missing source is printed as not recorded,
+ * never as a pass. Plan text is defused of closing keywords: the PR closes no ticket.
+ */
+export function publishBody(t, pre, target, S = {}, planText = '') {
+  const X = pre.candidate;
+  const out = [`Ticket ${t.key} (reference only: this PR closes no ticket), run ${t.run_id}.`, ''];
+  const objective = planSection(planText, /^objective\b/i) || planSection(planText, /^(goal|summary|problem)\b/i);
+  out.push('## Objective', '', objective ? defuseClosingKeywords(objective) : NR, '');
+  const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string'))].sort();
+  out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
+    writes.length ? `Approved write set: ${writes.map((w) => `\`${w}\``).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`, '');
+  const lp = S.local_proof;
+  const cmds = lp?.candidate_id === X && Array.isArray(lp.commands) ? lp.commands : [];
+  out.push('## Verification', '');
+  if (!cmds.length) out.push(`Local proof of this candidate: ${NR}.`);
+  else for (const c of cmds) out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
+  // ASTF-183: a proof of this candidate that failed before SHIP_READY stays visible with its diagnosis (append-only record)
+  const failures = (Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((f) => f?.candidate_id === X);
+  for (const f of failures) {
+    const names = (Array.isArray(f.failed) ? f.failed : []).map((x) => `\`${String(x?.name ?? '?')}\` (${String(x?.class ?? 'unclassified')})`).join(', ') || 'unnamed';
+    const dx = (Array.isArray(f.diagnoses) ? f.diagnoses : []).map((d) => String(d?.classification ?? 'undiagnosed')).join(', ');
+    out.push(`- earlier failed proof ${String(f.id ?? '')} (${String(f.phase ?? 'unknown phase')}): ${names}; diagnosis: ${dx || 'none recorded'}${f.rerun ? '; re-run' : ''}`);
+  }
+  out.push(`SHIP_READY: engine seq ${pre.ship_ready_seq ?? NR}.`, '');
+  const rv = (Array.isArray(S.review_chain) ? S.review_chain : []).filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'PASS' && r.candidate_id === X).at(-1);
+  const rounds = (Array.isArray(S.review_chain) ? S.review_chain : []).filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'FAIL').length;
+  out.push('## Review', '', rv ? `${rv.kind} review PASS (${String(rv.review_execution ?? 'execution not recorded')}) of this candidate; earlier failed rounds: ${rounds}.` : `Review PASS of this candidate: ${NR}.`,
+    `Independent second opinion: ${rv?.second_opinion_outcome ? `${String(rv.second_opinion_outcome)}${rv.second_opinion_route ? ` (${String(rv.second_opinion_route)})` : ''}` : NR}.`, '');
+  out.push('## Security', '', `Security outcome of the passing review: ${rv?.security_outcome ? String(rv.security_outcome) : NR}.`, '');
+  const limits = planSection(planText, /^(known )?limitations?\b/i) || planSection(planText, /^(residuals?|risks?)\b/i);
+  out.push('## Limitations', '', limits ? defuseClosingKeywords(limits) : `None stated in the plan (${NR}).`, '');
+  out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
+  return out.join('\n');
+}
+/** ASTF-155: the digest a PR body is verified by (line ends and trailing whitespace normalized: GitHub may rewrite them). */
+export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').trim()).digest('hex');
 
 /** Paths of `git status --porcelain=v1 -z --untracked-files=all` output (renames give both paths). */
 export function statusPaths(stdout) {
@@ -298,7 +366,8 @@ function blockIn(J, ticket, code, reason, extra = {}) {
 }
 
 /**
- * One publication step of a SHIP_READY ticket (called from the supervisor's owner_publish branch, under the journal lock). Under
+ * One publication step of a SHIP_READY ticket (called from the supervisor's owner_publish branch, or from its single-ticket
+ * `publish` entry, the normal SHIP handoff (ASTF-155), under the journal lock). Under
  * the lock it reads ONLY the journal and the engine state already read; every git/gh command (the commit check included) is a
  * detached launch. At most one new op per call. `sup` = the supervisor's launch protocol { launch, opFiles }.
  */
@@ -345,10 +414,13 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   // 3. the PR (only after the push is recorded)
   ({ g, prior } = cur('pr'));
   if (!prior || isWaiting(prior)) {
-    let title = t.key;
-    try { title = publishTitle(readFileSync(join(t.worktree, t.plan), 'utf8'), t.key); } catch { /* the key alone */ }
+    let title = t.key, planText = '';
+    try { planText = readFileSync(join(t.worktree, t.plan), 'utf8'); title = publishTitle(planText, t.key); } catch { /* the key alone */ }
+    // the body is deterministic for this candidate (a re-run rebuilds the same bytes) and its digest is in the intent: the PR
+    // is adopted or recorded only when its body is this one (ASTF-155 "verified body")
+    const body = publishBody(t, pre, target, S, planText);
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
-      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title }, publishBody(t, pre, target));
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body) }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -546,12 +618,17 @@ function prChild(mode, s) {
       && eqi(x.headRepositoryOwner?.login, s.owner) && eqi(x.headRepository?.name, s.repo));
     return p && p.headRefOid !== s.oid ? { outcome: 'refused', code: 'publish_head_moved', reason: `PR #${p.number} exists for head ${p.headRefOid}, not the reviewed ${s.oid}: it is not this publication (the branch moved under the PR step)`, facts: { number: p.number, url: p.url ?? null, head: p.headRefOid } } : null;
   };
-  const verdict = (m) => (m.kind === 'one' ? { outcome: mode === 'probe' ? 'match' : 'adopted', facts: { number: m.pr.number, url: m.pr.url } }
+  // ASTF-155: a matched PR whose body is not the recorded one is not this publication's evidence: refused (never edited or adopted)
+  let listed = [];
+  const bodyOk = (m) => typeof s.body_sha256 !== 'string' || bodyDigest(listed.find((x) => isObj(x) && x.number === m.pr.number)?.body ?? '') === s.body_sha256;
+  const verdict = (m) => (m.kind === 'one' && !bodyOk(m) ? { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${m.pr.number} is on the reviewed head but its body is not the recorded evidence body (sha256 ${s.body_sha256})` }
+    : m.kind === 'one' ? { outcome: mode === 'probe' ? 'match' : 'adopted', facts: { number: m.pr.number, url: m.pr.url, body_sha256: s.body_sha256 ?? null } }
     : m.kind === 'many' ? { outcome: 'refused', code: 'pr_multiple_matches', reason: `several OPEN PRs match ${s.branch} -> ${s.base}: ${m.prs.join(', ')}` }
       : m.kind === 'conflict' ? { outcome: 'refused', code: 'pr_conflict_open', reason: `an OPEN PR ${m.prs.join(', ')} of ${s.branch} -> ${s.base} is on another head` } : null);
   if (mode === 'probe') {
     const l = listPrs(s);
     if (!l.ok) return { outcome: 'inconclusive' };
+    listed = l.prs;
     return movedPr(l.prs) ?? verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
   }
   const p = remoteRef(s, rc.url);
@@ -559,6 +636,7 @@ function prChild(mode, s) {
     : { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p.state}` };
   const l = listPrs(s);
   if (!l.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
+  listed = l.prs;
   const v = movedPr(l.prs) ?? verdict(matchPrs(l.prs, target));
   if (v) return v;
   // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW
@@ -572,10 +650,11 @@ function prChild(mode, s) {
   const after = listPrs(s);
   if (Number.isSafeInteger(number)) target.number = number;
   // validate the CREATED PR's head: a PR created from a branch that moved meanwhile is reported, never recorded as this publication
+  if (after.ok) listed = after.prs;
   const moved = after.ok ? movedPr(after.prs) : null;
   if (moved) return moved;
   const m = after.ok ? matchPrs(after.prs, target) : { kind: 'none' };
-  if (m.kind === 'one') return { outcome: 'done', facts: { number: m.pr.number, url: m.pr.url } };
+  if (m.kind === 'one') return verdict(m).outcome === 'refused' ? verdict(m) : { outcome: 'done', facts: { number: m.pr.number, url: m.pr.url, body_sha256: s.body_sha256 ?? null } };
   return { outcome: 'ambiguous', reason: `pr create exit ${c.status ?? c.error}; the PR list ${after.ok ? `shows ${m.kind}` : 'was unavailable'}: a list miss is not proof of non-creation`,
     facts: { created_number: Number.isSafeInteger(number) ? number : null } };
 }

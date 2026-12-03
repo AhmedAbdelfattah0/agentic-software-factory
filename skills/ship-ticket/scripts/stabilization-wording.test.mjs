@@ -236,3 +236,13 @@ test('ASTF-154: no per-class merge scope or "deploy is a separate decision" word
   for (const f of files) { const t = flat(readFileSync(f, 'utf8')); for (const re of banned) if (re.test(t)) hits.push(`${f.slice(root.length)}: ${re}`); }
   assert.deepEqual(hits, []);
 });
+
+test('ASTF-155: SHIP publishes through the one publication path, once, with the evidence body; resume re-runs it', () => {
+  const ship = doc('ship.md');
+  assert.ok(skill.includes('then create one commit. Publish it once: on GitHub, run the publication entry ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and run it again on resume; on another host use that host\'s tools.'));
+  assert.ok(ship.includes('On GitHub, publish with the Factory\'s one publication path, never a hand-written `git push` and `gh pr create`:'));
+  assert.ok(ship.includes('node <skill-dir>/scripts/supervisor.mjs publish --ticket <KEY> --run-id <run id>'));
+  assert.ok(ship.includes('The PR body is built from the approved plan and the engine\'s records: objective, changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are defused, so the PR never closes a ticket.'));
+  assert.ok(ship.includes('After a crash or interruption run the same command again: it settles what already happened and continues, so there is exactly one push and one PR. It never merges, deploys or changes a tracker item.'));
+  assert.ok(!/then create one commit and push once/.test(skill), 'the retired hand-push wording is gone');
+});
