@@ -1170,7 +1170,8 @@ async function main(argv) {
   else fail(`unknown command: ${command}`);
 }
 
-if (isEntrypoint(import.meta.url)) {
+// ASTF-131: check, summary and legacy only read: they report an unreadable state themselves (the entry rule lets them run)
+if (isEntrypoint(import.meta.url, { readOnly: (argv) => ['check', 'summary', 'legacy'].includes(argv[0]) })) {
   try { await main(process.argv.slice(2)); }
   catch (error) {
     if (!(error instanceof RunLogError)) throw error;

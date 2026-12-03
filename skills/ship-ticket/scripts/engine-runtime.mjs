@@ -414,7 +414,7 @@ export function runLocator(argvIn, { wrapped = false } = {}) {
   return r.status === 0 ? { repo: r.stdout.trim(), ticket: m[1] } : { unresolved: `the repository of ${plan} cannot be read` };
 }
 
-export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m), rebuild = true, wrapped = false } = {}) {
+export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stderr = (m) => process.stderr.write(m), rebuild = true, wrapped = false, readOnly = () => false } = {}) {
   const script = fileURLToPath(moduleUrl);
   const name = script.split(/[\\/]/).pop().replace(/\.mjs$/, '');
   // a run named twice could be routed by one occurrence and executed by another: refused outright
@@ -432,9 +432,9 @@ export function redirectToPinned(moduleUrl, argv = process.argv.slice(2), { stde
   if (run.unresolved) { stderr(`${name}: ${run.unresolved}, so its run's Factory version cannot be established; nothing was run\n`); return { code: 2 }; }
   let found;
   try { found = resolvePinned(run.repo, run.ticket, moduleUrl, { rebuild }); } catch (e) {
-    // the run's state cannot be located or read: the script runs and reports it itself; one that acts on a run refuses
-    // through its own guarded read (readRunState / checkRuntime), which meets the same state
-    if (e?.code === 'state_unreadable' || e?.code === 'state_placement_ambiguous') return null;
+    // the run's state cannot be located or read: a read-only diagnostic command (the script's own `readOnly`) runs and
+    // reports it itself; anything else is refused like every other unresolvable pin
+    if ((e?.code === 'state_unreadable' || e?.code === 'state_placement_ambiguous') && readOnly(argv)) return null;
     stderr(`${name}: ${e.message}\n`);
     return { code: 2 }; // a refusal, as every refused gate and step of this skill (never 1: for some scripts 1 means a finding)
   }
