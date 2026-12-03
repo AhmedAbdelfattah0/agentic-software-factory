@@ -67,7 +67,7 @@ also not through unit-less nodes.
 - **Dead ends and the owner clearing path.** A post-freeze `unit_check_failed` (and a
   `unit_invalidation_storm` an older engine persisted; D11: none is raised now) are cleared only by `run-engine.mjs clear-unit --unit <u>`, which
   requires a trusted RUN-STATE authority event `{"run_id", "event": "UNIT_CLEAR", "unit",
-  "predecessor": <the unit's current evidence id, status.units.<u>.evidence.id>, "authorized_by",
+  "predecessor": <the unit's current evidence id, status.units.<u>.evidence.id>, "authorized_by" ("owner" or "owner:<detail>" since ASTF-133),
   "reason"}`. It follows the RETRY authority model: honoured only when the engine first observed the
   line with nothing dispatched able to run (a worker that appends one is an ownership violation; a
   line seen while something may run is untrusted, `unit_clear_unauthorized`, and the owner re-appends

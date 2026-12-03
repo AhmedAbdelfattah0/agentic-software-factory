@@ -9,7 +9,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { POSIX, fixture, passReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
 import { actorClass, authorizes, retryEvent, retryReserved, securityEvents, waiverState, observeAuthority } from './engine-authority.mjs';
@@ -19,8 +19,8 @@ const codes = (r) => (r.out?.judgments ?? []).map(j => j.code);
 const retryLine = (rx, predecessor, by) => ({ run_id: 'run-1', event: 'RETRY', review_execution: rx, predecessor, authorized_by: by });
 
 test('B-08 probe P4: a factory-classed drift RETRY is accepted and recorded with its class; an unclassed label authorizes nothing', { skip: WIN_SKIP }, (t) => {
-  // the fixture's base commit is empty, so its untracked input file is in the candidate: node a declares it as its read
-  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', reads: ['docs/in.txt'], writes: ['src/a.txt'] }] });
+  const fx = fixture(t, { commit: true });
+  rmSync(join(fx.repo, 'docs'), { recursive: true }); // the fixture's base commit is empty: drop its untracked input so the candidate is node a's work only
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.readState().authority_model, 2);
   assert.equal(fx.cli('drive').out.outcome, 'done');

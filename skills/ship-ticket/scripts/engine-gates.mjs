@@ -240,16 +240,17 @@ async function reviewGate(E, input, candidate) {
     if (!retry && found.forged) return gateNo('retry_unauthorized', [`a RETRY for ${input.review_execution} appeared while dispatched work could run, `
       + 'so it is not owner authority; once status shows nothing live, the owner re-appends a distinct RETRY (e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
-      + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused)`]);
+      + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
+      + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
     // ASTF-133 (B-08): after a recorded security failure of this execution a new review needs the OWNER's RETRY: a factory one
     // is refused (any other RETRY keeps the gate's existing rules below)
     if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
       if (retryReserved(S)) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: a review of this `
         + 'execution failed its security or attack outcome or a security-control row, or ended in an overflow FAIL, so a new review needs the owner\'s RETRY '
         + '(authorized_by "owner" or "owner:<detail>")']);
-      // a factory RETRY never brings paths outside the Design Contract into the frozen candidate (scope expansion is the owner's);
-      // a node's declared inputs (reads) are part of the approved plan too
-      const writes = Object.values(S.nodes).flatMap(n => [...n.writes, ...(n.reads ?? [])]);
+      // a factory RETRY never brings paths outside the Design Contract (every node's writes) into the frozen candidate: scope
+      // expansion, including an edit to a declared input, is the owner's
+      const writes = Object.values(S.nodes).flatMap(n => n.writes);
       const exact = [...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])];
       const outside = (baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []).filter(p => !exact.includes(p) && !writes.some(w => overlap(p, w)));
       if (outside.length) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would freeze path(s) outside every node's `
