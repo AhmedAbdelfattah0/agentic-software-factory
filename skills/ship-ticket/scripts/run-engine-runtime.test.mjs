@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
@@ -546,7 +546,9 @@ test('every CLI entry point is classified: how it names a run and what installed
 test('runLocator names a run by flags or by an approved plan path, never by a wrapped command\'s flags', (t) => {
   const fx = fixture(t, { commit: true });
   assert.deepEqual(runLocator(['check', '--repo', fx.repo, '--ticket', 'T-1']), { repo: fx.repo, ticket: 'T-1' });
-  assert.deepEqual(runLocator(['build', '--dag', fx.dagFile, '--plan', fx.planFile]), { repo: realpathSync(fx.repo), ticket: 'T-1' });
+  const byPlan = runLocator(['build', '--dag', fx.dagFile, '--plan', fx.planFile]);
+  // git names the repository by its long path (C:/Users/... on Windows, where the temp dir may be an 8.3 short name)
+  assert.deepEqual([resolve(byPlan.repo), byPlan.ticket], [resolve(realpathSync.native(fx.repo)), 'T-1']);
   assert.equal(runLocator(['run', '--class', 'heavy', '--', 'node', 'run-engine.mjs', 'drive', '--repo', fx.repo, '--ticket', 'T-1']), null);
   assert.equal(runLocator(['lint', join(fx.root, 'brief.md')]), null);
 });

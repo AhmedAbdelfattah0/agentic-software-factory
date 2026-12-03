@@ -58,7 +58,8 @@ function treeFiles(root, start) {
   const out = [];
   const walk = (dir) => {
     for (const name of readdirSync(dir).sort()) {
-      if (SKIPPED_NAMES.has(name)) continue;
+      // by name first: a test artifact can vanish between the listing and a stat (wave.test.mjs mutants)
+      if (SKIPPED_NAMES.has(name) || isTestFile(name)) continue;
       const abs = join(dir, name);
       const st = lstatSync(abs);
       if (st.isSymbolicLink()) throw coded('runtime_symlink', `${abs} is a symbolic link`);
