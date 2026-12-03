@@ -663,19 +663,21 @@ const NOT_RUN = new Set(['nothing_ran', 'held']);
  *   (`'unknown'`) keeps both its entry and its last `running` value, so a failed read never drops a slot or ownership protection;
  * - work that runs without an entry (resumed outside the supervisor, recovered) is ADOPTED: an entry is appended, even beyond the
  *   agreed number, because it already runs. Idle entries beyond the agreed number are then released, newest first;
- * - an entry ends only on positive evidence that it is not needed: the ticket is done, failed, waiting for the owner or prepared
- *   (or Blocked: the caller's state), or pending with nothing in flight and either not ready (a dependency failed after it
- *   started) or never dispatched (a first launch held, ran nothing, or gated by ASTF-142). The supervisor also ends one when a
- *   step parks with nothing in flight.
+ * - an entry ends only on positive evidence that it is not needed: the ticket is SHIPPED (`shipped`: the supervisor's journal
+ *   record after publication and CI verification, merged too under Automatic Merge; the engine's SHIP_READY keeps the entry while
+ *   the wave publishes), failed, waiting for the owner or prepared (or Blocked: the caller's state), or pending with nothing in
+ *   flight and either not ready (a dependency failed after it started) or never dispatched (a first launch held, ran nothing,
+ *   or gated by ASTF-142). The supervisor also ends one when a step parks with nothing in flight. Work after SHIPPED (owner merge,
+ *   deployment monitoring, tracker closure) holds no entry; corrective execution is admitted again like any task.
  * Launches wait only on RUNNING entries (`mayLaunch`), never on idle ones: no circular wait can form among reservations.
- * `nodes`: [{ id, state, evidence }] (state: this tick's readiness state, Blocked and ship-ready records overlaid); `opsOf(id)`:
- * the ticket's journal ops; `ready`: ids ready at tick start; `groupAlive(op)`; `taskOp(op)` false for publication and merge ops.
+ * `nodes`: [{ id, state, evidence, shipped }] (state: this tick's readiness state, Blocked and ship-ready records overlaid);
+ * `opsOf(id)`: the ticket's journal ops; `ready`: ids ready at tick start; `groupAlive(op)`; `publishing`: the wave publishes.
  */
-export function reconcileSlots({ entries, nodes, opsOf, ready, slots, groupAlive = () => true, taskOp = () => true }) {
+export function reconcileSlots({ entries, nodes, opsOf, ready, slots, groupAlive = () => true, publishing = false }) {
   const byId = new Map(nodes.map((n) => [n.id, n])), prior = new Map(entries.map((e) => [e.id, e]));
   const out = [];
   const facts = (id) => {
-    const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id).filter(taskOp);
+    const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id);
     const liveOp = ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o));
     const unknown = n.evidence === 'unknown' && !liveOp;
     const running = n.evidence === 'runs' || liveOp ? true : unknown ? (prior.get(id)?.running === true) : false;
@@ -685,7 +687,11 @@ export function reconcileSlots({ entries, nodes, opsOf, ready, slots, groupAlive
   };
   for (const e of entries) {
     const { n, ops, running, unknown, inFlight } = facts(e.id);
-    const needed = running || unknown || (n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops))));
+    // SHIPPED is the slot's release milestone (PO 2026-12-03): the engine's SHIP_READY keeps the entry while the wave publishes
+    // (publication, CI verification and, under Automatic Merge, the merge run inside it) until the supervisor records the ticket
+    // shipped (`shipped`: its journal ship-ready record). Without publication nothing follows SHIP_READY: the owner hands over
+    const executing = !n.shipped && ((n.state === 'ship_ready' && publishing) || (n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops)))));
+    const needed = running || unknown || executing;
     if (needed) out.push({ id: e.id, running });
   }
   for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true }); // adopted: it already runs

@@ -259,8 +259,8 @@ const S = {
     for (const f of ['reconcileSlots', 'grantable', 'mayLaunch', 'ownsOverlap']) assert.equal(typeof m[f], 'function', `wave.mjs exports ${f}`);
     const op = (o) => ({ op_id: 'x', state: 'recorded', ...o });
     const ran = [op({ pid: 7, result: { outcome: 'ran' } })], liveOp = [op({ state: 'acted', pid: 8, pgid: 8 })], intent = [op({ state: 'intent' })];
-    const R = (entries, nodes, ops = {}, { ready = nodes.map((n) => n.id), slots = 2, alive = () => true, taskOp } = {}) =>
-      m.reconcileSlots({ entries, nodes, opsOf: (id) => ops[id] ?? [], ready: new Set(ready), slots, groupAlive: alive, ...(taskOp ? { taskOp } : {}) });
+    const R = (entries, nodes, ops = {}, { ready = nodes.map((n) => n.id), slots = 2, alive = () => true, publishing = false } = {}) =>
+      m.reconcileSlots({ entries, nodes, opsOf: (id) => ops[id] ?? [], ready: new Set(ready), slots, groupAlive: alive, publishing });
     const E = (id, running = false) => ({ id, running });
     const N = (id, state = 'pending', evidence = 'idle') => ({ id, state, evidence });
     assert.deepEqual(R([E('A')], [N('A')], { A: ran }), [E('A')], 'started, between ops: kept');
@@ -268,6 +268,7 @@ const S = {
     assert.deepEqual(R([E('A', true)], [N('A', 'corrupt', 'unknown')], { A: ran }), [E('A', true)], 'an unreadable ticket keeps its entry AND its last running value');
     assert.deepEqual(R([E('A', true)], [N('A', 'waiting_owner', 'unknown')], { A: ran }), [E('A', true)], 'an overlay (unbound, Blocked) never erases an unknown read');
     assert.deepEqual(R([], [N('A', 'corrupt', 'unknown')], { A: ran }), [], 'unknown without an entry takes none');
+    assert.deepEqual(R([E('A')], [N('A', 'corrupt', 'unknown')], { A: ran }), [E('A')], 'an idle holder read as unknown keeps its entry');
     assert.deepEqual(R([], [N('A', 'running', 'runs')]), [E('A', true)], 'running work without an entry is adopted');
     assert.deepEqual(R([], [N('A', 'failed', 'idle')], { A: liveOp }), [E('A', true)], 'a launched task op still running is adopted whatever the state reads');
     assert.deepEqual(R([], [N('A', 'failed', 'idle')], { A: liveOp }, { alive: () => false }), [], 'an op whose group is gone runs nothing');
@@ -275,7 +276,12 @@ const S = {
     assert.deepEqual(R([E('A')], [N('A')], { A: intent }, { ready: [] }), [], 'a gated, never-dispatched ticket gives its entry up');
     assert.deepEqual(R([E('A')], [N('A')], { A: [op({ pid: 9, result: { outcome: 'held' } })] }), [], 'a first launch held by the claim store keeps no entry');
     assert.deepEqual(R([E('A')], [N('A')], { A: ran }, { ready: [] }), [], 'started, then a dependency failed: released');
-    assert.deepEqual(R([E('A')], [N('A')], { A: [op({ state: 'intent', spec_kind: 'publish' })] }, { taskOp: (o) => o.spec_kind !== 'publish' }), [], 'an in-flight publication op is no task work');
+    // SHIPPED, not SHIP_READY, releases the slot (PO 2026-12-03): publication, CI verification and the merge run inside it
+    assert.deepEqual(R([E('A')], [N('A', 'ship_ready')], { A: ran }, { publishing: true }), [E('A')], 'SHIP_READY in a publishing wave keeps the slot');
+    assert.deepEqual(R([E('A')], [{ ...N('A', 'ship_ready'), shipped: true }], { A: ran }, { publishing: true }), [], 'SHIPPED (the journal record) releases it');
+    assert.deepEqual(R([E('A')], [{ ...N('A', 'merged'), shipped: true }], { A: ran }, { publishing: true }), [], 'merged and recorded: released');
+    assert.deepEqual(R([E('A')], [N('A', 'ship_ready')], { A: ran }), [], 'without publication nothing follows SHIP_READY: the owner hands over');
+    assert.deepEqual(R([E('A')], [N('A', 'ship_ready')], { A: [op({ state: 'acted', pid: 8, pgid: 8, spec_kind: 'publish' })] }, { publishing: true }), [E('A', true)], 'a publication op in flight is task work');
     // adoption above the agreed number: idle entries go, newest first; running entries drain by themselves
     assert.deepEqual(R([E('A'), E('B')], [N('A'), N('B'), N('C', 'running', 'runs')], { A: ran, B: ran }), [E('A'), E('C', true)], 'the newest idle entry gives way');
     assert.deepEqual(R([E('A', true), E('B', true)], [N('A', 'running', 'runs'), N('B', 'running', 'runs'), N('C', 'running', 'runs')], {}, { slots: 2 }).length, 3, 'running work is never undone');
@@ -678,23 +684,24 @@ const MUTANTS = [
   ['start-not-verified', "if (!sc.ok) return { ok: false, reason: 'start_check_failed:' + sc.errors.map((x) => x.code).join(',') };", '', ['binding_line_rules']],
   ['unlisted-plan-ignored', 'const ok = Object.values(tickets).every((x) => x.ok) && claimed.length === 0;', 'const ok = Object.values(tickets).every((x) => x.ok);', ['unlisted_plan_claiming_the_wave_is_refused']],
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
-  ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return { state: 'corrupt', reason: 'ship_ready_unverified' };", '', ['ticket_state_from_status']],
-  ['failure-hidden', 'if (failed) return { state: \'failed\', reason: failed };', '', ['ticket_state_from_status']],
+  ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });", '', ['ticket_state_from_status']],
+  ['failure-hidden', "if (failed) return withLive({ state: 'failed', reason: failed });", '', ['ticket_state_from_status']],
   ['idle-entry-blocks-launch', "const others = entries.filter((e) => e.id !== id && isRunning(e.id));", "const others = entries.filter((e) => e.id !== id);", ['reservations']],
   ['launch-ignores-capacity', "if (others.length + 1 > slots) return 'held_slot';", '', ['reservations']],
   ['launch-ignores-owns', "return others.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;", 'return null;', ['reservations']],
   ['launch-without-entry', "if (!entries.some((e) => e.id === id)) return 'held_slot';\n  const others", "  const others", ['reservations']],
   ['grant-ignores-capacity', "if (entries.length >= slots) return 'held_slot';", '', ['reservations']],
   ['grant-ignores-idle-owns', "return entries.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;\n}", "return null;\n}", ['reservations']],
-  ['unknown-drops-entry', "const needed = running || unknown || (", "const needed = running || (", ['reservations']],
+  ['unknown-drops-entry', "const needed = running || unknown || executing;", "const needed = running || executing;", ['reservations']],
   ['unknown-forgets-running', ": unknown ? (prior.get(id)?.running === true) : false;", ": false;", ['reservations']],
   ['no-adoption', "for (const n of nodes) if (!prior.has(n.id) && facts(n.id).running) out.push({ id: n.id, running: true });", '', ['reservations']],
   ['no-overflow-trim', "for (let i = out.length - 1; out.length > slots && i >= 0; i--) if (!out[i].running) out.splice(i, 1);", '', ['reservations']],
   ['trim-running', "if (!out[i].running) out.splice(i, 1);", "out.splice(i, 1);", ['reservations']],
+  ['released-at-ship-ready', "const executing = !n.shipped && ((n.state === 'ship_ready' && publishing) ||", "const executing = !n.shipped && ((false) ||", ['reservations']],
+  ['shipped-ignored', "const executing = !n.shipped && (", "const executing = (", ['reservations']],
   ['stranded-entry', "(n.state === 'pending' && (inFlight || (ready.has(e.id) && dispatchedOps(ops))))", "(n.state === 'pending' && (inFlight || dispatchedOps(ops)))", ['reservations']],
   ['gated-intent-kept', "const inFlight = ops.some((o) => o.state !== 'recorded' && (o.pid || ready.has(id)));", "const inFlight = ops.some((o) => o.state !== 'recorded');", ['reservations']],
   ['dead-group-runs', "o.pid && groupAlive(o));\n    const unknown", "o.pid);\n    const unknown", ['reservations']],
-  ['publication-is-task', "const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id).filter(taskOp);", "const n = byId.get(id) ?? { state: 'corrupt', evidence: 'unknown' }, ops = opsOf(id);", ['reservations']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['reservations']],
   ['owns-case-sensitive', ".toUpperCase().toLowerCase().split('/')", ".split('/')", ['reservations']],
   ['owns-unnormalized', "String(p).normalize('NFD').toUpperCase()", "String(p).toUpperCase()", ['reservations']],
@@ -703,7 +710,7 @@ const MUTANTS = [
   ['stale-work-is-live', "const live = recorded && workAlive !== false;", 'const live = recorded;', ['ticket_state_from_status']],
   ['live-sibling-hidden', "const withLive = (r) => (live ? { ...r, work_live: true } : r);", 'const withLive = (r) => r;', ['ticket_state_from_status']],
   ['heavy-slots-ignored', "if (n.class === 'heavy' && heavyBusy >= slots)", 'if (false)', ['heavy_slots_and_reservations', 'priority_orders_admission']],
-  ['reservation-ignored', 'if (n.owns.some((o) => owned.has(o)))', 'if (false)', ['heavy_slots_and_reservations']],
+  ['reservation-ignored', 'if (n.owns.some((o) => owned.some((p) => ownsOverlap(o, p))))', 'if (false)', ['heavy_slots_and_reservations', 'reservations']],
 ];
 
 // a mutant whose only killer cannot run on this platform is not applicable here (root-name-trimmed: no trailing-space names on Windows)

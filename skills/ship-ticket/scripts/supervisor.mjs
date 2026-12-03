@@ -903,12 +903,13 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const readySet = new Set(ready);
       const stepped = new Set();
       const ownsOf = (k) => byKey.get(k)?.owns ?? [];
-      const taskOp = (o) => !(o.spec_kind === 'publish' || isMergeOp(o)); // publication and merge ops are no task work
+      const taskOp = () => true; // ASTF-143 (PO: slot until SHIPPED): publication, CI verification and merge run inside the task slot
       const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;
       const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
       const reconcile = () => {
         J.doc.slots = reconcileSlots({ entries: Array.isArray(J.doc.slots) ? J.doc.slots : [], nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x),
-          evidence: nodeStates[x.id].evidence })), opsOf: (k) => opsOf(J, k), ready: readySet, slots, groupAlive, taskOp });
+          evidence: nodeStates[x.id].evidence, shipped: Boolean(J.doc.ship_ready[x.id]) })), opsOf: (k) => opsOf(J, k), ready: readySet, slots, groupAlive,
+          publishing: ctx.publication === 'pull_request' });
         return J.doc.slots;
       };
       const isRunning = (k) => (J.doc.slots.find((e) => e.id === k)?.running === true) || opsOf(J, k).some((o) => taskOp(o) && o.state !== 'recorded' && o.pid && groupAlive(o));
@@ -963,7 +964,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (held.length) out.held = Object.fromEntries(held.map((h) => [h.id, h.reason]));
       // a done ticket's publication needs no task slot; any TASK launch its step would make (a settle drive, say) goes through
       // launchGate like any other: granted only into a free slot without `owns` overlap, then mayLaunch
-      for (const key of publishable) if (!stepped.has(key)) await step(key);
+      // a ticket the engine reports SHIP_READY publishes inside its task slot (PO: the slot is released at SHIPPED, not SHIP_READY):
+      // a holder continues; one without an entry is granted a free slot first, like any task
+      for (const key of publishable) {
+        if (stepped.has(key)) continue;
+        const held = launchGate(key);
+        if (held) { out.tickets[key] = held; continue; }
+        await step(key);
+      }
       ctx.taskGate = null;
       reconcile();
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id) };
