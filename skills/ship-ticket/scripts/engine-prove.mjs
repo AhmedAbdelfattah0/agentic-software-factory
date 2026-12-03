@@ -290,6 +290,10 @@ export function consumeRerun(E) {
   if (!hold) return;
   E.proofRerun = undefined;
   hold.rerun = { seq: E.S.seq, classification: 'transient_infrastructure' };
+  // the stored proof of this code is what the diagnosed run replaces: unbound in the same commit, so a crash before the caller binds
+  // the new result leaves no proof (the next call runs one) rather than the old result with the diagnosis already spent
+  const lp = E.S.local_proof;
+  if (lp?.candidate_id === hold.candidate_id) E.S.local_proof = { ...lp, candidate_id: null, dropped: ['diagnosed_rerun'] };
   note(E.S, 'PROOF_RERUN_DIAGNOSED', { failure: hold.id });
 }
 
