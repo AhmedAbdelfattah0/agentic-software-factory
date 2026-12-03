@@ -290,7 +290,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   // every stage obligation deferred past this stage (still open)
   // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate
   let waivers = [];
-  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === (S.run_id ?? t.run_id)); } catch { waivers = []; }
+  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === t.run_id); } catch { waivers = []; } // the PUBLISHED run's
   out.push(waivers.length ? `Security rows not verified (waived): ${capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)).join('; ')}.`
     : 'Security rows not verified (waived): none recorded.');
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
@@ -458,6 +458,8 @@ export function claimPublication(ctx, t) {
 }
 
 export async function publishStep(J, ctx, t, S, n, sup) {
+  // the engine state read for this step is the PUBLISHED run's (state lookup is by ticket; a later run is another publication)
+  if (typeof S?.run_id === 'string' && typeof t?.run_id === 'string' && S.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${S.run_id}, the publication is run ${t.run_id}` };
   const owned = claimPublication(ctx, t);
   if (owned) return owned;
   const pre = publishPreconditions(S, n);

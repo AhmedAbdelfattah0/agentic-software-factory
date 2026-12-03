@@ -970,7 +970,7 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   const d = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({}), waiver({ control: 'other', candidate: 'b'.repeat(64) })], untrusted: [{ line: waiver({ control: 'forged' }) }] },
     stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
   assert.ok(!d.includes('forged') && !d.includes('plan-3b:other'), 'only trusted waivers of this candidate');
-  const otherRun = publishBody(t, pre, target, { ...S, run_id: 'run-T1', authority: { trusted: [waiver({ run_id: 'old-run', control: 'old-exception' })] } }, withEvents);
+  const otherRun = publishBody(t, pre, target, { ...S, run_id: 'old-run', authority: { trusted: [waiver({ run_id: 'old-run', control: 'old-exception' })] } }, withEvents);
   assert.ok(!otherRun.includes('old-exception'), 'a trusted waiver of ANOTHER run is not this run\'s');
   // the final body stays bounded AFTER defusal and notices (defusal lengthens `#word` tokens)
   const tokens = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'#a '.repeat(300)}-${i}.ts`) } } }, PLAN_155);

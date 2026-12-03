@@ -203,7 +203,7 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
 const defaultDeps = () => ({
   verifyWave, readTicket, stackedDeps,
   readManifest: (file) => parseManifest(readFileSync(file, 'utf8')),
-  readStateRaw: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? readFileSync(P.state, 'utf8') : null; } catch { return null; } }, // ASTF-155: byte comparison
+  readStateRaw: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? readFileSync(P.state) : null; } catch { return null; } }, // ASTF-155: a Buffer (exact bytes)
   readState: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? JSON.parse(readFileSync(P.state, 'utf8')) : null; } catch { return null; } },
   runDir: (t) => { const P = enginePaths(t.worktree, t.key, { prefer: 'durable' }); return P.placement === 'durable' ? join(P.dir, 'supervisor') : join(P.dir, `${t.key}.supervisor`); },
   repoOf: (t) => repoId(realpathSync(commonGitDir(t.worktree))),
@@ -824,7 +824,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
-    publicationOwner: { id: `wave:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${String(x.run_id).replace(/[^A-Za-z0-9._-]/g, '_')}.owner`) }, // ASTF-155: one owner per run (canonical journal path; the claim is the run's)
+    publicationOwner: { id: `wave:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${createHash('sha256').update(String(x.run_id)).digest('hex').slice(0, 24)}.owner`) }, // ASTF-155: one owner per run (canonical journal path; the claim is the run's)
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -1169,9 +1169,9 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
   }
   mkdirSync(paths.dir, { recursive: true });
   // its own op-file directory: a wave tick of the same ticket can never overwrite this entry's spec, marker or result files
-  const ownDeps = { ...deps, runDir: (x) => join(deps.runDir(x), 'publish') };
+  const ownDeps = { ...deps, runDir: (x) => join(deps.runDir(x), 'publish', id) }; // per journal (repo, ticket, run): never another run's markers
   const ctx = { deps: ownDeps, publication: 'pull_request', ticket: (k) => (k === ticket ? t : null), manifest: null, launch, act, repo: (x) => deps.repoOf(x),
-    publicationOwner: { id: `single:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${String(x.run_id).replace(/[^A-Za-z0-9._-]/g, '_')}.owner`) } };
+    publicationOwner: { id: `single:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${createHash('sha256').update(String(x.run_id)).digest('hex').slice(0, 24)}.owner`) } }; // a digest of the EXACT run id (case-insensitive volumes)
   return withJournal(paths, id, async (J) => {
     const binding = { kind: 'publish', ticket, run_id: runId, repo: repoId, worktree, branch, candidate: pre.candidate, ...(target ? { publish_target: target } : {}) };
     if (!J.doc.binding) { J.doc.binding = binding; await J.commit('after-publish-bind'); }
@@ -1216,11 +1216,14 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
       // ONE consistent view per step: the state, the accepted view of THAT state, and the state again unchanged (a successor
       // accepted while next() ran can never authorize a step taken with the predecessor's state)
       // the raw bytes from the SAME source readState reads (an injected readState without its raw twin is compared as JSON)
-      const raw = () => (depsIn.readState && !depsIn.readStateRaw ? JSON.stringify(deps.readState(t)) : deps.readStateRaw(t));
+      // ONE snapshot: the step's state is parsed from the exact bytes read, and a second read must be byte-equal (Buffer.equals)
+      const raw = () => { const b = depsIn.readState && !depsIn.readStateRaw ? JSON.stringify(deps.readState(t)) : deps.readStateRaw(t); return b === null || b === undefined ? null : Buffer.from(b); };
       const before = raw();
-      const S = deps.readState(t);
+      let S = null;
+      try { S = before ? JSON.parse(before.toString('utf8')) : null; } catch { S = null; }
       const n = await next();
-      if (before === null || raw() !== before || JSON.stringify(S) !== JSON.stringify(JSON.parse(before))) { if (++moves > 3) return result(2, { outcome: 'publishing', reason: 'the engine state kept moving: run publish again', journal: paths.file }); continue; }
+      const after = raw();
+      if (!before || !S || !after || !after.equals(before)) { if (++moves > 3) return result(2, { outcome: 'publishing', reason: 'the engine state kept moving: run publish again', journal: paths.file }); continue; }
       // a successor candidate accepted DURING this call is never published under this journal's binding
       if (S?.ship_ready?.candidate_id !== B.candidate) return refused('publish_candidate_changed', `SHIP_READY moved to ${S?.ship_ready?.candidate_id ?? 'nothing'} during publication of ${B.candidate}`);
       steps += 1;
