@@ -154,7 +154,9 @@ export function verifyApproval(repoRoot, approval) {
  * recorded already (one repair per review execution). Returns the authority used ('engine' | 'run-log').
  */
 export function verifyReviewExecution(repoRoot, approval, reviewExecution, writes) {
-  const r = spawnSync('git', ['rev-parse', '--git-path', 'ai-skills/ship-ticket'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  // ASTF-189: the engine state of the repository at `repoRoot`, never one an ambient GIT_* points at
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const r = spawnSync('git', ['rev-parse', '--git-path', 'ai-skills/ship-ticket'], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) fail('REPAIR needs a Git repository with engine state or a run log');
   const dir = resolve(repoRoot, r.stdout.trim());
   let placed = null;
