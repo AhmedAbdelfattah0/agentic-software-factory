@@ -66,6 +66,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { planNarrativeDigest } from './engine-dag.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -186,40 +187,60 @@ export function publishTitle(planText, key) {
   // eslint-disable-next-line no-control-regex
   let title = h.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!title.includes(key)) title = title ? `${key}: ${title}` : key;
-  return title.slice(0, TITLE_MAX);
+  return defuseClosingKeywords(title).slice(0, TITLE_MAX); // ASTF-155: a title can become merge-commit text
 }
 
-/** ASTF-155: at most this many characters of one plan section in the PR body. */
+/** ASTF-155: at most this many characters of one plan section, and of the whole body (GitHub refuses a body over 65536). */
 const SECTION_MAX = 4000;
+export const BODY_MAX = 60000;
 /**
- * A GitHub closing reference ("Fixes #12", "closes owner/repo#3", "resolves https://github.com/o/r/issues/4") is defused by an
- * inserted word: the PR never closes a ticket or issue by itself (ship.md "Complete the tracker item", ASTF-132).
+ * Defuse every reference that could CLOSE or TRANSITION a ticket or issue when this text becomes PR, commit or merge-commit
+ * text (ship.md "Complete the tracker item", ASTF-132: the PR closes nothing):
+ *   - a GitHub closing keyword before an issue reference ("Fixes #12", "closes:#3", "resolves owner/repo#4", "fix https://github.com/o/r/issues/5");
+ *   - a Jira Smart Commit command: any `#<word>` command (a workflow transition of any name, #comment, #time).
+ * The keyword or `#` stays readable; a word inserted after it breaks the syntax.
  */
-export const defuseClosingKeywords = (text) => String(text ?? '').replace(
-  /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)(?=(?:[\w.-]+\/[\w.-]+)?#\d|https?:\/\/\S+\/(?:issues|pull)\/\d)/gi, '$1 (reference only)$2')
-  // a Jira smart-commit transition command (`KEY-1 #close`, `#resolve`, `#done`) is defused the same way
-  .replace(/(^|\s)#(close[sd]?|resolve[sd]?|done)\b/gi, '$1(command defused: $2)');
-/** The body of the plan section whose `## ` heading matches `re` (up to the next `## ` heading), trimmed; '' when absent. */
+export const defuseClosingKeywords = (text) => String(text ?? '')
+  .replace(/\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s*)(?=(?:[\w.-]+\/[\w.-]+)?#\d|https?:\/\/\S+\/(?:issues|pull)\/\d)/gi, '$1 (reference only)$2')
+  .replace(/(^|[^\w#&/])#([A-Za-z][\w-]*)/gm, '$1(command defused) $2');
+/** Whether text carries a closing reference or a Smart Commit command (the commit check refuses such a SHIP commit message). */
+export const hasClosingReference = (text) => defuseClosingKeywords(text) !== String(text ?? '');
+/** The plan narrative: the RUN-STATE block (engine events) removed, so no event text is rendered as plan content. */
+const narrativeOf = (planText) => {
+  const t = String(planText ?? '').replace(/\r\n/g, '\n');
+  const b = t.indexOf('<!-- RUN-STATE:BEGIN -->'), e = t.indexOf('<!-- RUN-STATE:END -->');
+  return b >= 0 && e > b ? t.slice(0, b) + t.slice(e + '<!-- RUN-STATE:END -->'.length) : t;
+};
+/** The body of the plan's `## ` section whose title matches `re`, up to the next `#`/`##` heading OUTSIDE a code fence; '' when absent. */
 export function planSection(planText, re) {
-  const lines = String(planText ?? '').replace(/\r\n/g, '\n').split('\n');
-  const i = lines.findIndex((l) => /^##\s/.test(l) && re.test(l.replace(/^##\s+/, '')));
-  if (i < 0) return '';
-  const j = lines.findIndex((l, k) => k > i && /^##?\s/.test(l));
-  const body = lines.slice(i + 1, j < 0 ? undefined : j).join('\n').trim();
-  return body.length > SECTION_MAX ? `${body.slice(0, SECTION_MAX)}\n\n(truncated; the full section is in ${'the approved plan'})` : body;
+  const lines = narrativeOf(planText).split('\n');
+  let fence = false, start = -1, end = lines.length;
+  for (let k = 0; k < lines.length; k++) {
+    if (/^\s*(```|~~~)/.test(lines[k])) { fence = !fence; continue; }
+    if (fence) continue;
+    if (start < 0) { if (/^##\s/.test(lines[k]) && re.test(lines[k].replace(/^##\s+/, ''))) start = k; continue; }
+    if (/^##?\s/.test(lines[k])) { end = k; break; }
+  }
+  if (start < 0) return '';
+  const body = lines.slice(start + 1, end).join('\n').trim();
+  return body.length > SECTION_MAX ? `${body.slice(0, SECTION_MAX)}\n\n(truncated; the full section is in the approved plan)` : body;
 }
 const NR = '_not recorded_';
+// the plan template's own headings (plan.md: "## 1. What & why", "## 3. Risks & unknowns") first, then common synonyms
+const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
+const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
+const firstSection = (planText, res) => { for (const re of res) { const x = planSection(planText, re); if (x) return x; } return ''; };
 /**
- * ASTF-155 (B32): the PR body, built ONLY from the approved plan and the engine's own records, deterministic for one candidate
- * (no clock, no host data), so a resumed publication re-creates byte-identical text and the PR can be verified against it.
- * Sections: objective, changes, verification, review, security, limitations. A missing source is printed as not recorded,
- * never as a pass. Plan text is defused of closing keywords: the PR closes no ticket.
+ * ASTF-155 (B32): the PR body, built ONLY from the approved plan (its narrative, RUN-STATE removed) and the engine's own records,
+ * deterministic for one candidate (no clock, no host data), so a resumed publication re-creates the same bytes and the PR is
+ * verified against them. Sections: objective, changes, verification, review, security, limitations. A missing source is printed
+ * as not recorded, never as a pass. The whole body is defused of closing references and capped at BODY_MAX.
  */
 export function publishBody(t, pre, target, S = {}, planText = '') {
   const X = pre.candidate;
   const out = [`Ticket ${t.key} (reference only: this PR closes no ticket), run ${t.run_id}.`, ''];
-  const objective = planSection(planText, /^objective\b/i) || planSection(planText, /^(goal|summary|problem)\b/i);
-  out.push('## Objective', '', objective ? defuseClosingKeywords(objective) : NR, '');
+  const objective = firstSection(planText, OBJECTIVE);
+  out.push('## Objective', '', objective || NR, '');
   const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string'))].sort();
   out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
     writes.length ? `Approved write set: ${writes.map((w) => `\`${w}\``).join(', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`, '');
@@ -229,25 +250,36 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   if (!cmds.length) out.push(`Local proof of this candidate: ${NR}.`);
   else for (const c of cmds) out.push(`- \`${String(c?.name ?? 'command')}\`: ${c?.result === 'pass' ? 'pass' : `**${String(c?.result ?? 'unknown')}**`}${Number.isInteger(c?.exit_code) ? ` (exit ${c.exit_code})` : ''}`);
   // ASTF-183: a proof of this candidate that failed before SHIP_READY stays visible with its diagnosis (append-only record)
-  const failures = (Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((f) => f?.candidate_id === X);
-  for (const f of failures) {
+  for (const f of (Array.isArray(S.proof_failures) ? S.proof_failures : []).filter((x) => x?.candidate_id === X)) {
     const names = (Array.isArray(f.failed) ? f.failed : []).map((x) => `\`${String(x?.name ?? '?')}\` (${String(x?.class ?? 'unclassified')})`).join(', ') || 'unnamed';
     const dx = (Array.isArray(f.diagnoses) ? f.diagnoses : []).map((d) => String(d?.classification ?? 'undiagnosed')).join(', ');
     out.push(`- earlier failed proof ${String(f.id ?? '')} (${String(f.phase ?? 'unknown phase')}): ${names}; diagnosis: ${dx || 'none recorded'}${f.rerun ? '; re-run' : ''}`);
   }
   out.push(`SHIP_READY: engine seq ${pre.ship_ready_seq ?? NR}.`, '');
-  const rv = (Array.isArray(S.review_chain) ? S.review_chain : []).filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'PASS' && r.candidate_id === X).at(-1);
-  const rounds = (Array.isArray(S.review_chain) ? S.review_chain : []).filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'FAIL').length;
-  out.push('## Review', '', rv ? `${rv.kind} review PASS (${String(rv.review_execution ?? 'execution not recorded')}) of this candidate; earlier failed rounds: ${rounds}.` : `Review PASS of this candidate: ${NR}.`,
-    `Independent second opinion: ${rv?.second_opinion_outcome ? `${String(rv.second_opinion_outcome)}${rv.second_opinion_route ? ` (${String(rv.second_opinion_route)})` : ''}` : NR}.`, '');
-  out.push('## Security', '', `Security outcome of the passing review: ${rv?.security_outcome ? String(rv.security_outcome) : NR}.`, '');
-  const limits = planSection(planText, /^(known )?limitations?\b/i) || planSection(planText, /^(residuals?|risks?)\b/i);
-  out.push('## Limitations', '', limits ? defuseClosingKeywords(limits) : `None stated in the plan (${NR}).`, '');
+  const chain = Array.isArray(S.review_chain) ? S.review_chain : [];
+  const rv = chain.filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'PASS' && r.candidate_id === X).at(-1);
+  const rounds = chain.filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'FAIL').length;
+  out.push('## Review', '', rv ? `${rv.kind} review PASS (${String(rv.review_execution ?? 'execution not recorded')}) of this candidate; earlier failed rounds: ${rounds}.` : `Review PASS of this candidate: ${NR}.`);
+  // the original review record carries the second opinion's route (the review gate refuses a review without one); its verdict
+  // only under recordVerdicts. The findings of every recorded round, by disposition, with nothing claimed beyond the record.
+  out.push(`Independent second opinion: ${rv?.second_opinion_route ? `route ${String(rv.second_opinion_route)}${rv.second_opinion_outcome ? `, ${String(rv.second_opinion_outcome)}` : ' (required by the review gate; verdict not recorded)'}` : NR}.`);
+  const findings = chain.flatMap((r) => (Array.isArray(r?.findings) ? r.findings : []));
+  if (findings.length) {
+    const by = {};
+    for (const f of findings) { const k = `${String(f?.severity ?? 'unknown')} ${String(f?.disposition ?? 'undisposed')}`; by[k] = (by[k] ?? 0) + 1; }
+    out.push(`Findings across the review rounds: ${Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`).join(', ')}.`);
+  }
+  out.push('');
+  const re = S.security?.reassessed;
+  out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`, '');
+  const limits = firstSection(planText, LIMITS);
+  out.push('## Limitations', '', limits || `None stated in the plan (${NR}).`, '');
   out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
-  return out.join('\n');
+  const body = defuseClosingKeywords(out.join('\n'));
+  return body.length > BODY_MAX ? `${body.slice(0, BODY_MAX)}\n\n(truncated at ${BODY_MAX} characters; the full record is in the run's engine state and the approved plan)\n` : body;
 }
-/** ASTF-155: the digest a PR body is verified by (line ends and trailing whitespace normalized: GitHub may rewrite them). */
-export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').trim()).digest('hex');
+/** ASTF-155: the digest a PR body is verified by. Only transport differences are normalized: CRLF and terminal newlines. */
+export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '')).digest('hex');
 
 /** Paths of `git status --porcelain=v1 -z --untracked-files=all` output (renames give both paths). */
 export function statusPaths(stdout) {
@@ -303,6 +335,12 @@ export function bindContent(s, { oid = null } = {}) {
   if (h.parents.length !== 1 || h.parents[0] !== s.merge_base)
     return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded merge base ${s.merge_base}`, facts };
   if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
+  // ASTF-155: the SHIP commit message becomes merge-commit text; a closing reference or Smart Commit command in it would close
+  // or transition a ticket on push or merge (ASTF-132). Parked before the push (amend the unpushed message), refused after.
+  const msg = git(s.worktree, ['log', '-1', '--format=%B', h.head], 30000);
+  if (msg.status !== 0) return { ok: false, outcome: 'not_applied', code: 'head_unreadable', reason: 'git log of the SHIP commit failed' };
+  if (hasClosingReference(msg.stdout)) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_message_closes',
+    reason: `the SHIP commit message carries a closing reference or a Smart Commit command; reword it (the commit is not pushed yet): ${defuseClosingKeywords(msg.stdout).split('\n')[0].slice(0, 200)}`, facts };
   let c;
   try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
   if (typeof c?.candidate_id !== 'string') return { ok: false, outcome: 'not_applied', code: 'candidate_unreadable', reason: String(c?.reason ?? 'unknown') };
@@ -414,8 +452,14 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   // 3. the PR (only after the push is recorded)
   ({ g, prior } = cur('pr'));
   if (!prior || isWaiting(prior)) {
+    // ASTF-155: the plan text is rendered only when it IS the approved plan (its narrative digest equals the run's plan_digest);
+    // any other bytes leave the title the key alone and the plan sections not recorded, never another plan's words
     let title = t.key, planText = '';
-    try { planText = readFileSync(join(t.worktree, t.plan), 'utf8'); title = publishTitle(planText, t.key); } catch { /* the key alone */ }
+    try {
+      const text = readFileSync(join(t.worktree, t.plan), 'utf8');
+      let d = null; try { d = planNarrativeDigest(text); } catch { /* no RUN-STATE block: not an approved plan */ }
+      if (typeof S.plan_digest === 'string' && d === S.plan_digest) { planText = text; title = publishTitle(text, t.key); }
+    } catch { /* unreadable: the key alone */ }
     // the body is deterministic for this candidate (a re-run rebuilds the same bytes) and its digest is in the intent: the PR
     // is adopted or recorded only when its body is this one (ASTF-155 "verified body")
     const body = publishBody(t, pre, target, S, planText);

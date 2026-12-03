@@ -11,7 +11,7 @@
  *
  * CLI (exit 0 done, 2 refused, 1 usage):
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
- *   supervisor.mjs publish --ticket <KEY> --run-id <id> --worktree <dir> --plan <path> --branch <name> [--remote <name>] [--state-dir <dir>]
+ *   supervisor.mjs publish --repo <work tree> --ticket <KEY> --run-id <id> --last <fresh drive output JSON> [--remote <name>] [--state-dir <dir>]
  *                          ASTF-155: the normal single-ticket SHIP handoff (publishTicket): publishStep + settlePublish, no wave
  *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
  *   supervisor.mjs install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]
@@ -96,7 +96,7 @@ import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -1055,84 +1055,122 @@ const runtimeIsOwn = (S) => { try { checkRuntime(S, import.meta.url); return tru
 
 // ---------------------------------------------------------------------------------------------------- single-ticket publication
 
-/** ASTF-155: the steps one `publish` call runs before it returns `publishing` (a re-run continues; never an elapsed-time bound). */
+/** ASTF-155: the steps one `publish` call runs, and how long it waits for a running child, before it returns `publishing`. */
 export const PUBLISH_STEPS_MAX = 24;
+export const PUBLISH_WAIT_MS = 120 * 1000;
 const SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 
-/**
- * The publication target of a run with no pinned repository identity (the default config), resolved ONCE from the work tree:
- * the remote's one github.com repository (strict parse) and the base branch (config.base when it names a branch, else the
- * remote's default branch). -> { ok: true, target: { remote, identity, base } } | { ok: false, code, reason }.
- */
-export function resolvePublishTarget(t, S, remote) {
-  const r = remoteIdentity(t.worktree, remote);
+/** The remote's ONE github.com repository (strict parse of its one URL) -> { ok, identity } | { ok: false, code, reason }. */
+export function publishIdentity(worktree, remote) {
+  const r = remoteIdentity(worktree, remote);
   if (!r.ok) return { ok: false, code: 'publish_target_unbound', reason: r.reasons?.[0] ?? r.code };
   const slug = strictGithub(r.identity?.url ?? '')?.slug;
-  if (!slug) return { ok: false, code: 'publish_target_unbound', reason: `remote ${remote} names no github.com repository: publish this ticket by the host's own tools (ship.md "Open and link the PR")` };
-  let base = typeof S?.config?.base === 'string' && S.config.base !== 'HEAD' ? S.config.base : null;
-  if (!base) {
-    const ls = spawnSync('git', ['-C', t.worktree, 'ls-remote', '--symref', '--', remote, 'HEAD'], { encoding: 'utf8', timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-    base = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(ls.stdout ?? '')?.[1] ?? null;
-    if (!base) return { ok: false, code: 'publish_target_unbound', reason: `the default branch of ${remote} could not be read (ls-remote --symref exit ${ls.status ?? ls.error?.code})` };
-  }
-  if (!BRANCH_RE.test(base)) return { ok: false, code: 'publish_target_unbound', reason: `base ${JSON.stringify(base)} is not a branch name` };
-  return { ok: true, target: { remote, identity: slug, base } };
+  return slug ? { ok: true, identity: slug }
+    : { ok: false, code: 'publish_target_unbound', reason: `remote ${remote} names no github.com repository: publish by the host's own tools (ship.md "Open and link the PR")` };
 }
 
 /**
- * ASTF-155 (B32): the NORMAL single-ticket SHIP handoff. After the one SHIP commit, the orchestrator runs
- * `supervisor.mjs publish ...` (again on resume) and this drives the SAME publication as a supervised wave, unchanged: PR-6a
- * publishStep (commit adopt-or-park, one non-force push of the exact OID, one PR with the evidence body) and its one classifier
- * settlePublish, through this module's launch protocol (detached children, act markers, direct-object probes). The delivery
- * state is the journal `<state-dir>/publish.<ticket>.<run>/journal.json`: ops, Blocks, the bound target and the published record.
- * It never merges, deploys or changes a tracker. A run without a pinned identity gets its target resolved once and bound in the
- * journal; a later call whose remote names another repository is refused. Returns { code, out }: 0 published, 2 otherwise.
+ * ASTF-155 (Opus R1 #3): a run with no pinned base publishes against `config.base` on the remote; its recorded merge base must be
+ * in that remote branch (an ancestor of its tip), or the PR would carry unreviewed commits below the candidate.
  */
-export async function publishTicket({ ticket, worktree, plan, runId, branch, remote = null, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
+export function verifyRemoteBase(worktree, remote, base, mergeBase) {
+  const ls = gitIn(worktree, ['ls-remote', '--', remote, `refs/heads/${base}`]);
+  const tip = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\trefs\/heads\/\S+$/m.exec(ls.stdout ?? '')?.[1] ?? null;
+  if (!tip) return { ok: false, code: 'publish_base_unverified', reason: `refs/heads/${base} on ${remote} could not be read (ls-remote exit ${ls.status ?? ls.error?.code})` };
+  if (gitIn(worktree, ['cat-file', '-e', `${tip}^{commit}`]).status !== 0) return { ok: false, code: 'publish_base_unverified', reason: `the remote base tip ${tip} is not in this repository: fetch ${remote} ${base} and publish again` };
+  const anc = gitIn(worktree, ['merge-base', '--is-ancestor', mergeBase, tip]);
+  return anc.status === 0 ? { ok: true, tip } : { ok: false, code: 'publish_base_unverified', reason: `the recorded merge base ${mergeBase} is not in ${remote}/${base} (${tip}): the PR would carry commits that were never reviewed` };
+}
+
+/**
+ * ASTF-155 (B32): the NORMAL single-ticket SHIP handoff on GitHub. After the one SHIP commit and a fresh `run-engine.mjs drive`
+ * (its JSON is `--last`, as for engine-accepted.mjs next), the orchestrator runs `supervisor.mjs publish` (again on resume). It
+ * drives the SAME publication a supervised wave runs, unchanged: PR-6a publishStep (commit adopt-or-park, one non-force push of
+ * the exact OID, one PR with the evidence body) and its one classifier settlePublish, through this module's launch protocol.
+ * Authority comes from the run, never the caller: the engine's accepted view (`next` == owner_publish), the canonical plan
+ * `.specs/plans/<KEY>.md`, the checked-out ticket branch (it names the ticket) and a named base (pinned, or `config.base`: a
+ * HEAD-measured run cannot be published after its commit). The delivery state is ONE journal per repository, ticket and run,
+ * bound to the work tree, branch, target and candidate; its op files have their own directory. It never merges, deploys or
+ * changes a tracker. Returns { code, out }: 0 published; 2 refused, blocked, parked or publishing (run it again).
+ */
+export async function publishTicket({ repo, ticket, runId, last, remote = null, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const result = (code, out) => ({ code, out: { schema: SUPERVISOR_SCHEMA, ticket, ...out } });
   const refused = (code, reason) => result(2, { outcome: 'refused', code, reason });
-  if (!SAFE_KEY.test(ticket ?? '') || !SAFE_KEY.test(runId ?? '') || !BRANCH_RE.test(branch ?? '') || typeof plan !== 'string' || !plan || !isAbsolute(worktree ?? '')
-    || (remote !== null && !REMOTE_RE.test(remote))) return refused('publish_usage', 'publish needs --ticket, --run-id, --branch, --plan, an absolute --worktree and an optional --remote name');
+  if (!SAFE_KEY.test(ticket ?? '') || !SAFE_KEY.test(runId ?? '') || !isAbsolute(repo ?? '') || typeof last !== 'string' || !last || (remote !== null && !REMOTE_RE.test(remote)))
+    return refused('publish_usage', 'publish needs --repo <absolute work tree>, --ticket, --run-id, --last <fresh drive output JSON> and an optional --remote name');
   const deps = withDefaults(depsIn);
-  const t = { key: ticket, plan, run_id: runId, worktree, branch };
+  let worktree;
+  try { worktree = realpathSync(repo); } catch { return refused('publish_usage', `no work tree at ${repo}`); }
   // ASTF-131: a run pinned to another Factory version is published only by that version's copy
   try { readRunState(worktree, ticket, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return refused(e.code ?? 'runtime_unavailable', e.message); }
+  const head = gitIn(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const branch = head.status === 0 ? head.stdout.trim() : null;
+  if (!branch || !BRANCH_RE.test(branch) || !branch.includes(ticket)) return refused('publish_branch_unapproved', `the work tree is on ${branch ?? 'a detached HEAD'}: publication pushes only the checked-out ticket branch, whose name carries ${ticket}`);
+  const t = { key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch };
   const S0 = deps.readState(t);
   if (!S0) return refused('no_state', `no engine state for ${ticket} in ${worktree}`);
-  // never a journal or a Block before SHIP_READY is accepted for the current candidate: a premature call writes nothing
-  const pre = publishPreconditions(S0, await deps.next(t));
+  const next = () => deps.next(t, last);
+  // never a journal, an op or a Block before SHIP_READY is accepted for the current candidate: a premature call writes nothing
+  const pre = publishPreconditions(S0, await next());
   if (!pre.ok) return refused('publish_preconditions_unmet', pre.reason);
-  const unpinned = !(isObj(S0.base) && typeof S0.base.identity === 'string');
-  let resolved = null;
-  if (unpinned) {
-    const r = (deps.resolvePublishTarget ?? resolvePublishTarget)(t, S0, remote ?? S0.config?.pinnedBase?.remote ?? 'origin');
-    if (!r.ok) return refused(r.code, r.reason);
-    resolved = r.target;
-  }
-  const id = `publish.${ticket}.${runId}`;
+  const pinned = isObj(S0.base) && typeof S0.base.identity === 'string';
+  if (!pinned && !isObj(S0.config?.pinnedBase) && !(typeof S0.config?.base === 'string' && S0.config.base !== 'HEAD'))
+    return refused('publish_base_unnamed', 'the run measures its candidate against HEAD (no config.base, no config.pinnedBase): the SHIP commit moves it, so it cannot be published by this path; publish by hand (ship.md "Open and link the PR")');
+  const repoKey = String(deps.repoOf(t)).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
+  const id = `publish.${ticket}.${runId}.${repoKey}`.slice(0, 128);
   const paths = journalPaths(stateDir, id);
+  let fresh = null;
+  if (!pinned) {
+    const rem = remote ?? S0.config?.pinnedBase?.remote ?? 'origin';
+    const idr = publishIdentity(worktree, rem);
+    if (!idr.ok) return refused(idr.code, idr.reason);
+    fresh = { remote: rem, identity: idr.identity };
+  }
+  // the bound target of an earlier call (read-only peek; the journal lock is taken below): a re-run keeps its base
+  let bound = null;
+  try { bound = JSON.parse(readFileSync(paths.file, 'utf8'))?.binding?.publish_target ?? null; } catch { /* first call */ }
+  const target = fresh ? { ...fresh, base: bound?.base ?? S0.config.base } : null;
+  if (fresh && bound && (bound.remote !== fresh.remote || bound.identity !== fresh.identity))
+    return refused('publish_target_changed', `bound to ${bound.identity} through ${bound.remote}; the work tree now names ${fresh.identity} through ${fresh.remote}: the remote was re-pointed`);
+  if (target) t.publish_target = target;
+  const where = publishTarget(S0, t); // every target check BEFORE the journal is written (a refusal Blocks nothing)
+  if (!where.ok) return refused('publish_target_unbound', where.reason);
+  if (!pinned) {
+    const vb = verifyRemoteBase(worktree, where.remote, where.base, where.merge_base);
+    if (!vb.ok) return refused(vb.code, vb.reason);
+  }
   mkdirSync(paths.dir, { recursive: true });
-  const ctx = { deps, publication: 'pull_request', ticket: (k) => (k === ticket ? t : null), manifest: null, launch, act, repo: (x) => deps.repoOf(x) };
+  // its own op-file directory: a wave tick of the same ticket can never overwrite this entry's spec, marker or result files
+  const ownDeps = { ...deps, runDir: (x) => join(deps.runDir(x), 'publish') };
+  const ctx = { deps: ownDeps, publication: 'pull_request', ticket: (k) => (k === ticket ? t : null), manifest: null, launch, act, repo: (x) => deps.repoOf(x) };
   return withJournal(paths, id, async (J) => {
-    if (!J.doc.binding) { J.doc.binding = { kind: 'publish', ticket, run_id: runId, branch, ...(resolved ? { publish_target: resolved } : {}) }; await J.commit('after-publish-bind'); }
+    const binding = { kind: 'publish', ticket, run_id: runId, repo: deps.repoOf(t), worktree, branch, candidate: pre.candidate, ...(target ? { publish_target: target } : {}) };
+    if (!J.doc.binding) { J.doc.binding = binding; await J.commit('after-publish-bind'); }
     const B = J.doc.binding;
-    if (B.kind !== 'publish' || B.ticket !== ticket || B.run_id !== runId || B.branch !== branch) return refused('publish_binding_changed', `the journal ${paths.file} binds ${B.ticket}/${B.run_id} on ${B.branch}`);
-    if (resolved && JSON.stringify(B.publish_target) !== JSON.stringify(resolved))
-      return refused('publish_target_changed', `bound to ${JSON.stringify(B.publish_target)}, the work tree now resolves ${JSON.stringify(resolved)}: the remote was re-pointed`);
-    if (B.publish_target) t.publish_target = B.publish_target;
-    if (J.doc.ship_ready[ticket]?.publication) return result(0, { outcome: 'published', publication: J.doc.ship_ready[ticket].publication, journal: paths.file });
-    for (let i = 0; i < PUBLISH_STEPS_MAX; i++) {
+    for (const k of ['kind', 'ticket', 'run_id', 'repo', 'worktree', 'branch']) if (B[k] !== binding[k]) return refused('publish_binding_changed', `the journal ${paths.file} binds ${k} ${JSON.stringify(B[k])}, this call ${JSON.stringify(binding[k])}`);
+    if (B.candidate !== pre.candidate) return refused('publish_candidate_changed', `the journal published or is publishing candidate ${B.candidate}; SHIP_READY now names ${pre.candidate}: a successor candidate is not this publication`);
+    const rec = J.doc.ship_ready[ticket];
+    if (rec?.publication?.candidate === pre.candidate) return result(0, { outcome: 'published', publication: rec.publication, journal: paths.file });
+    const until = performance.now() + (Number.isFinite(depsIn.publishWaitMs) ? depsIn.publishWaitMs : PUBLISH_WAIT_MS); // a test seam only
+    for (let steps = 0; steps < PUBLISH_STEPS_MAX;) { // a step is one publishStep call; waiting is bounded by time alone
       for (const o of Object.values(J.doc.ops).filter(live)) {
         try { await settle(J, ctx, o); } catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
       }
       if (J.doc.blocked[ticket]) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket], journal: paths.file });
-      // a launched child still running: wait for its group to be gone (no elapsed-time kill, owner D10), then settle it
-      const running = Object.values(J.doc.ops).filter((o) => live(o) && o.pid && o.pgid);
-      if (running.length) { for (const o of running) while (deps.isAlive(o.pgid) !== false) await delay(100); continue; }
+      // a released child not yet proven gone (settle's own identity check, not a raw group id): wait a bounded time, then
+      // return `publishing` and release the lock; settlePublish classifies it on the next call (no kill, owner D10)
+      // only RELEASED ops (state acted), never an ambiguous one with an old pgid; a group not yet proven gone is waited for
+      const running = Object.values(J.doc.ops).filter((o) => o.state === 'acted' && o.pgid && groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, ownDeps.isAlive) !== 'gone');
+      if (running.length) {
+        if (performance.now() >= until) return result(2, { outcome: 'publishing', reason: 'a publication child is still running: run publish again', ops: running.map((o) => o.op_id), journal: paths.file });
+        await delay(100); continue;
+      }
       const S = deps.readState(t);
-      const p = await publishStep(J, ctx, t, S, await deps.next(t), SUP);
+      steps += 1;
+      const p = await publishStep(J, ctx, t, S, await next(), SUP);
       if (p.published) {
         J.doc.ship_ready[ticket] = { at_seq: seqOf(S), publication: p.published };
         await J.commit('after-publish-record');
@@ -1142,7 +1180,7 @@ export async function publishTicket({ ticket, worktree, plan, runId, branch, rem
       if (p.parked) return result(2, { outcome: 'parked', ...p, journal: paths.file });
     }
     return result(2, { outcome: 'publishing', reason: `stopped after ${PUBLISH_STEPS_MAX} steps: run publish again to continue`, journal: paths.file });
-  });
+  }, { hooks: deps.hooks });
 }
 
 export async function main(argv, deps = {}) {
@@ -1150,16 +1188,16 @@ export async function main(argv, deps = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'worktree', 'plan', 'run-id', 'branch', 'remote'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'repo', 'ticket', 'run-id', 'last', 'remote'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
   if (cmd === 'publish') { // ASTF-155: the single-ticket SHIP handoff (no wave)
     const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
-    return publishTicket({ ticket: flags.ticket, worktree: flags.worktree ? resolve(flags.worktree) : undefined, plan: flags.plan, runId: flags['run-id'], branch: flags.branch,
+    return publishTicket({ repo: flags.repo ? resolve(flags.repo) : undefined, ticket: flags.ticket, runId: flags['run-id'], last: flags.last ? resolve(flags.last) : undefined,
       remote: flags.remote ?? null, stateDir }, deps);
   }
   if (!['tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
-    throw Object.assign(new Error('usage: supervisor.mjs tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | publish --ticket <KEY> --run-id <id> --worktree <dir> --plan <path> --branch <name> [--remote <name>] [--state-dir <dir>]'), { usage: true });
+    throw Object.assign(new Error('usage: supervisor.mjs tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | publish --repo <work tree> --ticket <KEY> --run-id <id> --last <drive output JSON> [--remote <name>] [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });

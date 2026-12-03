@@ -239,10 +239,11 @@ test('ASTF-154: no per-class merge scope or "deploy is a separate decision" word
 
 test('ASTF-155: SHIP publishes through the one publication path, once, with the evidence body; resume re-runs it', () => {
   const ship = doc('ship.md');
-  assert.ok(skill.includes('then create one commit. Publish it once: on GitHub, run the publication entry ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and run it again on resume; on another host use that host\'s tools.'));
-  assert.ok(ship.includes('On GitHub, publish with the Factory\'s one publication path, never a hand-written `git push` and `gh pr create`:'));
-  assert.ok(ship.includes('node <skill-dir>/scripts/supervisor.mjs publish --ticket <KEY> --run-id <run id>'));
+  assert.ok(skill.includes('Publish it once: on GitHub, a single-ticket engine run uses the publication entry after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and is run again on resume; manual-flow, degraded and stack runs, and other hosts, keep the hand route with the same PR sections.'));
+  assert.ok(ship.includes('On GitHub, a single-ticket engine run publishes through the Factory\'s one publication path, never a hand-written `git push` and `gh pr create`.'));
+  assert.ok(ship.includes('node <skill-dir>/scripts/supervisor.mjs publish --repo <work tree> --ticket <KEY>'));
   assert.ok(ship.includes('The PR body is built from the approved plan and the engine\'s records: objective, changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are defused, so the PR never closes a ticket.'));
-  assert.ok(ship.includes('After a crash or interruption run the same command again: it settles what already happened and continues, so there is exactly one push and one PR. It never merges, deploys or changes a tracker item.'));
+  assert.ok(ship.includes('An interruption after the act marker whose effect cannot be observed stays ambiguous; it is probed, never replayed, and needs the owner. It never merges, deploys or changes a tracker item.'));
+  assert.ok(ship.includes('A manual-flow run, a degraded run and a multi-ticket stack (one PR for several tickets) keep the hand route below'));
   assert.ok(!/then create one commit and push once/.test(skill), 'the retired hand-push wording is gone');
 });

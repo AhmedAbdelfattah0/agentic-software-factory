@@ -798,10 +798,11 @@ Verify the approved-plan digest and recompute the candidate ID. It must equal th
 reviewed final candidate. Append only the compact **SHIP_READY** execution event
 and predeclared session-log entry, then create one commit.
 
-Publish it once: on GitHub, run the publication entry
-([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the
-exact commit and opens one PR with the evidence body, and run it again on resume;
-on another host use that host's tools. Link the PR in the tracker. Wait for the enumerated CI
+Publish it once: on GitHub, a single-ticket engine run uses the publication entry
+after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"),
+which pushes the exact commit and opens one PR with the evidence body, and is run
+again on resume; manual-flow, degraded and stack runs, and other hosts, keep the hand
+route with the same PR sections. Link the PR in the tracker. Wait for the enumerated CI
 gate, not optional PR review bots. When CI is green, apply the tracker action the
 delivery obligations permit ([references/ship.md](references/ship.md) "Complete the
 tracker item") and report the PR. Under Owner Merge that action is awaiting owner
