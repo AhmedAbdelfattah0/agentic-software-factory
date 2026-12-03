@@ -113,7 +113,7 @@ import { resolve, dirname, basename, isAbsolute, join, relative, sep, posix, win
 import { fileURLToPath } from 'node:url';
 import { validateEngineDag, planNarrativeDigest, runStateEvents, sha, normDigest, BEGIN, END } from './engine-dag.mjs';
 import { requiredArtifacts } from './stage-obligations.mjs';
-import { parseRunState, malformedReason } from './run-state.mjs';
+import { parseRunState, malformedReason, approvedChain } from './run-state.mjs';
 import { gitPath, writeStateAtomic } from './lib/durable-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { isEntrypoint } from './harness.mjs';
@@ -488,9 +488,10 @@ function approvedPlan(planFile, runId) {
   if (malformed) refuse('run_state_malformed', malformed);
   const digest = planNarrativeDigest(text);
   const events = runStateEvents(text);
-  const start = events.filter(e => e.event === 'START' && e.run_id === runId).at(-1);
-  if (!start || normDigest(start.approved_plan_digest) !== digest) refuse('approval_mismatch', `plan narrative does not match the last START of ${runId}`);
-  return { text, digest, events };
+  // ASTF-133: the last START of the run, advanced by the engine's recorded technical amendments (PLAN_AMENDED)
+  const chain = approvedChain(events, runId);
+  if (!chain || chain.digest !== digest) refuse('approval_mismatch', `plan narrative does not match the last START of ${runId} or its recorded amendments`);
+  return { text, digest, events, deviations: chain.deviations.map(d => d.path) };
 }
 
 /** A DAG file's digest and validated document; refuses dag_invalid. */
@@ -555,7 +556,9 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
   // so no reachable state found so far sets it without the index; it is kept so a future source of the bit is not lost.
   const raw = gitZ(top, ['diff', '--raw', '-z', '--no-renames', cand.merge_base, '--']);
   for (let i = 0; i + 1 < raw.length; i += 2) { const m = /^:\d{6} (\d{6}) /.exec(raw[i]); if (m && m[1] === '100755') exec.add(raw[i + 1]); }
-  const files = classify(cand.paths.map(p => ({ path: p.path, kind: p.kind, mode: exec.has(p.path) ? '100755' : p.mode })), { mode: c.mode, planned: c.planned, supporting: c.supporting, required, readlink: (p) => readlinkSync(join(top, p)), readHead });
+  // ASTF-133: an engine run's recorded deviations (PLAN_AMENDED, never the scope-contract block, which stays equal to the DAG writes) are planned
+  const files = classify(cand.paths.map(p => ({ path: p.path, kind: p.kind, mode: exec.has(p.path) ? '100755' : p.mode })), { mode: c.mode,
+    planned: c.mode === 'engine' ? [...new Set([...c.planned, ...approved.deviations])] : c.planned, supporting: c.supporting, required, readlink: (p) => readlinkSync(join(top, p)), readHead });
   // candidate-id excludes by prefix, so a path below an exclusion FILE (session-log.md/x, the plan path used as a
   // directory) is missing from its set; enumerate the same way (tracked diff + untracked, non-ignored) and flag it.
   const changed = [...gitZ(top, ['diff', '--name-only', '-z', '--no-renames', cand.merge_base, '--']),

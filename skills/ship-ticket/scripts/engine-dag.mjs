@@ -46,6 +46,54 @@ export function planNarrativeDigest(text) {
   return sha(text.slice(0, b + BEGIN.length) + text.slice(e));
 }
 
+/**
+ * ASTF-133: the approved business objective of a plan narrative, the part no technical amendment may change. It covers the
+ * text before the first `## ` heading (title, header, shape), `## 1.` (what & why), `### 3a.` (security risk assessment),
+ * `### 3b.` (impact and check applicability), `## 5.` (not in this ticket) and `## 7.` (the planning debate and its owner
+ * dispositions); each section runs to the next heading of its level or higher. Everything else (`## 2.` integration contract,
+ * DAG table and scope contract, `## 3.` risks, `## 4.` proof, `## 6.`, `## 8.` routing) is technical. A narrative without a
+ * `## 1.` or a `## 5.` heading is all objective (fail closed: every edit is a business edit).
+ */
+export const OBJECTIVE_SECTIONS = [/^## 1\./, /^### 3a\./, /^### 3b\./, /^## 5\./, /^## 7\./];
+export function objectiveDigest(text) {
+  const b = text.indexOf(BEGIN), e = text.indexOf(END);
+  if (b < 0 || e < b) throw coded('plan_invalid', 'plan has no RUN-STATE block');
+  const narrative = text.slice(0, b) + text.slice(e + END.length);
+  const lines = narrative.split('\n');
+  const level = (l) => /^(#{1,6}) /.exec(l)?.[1].length ?? 0;
+  if (!lines.some(l => /^## 1\./.test(l)) || !lines.some(l => /^## 5\./.test(l))) return sha(JSON.stringify(['whole', narrative]));
+  const parts = [lines.slice(0, Math.max(0, lines.findIndex(l => level(l) === 2))).join('\n')];
+  lines.forEach((l, i) => {
+    if (!OBJECTIVE_SECTIONS.some(re => re.test(l))) return;
+    const lv = level(l);
+    let j = i + 1;
+    while (j < lines.length && !(level(lines[j]) && level(lines[j]) <= lv)) j++;
+    parts.push(lines.slice(i, j).join('\n'));
+  });
+  return sha(JSON.stringify(['sections', parts]));
+}
+
+/** ASTF-133: a line diff of two texts for an amendment record: ['-old', '+new', '@@ <line>'] lines, at most `max` bytes. */
+export function lineDiff(a, b, max = 64 * 1024) {
+  const x = a.split('\n'), y = b.split('\n');
+  let p = 0; while (p < x.length && p < y.length && x[p] === y[p]) p++;
+  let s = 0; while (s < x.length - p && s < y.length - p && x[x.length - 1 - s] === y[y.length - 1 - s]) s++;
+  const xs = x.slice(p, x.length - s), ys = y.slice(p, y.length - s), out = [];
+  if (xs.length * ys.length <= 4e6) { // LCS over the changed middle; a larger one is shown as a whole replacement
+    const n = xs.length, m = ys.length, L = new Uint32Array((n + 1) * (m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i * (m + 1) + j] = xs[i] === ys[j] ? L[(i + 1) * (m + 1) + j + 1] + 1 : Math.max(L[(i + 1) * (m + 1) + j], L[i * (m + 1) + j + 1]);
+    let i = 0, j = 0, hunk = false;
+    while (i < n || j < m) {
+      if (i < n && j < m && xs[i] === ys[j]) { i++; j++; hunk = false; continue; }
+      if (!hunk) { out.push(`@@ ${p + i + 1}`); hunk = true; }
+      if (i < n && (j >= m || L[(i + 1) * (m + 1) + j] >= L[i * (m + 1) + j + 1])) out.push('-' + xs[i++]); else out.push('+' + ys[j++]);
+    }
+  } else out.push(`@@ ${p + 1}`, ...xs.map(l => '-' + l), ...ys.map(l => '+' + l));
+  const text = out.join('\n');
+  return Buffer.byteLength(text) <= max ? { diff: text, truncated: false } : { diff: Buffer.from(text).subarray(0, max).toString('utf8'), truncated: true };
+}
+
 export const DAG_SCHEMA = 'ship-ticket-engine-dag-v1';
 const CONFIG_FIELDS = ['provider', 'modelMap', 'permissionMode', 'billing', 'width', 'memoryBudgetMb', 'timeoutMs', 'budget',
   'candidateExclusions', 'testCommands', 'base', 'riskLabels', 'acceptanceIds', 'unitRecheckCeiling', 'unitReview',

@@ -477,6 +477,38 @@ START. Digests are written `sha256:<hex>` (the skill's form); the legacy
 (`run_mismatch`) and both digests (`approval_mismatch`, `dag_mismatch`); a mismatch
 mutates nothing.
 
+**Technical authority (ASTF-133).** `init` records `authority_model: 2`, the plan's
+`objective_digest` (engine-dag.mjs `objectiveDigest`: the text before the first `## ` heading,
+`## 1.` what & why, `### 3a.`, `### 3b.`, `## 5.` not in this ticket and `## 7.` the debate; a
+plan without `## 1.` or `## 5.` headings is all objective) and the bound narrative. Three
+commands then let the Factory act on routine technical authority without a new START:
+- `amend --reason <why> --by owner|factory[:<detail>] [--deviation <node>=<path>]...` records an
+  audited amendment while nothing is live: the current narrative (its objective digest must be
+  unchanged, else `amend_objective_changed`; a `plan` DAG binding and a stage line must still
+  hold) and/or path deviations (a path outside every node's writes that one node may now write;
+  refused when another node owns it (`amend_path_owned`), for a plan, git, glob or `..` path
+  (`amend_refused`), or when its path alone raises a new-route, auth or migration signal
+  (`amend_business_surface`)). The record { from, to, objective_digest, authorized_by, actor,
+  reason, candidate_id, deviations, diff } goes to `state.plan_amendments` and, as `PLAN_AMENDED`,
+  to the engine log and RUN-STATE. The bound plan digest moves, so a review or reassessment of
+  the old one is stale. A deviation joins its node's write set (ownership), the Design Contract
+  at reassess (its surface signals still apply) and the scope check's planned paths. Every raw
+  RUN-STATE reader (check-pr-scope, brief start-check) resolves the approval through
+  run-state.mjs `approvedChain`; an unrecorded edit is still `approval_mismatch`.
+- `retry --review-execution <new id> --reason <why> --by owner|factory[:<detail>]` writes, through
+  the engine's outbox while nothing is live, the RUN-STATE `RETRY` of a new original review after
+  the last one (any REVIEW stop whose remedy is a new review: `candidate_moved`,
+  `confirmation_fail`, `review_fail_no_repair`, `review_terminal`, post-freeze drift, a moved
+  base). `engine-accepted.mjs next` names it (`stop_class: off_happy_path`, `facts.retry`).
+- `authorized_by` is a recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`:
+  `owner` or `factory`, optionally `:<detail>`), not proof of identity: whether a line is authority
+  at all stays the trust rule's (appended while nothing dispatched could run). A label outside
+  the vocabulary authorizes nothing. A `factory` line authorizes routine work (a RETRY, a
+  `UNIT_CLEAR`, an amendment); a security waiver (`SECURITY_WAIVER`, `TEST_KIND_WAIVER`) and a
+  `SECURITY_ADDENDUM` need `owner` (a `factory` one is reported unauthorized or as a conflict).
+  A run initialized before ASTF-133 (no `authority_model`) keeps its rule: any non-empty
+  `authorized_by`, no `amend` or `retry` (`amend_unsupported`, `retry_unsupported`).
+
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
 test kinds, `3` with a format-3 security block (security obligations), `4` with both, and `5` to `8`
@@ -780,7 +812,7 @@ New codes: `identity_changed` (the remote names another repository, another host
 `base_unverified`, `base_remote_unavailable`, `base_moved_remote` (a rewind below the freeze sha)
 and `base_moved_local`. Every refusal is a judgment point and none latches. The gate records only
 its `GATE` line: no freeze, SHIP_READY, review record, proof or security record. To recover,
-restore the URL and retry. A `base_moved_remote` after the freeze needs an owner RETRY (the new
+restore the URL and retry. A `base_moved_remote` after the freeze needs a RETRY (Factory: `retry --by factory`; the new
 original review freezes the head as it is then). A moved merge base needs a new run.
 
 The load invariant `identity_state_missing` is one-way. The policy flag and `config.repoIdentity`
@@ -986,18 +1018,18 @@ within the round it already holds. Counters are never reset.
 **Who takes a judgment point.** One table, so no code is guessed. "Factory" means the orchestrator resolves
 it inside the approved scope under the corrective-iteration rule in `SKILL.md` "Bounded repair"; "Owner"
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
-engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
-`review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
+engine messages (`rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
 not list goes to the OWNER (fail closed).
 
 | Judgment code | Goes to | Why |
 |---|---|---|
 | `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
-| `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit` | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the candidate moved because of post-freeze drift or a moved base, or when the plan must change. A failed security review stays with the owner regardless of the ELEVATED tier |
-| `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
-| `stale_candidate` and `post_freeze_drift`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
-| `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
+| `ownership_violation` | Factory, or Owner | a node wrote outside its write set: a path that adds no business surface and no other node owns is recorded as a deviation (`amend --deviation <node>=<path> --by factory`) and the node re-run (`mark failed->pending`); when `amend` refuses (`amend_business_surface`, `amend_path_owned`) the owner decides whether it is accepted or reverted |
+| `repair_outside_findings` | Factory | a repair is bound to its findings' paths (never a deviation): revert the repair's own out-of-finding writes, or record the work as a new review round (`retry`) under the progress rule |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `review_terminal` (an overflow FAIL), `post_freeze_drift` | Factory | a bounded new review: write the root-cause assessment, then record the `RETRY` with `retry --by factory` under the progress rule (a moved candidate, post-freeze drift and a moved base included). The owner when the FAIL carries a security finding on any ticket tier, or when the plan's business objective must change. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
+| `approval_mismatch` | Factory, or Owner | an unrecorded plan edit: a technical one is recorded with `amend --by factory`; an objective edit (`amend_objective_changed`) is the owner's re-approval |
+| `run_mismatch`, `dag_mismatch` | Owner | the run or the bound DAG changed, which is a material change |
 | unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |

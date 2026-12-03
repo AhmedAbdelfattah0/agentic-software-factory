@@ -33,11 +33,12 @@ import { eventLine } from './run-state.mjs';
 import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
-  BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
+  BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts,
+  objectiveDigest, lineDiff } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
-import { observeAuthority, trustedEvents, malformedRunState } from './engine-authority.mjs';
+import { observeAuthority, trustedEvents, malformedRunState, actorClass, classedAuthority } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
 import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
@@ -128,8 +129,20 @@ function approvedPlan(ctx, P, S = null) {
   const digest = planNarrativeDigest(text);
   const events = runStateEvents(text);
   const start = (S ? trustedEvents(S, 'START') : events.filter(e => e.event === 'START')).filter(e => e.run_id === ctx.runId).at(-1);
-  if (!start || normDigest(start.approved_plan_digest) !== digest) throw coded('approval_mismatch', `plan narrative does not match START of ${ctx.runId}`);
+  if (!start || (S ? amendedDigest(S, start) : normDigest(start.approved_plan_digest)) !== digest)
+    throw coded('approval_mismatch', `plan narrative does not match START of ${ctx.runId}${S?.plan_amendments?.length ? ' or its recorded amendments' : ''}`
+      + (S && classedAuthority(S) ? ' (an unrecorded edit: record a technical one with `run-engine amend`; a business-objective edit needs re-approval)' : ''));
   return { text, digest, events, start };
+}
+
+/**
+ * ASTF-133: the narrative digest a trusted START approves, advanced by each audited amendment recorded in the state
+ * (`amend`) whose `from` is the digest so far. Init binds the START alone (no state, no amendment yet).
+ */
+function amendedDigest(S, start) {
+  let d = normDigest(start.approved_plan_digest);
+  for (const a of S.plan_amendments ?? []) if (a.from === d) d = a.to;
+  return d;
 }
 
 /**
@@ -298,7 +311,8 @@ function verifyBinding(E) {
     }
   } catch (e) {
     if (e.code === 'run_state_malformed') out.push(judgment(e.code, null, e.message));
-    else if (e.code === 'approval_mismatch') out.push(judgment('approval_mismatch', null, 'plan narrative no longer matches the approved START'));
+    else if (e.code === 'approval_mismatch') out.push(judgment('approval_mismatch', null, 'plan narrative no longer matches the approved START'
+      + (classedAuthority(S) ? ' or its recorded amendments: record a technical edit with `run-engine amend`; a business-objective edit needs re-approval (a new START)' : '')));
     else throw e;
   }
   const raw = io.readIfExists(ctx.dagFile ?? S.dag_file);
@@ -605,6 +619,8 @@ async function initLocked(ctx, placement) {
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
+      authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
+      objective_digest: objectiveDigest(text), plan_narrative: narrative, // ASTF-133: what an amendment may not change, and its diff base
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),
@@ -820,6 +836,120 @@ export async function rebind(ctx) {
     await E.commit();
     await deliver(E);
     return view(E);
+  });
+}
+
+const SAFE_PATH = /^(?!\.{1,2}(?:\/|$))(?!.*\/\.{1,2}(?:\/|$))[A-Za-z0-9._@+-][A-Za-z0-9._@+\/-]{0,511}$/;
+const AMEND_KEYS = new Set(['reason', 'by', 'deviations']);
+
+/**
+ * ASTF-133 (B-13a/b/f): `amend --reason <text> --by owner|factory[:<detail>] [--deviation <node>=<path>]...` records an audited
+ * TECHNICAL amendment of the approved plan instead of an owner stop. It takes the lock, refuses while an attempt is live
+ * (like rebind) and needs a run initialized with classed authority. It applies:
+ *  - the plan narrative's current bytes, when they differ from the bound digest: the business objective (engine-dag.mjs
+ *    objectiveDigest: title and header, §1, §3a, §3b, §5, §7) must be unchanged (`amend_objective_changed`: a business edit is
+ *    re-approved through ExitPlanMode); a `plan` DAG binding must still be listed and a stage line still bound;
+ *  - recorded path deviations: a path outside every node's writes that one node may now write (ownership, the Design
+ *    Contract at reassess and the scope check follow it). Refused when another node owns it, when it is a plan, git or
+ *    glob path, or when its path alone raises a business-surface signal (a new route, auth or migration: `amend_business_surface`).
+ * The record { from, to, objective_digest, authorized_by, actor, reason, candidate_id, deviations, diff } goes to the state and,
+ * as PLAN_AMENDED, to the engine log and RUN-STATE (the chain run-state.mjs approvedChain follows). The bound plan digest moves,
+ * so a review or reassessment of the old digest is stale. The actor class is a recorded declaration (engine-authority.mjs ACTOR).
+ */
+export async function amend(ctx) {
+  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !AMEND_KEYS.has(k));
+  const deviations = ctx.deviations ?? [];
+  if (extra.length || typeof ctx.reason !== 'string' || !ctx.reason.trim() || !actorClass(ctx.by) || !Array.isArray(deviations)
+    || !deviations.every(d => typeof d?.node === 'string' && typeof d?.path === 'string'))
+    throw coded('amend_refused', 'amend takes --reason (non-empty), --by owner|factory[:<detail>] and optional --deviation <node>=<path>'
+      + (extra.length ? ` (got ${extra})` : ''));
+  return locked(ctx, async (E) => {
+    const S = E.S;
+    if (!classedAuthority(S) || typeof S.objective_digest !== 'string' || typeof S.plan_narrative !== 'string')
+      throw coded('amend_unsupported', 'this run was initialized before audited amendments (ASTF-133): a plan change is re-approved through ExitPlanMode');
+    if (S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${S.run_id}, not ${ctx.runId}`);
+    const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
+    if (live.length) throw coded('amend_attempts_live', `attempts still live: ${live.join(', ')}`);
+    const text = io.readIfExists(E.P.plan);
+    if (text === null || text.indexOf(BEGIN) < 0) throw coded('approval_mismatch', `${E.P.plan} is missing or has no RUN-STATE block`);
+    const malformed = malformedRunState(text);
+    if (malformed.length) throw coded('run_state_malformed', malformed[0].reason);
+    const start = trustedEvents(S, 'START').filter(e => e.run_id === ctx.runId).at(-1);
+    if (!start || amendedDigest(S, start) !== S.plan_digest)
+      throw coded('approval_mismatch', 'the trusted START no longer approves the bound plan (a newer START?): amend extends the bound approval only');
+    const digest = planNarrativeDigest(text);
+    const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
+    const changed = digest !== S.plan_digest;
+    if (changed) {
+      if (objectiveDigest(text) !== S.objective_digest) throw coded('amend_objective_changed', 'the business objective differs from the approved plan '
+        + '(title and header, §1 What & why, §3a, §3b, §5 Not in this ticket or §7 debate): a business change is the owner\'s, re-approved through ExitPlanMode (a new START)');
+      if (S.binding === 'plan' && !narrative.includes(S.dag_digest) && !narrative.includes(S.dag_digest.replace(/^sha256:/, 'sha256-')))
+        throw coded('amend_refused', 'the amended narrative no longer lists the bound DAG digest');
+      if (S.stage) { const why = stageBindingRefusal(S, narrative); if (why) throw coded('stage_policy_mismatch', why); }
+    }
+    const owner = (p) => Object.entries(S.nodes).find(([, n]) => [...n.writes, ...(n.deviations ?? [])].some(w => p === w || p.startsWith(w + '/') || w.startsWith(p + '/')))?.[0] ?? null;
+    const added = [];
+    for (const { node, path } of deviations) {
+      if (!Object.hasOwn(S.nodes, node)) throw coded('amend_refused', `no node ${node} in the bound DAG`);
+      if (!SAFE_PATH.test(path) || /[*?[\]{}\\]/.test(path) || path === '.git' || path.startsWith('.git/') || path === E.P.planRel || path.startsWith('.specs/plans/'))
+        throw coded('amend_refused', `deviation path ${JSON.stringify(path)} is not a plain repository path a worker may write`);
+      const held = owner(path);
+      if (held === node) continue; // already writable by that node
+      if (held) throw coded('amend_path_owned', `${path} is inside node ${held}'s write set: a deviation never moves another node's files`);
+      added.push({ node, path });
+    }
+    if (added.length) {
+      const sp = await securityPlan();
+      const gaps = sp.inventoryGaps({ files: added.map(d => d.path), surfacePaths: [] });
+      if (gaps.length) throw coded('amend_business_surface', `deviation path(s) raise a business-surface signal: ${gaps.map(g => `${g.path} (${g.kinds.join(', ')})`).join('; ')}; `
+        + 'a new route, auth or migration surface is a scope change for the owner (re-approve through ExitPlanMode)');
+    }
+    if (!changed && !added.length) throw coded('amend_nothing', 'the plan narrative equals the bound one and no new deviation is named');
+    const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    const { diff, truncated } = changed ? lineDiff(S.plan_narrative, narrative) : { diff: '', truncated: false };
+    const rec = { seq: S.seq, from: S.plan_digest, to: digest, objective_digest: S.objective_digest, authorized_by: ctx.by, actor: actorClass(ctx.by),
+      reason: ctx.reason, candidate_id: c.candidate_id ?? null, deviations: added, diff, diff_truncated: truncated, at: new Date().toISOString() };
+    S.plan_amendments = [...(S.plan_amendments ?? []), rec];
+    if (changed) { S.plan_digest = digest; S.plan_narrative = narrative; }
+    for (const d of added) (S.nodes[d.node].deviations ??= []).push(d.path);
+    const ev = { run_id: S.run_id, event: 'PLAN_AMENDED', event_id: 'amend-' + randomUUID(), from: rec.from, to: rec.to, objective_digest: rec.objective_digest,
+      authorized_by: rec.authorized_by, actor: rec.actor, reason: rec.reason, candidate_id: rec.candidate_id, deviations: added, timestamp: rec.at };
+    note(S, 'PLAN_AMENDED', { event_id: ev.event_id, from: rec.from, to: rec.to, actor: rec.actor, deviations: added.length, diff_lines: diff ? diff.split('\n').length : 0 });
+    S.outbox.push(ev);
+    await E.commit();
+    await deliver(E);
+    return { ...view(E), amendment: rec };
+  });
+}
+
+/**
+ * ASTF-133 (B-08): `retry --review-execution <id> --reason <text> --by owner|factory[:<detail>]` records a RUN-STATE RETRY for a
+ * new original review after one already ran (predecessor: the last review of the chain), the RETRY a review stop or a
+ * post-freeze drift needs. A new original review is routine technical work (it must pass on its own), so a factory actor may
+ * record it; it is written by the engine through its outbox while nothing is live, so the next observation trusts it. Waivers,
+ * addenda and every other owner-reserved event are never written here.
+ */
+export async function retry(ctx) {
+  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && !['reason', 'by', 'reviewExecution'].includes(k));
+  if (extra.length || typeof ctx.reason !== 'string' || !ctx.reason.trim() || !actorClass(ctx.by) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ctx.reviewExecution ?? ''))
+    throw coded('retry_refused', 'retry takes --review-execution <safe id>, --reason (non-empty) and --by owner|factory[:<detail>]');
+  return locked(ctx, async (E) => {
+    const S = E.S;
+    if (!classedAuthority(S)) throw coded('retry_unsupported', 'this run was initialized before classed authority (ASTF-133): the owner appends the RETRY');
+    const unbound = verifyBinding(E);
+    if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
+    const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
+    if (live.length) throw coded('retry_attempts_live', `attempts still live: ${live.join(', ')}`);
+    const predecessor = S.review_chain.at(-1)?.review_execution;
+    if (!predecessor) throw coded('retry_refused', 'no review has run: the first original review needs no RETRY');
+    if (S.review_chain.some(r => r.review_execution === ctx.reviewExecution)) throw coded('retry_refused', `review ${ctx.reviewExecution} already ran: name a fresh id`);
+    const ev = { run_id: S.run_id, event: 'RETRY', review_execution: ctx.reviewExecution, predecessor, authorized_by: ctx.by, reason: ctx.reason,
+      event_id: 'retry-' + randomUUID(), timestamp: new Date().toISOString() };
+    note(S, 'RETRY_RECORDED', { review_execution: ev.review_execution, predecessor, actor: actorClass(ctx.by) });
+    S.outbox.push(ev);
+    await E.commit();
+    await deliver(E);
+    return { ...view(E), retry: ev };
   });
 }
 
@@ -1067,6 +1197,20 @@ export function hostClaimAuthorizer(cmd, gateKind) {
 export async function main(argv) {
   const [cmd, ...rest] = argv;
   const gateKind = cmd === 'gate' ? rest.shift() : undefined;
+  if (cmd === 'amend' || cmd === 'retry') { // ASTF-133: their own flags (a repeatable --deviation), so every other command's usage is unchanged
+    const f = {}, devs = [];
+    for (let i = 0; i < rest.length; i += 2) {
+      const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null, v = rest[i + 1];
+      if (!k || v === undefined) throw new Error(`Usage: run-engine.mjs ${cmd} --repo <dir> --ticket <key> --run-id <id> --reason <text> --by owner|factory[:<detail>]`
+        + (cmd === 'amend' ? ' [--deviation <node>=<path>]...' : ' --review-execution <id>'));
+      if (k === 'deviation' && cmd === 'amend') { const m = /^([^=]+)=(.+)$/.exec(v); if (!m) throw new Error('--deviation takes <node>=<path>'); devs.push({ node: m[1], path: m[2] }); }
+      else if (['repo', 'ticket', 'run-id', 'reason', 'by', ...(cmd === 'retry' ? ['review-execution'] : [])].includes(k) && f[k] === undefined) f[k] = v;
+      else throw new Error(`${cmd}: unknown or repeated flag --${k}`);
+    }
+    if (!f.repo || !f.ticket || !f['run-id']) throw new Error(`Usage: run-engine.mjs ${cmd} --repo <dir> --ticket <key> --run-id <id> ...`);
+    const c = { repoRoot: resolve(f.repo), ticket: f.ticket, runId: f['run-id'], reason: f.reason, by: f.by };
+    return cmd === 'amend' ? amend({ ...c, deviations: devs }) : retry({ ...c, reviewExecution: f['review-execution'] });
+  }
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined || Object.hasOwn(flags, rest[i].slice(2))) throw new Error('bad or repeated flag: ' + rest[i]);

@@ -37,7 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
-import { parseRunState, malformedReason, splitLines, eventLine } from './run-state.mjs';
+import { parseRunState, malformedReason, splitLines, eventLine, approvedChain } from './run-state.mjs';
 
 export const SECTIONS = [
   'Task', 'Approved plan and digest', 'Ownership', 'Forbidden paths', 'Dependencies and reads',
@@ -130,6 +130,7 @@ export function startCheck(planText, { runId, now = Date.now(), bundleDir = null
     if (/^sha256-[0-9a-f]{64}$/.test(d)) { canon = d.replace(/^sha256-/, 'sha256:'); warnings.push({ code: 'start_digest_legacy', message: 'approved_plan_digest uses the legacy sha256- prefix; write sha256:<hex>' }); }
     if (/^(sha256[:-])?[0-9a-f]{8,63}$/.test(d)) add('start_digest_truncated', 'approved_plan_digest is truncated (shasum | cut); use `brief.mjs plan-digest`');
     else if (!DIGEST_FORMAT.test(canon)) add('start_digest_format', 'approved_plan_digest must match ^sha256:[0-9a-f]{64}$ (use `brief.mjs plan-digest`, not shasum)');
+    else if (canon !== digest && approvedChain(R.events, runId)?.digest === digest) warnings.push({ code: 'start_amended', message: 'the narrative is the START\'s as advanced by recorded PLAN_AMENDED technical amendments (ASTF-133)' });
     else if (canon !== digest) {
       if (wholeFileHashes(planText).has(canon)) add('start_digest_whole_file', 'approved_plan_digest hashes the whole file; the START binds the narrative digest (RUN-STATE body removed): use `brief.mjs plan-digest`');
       else add('start_digest_stale', `approved_plan_digest does not equal the current narrative digest ${digest}; the narrative changed after hashing or the digest was computed another way`);

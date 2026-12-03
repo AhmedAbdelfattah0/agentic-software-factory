@@ -34,7 +34,9 @@
  *   stop after two failed review rounds     -> an RCA op (routed agent task) -> a different evidence-backed path ->
  *                                              `succeed` (PR-4b: run-engine succeed --plan, then the record with the RCA;
  *                                              a refusal -> ticket Blocked), else ticket Blocked
- *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
+ *   a stop whose remedy is a new original review, in a classed run (ASTF-133) -> run-engine retry --by factory:supervisor
+ *                                              (the ENGINE writes the RETRY while nothing is live), then the review under it
+ *   any other stop needing an authority event -> refused (requestAuthority), the ticket alone is Blocked
  *   every other engine stop                 -> PARKED (recomputed every tick from the engine; never journal-Blocked)
  * Journal-Blocked (permanent for this wave) is reserved for the supervisor's own dead ends: an exhausted ambiguous op, a
  * failed or refused review leg, a refused authority need, an exhausted recovery. There is no unblock command (owner: a new
@@ -163,6 +165,38 @@ export function engineArgv(sub, t, extra = []) {
 export async function requestAuthority(J, key, event, why) {
   await J.block(key, 'authority_required', `${why}: ${event} is an owner authority event; the supervisor never writes one`, { needs: event, authority_refused: true });
   return { refused: true, needs: event };
+}
+
+/**
+ * ASTF-133 (B-08): the review execution a trusted, not yet used RETRY of a classed run authorizes after the last review of the
+ * chain (`retry --by factory` or the owner's line), or null.
+ */
+export function pendingRetry(S) {
+  const chain = S?.review_chain ?? [], last = chain.at(-1)?.review_execution;
+  if (S?.authority_model !== 2 || !last) return null;
+  const used = new Set(chain.map(r => r.review_execution));
+  for (const line of S.authority?.trusted ?? []) {
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.event === 'RETRY' && e.run_id === S.run_id && e.predecessor === last && !used.has(e.review_execution)) return e.review_execution;
+  }
+  return null;
+}
+/** The bound of each `run-engine retry` call (it reads the state and appends one RUN-STATE line). */
+export const RETRY_BOUND_MS = 60 * 1000;
+/**
+ * ASTF-133: a classed run's Factory RETRY of a new original review, through the engine's own CLI (`run-engine retry`: the engine
+ * checks quiescence and writes the line, so the supervisor still writes no authority event itself). The new id is
+ * rx-<chain length + 1>. A refusal Blocks the ticket alone. -> { retried: <id> } | { blocked }.
+ */
+export async function retryViaEngine(J, t, S, why, { run = spawnSync, timeout = RETRY_BOUND_MS } = {}) {
+  const used = new Set((S?.review_chain ?? []).map(r => r.review_execution));
+  let n = used.size + 1;
+  while (used.has(`rx-${n}`)) n++;
+  const rx = `rx-${n}`;
+  const r = run(process.execPath, [RUN_ENGINE, 'retry', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--review-execution', rx,
+    '--reason', why, '--by', 'factory:supervisor'], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  if (r.status === 0) return { retried: rx };
+  return { blocked: await J.block(t.key, 'retry_refused', `${why}: run-engine retry exited ${r.status}: ${String(r.stderr ?? '').trim().slice(0, 2000)}`) };
 }
 
 /** The bound of each `run-engine succeed` call (it reads git and the remote, runs nothing heavy: never a launch op). */
@@ -776,7 +810,13 @@ async function stepTicket(J, ctx, t) {
   if (n.action === 'dispatch') {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
-    if (kind === 'original' && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
+    if (kind === 'original' && (S?.review_chain ?? []).length) {
+      // ASTF-133: a classed run reviews under its trusted RETRY, or records a Factory one first; an older run asks the owner
+      const authorized = pendingRetry(S);
+      if (authorized) return review(J, ctx, t, S, { kind, rx: authorized, facts: n.facts ?? {} });
+      if (S?.authority_model === 2) return retryViaEngine(J, t, S, 'a new original review after one already ran');
+      return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
+    }
     return review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
   }
   // stop
@@ -789,7 +829,11 @@ async function stepTicket(J, ctx, t) {
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) {
+    // ASTF-133: engine-accepted names a Factory RETRY for a classed run (facts.retry); an older run's stays the owner's
+    if (n.facts?.retry?.by === 'factory') return retryViaEngine(J, t, S, `review stop ${n.code}`); // next names the review once it is trusted
+    return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };

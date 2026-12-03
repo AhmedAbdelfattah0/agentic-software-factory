@@ -54,6 +54,31 @@ export function malformedRunState(planText) {
   return reason ? [{ code: 'run_state_malformed', reason }] : [];
 }
 
+// ---- ASTF-133 (B-08): who an authority line declares it is from -----------------------------------------------------
+
+/**
+ * The closed vocabulary of `authorized_by`: `owner` or `factory`, optionally `:<detail>` (`owner:ahmed`, `factory:bounded-retry`).
+ * It is a recorded DECLARATION, not proof of identity: whether a line is authority at all is the trust rule's (observeAuthority:
+ * appended while nothing dispatched could run). What the class decides is which actions a line may authorize: the classes the
+ * Product Owner reserves (PO decision 3: security waivers, business scope, destructive operations, merge, deploy, credentials)
+ * accept an `owner` line only; a `factory` line authorizes routine technical work. Anything outside the vocabulary authorizes
+ * nothing.
+ */
+export const ACTOR = /^(owner|factory)(?::[A-Za-z0-9][A-Za-z0-9 ._@-]{0,79})?$/;
+/** 'owner' | 'factory' | null (outside the vocabulary). */
+export const actorClass = (by) => (typeof by === 'string' ? ACTOR.exec(by)?.[1] ?? null : null);
+/** Whether run `S` uses classed authority (init records authority_model 2 since ASTF-133; an older state keeps its meaning). */
+export const classedAuthority = (S) => S?.authority_model === 2;
+/**
+ * Whether `by` authorizes an action of run `S`: in a classed run an `owner` line authorizes anything, a `factory` line only a
+ * routine (not `reserved`) action, and anything else nothing; an older run keeps its rule (any non-empty label).
+ */
+export function authorizes(S, by, { reserved = false } = {}) {
+  if (!classedAuthority(S)) return typeof by === 'string' && by.trim().length > 0;
+  const c = actorClass(by);
+  return c === 'owner' || (c === 'factory' && !reserved);
+}
+
 /** Trusted authority events of `kind` (parsed), in observation order. */
 export const trustedEvents = (S, kind) => (S.authority?.trusted ?? []).map(l => JSON.parse(l)).filter(e => e.event === kind);
 
@@ -65,8 +90,8 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
  * unit review execution), or null; `forged` counts untrusted matches.
  */
 export function retryEvent(S, rx, predecessor) {
-  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor
-    && typeof e.authorized_by === 'string' && e.authorized_by.length > 0;
+  // a RETRY authorizes a new original review only: routine technical work (the review must still pass), so `factory` suffices
+  const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by);
   return { retry: trustedEvents(S, 'RETRY').find(match) ?? null, forged: untrustedEvents(S, 'RETRY').filter(match).length };
 }
 
@@ -99,6 +124,11 @@ export function securityEvents(S) {
     const id = e.addendum_id;
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {
       conflicts.push({ addendum_id: id ?? null, reason: 'an addendum needs a safe addendum_id, authorized_by, a reason and non-empty pairs' });
+      continue;
+    }
+    // ASTF-133: a security addendum is owner authority (ASTF-134 decides whether additive controls become routine)
+    if (!authorizes(S, e.authorized_by, { reserved: true })) {
+      conflicts.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum is reserved for the owner` });
       continue;
     }
     if (seen.has(id)) {
@@ -138,8 +168,11 @@ export function waiverState(S, sec, candidate) {
   const keys = new Set(sec.pairs.map(pairKey));
   const match = (e) => e.candidate === candidate && e.policy_version === 2 && nonEmpty(e.authorized_by) && nonEmpty(e.reason)
     && keys.has(`${e.boundary}:${e.control}`);
-  const waived = [...new Set(sec.waivers.filter(match).map(e => `${e.boundary}:${e.control}`))].sort();
-  const unauthorized = [...new Set(sec.forged.waivers.filter(match).map(e => `${e.boundary}:${e.control}`))].filter(k => !waived.includes(k)).sort();
+  // ASTF-133: a waiver is reserved for the owner; a trusted line of another class waives nothing and is reported unauthorized
+  const owned = (e) => authorizes(S, e.authorized_by, { reserved: true });
+  const waived = [...new Set(sec.waivers.filter(e => match(e) && owned(e)).map(e => `${e.boundary}:${e.control}`))].sort();
+  const unauthorized = [...new Set([...sec.forged.waivers, ...sec.waivers.filter(e => !owned(e))].filter(match).map(e => `${e.boundary}:${e.control}`))]
+    .filter(k => !waived.includes(k)).sort();
   return { waived, unauthorized };
 }
 
@@ -227,6 +260,8 @@ export function testKindWaivers(S, candidate, sets) {
       const subject = own(e, 'requirement');
       const fields = TK_FIELDS.map(k => own(e, k));
       if (!(typeof subject === 'string' && TK_SUBJECT.test(subject)) || !fields.every(nonEmpty)) { if (l.trusted) ignored.malformed++; continue; }
+      // ASTF-133: a waiver is reserved for the owner; a classed run's line of another class is reported unauthorized
+      if (classedAuthority(S) && !authorizes(S, own(e, 'authorized_by'), { reserved: true })) { forged.add(subject); continue; }
       const [run, cand, dig] = fields;
       if (run !== runId || cand !== candidate || normDigest(dig) !== wantDigest) { if (l.trusted) ignored.foreign++; continue; }
       if (!req.has(subject)) { if (l.trusted) ignored.not_required++; continue; }

@@ -195,7 +195,7 @@ function record(E, a, item, env) {
       return;
     }
     item.state = 'done'; item.reason = null;
-    if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
+    if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes, ...(item.deviations ?? [])]);
     else completeRepair(E, item, a, changed.length ? changed : item.writes);
     return;
   }
@@ -498,8 +498,11 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
-          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: n.writes, othersOwned: n.othersOwned,
-            allowed: n.writes, promptFile: n.promptFile, resources: n.resources })
+          // ASTF-133: a node may also write its recorded deviations (run-engine.mjs amend); another node's are owned by it
+          const own = [...n.writes, ...(n.deviations ?? [])];
+          const others = [...n.othersOwned, ...Object.values(S.nodes).filter(o => o.id !== n.id).flatMap(o => o.deviations ?? [])];
+          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: own, othersOwned: others,
+            allowed: own, promptFile: n.promptFile, resources: n.resources })
             .catch(e => { failure ??= e; }).finally(() => running.delete(n.id)));
         }
       }

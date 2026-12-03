@@ -241,8 +241,13 @@ table, and an in-flight worker is not one of them.
   not approval.
 - Branch before the first repository write, including the plan artifact. Never
   implement on the default branch.
-- The approved Design Contract names every file that may change. Needing another
-  path is a material divergence and requires the owner's re-approval: re-enter Plan Mode and present the revised plan with `ExitPlanMode` (Resume, changed plan).
+- The approved Design Contract names every file that may change. On an engine run, another
+  path that adds no business surface is a technical deviation the Factory records itself
+  (`run-engine.mjs amend --deviation <node>=<path> --reason <why> --by factory`, ASTF-133) and
+  that is reviewed with the candidate. A path that raises a business surface (a new route, auth or
+  migration: `amend_business_surface`), a path another node owns, a change to the business objective,
+  and any new path in the manual flow are a material divergence and require the owner's re-approval:
+  re-enter Plan Mode and present the revised plan with `ExitPlanMode` (Resume, changed plan).
 - Apply repository and code-quality rules while writing. REVIEW verifies work; it
   is not where routine engineering begins.
 - Never ship a feature switched off. A flag, env var or rollout fence that gates
@@ -391,13 +396,16 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   confirmation finding never opens another repair cycle inside that execution. A
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
-  assessment written first ([references/review.md](references/review.md)). Any
-  security review, a stale or disputed security review, any FAIL carrying a
-  security finding on any ticket tier, an overflow FAIL (`review_terminal`), and
-  a `RETRY` for post-freeze drift or a moved base stay with the owner.
+  assessment written first ([references/review.md](references/review.md)); on an engine run it is recorded with
+  `run-engine.mjs retry --review-execution <new id> --reason <why> --by factory`, and so is the `RETRY` an overflow
+  FAIL (`review_terminal`), a confirmation FAIL, a moved candidate, post-freeze drift or a moved base needs
+  (ASTF-133: `authorized_by` is `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing). Any
+  security review, a stale or disputed security review and any FAIL carrying a security finding on any ticket tier
+  stay with the owner, as do a security waiver and a security addendum (the engine refuses a `factory` one).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
-Contract expansion is never counted as a repair; it is **WAIT_FOR_USER** for the
+Contract expansion is never counted as a repair. A technical path deviation is recorded with
+`run-engine.mjs amend` (Invariants); a business-surface expansion is **WAIT_FOR_USER** for the
 re-approval through `ExitPlanMode` (Resume, changed plan).
 
 These limits apply per ticket and REVIEW execution, including multi-ticket
@@ -818,7 +826,9 @@ reference (a gate or engine refusal, an owner-authority event) belongs to one of
 these categories and still stops. Use **WAIT_FOR_USER** only for:
 
 - **plan approval and material scope change:** the one native plan approval, a
-  Design Contract expansion, or changed scope;
+  Design Contract expansion that adds a business surface (or any expansion in the manual flow), or a
+  changed business objective or scope (a technical amendment or path deviation of an engine run is
+  the Factory's, recorded with `run-engine.mjs amend`: Invariants);
 - **security or assurance exceptions:** an explicit [NN] waiver, an applicable
   security check in plan section 3b whose status is anything other than
   `verified` or `not applicable` at release (a future-stage row deferred as an
@@ -857,8 +867,9 @@ whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (security, approval, ownership,
-a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
+owner for an owner-reserved class (security, a business-objective or business-surface change,
+a security `RETRY`, a security waiver or addendum, any security review or finding; a drift, base or
+moved-candidate `RETRY` and a technical amendment are the Factory's, ASTF-133), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
@@ -957,7 +968,11 @@ message look like completion.
   UNDERSTAND or PLAN.
 - REVIEW PASS, SHIP incomplete: verify the same candidate ID and resume only the
   missing idempotent external operation. Never rerun REVIEW.
-- Changed scope, Design Contract or approved plan: return to human approval.
+- Changed business scope or objective, a business-surface Design Contract expansion, or an
+  approved plan whose objective sections changed: return to human approval. A technical adjustment of
+  an initialized run (a technical plan section: the integration contract, DAG table prose, risks, proof,
+  routing; or a path deviation) is not this case: the Factory records it with `run-engine.mjs amend`
+  (an audited amendment bound to the objective digest, the candidate and its actor class; no new START).
   On Claude that means re-entering Plan Mode (`EnterPlanMode`), updating the plan
   file and presenting the revised plan with `ExitPlanMode`; on Codex, the host's
   native plan handoff. A chat reply, an `AskUserQuestion` answer or the gap
@@ -971,9 +986,11 @@ message look like completion.
   Renewed approval of the substance is needed only if the pairs, DAG, surfaces or
   review profile change; even a deterministic completion goes through
   `ExitPlanMode`, and derived sections are never auto-approved. After `init`, any
-  narrative change needs a new approved START/run (the engine refuses
-  `approval_mismatch`; [execution-harness.md](references/execution-harness.md)),
-  so the bullet above applies.
+  narrative change needs a new approved START/run unless it is a recorded technical
+  amendment (`run-engine.mjs amend`; an unrecorded edit is `approval_mismatch`, an
+  objective edit `amend_objective_changed`; [execution-harness.md](references/execution-harness.md)):
+  a Factory-internal defect or corrective work in a technical section of an initialized run is
+  amended and recorded without `ExitPlanMode`; otherwise the bullet above applies.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.

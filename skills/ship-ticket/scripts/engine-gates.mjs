@@ -899,7 +899,8 @@ function changedFiles(E, paths) {
  * shared by gate reassess and init (bindSecurity); a DAG with no writes gets a contract nothing matches.
  */
 export function designContract(nodes) {
-  const contract = [...new Set(nodes.flatMap(n => n.writes.flatMap(w => [w, `${w}/**`])))].sort();
+  // ASTF-133: a recorded deviation (run-engine.mjs amend) is inside the Design Contract; its surface signals still apply
+  const contract = [...new Set(nodes.flatMap(n => [...n.writes, ...(n.deviations ?? [])].flatMap(w => [w, `${w}/**`])))].sort();
   return contract.length ? contract : ['\u0000no-design-contract'];
 }
 

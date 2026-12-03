@@ -17,7 +17,32 @@ export const END = '<!-- RUN-STATE:END -->';
  * test-kind waiver, S-01b2): never a worker's to append.
  * SECURITY_REASSESSED is engine-recorded (its truth is engine state), not authority.
  */
-export const AUTHORITY_EVENTS = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER'];
+export const AUTHORITY_EVENTS = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER',
+  'PLAN_AMENDED']; // ASTF-133: written only by the engine's `amend` (an audited technical amendment), never a worker's
+
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const canonDigest = (d) => (typeof d === 'string' ? d.replace(/^sha256-/, 'sha256:') : null);
+/**
+ * ASTF-133: THE resolver of the narrative digest a run's approval covers, for readers of the raw RUN-STATE events (the
+ * engine itself resolves the same chain from its state: run-engine.mjs approvedPlan). It starts at the last START of
+ * `runId` and follows each later PLAN_AMENDED of the run whose `from` is the digest so far (an audited technical
+ * amendment the engine recorded; the business objective is unchanged by construction). Digests in `sha256:` form.
+ * -> { start, digest, deviations: [{ node, path }] } | null (no START of the run)
+ */
+export function approvedChain(events, runId) {
+  let i = -1;
+  events.forEach((e, k) => { if (e?.event === 'START' && e.run_id === runId) i = k; });
+  if (i < 0) return null;
+  const start = events[i];
+  let digest = canonDigest(start.approved_plan_digest);
+  const deviations = [];
+  for (const e of events.slice(i + 1)) {
+    if (e?.event !== 'PLAN_AMENDED' || e.run_id !== runId || canonDigest(e.from) !== digest || !DIGEST_RE.test(canonDigest(e.to) ?? '')) continue;
+    digest = canonDigest(e.to);
+    for (const d of Array.isArray(e.deviations) ? e.deviations : []) if (typeof d?.node === 'string' && typeof d?.path === 'string') deviations.push({ node: d.node, path: d.path });
+  }
+  return { start, digest, deviations };
+}
 
 const BREAK = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
 const HIDDEN = /\r(?!\n)|[\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
