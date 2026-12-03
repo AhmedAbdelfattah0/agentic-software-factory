@@ -69,7 +69,9 @@ export const boundary = async (hooks, name, info) => { if (hooks?.boundary) awai
 
 /** Absolute `git rev-parse --git-path <rel>` for the work tree at `repoRoot`. */
 export function gitPath(repoRoot, rel) {
-  const r = spawnSync('git', ['rev-parse', '--git-path', rel], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  // ASTF-189: the repository at `repoRoot` (a legacy run's lock, its run log), never one an ambient GIT_* points at
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const r = spawnSync('git', ['rev-parse', '--git-path', rel], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   return resolve(repoRoot, r.stdout.trim());
 }

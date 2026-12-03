@@ -188,7 +188,8 @@ export function worldDeps(dir, over = {}) {
   const manifest = JSON.parse(text);
   const digest = manifestDigest(text); // the real digest of the manifest bytes: any edit (a route list included) moves it
   return {
-    verifyWave: () => ({ ok: true, digest }),
+    // ASTF-189: the real verifier reports each listed plan's narrative digest (recorded at binding)
+    verifyWave: () => ({ ok: true, digest, narratives: Object.fromEntries(manifest.tickets.map((t) => [t.key, `sha256:${'0'.repeat(63)}${t.key.length % 10}`])) }),
     readManifest: () => ({ ok: true, manifest, digest, problems: [] }),
     // ASTF-143: a test sets one ticket's engine-derived state with `ticket-state-<key>.json` (a crashed child tick reads it too)
     readTicket: (t) => (existsSync(join(dir, `ticket-state-${t.key}.json`)) ? JSON.parse(readFileSync(join(dir, `ticket-state-${t.key}.json`), 'utf8')) : { state: 'pending', reason: 'resumable' }),

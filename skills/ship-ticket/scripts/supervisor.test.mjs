@@ -652,6 +652,46 @@ test('ASTF-143: a crash after the successor\'s first intent: restarted ticks (fr
   assert.deepEqual(Object.keys(J.slots).sort(), ['A', 'D'], 'the reservations after restart: one per slot');
 });
 
+test('ASTF-143: a publication-pass settle drive interrupted at its intent is admitted on restart like any task, never beside the slot holder', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', phase: 'accept_unknown', owns: ['src/x'] }, { key: 'B', owns: ['src/x'], behaviour: { drive: 'hang' } }], { slots: 1, publication: 'pull_request' });
+  setTicketState(dir, 'A', { state: 'ship_ready', reason: 'ship_ready' });
+  setTicketState(dir, 'B', { state: 'waiting_owner', reason: 'owner_stop' });
+  let killed = false;
+  for (let i = 0; i < 5 && !killed; i++) killed = child(dir, 'tick', 'after-intent:1 kill').signal === 'SIGKILL';
+  assert.ok(killed, 'the tick died right after recording A\'s settle-drive intent');
+  const a = Object.values(journal(dir).ops).find((o) => o.ticket === 'A');
+  assert.deepEqual([a?.op, a?.state, a?.pid ?? null], ['drive', 'intent', null]);
+  rmSync(join(dir, 'ticket-state-B.json')); // the owner resolved B's stop: B is ready and takes the only slot
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.ok(r.out.tickets.B?.launched, JSON.stringify(r.out.tickets));
+  assert.deepEqual(r.out.tickets.A, { held: 'held_slot' }, 'A\'s deferred drive waits for the slot B holds');
+  assert.equal(journal(dir).ops[a.op_id].pid ?? null, null);
+});
+
+test('ASTF-143: a ticket parked by a failing plan binding keeps its slot and owns while the engine reports its worker running', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', owns: ['src/x'] }, { key: 'B', owns: ['src/x/b'] }], { slots: 1 });
+  await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual(inFlight(dir), ['A']);
+  await idleExcept(dir);
+  setTicketState(dir, 'A', { state: 'running', reason: 'work_live' }); // a detached engine worker of A is still running
+  const base = worldDeps(dir);
+  const partial = { verifyWave: () => ({ ok: false, code: 'wave_unapproved', digest: base.verifyWave().digest, unlisted: [], tickets: { A: { ok: false, reason: 'plan_edited' }, B: { ok: true } } }) };
+  const r = await tick(opts(dir), worldDeps(dir, partial));
+  assert.equal(r.out.unbound?.A, 'plan_edited');
+  assert.ok(r.out.held?.B, `A's running worker still holds the slot and src/x: ${JSON.stringify(r.out)}`);
+  assert.equal(Object.values(journal(dir).ops).filter((o) => o.ticket === 'B').length, 0);
+});
+
+test('ASTF-189: recording the approved narratives never disables the plan-change check', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A' }]);
+  await tick(opts(dir), worldDeps(dir));
+  assert.ok(journal(dir).binding.narratives?.A, 'narratives recorded at binding');
+  const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, heavy_slots: 7 })); // a different approved plan, same wave id
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([r.code, r.out.code], [2, 'wave_plan_changed']);
+});
+
 // Source mutants of the supervisor's slot loop: each must die on an assertion of the scenarios above.
 const SUP_MUTANTS = [
   ['capacity-ignored', "planAdmissions(view, { capacity: { heavy: slots },", "planAdmissions(view, { capacity: { heavy: 99 },", 'refill'],

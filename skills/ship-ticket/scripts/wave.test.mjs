@@ -261,6 +261,11 @@ const S = {
     assert.equal(m.ownsOverlap('src', 'src/a.txt'), true); assert.equal(m.ownsOverlap('src/a.txt', 'src/'), true); assert.equal(m.ownsOverlap('src/a', 'src/a'), true);
     assert.equal(m.ownsOverlap('src/a', 'src/ab'), false); assert.equal(m.ownsOverlap('src/a', 'lib/a'), false);
     assert.deepEqual(m.planAdmissions([node('R', { state: 'running', owns: ['src'] }), node('B', { owns: ['src/file'] })], { capacity: { heavy: 2 } }).held, [{ id: 'B', reason: 'held_reservation' }]);
+    // `occupied`: a slot holder whose state reads ship_ready (a live settle drive) holds its slot and owns, and still satisfies dependents
+    const occ = [node('A', { state: 'ship_ready', owns: ['src/a'] }), node('B', { deps: ['A'], stacked: ['A'] }), node('C', { owns: ['src/a/c'] })];
+    const r2 = m.planAdmissions(occ, { capacity: { heavy: 2 }, occupied: ['A'] });
+    assert.deepEqual([r2.admit, r2.held], [['B'], [{ id: 'C', reason: 'held_reservation' }]]);
+    assert.deepEqual(m.planAdmissions(occ, { capacity: { heavy: 1 }, occupied: ['A'] }).held.map((h) => h.reason), ['held_slot', 'held_reservation']);
     const H = (state, ops = [], o) => m.holdsSlot(state, ops, o);
     assert.equal(H('running'), true, 'the engine reports live work');
     assert.equal(H('pending'), false, 'ready, not started');
@@ -437,6 +442,12 @@ const S = {
       mkdirSync(dirname(stateFile), { recursive: true }); writeFileSync(stateFile, '{}');
       const sub = m.readTicket({ ...A, worktree: join(A.worktree, 'sub') });
       assert.deepEqual([sub.state, sub.reason], ['corrupt', 'worktree_not_toplevel'], 'readTicket refuses it before reading any run state');
+      // inside a git dir `--show-toplevel` fails while placement still resolves: never taken for a top level (fail closed)
+      const inGit = m.readTicket({ ...A, worktree: dirname(stateFile) });
+      assert.deepEqual([inGit.state, inGit.reason], ['corrupt', 'worktree_not_a_repo']);
+      // a git probe that fails is never taken for a top level: a ticket whose worktree git cannot place is refused (fail closed)
+      const plain = mkdtempSync(join(tmpdir(), 'wave-astf189-plain-'));
+      try { assert.deepEqual(m.worktreeProblems({ ...A, worktree: plain }), ['worktree_not_a_repo']); } finally { rmSync(plain, { recursive: true, force: true }); }
       git(A.worktree, 'config', 'status.showUntrackedFiles', 'no');
       writeFileSync(join(A.worktree, 'stray.txt'), 'x\n');
       assert.deepEqual(m.worktreeProblems(A), ['worktree_dirty'], 'an untracked file is dirt even when git hides it by configuration');
@@ -461,6 +472,9 @@ const S = {
       const own = readFileSync(join(t1.worktree, t1.plan), 'utf8'), approved = { T1: m.verifyWave(w.manifestPath).narratives?.T1 };
       assert.match(String(approved.T1), /^sha256:/, 'verify reports each listed plan\'s narrative digest');
       writeFileSync(join(dir, 'T1.md'), own);
+      // the listed plan edited after binding (its START now stale): the recorded narrative still identifies the approved copy
+      writeFileSync(join(t1.worktree, t1.plan), own.replace('Do it.', 'Do it differently.'));
+      assert.deepEqual(m.verifyWave(w.manifestPath, { approved }).unlisted, [], 'the recorded narrative wins over an edited listed plan');
       rmSync(t1.worktree, { recursive: true, force: true });
       assert.deepEqual(m.verifyWave(w.manifestPath, { approved }).unlisted, [], 'the recorded narrative still identifies T1\'s copy');
       assert.equal(m.verifyWave(w.manifestPath).unlisted.length, 1, 'without a recorded narrative an unreadable original accepts no copy');
@@ -601,14 +615,17 @@ const MUTANTS = [
   ['stranded-reservation', "(state === 'pending' && (inFlight || (ready.has(id) && dispatchedOps(ops))))", "(state === 'pending' && (inFlight || dispatchedOps(ops)))", ['slot_holding']],
   ['publication-is-task', "o.pid && taskOp(o) && groupAlive(o))) occupying.add(id);", "o.pid && groupAlive(o))) occupying.add(id);", ['slot_holding']],
   ['unknown-gate-is-initialized', "return gateRan === null ? { state: 'corrupt', reason: 'state_events_unreadable' } : { state: 'pending', reason: 'initialized' };", "return { state: 'pending', reason: 'initialized' };", ['ticket_state_from_status']],
-  ['toplevel-unchecked-with-state', "if (existsSync(t.worktree) && notTopLevel(t.worktree)) return", "if (false) return", ['worktree_root_and_untracked']],
+  ['toplevel-unchecked-with-state', "  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };", '', ['worktree_root_and_untracked']],
+  ['listed-edit-wins', "const want = (typeof approved[o.key] === 'string' ? approved[o.key] : null) ?? narratives[o.key];", "const want = narratives[o.key] ?? (typeof approved[o.key] === 'string' ? approved[o.key] : null);", ['manifest_beside_merged_plans']],
+  ['occupied-ignored', "const busy = nodes.filter((n) => n.state === 'running' || occupied.includes(n.id));", "const busy = nodes.filter((n) => n.state === 'running');", ['slot_holding']],
   ['dispatch-counts-nothing-ran', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", 'return ops.some((o) => o.pid);', ['slot_holding']],
   ['dispatch-without-pid', "return ops.some((o) => o.pid && !NOT_RUN.has(o.result?.outcome));", "return ops.some((o) => !NOT_RUN.has(o.result?.outcome));", ['slot_holding']],
   ['live-work-holds-no-slot', "if (state === 'running') return true;", '', ['slot_holding']],
   ['started-ticket-loses-slot', '  if (dispatchedOps(ops)) return true;\n  const unsettled', '  const unsettled', ['slot_holding']],
   ['unsettled-intent-holds-nothing', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.some((o) => o.pid);', ['slot_holding']],
   ['gated-intent-reserves', 'return unsettled.some((o) => o.pid) || (unsettled.length > 0 && ready);', 'return unsettled.length > 0;', ['slot_holding']],
-  ['worktree-root-unchecked', "if (notTopLevel(t.worktree)) return ['worktree_not_toplevel'];", '', ['worktree_root_and_untracked']],
+  ['worktree-root-unchecked', "  const top = topLevelProblem(t.worktree);\n  if (top) return [top];", '', ['worktree_root_and_untracked']],
+  ['toplevel-probe-fails-open', "if (top.status !== 0) return 'worktree_not_a_repo';", 'if (top.status !== 0) return null;', ['worktree_root_and_untracked']],
   ['untracked-hidden-by-config', "const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);", "const st = git(t.worktree, ['status', '--porcelain']);", ['worktree_root_and_untracked']],
   ['manifest-dir-copies-unlisted', "    const copy = join(manifestDir, basename(o.plan));\n    if (listed.has(copy)) continue;", "    const copy = join(manifestDir, basename(o.plan));\n    if (true) continue;", ['manifest_beside_merged_plans']],
   ['manifest-dir-copies-by-name', "    if (sameTicketPlan(text, o)) listed.add(copy);\n  }\n\n  const unlisted", "    if (text !== null) listed.add(copy);\n  }\n\n  const unlisted", ['manifest_beside_merged_plans']],

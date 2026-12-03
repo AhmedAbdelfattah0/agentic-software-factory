@@ -390,18 +390,22 @@ export function admissionOrder(rawNodes, readyIds, skips = {}) {
  * One admission round: { admit: [id...] (in order), held: [{ id, reason }], skips } where reason is held_slot (every agreed task
  * slot is taken) or held_reservation (its `owns` overlaps a running or already admitted node). `capacity`: { heavy: the agreed
  * slots }. `exclude`: ready ids this round must not admit (the supervisor's later rounds of one tick: already stepped).
+ * `occupied`: ids that hold a slot (and their `owns`) whatever their state.
  * ASTF-129: no host reading holds a round; a legacy `capacity.hold` is ignored.
  * `skips` in -> `skips` out: a ready node passed over in a round that admitted someone else gains one; an admitted or no-longer-ready node is dropped. Light nodes need no slot.
  */
-export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [] } = {}) {
+export function planAdmissions(rawNodes, { capacity, skips = {}, exclude = [], occupied = [] } = {}) {
   const nodes = normaliseNodes(rawNodes), by = new Map(nodes.map((n) => [n.id, n]));
   const out = new Set(exclude);
   const ready = evaluateReadiness(rawNodes).ready.filter((id) => !out.has(id));
   const slots = Number.isSafeInteger(capacity?.heavy) ? capacity.heavy : 0;
   const held = [], admit = [];
   const order = admissionOrder(rawNodes, ready, skips);
-  let heavyBusy = nodes.filter((n) => n.state === 'running' && n.class === 'heavy').length;
-  const owned = nodes.filter((n) => n.state === 'running').flatMap((n) => n.owns);
+  // `occupied`: ids holding a slot whatever their state reads (the supervisor's reservations and live work, ASTF-143); a node's
+  // state still decides only readiness
+  const busy = nodes.filter((n) => n.state === 'running' || occupied.includes(n.id));
+  let heavyBusy = busy.filter((n) => n.class === 'heavy').length;
+  const owned = busy.flatMap((n) => n.owns);
   for (const id of order) {
     const n = by.get(id);
     if (n.owns.some((o) => owned.some((p) => ownsOverlap(o, p)))) { held.push({ id, reason: 'held_reservation' }); continue; }
@@ -436,11 +440,12 @@ const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-lock
   maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
-/** ASTF-189: whether `dir` is a git work tree whose top level is somewhere else (a subdirectory of another checkout). */
-function notTopLevel(dir) {
+/** ASTF-189: `worktree_not_a_repo` (git cannot place `dir`, a transient failure included), `worktree_not_toplevel` (a directory
+ * inside another checkout) or null (`dir` is its repository's top level). Never null on a failed probe. */
+function topLevelProblem(dir) {
   const top = git(dir, ['rev-parse', '--show-toplevel']);
-  if (top.status !== 0) return false; // not a repository: reported by the caller's own check
-  try { return realpathSync(top.stdout.trim()) !== realpathSync(dir); } catch { return true; }
+  if (top.status !== 0) return 'worktree_not_a_repo';
+  try { return realpathSync(top.stdout.trim()) === realpathSync(dir) ? null : 'worktree_not_toplevel'; } catch { return 'worktree_not_toplevel'; }
 }
 
 export function worktreeProblems(t) {
@@ -449,7 +454,8 @@ export function worktreeProblems(t) {
   if (head.status !== 0) return ['worktree_not_a_repo'];
   if (head.stdout.trim() !== t.branch) return ['worktree_wrong_branch'];
   // ASTF-189: the listed worktree must be the repository's top level, not a directory inside some other checkout
-  if (notTopLevel(t.worktree)) return ['worktree_not_toplevel'];
+  const top = topLevelProblem(t.worktree);
+  if (top) return [top];
   const st = git(t.worktree, ['status', '--porcelain', '--untracked-files=all']);
   if (st.status !== 0) return ['worktree_status_failed'];
   return st.stdout.trim() === '' ? [] : ['worktree_dirty'];
@@ -468,7 +474,8 @@ function enginePath(worktree, key, ext) {
 export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs') } = {}) {
   const plan = join(t.worktree, t.plan);
   // ASTF-189: a listed worktree inside another checkout would read that checkout's run: refused before any state is read
-  if (existsSync(t.worktree) && notTopLevel(t.worktree)) return { ...deriveTicketState({ statusError: 'no_state', workspace: ['worktree_not_toplevel'] }), plan_text: readText(plan) };
+  const top = existsSync(t.worktree) ? topLevelProblem(t.worktree) : null;
+  if (top) return { ...deriveTicketState({ statusError: 'no_state', workspace: [top] }), plan_text: readText(plan) };
   // ASTF-131: a pinned run is read (status, SHIP_READY evidence, derived state) by its pinned copy's readTicket, via its CLI
   if (existsSync(t.worktree)) {
     let found = null;
@@ -500,7 +507,7 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
     }
   }
   // a gate (a first RED, say) is engine work too: read from the state's own events, so a gate-first run is not `initialized`; an
-  // unreadable record is unknown (null), never taken for either answer
+  // unreadable record is unknown (null): it matters only when no node ever ran, and there it is corrupt, never a guess
   let gateRan = null;
   try { const S = JSON.parse(readFileSync(statePath, 'utf8')); if (Array.isArray(S?.events)) gateRan = S.events.some((e) => e?.type === 'GATE'); } catch { gateRan = null; }
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan }), plan_text: planText };
@@ -539,7 +546,8 @@ export function verifyWave(manifestPath, { approved = {} } = {}) {
   const narrative = (text) => { try { return planDigest(text); } catch { return null; } };
   const narratives = Object.fromEntries(manifest.tickets.map((t) => [t.key, plans[t.key] === null ? null : narrative(plans[t.key])]));
   const sameTicketPlan = (text, o) => {
-    const want = narratives[o.key] ?? (typeof approved[o.key] === 'string' ? approved[o.key] : null);
+    // the narrative recorded at binding wins over the listed file: an edit of the listed plan never re-identifies its copies
+    const want = (typeof approved[o.key] === 'string' ? approved[o.key] : null) ?? narratives[o.key];
     return text !== null && want !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok && narrative(text) === want;
   };
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
