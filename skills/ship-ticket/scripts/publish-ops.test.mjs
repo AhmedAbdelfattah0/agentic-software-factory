@@ -177,7 +177,7 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
       config: { ...S.config, pinnedBase: { remote: 'origin' }, base: 'main' }, pinned_exclusions: exclusions,
       review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: X }],
       freeze: { candidate: X, base: mb, seq: 6 }, local_proof: { candidate_id: X }, ship_ready: { candidate_id: X, seq: 8, base: mb },
-      base: { ...mb, pinned_at_seq: 1 }, plan_digest: planNarrativeDigest(planText), ...state });
+      base: { ...mb, pinned_at_seq: 1 }, plan_digest: planNarrativeDigest(planText), run_id: `run-${key}`, ...state });
     tickets[key] = { wt, commit: head, X };
   }
   const bin = join(dir, 'bin');
@@ -956,11 +956,11 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.ok(!/: pass\b/.test(bare), 'a missing proof is never printed as a pass');
   const huge = publishBody(t, pre, target, { nodes: { n: { writes: Array.from({ length: 9000 }, (_, i) => `src/file-${i}.ts`) } } }, '');
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(huge.includes(`\n${h}\n`), `a huge record keeps every section: ${h}`);
-  assert.ok(huge.includes('… and 8900 more') && huge.length <= 61000, String(huge.length));
+  assert.ok(huge.includes('… and 8900 more') && huge.length <= 60000, String(huge.length));
   // 100 LONG paths (about 650 characters each): the Changes section is truncated, every other section survives
   const long = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'x'.repeat(640)}-${i}.ts`) } } }, PLAN_155);
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(long.includes(`\n${h}\n`), `long entries keep every section: ${h}`);
-  assert.ok(long.includes('(this section is truncated') && long.length <= 61000 && long.includes('- `unit`: pass (exit 0)'), String(long.length));
+  assert.ok(long.includes('(this section is truncated') && long.length <= 60000 && long.includes('- `unit`: pass (exit 0)'), String(long.length));
   // the PRODUCTION shapes: RUN-STATE objects carry `event` and `run_id` (ship.md "The execution record"); waivers are the engine's
   // TRUSTED authority lines (S.authority.trusted, engine-authority.mjs), an untrusted one is never disclosed as a waiver
   const ev = (o) => JSON.stringify({ run_id: 'run-T1', timestamp: '2026-12-03T00:00:00Z', ...o });
@@ -970,6 +970,12 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   const d = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({}), waiver({ control: 'other', candidate: 'b'.repeat(64) })], untrusted: [{ line: waiver({ control: 'forged' }) }] },
     stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
   assert.ok(!d.includes('forged') && !d.includes('plan-3b:other'), 'only trusted waivers of this candidate');
+  const otherRun = publishBody(t, pre, target, { ...S, run_id: 'run-T1', authority: { trusted: [waiver({ run_id: 'old-run', control: 'old-exception' })] } }, withEvents);
+  assert.ok(!otherRun.includes('old-exception'), 'a trusted waiver of ANOTHER run is not this run\'s');
+  // the final body stays bounded AFTER defusal and notices (defusal lengthens `#word` tokens)
+  const tokens = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'#a '.repeat(300)}-${i}.ts`) } } }, PLAN_155);
+  assert.ok(tokens.length <= 60000, `final length ${tokens.length}`);
+  for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(tokens.includes(`\n${h}\n`), h);
   assert.ok(d.includes('Scope check: FLAGGED; supporting and flagged paths: `src/helper.ts`, `src/z.ts (flagged)`.'), 'ship.md: the supporting and flagged paths');
   assert.ok(d.includes('Security rows not verified (waived): plan-3b:rate-limit by owner (internal only).'), 'ship.md: every applicable row not verified');
   assert.ok(d.includes('Open obligations deferred to a later stage: R1 -> deploy.'));
@@ -1186,6 +1192,14 @@ test('ASTF-155: one publication owner per run: after a wave published the ticket
   const other = await publishOnce(two, 'T1', { stateDir: join(two.dir, 'other-state') });
   assert.deepEqual([other.out.outcome, other.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(other.out));
   assert.deepEqual([count(two.dir, 'gh:create'), effects(two.dir).filter((e) => e.kind === 'git:push').length], [1, 1]);
+  // a later run of the same ticket: the earlier run's journal and claim are that run's; state of another run is refused
+  const later = pubWorld(t);
+  assert.equal((await publishOnce(later)).out.outcome, 'published');
+  const rm = await publishOnce(later, 'T1', { runId: 'run-T1-b' });
+  assert.deepEqual([rm.code, rm.out.code], [2, 'run_mismatch'], 'the engine state belongs to run-T1');
+  writeState(later.dir, 'T1', { ...readState(later.dir, 'T1'), run_id: 'run-T1-b' });
+  const nb = await publishOnce(later, 'T1', { runId: 'run-T1-b' });
+  assert.notEqual(nb.out.parked, 'publication_owned_elsewhere', 'the retired run\'s claim is scoped to that run');
   // an unpinned run's recorded publication is returned before any live base read
   const u = pubWorld(t);
   const S = readState(u.dir, 'T1');

@@ -290,7 +290,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   // every stage obligation deferred past this stage (still open)
   // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate
   let waivers = [];
-  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X); } catch { waivers = []; }
+  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === (S.run_id ?? t.run_id)); } catch { waivers = []; }
   out.push(waivers.length ? `Security rows not verified (waived): ${capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)).join('; ')}.`
     : 'Security rows not verified (waived): none recorded.');
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
@@ -304,9 +304,11 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   let cur = [];
   for (const line of out) { if (/^## /.test(line) || line === '---') { parts.push(cur); cur = []; } cur.push(line); }
   parts.push(cur);
-  const budget = Math.floor(BODY_MAX / (parts.length + 1));
-  const capped = parts.map((p) => { const txt = p.join('\n'); return txt.length > budget ? `${txt.slice(0, budget)}\n\n(this section is truncated; the full record is in the run's engine state and the approved plan)\n` : txt; });
-  return defuseClosingKeywords(capped.join('\n'));
+  // defuse FIRST (it lengthens text), then cap each section INCLUDING its notice: the final body is bounded by construction
+  const NOTE = "\n\n(this section is truncated; the full record is in the run's engine state and the approved plan)\n";
+  const budget = Math.floor((BODY_MAX - parts.length) / parts.length) - NOTE.length;
+  const capped = parts.map((p) => { const txt = defuseClosingKeywords(p.join('\n')); return txt.length > budget ? `${txt.slice(0, budget)}${NOTE}` : txt; });
+  return capped.join('\n');
 }
 /** ASTF-155: the digest a PR body is verified by. Only transport differences are normalized: CRLF and terminal newlines. */
 export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '')).digest('hex');

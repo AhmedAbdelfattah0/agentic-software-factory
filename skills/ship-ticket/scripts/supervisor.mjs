@@ -203,6 +203,7 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
 const defaultDeps = () => ({
   verifyWave, readTicket, stackedDeps,
   readManifest: (file) => parseManifest(readFileSync(file, 'utf8')),
+  readStateRaw: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? readFileSync(P.state, 'utf8') : null; } catch { return null; } }, // ASTF-155: byte comparison
   readState: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? JSON.parse(readFileSync(P.state, 'utf8')) : null; } catch { return null; } },
   runDir: (t) => { const P = enginePaths(t.worktree, t.key, { prefer: 'durable' }); return P.placement === 'durable' ? join(P.dir, 'supervisor') : join(P.dir, `${t.key}.supervisor`); },
   repoOf: (t) => repoId(realpathSync(commonGitDir(t.worktree))),
@@ -823,7 +824,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
-    publicationOwner: { id: `wave:${join(stateDir, w.manifest.wave_id)}`, file: (x) => join(deps.runDir(x), 'publication.owner') }, // ASTF-155: one owner per run (by journal path)
+    publicationOwner: { id: `wave:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${String(x.run_id).replace(/[^A-Za-z0-9._-]/g, '_')}.owner`) }, // ASTF-155: one owner per run (canonical journal path; the claim is the run's)
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   try {
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
@@ -1119,6 +1120,8 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
   const t = { key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch };
   const S0 = deps.readState(t);
   if (!S0) return refused('no_state', `no engine state for ${ticket} in ${worktree}`);
+  // the state of THIS run (state lookup is by ticket: a later run of the ticket is another publication)
+  if (S0.run_id !== runId) return refused('run_mismatch', `the engine state of ${ticket} belongs to run ${S0.run_id}, not ${runId}`);
   const pinned = isObj(S0.base) && typeof S0.base.identity === 'string';
   // the base mode first: a HEAD-measured run is never this path's (its own accepted view reports the moved candidate)
   if (!pinned && !isObj(S0.config?.pinnedBase) && !(typeof S0.config?.base === 'string' && S0.config.base !== 'HEAD'))
@@ -1168,7 +1171,7 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
   // its own op-file directory: a wave tick of the same ticket can never overwrite this entry's spec, marker or result files
   const ownDeps = { ...deps, runDir: (x) => join(deps.runDir(x), 'publish') };
   const ctx = { deps: ownDeps, publication: 'pull_request', ticket: (k) => (k === ticket ? t : null), manifest: null, launch, act, repo: (x) => deps.repoOf(x),
-    publicationOwner: { id: `single:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), 'publication.owner') } };
+    publicationOwner: { id: `single:${realpathSync(paths.dir)}`, file: (x) => join(deps.runDir(x), `publication.${String(x.run_id).replace(/[^A-Za-z0-9._-]/g, '_')}.owner`) } };
   return withJournal(paths, id, async (J) => {
     const binding = { kind: 'publish', ticket, run_id: runId, repo: repoId, worktree, branch, candidate: pre.candidate, ...(target ? { publish_target: target } : {}) };
     if (!J.doc.binding) { J.doc.binding = binding; await J.commit('after-publish-bind'); }
@@ -1195,6 +1198,12 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
       for (const o of Object.values(J.doc.ops).filter(live)) {
         try { await settle(J, ctx, o); } catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
       }
+      // a Block the PREDECESSOR's commit check raised (another candidate generation; settled only now, e.g. after a crash) is
+      // that candidate's: with nothing pushed it is cleared for the successor the journal follows
+      const bl = J.doc.blocked[ticket], bop = bl?.op_id ? J.doc.ops[bl.op_id] : null;
+      if (bl && bop?.op === 'commit' && !String(bop.gen).startsWith(`c${B.candidate}`) && !Object.values(J.doc.ops).some((o) => ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) {
+        delete J.doc.blocked[ticket]; await J.commit('after-predecessor-block-cleared');
+      }
       if (J.doc.blocked[ticket]) return result(2, { outcome: 'blocked', blocked: J.doc.blocked[ticket], journal: paths.file });
       // a released child not yet proven gone (settle's own identity check, not a raw group id): wait a bounded time, then
       // return `publishing` and release the lock; settlePublish classifies it on the next call (no kill, owner D10)
@@ -1206,9 +1215,12 @@ export async function publishTicket({ repo, ticket, runId, last, remote = null, 
       }
       // ONE consistent view per step: the state, the accepted view of THAT state, and the state again unchanged (a successor
       // accepted while next() ran can never authorize a step taken with the predecessor's state)
+      // the raw bytes from the SAME source readState reads (an injected readState without its raw twin is compared as JSON)
+      const raw = () => (depsIn.readState && !depsIn.readStateRaw ? JSON.stringify(deps.readState(t)) : deps.readStateRaw(t));
+      const before = raw();
       const S = deps.readState(t);
       const n = await next();
-      if (JSON.stringify(deps.readState(t)) !== JSON.stringify(S)) { if (++moves > 3) return result(2, { outcome: 'publishing', reason: 'the engine state kept moving: run publish again', journal: paths.file }); continue; }
+      if (before === null || raw() !== before || JSON.stringify(S) !== JSON.stringify(JSON.parse(before))) { if (++moves > 3) return result(2, { outcome: 'publishing', reason: 'the engine state kept moving: run publish again', journal: paths.file }); continue; }
       // a successor candidate accepted DURING this call is never published under this journal's binding
       if (S?.ship_ready?.candidate_id !== B.candidate) return refused('publish_candidate_changed', `SHIP_READY moved to ${S?.ship_ready?.candidate_id ?? 'nothing'} during publication of ${B.candidate}`);
       steps += 1;
