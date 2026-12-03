@@ -14,7 +14,7 @@ import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { retryEvent, securityEvents, waiverState, retryReserved, classedAuthority, actorClass } from './engine-authority.mjs';
+import { retryEvent, securityEvents, waiverState, classedAuthority, actorClass } from './engine-authority.mjs';
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -226,15 +226,7 @@ async function reviewGate(E, input, candidate) {
   // PR-4b (C2 (a)): a review-opening succession generation authorizes ONE fresh original naming it (no RETRY is written or synthesized)
   const byGeneration = generationReview(S, input, candidate);
   if (byGeneration && !byGeneration.ok) return byGeneration;
-  // ASTF-133: a succession generation never opens a new review after a reserved stop (a security failure, an overflow FAIL)
-  // unless the owner's RETRY names it
   let retry = null;
-  if (byGeneration && classedAuthority(S) && retryReserved(S) && input.kind === 'original' && originals.length) {
-    const owner = retryEvent(S, input.review_execution, originals.at(-1).review_execution, { reserved: true }).retry;
-    if (!owner) return gateNo('retry_unauthorized', ['a review of this execution failed its security or attack outcome or ended in an overflow FAIL: '
-      + 'a succession generation does not open a new review; the owner\'s RETRY does']);
-    retry = owner; // recorded in the chain like any RETRY (its predecessor and actor)
-  }
   if (input.kind === 'original' && originals.length && !byGeneration) {
     const predecessor = originals.at(-1).review_execution;
     const found = retryEvent(E.S, input.review_execution, predecessor);
@@ -244,12 +236,12 @@ async function reviewGate(E, input, candidate) {
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
       + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
-    // ASTF-133 (B-08): after a recorded security failure of this execution a new review needs the OWNER's RETRY: a factory one
-    // is refused (any other RETRY keeps the gate's existing rules below)
+    // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
+    // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first) and never widens the scope.
     if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
-      if (retryReserved(S)) return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} is not authority here: a review of this `
-        + 'execution failed its security or attack outcome or a security-control row, or ended in an overflow FAIL, so a new review needs the owner\'s RETRY '
-        + '(authorized_by "owner" or "owner:<detail>")']);
+      if (S.review_chain.some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
+        return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would re-review candidate ${candidate}, which already FAILed `
+          + 'review: change the work first (a re-review of the same failed work is never routine)']);
       // a factory RETRY never brings paths outside the Design Contract (every node's writes) into the frozen candidate: scope
       // expansion, including an edit to a declared input, is the owner's
       // the same in-scope set succession uses (engine-succession.mjs): every node's writes and its RED spec files
@@ -293,9 +285,6 @@ async function reviewGate(E, input, candidate) {
     if (disputed) return disputed;
     // What this review covered: ship-ready refuses once the catalog or the addendum set moves past it.
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
-    // ASTF-133: a FAILed effective security-control row is a security failure too (a later factory RETRY is refused)
-    if (input.kind === 'original' && sec.events.pairs.some(pr => (input.primary?.rule_rows ?? []).some(r => r.subject_id === pairKey(pr) && r.outcome === 'FAIL')))
-      v.record.security_failed = true;
     if (input.kind === 'original') disputes = naDisputes(input, sec);
     // B3: every dropped pair's citation must exist (with its :symbol) in the candidate the review (or its confirmation) judges.
     const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it

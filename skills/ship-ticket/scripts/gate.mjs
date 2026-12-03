@@ -528,8 +528,6 @@ export function gateReview(input, policy = {}) {
     paths: [...pathsOf(f)], disposition: dispOf(f.id, pr).disposition }));
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
-    // ASTF-133: a RETRY after a failed security or attack review is the owner's (engine-authority retryReserved)
-    ...(p.security_outcome === 'FAIL' || p.attack_review_outcome === 'FAIL' ? { security_failed: true } : {}),
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
       second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) } : {}) };
   if (overflow) {

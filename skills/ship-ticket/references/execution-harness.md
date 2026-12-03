@@ -483,20 +483,21 @@ optionally `:<detail>`), not proof of identity: whether a line is authority at a
 (appended while nothing dispatched could run; in a classed run, an observation made while a finished
 attempt's leftover process group is still the same live group (its leader's start time verified, checked
 before the plan is read) trusts nothing new; a reused id or an unknown probe does not hold authority back). A label outside the vocabulary
-authorizes nothing. A `factory` RETRY authorizes a new original review under the review gate's unchanged
-rules (probe P4: a drift RETRY recorded `factory:bounded-retry`), except after a recorded security failure
-of the execution (`security_failed`: a failed security or attack outcome, or a FAILed effective
-security-control row) or an overflow FAIL (engine-authority `retryReserved`), when only the owner's RETRY
-does (an owner line wins over a factory line for the same execution, and a succession generation does
-not open the review either), and never when the candidate holds a path outside every node's writes. A security
-waiver (`SECURITY_WAIVER` of a catalog pair, `TEST_KIND_WAIVER`), a `SECURITY_ADDENDUM`, a unit's RETRY and a
-`UNIT_CLEAR` need `owner` (a `factory` one adds nothing and is reported unauthorized until the owner's line with the
-same id). The orchestrator applies the same rule to the plan-3b `SECURITY_WAIVER` it reads by hand (ship.md). The engine writes no authority
-line itself, and no Factory event changes the plan, the DAG or a write set, so scope expansion stays the
-owner's. `authority_model` is a state flag, not a policy version: a state without it (a run initialized
-before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules are those of the
-engine copy it pinned at init (ASTF-131). The engine sees only recorded outcomes, so a FAIL carrying a
-security finding under a PASS security outcome stays the owner's by the table below.
+authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a `factory` RETRY
+authorizes a new original review under the review gate's unchanged rules (probe P4 drift, security
+remediation, an overflow FAIL), except that the engine refuses one that would re-review a candidate that
+already FAILed review (the work must change first: autonomy is never re-sampling reviewers until one
+passes) or freeze a path outside every node's writes (scope expansion; transitional until ASTF-133's
+recorded technical deviations); an additive `SECURITY_ADDENDUM` (add-only), a unit's RETRY and a
+`UNIT_CLEAR` take `owner` or `factory`. Reserved for the owner: a security exception, i.e. a
+`SECURITY_WAIVER` of a catalog pair or a `TEST_KIND_WAIVER` (only a requirement the policy lets be
+waived; a protected one is never waived); a non-owner one waives nothing and is reported. The
+orchestrator applies the same rule to the plan-3b `SECURITY_WAIVER` it reads by hand (ship.md). The engine
+writes no authority line itself. `authority_model` is a state flag, not a policy version: a state without
+it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules
+are those of the engine copy it pinned at init (ASTF-131). The workflow's own owner stops for a security
+review or finding, a moved base and an overflow FAIL (the table below) move to the Factory in ASTF-134
+and ASTF-135.
 
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
@@ -1019,7 +1020,7 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Owner | matches the engine's own classification |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Owner | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) stay with the owner ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Factory | units are opt-in; a unit's RETRY and its clear (`UNIT_CLEAR`) take an owner or factory line since ASTF-133 (routine recovery) ([units.md](units.md)) |
 | any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 

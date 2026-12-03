@@ -81,19 +81,6 @@ export function authorizes(S, by, { reserved = false } = {}) {
   return c === 'owner' || (c === 'factory' && !reserved);
 }
 
-/**
- * ASTF-133 (B-08): whether a new original review after the last one is reserved for the owner's RETRY: a review of the current
- * execution (since the last original) recorded a failed security or attack outcome or a FAILed security-control row, or ended in a
- * terminal (overflow) FAIL
- * (the record field security_failed, gate.mjs / engine-gates.mjs). A factory RETRY is then refused; any other RETRY keeps the engine's existing
- * rules (the review gate's chain, repair and freeze checks are unchanged).
- */
-export function retryReserved(S) {
-  const chain = S.review_chain ?? [];
-  const start = chain.map(r => r.kind).lastIndexOf('original');
-  // a terminal (overflow) original FAIL is the owner's too: overflow means unlisted material findings, which may be security ones
-  return chain.slice(Math.max(0, start)).some(r => r.security_failed === true || (r.kind === 'original' && r.outcome === 'FAIL' && r.overflow === true));
-}
 
 /** Trusted authority events of `kind` (parsed), in observation order. */
 export const trustedEvents = (S, kind) => (S.authority?.trusted ?? []).map(l => JSON.parse(l)).filter(e => e.event === kind);
@@ -106,7 +93,7 @@ export const untrustedEvents = (S, kind) => (S.authority?.untrusted ?? []).map(u
  * unit review execution), or null; `forged` counts untrusted matches.
  */
 export function retryEvent(S, rx, predecessor, { reserved = false } = {}) {
-  // a RETRY of a final review is routine (the gate refuses a factory one when retryReserved); a unit's RETRY is the owner's (`reserved`)
+  // a RETRY is routine technical recovery (owner or factory); `reserved` is kept for a caller that needs the owner
   const match = (e) => e.run_id === S.run_id && e.review_execution === rx && e.predecessor === predecessor && authorizes(S, e.authorized_by, { reserved });
   const trusted = trustedEvents(S, 'RETRY').filter(match);
   // an owner line wins over a factory line for the same execution (the owner's rescue of a reserved review is never shadowed)
@@ -141,20 +128,20 @@ export function securityEvents(S) {
     const e = JSON.parse(line);
     if (e.event !== 'SECURITY_ADDENDUM' || !mine(e)) continue;
     const id = e.addendum_id;
-    // ASTF-133: in a classed run the actor class comes first: a non-owner line (well formed or not) adds nothing and is reported,
-    // never a lasting conflict, so a later owner line with the same id applies
-    if (classedAuthority(S) && !authorizes(S, e.authorized_by, { reserved: true })) {
+    // ASTF-133: in a classed run the actor class comes first: an unclassed line (well formed or not) adds nothing and is reported,
+    // never a lasting conflict, so a later classed line with the same id applies
+    if (classedAuthority(S) && !authorizes(S, e.authorized_by)) {
       const safeId = typeof id === 'string' && SAFE_ADDENDUM.test(id) ? id : null; // the diagnostic never interpolates an unvalidated value
-      unclassed.push({ addendum_id: safeId, reason: `addendum ${safeId ?? '(invalid addendum_id)'} is not signed by the owner: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
+      unclassed.push({ addendum_id: safeId, reason: `addendum ${safeId ?? '(invalid addendum_id)'} has no actor class: a security addendum needs authorized_by "owner" or "factory", optionally ":<detail>"` });
       continue;
     }
     if (!(typeof id === 'string' && SAFE_ADDENDUM.test(id)) || !nonEmpty(e.authorized_by) || !nonEmpty(e.reason) || !Array.isArray(e.pairs) || !e.pairs.length) {
       conflicts.push({ addendum_id: id ?? null, reason: 'an addendum needs a safe addendum_id, authorized_by, a reason and non-empty pairs' });
       continue;
     }
-    // ASTF-133: a security addendum is owner authority (ASTF-134 decides whether additive controls become routine)
-    if (!authorizes(S, e.authorized_by, { reserved: true })) { // adds nothing, never a permanent conflict: a later owner line with this id applies
-      unclassed.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "owner:<detail>"` });
+    // ASTF-133: an addendum only ADDS controls (add-only, checked below): routine Factory authority within the objective (PO 2026-12-03)
+    if (!authorizes(S, e.authorized_by)) { // adds nothing, never a permanent conflict: a later classed line with this id applies
+      unclassed.push({ addendum_id: id, reason: `addendum ${id} is authorized by ${JSON.stringify(e.authorized_by)}: a security addendum needs authorized_by "owner" or "factory", optionally ":<detail>"` });
       continue;
     }
     if (seen.has(id)) {

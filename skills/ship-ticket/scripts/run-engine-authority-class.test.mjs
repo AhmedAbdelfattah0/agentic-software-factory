@@ -1,18 +1,17 @@
 /**
  * ASTF-133 (B10; Claude backlog B-08): every authority line records a trusted actor class. `authorized_by` is a declaration
  * from a closed vocabulary (`owner` | `factory`, optional `:<detail>`); in a run initialized since ASTF-133 (authority_model 2)
- * a label outside it authorizes nothing. A factory RETRY is accepted for a routine new original review (probe P4: a drift RETRY
- * recorded `factory:bounded-retry`) under the review gate's unchanged rules, and refused after a recorded security failure of
- * the execution (engine-authority retryReserved). A security waiver, a test-kind waiver, a security addendum, a unit's RETRY
- * and a UNIT_CLEAR are reserved for the owner. Scope expansion is refused because no Factory event changes the plan, the DAG
- * or a write set. Fails on 690fb03: any non-empty label authorizes.
+ * a label outside it authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a RETRY (probe P4 drift,
+ * security remediation, overflow recovery), an additive SECURITY_ADDENDUM, a unit RETRY and UNIT_CLEAR. Reserved for the owner:
+ * a security exception (SECURITY_WAIVER, TEST_KIND_WAIVER). Scope expansion is refused: a factory RETRY never freezes a path
+ * outside every node's writes. Fails on 690fb03: any non-empty label authorizes and a factory waiver waives.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { POSIX, fixture, passReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
-import { actorClass, authorizes, retryEvent, retryReserved, securityEvents, waiverState, observeAuthority } from './engine-authority.mjs';
+import { actorClass, authorizes, retryEvent, securityEvents, waiverState, observeAuthority } from './engine-authority.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const codes = (r) => (r.out?.judgments ?? []).map(j => j.code);
@@ -37,8 +36,9 @@ test('B-08 probe P4: a factory-classed drift RETRY is accepted and recorded with
     authorized_by: 'factory:bounded-retry' }, 'the chain records the actor class');
 });
 
-test('B-08: after a recorded security failure a factory RETRY is refused and the owner\'s is accepted', { skip: WIN_SKIP }, (t) => {
+test('B-08 (PO 2026-12-03): security defect remediation is the Factory\'s: a factory RETRY after a security FAIL, on changed in-scope work, is accepted', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true });
+  rmSync(join(fx.repo, 'docs'), { recursive: true }); // the fixture's base commit is empty: keep the candidate to node a's work
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').out.outcome, 'done');
   const c = fx.candidate();
@@ -46,17 +46,14 @@ test('B-08: after a recorded security failure a factory RETRY is refused and the
     findings: [{ id: 'S1', severity: 'major', path: 'src/a.txt' }] }), second_opinion: secondOpinion(c),
     reconciliation: { dispositions: [{ finding_id: 'S1', source: 'primary', disposition: 'defer' }] } };
   assert.equal(fx.gate('review', secFail).out?.code, 'review_accepted');
-  assert.equal(fx.readState().review_chain.at(-1).security_failed, true);
-  writeFileSync(join(fx.repo, 'src', 'late.txt'), 'changed work');
-  const c2 = fx.candidate();
   fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
-  assert.equal(fx.gate('review', passReview('rx-2', c2)).out?.code, 'retry_unauthorized');
-  fx.appendRunState(retryLine('rx-2', 'rx-1', 'owner')); // the owner rescues the same execution id: the owner line wins
-  assert.equal(fx.gate('review', passReview('rx-2', c2)).out?.code, 'review_accepted');
-  assert.equal(retryReserved(fx.readState()), false, 'a new original starts a new execution');
+  assert.equal(fx.gate('review', passReview('rx-2', c)).out?.code, 'retry_unauthorized', 'never a re-review of the same failed work');
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'remediated');
+  fx.appendRunState(retryLine('rx-3', 'rx-1', 'factory:security-remediation'));
+  assert.equal(fx.gate('review', passReview('rx-3', fx.candidate())).out?.code, 'review_accepted');
 });
 
-test('B-08: an older state keeps its rule; a classed run reserves waivers, addenda and unit authority for the owner', () => {
+test('B-08: an older state keeps its rule; a classed run reserves waivers (security exceptions) for the owner; addenda and unit recovery are routine', () => {
   const legacy = { run_id: 'run-1' }, classed = { run_id: 'run-1', authority_model: 2 };
   assert.equal(authorizes(legacy, 'bench-owner'), true);
   assert.equal(authorizes(legacy, ''), false);
@@ -69,7 +66,6 @@ test('B-08: an older state keeps its rule; a classed run reserves waivers, adden
   for (const [S, by, ok] of [[legacy, 'bench-owner', true], [classed, 'bench-owner', false], [classed, 'factory:bounded-retry', true], [classed, 'owner', true]]) {
     const st = { ...S, authority: { through: 0, trusted: [line(retryLine('rx-2', 'rx-1', by))], untrusted: [] } };
     assert.equal(Boolean(retryEvent(st, 'rx-2', 'rx-1').retry), ok, `${by} (${S.authority_model ?? 'legacy'})`);
-    assert.equal(Boolean(retryEvent(st, 'rx-2', 'rx-1', { reserved: true }).retry), ok && (by === 'owner' || !S.authority_model), `unit RETRY ${by}`);
   }
   const covered = { ...classed, config: { controlCoverage: [{ boundary: 'b1', control: 'VAPT-API-01', node: 'a', specs: [] }] }, nodes: {} };
   const addendum = (by) => line({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'ad-1', authorized_by: by, reason: 'r',
@@ -78,8 +74,8 @@ test('B-08: an older state keeps its rule; a classed run reserves waivers, adden
   for (const [by, effective] of [['factory:security', false], ['owner', true]]) {
     const st = { ...covered, authority: { through: 0, trusted: [addendum(by), waiver(by)], untrusted: [] } };
     const sec = securityEvents(st);
-    assert.ok(!/authorized by/.test(JSON.stringify(sec.conflicts)), 'an actor class is never a permanent conflict');
-    assert.equal(sec.unclassed.length, effective ? 0 : 1, `addendum by ${by} is ${effective ? 'effective' : 'unclassed (adds nothing)'}`);
+    assert.equal(sec.unclassed.length, 0, `an additive addendum by ${by} is routine authority (PO 2026-12-03)`);
+    assert.ok(!/authorized by|owner/.test(JSON.stringify(sec.conflicts)), `addendum by ${by}: no actor-class conflict`);
     const w = waiverState(st, sec, 'c1');
     assert.deepEqual(w.waived, effective ? ['b1:VAPT-API-01'] : [], `waiver by ${by}`);
     assert.deepEqual(w.unclassed, effective ? [] : ['b1:VAPT-API-01'], `a factory waiver is reported as unclassed (${by})`);
@@ -99,8 +95,9 @@ test('B-08: while a finished attempt\'s leftover group is proven the same live g
   assert.equal(T.authority.trusted.length, 1, 'gone (or not verified): the earlier rule');
 });
 
-test('B-08: a factory RETRY after an overflow FAIL, or one that would freeze a path outside every node\'s writes, is refused', { skip: WIN_SKIP }, (t) => {
+test('B-08: a factory RETRY after an overflow FAIL is routine recovery; one that would freeze a path outside every node\'s writes is refused', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true });
+  rmSync(join(fx.repo, 'docs'), { recursive: true });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').out.outcome, 'done');
   const c = fx.candidate();
@@ -110,20 +107,18 @@ test('B-08: a factory RETRY after an overflow FAIL, or one that would freeze a p
   assert.equal(fx.gate('review', overflow).out?.code, 'review_terminal');
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'reworked');
   fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
-  assert.equal(fx.gate('review', passReview('rx-2', fx.candidate())).out?.code, 'retry_unauthorized', 'an overflow FAIL is the owner\'s');
-  fx.appendRunState(retryLine('rx-3', 'rx-1', 'owner'));
-  assert.equal(fx.gate('review', passReview('rx-3', fx.candidate())).out?.code, 'review_accepted');
-  // a later moved candidate with a path outside every node's writes: a factory RETRY is refused, scope expansion is the owner's
+  assert.equal(fx.gate('review', passReview('rx-2', fx.candidate())).out?.code, 'review_accepted');
+  // a later moved candidate with a path outside every node's writes: a factory RETRY is refused (scope expansion)
   writeFileSync(join(fx.repo, 'src', 'extra.txt'), 'out of scope');
-  fx.appendRunState(retryLine('rx-4', 'rx-3', 'factory:bounded-retry'));
-  const out = fx.gate('review', passReview('rx-4', fx.candidate()));
+  fx.appendRunState(retryLine('rx-3', 'rx-2', 'factory:bounded-retry'));
+  const out = fx.gate('review', passReview('rx-3', fx.candidate()));
   assert.equal(out.out?.code, 'retry_unauthorized', out.stdout);
   assert.match(out.stdout, /src\/extra\.txt/);
 });
 
 test('B-08 confirmation: a malformed non-owner addendum is never a lasting conflict; legacy RETRY attribution keeps the first match', () => {
   const classed = { run_id: 'run-1', authority_model: 2, config: { controlCoverage: [] }, nodes: {} };
-  const bad = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'ad-1', authorized_by: 'factory', reason: 'r', pairs: [] });
+  const bad = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'ad-1', authorized_by: 'nobody', reason: 'r', pairs: [] });
   const sec = securityEvents({ ...classed, authority: { through: 0, trusted: [bad], untrusted: [] } });
   assert.deepEqual(sec.conflicts, [], 'a non-owner line is checked for its class first');
   assert.equal(sec.unclassed.length, 1);
@@ -145,7 +140,7 @@ test('B-08: the factory-RETRY scope check matches a glob write one way (never it
 
 test('B-08: an addendum with an invalid id never blocks a classed run, and its diagnostic never interpolates the raw value', () => {
   const S = { run_id: 'run-1', authority_model: 2, config: { controlCoverage: [] }, nodes: {} };
-  const weird = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: { toString: 'x' }, authorized_by: 'factory', reason: 'r', pairs: [] });
+  const weird = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: { toString: 'x' }, authorized_by: 'nobody', reason: 'r', pairs: [] });
   const untrustedWeird = JSON.stringify({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: '../bad', authorized_by: 'owner', reason: 'r', pairs: [] });
   const sec = securityEvents({ ...S, authority: { through: 0, trusted: [weird], untrusted: [{ line: untrustedWeird, seq: 1 }] } });
   assert.equal(sec.unclassed[0].addendum_id, null);

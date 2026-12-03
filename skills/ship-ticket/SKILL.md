@@ -392,15 +392,12 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
-  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing, and the engine refuses a
-  factory RETRY after a recorded security failure of the execution, and a factory security waiver, addendum, unit RETRY
-  or `UNIT_CLEAR`). Any
-  security review, a stale or disputed security review, any FAIL carrying a
-  security finding on any ticket tier, an overflow FAIL (`review_terminal`), and
-  a `RETRY` for a moved base stay with the owner (the engine refuses a factory RETRY after an overflow FAIL or a recorded
-  security failure). A `RETRY` for in-scope post-freeze drift is the Factory's in a run with `authority_model` 2 (`factory:bounded-retry`,
-  probe P4; drift outside the approved writes, and any drift in an older run, stays the owner's); its automatic
-  sequence is ASTF-135.
+  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed or freeze a path outside every node's writes (scope expansion, until ASTF-133's recorded technical deviations); a security waiver stays the owner's).
+  Any security review, a stale or disputed security review, any FAIL carrying a security finding on any ticket tier, an
+  overflow FAIL (`review_terminal`), and a `RETRY` for a moved base still stop for the owner in this workflow until
+  ASTF-134 (security remediation) and ASTF-135 (base and drift recovery) make them the Factory's (PO 2026-12-03); an
+  in-scope post-freeze drift `RETRY` is already the Factory's in a run with `authority_model` 2 (`factory:bounded-retry`,
+  probe P4; any drift in an older run stays the owner's).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
 Contract expansion is never counted as a repair; it is **WAIT_FOR_USER** for the
@@ -676,8 +673,9 @@ by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
 non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule, and so does in-scope post-freeze drift in a run with `authority_model` 2 (probe P4;
-ASTF-133; in an older run all drift stays the owner's); a security finding,
-drift outside the approved writes, a moved base, units, an ownership conflict or an overflow FAIL stays with the owner. There is
+ASTF-133; in an older run all drift stays the owner's). A security finding, a moved base, an ownership conflict or an
+overflow FAIL still stops for the owner until ASTF-134/ASTF-135; the engine never accepts a factory RETRY of work that
+already FAILed. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
 
@@ -957,7 +955,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift included in a run with `authority_model` 2; the owner's for security, a moved base, drift outside the approved writes, or any drift in an older run) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift included in a run with `authority_model` 2; until ASTF-134/ASTF-135 the owner's for security, a moved base or any drift in an older run) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay
