@@ -241,6 +241,9 @@ const S = {
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], [], { A: ran }), [[], []], 'a paused ticket that returns has no slot until admitted again');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: intent }), [['A'], ['A']], 'an admitted first intent keeps its reservation across a restart');
     assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: intent }, []), [[], []], 'a gated, never-dispatched ticket gives its reservation up');
+    const held = [op({ pid: 9, result: { outcome: 'held' } })], none = [op({ pid: 9, result: { outcome: 'nothing_ran' } })];
+    assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: held }), [[], []], 'a first launch the host claim store held: no slot during its backoff');
+    assert.deepEqual(acct([{ id: 'A', state: 'pending' }], ['A'], { A: none }), [[], []], 'a first launch that ran nothing holds no slot');
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }), [[], ['A']], 'a failed ticket whose launched work still runs occupies its place');
     assert.deepEqual(acct([{ id: 'A', state: 'corrupt' }], ['A'], { A: liveOp }), [[], ['A']], 'a status read that failed once never frees running work');
     assert.deepEqual(acct([{ id: 'A', state: 'failed' }], [], { A: liveOp }, ['A'], () => false), [[], []], 'an op whose group is gone runs nothing');
@@ -565,8 +568,9 @@ const MUTANTS = [
   ['gate-is-no-work', "if (gateRan !== true && Object.values", "if (Object.values", ['ticket_state_from_status']],
   ['cancelled-node-is-work', "(n?.state === 'pending' || n?.state === 'cancelled')", "(n?.state === 'pending')", ['ticket_state_from_status']],
   ['held-counts-as-run', "const NOT_RUN = new Set(['nothing_ran', 'held']);", "const NOT_RUN = new Set(['nothing_ran']);", ['slot_holding']],
-  ['reservation-outlives-pause', "if (reserved.has(id) && (state === 'running' || (state === 'pending' && (ready.has(id) || dispatchedOps(ops))))) keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
-  ['gated-reservation-kept', "(state === 'pending' && (ready.has(id) || dispatchedOps(ops)))", "(state === 'pending')", ['slot_holding']],
+  ['reservation-outlives-pause', "if (reserved.has(id) && (state === 'running' || (state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))))\n      keep.add(id);", 'if (reserved.has(id)) keep.add(id);', ['slot_holding']],
+  ['gated-reservation-kept', "(ready.has(id) && ops.some((o) => o.state !== 'recorded'))", "ready.has(id)", ['slot_holding']],
+  ['undispatched-reservation-kept', "(state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))", "(state === 'pending')", ['slot_holding']],
   ['running-work-uncounted', "(state !== 'ship_ready' && state !== 'merged' && ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o)))", '(false)', ['slot_holding']],
   ['dead-group-counted', "o.pid && groupAlive(o)))) occupying.add(id);", "o.pid))) occupying.add(id);", ['slot_holding']],
   ['owns-by-equality', "return x.slice(0, n).every((s, i) => s === y[i]);", 'return x.length === y.length && x.every((s, i) => s === y[i]);', ['slot_holding']],

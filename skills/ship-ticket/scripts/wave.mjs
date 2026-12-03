@@ -613,8 +613,9 @@ export function holdsSlot(state, ops, { ready = true } = {}) {
 /**
  * ASTF-143: one tick's slot accounting over the supervisor's persisted reservations (`reserved`: ticket ids). A reservation is
  * taken when the supervisor admits a ticket into a free slot and ends when the ticket no longer needs one: its state is no longer
- * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked), or it is pending but neither ready
- * nor dispatched (an unreleased first intent the stacked-base gate now holds). A ticket that paused this way and comes back is
+ * pending or running (ship_ready, merged, waiting_owner, failed, corrupt, prepared, Blocked), or it is pending, was never
+ * dispatched and has no op in flight that is still admissible (a first launch that was held or ran nothing; an unreleased first
+ * intent the stacked-base gate now holds). A ticket that paused this way and comes back is
  * admitted again like any other, so the agreed number is never exceeded by a returning ticket. `occupying` also counts work
  * the reservations do not cover (the engine reports live work, or a launched op of an unfinished ticket may still run), so a
  * slot is never handed out beside it. `nodes`: [{ id, state }] (this tick's states); `opsOf(id)`: that ticket's journal ops; `groupAlive(op)`: whether
@@ -624,7 +625,8 @@ export function slotAccounting({ nodes, reserved, opsOf, ready, groupAlive = () 
   const keep = new Set(), occupying = new Set();
   for (const { id, state } of nodes) {
     const ops = opsOf(id);
-    if (reserved.has(id) && (state === 'running' || (state === 'pending' && (ready.has(id) || dispatchedOps(ops))))) keep.add(id);
+    if (reserved.has(id) && (state === 'running' || (state === 'pending' && (dispatchedOps(ops) || (ready.has(id) && ops.some((o) => o.state !== 'recorded'))))))
+      keep.add(id);
     // launched work still running holds its place whatever the ticket's state now reads (a status read that failed once, a Block):
     // only a done ticket's light publication and merge ops are not task work
     if (keep.has(id) || state === 'running' || (state !== 'ship_ready' && state !== 'merged' && ops.some((o) => o.state !== 'recorded' && o.pid && groupAlive(o)))) occupying.add(id);

@@ -901,7 +901,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
-        // stopped at a park with nothing of it running: the slot goes to the next ready ticket; it is re-admitted when it can move
+        // stopped at a park with nothing of it in flight: the slot goes to the next ready ticket now; it is admitted again when it can
+        // move (a never-dispatched ticket whose first launch was held or ran nothing is released by slotAccounting in the next round)
         if (reserve && out.tickets[key]?.parked && !opsOf(J, key).some(live)) delete J.doc.slots[key];
       };
       const reservedNow = account().reserved;

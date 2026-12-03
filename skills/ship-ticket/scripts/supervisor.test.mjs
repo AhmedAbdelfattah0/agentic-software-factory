@@ -574,6 +574,16 @@ const SLOT = {
     assert.ok(r3.out.tickets.Y?.launched, JSON.stringify(r3.out.tickets));
     assert.deepEqual(inFlight(dir), ['Y', 'Z']);
   },
+  async held(t, tk) {
+    // A's first drive is held by the host claim store (exit 75, nothing ran) on every attempt: its backoff never takes B's slot
+    const dir = world(t, [{ key: 'A', behaviour: { drive: 'held' } }, { key: 'B', behaviour: { drive: 'hang' } }], { slots: 1 });
+    await tk(opts(dir), worldDeps(dir));
+    await idleExcept(dir);
+    let r;
+    for (let i = 0; i < 3 && !Object.values(journal(dir).ops).some((o) => o.ticket === 'B'); i++) { r = await tk(opts(dir), worldDeps(dir)); await idleExcept(dir, ['B']); }
+    assert.ok(Object.values(journal(dir).ops).some((o) => o.ticket === 'B' && o.pid), `B started while A waits out its hold: ${JSON.stringify(r?.out)}`);
+    assert.deepEqual(Object.keys(journal(dir).slots), ['B']);
+  },
   async pause(t, tk) {
     // a dispatched A at an owner stop (an engine stop that is no judgment): its slot goes to B, and A waits behind B on its return
     const dir = world(t, [{ key: 'A' }, { key: 'B', behaviour: { drive: 'hang' } }], { slots: 1 });
@@ -600,6 +610,7 @@ const SLOT = {
 
 test('ASTF-143: two waves, two slots: peak two tasks; a later-wave independent ticket starts in the tick that frees a slot while slow A runs', { skip: SKIP }, (t) => SLOT.refill(t, tick));
 test('ASTF-143: an ownership conflict (by containment) holds only the conflicting ticket; a step that starts nothing frees its place in the same tick; a failed ticket\'s running work keeps its place', { skip: SKIP }, (t) => SLOT.owns(t, tick));
+test('ASTF-143: a first launch the host claim store holds (or that ran nothing) never keeps a slot through its backoff', { skip: SKIP }, (t) => SLOT.held(t, tick));
 test('ASTF-143: a ticket that paused (owner stop, a failed status read) gives up its slot and returns only within the agreed number; an owner stop never stalls the batch', { skip: SKIP }, (t) => SLOT.pause(t, tick));
 
 test('ASTF-143: a crash after the successor\'s first intent: restarted ticks (fresh processes) start exactly one successor, once', { skip: SKIP }, async (t) => {
@@ -658,6 +669,10 @@ test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
   const sup = await fx.runModule('supervisor.mjs');
+  const wave = await import('./wave.mjs'); // readTicket hands a pinned run to its own copy (ASTF-131)
+  const reason = (k) => { const { state, reason: why } = wave.readTicket(manifest.tickets[k]); return `${state}/${why}`; };
+  assert.equal(reason(0), 'pending/initialized', 'ASTF-189: the real engine after `init` alone: nothing acted on the run');
+  assert.equal(reason(1), 'pending/not_started');
   const waitOps = async () => { for (const x of Object.values(J().ops)) if (x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); };
   const t1 = await sup.tick(o, deps);
   assert.ok(t1.out.tickets['T-1']?.launched, JSON.stringify(t1.out));
@@ -665,6 +680,7 @@ test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive
   await waitOps();
   const t2 = await sup.tick(o, deps); // the real drive ran; T-1 (pending, between ops) keeps its slot for its review legs
   assert.equal(J().ops[Object.values(J().ops).find((x) => x.op === 'drive').op_id].result.outcome, 'ran');
+  assert.equal(reason(0), 'pending/resumable', 'after a real drive the run is resumable');
   assert.ok(t2.out.tickets['T-1']?.dispatched, JSON.stringify(t2.out.tickets));
   assert.equal(t2.out.held?.['T-2'], 'held_slot', 'one slot: T-2 waits while T-1 is in flight');
   await waitOps();
