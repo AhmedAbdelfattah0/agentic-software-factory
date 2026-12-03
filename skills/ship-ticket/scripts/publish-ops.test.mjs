@@ -1146,12 +1146,20 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     spawnSync(REAL_GIT, ['--git-dir', o.origin, 'config', 'core.logAllRefUpdates', 'always']);
     const env = { ...fx.env, SUP_WORLD: W, PATH: `${bin}:${fx.env.PATH}` };
     const stateDir = join(W, 'pubstate');
+    // teardown on success, failure or interruption: every publication child group any journal launched is killed (its pgid is
+    // recorded at launch), so no detached git/gh child outlives the test (registered before the fixture's directory removal)
+    t.after(() => {
+      let dirs = [];
+      try { dirs = readdirSync(stateDir).map((d) => join(stateDir, d, 'journal.json')); } catch { /* nothing launched */ }
+      for (const f of dirs) { try { for (const o of Object.values(JSON.parse(readFileSync(f, 'utf8')).ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* unreadable */ } }
+    });
     const argv = ['publish', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--last', last, '--state-dir', stateDir];
     // 1. the CLI itself is SIGKILLed as soon as the push reached the remote (its detached child finishes alone)
     // the run is pinned to a Factory copy at init (ASTF-131): the checkout's supervisor only hands over to that copy, so the
     // process that holds the journal lock is the PINNED supervisor: launch it directly and kill THAT process
     const pinnedSup = fileURLToPath(fx.moduleUrl('supervisor.mjs'));
     const cli = spawn(process.execPath, [pinnedSup, ...argv], { env, stdio: 'ignore' });
+    t.after(() => { try { cli.kill('SIGKILL'); } catch { /* exited */ } });
     const pushed = () => spawnSync(REAL_GIT, ['--git-dir', o.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).status === 0;
     await waitFor(pushed, 'the push reached the remote');
     cli.kill('SIGKILL');
