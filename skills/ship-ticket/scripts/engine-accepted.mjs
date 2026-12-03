@@ -223,7 +223,10 @@ function review({ S, X, at }) {
   const rc = retryClass(S, X);
   const retry = classedAuthority(S) ? trustedEvents(S, 'RETRY').find(e => e.run_id === S.run_id && e.predecessor === last.review_execution
     && !used.has(e.review_execution) && authorizes(S, e.authorized_by) && (actorClass(e.authorized_by) === 'owner' || (rc.eligible && !rc.reserved))) : null;
-  if (retry && rc.eligible)
+  // an owner line is honoured as the gate honours it; never over a PASS that covers the current candidate and plan
+  const covered = last.outcome === 'PASS' && ['original', 'confirmation'].includes(last.kind) && last.candidate_id === X && S.freeze?.candidate === X
+    && (last.plan_revision ?? 0) === (S.plan_amendments ?? []).length;
+  if (retry && (rc.eligible || (actorClass(retry.authorized_by) === 'owner' && !covered)))
     return P('REVIEW', 'not_accepted', `a RETRY (${retry.authorized_by}) authorizes the new original review ${retry.review_execution}`, [], { code: 'review_owed', review_execution: retry.review_execution });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
@@ -322,7 +325,7 @@ export function acceptedView(input) {
     facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null,
       // ASTF-133: a classed run's RETRY of a new original review is routine (Factory) authority: run-engine retry
       classed_authority: classedAuthority(S), last_review: (S.review_chain ?? []).at(-1)?.review_execution ?? null,
-      retry_reserved: retryClass(S, X).reserved } }; // a security FAIL's RETRY stays the owner's
+      ...(({ eligible, reserved, why }) => ({ retry_eligible: eligible, retry_reserved: reserved, retry_why: why }))(retryClass(S, X)) } }; // a security FAIL's RETRY stays the owner's
 }
 
 // ---------------------------------------------------------------------------- next
@@ -385,6 +388,8 @@ export function nextStep(v) {
           { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
         // ASTF-133 (B-08): a stop whose remedy is a new original review is the orchestrator's in a classed run: it records a
         // factory RETRY (run-engine retry, the engine writes it while nothing is live) and dispatches the review; an older run's stays the owner's
+        if (v.facts.classed_authority && RETRY_STOPS.includes(p.code) && !v.facts.retry_reserved && !v.facts.retry_eligible) return stop('REVIEW', p.code, 'off_happy_path',
+          `${p.reason}; a factory RETRY is not available yet (${v.facts.retry_why}): change the work under the corrective-iteration rule, then record it`, p.evidence);
         if (v.facts.classed_authority && RETRY_STOPS.includes(p.code) && !v.facts.retry_reserved) return stop('REVIEW', p.code, 'off_happy_path',
           `${p.reason}; a new original review is routine: record it with run-engine retry --review-execution <new id> --reason <why> --by factory, then dispatch it`,
           p.evidence, { retry: { script: 'run-engine.mjs', cmd: 'retry', predecessor: v.facts.last_review, by: 'factory' } });

@@ -512,7 +512,9 @@ commands then let the Factory act on routine technical authority without a new S
   accepted PASS whose candidate or plan revision moved, a terminal or repair-less original FAIL
   or a FAILed confirmation once the candidate changed; never while a repair or confirmation is
   owed). A review of the current execution that failed its security or attack outcome makes it
-  the owner's (`retry_reserved`); the review gate re-checks both for a factory line however it
+  the owner's (`retry_reserved`; the engine sees only those recorded outcomes, so a FAIL that
+  carries a security finding from either reviewer under a PASS security outcome is still the
+  owner's by the rule above, and the orchestrator records no factory RETRY for it); the review gate re-checks both for a factory line however it
   was appended. `engine-accepted.mjs next` names it (`stop_class: off_happy_path`, `facts.retry`)
   and then dispatches the review the trusted RETRY authorizes.
 - `authorized_by` is a recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`:

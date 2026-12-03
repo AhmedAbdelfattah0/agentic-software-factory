@@ -908,7 +908,7 @@ export async function amend(ctx) {
       const top = path.split('/')[0].toLowerCase();
       let isDir = false;
       try { isDir = lstatSync(join(ctx.repoRoot, path)).isDirectory(); } catch { /* absent: a new file */ }
-      if (!safeDeviationPath(path) || isDir || ['.git', '.claude', '.codex', '.agents'].includes(top) || overlaps(path, '.specs/plans') || overlaps(path, E.P.planRel)
+      if (!safeDeviationPath(path) || isDir || ['.git', '.github', '.claude', '.codex', '.agents'].includes(top) || overlaps(path, '.specs/plans') || overlaps(path, E.P.planRel)
         || (S.pinned_exclusions ?? []).some(x => overlaps(path, x)))
         throw coded('amend_refused', `deviation path ${JSON.stringify(path)} is not one plain repository file a worker may write (never a directory, a plan, git or excluded path)`);
       const writers = [...new Set([...held(path, 'writes'), ...held(path, 'deviations')])];
@@ -966,6 +966,7 @@ export async function retry(ctx) {
     const predecessor = S.review_chain.filter(r => r.kind === 'original').at(-1)?.review_execution;
     if (!predecessor) throw coded('retry_refused', 'no review has run: the first original review needs no RETRY');
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    if (!c.candidate_id) throw coded('candidate_unavailable', `the RETRY's eligibility needs the current candidate: ${c.reason ?? 'unknown'}`);
     const rc = retryClass(S, c.candidate_id);
     if (!rc.eligible) throw coded('retry_refused', `a new original review is not the remedy now: ${rc.why}`);
     if (rc.reserved && actorClass(ctx.by) !== 'owner') throw coded('retry_reserved', 'a review of this execution failed its security outcome: its RETRY is the owner\'s');

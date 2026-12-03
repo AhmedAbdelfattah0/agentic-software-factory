@@ -60,7 +60,7 @@ export function planNarrativeDigest(text) {
 export const OBJECTIVE_SECTIONS = [/^## 1\b/, /^### Integration contract\b/, /^### 3a\b/, /^### 3b\b/, /^## 5\b/, /^## 7\b/, /^## 8\b/];
 /** Owner-approved machine lines, protected wherever they sit (the §3a security block and pairs line, the debate dispositions). */
 const OBJECTIVE_LINES = /^(?:\s*<!-- security-plan:|security-pairs\b|debate-dispositions-v1:)/;
-export const ADDITIVE_SECTIONS = [/^## 4\./];
+export const ADDITIVE_SECTIONS = [/^## 4\b/];
 function narrativeLines(text) {
   const b = text.indexOf(BEGIN), e = text.indexOf(END);
   if (b < 0 || e < b) throw coded('plan_invalid', 'plan has no RUN-STATE block');

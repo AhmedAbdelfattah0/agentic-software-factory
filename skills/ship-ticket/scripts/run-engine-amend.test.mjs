@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, primaryReview, secondOpinion, sha, narrativeDigest } from './engine-test-fixture.mjs';
 import { approvedChain, parseRunState } from './run-state.mjs';
-import { objectiveDigest, lineDiff } from './engine-dag.mjs';
+import { objectiveDigest, lineDiff, additiveKept } from './engine-dag.mjs';
 import { actorClass, authorizes, retryEvent, securityEvents, waiverState } from './engine-authority.mjs';
 import { retryViaEngine } from './supervisor.mjs';
 
@@ -129,6 +129,7 @@ test('(a) a technical path outside the Design Contract proceeds as a recorded de
   refusedWith(amend(fx, { reason: 'input', by: 'factory' }, ['a=docs/in.txt']), 'amend_path_owned'); // node b reads it
   refusedWith(amend(fx, { reason: 'twins', by: 'factory' }, ['a=src/x.txt', 'b=SRC/X.txt']), 'amend_refused'); // overlapping proposals (case-folded)
   refusedWith(amend(fx, { reason: 'empty segment', by: 'factory' }, ['a=src//x.txt']), 'amend_refused');
+  refusedWith(amend(fx, { reason: 'ci gate', by: 'factory' }, ['a=.github/workflows/validate.yml']), 'amend_refused');
   const d = amend(fx, { reason: 'the helper the total needs', by: 'factory:orchestrator' }, ['a=src/a-helper.txt']);
   assert.equal(d.status, 0, d.stdout + d.stderr);
   assert.deepEqual(d.out.amendment.deviations, [{ node: 'a', path: 'src/a-helper.txt' }]);
@@ -239,7 +240,10 @@ test('approvedChain follows only a contiguous chain of PLAN_AMENDED from the las
   assert.equal(approvedChain(ev, 'none'), null);
 
   const plan = (one, four) => `# P\n\n${SECTIONS.replace('The customer sees the total.', one).replace('- a unit test of the total', four)}<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;
-  assert.equal(objectiveDigest(plan('A', 'x')), objectiveDigest(plan('A', 'y')), '§4 is technical');
+  assert.equal(objectiveDigest(plan('A', 'x')), objectiveDigest(plan('A', 'y')), '§4 is not objective (it is add-only)');
+  const undotted = (t) => t.replace("## 4. How I'll prove it works", '## 4 Proof');
+  assert.equal(additiveKept(undotted(plan('A', 'x')), undotted(plan('A', 'y'))), false, 'an undotted §4 heading is still add-only');
+  assert.equal(additiveKept(plan('A', 'x'), plan('A', 'x\n- more')), true, 'adding a proof line is allowed');
   assert.notEqual(objectiveDigest(plan('A', 'x')), objectiveDigest(plan('B', 'x')), '§1 is the objective');
   const bare = (s) => `# P\n\n${s}\n<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;
   assert.notEqual(objectiveDigest(bare('x')), objectiveDigest(bare('y')), 'no §1/§5 headings: every edit is an objective edit (fail closed)');

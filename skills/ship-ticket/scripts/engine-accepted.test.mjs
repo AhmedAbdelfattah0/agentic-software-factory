@@ -66,6 +66,12 @@ function drive(fx) {
  */
 function retryStopped(fx, n, again) {
   assert.equal(n.out.stop_class, 'off_happy_path', n.stdout);
+  if (!n.out.facts.retry) { // a FAIL of this very candidate: the factory RETRY waits for changed work (engine-authority retryClass)
+    assert.match(n.out.reason, /not available yet/, n.stdout);
+    writeFileSync(join(fx.repo, 'src', 'reworked.txt'), 'changed work');
+    n = again();
+    assert.equal(n.out.stop_class, 'off_happy_path', n.stdout);
+  }
   assert.deepEqual([n.out.facts.retry?.cmd, n.out.facts.retry?.by], ['retry', 'factory'], n.stdout);
   fx.editState((s) => { delete s.authority_model; });
   const legacy = again();
