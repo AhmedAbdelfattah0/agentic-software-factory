@@ -21,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ORIGIN = 'https://api.github.com';
 export const REPO = 'example-owner/example-repo';
-export const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), MB = 'c'.repeat(40), MERGED = 'd'.repeat(40), X = 'cand-x';
+export const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), MB = 'c'.repeat(40), MERGED = 'd'.repeat(40), X = 'cafe'.repeat(16); // a real candidate id shape (64 hex): the merge child's act-time check validates it (B59)
 
 const ok = (v) => ({ status: 0, stdout: JSON.stringify(v), stderr: '' });
 const fail = (code = 1, stderr = 'HTTP 500') => ({ status: code, stdout: '', stderr });
