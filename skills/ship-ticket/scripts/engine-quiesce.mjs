@@ -107,6 +107,54 @@ function unverifiedLeader(a) {
   return !a.leader_start && Boolean(a.pgid) && processInfo(a.pgid).alive;
 }
 
+/**
+ * ASTF-148 (BRD 17.1, 17.3): the process TREE of group `pgid`: the group itself plus every group started by one of its members (a
+ * wrapped command runs in its own detached group, as does a worker an engine launched), found by parentage. `cpu` is the CPU time
+ * of the work in it, one string per sample, EXCLUDING the Factory's own overhead, identified by what it is (a `ps`, a durable launcher and the
+ * host-admit wrapper each run a resource sampler whose CPU moves every second whether or not the work does). null when
+ * unreadable (and on Windows). A tree that burns CPU is working; one whose CPU is flat is a candidate stall, never proof of one.
+ */
+export function groupTree(pgid, run = spawnSync) {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return null;
+  const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,cputime=,args='], { encoding: 'utf8', timeout: 5000 });
+  if (r.status !== 0 || typeof r.stdout !== 'string') return null;
+  const rows = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 5 && [0, 1, 2].every((k) => Number.isInteger(Number(c[k]))))
+    .map((c) => ({ pid: Number(c[0]), ppid: Number(c[1]), pgid: Number(c[2]), cpu: c[3], args: c.slice(4).join(' ') }));
+  const groups = new Set([pgid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    const pids = new Set(rows.filter((x) => groups.has(x.pgid)).map((x) => x.pid));
+    for (const x of rows) if (pids.has(x.ppid) && !groups.has(x.pgid)) { groups.add(x.pgid); grew = true; }
+  }
+  const members = rows.filter((x) => groups.has(x.pgid));
+  if (!members.some((x) => x.pgid === pgid)) return null;
+  // overhead is identified by what it IS, never by position: a `ps`, a durable launcher (its resource sampler runs every second) and the
+  // host-admit wrapper (its own sampler); the command they run is the work
+  const overhead = (x) => /(^|\/)ps( |$)/.test(x.args) || (/(^| )-e /.test(x.args) && x.args.includes('envelopeFile')) || x.args.includes('host-admit.mjs');
+  const work = members.filter((x) => !overhead(x));
+  return { groups: [...groups].filter((g) => g !== pgid), cpu: work.map((x) => `${x.pid}:${x.cpu}`).sort().join(',') };
+}
+/** Progress evidence of a live group: the CPU time of its tree's work (see groupTree). */
+export const groupCpu = (pgid, run = spawnSync) => groupTree(pgid, run)?.cpu ?? null;
+/** The groups started by members of group `pgid` (children of a verified group, found by parentage), deepest first. */
+/** null when the process table cannot be read (then nothing may be assumed about what the group started). */
+export const descendantGroups = (pgid, run = spawnSync) => { const t = groupTree(pgid, run); return t ? [...t.groups].reverse() : null; };
+/**
+ * The quiet window: a live attempt or op whose EVERY progress signal (group CPU, output growth, owned-path state, the engine's own
+ * records) is unchanged for this long is a confirmed stall. Not a duration limit: any signal that moves restarts it, and an
+ * unreadable signal is never a stall. It is a window of observed silence, so a slow worker that works is never cancelled.
+ */
+export const STALL_QUIET_MS = 30 * 60 * 1000;
+/**
+ * Fold one observation into the persisted record `prev` ({ sig, since }): `sig` is the digest of this observation's signals
+ * (null when any could not be read: unknown is never a stall). -> { rec, stalled }. Pure.
+ */
+export function observeProgress(prev, sig, now, quietMs = STALL_QUIET_MS) {
+  // a gap since the last observation longer than half the window (a sleeping host, a long pause) says nothing about the silence in it
+  if (sig == null || prev?.sig !== sig || !Number.isFinite(prev.at) || now - prev.at > quietMs / 2) return { rec: { sig: sig ?? null, since: now, at: now }, stalled: false };
+  return { rec: { ...prev, at: now }, stalled: now - prev.since >= quietMs };
+}
+
 /** SIGTERM then SIGKILL the group, waiting for it to go; returns the final liveness (null when unknowable). */
 export async function killGroup(pgid, isAlive) {
   for (const sig of ['SIGTERM', 'SIGKILL']) {

@@ -43,6 +43,8 @@ const beh = (world.behaviour[key] || {})[sub];
 fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, ticket: key, pid: process.pid, argv: a,
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
 if (beh === 'hang') { setTimeout(() => {}, 9e5); return; }
+// ASTF-148: a wrapped command runs in its own detached group (host-admit): a hang that leaves a detached child behind
+if (beh === 'hang_detached') { const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' }); fs.writeFileSync(path.join(W, 'detached-' + key + '.pid'), String(c.pid)); c.unref(); setTimeout(() => {}, 9e5); return; }
 if (beh === 'held') process.exit(75);
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }

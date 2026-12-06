@@ -12,7 +12,7 @@ import { schedule } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { redOwed } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
@@ -304,6 +304,24 @@ export function completedValid(E, a, env) {
 }
 
 /**
+ * ASTF-148 (BRD 17.1, 17.3): whether live attempt `a` (no envelope, group alive, not owned by this process) is a CONFIRMED stall: its
+ * group is POSITIVELY identified as ours (groupIdentity 'verified'; anything else stays protected) and every progress signal,
+ * its group's CPU time, its output's size and the owned-path snapshot, has been unchanged for the quiet window. The observation is
+ * persisted on the attempt (`progress`), so successive recovery passes (the sweep, a resume) accumulate it; any change restarts it.
+ * A signal that cannot be read is never a stall. Elapsed time alone never is.
+ */
+function confirmedStall(E, a) {
+  if (groupIdentity(a, E.alive) !== 'verified') { delete a.progress; return false; }
+  const cpu = (E.ctx.groupCpu ?? groupCpu)(a.pgid);
+  let size = null; try { size = statSync(a.out_file).size; } catch { /* no output yet is a reading too */ size = -1; }
+  const snap = io.snapshot(E.ctx.repoRoot);
+  const sig = cpu == null || !snap ? null : io.sha(JSON.stringify([cpu, size, snap]));
+  const { rec, stalled } = observeProgress(a.progress, sig, (E.ctx.progressClock ?? Date.now)(), E.ctx.stallQuietMs ?? STALL_QUIET_MS);
+  a.progress = rec;
+  return stalled;
+}
+
+/**
  * Settle an attempt with no in-process owner, or one whose launcher just exited. Envelope present
  * or group gone: retire() kills and awaits any surviving group member first (whole-group
  * quiescence); only then is it recorded. A live group without an envelope -> 'live' (never a
@@ -318,6 +336,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
   // only a verified group (engine-quiesce.mjs retire). `bootEnded`: proven gone by boot identity (the sweep).
   const how = { owned, bootEnded };
+  let stalled = false;
   if (!item) { if (!(await retire(S, a, E.alive, 'orphaned', how))) unquiet(S, a, null); return; }
   // D10 (RCA-D10-ROUND2): every consumer below takes the worker's result ONLY from workerResult().
   let { raw, env } = workerResult(a, how);
@@ -329,10 +348,15 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     let alive = bootEnded ? false : E.alive(a.pgid); // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
     for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
     if (!env) ({ raw, env } = workerResult(a, how));
-    if (!env && alive === true) return 'live'; // a live group, or a launcher still running beside an on-disk envelope: never signalled
+    // a live group, or a launcher still running beside an on-disk envelope: never signalled, except a CONFIRMED stall of a verified group
+    // (ASTF-148: no progress signal moved for the quiet window; below it is retired like a crashed worker, its locks released)
+    if (!env && alive === true) { if (owned || raw || !confirmedStall(E, a)) return 'live'; stalled = true; }
     if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
-  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
+  if (stalled) { // a confirmed stall is retired strictly (a verified group, proven gone), then the launcher's own result is read AGAIN: a valid one that arrived meanwhile wins
+    if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
+    ({ raw, env } = workerResult(a, how)); if (env) stalled = false;
+  } else if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
   // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
   // (passive telemetry: it gates nothing).
@@ -340,16 +364,21 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     source: 'engine', source_execution_id: a.attempt_id, ...versionOf(S) });
   const changed = changes(E, a);
   if (changed === null) {
-    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
+    a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
     pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
     return;
   }
   if (changed.length) {
-    a.status = 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
+    a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
     pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
-  a.status = 'abandoned'; item.state = 'pending';
+  if (!stalled) { a.status = 'abandoned'; item.state = 'pending'; return; }
+  // ASTF-148: a cancelled stall is a failed attempt like a provider error: the existing one retry per node (MAX_RETRIES), then the node FAILS
+  // with its cause (recovered by the ordinary failure path), never an endless cancel-and-relaunch of an equivalent hung worker
+  a.status = 'no_progress'; note(S, 'NO_PROGRESS', { node: a.node, attempt_id: a.attempt_id });
+  if ((item.retries ?? 0) < MAX_RETRIES) { item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_progress' }); }
+  else { item.state = 'failed'; item.reason = 'no progress: the worker was cancelled after its group showed no CPU, output or path change; retried once already'; }
 }
 
 /** A RED or proof runner left by a crashed gate: live -> blocks; unknown -> judgment; gone -> retired 'abandoned', locks released. */

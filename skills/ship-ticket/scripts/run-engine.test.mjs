@@ -562,6 +562,107 @@ test('AC4 (D10) a worker running past its duration estimate is never killed, fai
   assert.equal(fx.runs('a').length, 1);
 });
 
+// ASTF-148 (BRD 17.1, 17.3): progress, not elapsed time, decides a stall. A worker left live by a crashed engine is observed by each recovery pass.
+function stalledWorker(t, write = {}) {
+  const fx = fixture(t);
+  const finishFlag = join(fx.root, 'finish');
+  fx.behave({ a: { write, waitFor: finishFlag } });
+  return { fx, finishFlag };
+}
+const attemptsOf = (fx) => JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts;
+const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
+
+test('ASTF-148 a worker whose every signal stays silent for the quiet window is cancelled (no_progress), its locks released, then recovered once', { skip: POSIX_ONLY }, async (t) => {
+  const { fx, finishFlag } = stalledWorker(t);
+  await (await fx.engine()).init(fx.ctx());
+  crashAt(fx, 'after-release');
+  assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
+  const pgid = attemptsOf(fx)[0].pgid;
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
+  let now = 1_000_000;
+  const over = { progressClock: () => now, stallQuietMs: 60_000, groupCpu: () => '0:00.10' };
+  assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'first observation: live');
+  now += 25_000; await (await fx.engine()).resume(fx.ctx(over));
+  now += 25_000;
+  assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'silent but inside the window: never cancelled');
+  now += 25_000; // the silence has now been observed for longer than the window
+  const r = await (await fx.engine()).resume(fx.ctx(over));
+  assert.equal(r.nodes.a.state, 'pending', 'cancelled and re-queued');
+  const [a1] = attemptsOf(fx);
+  assert.equal(a1.status, 'no_progress');
+  assert.equal(groupGone(pgid), true, 'its verified group is gone');
+  assert.deepEqual(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).locks, {}, 'owned locks released');
+  writeFileSync(finishFlag, '');
+  const done = await (await fx.engine()).drive(fx.ctx(over));
+  assert.equal(done.nodes.a.state, 'done', 'recovered from the engine state, completed once');
+  assert.equal(done.nodes.a.retries, 1);
+  assert.equal(fx.runs('a').length, 2, 'the cancelled run and its one retry');
+});
+
+test('ASTF-148 a cancelled stall that had written is a judgment point like any dead writer: failed, never silently re-run', { skip: POSIX_ONLY }, async (t) => {
+  const { fx } = stalledWorker(t, { 'src/a.txt': 'partial' });
+  await (await fx.engine()).init(fx.ctx());
+  crashAt(fx, 'after-release');
+  assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
+  const pgid = attemptsOf(fx)[0].pgid;
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
+  let now = 1_000_000;
+  const over = { progressClock: () => now, stallQuietMs: 1000, groupCpu: () => '0:00.10' };
+  await (await fx.engine()).resume(fx.ctx(over));
+  for (let i = 0; i < 2; i++) { now += 400; await (await fx.engine()).resume(fx.ctx(over)); }
+  now += 400;
+  const r = await (await fx.engine()).resume(fx.ctx(over));
+  assert.equal(r.nodes.a.state, 'failed');
+  assert.equal(attemptsOf(fx)[0].status, 'no_progress');
+  assert.ok(codes(r).includes('crash_with_writes'));
+  assert.equal(groupGone(pgid), true);
+  assert.equal(fx.runs('a').length, 1, 'never re-run automatically');
+});
+
+test('ASTF-148 a slow worker that makes progress (CPU time, or an owned path) is never cancelled, however long it takes', { skip: POSIX_ONLY }, async (t) => {
+  const { fx, finishFlag } = stalledWorker(t, { 'src/a.txt': 'a1' });
+  await (await fx.engine()).init(fx.ctx());
+  crashAt(fx, 'after-release');
+  assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
+  const pgid = attemptsOf(fx)[0].pgid;
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
+  let now = 1_000_000, cpu = 0;
+  const over = (extra) => ({ progressClock: () => now, stallQuietMs: 60_000, ...extra });
+  for (let i = 0; i < 6; i++) { // the group's CPU time moves between observations, for 3x the window
+    now += 25_000;
+    assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => `0:00.${String(++cpu).padStart(2, '0')}` })))).nodes.a.state, 'running', `cpu step ${i}`);
+  }
+  for (let i = 0; i < 6; i++) { // a constant CPU reading, but an owned path moves between observations
+    now += 25_000;
+    writeFileSync(join(fx.repo, 'src', 'a.txt'), `partial ${i}`);
+    assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.50' })))).nodes.a.state, 'running', `path step ${i}`);
+  }
+  assert.equal(groupGone(pgid), false, 'a progressing worker is never cancelled');
+  assert.equal(attemptsOf(fx)[0].status, 'launched');
+  writeFileSync(finishFlag, '');
+  assert.equal(fx.runs('a').length, 1, 'never duplicated');
+});
+
+test('ASTF-148 an unreadable signal is never a stall, and a group that cannot be identified is never signalled', { skip: POSIX_ONLY }, async (t) => {
+  const { fx } = stalledWorker(t);
+  await (await fx.engine()).init(fx.ctx());
+  crashAt(fx, 'after-release');
+  assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
+  const pgid = attemptsOf(fx)[0].pgid;
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
+  let now = 1_000_000;
+  const over = (extra) => ({ progressClock: () => now, stallQuietMs: 60_000, ...extra });
+  for (let i = 0; i < 6; i++) { now += 25_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => null }))); }
+  assert.equal(groupGone(pgid), false, 'unreadable CPU time: no stall');
+  const S = JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
+  S.attempts[0].leader_start = 'a different start time'; // the leader no longer matches what was recorded: not attributable
+  writeFileSync(fx.stateFile(), JSON.stringify(S));
+  for (let i = 0; i < 6; i++) { now += 25_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' }))); }
+  assert.equal(groupGone(pgid), false, 'an unidentified group is protected whatever its silence');
+  assert.equal(attemptsOf(fx)[0].status, 'launched', 'and its attempt is left exactly as it was: no judgment, no failed node');
+  assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' })))).nodes.a.state, 'running');
+});
+
 test('AC4 a provider error with proven quiescence and no writes retries once, then fails', { skip: POSIX_ONLY }, async (t) => {
   const fx = fixture(t, { behaviour: { a: { exit: 1 } } });
   await (await fx.engine()).init(fx.ctx());
