@@ -140,6 +140,15 @@ test('the hash restatement and --verify-quote are gone from the whole skill and 
   }
 });
 
+test('the two labelled owner items cannot be satisfied by a comment, a table cell, a bare none, a bare label, a placeholder or a neighbouring label', () => {
+  const sec3 = (...lines) => narrative('T1', { replace: { 3: ['## 3. How it will work', 'Refused at once.', ...lines] } });
+  const sec5 = (...lines) => narrative('T1', { replace: { 5: ['## 5. Risks & unknowns', 'None found.', ...lines, '**Decisions for the owner:** none.'] } });
+  for (const bad of ['<!-- Acceptance criteria: x -->', '| Acceptance criteria: | x |', 'Acceptance criteria: none', '**Acceptance criteria:**', 'Acceptance criteria: <what must be true>']) assert.deepEqual(codes(sec3(bad)), ['plan_acceptance_missing'], bad);
+  for (const bad of ['<!-- Security considerations: x -->', '| Security considerations: | x |', 'Security considerations: none', 'Security considerations: none: <why>', '**Security considerations:**', 'Security considerations: <who could abuse this>']) assert.deepEqual(codes(sec5(bad)), ['plan_security_considerations_missing'], bad);
+  for (const good of ['Acceptance criteria: - an empty input is refused', '**Acceptance criteria:**\n- an empty input is refused', '- Acceptance criteria: every other input behaves as before']) assert.deepEqual(codes(sec3(good)), [], good);
+  for (const good of ['Security considerations: none: the change only rejects input earlier', '**Security considerations:** a caller without a session is refused']) assert.deepEqual(codes(sec5(good)), [], good);
+});
+
 test('lint refuses what the review found: unfilled cells, duplicate or hidden headings, pipe rows without a table rule, unplanned test types, machine content before section 1', () => {
   const tbl = (rows) => ['## 4. Scenarios', '| Scenario | Expected outcome | Covered by |', '|---|---|---|', ...rows];
   assert.ok(codes(narrative('T1', { replace: { 4: tbl(['| <an empty search result> | <shown> | unit |']) } })).includes('plan_placeholder_left'));
@@ -164,7 +173,8 @@ test('one consolidated batch file: each ticket plan extracted byte for byte from
   const wave = { id: 'W-A', digest: parsed.digest };
   const staged = Object.fromEntries(tickets.map(({ key }) => [key, narrative(key, { wave })]));
   const table = tickets.map(({ key }) => `| ${key} | ${B.planDigest(`${staged[key]}${[BEGIN, END, ''].join('\n')}`)} |`).join('\n');
-  const unified = `# Batch plan\n\n| Ticket | Narrative digest |\n|---|---|\n${table}\n\n${tickets.map(({ key }) => `<!-- ticket ${key} -->\n${staged[key]}<!-- end ${key} -->\n`).join('\n')}`;
+  const unified = `# Batch plan\n\nTwo tickets, one approval.\n\n${tickets.map(({ key }) => `<!-- ticket ${key} -->\n${staged[key]}<!-- end ${key} -->\n`).join('\n')}\n## Appendix — technical details\n\n| Ticket | Narrative digest |\n|---|---|\n${table}\n`;
+  assert.ok(unified.lastIndexOf('## Appendix') > unified.lastIndexOf('<!-- end '), 'the digest table is the last part of the unified plan');
   const plans = {};
   for (const { key } of tickets) {
     const extracted = unified.slice(unified.indexOf(`<!-- ticket ${key} -->\n`) + `<!-- ticket ${key} -->\n`.length, unified.indexOf(`<!-- end ${key} -->`));
@@ -178,8 +188,12 @@ test('one consolidated batch file: each ticket plan extracted byte for byte from
 test('BRD 6.2 and 5.8-5.9: no per-ticket Plan Mode cycle, and no hash restated to the owner', () => {
   const plan = flat('references/plan.md'), cross = flat('references/cross-model.md'), skill = flat('SKILL.md');
   assert.ok(!plan.includes('one Plan Mode cycle per ticket'), 'the per-ticket fallback is gone');
-  assert.ok(plan.includes('stage them in the one native plan file, one section per ticket. There is never a Plan Mode cycle or an approval per ticket.'));
-  assert.ok(plan.includes('then a technical Appendix of the unified plan holding the table of each ticket\'s narrative digest, attestation hash and DAG digest (the owner-facing batch summary above it carries no hash)'));
+  assert.ok(plan.includes('stage them in the one native plan file, one section per ticket, and extract each section byte for byte'));
+  assert.ok(plan.includes('There is never a Plan Mode cycle or an approval per ticket.'));
+  assert.ok(plan.includes('then a technical Appendix, the last part of the unified plan, holding the table of each ticket\'s narrative digest, the attestation hash its final pre-approval `debate-check` printed and its DAG digest (the owner-facing batch summary above it carries no hash)'));
+  assert.ok(plan.includes('and extract each section byte for byte (the markers step 4 uses) into the relay\'s own out-dir'));
+  assert.ok(skill.includes('carried forward unchanged; never recomputed after approval'));
+  for (const f of ['scripts/brief.mjs']) assert.ok(!readFileSync(join(SKILL, f), 'utf8').includes('stated at ExitPlanMode'), `${f} still names the retired approval-text hash`);
   assert.ok(!cross.includes('state `attestation_sha256` in the text accompanying `ExitPlanMode`') && !skill.includes('in the text accompanying `ExitPlanMode`'));
   assert.ok(cross.includes('the attestation hash is not restated to the owner') && skill.includes('No hash is restated in the approval text'));
   const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8');

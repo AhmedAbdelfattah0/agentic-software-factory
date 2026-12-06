@@ -89,7 +89,9 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    `run-engine.mjs preflight` on it and hold its Planning Debate against its own
    staged draft file. Stage the drafts in the session scratchpad (outside the
    repository) if the host allows that inside Plan Mode; if the host refuses it,
-   stage them in the one native plan file, one section per ticket. There is never
+   stage them in the one native plan file, one section per ticket, and extract each section
+   byte for byte (the markers step 4 uses) into the relay's own out-dir, which the debate already
+   writes to, to run preflight and the debate on that file. There is never
    a Plan Mode cycle or an approval per ticket. Use one
    debate per ticket, as for a single ticket.
 2. A dependent ticket is planned UP FRONT, in the same unified plan and the same
@@ -112,8 +114,8 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    once, with no per-class scope), the cap, and the model
    routing for builders, primary reviewer,
    second opinion and orchestrator); each ticket's staged plan embedded verbatim,
-   byte for byte, then a technical Appendix of the unified plan holding the table of
-   each ticket's narrative digest, attestation hash and DAG digest (the owner-facing
+   byte for byte, then a technical Appendix, the last part of the unified plan, holding the table of
+   each ticket's narrative digest, the attestation hash its final pre-approval `debate-check` printed and its DAG digest (the owner-facing
    batch summary above it carries no hash); and the "After approval" statement: "For each ticket below,
    the Factory will copy its plan file, retain its debate bundle and record its
    START with these digests and run ids." Each embedded plan is in the
@@ -396,7 +398,7 @@ with `shasum` and never over the whole file. A START carries `approved_plan_dige
 before dispatching any worker (`--run-id` is required); it refuses a malformed
 RUN-STATE block, a stale or malformed digest, a missing approval time or an invalid `approval_surface` (`start_approval_surface_invalid`).
 On a `debate_policy: 2` plan the START also carries `debate_attestation_sha256` (the
-attestation line's hash as `brief.mjs debate-check` prints it; never restated to the owner); pass `--repo <repo>` so start-check
+attestation line's hash exactly as the final successful pre-approval `brief.mjs debate-check` printed it, carried forward to START and matched with the batch Appendix entry, never recomputed afterwards and never restated to the owner); pass `--repo <repo>` so start-check
 verifies the retained debate bundle (`debate_attestation_missing`,
 `debate_attestation_changed`, `debate_evidence_missing`, `debate_disposition_pending`,
 `debate_reconfirm_required`); a new plan without `debate_policy` is `debate_policy_missing`.
