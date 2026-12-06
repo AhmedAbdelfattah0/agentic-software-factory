@@ -286,7 +286,7 @@ const TIMER_SITES = {
   'carrier.mjs': [1, 'delay() inside terminateTree, waiting for a group the caller already decided to reap (post-exit or cancellation)'],
   'engine-io.mjs': [1, 'frameCloseMs: how long the result pipe may stay open AFTER the launcher exited (evidence integrity)'],
   'engine-quiesce.mjs': [1, 'delay() inside killGroup, which only retire()/quiesce() of an ended attempt calls'],
-  'engine-test-fixture.mjs': [4, 'test fixture'],
+  'engine-test-fixture.mjs': [5, 'test fixture (a hanging fake worker is bounded to 15 minutes so an interrupted run leaves no orphan)'],
   'host-admit.mjs': [1, 'post-exit wait for the admitted group to vanish before the claim release; never a kill'],
   'launcher.mjs': [5, 'post-exit drain, resource sampler, signal re-raise: all after or beside the provider, never a kill of it'],
   'supervisor.mjs': [1, 'delay() of the post-envelope QUIESCE_WAIT_MS'],
@@ -303,7 +303,7 @@ test('D10 (d) every setTimeout site in the sources is a classified infrastructur
 /** Every setInterval and timers/promises site, classified like TIMER_SITES (review round 1 NIT). */
 const INTERVAL_SITES = {
   'brief.mjs': [1, 'debate-probe watcher of the relay child (diagnostic probe)'],
-  'engine-test-fixture.mjs': [2, 'test fixture'],
+  'engine-test-fixture.mjs': [1, 'test fixture'],
   'host-claims.mjs': [1, 'load sampler of a running admitted command (observation only, unref\'d)'],
   'launcher.mjs': [2, 'the resource sampler of the plain and the sealed launcher (observation, never a kill)'],
   'lib/durable-io.mjs': [1, 'timers/promises sleep between lock and fsync retries'],
