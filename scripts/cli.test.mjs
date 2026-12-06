@@ -1217,7 +1217,7 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
     }
     const lists = [...yml.matchAll(/^\s+node:\s*\[([^\]]*)\]/gm)].map((m) => m[1].replace(/['\s]/g, ''));
     for (const l of lists) assert.equal(l, String(NODE_FLOOR), `${f} matrix node list`);
-    if (f === 'validate.yml') assert.equal(lists.length, 1, 'the behaviour matrix was found');
+    if (f === 'validate.yml') assert.equal(lists.length, 2, 'the behaviour and mutation matrices were found');
     // Every top-level job (two-space indent under jobs:) declares a timeout.
     const jobsText = yml.slice(yml.indexOf('\njobs:'));
     const blocks = jobsText.split(/^  (?=[A-Za-z][\w-]*:\s*$)/m).slice(1);

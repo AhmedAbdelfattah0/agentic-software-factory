@@ -56,6 +56,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { hostname } from 'node:os';
@@ -610,13 +611,17 @@ test('R16 init refuses candidateExclusions other than the exact pinned pair', as
 
 // ------------------------------------------------------------------ R17 CI matrix
 
-test('R17 every test file runs in the one verification definition (the verify:behaviour glob), local and CI', () => {
+test('R17 every tracked test file runs in the one verification definition (the verify:behaviour globs), local and CI', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
   // the globs are the definition: a test file under either root is run with no list to keep in step
   assert.ok(scripts['verify:behaviour'].includes('"skills/**/*.test.mjs"') && scripts['verify:behaviour'].includes('"scripts/*.test.mjs"'), scripts['verify:behaviour']);
-  const workflow = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
-  assert.ok(workflow.includes('npm run verify:behaviour'), 'CI runs the same script');
+  assert.ok(readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8').includes('npm run verify:behaviour'), 'CI runs the same script');
+  // a test file the globs cannot reach (another extension, another directory) would never run and never fail
+  const tracked = spawnSync('git', ['ls-files', '--', '*.test.mjs', '*.test.cjs', '*.test.js'], { cwd: root, encoding: 'utf8' });
+  assert.equal(tracked.status, 0, tracked.stderr);
+  const unreached = tracked.stdout.split('\n').filter(Boolean).filter((f) => !f.startsWith('.specs/') && !(/^skills\/.+\.test\.mjs$/.test(f) || /^scripts\/[^/]+\.test\.mjs$/.test(f)));
+  assert.deepEqual(unreached, [], 'test files outside the verify:behaviour globs');
 });
 
 // ------------------------------------------------------------------ also-fix items

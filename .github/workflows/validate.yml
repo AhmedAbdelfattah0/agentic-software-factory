@@ -68,20 +68,26 @@ jobs:
           if [ "$(npm run -s verify:scope)" = "mutation" ] || [ "${{ github.event_name }}" = "push" ]; then echo "mutation=true" >> "$GITHUB_OUTPUT"; else echo "mutation=false" >> "$GITHUB_OUTPUT"; fi
 
   # Test-effectiveness checks: each engine guard patched out in a temp copy must fail the property harness or a tagged
-  # test, plus the seeded CLI layer and the in-file mutation runs. POSIX only; one test file at a time, since they
-  # spawn many real engine and worker processes. Required before merge when a PR changes engine, gate, security or
-  # catalog code (`npm run verify:scope`); a push to main always runs it (additional assurance, not a substitute).
+  # test, plus the seeded CLI layer and the in-file mutation runs. One test file at a time (the suites spawn many real
+  # engine and worker processes); the POSIX-only engine suites skip themselves on Windows. Required before merge when a
+  # PR changes engine, gate, security, catalog or workflow code (`npm run verify:scope`); a push to main always runs it
+  # (additional assurance, not a substitute).
   mutation:
     needs: scope
     if: needs.scope.outputs.mutation == 'true'
-    runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22']
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
       - name: Test-effectiveness (mutation) checks
         run: npm run verify:mutation
