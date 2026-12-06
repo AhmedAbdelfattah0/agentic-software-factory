@@ -67,7 +67,7 @@ import { baseCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
-import { runStateEvents } from './run-state.mjs';
+import { runStateEvents, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -117,6 +117,10 @@ export function publishPreconditions(S, n) {
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
   const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
   if (blocked) return no(`${blocked} (B59)`);
+  // ASTF-133 (BRD 7.4): an older engine (a run from before runtime pinning) may have accepted X under a waiver of X, now retired;
+  // nobody can accept an unverified row, so that decision is never published (fail closed, no compat reading of the waiver)
+  const retired = (l) => { try { const e = JSON.parse(l); return RETIRED_AUTHORITY_EVENTS.includes(e?.event) && e.candidate === X; } catch { return false; } };
+  if ((Array.isArray(S.authority?.trusted) ? S.authority.trusted : []).some(retired)) return no(`a retired waiver of ${X} is in the trusted record: a decision accepted under it is never published (BRD 7.4)`);
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 

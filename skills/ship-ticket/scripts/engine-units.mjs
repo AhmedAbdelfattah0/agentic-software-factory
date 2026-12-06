@@ -10,8 +10,9 @@
  * unit's evidence; its validity is recomputed at every use (the projection is never authority).
  * Wave 2b-i adds the run-wide re-check allowance. D11: the allowance and the invalidation count are
  * telemetry; no count raises a judgment. ASTF-133 (BRD 7.4): a failed check is never discarded to re-run
- * unchanged work; it recovers only when its bound work changes (re-checked automatically). A
- * `unit_invalidation_storm` an older engine persisted is dropped by unitDrift (no owner action);
+ * unchanged work; it recovers only when its bound work changes (re-checked automatically; after the freeze an original FAIL
+ * review's repair changes it, awaitingRepair). A
+ * `unit_invalidation_storm` an older engine persisted is dropped at load, its drop recorded by unitDrift (no owner action);
  * `parent_ceiling` is read only in older runs.
  * `E` is run-engine.mjs's command context.
  */
@@ -144,15 +145,15 @@ const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.c
  * dependency order, with its cause; the units of its dependent closure (engine-dag closure()) are
  * invalidated with it. D11: the invalidation count is telemetry; each invalidation is changed bound
  * bytes, so the unit is simply re-checked (no storm judgment). ASTF-133: a `unit_invalidation_storm` an
- * older engine persisted is dropped here (drive and resume, before any judgment check), recorded as
- * UNIT_STORM_DROPPED; the unit's evidence and its causes stay, so a stale unit is re-checked and a failed
+ * older engine persisted is dropped at load for every reader (run-engine.mjs) and its drop recorded here (drive and
+ * resume) as UNIT_STORM_DROPPED; the unit's evidence and its causes stay, so a stale unit is re-checked and a failed
  * one keeps its failure until its bound work changes.
  */
 export function unitDrift(E) {
   const { S } = E;
   if (!hasUnits(S)) return;
-  for (const j of S.judgments.filter(x => x.code === 'unit_invalidation_storm')) note(S, 'UNIT_STORM_DROPPED', { unit: j.node });
-  S.judgments = S.judgments.filter(x => x.code !== 'unit_invalidation_storm');
+  for (const j of E.legacyStorms ?? []) note(S, 'UNIT_STORM_DROPPED', { unit: j.node }); // dropped at load (run-engine.mjs), recorded here
+  E.legacyStorms = [];
   const states = unitStates(S, E.ctx.repoRoot, E.unitCache ??= {}), all = units(S);
   const invalidate = (u, cause) => {
     const rec = S.unit_checks[u];
@@ -375,10 +376,26 @@ export async function runUnitChecks(E, transient = []) {
 export const unitJudgments = (S, states) => Object.keys(states).filter(u => S.unit_checks[u].evidence?.state === 'failed')
   .map((u) => judgment('unit_check_failed', u, `unit ${u} ${S.unit_checks[u].evidence.reason}`));
 
-/** Units not verified now (gate review and ship-ready refuse while any exist). */
-export function unverified(E) {
+/** Units not verified now (gate review and ship-ready refuse while any exist), except the units named in `except`. */
+export function unverified(E, except = new Set()) {
   if (!hasUnits(E.S)) return [];
-  return Object.entries(unitStates(E.S, E.ctx.repoRoot, {})).filter(([, s]) => s.state !== 'verified').map(([u, s]) => `${u}: ${s.state}`);
+  return Object.entries(unitStates(E.S, E.ctx.repoRoot, {})).filter(([u, s]) => s.state !== 'verified' && !except.has(u)).map(([u, s]) => `${u}: ${s.state}`);
+}
+
+/**
+ * ASTF-133 (BRD 17.10, 7.1): the units an original FAIL review after the freeze does not wait for: a unit whose checks FAILED
+ * (its repair changes the bound work, which the drive then re-checks; unchanged work is never re-run) and a unit that cannot be
+ * checked before such a unit is verified (a dependency not verified). A stale or pending unit the drive can check now is not one.
+ */
+export function awaitingRepair(E) {
+  if (!hasUnits(E.S) || !E.S.freeze) return new Set();
+  const states = unitStates(E.S, E.ctx.repoRoot, {}), all = units(E.S), out = new Set();
+  const visit = (u) => {
+    if (out.has(u) || states[u].state === 'verified') return;
+    if (states[u].state === 'failed' || all[u].deps.some(d => out.has(d))) { out.add(u); Object.keys(all).forEach(visit); }
+  };
+  Object.keys(all).forEach(visit);
+  return out;
 }
 
 /**

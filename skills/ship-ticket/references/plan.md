@@ -454,7 +454,7 @@ in the PROVE event, and is never reported as covered. A row whose "Runs when"
 comes after PROVE runs before SHIP when its tooling and permission allow. At
 release, an applicable security row whose status is anything other than
 `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is
-a security exception: it blocks SHIP until it is verified or shown not applicable
+an unresolved blocker, not an exception anyone can accept: it blocks SHIP until it is verified or shown not applicable
 by evidence; no acceptance, the owner's included, waives it (BRD 7.4,
 ASTF-133), and one that cannot be verified safely blocks only this ticket
 ([ship.md](ship.md)). A row

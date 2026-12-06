@@ -275,6 +275,10 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'],
     [{ ...ok, proof_failures: [{ id: 'f', candidate_id: X, merge_base: null, failed: [{ name: 'unit', class: 'verification' }] }] }, n, 'B59: an unresolved failure of X'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
+  // ASTF-133 (BRD 7.4): a decision an older engine accepted under a (retired) waiver of X is never published; one of another candidate changes nothing
+  const waiverOf = (c) => JSON.stringify({ run_id: 'run-T1', event: RETIRED_AUTHORITY_EVENTS[1], boundary: 'b', control: 'c', candidate: c, policy_version: 2, authorized_by: 'owner', reason: 'r' });
+  assert.match(publishPreconditions({ ...ok, authority: { trusted: [waiverOf(X)], untrusted: [] } }, n).reason ?? '', /retired waiver/);
+  assert.equal(publishPreconditions({ ...ok, authority: { trusted: [waiverOf(Y)], untrusted: [{ line: waiverOf(X) }] } }, n).ok, true);
 });
 
 test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the candidate in the state read at the act', () => {

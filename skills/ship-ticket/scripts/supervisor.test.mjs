@@ -1059,9 +1059,9 @@ test('install --write says the written plists activate at the next login', { ski
 });
 
 // real engine: the run lock and the real review gate (the fake engine models neither)
-function realWave(t, config = {}, behaviour = undefined) {
+function realWave(t, config = {}, behaviour = undefined, nodes = undefined) {
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
-    ...(behaviour ? { behaviour } : {}) });
+    ...(behaviour ? { behaviour } : {}), ...(nodes ? { nodes } : {}) });
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
@@ -1098,6 +1098,26 @@ function realWave(t, config = {}, behaviour = undefined) {
   return { fx, deps, o, J, S, art, run };
 }
 const lockOf = (fx) => acquireLock({ lockFile: fx.lockFile(), runId: 'run-1', repoRoot: fx.repo, ticket: 'T-1' });
+
+test('ASTF-133 supervised: a legacy unit_invalidation_storm and a retired authority line an older engine persisted park nothing; the supervisor drives and the drive drops the storm', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const ok = { cmd: process.execPath, args: ['-e', ''] };
+  const w = realWave(t, { testCommands: { proof: ok, ok } }, { a: { write: { 'src/a.txt': 'a1' } } }, [{ id: 'a', writes: ['src/a.txt'], unit: 'u', checks: ['ok'] }]);
+  const d = w.fx.cli('drive');
+  assert.equal(d.status, 0, d.stdout + d.stderr);
+  // what an older engine (a run started before runtime pinning, served by this engine) may have persisted
+  const retired = { run_id: 'run-1', event: RETIRED_AUTHORITY_EVENTS[0], unit: 'u', predecessor: d.out.units.u.evidence.id, authorized_by: 'owner', reason: 'r' };
+  w.fx.editState((st) => {
+    st.judgments.push({ code: 'unit_invalidation_storm', node: 'u', reason: 'persisted by an older engine' });
+    st.authority.untrusted.push({ line: JSON.stringify(retired), seq: st.seq });
+  });
+  const first = await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  assert.ok(first.out.tickets?.["T-1"]?.launched, `not parked: ${JSON.stringify(first.out)}`);
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive' && x.state === 'recorded'));
+  assert.equal(w.S().judgments.some((j) => j.code === 'unit_invalidation_storm'), false, 'the supervised drive dropped the storm');
+  assert.deepEqual(w.S().events.filter((e) => e.type === 'UNIT_STORM_DROPPED').map((e) => e.unit), ['u']);
+  assert.deepEqual(w.fx.cli('status').out.authority_untrusted, [], 'a retired line awaits no owner re-append');
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
 
 test('real run lock held (as the sweep reconcile holds it): the drive records nothing_ran, is re-tried after release, and the loop reaches the review', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = realWave(t);

@@ -43,8 +43,10 @@
  *   D11: telemetry only; a re-check past it runs and is recorded (no `parent_ceiling`).
  *   status.unit_ceiling = {limit, used}.
  * ASTF-133 (BRD 7.4): there is no clearing path. A failed unit check is never re-run on unchanged bound
- *   work; it is re-checked automatically once its bound work changes (a mark before the freeze, a repair). A
- *   failure after the freeze has no in-run route (a new review is refused units_unverified): the ticket is blocked. A retired clear line in RUN-STATE
+ *   work; it is re-checked automatically once its bound work changes (a mark before the freeze, a repair). After the
+ *   freeze an original FAIL review is accepted past a failed unit (and the units behind it), so its finding-bound repair changes
+ *   the bound work, which the drive re-checks; PASS, confirmation and ship-ready still refuse units_unverified, and so does an
+ *   original FAIL while a unit the drive can check now is stale or pending. The failed check stays recorded. A retired clear line in RUN-STATE
  *   authorizes nothing (run-state.mjs RETIRED_AUTHORITY_EVENTS), and the clear command is unknown (exit 1).
  *   A unit_invalidation_storm an older engine persisted is dropped by drive and resume with no owner action
  *   (UNIT_STORM_DROPPED); the unit's evidence and causes stay.
@@ -329,7 +331,7 @@ test('evidence: a review repair is re-checked (a fingerprint refresh is never re
   assert.equal(checkRuns(fx, 'cli').length, 1, 'an untouched unit is not');
   assert.equal(r.out.units.api.state, 'failed');
   assert.ok(r.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'));
-  assert.equal(r.out.nodes.a.state, 'done', 'after the freeze the nodes stay done; the judgment goes to the owner');
+  assert.equal(r.out.nodes.a.state, 'done', 'after the freeze the nodes stay done; the next original FAIL review opens the repair (ASTF-133)');
   assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
 });
 
@@ -574,7 +576,8 @@ function stormed(t, config = {}) {
   for (const v of ['v2', 'v3', 'v4']) { writeFileSync(`${fx.repo}/docs/in.txt`, v); ok(fx.cli('drive'), v); }
   fx.editState((st) => st.judgments.push({ code: 'unit_invalidation_storm', node: 'u', reason: 'persisted by an older engine' }));
   const r = fx.cli('status');
-  assert.ok(r.out.judgments.some(j => j.code === 'unit_invalidation_storm'), J(r.out.judgments));
+  assert.ok(fx.readState().judgments.some(j => j.code === 'unit_invalidation_storm'), 'persisted');
+  assert.deepEqual(r.out.judgments, [], 'no reader sees it as a judgment (dropped at load)');
   return { fx, predecessor: r.out.units.u.evidence.id };
 }
 /** A retired clear line (run-state.mjs RETIRED_AUTHORITY_EVENTS[0]) exactly as an older engine honoured it: owner-signed, linked to the evidence. */
@@ -607,7 +610,7 @@ test('ASTF-133 (d): resume drops a persisted legacy storm on a verified unit, wh
   assert.equal(checkRuns(fx, 'u').length, 4, 'unchanged verified work is not re-checked');
 });
 
-test('ASTF-133 (b, c): a failed unit check on unchanged work is never re-run (a legacy clear line and the clear command change nothing); changed work (the repair) is re-checked automatically; after the freeze the ticket is blocked', { skip: WIN_SKIP }, (t) => {
+test('ASTF-133 (b, c): a failed unit check on unchanged work is never re-run (a legacy clear line and the clear command change nothing); after the freeze an original FAIL review opens the repair that changes the bound work, which is re-checked automatically', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { good: holds('a.txt', 'a1') } },
     nodes: [node('a', { unit: 'api', checks: ['good'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
@@ -626,10 +629,43 @@ test('ASTF-133 (b, c): a failed unit check on unchanged work is never re-run (a 
   assert.equal(again.out.units.api.evidence.id, r.out.units.api.evidence.id, 'the failed evidence is never discarded');
   assert.equal(checkRuns(fx, 'api').length, 2, 'unchanged failed work is not re-run');
   const S = fx.readState();
-  assert.equal([...S.authority.trusted, ...S.authority.untrusted.map(u => u.line)].some(l => JSON.parse(l).event === RETIRED_AUTHORITY_EVENTS[0]), false, 'the legacy line is not even classified');  // after the freeze there is no in-run route: a new review is refused while the unit is unverified, so nothing re-runs
+  assert.equal([...S.authority.trusted, ...S.authority.untrusted.map(u => u.line)].some(l => JSON.parse(l).event === RETIRED_AUTHORITY_EVENTS[0]), false, 'the legacy line is not even classified');
+  // after the freeze: what could ship still waits for the unit
+  assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'factory:bounded-retry' });
-  assert.equal(fx.gate('review', failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'))).out?.code, 'units_unverified');
-  assert.equal(checkRuns(fx, 'api').length, 2, 'still not re-run: the ticket is blocked');
+  assert.equal(fx.gate('review', passReview('rx-2', fx.candidate())).out?.code, 'units_unverified');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'units_unverified');
+  // an original FAIL review opens its repair (BRD 17.10: the work changes); the drive re-checks the changed work automatically
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'a1' } } });
+  ok(fx.gate('review', failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'))), 'an original FAIL is accepted past the failed unit');
+  const fixed = fx.cli('drive');
+  ok(fixed);
+  assert.equal(checkRuns(fx, 'api').length, 3, 'the repaired work was re-checked');
+  assert.equal(fixed.out.units.api.state, 'verified');
+  assert.deepEqual(unitEvents(fx, 'UNIT_CHECKED').map(e => e.state), ['verified', 'failed', 'verified'], 'the original failure stays recorded');
+  ok(fx.gate('review', confirmReview('rx-2', fx.candidate())), 'the targeted confirmation of the repaired work is accepted');
+});
+
+test('ASTF-133: after the freeze an original FAIL waits for a unit the drive can check now, and passes a failed unit and the unit stale behind it', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { good: holds('a.txt', 'a1'), ok: PASS } },
+    nodes: [node('a', { unit: 'api', checks: ['good'] }), node('b', { deps: ['a'], unit: 'web', checks: ['ok'] }), node('c', { unit: 'cli', reads: ['docs/in.txt'], checks: ['ok'] })],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'b' } }, c: { write: { 'src/c.txt': 'c' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
+  const r = fx.cli('drive');
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.deepEqual(['api', 'web', 'cli'].map(u => r.out.units[u].state), ['failed', 'stale', 'verified'], J(r.out.units));
+  const input = readFileSync(`${fx.repo}/docs/in.txt`, 'utf8');
+  writeFileSync(`${fx.repo}/docs/in.txt`, 'v2'); // cli is stale and checkable now (a drive would re-check it)
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'factory:bounded-retry' });
+  const rx2 = () => failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'));
+  const refused = fx.gate('review', rx2());
+  assert.equal(refused.out?.code, 'units_unverified', refused.stdout);
+  assert.deepEqual(refused.out.reasons, ['unit check evidence is not verified: cli: stale (drive runs the checks)']);
+  writeFileSync(`${fx.repo}/docs/in.txt`, input); // restored bytes re-bind cli's evidence
+  assert.equal(fx.cli('status').out.units.cli.state, 'verified');
+  assert.deepEqual(['api', 'web', 'cli'].map(u => checkRuns(fx, u).length), [2, 1, 1], 'unchanged failed work and the unit behind it are not re-run');
+  ok(fx.gate('review', rx2()), 'failed api and the web stale behind it do not refuse an original FAIL');
 });
 
 test('2b B12: output past the 32 MiB cap is flagged truncated with its byte count; the outcome is unchanged', { skip: WIN_SKIP }, (t) => {

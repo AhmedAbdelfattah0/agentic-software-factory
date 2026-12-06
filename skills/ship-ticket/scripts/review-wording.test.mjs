@@ -169,14 +169,14 @@ test('RC-1 headline rules are pinned: native Plan Mode approval, section 3b, the
   assert.ok(plan.includes('### Appendix 3b. Impact and check applicability'));
   assert.ok(plan.includes('| Component / flow / dependency touched | Risk (technical · security · business · data-integrity · regression) | Check that covers it (test type, security control id, review skill or gate) | Runs when | Re-runs when | Status |'));
   assert.ok(plan.includes('**Status vocabulary:** `verified`, `partially verified`, `unverified`, `failed` (it ran and did not pass), `not applicable`'));
-  assert.ok(plan.includes('anything other than `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is a security exception: it blocks SHIP'));
+  assert.ok(plan.includes('anything other than `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is an unresolved blocker, not an exception anyone can accept: it blocks SHIP'));
   assert.ok(flat(ref('ship.md')).includes('No acceptance, the owner\'s included, waives it (BRD 7.4, ASTF-133); a row that cannot be verified safely blocks only this ticket.'), 'ASTF-133: no plan-3b waiver route');
   assert.ok(skill.includes('This list is the single owner of the stop points, by category'));
   // H6 Group O: the stagePolicy open-obligation exception, narrowed, with the risk-acceptance limits kept.
   assert.ok(flat(ref('ship.md')).includes('One exception, on a run with `config.stagePolicy` only: a row that the approved `stage-policy-v1` line defers to a later stage is an OPEN obligation, not an exception and not a waiver.'));
   assert.ok(flat(ref('ship.md')).includes('including any current-stage row, which can never be deferred.'));
   assert.ok(flat(ref('plan.md')).includes('A row deferred to a later stage in an approved `stage-policy-v1` line on a `config.stagePolicy` run is an open obligation instead ([ship.md](ship.md)); a current-stage row is never deferred.'));
-  assert.ok(skill.includes('at release (a future-stage row deferred as an open obligation excepted, [references/ship.md](references/ship.md))'));
+  assert.ok(skill.includes('at release (nobody can accept it: this ticket is Blocked and independent tickets continue; a future-stage row deferred as an open obligation is not one, [references/ship.md](references/ship.md))'));
   assert.ok(flat(ref('execution-harness.md')).includes('Section 3b status rules are unchanged; [ship.md](ship.md) names the open obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence (there is no waiver route, BRD 7.4).'));
   const risk = flat(ref('security-risk.md'));
   assert.ok(risk.includes('A plan cannot accept risk.'));
@@ -198,7 +198,11 @@ test('RC-1 release and stop rules are pinned where they are executed: ship.md bl
   assert.ok(stops.length > 500, 'the stop list section was found');
   assert.ok(flat(ref('ship.md')).includes('Any other status (`planned`, `partially verified`, `unverified`, `failed`, or no status) blocks SHIP: run or fix the check, or show by evidence that the row does not apply.'));
   assert.ok(flat(ref('plan.md')).includes('`failed` (it ran and did not pass)'));
-  assert.ok(stops.includes('an applicable security check in plan section 3b whose status is anything other than `verified` or `not applicable` at release'));
+  assert.ok(stops.includes('an applicable security check in plan section 3b whose status is still anything other than `verified` or `not applicable` at release'));
+  // ASTF-133 (BRD 7.4): the unverified row is an unresolved blocker of this ticket, never a security exception awaiting acceptance
+  const exceptions = stops.slice(stops.indexOf('**security or assurance exceptions:**'), stops.indexOf('**engine and gate safety refusals:**'));
+  const blockers = stops.slice(stops.indexOf('**unresolved blockers after bounded recovery:**'), stops.indexOf('**explicit owner authority:**'));
+  assert.ok(exceptions.length > 0 && !exceptions.includes('section 3b') && blockers.includes('section 3b'), 'the 3b row sits under unresolved blockers');
   assert.ok(!stops.includes('a degraded harness at SHIP'));
   assert.ok(stops.includes('a REPAIR the ledger does not authorize'));
   assert.ok(!stops.includes('classification_missing'), 'the engine reports reassess_unclassified; classifying is routine');

@@ -62,18 +62,22 @@ also not through unit-less nodes.
   `failed` (`node_failed`) and reports `unit_check_failed`: `mark failed->pending` of one node
   spends that node's retry and re-runs it, the unit's other nodes failed only by the check return
   to `done` without re-running, and the checks run again. After the freeze the nodes stay `done`
-  and `unit_check_failed` stands: a new review is refused (`units_unverified`) and a hand edit is
-  `post_freeze_drift`, so there is no in-run route and the ticket is blocked (a new run with a
-  re-approved plan recovers it). `gate review` and `gate ship-ready` refuse
-  `units_unverified` while any unit is not verified.
+  and `unit_check_failed` stands (a hand edit is `post_freeze_drift`): the next original review
+  (a RETRY) that FAILs with findings to fix is accepted past the failed unit and the units that
+  wait behind it, and its finding-bound repair changes the bound work, which the drive re-checks
+  automatically (BRD 17.10). `gate review` (PASS, confirmation, or a FAIL while a unit the drive
+  can check now is stale or pending) and `gate ship-ready` refuse `units_unverified` while any
+  unit is not verified.
 - **No clearing path (ASTF-133, BRD 7.4).** A failed unit check is never discarded and never re-run
   on unchanged bound work to obtain a pass: it recovers only when the unit's bound work changes (the
   `mark failed->pending` re-run before the freeze), and the engine then re-checks it
-  automatically; after the freeze the ticket is blocked (above). A runner that fails to start is retried once (`UNIT_CHECK_RETRY`, an infrastructure
+  automatically; after the freeze the change is a review's repair (above). A runner that fails to start is retried once (`UNIT_CHECK_RETRY`, an infrastructure
   retry); a failing exit is the result. The original failure evidence stays in `status.units.<u>.evidence`
   and its causes. A retired clear line in RUN-STATE authorizes nothing. A `unit_invalidation_storm` an
-  older engine persisted is dropped by the next `drive` or `resume` (`UNIT_STORM_DROPPED`) with no owner
-  action: a stale unit is then re-checked, a verified one keeps its evidence.
+  older engine persisted is no judgment for any reader (status, gates, the supervisor); the next `drive` or
+  `resume` records its drop (`UNIT_STORM_DROPPED`) with no owner action: a stale unit is then re-checked, a
+  verified one keeps its evidence. A retired line an older engine listed as untrusted is not in
+  `status.authority_untrusted` (it awaits no re-append).
 - **Run-wide allowance (telemetry, D11).** `config.unitRecheckCeiling` (integer 0..100, needs a
   unit; default 4, applied at use and never written into the bound config, so it is covered by the
   DAG digest only when set) is the reported allowance of unit re-checks per run across ALL units
@@ -196,7 +200,7 @@ Round counters (card): a unit review execution: `rounds.unit_review_repairs[<rev
 
 `rebind` (card) is also refused with units (`rebind_units`: unit evidence is not re-bound).
 
-Judgment points (card): with units also `unit_check_failed` (and `parent_ceiling` only when an older engine persisted one; D11; a persisted `unit_invalidation_storm` is dropped by `drive` and `resume`), and with unit reviews `unit_review_terminal`. Gate refusals: its `units_unverified` and `unit_reviews_missing` refusals are not judgment points (`drive` runs the checks; the orchestrator relays the unit reviews).
+Judgment points (card): with units also `unit_check_failed` (and `parent_ceiling` only when an older engine persisted one; D11; a persisted `unit_invalidation_storm` is no judgment; `drive` and `resume` record its drop), and with unit reviews `unit_review_terminal`. Gate refusals: its `units_unverified` and `unit_reviews_missing` refusals are not judgment points (`drive` runs the checks; the orchestrator relays the unit reviews).
 
 `gate ship-ready` (card), with units:
 

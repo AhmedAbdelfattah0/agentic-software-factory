@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
-import { eventLine } from './run-state.mjs';
+import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
@@ -170,6 +170,11 @@ function open(ctx, prefer) {
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
       // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
       if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
+      // ASTF-133 (D11): a unit_invalidation_storm an older engine persisted is no judgment for any reader; drive and resume record its drop (unitDrift)
+      if (Array.isArray(E.S?.judgments)) {
+        E.legacyStorms = E.S.judgments.filter(j => j?.code === 'unit_invalidation_storm');
+        E.S.judgments = E.S.judgments.filter(j => j?.code !== 'unit_invalidation_storm');
+      }
       // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
       checkRuntime(E.S, import.meta.url);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
@@ -353,7 +358,8 @@ function view(E, transient = []) {
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
     budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
       ...(budget.phase_unknown.records ? { phase_unknown: budget.phase_unknown } : {}) },
-    authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)),
+    // ASTF-133: a retired line an older engine classified authorizes nothing, so it awaits no owner re-append
+    authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)).filter(e => !RETIRED_AUTHORITY_EVENTS.includes(e?.event)),
     telemetry_degraded: structuredClone(S.telemetry_degraded),
     ...(units ? { units: withReviews(S, unitProjection(S, E.ctx.repoRoot, cache), units), unit_ceiling: ceiling(S) } : {}),
     ...(unitReviewOn(S) ? { unit_reviews_pending: pendingReviews(S, units) } : {}),

@@ -113,7 +113,8 @@ concurrently, then join once:
   only. Nothing marks it verified, and it is closed only through the follow-up
   ticket its tracker or trigger names, by that ticket's own acceptance. Every
   other row keeps the rule above, including any current-stage row, which can
-  never be deferred. A legacy waiver line in RUN-STATE accepts nothing. The PR
+  never be deferred. A legacy waiver line in RUN-STATE accepts nothing, and a
+  SHIP_READY an older engine accepted under one is never published. The PR
   body lists every applicable row that is not `verified` (an open obligation);
 - no unrelated user changes would enter the commit.
 

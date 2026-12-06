@@ -20,7 +20,7 @@ import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } f
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
-import { runnerDeps, unverified, truncation } from './engine-units.mjs';
+import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
@@ -33,12 +33,16 @@ const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 
 /**
  * Opt-in units: a review or ship-ready decision waits until every unit's checks pass on the current
- * binding and, with config.unitReview, until every unit has a current PASS unit review (recomputed).
+ * binding and, with config.unitReview, until every unit has a current PASS unit review (recomputed). ASTF-133 (BRD 17.10,
+ * 7.1): `repair` (an original FAIL review after the freeze, which never authorizes ship) does not wait for the units
+ * awaitingRepair names: its finding-bound repair changes the bound work and the drive re-checks it. PASS, confirmation and
+ * ship-ready always wait for every unit.
  */
-function unitsRefusal(E) {
-  const open = unverified(E);
+function unitsRefusal(E, { repair = false } = {}) {
+  const except = repair ? awaitingRepair(E) : new Set();
+  const open = unverified(E, except);
   if (open.length) return gateNo('units_unverified', [`unit check evidence is not verified: ${open.join(', ')} (drive runs the checks)`]);
-  const missing = reviewsMissing(E.S, E.ctx.repoRoot);
+  const missing = reviewsMissing(E.S, E.ctx.repoRoot, except);
   return missing.length ? gateNo('unit_reviews_missing', [`every unit needs a current PASS unit review (gate unit-review): ${missing.join(', ')}`]) : null;
 }
 
@@ -217,7 +221,7 @@ function confirmationPolicy(S, rx) {
  */
 async function reviewGate(E, input, candidate) {
   const S = E.S;
-  const units = unitsRefusal(E);
+  const units = unitsRefusal(E, { repair: input.kind === 'original' && input.primary?.outcome === 'FAIL' });
   if (units) return units;
   const unproved = earlyChecksOn(S) ? await proveRefusal(E, candidate, proveHooks) : null; // S5: no review before a passing pre-review prove
   if (unproved) return unproved;
