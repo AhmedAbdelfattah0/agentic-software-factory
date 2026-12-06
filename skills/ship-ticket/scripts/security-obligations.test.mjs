@@ -786,7 +786,7 @@ test('[S72] R2 supplement: the reviewGate call site passes the second opinion to
     ...fx.sel.na_pairs.map((n) => ({ subject_id: n.pair_id, outcome: 'NOT_APPLICABLE', evidence: 'src/orders.ts:bearerOnly reads a bearer token only' }))];
   const so = { ...secondOpinion(cand), outcome: 'FAIL', findings: [{ id: 'S1', severity: 'major', subject_id: naId }] };
   okc(fx.gate('review', passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: rows }), second_opinion: so,
-    reconciliation: { dispositions: [{ finding_id: 'S1', source: so.route, disposition: 'reject' }] } })), 'original (counterpart dispute rejected in reconciliation)');
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: so.route, disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } })), 'original (counterpart dispute rejected in reconciliation)');
   assert.deepEqual(fx.readState().security.disputed_na, [naId]);
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'security_na_disputed');
 });

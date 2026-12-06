@@ -328,7 +328,7 @@ test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL p
   assert.deepEqual([second.out.code, second.out.record.repair_opened, second.out.record.write_set], ['unit_review_accepted', true, ['src/b.txt']]);
   assert.deepEqual(fx.cli('status').out.unit_ceiling, { limit: 3, used: 2, reserved: 4 }, 'recorded and held past the limit (telemetry)');
   // A FAIL with nothing to fix opens no repair (not a count): the carrier must not authorize it.
-  const third = fx.gate('unit-review', unitReview(fx, 'u3', 'urx-3', { fail: 'src/c.txt', input: { reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'defer' }] } } }));
+  const third = fx.gate('unit-review', unitReview(fx, 'u3', 'urx-3', { fail: 'src/c.txt', input: { reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } } }));
   assert.equal(third.status, 2, third.stdout);
   assert.deepEqual([third.out.code, third.out.record.repair_opened], ['unit_review_terminal', false]);
   const approval = { ticket: 'T-1', run_id: 'run-1' };

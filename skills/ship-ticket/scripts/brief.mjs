@@ -1055,6 +1055,15 @@ function retainedDirFor(planText, repo) {
   try { return { root: common, dir: debateLocator(common, got.attestation.ticket, got.attestation.debate_id) }; } catch { return null; }
 }
 
+/**
+ * START check of one plan against its repository: locates the retained debate bundle (never from scratch paths) and runs
+ * `startCheck`. The ONE entry point the `start-check` command and the wave binding (`wave.mjs checkPlanBinding`) share,
+ * so a debate_policy 2 plan cannot pass one and fail the other for want of its retained evidence.
+ */
+export function startCheckInRepo(planText, { runId, repo, now } = {}) {
+  return startCheck(planText, { runId, ...(now === undefined ? {} : { now }), bundleDir: repo ? retainedDirFor(planText, repo)?.dir ?? null : null, repo: repo ?? null });
+}
+
 // ---- PLAN carrier probe (F) ------------------------------------------------------------------------------------------
 const COVERAGE_PASS = 'candidate identity and untracked-content hash unchanged; ignored files out of coverage';
 const errorClass = (code) => (code === 'EACCES' || code === 'EPERM' ? 'permission_denied' : code === 'ENOENT' ? 'provider' : 'relay');
@@ -1648,7 +1657,7 @@ export function main(argv) {
       }
       // The retained debate bundle is located from the repository (default: the plan's directory), never from scratch paths.
       const repo = resolve(opts.repo ?? dirname(resolve(opts.plan)));
-      const r = startCheck(text, { runId: opts['run-id'], bundleDir: retainedDirFor(text, repo)?.dir ?? null, repo });
+      const r = startCheckInRepo(text, { runId: opts['run-id'], repo });
       process.stdout.write(`${JSON.stringify(r)}\n`);
       return r.ok ? 0 : 1;
     }

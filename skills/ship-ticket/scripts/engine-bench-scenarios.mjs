@@ -287,7 +287,7 @@ const builtWorld = (meter, config = {}) => {
   w.init(); w.cli('drive');
   return w;
 };
-const dispose = (id, source, disposition) => ({ finding_id: id, source, disposition });
+const dispose = (id, source, disposition) => ({ finding_id: id, source, disposition, ...(disposition === 'fix' ? {} : { evidence: 'BE-SEC-1: the rule does not fire on this change (src/a.txt:1)' }) });
 
 async function s8(meter) {
   // (1) primary PASS + a second-opinion finding disposed `fix`.

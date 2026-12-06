@@ -40,9 +40,8 @@ Finish these checks before announcing REVIEW or appending its start event:
   record to the primary reviewer. It reads only the plan's one fenced
   `scope-contract` block (see [plan.md](plan.md)), never the Files touched
   table, and classifies every candidate path as planned, supporting or material.
-  The ExitPlanMode request quoted the block inside a four-backtick fence; the orchestrator extracts ONLY the four-backtick quote block from the approval request it sent and saves that, then runs `node scripts/check-pr-scope.mjs contract --verify-quote <saved-quote> --plan <plan> --record <scope.json>`, and the reviewer re-runs it. The saved file must hold the quote and nothing else (whitespace-only lines and CRLF aside); any other line fails. This is a precise input definition, not an attempt to detect contradictory prose.
-  It byte-compares the quoted body with the plan block and `record.contract`.
-  Verification does not by itself prove what the owner saw and does not authorize
+  The scope is the block of the approved plan, which the START digest binds as part of the whole narrative; nothing is restated or quoted a second time.
+  The record does not by itself prove what the owner saw and does not authorize
   execution: native ExitPlanMode approval remains mandatory, and it counts only
   when given on a qualified approval surface (see [plan.md](plan.md); browser,
   GitHub and editor previews never count). If the approval was not a native
@@ -385,7 +384,12 @@ Give every finding one disposition:
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
 | `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
-| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve |
+| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve; not a gate disposition (the gate refuses it) |
+
+The gate accepts only these actions (a `human waiver` is never taken from a reconciliation
+record), requires non-blank `evidence` on every row except `fix` (which needs the finding's
+path), and refuses `reject — out of scope` on a blocker or major (`invalid_disposition`); SHIP_READY
+also refuses such a finding in the accepted chain (`unresolved_blocker`).
 
 A disposition row carries `finding_id` and `source` (`primary` or the second opinion's
 route); `id`s are unique per reviewer.

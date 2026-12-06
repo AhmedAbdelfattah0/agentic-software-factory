@@ -433,6 +433,26 @@ function contractGaps(p) {
   return gaps;
 }
 
+/** The canonical dispositions (review.md "Reconcile once"); anything else is refused. `human waiver` is not accepted from a reconciliation record: a waiver is never self-approved (BRD 7.4). */
+export const DISPOSITIONS = new Set(['fix', 'reject — factually wrong', 'reject — out of scope', 'not applicable']);
+/** Severities a finding must not be shipped around: only a fix, a refutation or a rule that does not fire resolves them. */
+const BLOCKING_SEVERITY = new Set(['blocker', 'critical', 'high', 'major', 'p0', 'p1']);
+const KNOWN_SEVERITY = new Set([...BLOCKING_SEVERITY, 'medium', 'minor', 'low', 'info', 'nit', 'p2', 'p3']);
+/** Text with invisible format characters (zero-width and the like) removed and trimmed: what a human would see. */
+const visible = (v) => (typeof v === 'string' ? v.replace(/\p{Cf}/gu, '').trim() : '');
+// An unknown or missing severity (a second opinion may omit it; Codex reports P0..P3) counts as blocking: it cannot be argued below a major unseen.
+const blockingSeverity = (s) => { const v = visible(s).toLowerCase(); return !KNOWN_SEVERITY.has(v) || BLOCKING_SEVERITY.has(v); };
+const BLOCKER_RESOLUTIONS = new Set(['fix', 'reject — factually wrong', 'not applicable']);
+/** Why one finding's disposition is not meaningful (empty when it is): canonical action, evidence for every rejection, no out-of-scope blocker/major. */
+function dispositionGaps(f, d, label) {
+  const gaps = [];
+  if (!DISPOSITIONS.has(d.disposition)) gaps.push(`${label}: disposition ${JSON.stringify(d.disposition)} is not one of ${[...DISPOSITIONS].join(' | ')}`);
+  else {
+    if (d.disposition !== 'fix' && !/[\p{L}\p{N}]/u.test(visible(d.evidence))) gaps.push(`${label}: disposition ${d.disposition} needs evidence`);
+    if (blockingSeverity(f.severity) && !BLOCKER_RESOLUTIONS.has(d.disposition)) gaps.push(`${label}: ${f.severity} finding cannot be ${d.disposition}; fix it or refute it with evidence`);
+  }
+  return gaps;
+}
 /**
  * Identities are '<provider>:<model>' (builders, from the engine's real dispatches); a reviewer
  * identity that equals a builder identity or extends it with ':<suffix>' is that builder.
@@ -507,6 +527,11 @@ export function gateReview(input, policy = {}) {
   const all = [...p.findings.map((f) => [f, true]), ...(hasSo ? so.findings : []).map((f) => [f, false])];
   const undisposed = all.filter(([f, pr]) => !dispOf(f.id, pr)).map(([f, pr]) => `${pr ? 'primary' : so.route}:${f.id}`);
   if (undisposed.length) return no('missing_reconciliation', undisposed.map((x) => `no disposition for ${x}`));
+  const dupes = all.filter(([f, pr]) => dispositions.filter((d) => isObj(d) && d.finding_id === f.id && (pr ? d.source === 'primary' : d.source !== 'primary')).length > 1)
+    .map(([f, pr]) => `${pr ? 'primary' : so.route}:${f.id}: more than one disposition row`);
+  if (dupes.length) return no('invalid_disposition', dupes);
+  const badDisp = all.flatMap(([f, pr]) => dispositionGaps(f, dispOf(f.id, pr), `${pr ? 'primary' : so.route}:${f.id}`));
+  if (badDisp.length) return no('invalid_disposition', badDisp);
   const fixes = all.filter(([f, pr]) => dispOf(f.id, pr).disposition === 'fix').map(([f]) => f);
 
   const failed = [['parity_outcome', p.parity_outcome], ['attack_review_outcome', p.attack_review_outcome], ['security_outcome', p.security_outcome],
@@ -635,6 +660,11 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
   const accepted = last && (last.kind === 'original' || last.kind === 'confirmation') && last.outcome === 'PASS';
   if (!accepted) add('review_not_accepted');
   if (accepted && current.candidate_id !== last.candidate_id) add('candidate_mismatch');
+  if (accepted) {
+    // defence in depth: a blocker/major finding of the accepted execution that is neither fixed, refuted nor not-applicable stays unresolved
+    const orig = chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
+    if ((orig?.findings ?? []).some((f) => blockingSeverity(f.severity) && !BLOCKER_RESOLUTIONS.has(f.disposition))) add('unresolved_blocker');
+  }
   if (accepted) {
     const graded = last.graded_artifacts ?? chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original')?.graded_artifacts ?? {};
     for (const [k, digest] of Object.entries(graded)) if (current.artifact_digests?.[k] !== digest) add('artifact_changed');

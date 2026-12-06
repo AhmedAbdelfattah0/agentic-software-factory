@@ -755,7 +755,7 @@ test('seam: an engine fixture run feeds eval: resumes, infra retries, admission 
   const review = gateReview({ state: { frozen_candidate: 'cand-1', builders: [], review_chain: [] }, review_execution: 'review-1', kind: 'original',
     primary: primaryReview('cand-1', { reviewed_paths: ['src/b.txt'], findings: [{ id: 'F1', severity: 'minor', path: 'src/b.txt' }] }),
     second_opinion: secondOpinion('cand-1'),
-    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'defer — follow-up ticket' }] } });
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'reject — out of scope', evidence: 'follow-up ticket ASTF-1 opened; residual within the plan ship threshold' }] } });
   assert.equal(review.ok, true, JSON.stringify(review.reasons));
   state.review_chain.push(review.record);
 

@@ -87,8 +87,8 @@ concurrently, then join once:
   Use the run's base as `--base` and, on an engine run, the bound DAG as `--dag`.
   The scope is the approved fenced `scope-contract` block; a contract or mode
   change is a plan change, re-approved through `ExitPlanMode`, never an edit at
-  SHIP. Rerun `contract --verify-quote` against the saved quote block (only the four-backtick quote, extracted from the request) and
-  the SHIP record; a FAIL blocks SHIP. Verification does not prove what the
+  SHIP. The check reads the block from the approved plan the START digest binds; no second hash and no saved quote is
+  restated. The check does not prove what the
   owner saw or authorize execution: native ExitPlanMode approval given on a qualified
   approval surface remains mandatory, and without it SHIP reports `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build`.
   At SHIP, exit 1 is **WAIT_FOR_USER** (a Design Contract expansion needs

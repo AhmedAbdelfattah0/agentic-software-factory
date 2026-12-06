@@ -150,9 +150,9 @@ const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 /** Two unsuccessful review rounds on a candidate line end the review/repair loop (§7.1 rule 2). */
 export const MAX_FAILED_ROUNDS = 2;
 /** The ONLY engine commands the supervisor launches. None of them writes RUN-STATE. */
-export const ENGINE_COMMANDS = Object.freeze(['drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
+export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
 /** The engine commands nextStep may name that the supervisor launches as ops (gate review is the collect op). */
-const LAUNCHED = Object.freeze(['drive', 'gate red', 'gate reassess', 'gate ship-ready']);
+const LAUNCHED = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready']);
 export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
 const OUTPUT_CAP = 1024 * 1024;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -517,6 +517,13 @@ function classify(ctx, o, env) {
   }
   const moved = seqOf(S) !== (o.seq_at ?? seqOf(S));
   const gate = o.op.startsWith('gate.') ? o.op.slice('gate.'.length) : null;
+  if (o.op === 'init') { // ASTF-144: the state's existence is init's record; a refusal wrote nothing
+    if (S?.run_id === t?.run_id) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
+    // exit 1 is the engine's own refusal (approval_mismatch, dag_unbound, ...) or a transient failure (a lock hold): the launcher keeps only
+    // stdout, so they cannot be told apart. Either way it is a paced hold (the existing exponential wait, never a Block, never a busy loop);
+    // the op id carries the plan and DAG digest, so a corrected plan or DAG is retried at once. A kill or a wrapper failure is nothing_ran.
+    return env.exit_code === 1 ? { outcome: 'held', at: ctx.deps.now(), cause } : { outcome: 'nothing_ran', cause };
+  }
   const ran = gate === null ? moved || (isObj(out) && out.schema === STATUS_SCHEMA && typeof out.outcome === 'string')
     : Array.isArray(S?.events) ? S.events.some((e) => e.type === 'GATE' && e.gate === gate && e.seq > (o.seq_at ?? 0)) : moved;
   if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
@@ -581,9 +588,10 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     return J.move(o.op_id, 'recorded', { result });
   }
   if (id === 'verified') return o; // still running, however long (D10: elapsed time never ends it)
-  if (o.state === 'acted' && id === 'gone') {
+  if ((o.state === 'acted' || o.op === 'init') && id === 'gone') { // init is idempotent (state_exists), so it is decided from the engine's record even before its release
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
+    if (o.op === 'init') return J.move(o.op_id, 'recorded', { result });
     if (result.outcome === 'nothing_ran' && !o.collect && o.spec_kind === 'engine') return J.move(o.op_id, 'recorded', { result: { ...result, ...(o.timed_out ? { timed_out: o.timed_out } : {}) } });
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
     return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
@@ -837,24 +845,30 @@ async function stepTicket(J, ctx, t) {
   if (rounds >= MAX_FAILED_ROUNDS) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
-  const engineRun = async (cmd, input) => {
-    const op = cmd === 'drive' ? 'drive' : `gate.${cmd.split(' ')[1]}`;
+  const engineRun = async (cmd, input, extra = []) => {
+    const op = cmd === 'drive' || cmd === 'init' ? cmd : `gate.${cmd.split(' ')[1]}`;
     if (!LAUNCHED.includes(cmd)) return { parked: `${cmd}_not_supervised` };
     const gated = ctx.taskGate?.(t.key); // ASTF-143: every task launch holds a slot entry and passes the launch rule
     if (gated) return gated;
-    const base = `s${seqOf(S)}`;
+    const base = cmd === 'init' ? `s${seqOf(S)}-${initDigest(t)}` : `s${seqOf(S)}`;
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
     const prior = J.op(opId(ctx.repo(t), t.key, op, gen));
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null };
     const wait = prior ? null : heldWait(ctx, g);
-    if (wait) return wait;
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
+    if (wait) return cmd === 'init' ? { parked: 'init_refused', cause: g.last?.result?.cause ?? null, retry_after_ms: wait.retry_after_ms } : wait; // parked: the slot is released while it waits
+    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, extra), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
   if (n.action === 'run') {
-    if (n.command.cmd === 'init') return { parked: 'init_not_supervised' }; // init binds the owner START and the DAG file: the owner starts the run
+    // ASTF-144 (BRD 9.2, 9.8, 21.4): an approved run starts without a prompt. The manifest (owner-approved, digest-bound) names the
+    // ticket's DAG; init itself refuses without a trusted START and a DAG bound by the plan, so the supervisor never approves anything.
+    if (n.command.cmd === 'init') {
+      if (!t.dag) return { parked: 'init_dag_not_named' };
+      if (t.plan !== `.specs/plans/${t.key}.md`) return { parked: 'init_plan_path_mismatch' }; // init reads the canonical plan: it must be the one the wave verified
+      return engineRun('init', undefined, ['--dag', resolve(t.worktree, t.dag)]);
+    }
     return engineRun(n.command.cmd, n.command.input);
   }
   if (n.action === 'dispatch') {
@@ -878,6 +892,8 @@ async function stepTicket(J, ctx, t) {
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
 }
+/** The digest of what init would approve (the plan and the DAG bytes): a corrected plan or DAG is a new init op, never a stale refusal. */
+const initDigest = (t) => { const h = createHash('sha256'); for (const f of [t.plan, t.dag]) { try { h.update(readFileSync(resolve(t.worktree, f))); } catch { h.update('?'); } h.update('\0'); } return h.digest('hex').slice(0, 12); };
 const genSeq = (g) => Number(/^s(\d+)/.exec(String(g))?.[1] ?? -1);
 /**
  * Ops whose proven-no-effect retries re-run the SAME op (PR-6a rearm; owner D11): a publication op (not its probes) and the

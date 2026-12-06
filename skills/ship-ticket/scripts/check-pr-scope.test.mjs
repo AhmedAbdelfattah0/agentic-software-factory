@@ -54,8 +54,8 @@ function repo(t, baseFiles = { 'README.md': 'base\n' }) {
 
 /** The canonical contract line (fixed key order v, mode, dag, planned, supporting). */
 const bodyOf = ({ mode = 'manual', dag = null, planned, supporting = [] }) => JSON.stringify({ v: 1, mode, dag, planned, supporting });
-/** The fenced block (opener, canonical body, closer), a blank line and the required `contract body:` line. */
-const block = (body) => `\`\`\`scope-contract\n${body}\n\`\`\`\n\ncontract body: ${sha(body)}`;
+/** The fenced block (opener, canonical body, closer). The START digest binds the whole narrative; no second hash is restated. */
+const block = (body) => `\`\`\`scope-contract\n${body}\n\`\`\``;
 const contract = (c) => block(bodyOf(c));
 /** The explanatory table a real plan keeps; no script reads it. */
 const TABLE = '| ID | Owner | Step (plain words) | Files touched | Depends on | Exclusive resources |\n|---|---|---|---|---|---|\n| web | worker | Build checkout | `src/checkout/page.tsx` | — | none |';
@@ -762,7 +762,7 @@ const STRUCTURE = [
   ['an opener with trailing info', P(C.replace('```scope-contract', '```scope-contract x')), 'scope_contract_missing'],
   ['a tilde opener', P(C.replace('```scope-contract', '~~~scope-contract').replace(/\n```\n/, '\n~~~\n')), 'scope_contract_missing'],
   ['an indented opener', P(`  ${C}`), 'scope_contract_missing'],
-  ['a wrong closer', P(C.replace(/\n```\n/, '\n````\n')), 'scope_contract_malformed'],
+  ['a wrong closer', P(C.replace(/\n```$/, '\n````')), 'scope_contract_malformed'],
   // R2
   ['the key in prose', P(`${C}\n\nThe scope-contract above binds.`), 'scope_contract_ambiguous'],
   ['the key in another case in a comment', P(`<!-- Scope-Contract: x -->\n\n${C}`), 'scope_contract_ambiguous'],
@@ -783,7 +783,7 @@ const STRUCTURE = [
   // R4 and R5
   ['the block after BEGIN', `# Plan\n\n${B}\n${E}\n\n${C}\n`, 'scope_contract_unsafe'],
   ['no blank line before', doc(`# Plan\n${C}`), 'scope_contract_unsafe'],
-  ['no blank line after', P(C.replace(/\n```\n\n/, '\n```\nafter\n\n')), 'scope_contract_unsafe'],
+  ['no blank line after', P(`${C}\nafter`), 'scope_contract_unsafe'],
   ['front matter directly before', doc(`---\nt: x\n---\n${C}`), 'scope_contract_unsafe'],
   ['front matter with a div and no blank (Codex)', doc(`---\n<div>\n---\n${C}`), 'scope_contract_unsafe'],
   // R6
@@ -812,12 +812,6 @@ const STRUCTURE = [
   ['ESC (terminal concealment)', P(`${ESC}[8mhidden${ESC}[0m\n\n${C}`), 'scope_contract_unsafe'],
   ['ESC in the RUN-STATE body', doc(`# Plan\n\n${C}`, `${ESC}[2J`), 'scope_contract_unsafe'],
   ...[0x07, 0x0b, 0x0c, 0x1f, 0x7f, 0x85, 0x9b, 0x2028, 0x2029, 0xfeff].map((cp) => [`control U+${cp.toString(16).padStart(4, '0')}`, P(`a${String.fromCharCode(cp)}b\n\n${C}`), 'scope_contract_unsafe']),
-  // R10
-  ['no contract body line', P(C.replace(/\n\ncontract body: .*$/, '')), 'contract_body_digest_missing'],
-  ['two contract body lines', P(`${C}\n\n${C.split('\n').at(-1)}`), 'contract_body_digest_ambiguous'],
-  ['a wrong contract body digest', P(C.replace(/sha256:[0-9a-f]{64}$/, sha('x'))), 'contract_body_digest_mismatch'],
-  ['a malformed contract body digest', P(C.replace(/sha256:[0-9a-f]{64}$/, 'abc')), 'contract_body_digest_mismatch'],
-  ['a contract body digest only after RUN-STATE', `# Plan\n\n${C.replace(/\n\ncontract body: .*$/, '')}\n\n${B}\n${E}\n\n${C.split('\n').at(-1)}\n`, 'contract_body_digest_missing'],
   // body: canonical and field rules (unchanged from 82ec937)
   ['a space before the JSON', P(block(` ${GOOD_BODY}`)), 'scope_contract_noncanonical'],
   ['whitespace inside the JSON', P(block(GOOD_BODY.replace('"v":1', '"v": 1'))), 'scope_contract_noncanonical'],
@@ -871,16 +865,15 @@ test('lint and check share one rule function: lint refuses every STRUCTURE refus
   let n = 0;
   for (const [name, text, want] of STRUCTURE.filter((_, i) => i % 3 === 0)) {
     const r = lint(text);
-    if (want === ACCEPT) assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+    // an ACCEPTed structure still fails the plan-format check these bare fixtures do not satisfy (plan-format.test.mjs covers it)
+    if (want === ACCEPT) { assert.equal(r.status, 2, name); assert.match(r.stderr, /plan_section_missing/, name); }
     else { assert.equal(r.status, 2, name); assert.match(r.stderr, new RegExp(want), name); }
     n++;
   }
   assert.ok(n > 25, `linted ${n}`);
-  const draft = lint(`# Plan\n\n${C}\n`);
-  assert.equal(draft.status, 0, draft.stderr);
-  assert.match(draft.stderr, /draft: no RUN-STATE/);
-  const out = S.contractOutput(GOOD_BODY);
-  assert.equal(draft.stdout, `${out.block}\n\n${out.digestLine}\n\n${out.quote}\n`);
+  const bare = lint(`# Plan\n\n${C}\n`);
+  assert.equal(bare.status, 2, 'a bare block is not a plan: the format check refuses it');
+  assert.match(bare.stderr, /plan_section_missing/);
 });
 
 test('the record carries the block body, its SHA-256 and the approval caveat', (t) => {
@@ -896,95 +889,17 @@ test('the record carries the block body, its SHA-256 and the approval caveat', (
   assert.match(S.APPROVAL_CAVEAT, /Native ExitPlanMode approval remains mandatory/);
 });
 
-test('contract --verify-quote: byte comparison of the four-backtick quote with the plan and the record, never hashes alone', (t) => {
+test('ASTF-163: --verify-quote and the contract body hash line are gone: the START digest binds the block, and a stray hash line is plain text', (t) => {
   const r = repo(t);
-  const plan = writePlan(r, contract(good));
+  const plan = writePlan(r, `${contract(good)}\n\ncontract body: ${sha('anything')}`);
   r.write('src/a.ts');
-  const recordFile = join(r.dir, '.git', 'rec.json');
-  writeFileSync(recordFile, run(r).stdout);
-  const q = (text, extra = ['--record', recordFile]) => { const f = join(r.dir, '.git', 'req.txt'); writeFileSync(f, text); return spawnSync(process.execPath, [SCRIPT, 'contract', '--verify-quote', f, '--plan', plan, ...extra], { encoding: 'utf8' }); };
-  const quote = S.contractOutput(GOOD_BODY).quote;
-  const pass = q(`\n\n${quote}\n\n`);
-  assert.equal(pass.status, 0, pass.stdout + pass.stderr);
-  assert.match(pass.stdout, /verify-quote: PASS/);
-  assert.ok(pass.stdout.includes(`CAVEAT: ${S.APPROVAL_CAVEAT}`));
-  assert.ok(pass.stdout.includes(S.NOT_VERIFIED_REPORT));
-  const other = bodyOf({ planned: ['src'], supporting: ['tests'] });
-  const swapped = q(`${S.contractOutput(other).quote}\n`);
-  assert.equal(swapped.status, 1, 'a stated matching hash with a different body must FAIL');
-  assert.match(swapped.stdout, /verify-quote: FAIL: the quoted body differs from the plan block/);
-  assert.equal(q(`${S.contractOutput(other).quote}\n\ncontract body: ${sha(GOOD_BODY)}\n`).status, 1, 'a stated matching hash beside a different body');
-  const three = q(`\`\`\`\n${S.contractOutput(GOOD_BODY).block}\n\`\`\`\n`);
-  assert.equal(three.status, 1, 'a three-backtick outer fence collides with the inner closer');
-  assert.equal(q(`${quote}\n\n${quote}\n`).status, 1, 'two quoted blocks');
-  assert.equal(q(`${quote.replace('````', `${ESC}[8m\`\`\`\``)}\n`).status, 1, 'a control sequence in the quote');
-  const rec = JSON.parse(readFileSync(recordFile, 'utf8'));
-  writeFileSync(recordFile, JSON.stringify({ ...rec, contract: other }));
-  assert.match(q(`${quote}\n`).stdout, /differs from record\.contract/);
-  writeFileSync(recordFile, JSON.stringify({ ...rec, contract_sha256: sha('x') }));
-  assert.match(q(`${quote}\n`).stdout, /record\.contract_sha256/);
-  assert.equal(q(`${quote}\n`, []).status, 0, 'plan-only verification');
-});
-
-test('verify-quote input is exactly the quote block: every other non-blank line FAILS (Codex repros, near-misses, prose)', (t) => {
-  const r = repo(t);
-  const plan = writePlan(r, contract(good));
-  r.write('src/a.ts');
-  const recordFile = join(r.dir, '.git', 'rec.json');
-  writeFileSync(recordFile, run(r).stdout);
-  const q = (text) => { const f = join(r.dir, '.git', 'req.txt'); writeFileSync(f, text); return spawnSync(process.execPath, [SCRIPT, 'contract', '--verify-quote', f, '--plan', plan, '--record', recordFile], { encoding: 'utf8' }); };
-  const quote = S.contractOutput(GOOD_BODY).quote;
-  const ZWSP = String.fromCharCode(0x200b);
-  const otherQuote = S.contractOutput(GOOD_BODY.replace('"src/a.ts"', '"src"')).quote;
-  assert.equal(q(`${quote}\n`).status, 0, 'the quote alone passes');
-  assert.equal(q(`\n \t\n${quote}\n\n\t\n`).status, 0, 'whitespace-only lines around the quote are allowed');
-  assert.equal(q(`${quote}\n`.replace(/\n/g, '\r\n')).status, 0, 'CRLF is normalized');
-  const prose = q(`Request:\n\n${quote}\n`);
-  assert.equal(prose.status, 1, 'prose beside the quote');
-  assert.match(prose.stdout, /saved text must be only the quote; save the quote block extracted from the request, prose belongs elsewhere/);
-  assert.equal(q(`${quote.replace('````\n', '````\n\n')}\n`).status, 1, 'a blank line inside the quote');
-  const NBSP = String.fromCharCode(0xa0);
-  for (const [name, extra] of [
-    ['Codex repro: a second quote whose opener has a trailing space', otherQuote.replace(S.OPENER, `${S.OPENER} `)],
-    ['a tab after the opener', otherQuote.replace(S.OPENER, `${S.OPENER}\t`)],
-    ['extra info text', otherQuote.replace(S.OPENER, `${S.OPENER} x`)],
-    ['a five-backtick outer fence', otherQuote.replace(/^````/, '`````').replace(/````$/, '`````')],
-    ['a tilde outer fence', otherQuote.replace(/^````/, '~~~~').replace(/````$/, '~~~~')],
-    ['an indented second quote', otherQuote.split('\n').map((l) => `  ${l}`).join('\n')],
-    ['a CRLF second quote', otherQuote.replace(/\n/g, '\r\n')],
-    ['an NBSP after the opener', otherQuote.replace(S.OPENER, `${S.OPENER}${NBSP}`)],
-    ['a quote-prefixed second quote', otherQuote.split('\n').map((l) => `> ${l}`).join('\n')],
-    ['a plain fence elsewhere', '```\nnote\n```'],
-    ['an indented plain fence', '  ```\n  note\n  ```'],
-    ['a quote-prefixed plain tilde fence', '> ~~~\n> note\n> ~~~'],
-    ['a stray contract-looking JSON line', GOOD_BODY.replace('"src/a.ts"', '"src"')],
-    ['the key in prose', 'see the scope-contract above'],
-    ['Codex: a split, spaced second contract', '{\n"v":1,"mode":"manual","dag":null,"planned":["src"],"supporting":["tests"]}'],
-    ['a zero-width-space-prefixed second fence', otherQuote.split('\n').map((l) => `${ZWSP}${l}`).join('\n')],
-    ['a zero-width space inside the key', otherQuote.replace('scope-contract', `scope-${ZWSP}contract`)],
-    ['a Cyrillic lookalike key line', otherQuote.replace('scope-contract', `sc${CYR_O}pe-contract`)],
-    ['contract-like JSON in indented code', `    ${GOOD_BODY.replace('"src/a.ts"', '"src"')}`],
-    ['a lone word', 'approved'],
-  ]) {
-    const res = q(`${quote}\n\n${extra}\n`);
-    assert.equal(res.status, 1, `${name}: ${res.stdout}`);
-    assert.match(res.stdout, /verify-quote: FAIL/, name);
-    assert.equal(q(`${extra}\n\n${quote}\n`).status, 1, `${name} (before the quote)`);
-  }
-});
-
-test('verify-quote: record.contract correct but record.contract_sha256 wrong is a FAIL', (t) => {
-  const r = repo(t);
-  const plan = writePlan(r, contract(good));
-  r.write('src/a.ts');
-  const rec = JSON.parse(run(r).stdout);
-  const recordFile = join(r.dir, '.git', 'rec.json');
-  writeFileSync(recordFile, JSON.stringify({ ...rec, contract: GOOD_BODY, contract_sha256: sha('x') }));
-  const f = join(r.dir, '.git', 'req.txt');
-  writeFileSync(f, `${S.contractOutput(GOOD_BODY).quote}\n`);
-  const res = spawnSync(process.execPath, [SCRIPT, 'contract', '--verify-quote', f, '--plan', plan, '--record', recordFile], { encoding: 'utf8' });
-  assert.equal(res.status, 1, res.stdout);
-  assert.match(res.stdout, /verify-quote: FAIL: record\.contract_sha256 is not the SHA-256 of the quoted body/);
+  assert.equal(run(r).status, 0, 'a legacy plan that still carries the line is accepted; the line is never read');
+  const res = spawnSync(process.execPath, [SCRIPT, 'contract', '--verify-quote', plan, '--plan', plan], { encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.equal(S.verifyQuote, undefined);
+  assert.equal(S.QUOTE_FENCE, undefined);
+  assert.equal(S.contractOutput(GOOD_BODY).digestLine, undefined);
+  assert.equal(S.contractOutput(GOOD_BODY).quote, undefined);
 });
 
 // ORACLE-GENERATOR-BEGIN (the scratch generator evaluates exactly this function; changing it requires regenerating ORACLE)
@@ -1060,20 +975,19 @@ test('Codex JSON-string example end to end: refused by the entry charset, never 
   assert.match(out.stderr, /scope_contract_invalid/);
 });
 
-test('the contract helper prints the block, the digest line and the four-backtick quote, which check accepts', (t) => {
+test('the contract helper prints the block, which check accepts', (t) => {
   const r = repo(t);
   const d = dagFile(r, [['src/b', 'src/a']]);
   const p = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'engine', '--dag', d.file, '--supporting', 'tests', '--supporting', 'docs'], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
   const out = S.contractOutput(bodyOf({ mode: 'engine', dag: d.digest, planned: ['src/a', 'src/b'], supporting: ['docs', 'tests'] }));
-  assert.equal(p.stdout, `${out.block}\n\n${out.digestLine}\n\n${out.quote}\n`);
-  assert.ok(out.quote.startsWith('````\n```scope-contract\n') && out.quote.endsWith('\n```\n````'));
+  assert.equal(p.stdout, `${out.block}\n`);
   const m = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'manual', '--planned', 'src/x', '--planned', 'src/a'], { encoding: 'utf8' });
   const mo = S.contractOutput(bodyOf({ planned: ['src/a', 'src/x'] }));
-  assert.equal(m.stdout, `${mo.block}\n\n${mo.digestLine}\n\n${mo.quote}\n`);
+  assert.equal(m.stdout, `${mo.block}\n`);
   const bad = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'manual', '--planned', 'src/*.ts'], { encoding: 'utf8' });
   assert.equal(bad.status, 2);
-  writePlan(r, `${out.block}\n\n${out.digestLine}`);
+  writePlan(r, out.block);
   r.write('src/a/x.ts');
   assert.equal(run(r, ['--dag', d.file]).status, 0);
 });
@@ -1107,10 +1021,9 @@ test('property: a mutated declaration is refused or classifies exactly as the ca
   const TEXT_M = [
     (x) => x.replace('```scope-contract', ' ```scope-contract'), (x) => `${x}\n\n${x}`, (x) => `${x}\n\nsee the scope-contract above`,
     (x) => `${x}\n\n\`\`\`\nexample\n\`\`\``, (x) => `\`\`\`\nx\n\`\`\`\n\n${x}`, (x) => `${x}\n\n\`\`\`scope&#45;contract\nX\n\`\`\``,
-    (x) => `${BOM}${x}`, (x) => x.replace('\n```\n', `\n\`\`\`${ESC}\n`), (x) => `x\r${x}`, (x) => x.replace(/\n\ncontract body/, '\ncontract body digest'),
-    (x) => x.replace(/contract body: .*$/, `contract body: sha256:${'0'.repeat(64)}`), (x) => `<!--\n\n${x}`, (x) => `$$\n\n${x}`,
+    (x) => `${BOM}${x}`, (x) => x.replace('\n```\n', `\n\`\`\`${ESC}\n`), (x) => `x\r${x}`, (x) => `<!--\n\n${x}`, (x) => `$$\n\n${x}`,
     (x) => `<script>\n\n${x}`, (x) => x.replace(/\n/g, '\r\n'), (x) => `<div hidden>\n\n${x}`, (x) => `> ${x}`, (x) => `- ${x}`,
-    (x) => x.replace('\n```\n\n', '\n```\nnext\n\n'), (x) => `${x}\n\n~~~\ny\n~~~`, (x) => `${x}\n\ncontract body: ${sha('x')}`,
+    (x) => x.replace('\n```\n\n', '\n```\nnext\n\n'), (x) => `${x}\n\n~~~\ny\n~~~`,
   ];
   const rand = rng(424242);
   let refused = 0, same = 0;
@@ -1146,15 +1059,9 @@ test('S6 and F11 wording pins', () => {
   assert.ok(review.includes('A contract or mode change is a plan change: re-approval through `ExitPlanMode`.'));
   assert.ok(review.includes('ambiguous, noncanonical or invalid contract block)') && !review.includes('invalid contract line)'));
   assert.ok(review.includes('An engine-mode contract always needs `--dag`'));
-  assert.ok(review.includes('`node scripts/check-pr-scope.mjs contract --verify-quote <saved-quote> --plan <plan> --record <scope.json>`'));
   assert.ok(review.includes('native ExitPlanMode approval remains mandatory'));
   assert.ok(review.includes('Raw HTML in the plan is no longer refused by the check'));
-  assert.ok(review.includes('the orchestrator extracts ONLY the four-backtick quote block from the approval request it sent and saves that'));
-  assert.ok(review.includes('This is a precise input definition, not an attempt to detect contradictory prose.'));
-  assert.ok(ship.includes('the saved quote block (only the four-backtick quote, extracted from the request)'));
-  assert.ok(plan.includes('the orchestrator extracts ONLY the four-backtick quote block from the approval request it sent and saves that'));
   assert.ok(ship.includes('Rerun `check-pr-scope.mjs check` on the frozen candidate: its `candidate_id` must equal the reviewed ID and its outcome must be `CLEAN`; a stored record is never trusted.'));
-  assert.ok(ship.includes('Rerun `contract --verify-quote` against the saved quote block (only the four-backtick quote, extracted from the request) and the SHIP record; a FAIL blocks SHIP.'));
   assert.ok(ship.includes('`scope: {outcome, material[], record_sha}`'));
   assert.ok(ship.includes('**Exit 0 is never a commit or freeze permission.**'));
   assert.ok(ship.includes('At SHIP, exit 1 is **WAIT_FOR_USER**'));

@@ -698,7 +698,7 @@ test('an accepted FAIL opens exactly one finding-bound repair', () => {
     primary: primary({ outcome: 'FAIL', findings: [FINDING, { ...FINDING, id: 'F2', path: 'docs/x.md' }] }),
     reconciliation: { dispositions: [
       { finding_id: 'F1', source: 'primary', disposition: 'fix' },
-      { finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong' },
+      { finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong', evidence: 'harness.mjs:12 shows the premise is false' },
     ] },
     repair_ownership: ['skills/ship-ticket/scripts/harness.mjs'],
   }));
@@ -895,8 +895,8 @@ test('seam: an accepted review record carries findings [{id, severity, paths}] a
     second_opinion: second({ outcome: 'FAIL', findings: [{ id: 'S1', severity: 'high', path: 'skills/ship-ticket/scripts/harness.mjs' }] }),
     reconciliation: { dispositions: [
       { finding_id: 'F1', source: 'primary', disposition: 'fix' },
-      { finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong' },
-      { finding_id: 'S1', source: 'codex', disposition: 'duplicate of F1' },
+      { finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong', evidence: 'harness.mjs:12 shows the premise is false' },
+      { finding_id: 'S1', source: 'codex', disposition: 'fix' },
     ] },
     repair_ownership: ['skills/ship-ticket/scripts/harness.mjs'],
   }));
@@ -1010,4 +1010,89 @@ test('STAB-410 F-1: Angular unit-test-builder JSON parses via vitest-json and sa
   assert.equal(specStatus({ file: NG_SPEC, name: NG_NAME }, p), 'fail');
   // the same text with Nx banner lines in front is not valid JSON: the reason the wrapper prints only the report file
   assert.equal(parseRunnerOutput('vitest-json', `> nx run storefront:test\n${NG_JSON}`).supported, false);
+});
+
+// ---------------------------------------------------------------------------
+// ASTF-127 (B04): meaningful dispositions (BRD 12.5, 9.7)
+
+const dispInput = (disposition, extra = {}, findingOver = {}) => reviewInput({
+  primary: primary({ outcome: 'FAIL', findings: [{ ...FINDING, ...findingOver }] }),
+  reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition, ...extra }] },
+});
+
+test('P1 gate probe: a gibberish disposition with no evidence is refused', () => {
+  const r = gateReview(dispInput('whatever'));
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'invalid_disposition');
+});
+
+test('P1 gate probe: a reject without evidence (absent or blank) is refused', () => {
+  for (const extra of [{}, { evidence: '' }, { evidence: '   ' }]) {
+    assert.equal(gateReview(dispInput('reject — factually wrong', extra)).code, 'invalid_disposition');
+  }
+});
+
+test('a justified contrary finding passes: canonical vocabulary with evidence is accepted and recorded', () => {
+  const r = gateReview(dispInput('reject — factually wrong', { evidence: 'gate.mjs:12 shows the premise is false' }));
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(r.record.findings[0].disposition, 'reject — factually wrong');
+  const na = gateReview(dispInput('not applicable', { evidence: 'BE-SEC-1: no input crosses this boundary' }, { severity: 'minor' }));
+  assert.equal(na.ok, true);
+  const oos = gateReview(dispInput('reject — out of scope', { evidence: 'follow-up ASTF-9 opened; within ship threshold' }, { severity: 'minor' }));
+  assert.equal(oos.ok, true);
+});
+
+test('a non-canonical action is refused even with evidence (defer, duplicate, human waiver)', () => {
+  for (const d of ['defer', 'duplicate of F1', 'reject', 'human waiver', 'FIX']) {
+    assert.equal(gateReview(dispInput(d, { evidence: 'x:1' })).code, 'invalid_disposition', d);
+  }
+});
+
+test('a blocker or major cannot be shipped around as out of scope; a second-opinion blocker is judged the same way', () => {
+  const r = gateReview(dispInput('reject — out of scope', { evidence: 'follow-up ASTF-9' }));
+  assert.equal(r.code, 'invalid_disposition');
+  const so = gateReview(reviewInput({
+    second_opinion: second({ outcome: 'FAIL', findings: [{ id: 'S1', severity: 'blocker', path: 'a.mjs' }] }),
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject — out of scope', evidence: 'later' }] },
+  }));
+  assert.equal(so.code, 'invalid_disposition');
+});
+
+test('a primary PASS cannot hide a second-opinion finding disposed fix', () => {
+  const r = gateReview(reviewInput({
+    second_opinion: second({ outcome: 'FAIL', findings: [{ id: 'S1', severity: 'major', path: 'a.mjs' }] }),
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'fix' }] },
+  }));
+  assert.equal(r.code, 'outcome_inconsistent');
+});
+
+test('ship-ready refuses an accepted chain that carries an unresolved blocker/major', () => {
+  const chain = (disposition) => [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'sha256:c1', reviewer_identity: 'claude-opus:review-1',
+    second_opinion_route: 'codex', graded_artifacts: { parity: 'sha256:p1' }, findings: [{ id: 'S1', source: 'codex', severity: 'major', paths: [], disposition }] }];
+  refusedFor(gateShipReady({ state: shipState({ review_chain: chain('reject — out of scope') }), current: current() }), 'unresolved_blocker');
+  refusedFor(gateShipReady({ state: shipState({ review_chain: chain('whatever') }), current: current() }), 'unresolved_blocker');
+  assert.equal(gateShipReady({ state: shipState({ review_chain: chain('reject — factually wrong') }), current: current() }).ok, true);
+});
+
+test('severity is normalized and an unknown one counts as blocking; duplicate disposition rows are refused', () => {
+  const oos = { evidence: 'follow-up ASTF-9' };
+  assert.equal(gateReview(dispInput('reject — out of scope', oos, { severity: ' Major ' })).code, 'invalid_disposition');
+  const noSev = gateReview(reviewInput({
+    second_opinion: second({ outcome: 'FAIL', findings: [{ id: 'S1', path: 'a.mjs' }] }),
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject — out of scope', ...oos }] },
+  }));
+  assert.equal(noSev.code, 'invalid_disposition');
+  const dup = gateReview(dispInput('fix'));
+  assert.equal(dup.ok, true);
+  const twice = reviewInput({ primary: primary({ outcome: 'FAIL', findings: [FINDING] }),
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }, { finding_id: 'F1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'x:1' }] } });
+  assert.equal(gateReview(twice).code, 'invalid_disposition');
+});
+
+test('Codex P0/P1 severities block, and invisible characters are not evidence', () => {
+  for (const severity of ['P0', 'p1', 'unheard-of']) {
+    assert.equal(gateReview(dispInput('reject — out of scope', { evidence: 'follow-up ASTF-9' }, { severity })).code, 'invalid_disposition', severity);
+  }
+  assert.equal(gateReview(dispInput('reject — out of scope', { evidence: 'follow-up ASTF-9' }, { severity: 'P3' })).ok, true);
+  for (const evidence of ['\u034f', '\ufe0f', '\u200b', '...']) assert.equal(gateReview(dispInput('reject — factually wrong', { evidence }, { severity: 'minor' })).code, 'invalid_disposition');
 });
