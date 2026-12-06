@@ -62,6 +62,11 @@ export const testHooks = { afterLstat: null }; // test seam: runs between lstat 
 export const CHANGED = 'risk_declaration_changed';
 export const DECLARATION_PATH = '.ship-ticket/risk-paths.json';
 const RANK = { STANDARD: 0, ELEVATED: 1 };
+/** ASTF-138 (BRD 4.1-4.3): complexity is a second, independent dimension. Severity stays the profile above; breadth never raises it. */
+const CX = { low: 0, medium: 1, high: 2 };
+export const BROAD_AREAS = 4; // changed paths spanning this many top-level areas floor complexity high (a raise-only fact, never the sole basis)
+export const normComplexity = (c) => (typeof c === 'string' && Object.hasOwn(CX, c.trim().toLowerCase()) ? c.trim().toLowerCase() : null);
+const maxCx = (...l) => l.reduce((x, y) => (CX[y] > CX[x] ? y : x));
 /** The risk-class name grammar (declaration and record line); test-kinds.mjs reuses it. */
 export const CLASS_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const normProfile = (c) => (typeof c === 'string' && Object.hasOwn(RANK, c.trim().toUpperCase()) ? c.trim().toUpperCase() : null);
@@ -144,8 +149,10 @@ export function validateDeclaration(d) {
 // ---- assessment (pure) ----
 const DECL_SEGS = DECLARATION_PATH.split('/');
 /** paths: array of strings. declaration: validated classes or null. forced: error codes decided by the caller. Never throws. */
-export function assess({ paths, declaration = null, declSha = 'none', declChanged = false, claimed, ai, forced = [], also = [], planned = false, baseSha = 'none', headLabel = 'none' }) {
+export function assess({ paths, declaration = null, declSha = 'none', declChanged = false, claimed, ai, forced = [], also = [], planned = false, baseSha = 'none', headLabel = 'none', complexity, alsoComplexity = [] }) {
   const errors = [...forced], reasons = [];
+  const cx = complexity === undefined ? 'medium' : normComplexity(complexity);
+  if (cx === null) errors.push('bad_complexity');
   const c = normProfile(claimed), a = normProfile(ai);
   if (c === null) errors.push('bad_claimed');
   if (a === null) errors.push('bad_ai');
@@ -175,8 +182,13 @@ export function assess({ paths, declaration = null, declSha = 'none', declChange
   }
   const floor = errors.length || classes.size ? 'ELEVATED' : 'STANDARD';
   const final = [floor, c ?? 'ELEVATED', a ?? 'ELEVATED', ...also].reduce((x, y) => (RANK[y] > RANK[x] ? y : x));
+  const areas = new Set(segs.map((p) => (p.length > 1 ? p[0] : '.'))), // root-level files are ONE area
+     cxReasons = [];
+  if (areas.size >= BROAD_AREAS) cxReasons.push(`broad_change:${areas.size}_areas`);
+  const cxFinal = maxCx(cx ?? 'high', cxReasons.length ? 'high' : 'low', ...alsoComplexity);
   const names = [...classes].sort(), n = Array.isArray(paths) ? paths.length : 0;
   return { ok: !errors.length, errors, floor, floor_classes: names, reasons, claimed: c ?? 'invalid', ai: a ?? 'invalid', final, raised: errors.length > 0 || final !== c,
+    classification: { complexity: cxFinal, severity: final }, complexity_reasons: cxReasons,
     counts: { paths: n, matched },
     // Class names, counts and short hashes only, never raw paths. Built AFTER the final error list.
     record_line: `risk-floor: floor=${floor}; classes=${names.join(',') || 'none'}; claimed=${c ?? 'invalid'}; ai=${a ?? 'invalid'}; final=${final}; paths=${n}; matched=${matched}; base=${baseSha}; head=${headLabel}; declaration=${declSha}${errors.length ? `; errors=${[...new Set(errors)].join(',')}` : ''}` };
@@ -279,14 +291,14 @@ function readDeclaration(top, sha, { headSha = null, worktree = false } = {}) {
   try { return { declaration: validateDeclaration(JSON.parse(decodeStrict(baseBytes))), declSha: createHash('sha256').update(baseBytes).digest('hex').slice(0, 16), changed: !!changed }; }
   catch (e) { throw e.code ? e : bad('declaration_invalid', 'the base declaration is not valid JSON'); }
 }
-const failed = (e, claimed, ai) => assess({ paths: null, claimed, ai, forced: [e.code ?? 'internal'] });
+const failed = (e, claimed, ai) => assess({ paths: null, claimed, ai, forced: [e.code ?? 'internal'], alsoComplexity: ['high'] }); // fail closed on BOTH dimensions
 const headOrNull = (top) => { try { return git(top, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']); } catch { return null; } };
 
-export function check({ repo = '.', base, plannedPaths, claimed, ai }) {
+export function check({ repo = '.', base, plannedPaths, claimed, ai, complexity }) {
   try {
     const { top, sha } = resolveRepo(repo, base);
     const d = readDeclaration(top, sha, { headSha: headOrNull(top), worktree: true });
-    return assess({ paths: plannedPaths, declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, planned: true, baseSha: sha.slice(0, 12), headLabel: 'planned' });
+    return assess({ paths: plannedPaths, declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, planned: true, baseSha: sha.slice(0, 12), headLabel: 'planned', complexity });
   } catch (e) { return failed(e, claimed, ai); }
 }
 
@@ -316,21 +328,34 @@ export function parseRecordedLine(text) {
   return { floor: m[1], claimed: m[2], ai: m[3], final: m[4], base: m[5] };
 }
 
-export function reassess({ repo = '.', base, head, recordedLine, claimed, ai }) {
+/** The optional recorded `classification: complexity=<level>` line (ASTF-138): at most one, strict. Returns the level or null. */
+export function parseRecordedComplexity(text) {
+  const lines = typeof text === 'string' ? text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^classification:/.test(l)) : [];
+  if (!lines.length) return null;
+  const m = lines.length === 1 ? /^classification: complexity=(low|medium|high)$/.exec(lines[0]) : null;
+  if (!m) throw bad('recorded_line_invalid', 'the recorded classification line must be exactly one `classification: complexity=<low|medium|high>`');
+  return m[1];
+}
+
+export function reassess({ repo = '.', base, head, recordedLine, claimed, ai, complexity }) {
   try {
     const { top, sha } = resolveRepo(repo, base);
     const headSha = head === 'WORKTREE' ? git(top, ['rev-parse', '--verify', 'HEAD^{commit}']) : commitOf(top, head, 'head_invalid');
-    const rec = parseRecordedLine(recordedLine);
+    const rec = parseRecordedLine(recordedLine), recCx = parseRecordedComplexity(recordedLine);
     if (rec.base !== sha.slice(0, 12)) throw bad('base_mismatch', 'the recorded base does not match --base');
     // base must be an ancestor of the head, so base..head (two-dot) equals merge-base..head and nothing outside the branch is counted
     try { gitRaw(top, ['merge-base', '--is-ancestor', sha, headSha]); } catch { throw bad('base_mismatch', 'the recorded base is not an ancestor of the head'); }
     const d = readDeclaration(top, sha, { headSha, worktree: head === 'WORKTREE' });
-    return assess({ paths: changedPaths(top, sha, head), declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, also: [rec.claimed, rec.ai, rec.final], baseSha: sha.slice(0, 12), headLabel: head === 'WORKTREE' ? 'worktree' : headSha.slice(0, 12) });
+    const r = assess({ paths: changedPaths(top, sha, head), declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, also: [rec.claimed, rec.ai, rec.final], baseSha: sha.slice(0, 12), headLabel: head === 'WORKTREE' ? 'worktree' : headSha.slice(0, 12),
+      complexity, alsoComplexity: recCx ? [recCx] : [] });
+    // Reclassification is automatic and raise-only: it needs no approval and never lowers either dimension (the recorded values are in the max).
+    r.reclassified = { complexity: r.classification.complexity !== (recCx ?? 'medium'), severity: r.final !== rec.final };
+    return r;
   } catch (e) { return failed(e, claimed, ai); }
 }
 
 // ---- CLI ----
-const FLAGS = { check: ['base', 'planned-paths', 'claimed', 'ai', 'repo'], reassess: ['base', 'head', 'recorded-line', 'claimed', 'ai', 'repo'] };
+const FLAGS = { check: ['base', 'planned-paths', 'claimed', 'ai', 'repo', 'complexity'], reassess: ['base', 'head', 'recorded-line', 'claimed', 'ai', 'repo', 'complexity'] };
 export function parseFlags(args, allowed) {
   const o = {};
   for (let i = 0; i < args.length; i++) {
@@ -343,7 +368,7 @@ export function parseFlags(args, allowed) {
   return o;
 }
 export function main(argv) {
-  const usage = { ok: false, final: 'ELEVATED', errors: ['bad_usage'], usage: 'risk-floor.mjs check --base <c> --planned-paths <json|file> --claimed <p> --ai <p> [--repo <d>] | reassess --base <c> --head <c|WORKTREE> --recorded-line <file|-> --claimed <p> --ai <p> [--repo <d>]' };
+  const usage = { ok: false, final: 'ELEVATED', errors: ['bad_usage'], usage: 'risk-floor.mjs check --base <c> --planned-paths <json|file> --claimed <p> --ai <p> [--complexity <low|medium|high>] [--repo <d>] | reassess --base <c> --head <c|WORKTREE> --recorded-line <file|-> --claimed <p> --ai <p> [--complexity <l>] [--repo <d>]' };
   const cmd = argv[0], allowed = typeof cmd === 'string' && Object.hasOwn(FLAGS, cmd) ? FLAGS[cmd] : null;
   const f = allowed ? parseFlags(argv.slice(1), allowed) : null;
   const need = cmd === 'check' ? ['base', 'planned-paths', 'claimed', 'ai'] : ['base', 'head', 'recorded-line', 'claimed', 'ai'];
@@ -351,10 +376,10 @@ export function main(argv) {
   let r;
   if (cmd === 'check') {
     let paths = null; try { paths = parsePathsArg(f['planned-paths']); } catch { /* stays null: malformed */ }
-    r = check({ repo: f.repo, base: f.base, plannedPaths: paths, claimed: f.claimed, ai: f.ai });
+    r = check({ repo: f.repo, base: f.base, plannedPaths: paths, claimed: f.claimed, ai: f.ai, complexity: f.complexity });
   } else {
     let recordedLine = null; try { recordedLine = readText(f['recorded-line']); } catch { /* stays null: recorded_line_invalid */ }
-    r = reassess({ repo: f.repo, base: f.base, head: f.head, recordedLine, claimed: f.claimed, ai: f.ai });
+    r = reassess({ repo: f.repo, base: f.base, head: f.head, recordedLine, claimed: f.claimed, ai: f.ai, complexity: f.complexity });
   }
   return { code: exitCodeFor(r), out: r };
 }

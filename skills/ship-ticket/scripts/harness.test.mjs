@@ -174,3 +174,11 @@ test('ASTF-129: an omitted width is a fixed 3, never the CPU count', () => {
   assert.deepEqual(schedule({ phase: 'BUILD', nodes }).waves.map(w => w.nodes.length), [3, 1]);
   assert.doesNotMatch(schedule.toString(), /cpus\(/, 'schedule() never reads the CPU count');
 });
+
+test('ASTF-138: task severity routes independently of complexity; unknown severity is refused', () => {
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED' }), 'strong', 'a tiny sensitive task is routed up');
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: [], severity: 'STANDARD' }), 'economy', 'low severity and low complexity stay economy');
+  assert.equal(routeModel('REPAIR', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED', model: 'economy' }), 'strong', 'a requested tier never wins over severity');
+  assert.throws(() => routeModel('BUILD', { id: 'a', severity: 'HIGH' }), /severity must be/);
+  assert.throws(() => run('BUILD', [node('a', { severity: 'HIGH' })]), /severity must be/);
+});

@@ -246,7 +246,8 @@ test('[AC5] active init binds S.test_kinds with policy_version 2; a partial acti
   ok(fx.cli('init', { dag: fx.dagFile }));
   const S = fx.readState();
   assert.equal(S.policy_version, 2);
-  assert.deepEqual(Object.keys(S.test_kinds).sort(), ['base_sha', 'bound', 'declaration', 'entry', 'floor', 'freeze_evidence', 'policy', 'records', 'refused', 'tests'].sort());
+  assert.deepEqual(Object.keys(S.test_kinds).sort(), ['base_sha', 'bound', 'classification', 'declaration', 'entry', 'floor', 'freeze_evidence', 'policy', 'records', 'refused', 'tests'].sort());
+  assert.deepEqual(S.test_kinds.classification, { complexity: 'medium', severity: /final=ELEVATED/.test(S.test_kinds.floor.line) ? 'ELEVATED' : 'STANDARD' }, 'ASTF-138: both dimensions are bound at init (complexity defaults to medium)');
   assert.equal(S.test_kinds.base_sha, fx.base);
   assert.deepEqual(Object.keys(S.test_kinds.bound.kinds), ['negative']);
   assert.equal(S.test_kinds.entry, 'unit');
