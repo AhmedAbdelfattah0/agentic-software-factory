@@ -237,7 +237,8 @@ export async function cleanupPass(J, manifest, deps, out) {
       if (merged && rec.cleanup?.reason !== 'deployment_pending') { rec.cleanup = { outcome: 'deferred', reason: 'deployment_pending' }; await J.commit(); }
       continue;
     }
-    const open = opsOf(J, t.key).some(live), pub = rec.publication ?? {};
+    // a live op, or a recorded one whose process group is still alive (recorded with a leftover_process note): the work tree is in use
+    const open = opsOf(J, t.key).some((o) => live(o) || (o.result?.leftover_process?.pgid && deps.isAlive(o.result.leftover_process.pgid) !== false)), pub = rec.publication ?? {};
     let common = rec.cleanup?.common ?? null;
     try { common ??= realpathSync(commonGitDir(t.worktree)); } catch { /* the work tree is gone and no record of its git dir: deferred by the cleanup */ }
     // recorded BEFORE any removal: a crash after the work tree is gone must still find the repository to finish the branch
@@ -245,7 +246,8 @@ export async function cleanupPass(J, manifest, deps, out) {
     let r;
     try {
       r = await deps.cleanup({ common, worktree: t.worktree, branch: t.branch, remote: pub.pushed?.remote, oid: pub.pushed?.oid ?? pub.commit,
-        active: open, merged, archived: rec.cleanup?.archived ?? null, archive: async () => deps.archiveRun(t) });
+        active: open, merged, archived: rec.cleanup?.archived ?? null,
+        archive: async () => { const a = await deps.archiveRun(t); if (a) { rec.cleanup = { ...(rec.cleanup ?? {}), archived: a }; await J.commit(); } return a; } }); // the path is journaled before the removal
     } catch (e) { r = { outcome: 'deferred', reason: `cleanup_error:${e?.code ?? e?.message ?? 'error'}` }; }
     const next = { outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(common ? { common } : {}), ...((r.archived ?? rec.cleanup?.archived) ? { archived: r.archived ?? rec.cleanup.archived } : {}) };
     if (JSON.stringify(next) !== JSON.stringify(rec.cleanup ?? null)) { rec.cleanup = next; await J.commit(); }

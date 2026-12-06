@@ -82,3 +82,21 @@ test('a cleanup that throws is recorded as deferred and never fails the tick', a
   await run(s);
   assert.equal(s.J.doc.ship_ready.T1.cleanup.reason, 'cleanup_error:io');
 });
+
+test('a recorded op whose process group is still alive keeps the work tree (active); once gone it does not', async () => {
+  let alive = true;
+  const s = setup({ T1: rec() }, [ticket('T1')], () => ({ outcome: 'deferred', reason: 'x' }));
+  s.deps.isAlive = () => alive;
+  s.J.doc.ops = { o1: { ticket: 'T1', state: 'recorded', result: { leftover_process: { pgid: 4242 } } } };
+  await run(s); alive = false; await run(s);
+  assert.deepEqual(s.calls.map((c) => c.active), [true, false]);
+});
+
+test('the archive path is journaled by the time the cleanup returns from archiving, before any removal', async () => {
+  const s = setup({ T1: rec() }, [ticket('T1')], () => ({ outcome: 'cleaned' }));
+  s.deps.archiveRun = async () => '/arch/T1/run-1-1';
+  let seen = null;
+  s.deps.cleanup = async (i) => { await i.archive(); seen = JSON.stringify(s.J.doc.ship_ready.T1.cleanup); return { outcome: 'cleaned', archived: '/arch/T1/run-1-1' }; };
+  await run(s);
+  assert.match(seen, /"archived":"\/arch\/T1\/run-1-1"/);
+});

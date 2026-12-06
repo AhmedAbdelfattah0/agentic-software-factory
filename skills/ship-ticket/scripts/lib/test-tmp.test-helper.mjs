@@ -35,8 +35,7 @@ export function tmpDir(prefix, t) {
 /** Remove one directory this module created now (idempotent). A directory it did not create is never touched. */
 export function release(dir) {
   if (!owned.has(dir)) return;
-  try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* swept again at exit */ }
-  owned.delete(dir);
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); owned.delete(dir); } catch { /* still owned: the exit sweep retries */ }
 }
 
 /** Directories still owned and not yet removed: the residue check for this module's own tests. */

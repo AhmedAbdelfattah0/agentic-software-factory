@@ -63,15 +63,21 @@ export async function cleanupWorkspace(input) {
   const localTip = git(common, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
   const haveBranch = localTip.status === 0;
 
-  if (registered && onDisk) {
+  // the work tree is still the ticket's, on its branch at the recorded commit, with nothing uncommitted or hidden from status
+  const inspect = () => {
     const head = inTree(worktree, ['rev-parse', 'HEAD']);
-    if (head.status !== 0 || head.out !== oid) return defer('head_not_recorded_commit');
+    if (head.status !== 0 || head.out !== oid) return 'head_not_recorded_commit';
     const on = inTree(worktree, ['symbolic-ref', '-q', 'HEAD']);
-    if (on.out !== `refs/heads/${branch}`) return defer('not_on_ticket_branch');
+    if (on.out !== `refs/heads/${branch}`) return 'not_on_ticket_branch';
     const st = inTree(worktree, ['status', '--porcelain', '--untracked-files=all']);
-    if (st.status !== 0) return defer('status_unreadable');
-    if (st.out) return defer('dirty');
-  }
+    if (st.status !== 0) return 'status_unreadable';
+    if (st.out) return 'dirty';
+    const flags = inTree(worktree, ['ls-files', '-v']); // assume-unchanged (h) and skip-worktree (S) hide edits from status
+    if (flags.status !== 0) return 'status_unreadable';
+    if (flags.out.split('\n').some((l) => /^[hS] /.test(l))) return 'hidden_index_flags';
+    return null;
+  };
+  if (registered && onDisk) { const why = inspect(); if (why) return defer(why); }
   // the work must exist on the remote before anything local goes (unpushed work is never removed)
   // (a recorded merge of this commit is the proof once the host deleted the head branch after merging it)
   if (registered || haveBranch) {
@@ -85,6 +91,8 @@ export async function cleanupWorkspace(input) {
     if (!archived && typeof input.archive === 'function') {
       try { archived = await input.archive(); steps.push('archived'); } catch (e) { return defer(`archive_failed:${e?.code ?? e?.message ?? 'error'}`); }
     }
+    const why = inspect(); // the remote lookup and the archive took time: look again immediately before removing
+    if (why) return defer(why);
     const rm = git(common, ['worktree', 'remove', worktree]); // never --force: a locked, dirty or modified tree is refused
     if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
     steps.push('worktree_removed');
@@ -98,8 +106,14 @@ export async function cleanupWorkspace(input) {
     if (tip.out !== oid) return defer('branch_moved');
     let del = git(common, ['branch', '-d', branch]);
     // `git branch -d` only trusts a configured upstream or a merge into HEAD; the engine pushes by refspec, so neither exists.
-    // The remote tip was just verified equal to this branch's tip, which is the same guarantee -d gives.
-    if (del.status !== 0) del = git(common, ['branch', '-D', branch]);
+    // The remote tip was just verified equal to this branch's tip (or a recorded merge holds it): the same guarantee -d gives.
+    // The delete is then a compare-and-delete on that exact commit, so a commit added meanwhile is never lost; git still
+    // refuses it for a branch checked out in a remaining work tree (checked here, as update-ref does not).
+    if (del.status !== 0) {
+      const again = listWorktrees(common);
+      if (again === null || again.some((x) => x.branch === branch)) return defer('branch_checked_out');
+      del = git(common, ['update-ref', '-d', `refs/heads/${branch}`, oid]);
+    }
     if (del.status !== 0) return defer(`branch_delete_refused:${del.err.split('\n')[0]}`);
     steps.push('branch_deleted');
   }

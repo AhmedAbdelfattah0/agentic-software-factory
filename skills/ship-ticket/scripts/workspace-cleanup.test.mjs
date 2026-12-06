@@ -181,3 +181,29 @@ test('a local branch that is not the recorded commit is not deleted', async (t) 
   assert.equal(r.reason, 'branch_moved');
   assert.ok(w.branches().includes('feat/T1'));
 });
+
+test('a checkout switched to another commit while the archive ran is not removed (re-checked right before removal)', async (t) => {
+  const w = world(t);
+  const r = await cleanupWorkspace(w.input({ archive: async () => { G(w.wt, 'checkout', '-q', '--detach', 'main'); return join(w.root, 'archived'); } }));
+  assert.equal(r.reason, 'head_not_recorded_commit');
+  assert.ok(existsSync(w.wt), 'the checkout the user moved to survives');
+});
+
+test('an edit hidden from status by assume-unchanged or skip-worktree is treated as dirty', async (t) => {
+  for (const flag of ['--assume-unchanged', '--skip-worktree']) {
+    const w = world(t);
+    G(w.wt, 'update-index', flag, 'b.txt'); writeFileSync(join(w.wt, 'b.txt'), 'hidden edit');
+    assert.equal(G(w.wt, 'status', '--porcelain'), '', 'status alone cannot see it');
+    assert.equal((await cleanupWorkspace(w.input())).reason, 'hidden_index_flags');
+    assert.ok(existsSync(w.wt));
+  }
+});
+
+test('a branch still checked out in another work tree is kept, even though its commit is pushed', async (t) => {
+  const w = world(t);
+  const other = join(w.root, 'wt-other');
+  G(w.main, 'worktree', 'add', '-q', '-f', other, 'feat/T1'); // git allows a second checkout of the branch with --force
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.reason, 'branch_checked_out', JSON.stringify(r));
+  assert.ok(w.branches().includes('feat/T1') && existsSync(other));
+});
