@@ -857,4 +857,7 @@ test('ASTF-149 pure core: next selects the runner that names the pending node\'s
   const both = pureNext(owed({ suiteA: R('s1'), suiteB: R('s1') }, 's1'));
   assert.equal(both.code, 'red_runner_ambiguous', 'two runners that both name the spec: truly ambiguous, never an arbitrary pick');
   assert.equal(pureNext(owed({ unit: R('s9') }, 's1')).command.input.command, 'unit', 'a lone formatted runner stays the default');
+  const multi = (i) => { owed({ one: R('s1'), both: { cmd: 'x', args: ['s1', 's2'], format: 'tap' } })(i); i.S.nodes.a.redSpecs = [{ file: 's1', name: 'n' }, { file: 's2', name: 'm' }]; };
+  assert.equal(pureNext(multi).command.input.command, 'both', 'a node with several named specs needs the runner naming all of them');
+  assert.equal(pureNext(owed({ ev: { ...R('s1'), evidence: { report: 'fd', covers: ['x'], files: false, config_paths: [] } }, plain: R('s1'), other: R('s2') }, 's1')).command.input.command, 'plain', 'an evidence runner is never a RED choice');
 });

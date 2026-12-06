@@ -352,7 +352,7 @@ export function nextStep(v) {
       case 'INIT': return stop('INIT', p.code ?? 'init_not_accepted', 'owner', p.reason, p.evidence);
       case 'BUILD': case 'PROVE': case 'RED': {
         if (red.code === 'red_pending') {
-          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but ${v.facts.red_runners_by_node?.[red.nodes[0]]?.length ?? 0} of the DAG's ${v.facts.red_runners.length} RED runners name its pinned specs (exactly one is required)`, red.evidence);
+          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but ${v.facts.red_runners_by_node?.[red.nodes[0]]?.length ?? 0} of the DAG's ${v.facts.red_runners.length} RED runners name its pinned specs (exactly one is required; next supplies no input specs, so only named {file,name} redSpecs pins are selectable)`, red.evidence);
           return gated('RED', 'red', go('RED', 'run', redOwed, null, `accepted RED is owed for ${red.nodes[0]} before its dependents run`, red.evidence));
         }
         return go(p.phase, 'run', cmd('drive'), 'builder', `${p.reason}: drive dispatches them through the carrier`, p.evidence);
