@@ -35,6 +35,7 @@ export const LIMITS = 'fake provider: mechanism and orchestration overhead only'
 export const WINDOWS_SKIP = 'known Windows quiescence limit N7: bench nodes never reach done on Windows';
 const CRASH_DRIVER = fileURLToPath(new URL('./engine-crash-driver.test-helper.mjs', import.meta.url));
 const SPEC_NAME = 'fails on assertion';
+const SPEC_NAME_2 = 'fails on a second assertion';
 const SHORT_ESTIMATE_MS = 1000; // D10: a duration estimate the over-estimate worker exceeds (never a limit)
 const ROOM_MS = 30000;          // a worker that waits on a handshake must outlive a slow machine
 
@@ -85,7 +86,7 @@ function world(meter, { nodes, config = {}, red = false }) {
     mkdirSync(join(fx.repo, 'spec'), { recursive: true });
     writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\n`
       + `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(proofLog)}, 'r');\n`
-      + `test('${SPEC_NAME}', () => { assert.equal(1, 2); });\n`);
+      + `test('${SPEC_NAME}', () => { assert.equal(1, 2); });\ntest('${SPEC_NAME_2}', () => { assert.equal(1, 2); });\n`);
   }
   const w = { fx, proofLog, last: null,
     count(r) {
@@ -143,10 +144,10 @@ async function s2(meter) {
 async function s3(meter) {
   const spec = 'spec/red.test.mjs';
   const w = world(meter, { red: true, config: { modelMap: { strong: 'claude-strong-test' } },
-    nodes: [node('spec', { risk: ['auth'], redSpecs: [{ file: spec, name: SPEC_NAME }] }), node('impl', { deps: ['spec'], risk: ['auth'] })] });
+    nodes: [node('spec', { risk: ['auth'], redSpecs: [{ file: spec, name: SPEC_NAME, kind: 'authorization-spec' }, { file: spec, name: SPEC_NAME_2, kind: 'negative-spec' }] }), node('impl', { deps: ['spec'], risk: ['auth'] })] });
   w.fx.behave(plain('spec', 'impl'));
   const evidence = ['authorization-spec', 'negative-spec'];
-  // A spec-kind entry counts only when the RED gate accepted a RED run of the file it names (gate.mjs gateShipReady; engine-dag.mjs boundRiskEvidence derives red_accepted).
+  // A spec-kind entry counts only when the RED gate accepted a named spec of that kind in the file it names (gate.mjs gateShipReady; engine-dag.mjs boundRiskEvidence derives red_accepted).
   const supplied = { risk_evidence: evidence.map(kind => ({ kind, path: spec })) };
   const refusal = (r) => ({ exit: r.status, code: r.out?.code ?? null, reasons: r.out?.reasons ?? [], missing: r.out?.missing ?? [] });
   w.init();
