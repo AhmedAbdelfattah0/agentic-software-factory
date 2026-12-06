@@ -430,3 +430,16 @@ test('ASTF-138: the recorded classification line is strict and optional', () => 
     assert.equal(x.ok, false); assert.equal(x.final, 'ELEVATED');
   }
 });
+test('ASTF-138 review fixes: failure paths fail closed on both dimensions; reclassified.complexity; root files are one area; CLI flag', () => {
+  const bad = RF.check({ repo: join(tmpdir(), 'rf-no-such-repo'), base: 'main', plannedPaths: ['a'], claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
+  assert.equal(bad.ok, false); assert.deepEqual(bad.classification, { complexity: 'high', severity: 'ELEVATED' });
+  const r = repo({ 'README.md': 'x' });
+  for (const [p, c] of Object.entries({ 'a/1.md': '1', 'b/2.md': '2', 'c/3.md': '3', 'd/4.md': '4' })) { mkdirSync(dirname(join(r.dir, p)), { recursive: true }); writeFileSync(join(r.dir, p), c); }
+  const h = commit(r.dir);
+  const x = RF.reassess({ repo: r.dir, base: r.base, head: h, recordedLine: line(r), claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
+  assert.equal(x.classification.complexity, 'high'); assert.equal(x.reclassified.complexity, true, 'raised from the default medium with no recorded line');
+  assert.equal(chk(repo(), ['README.md', 'LICENSE', 'package.json', '.gitignore']).classification.complexity, 'medium', 'four root files are one area');
+  const paths = JSON.stringify(AREAS);
+  const o = out(cli(['check', '--base', r.base, '--planned-paths', paths, '--claimed', 'STANDARD', '--ai', 'STANDARD', '--complexity', 'low', '--repo', r.dir]));
+  assert.deepEqual(o.classification, { complexity: 'high', severity: 'STANDARD' });
+});

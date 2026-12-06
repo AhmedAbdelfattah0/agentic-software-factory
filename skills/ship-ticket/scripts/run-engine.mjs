@@ -572,7 +572,7 @@ async function bindTestKinds(ctx, config, text, pinned = null) {
   const line = text.slice(0, text.indexOf(BEGIN)).split(/\r?\n/).map(l => l.trimStart()).find(l => /^(?:risk_floor:[ \t]*)?risk-floor:/.test(l));
   const rec = M.rf.parseRecordedLine(line); // requiredFor already validated exactly one strict line
   return { base_sha: baseSha, policy: 1, entry: entries[0][0], bound: { tags: req.tags, items: req.items, kinds: req.provenance, protected: [] }, declaration,
-    floor: { line, claimed: rec.claimed, ai: rec.ai }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
+    floor: { line, claimed: rec.claimed, ai: rec.ai }, classification: { complexity: M.rf.parseRecordedComplexity(text.slice(0, text.indexOf(BEGIN))) ?? 'medium', severity: rec.final }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
 }
 
 /** Create the state ledger after verifying the approved narrative, the DAG binding and the pinned exclusions. */

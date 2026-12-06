@@ -762,3 +762,11 @@ test('Q-F1 claude writers default to native auto mode; an explicit DAG permissio
   assert.equal(mode({ permissionMode: 'acceptEdits' }), 'acceptEdits');
   assert.equal(mode({ permissionMode: 'dontAsk' }), 'dontAsk');
 });
+
+test('ASTF-138: the dispatch path routes on the task severity (a low-complexity ELEVATED task is not economy)', (t) => {
+  const fx = fixture(t);
+  const base = { modelMap: { strong: 'claude-opus-x', economy: 'claude-haiku-x', inherit: 'claude-sonnet-x' }, complexity: 'low', risk: [] };
+  assert.equal(prepareDispatch(config(fx, base)).model_tier, 'economy');
+  assert.equal(prepareDispatch(config(fx, { ...base, severity: 'STANDARD' })).model_tier, 'economy');
+  assert.equal(prepareDispatch(config(fx, { ...base, severity: 'ELEVATED' })).model_tier, 'strong');
+});

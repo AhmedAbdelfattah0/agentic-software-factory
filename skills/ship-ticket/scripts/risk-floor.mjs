@@ -182,7 +182,8 @@ export function assess({ paths, declaration = null, declSha = 'none', declChange
   }
   const floor = errors.length || classes.size ? 'ELEVATED' : 'STANDARD';
   const final = [floor, c ?? 'ELEVATED', a ?? 'ELEVATED', ...also].reduce((x, y) => (RANK[y] > RANK[x] ? y : x));
-  const areas = new Set(segs.map((p) => p[0])), cxReasons = [];
+  const areas = new Set(segs.map((p) => (p.length > 1 ? p[0] : '.'))), // root-level files are ONE area
+     cxReasons = [];
   if (areas.size >= BROAD_AREAS) cxReasons.push(`broad_change:${areas.size}_areas`);
   const cxFinal = maxCx(cx ?? 'high', cxReasons.length ? 'high' : 'low', ...alsoComplexity);
   const names = [...classes].sort(), n = Array.isArray(paths) ? paths.length : 0;
@@ -290,7 +291,7 @@ function readDeclaration(top, sha, { headSha = null, worktree = false } = {}) {
   try { return { declaration: validateDeclaration(JSON.parse(decodeStrict(baseBytes))), declSha: createHash('sha256').update(baseBytes).digest('hex').slice(0, 16), changed: !!changed }; }
   catch (e) { throw e.code ? e : bad('declaration_invalid', 'the base declaration is not valid JSON'); }
 }
-const failed = (e, claimed, ai) => assess({ paths: null, claimed, ai, forced: [e.code ?? 'internal'] });
+const failed = (e, claimed, ai) => assess({ paths: null, claimed, ai, forced: [e.code ?? 'internal'], alsoComplexity: ['high'] }); // fail closed on BOTH dimensions
 const headOrNull = (top) => { try { return git(top, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']); } catch { return null; } };
 
 export function check({ repo = '.', base, plannedPaths, claimed, ai, complexity }) {
@@ -348,7 +349,7 @@ export function reassess({ repo = '.', base, head, recordedLine, claimed, ai, co
     const r = assess({ paths: changedPaths(top, sha, head), declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, also: [rec.claimed, rec.ai, rec.final], baseSha: sha.slice(0, 12), headLabel: head === 'WORKTREE' ? 'worktree' : headSha.slice(0, 12),
       complexity, alsoComplexity: recCx ? [recCx] : [] });
     // Reclassification is automatic and raise-only: it needs no approval and never lowers either dimension (the recorded values are in the max).
-    r.reclassified = { complexity: recCx !== null && r.classification.complexity !== recCx, severity: r.final !== rec.final };
+    r.reclassified = { complexity: r.classification.complexity !== (recCx ?? 'medium'), severity: r.final !== rec.final };
     return r;
   } catch (e) { return failed(e, claimed, ai); }
 }
