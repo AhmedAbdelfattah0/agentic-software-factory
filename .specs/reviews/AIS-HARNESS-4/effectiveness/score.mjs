@@ -512,11 +512,11 @@ export function checkRealData(dir = here, repoRoot = DEFAULT_ROOT) {
   // results and report
   let results, inputs;
   try { inputs = loadInputs(dir, repoRoot); results = score(inputs); } catch (x) { return [...e, `scoring failed: ${x.message}`]; }
-  if (readFileSync(join(dir, 'results.json'), 'utf8') !== JSON.stringify(results, null, 2) + '\n') e.push('results.json differs from the scorer output: results are stale, re-score with: node skills/vapt/fixtures/effectiveness/score.mjs --write');
+  if (readFileSync(join(dir, 'results.json'), 'utf8') !== JSON.stringify(results, null, 2) + '\n') e.push('results.json differs from the scorer output: results are stale, re-score with: node .specs/reviews/AIS-HARNESS-4/effectiveness/score.mjs --write');
   const report = readFileSync(join(dir, 'REPORT.md'), 'utf8');
   const block = extractBlock(report);
   if (block === null) e.push(`REPORT.md has no ${BEGIN} block`);
-  else if (block !== renderBlock(results, prereg)) e.push('REPORT.md results block differs from the scorer output: regenerate it with: node skills/vapt/fixtures/effectiveness/score.mjs --report skills/vapt/fixtures/effectiveness/REPORT.md');
+  else if (block !== renderBlock(results, prereg)) e.push('REPORT.md results block differs from the scorer output: regenerate it with: node .specs/reviews/AIS-HARNESS-4/effectiveness/score.mjs --report .specs/reviews/AIS-HARNESS-4/effectiveness/REPORT.md');
   if (/\d%/.test(report)) e.push('REPORT.md contains a percentage (a digit followed by %): counts only');
   return e;
 }
