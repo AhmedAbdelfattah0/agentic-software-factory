@@ -990,17 +990,30 @@ test('the reconciled input is restricted to the review gate fields; an actionabl
   assert.match(readFileSync(input.repair_prompt_file, 'utf8'), /^NODE=repair-rx-1\n[\s\S]*primary f1/);
 });
 
-test('a ticket whose plan binding fails later is parked alone; a wave never STARTS partially bound', { skip: SKIP }, async (t) => {
+test('ASTF-145: a ticket whose plan binding fails is parked alone, on the first tick and later; its independent peer proceeds (BRD 7.5, 17.9)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }, { key: 'T2' }]);
   const base = worldDeps(dir);
   const partial = { verifyWave: () => ({ ok: false, code: 'wave_unapproved', digest: base.verifyWave().digest, unlisted: [], tickets: { T1: { ok: false, reason: 'plan_unreadable' }, T2: { ok: true } } }) };
-  const first = await tick(opts(dir), worldDeps(dir, partial));
-  assert.equal(first.out.code, 'wave_unapproved', 'the first tick needs the whole wave bound');
-  await tick(opts(dir), worldDeps(dir)); // a fully bound first tick
+  const first = await tick(opts(dir), worldDeps(dir, partial)); // the very first tick, T1 unbound
+  assert.equal(first.out.outcome, 'ticked', 'a ticket-level binding failure does not refuse the wave');
+  assert.equal(first.out.unbound?.T1, 'plan_unreadable');
   const J = await settleAll(dir, partial);
   assert.ok(J.ship_ready.T2, 'the bound ticket continued');
   assert.equal(J.ship_ready.T1, undefined);
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind !== 'drive'), 0, 'the unbound ticket took no new step');
+});
+
+test('ASTF-145: a first tick with no ticket bound (a changed manifest binds none) starts nothing and records no binding', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }, { key: 'T2' }]);
+  const base = worldDeps(dir);
+  const none = { verifyWave: () => ({ ok: false, code: 'wave_unapproved', digest: base.verifyWave().digest, unlisted: [], tickets: { T1: { ok: false, reason: 'wave_digest_mismatch' }, T2: { ok: false, reason: 'wave_digest_mismatch' } } }) };
+  const first = await tick(opts(dir), worldDeps(dir, none));
+  assert.deepEqual([first.code, first.out.code], [2, 'wave_unapproved']);
+  assert.equal(Object.keys(journal(dir).ops).length, 0, 'nothing started');
+  assert.equal(journal(dir).binding ?? null, null, 'nothing bound');
+  const unlisted = { verifyWave: () => ({ ok: false, code: 'wave_unapproved', digest: base.verifyWave().digest, unlisted: ['/p/X.md'], tickets: { T1: { ok: true }, T2: { ok: true } } }) };
+  assert.equal((await tick(opts(dir), worldDeps(dir, unlisted))).out.code, 'wave_unapproved', 'an unlisted claim still stops all dispatch');
+  assert.equal(Object.keys(journal(dir).ops).length, 0);
 });
 
 test('D10: a finished launch with a valid result whose group still has a live member is recorded with a leftover_process note, never Blocked', { skip: SKIP }, async (t) => {

@@ -43,7 +43,7 @@
  * CLI (exit 0 ok, 2 refused/not ok, 1 usage): wave.mjs verify|status --wave <manifest> [--skills-dir <dir>]
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync, openSync, closeSync, fstatSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -533,7 +533,20 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan, workAlive: attemptsAlive }), ...(attemptsAlive === true ? { attempts_live: true } : {}),
     plan_text: planText };
 }
-const readText = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+/**
+ * ASTF-145: a plan, manifest or log read never blocks and never follows a link at the file itself. Opened O_NOFOLLOW|O_NONBLOCK, so a
+ * FIFO or a device cannot hang the tick (BRD 17.9); only a regular file within the size cap is read. Anything else throws (a symlink: ELOOP).
+ */
+const READ_CAP = 16 * 1024 * 1024;
+function readRegular(p) {
+  const fd = openSync(p, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > READ_CAP) throw Object.assign(new Error(`not a readable regular file: ${p}`), { code: 'ENOTREG' });
+    return readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+}
+const readText = (p) => { try { return readRegular(p); } catch { return null; } };
 /** ASTF-189: whether engine state `S` records a gate that RAN (ok) for run `runId`: true | false, or null when `S` is not that run's. */
 export function gateRanOf(S, runId) {
   if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;
@@ -577,7 +590,7 @@ export function verifyWave(manifestPath) {
   if (basename(manifestPath) !== `${manifest.wave_id}.wave.json`) return { ok: false, code: 'wave_id_invalid', problems: [{ code: 'wave_id_invalid', detail: `file name must be ${manifest.wave_id}.wave.json` }], digest };
   const plans = {}, listed = new Set(), unlistedAt = {}, unreadable = [];
   // a path read for classification: its text, null when it does not exist, or (any other failure) recorded as unreadable: fail closed
-  const readCopy = (p) => { try { return readFileSync(p, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') unreadable.push(p); return null; } };
+  const readCopy = (p) => { try { return readRegular(p); } catch (e) { if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') unreadable.push(p); return null; } };
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
   // a copy of listed ticket `o`'s plan binds to THIS wave digest for o's own run (its one wave line and a START for that run that
   // its own narrative verifies). A different plan meeting that needs a hand-written approval record: the documented same-user residual

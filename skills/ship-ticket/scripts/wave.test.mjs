@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -984,4 +984,35 @@ test('ASTF-189: engine-state placement and the pinned runtime store are resolved
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(r.root, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true });
   }
+});
+
+for (const kind of ['fifo', 'symlink']) {
+  test(`ASTF-145: a ${kind} as a listed ticket's plan never blocks verify; only that ticket is unbound, the manifest still verifies (BRD 7.5, 17.9)`, { skip: process.platform === 'win32', timeout: 120000 }, () => {
+    const w = waveRepo([{ key: 'A' }, { key: 'B' }]);
+    try {
+      const [a] = w.tickets, planA = join(a.worktree, a.plan), text = readFileSync(planA, 'utf8');
+      rmSync(planA);
+      if (kind === 'fifo') assert.equal(spawnSync('mkfifo', [planA]).status, 0);
+      else { writeFileSync(join(w.root, 'elsewhere.md'), text); symlinkSync(join(w.root, 'elsewhere.md'), planA); }
+      const src = `import('${pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'wave.mjs'))}').then((m) => process.stdout.write(JSON.stringify(m.verifyWave(${JSON.stringify(w.manifestPath)}))))`;
+      const r = spawnSync(process.execPath, ['-e', src], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+      assert.notEqual(r.error?.code, 'ETIMEDOUT', 'verify returned: a FIFO plan did not block it');
+      const v = JSON.parse(r.stdout);
+      assert.deepEqual([v.code, v.unlisted, v.tickets.A.reason, v.tickets.B.ok], ['wave_unapproved', [], 'plan_unreadable', true]);
+    } finally { rmSync(w.root, { recursive: true, force: true }); }
+  });
+}
+
+test('ASTF-145: a FIFO among the unlisted plan files fails closed without blocking', { skip: process.platform === 'win32', timeout: 120000 }, () => {
+  const w = waveRepo([{ key: 'A' }]);
+  try {
+    const dir = dirname(join(w.tickets[0].worktree, w.tickets[0].plan));
+    assert.equal(spawnSync('mkfifo', [join(dir, 'X.md')]).status, 0);
+    const src = `import('${pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'wave.mjs'))}').then((m) => process.stdout.write(JSON.stringify(m.verifyWave(${JSON.stringify(w.manifestPath)}))))`;
+    const r = spawnSync(process.execPath, ['-e', src], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    assert.notEqual(r.error?.code, 'ETIMEDOUT');
+    const v = JSON.parse(r.stdout);
+    assert.deepEqual([v.ok, v.code, v.problems[0]?.code], [false, 'wave_unapproved', 'plan_unreadable']);
+    assert.equal(v.unlisted.length, 1, 'an unreadable file that may claim the wave stops the whole wave: manifest authority, not ticket eligibility');
+  } finally { rmSync(w.root, { recursive: true, force: true }); }
 });
