@@ -278,7 +278,7 @@ each supervisor tick handles every merged ticket whose deployment is still owed
   workflow), an interrupted command or an unconfirmed dispatch whose run never appeared
   (never sent again: it may have run). A merge is never reported as deployed.
 - **Recover.** After a restart the same deployment is adopted, never started again: the
-  recorded trigger's run is found by its dispatch time, a finished command's result is
+  recorded trigger's run is the one run of the workflow that did not exist before its dispatch, a finished command's result is
   kept. Obligations a crash lost (`unknown` on an Automatic merge) are re-read from the
   repository at the merge commit; if they cannot be read they stay `unknown` and open.
 - **Distinguished.** `not_required` (the coupling read found no deployment obligation) is its
@@ -326,7 +326,7 @@ is the Factory's one completion transition (applied by the orchestrator that rea
 `tracker_due` in the supervisor tick output when the plan and the acceptance
 criteria name no other deployment, then acknowledged with `supervisor.mjs tracker-done
 --wave <manifest> --ticket <KEY>`, which records `tracker: closed` so the closure is
-exactly-once across restarts); in every other case (Owner Merge, an `unknown` coupling)
+a durable, idempotent acknowledgement: the item's status is read before any transition); in every other case (Owner Merge, an `unknown` coupling)
 the closer is the owner, after the merge and any required deployment are verified. A
 `pending`, `failed` or `needs_owner` deployment is never closed.
 

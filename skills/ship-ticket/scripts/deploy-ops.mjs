@@ -68,6 +68,7 @@ export async function runDeploy(input, inputFile, io = {}) {
   try {
     // the base tip must contain every merge this run covers, checked locally BEFORE anything runs
     for (const sha of input.contains ?? []) if (git(input.common, ['merge-base', '--is-ancestor', sha, tip], env).status !== 0) return out({ acted: false, outcome: 'not_sent', reason: `the base tip does not contain ${sha}` });
+    rmSync(input.checkout, { recursive: true, force: true }); git(input.common, ['worktree', 'prune'], env); // a killed earlier attempt's leftover at this path
     if (git(input.common, ['worktree', 'add', '--detach', input.checkout, tip], env).status !== 0) return out({ acted: false, outcome: 'not_sent', reason: 'could not check out the base tip' });
     writeFileSync(markerOf(inputFile), String(Date.now()), { mode: 0o600 });
     // the command's own output goes to a private log, never to the result file the launcher keeps (it would corrupt the result and could hold secrets)
@@ -103,7 +104,10 @@ export async function settleDeploy(J, ctx, o) {
 
 const triggersOf = (J) => (J.doc.deploy_triggers ??= {});
 /** The owner-declared trigger of an environment (and, when the entry names one, of that repository). */
-const declared = (ctx, env, repo) => ctx.manifest?.deployment?.find((d) => d.environment === env && (d.repo === undefined || d.repo.toLowerCase() === String(repo).toLowerCase())) ?? null;
+const declared = (ctx, env, repo) => { // the entry naming this repository wins over a repository-less one
+  const all = (ctx.manifest?.deployment ?? []).filter((d) => d.environment === env);
+  return all.find((d) => d.repo !== undefined && d.repo.toLowerCase() === String(repo).toLowerCase()) ?? all.find((d) => d.repo === undefined) ?? null;
+};
 const sameUnit = (x, repo, env, base) => x.repo === repo && x.env === env && x.base === base;
 const BLOCKING = new Set([...ACTIVE, 'ambiguous']); // an ambiguous trigger may have deployed: nothing else is sent for its unit until the owner resolves it
 
@@ -111,12 +115,17 @@ const BLOCKING = new Set([...ACTIVE, 'ambiguous']); // an ambiguous trigger may 
 async function sendTrigger(J, ctx, t, tr, n) {
   const decl = declared(ctx, tr.env, tr.repo);
   const gen = `${tr.id}.s${n}`;
+  if (n > 1 && tr.kind === 'workflow') { // a re-send (nothing started the last time): the runs known before THIS dispatch
+    const l = readDispatchedRuns(ctx.deps.gh(ctx.deps.env, t.key), tr.repo, decl.workflow, tr.base);
+    if (!l.ok) return;
+    tr.known = l.runs.map((x) => x.id);
+  }
   tr.sends = n; tr.state = 'launching'; tr.key = t.key; tr.op_id = opId(ctx.repo(t), t.key, DEPLOY_OP, gen);
   await J.commit(); // intent: this trigger, this generation, this op id
   const rec = J.doc.ship_ready[t.key];
   const checkout = join(ctx.deps.runDir(t), `deploy-checkout-${tr.id.replace(/[^A-Za-z0-9]/g, '_')}-${n}`);
-  tr.checkout = checkout; tr.common = commonGitDir(t.worktree);
-  const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: tr.id.replace(/[^A-Za-z0-9._-]/g, '_'),
+  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = `${ctx.manifest.wave_id}.${tr.id}`.replace(/[^A-Za-z0-9._-]/g, '_');
+  const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: `${ctx.manifest.wave_id}.${tr.id}`.replace(/[^A-Za-z0-9._-]/g, '_'),
     ...(tr.kind === 'workflow' ? { workflow: decl.workflow } : { command: decl.command, common: tr.common, remote: rec.publication?.pushed?.remote ?? 'origin', checkout, contains: Object.values(tr.covers) }) };
   await ctx.launch(J, ctx, t, { op: DEPLOY_OP, gen, argv: [process.execPath, DEPLOY_OPS_SCRIPT, 'run'], direct: true, input });
 }
@@ -150,9 +159,9 @@ function reap(J, tr) {
   if (tr.kind !== 'command' || tr.reaped || !tr.checkout || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
   try {
     rmSync(tr.checkout, { recursive: true, force: true });
-    spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 });
-    spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.id.replace(/[^A-Za-z0-9._-]/g, '_')}`], { timeout: 60000 });
-    tr.reaped = true;
+    const prune = spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 });
+    const ref = spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.trigger_ref}`], { timeout: 60000 });
+    if (prune.status === 0 && ref.status === 0) tr.reaped = true; // otherwise retried next tick
   } catch { /* retried next tick */ }
 }
 
@@ -232,9 +241,14 @@ export async function observeDeployment(J, ctx, t) {
     const decl = declared(ctx, env, pub.repo);
     if (!decl) continue; // adopt only
     const unit = Object.values(triggers).filter((x) => sameUnit(x, pub.repo, env, pub.base));
-    let tr = unit.find((x) => x.covers[key] === sha);
+    let tr = unit.find((x) => x.covers[key] === sha), unreadable = false;
     if (!tr) { // a trigger that already ran at a revision containing this merge covers it (a later merge of the same release unit): no second deployment
-      for (const x of unit.filter((y) => y.state === 'succeeded')) if (compareContains(gh, pub.repo, sha, x.revision) === true) { x.covers[key] = sha; tr = x; await J.commit(); break; }
+      for (const x of unit.filter((y) => y.state === 'succeeded')) {
+        const c = compareContains(gh, pub.repo, sha, x.revision);
+        if (c === true) { x.covers[key] = sha; tr = x; reap(J, x); await J.commit(); break; }
+        if (c === null) { unreadable = true; break; } // whether a release already holds this merge is unknown: never send another
+      }
+      if (unreadable) { Object.assign(e, { state: 'pending', reason: 'unreadable' }); continue; }
     }
     if (!tr) {
       const blocker = unit.find((x) => BLOCKING.has(x.state));
@@ -262,7 +276,7 @@ export async function observeDeployment(J, ctx, t) {
  * The delivery the tracker follows (ship.md "Complete the tracker item"): an Automatic merge whose coupling read found NO deployment
  * obligation is recorded `not_required` (distinct from pending and unknown); a verified deployment or `not_required` makes the delivery
  * complete and the tracker closure `due`. The Factory has no tracker client: the orchestrator closes the item and acknowledges it with
- * `supervisor.mjs tracker-done`, which makes the closure exactly-once across restarts.
+ * `supervisor.mjs tracker-done`, a durable idempotent acknowledgement (the item's own status is read first, so a repeat never transitions it twice).
  */
 export async function settleDelivery(J, ctx, key) {
   const rec = J.doc.ship_ready[key];

@@ -1459,7 +1459,7 @@ test('ASTF-158: what is owed after a merge: nothing for no obligation or an owne
   assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'] }), true);
   assert.equal(deploymentOwed({ ...m, deploy_obligations: 'unknown' }), true, 'an unread coupling is never assumed none');
   assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'], deployment: { state: 'failed' } }), true);
-  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'], deployment: { state: 'verified' } }), false);
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'], deployment: { state: 'verified', environments: { production: { state: 'verified' } } } }), false);
   assert.equal(deploymentOwed({ ...m, deploy_obligations: 'unknown', observed: 'owner_merge' }), false, 'Manual: the owner merges and deploys');
   assert.equal(deploymentOwed({ merge: 'awaiting_owner_merge', shipped: true }), false);
 });
@@ -1743,4 +1743,22 @@ test('ASTF-158: a declared trigger makes its environment an obligation (never "n
   assert.ok(bad([{ environment: 'a', workflow: 'd.yml', repo: 'not a slug' }]));
   assert.ok(bad([{ environment: 'a\nb', workflow: 'd.yml' }]));
   assert.ok(!bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/r' }, { environment: 'a', workflow: 'e.yml', repo: 'o/other' }]));
+});
+
+test('ASTF-158: a verified deployment that does not cover EVERY obligation keeps the delivery open; an unreadable release comparison never sends a second deployment; a repo-specific entry wins and two repos may share a workflow file', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const m = { merge: 'merged', shipped: true };
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['staging', 'production'], deployment: { state: 'verified', environments: { staging: { state: 'verified' } } } }), true, 'an obligation added after the verification');
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['staging'], deployment: { state: 'verified', environments: { staging: { state: 'verified' } } } }), false);
+  // T1's release succeeded at a tip; T2 merges later and the comparison against that tip is unreadable: it waits, never sends again
+  const a = await merged(t, [{ key: 'T1' }, { key: 'T2', deps: ['T1'] }], { deployment: WF, world: { dispatch_head: OTHER } });
+  setWorld(a.dir, 'T1', { compare_status: { [`${MERGED}...${OTHER}`]: 'ahead' } });
+  await deployTicks(a.dir, 3);
+  for (const k of ['T1', 'T2']) setWorld(a.dir, k, { fail: { [`repos/${REPO}/compare/`]: true } });
+  await deployTicks(a.dir, 6);
+  assert.equal(JSON.parse(readFileSync(join(a.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'no second deployment while the comparison cannot be read');
+  const { validateManifest } = await import('./wave.mjs');
+  const man = JSON.parse(readFileSync(join(a.dir, 'manifest.json'), 'utf8'));
+  const bad = (d) => JSON.stringify(validateManifest({ ...man, deployment: d })).includes('wave_deployment_invalid');
+  assert.ok(!bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/one' }, { environment: 'a', workflow: 'd.yml', repo: 'o/two' }]), 'the same workflow file in two repositories');
+  assert.ok(bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/one' }, { environment: 'b', workflow: 'd.yml', repo: 'o/one' }]), 'one repository, one workflow, two environments');
 });

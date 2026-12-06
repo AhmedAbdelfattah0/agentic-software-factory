@@ -929,7 +929,9 @@ const DEPLOY_LIST_MAX = 20, DEPLOY_COMPARE_MAX = 10; // bounded reads per ticket
  * says `verified`. The one predicate of cleanup, the tick output and ship.md's tracker-closure rule.
  */
 export const deploymentOwed = (rec) => rec?.merge === 'merged' && rec.observed !== 'owner_merge'
-  && !(Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0) && rec.deployment?.state !== 'verified';
+  && !(Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0)
+  // verified only while it covers EVERY obligation (one added later, or a stale record, keeps the delivery open)
+  && !(rec.deployment?.state === 'verified' && Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.every((e) => rec.deployment.environments?.[e]?.state === 'verified'));
 
 /**
  * Verify, by the project's own GitHub deployments, that every obligation environment runs the merged revision: one list read

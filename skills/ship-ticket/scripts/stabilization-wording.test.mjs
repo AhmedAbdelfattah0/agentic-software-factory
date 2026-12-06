@@ -177,7 +177,7 @@ test('ASTF-132: the tracker closes only after merge and any required deployment;
   assert.ok(ship.includes('an environment without one is never triggered.'));
   assert.ok(ship.includes('**Deployment (BRD 15.7, 16.2, 16.4-16.6).**'));
     assert.ok(ship.includes('A command\'s exit status alone never verifies.'));
-    assert.ok(ship.includes('exactly-once across restarts); in every other case (Owner Merge, an `unknown` coupling)'));
+    assert.ok(ship.includes('a durable, idempotent acknowledgement: the item\'s status is read before any transition); in every other case (Owner Merge, an `unknown` coupling)'));
   assert.ok(ship.includes('The not-merged row is never COMPLETE'));
   assert.ok(ship.includes('read the item first and report the state found'));
   assert.ok(skill.includes('close the ticket only after its PR is merged and any required deployment is verified, never on green CI alone.'));

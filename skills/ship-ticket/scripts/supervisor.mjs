@@ -1757,7 +1757,7 @@ export function clearPredecessorBlock(J, key, S, runId) {
 
 /**
  * ASTF-158: the orchestrator's acknowledgement that it closed the tracker item of a delivered ticket (`tracker: due` -> `closed`). The
- * Factory has no tracker client; this makes the closure exactly-once across restarts. Idempotent: an item already `closed` stays so.
+ * Factory has no tracker client; a durable, idempotent acknowledgement (the orchestrator reads the item's status before any transition). Idempotent: an item already `closed` stays so.
  */
 export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket }, depsIn = {}) {
   const deps = withDefaults(depsIn);
