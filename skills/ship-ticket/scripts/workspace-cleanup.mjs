@@ -34,17 +34,17 @@ const inTree = (worktree, args) => {
 const canon = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 
 /**
- * Delete `branch` only while it still is exactly `oid`: `git branch -d` first (git's own merged check), else a compare-and-delete
- * (`update-ref -d <ref> <oid>`, which refuses when the branch moved) unless a remaining work tree has it checked out.
+ * Delete `branch` only while it still is exactly `oid`, by git's compare-and-delete (`update-ref -d <ref> <oid>` refuses when the
+ * branch moved) unless a remaining work tree has it checked out. `git branch -d` is not used: it deletes any merged tip, including
+ * one the branch moved to after the caller's check.
  * -> { ok: true } | { ok: false, reason }. Exported so the refusal can be tested without a race.
  */
 export function deleteBranchAt(common, branch, oid) {
-  let del = git(common, ['branch', '-d', branch]);
-  if (del.status !== 0) {
-    const trees = listWorktrees(common);
-    if (trees === null || trees.some((x) => x.branch === branch)) return { ok: false, reason: 'branch_checked_out' };
-    del = git(common, ['update-ref', '-d', `refs/heads/${branch}`, oid]);
-  }
+  const trees = listWorktrees(common);
+  if (trees === null || trees.some((x) => x.branch === branch)) return { ok: false, reason: 'branch_checked_out' };
+  const del = git(common, ['update-ref', '--no-deref', '-d', `refs/heads/${branch}`, oid]); // never through a symbolic ref
+  // what `branch -d` also dropped (absent is fine); skipped if the name has been recreated meanwhile
+  if (del.status === 0 && git(common, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).status !== 0) git(common, ['config', '--remove-section', `branch.${branch}`]);
   return del.status === 0 ? { ok: true } : { ok: false, reason: `branch_delete_refused:${del.err.split('\n')[0]}` };
 }
 
