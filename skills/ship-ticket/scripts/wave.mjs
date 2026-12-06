@@ -49,7 +49,7 @@ import { fileURLToPath } from 'node:url';
 import { validate } from './lib/shape.mjs';
 import { isEntrypoint } from './harness.mjs';
 import { BEGIN, END, parseRunState } from './run-state.mjs';
-import { planDigest, startCheck } from './brief.mjs';
+import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { resolvePinned, isSelf, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
@@ -273,7 +273,7 @@ export function waveLines(planText) {
  * ticket's own START verified by the existing brief.mjs check. { ok, reason } with reason one of wave_line_missing, wave_line_duplicate,
  * wave_line_malformed, wave_id_mismatch, wave_digest_mismatch, start_check_failed:<codes>, plan_invalid.
  */
-export function checkPlanBinding(planText, { waveId, digest, runId, now }) {
+export function checkPlanBinding(planText, { waveId, digest, runId, now, repo }) {
   const { lines, malformed } = waveLines(planText);
   if (malformed) return { ok: false, reason: 'wave_line_malformed' };
   if (lines.length === 0) return { ok: false, reason: 'wave_line_missing' };
@@ -281,7 +281,7 @@ export function checkPlanBinding(planText, { waveId, digest, runId, now }) {
   if (lines[0].wave_id !== waveId) return { ok: false, reason: 'wave_id_mismatch' };
   if (lines[0].digest !== digest) return { ok: false, reason: 'wave_digest_mismatch' };
   let sc;
-  try { sc = startCheck(planText, { runId, ...(now === undefined ? {} : { now }) }); } catch (e) { return { ok: false, reason: String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed:' + e.message }; }
+  try { sc = startCheckInRepo(planText, { runId, now, repo }); } catch (e) { return { ok: false, reason: String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed:' + e.message }; }
   if (!sc.ok) return { ok: false, reason: 'start_check_failed:' + sc.errors.map((x) => x.code).join(',') };
   return { ok: true, reason: null, plan_digest: sc.digest };
 }
@@ -294,7 +294,7 @@ export function checkBinding(manifest, digest, plans, { unlisted = {}, now } = {
   const tickets = {};
   for (const t of manifest.tickets) {
     const text = plans[t.key];
-    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now }) : { ok: false, reason: 'plan_unreadable' };
+    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now, repo: t.worktree }) : { ok: false, reason: 'plan_unreadable' };
   }
   const claimed = Object.entries(unlisted).filter(([, text]) => typeof text === 'string' && waveLines(text).lines.some((l) => l.wave_id === manifest.wave_id)).map(([name]) => name);
   const ok = Object.values(tickets).every((x) => x.ok) && claimed.length === 0;
@@ -579,7 +579,7 @@ export function verifyWave(manifestPath) {
   for (const t of manifest.tickets) { plans[t.key] = readText(join(t.worktree, t.plan)); listed.add(resolve(t.worktree, t.plan)); }
   // a copy of listed ticket `o`'s plan binds to THIS wave digest for o's own run (its one wave line and a START for that run that
   // its own narrative verifies). A different plan meeting that needs a hand-written approval record: the documented same-user residual
-  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id }).ok;
+  const sameTicketPlan = (text, o) => text !== null && checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: o.run_id, repo: o.worktree }).ok;
   // ASTF-142: a branch stacked on, or rebased onto, other tickets of the batch carries their committed plans at their repo-relative
   // paths. Such a file is that listed ticket's copy when it binds to THIS wave digest for THAT ticket's own run (checkPlanBinding:
   // its one wave line and its START); anything else there is still scanned as a possible unlisted claim.

@@ -10,15 +10,13 @@
  * CLI: check-pr-scope.mjs check --repo <path> --ticket <T> --run-id <id> --base <ref> --plan <plan.md> [--dag <dag.json>] [--out <file>]
  *      check-pr-scope.mjs lint --plan <plan.md>            (the same rule function on the plan alone, before approval)
  *      check-pr-scope.mjs contract --mode engine|manual [--dag <dag.json>] [--planned <p>]... [--supporting <s>]...
- *      check-pr-scope.mjs contract --verify-quote <saved-quote.txt> --plan <plan.md> [--record <scope.json>]
- *      (saved-quote.txt is exactly the four-backtick quote block extracted from the request, nothing else)
  *
  * The contract is one fenced block at column 0 with a blank line before and after it, inside the plan digest bound by
- * START, plus one `contract body: sha256:<hex>` line (SHA-256 of the body bytes without the line end):
+ * START (the whole narrative is bound, so no second hash of the block is restated):
  *   ```scope-contract
  *   {"v":1,"mode":"manual","dag":null,"planned":["src/checkout","src/checkout/page.tsx"],"supporting":["tests"]}
  *   ```
- * Rules (validatePlanText, shared by lint, check and verify-quote; all refusals exit 2):
+ * Rules (validatePlanText, shared by lint and check; all refusals exit 2):
  *  R0 no C0/C1 control other than TAB, LF and CRLF, no DEL, U+2028/2029 or BOM anywhere in the file (RUN-STATE body
  *     included); lines split on \r?\n, which then equals the CommonMark line model; blank = spaces and tabs only;
  *  R1 exactly one opener line, then one body line, then the closer (`scope_contract_missing` / `_ambiguous` /
@@ -30,14 +28,11 @@
  *  R4 the block precedes RUN-STATE; R5 blank lines around it (no front-matter exception); R6 CommonMark 0.31.2 HTML
  *     blocks of types 1-5 opened before it end before the blank line (types 6 and 7 end at that blank line);
  *  R7 front matter (a first line starting with --- or +++) closes with the same token before the block, no `...`;
- *  R8 no `$$` before the block; R10 exactly one `contract body:` line, equal to the body's SHA-256.
+ *  R8 no `$$` before the block.
  * Under these rules CommonMark/GFM render exactly one fenced code block, at top level, with info `scope-contract` and
  * the body as its literal content (structural, design v3 §3). NOT proven: DOM/CSS effects of raw HTML in a viewer that
  * renders it, and renderer extensions. Raw HTML is deliberately no longer refused by S6 (option B): such viewers are
- * excluded by the owner's signed qualified-surface approval policy, not by code. `contract --verify-quote` byte-compares
- * the body of the saved quote block (the orchestrator extracts only the four-backtick quote from the ExitPlanMode
- * request it sent; any other non-blank line fails: a precise input definition) with the plan block and the record. That is byte
- * verification only: it does not prove what the owner saw and does not authorize execution; native ExitPlanMode
+ * excluded by the owner's signed qualified-surface approval policy, not by code. The scope record is path classification only: it does not prove what the owner saw and does not authorize execution; native ExitPlanMode
  * approval, given on a qualified approval surface (one that shows the complete plan and does not let raw HTML hide or run
  * content), remains mandatory, and when the approval surface cannot meet that requirement the orchestrator fails closed with the NOT_VERIFIED_REPORT wording.
  * The canonical JSON body: keys v, mode, dag, planned, supporting in that order (`scope_contract_noncanonical`); body
@@ -133,7 +128,6 @@ const FORBIDDEN_SEGMENTS = ['.github', '.git', '.claude', '.ship-ticket', '.spec
 const DOCS_ALLOWED = /\.(md|mdx|markdown|txt|rst|adoc|png|jpg|jpeg|gif|svg|webp|ico|pdf|csv)$/i;
 const USAGE = 'Usage: check-pr-scope.mjs check --repo <path> --ticket <T> --run-id <id> --base <ref> --plan <plan.md> [--dag <dag.json>] [--out <file>]\n'
   + '       check-pr-scope.mjs lint --plan <plan.md>\n'
-  + '       check-pr-scope.mjs contract --verify-quote <saved-quote.txt> --plan <plan.md> [--record <scope.json>]\n'
   + '       check-pr-scope.mjs contract --mode engine|manual [--dag <dag.json>] [--planned <p>]... [--supporting <s>]...';
 
 class Refusal extends Error {
@@ -243,16 +237,13 @@ export function validateContract(c) {
 
 export const OPENER = '```scope-contract';
 export const CLOSER = '```';
-/** The ExitPlanMode quote wraps the block in a FOUR-backtick fence (three would be closed by the block's own closer). */
-export const QUOTE_FENCE = '````';
 /** Every C0 and C1 control except TAB and LF (CR only before LF), DEL, U+2028/2029 and BOM: refused anywhere in the file. */
 const FORBIDDEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029\ufeff]|\r(?!\n)/;
 const BLANK = /^[ \t]*$/;
 /** A container prefix (blockquote markers, list markers, spaces and tabs), stripped before the fence and HTML tests. */
 const CONTAINER = /^(?:[ \t]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[ \t]*/;
-const DIGEST_LINE = /^contract body: (sha256:[0-9a-f]{64})$/;
-/** Printed in every record and by --verify-quote: the owner's qualified-surface approval condition (interface-neutral, 2026-11-24). */
-export const APPROVAL_CAVEAT = 'Byte verification only: this does not prove what the owner saw and does not authorize execution. '
+/** Printed in every record: the owner's qualified-surface approval condition (interface-neutral, 2026-11-24). */
+export const APPROVAL_CAVEAT = 'The scope record classifies paths against the approved plan only: it does not prove what the owner saw and does not authorize execution. '
   + 'Native ExitPlanMode approval remains mandatory, and it is valid only when given on a qualified approval surface: one that shows '
   + 'the complete, untruncated plan and does not let raw HTML hide or run content (Claude Code terminal, Claude Desktop, Plannotator\'s Approve action). '
   + 'Browser, GitHub and editor previews are never valid approval surfaces.';
@@ -273,7 +264,7 @@ const HTML_BLOCKS = [
 ];
 
 /**
- * The ONE rule function shared by `lint`, `check` and `contract --verify-quote` (design v3, rules R0-R8, R3b, R10): the
+ * The ONE rule function shared by `lint` and `check` (design v3, rules R0-R8, R3b): the
  * plan's single fenced scope-contract block, its canonical validated contract and its body bytes. Refuses (exit 2).
  * A file without RUN-STATE markers is a draft (R4 is then not applicable); with markers the block must precede BEGIN
  * and the RUN-STATE body is held to R0, R2 and R3b like the rest of the file.
@@ -336,14 +327,84 @@ export function validatePlanText(text) {
     refuse('scope_contract_noncanonical', `the contract body must be canonical JSON with keys ${KEYS} in that order (no whitespace, escapes or extra keys)`);
   }
   validateContract(c);
-  // R10: exactly one `contract body:` line in the narrative before RUN-STATE, equal to SHA-256 of the body bytes.
-  const digestLines = lines.flatMap((l, i) => ((begin < 0 || i < begin) && /^contract body:/i.test(l) ? [i] : []));
-  if (!digestLines.length) refuse('contract_body_digest_missing', 'the plan needs one `contract body: sha256:<hex>` line (printed by `check-pr-scope.mjs contract`)');
-  if (digestLines.length > 1) refuse('contract_body_digest_ambiguous', `the plan holds ${digestLines.length} contract body lines; exactly one is allowed`);
   const bodySha = sha(body);
-  const m = DIGEST_LINE.exec(lines[digestLines[0]]);
-  if (!m || m[1] !== bodySha) refuse('contract_body_digest_mismatch', `the contract body line must read exactly \`contract body: ${bodySha}\``);
   return { contract: c, body, bodySha };
+}
+
+// ---- plan format (ASTF-163, BRD 5.1-5.9): the owner-facing sections and the technical appendix ----------------------
+/** Owner-facing section titles, in order (plan.md "The template"). The technical appendix follows them. */
+const OWNER_SECTIONS = [
+  ['1', /^1\.\s*what\s*&\s*why\b/i, 'What & why'], ['2', /^2\.\s*how it works today\b/i, 'How it works today'],
+  ['3', /^3\.\s*how it will work\b/i, 'How it will work'], ['4', /^4\.\s*scenarios\b/i, 'Scenarios'],
+  ['5', /^5\.\s*risks\s*&\s*unknowns\b/i, 'Risks & unknowns'], ['6', /^6\.\s*test plan\b/i, 'Test plan'],
+];
+const APPENDIX = /^appendix\b/i;
+/** BRD 5.6 test types (`e2e` is the short form of end-to-end). */
+export const TEST_TYPES = Object.freeze(['unit', 'integration', 'end-to-end', 'e2e', 'regression', 'security', 'adversarial', 'database', 'performance', 'acceptance']);
+const MACHINE_LINE = /^(```|scope-contract|debate-dispositions-v1:|security-pairs\s|<!-- security-plan:|<!-- debate-attestation|wave:)|sha256:[0-9a-f]{64}/i;
+/** The first Markdown table of a section: `{ header, rows, ruled }` (`ruled`: the header is followed by a `---` separator row). */
+function firstTable(body) {
+  const at = body.findIndex((l) => /^\s*\|/.test(l));
+  if (at < 0) return { header: null, rows: [], ruled: false };
+  const block = [];
+  for (let i = at; i < body.length && /^\s*\|/.test(body[i]); i++) block.push(body[i].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()));
+  const ruled = block.length > 1 && block[1].every((c) => /^:?-{2,}:?$/.test(c));
+  return { header: block[0], rows: ruled ? block.slice(2) : [], ruled };
+}
+/** A placeholder is an unfilled template slot: an angle-bracket text, or a bare TBD/TODO. */
+const isPlaceholder = (t) => /^<[^>]*>$/.test(t.trim()) || /^(tbd|todo|to be decided)\.?$/i.test(t.trim());
+
+/**
+ * The plan-format check of `lint` (not of START or SHIP: an older plan keeps its approved shape). Returns [{ code, message }].
+ * Sections 1-6 are plain language for the owner; every machine block (scope contract, security pairs, debate dispositions,
+ * hashes) lives in the one technical appendix that follows them, inside the narrative the START digest already binds.
+ * A plan missing a section, a scenario, or a typed test plan is flagged.
+ */
+export function planFormatProblems(text) {
+  const problems = [], add = (code, message) => problems.push({ code, message });
+  const end = text.indexOf(BEGIN), lines = (end < 0 ? text : text.slice(0, end)).split(/\r?\n/);
+  let inComment = false;
+  const heads = lines.flatMap((l, i) => { const was = inComment; if (/<!--/.test(l) && !/-->/.test(l)) inComment = true; if (/-->/.test(l)) inComment = false; return !was && /^## /.test(l) ? [{ i, t: l.slice(3).trim() }] : []; });
+  const found = OWNER_SECTIONS.map(([n, re, name]) => ({ n, name, at: heads.find((h) => re.test(h.t)) }));
+  const appendix = heads.find((h) => APPENDIX.test(h.t));
+  for (const [n, re] of [...OWNER_SECTIONS.map(([k, r]) => [k, r]), ['Appendix', APPENDIX]]) if (heads.filter((h) => re.test(h.t)).length > 1) add('plan_section_duplicate', `the plan has more than one ${n === 'Appendix' ? 'Appendix' : `section ${n}`} heading`);
+  for (const f of found) if (!f.at) add('plan_section_missing', `the plan has no \`## ${f.n}. ${f.name}\` section`);
+  if (!appendix) add('plan_appendix_missing', 'the plan has no `## Appendix` section holding the machine content (scope contract, security pairs, debate dispositions)');
+  const present = found.filter((f) => f.at);
+  if (present.some((f, k) => k > 0 && f.at.i < present[k - 1].at.i) || (appendix && present.some((f) => f.at.i > appendix.i))) add('plan_section_order', 'sections 1 to 6 come in order, then the Appendix');
+  const bodyOf = (f) => { const next = heads.find((h) => h.i > f.at.i); return lines.slice(f.at.i + 1, next ? next.i : lines.length); };
+  const real = (b) => b.filter((l) => l.trim() && !isPlaceholder(l) && !/^<!--.*-->$/.test(l.trim()));
+  for (const f of present) {
+    const b = bodyOf(f);
+    if (!real(b).length) add('plan_section_empty', `section ${f.n} (${f.name}) is empty or only a placeholder`);
+    if (b.some((l) => l.includes('<') && l.trim().split('|').some((c) => isPlaceholder(c) && c.trim().length > 0) && /^\s*\|/.test(l))) add('plan_placeholder_left', `section ${f.n} (${f.name}) still holds an unfilled template cell`);
+  }
+  // machine content anywhere before the Appendix (the preamble and sections 1 to 6 alike)
+  const limit = appendix ? appendix.i : lines.length;
+  if (lines.slice(0, limit).some((l) => MACHINE_LINE.test(l.trim()))) add('plan_machine_content_outside_appendix', 'a block, a hash, a digest or a wave line stands before the Appendix; it belongs in the Appendix');
+  const sec = (n) => present.find((f) => f.n === n);
+  if (sec('4')) {
+    const { rows } = firstTable(bodyOf(sec('4')));
+    if (!rows.length) add('plan_scenarios_missing', 'section 4 (Scenarios) needs a Markdown table (with its --- row): scenario, expected outcome, covered by');
+    else if (rows.some((r) => r.length < 3 || r.some((c) => !c || isPlaceholder(c)))) add('plan_scenario_unproven', 'every scenario row needs a scenario, an expected outcome and what covers it');
+  }
+  if (sec('6')) {
+    const { rows } = firstTable(bodyOf(sec('6')));
+    if (!rows.length) add('plan_test_plan_missing', 'section 6 (Test plan) needs a Markdown table (with its --- row): type, what it shows, scenarios covered');
+    else {
+      const typeOf = (r) => String(r[0]).replace(/[`*_]/g, '').trim().toLowerCase();
+      const bad = rows.filter((r) => !TEST_TYPES.includes(typeOf(r)) || r.length < 3 || r.some((c) => !c || isPlaceholder(c)));
+      if (bad.length) add('plan_test_plan_untyped', `every test row needs one of the types ${TEST_TYPES.join(', ')}, what it shows and the scenarios it covers`);
+      else if (sec('4')) {
+        const planned = new Set(rows.map(typeOf));
+        const unplanned = firstTable(bodyOf(sec('4'))).rows.flatMap((r) => String(r[2]).toLowerCase().match(/\b(?:unit|integration|end-to-end|e2e|regression|security|adversarial|database|performance|acceptance)\b/g) ?? []).filter((x) => !planned.has(x));
+        if (unplanned.length) add('plan_scenario_unplanned_test', `a scenario names a test type the test plan does not list: ${[...new Set(unplanned)].join(', ')}`);
+      }
+    }
+  }
+  const opener = lines.indexOf(OPENER);
+  if (opener >= 0 && appendix && opener < appendix.i) add('plan_machine_content_outside_appendix', 'the scope-contract block belongs after the `## Appendix` heading');
+  return problems;
 }
 
 /** The plan's contract (the validated block); refuses (exit 2) otherwise. */
@@ -352,47 +413,17 @@ export const parseContract = (text) => validatePlanText(text).contract;
 /** The canonical body for `c` (keys in order, arrays sorted). */
 const canonicalBody = (c) => JSON.stringify({ v: 1, mode: c.mode, dag: c.dag, planned: [...c.planned].sort(), supporting: [...c.supporting].sort() });
 
-/** The block, its digest line and the ExitPlanMode quote for a canonical body. */
+/** The block for a canonical body. */
 export function contractOutput(body) {
   const block = `${OPENER}\n${body}\n${CLOSER}`;
-  return { block, digestLine: `contract body: ${sha(body)}`, quote: `${QUOTE_FENCE}\n${block}\n${QUOTE_FENCE}` };
+  return { block };
 }
 
 /** The canonical contract output for `c`, validated through the same rule function as a plan. */
 export function contractFor(c) {
   const out = contractOutput(canonicalBody(c));
-  validatePlanText(`\n${out.block}\n\n${out.digestLine}\n`);
+  validatePlanText(`\n${out.block}\n`);
   return out;
-}
-
-/**
- * Byte-compare the quoted body (`quoteText` must be exactly the four-backtick quote block the orchestrator extracted
- * from the approval request it sent; nothing else) with the plan block and, when given, the record's `contract`; recompute SHA-256 against the plan's digest line
- * and the record's `contract_sha256`. Returns { ok, lines }. A human/orchestrator step: it cannot know the saved quote
- * is what the owner saw.
- */
-export function verifyQuote(quoteText, planText, record) {
-  const out = [];
-  const fail = (why) => ({ ok: false, lines: [...out, `verify-quote: FAIL: ${why}`] });
-  if (FORBIDDEN_CHARS.test(quoteText)) return fail('the quote holds a control character, BOM or lone CR');
-  // PRECISE INPUT DEFINITION: the saved file is exactly the quote that `contract` prints (four-backtick fence, opener,
-  // body, closer, four-backtick fence), optionally surrounded by whitespace-only lines; CRLF is normalized. Any other
-  // non-blank line fails, so no second contract, lookalike key, zero-width character or stray fence can be present.
-  const all = quoteText.split(/\r?\n/), at = all.flatMap((l, i) => (BLANK.test(l) ? [] : [i])), q = at.map(i => all[i]);
-  if (!(q.length === 5 && at[4] - at[0] === 4 && q[0] === QUOTE_FENCE && q[1] === OPENER && q[3] === CLOSER && q[4] === QUOTE_FENCE)) {
-    return fail('saved text must be only the quote; save the quote block extracted from the request, prose belongs elsewhere');
-  }
-  const quoted = q[2];
-  const plan = validatePlanText(planText);
-  const diff = (a, b) => { let k = 0; while (k < a.length && a[k] === b[k]) k++; return k; };
-  if (quoted !== plan.body) return fail(`the quoted body differs from the plan block at character ${diff(quoted, plan.body)}`);
-  out.push(`verify-quote: quoted body equals the plan block (${plan.bodySha})`);
-  if (record !== undefined) {
-    if (record.contract !== quoted) return fail(`the quoted body differs from record.contract at character ${diff(quoted, String(record.contract ?? ''))}`);
-    if (record.contract_sha256 !== sha(quoted)) return fail('record.contract_sha256 is not the SHA-256 of the quoted body');
-    out.push('verify-quote: quoted body equals record.contract and record.contract_sha256');
-  }
-  return { ok: true, lines: [...out, 'verify-quote: PASS'] };
 }
 
 // ---------------------------------------------------------------------------------------------------- classification
@@ -597,19 +628,10 @@ function flags(rest, allowed, repeat = []) {
 
 const readText = (file, code) => { try { return readFileSync(file, 'utf8'); } catch (e) { return refuse(code, `${file}: ${e.code ?? e.message}`); } };
 
-/** Print the block, the digest line and the four-backtick quote (the order a plan and an ExitPlanMode request use them). */
-const printContract = (out) => process.stdout.write(`${out.block}\n\n${out.digestLine}\n\n${out.quote}\n`);
+/** Print the block (what goes into the plan's technical appendix). */
+const printContract = (out) => process.stdout.write(`${out.block}\n`);
 
 function contractCommand(rest) {
-  if (rest[0] === '--verify-quote') {
-    const f = flags(rest, ['verify-quote', 'plan', 'record']);
-    if (!f || !f['verify-quote'] || !f.plan) { process.stderr.write(USAGE + '\n'); return 2; }
-    let record;
-    if (f.record !== undefined) { try { record = JSON.parse(readText(f.record, 'record_unreadable')); } catch (e) { if (e instanceof Refusal) throw e; refuse('record_unreadable', `${f.record} is not JSON`); } }
-    const r = verifyQuote(readText(f['verify-quote'], 'quote_unreadable'), readText(f.plan, 'plan_unreadable'), record);
-    process.stdout.write(`${r.lines.join('\n')}\nCAVEAT: ${APPROVAL_CAVEAT}\nIf the approval surface did not meet that requirement, report exactly: ${NOT_VERIFIED_REPORT}\n`);
-    return r.ok ? 0 : 1;
-  }
   const f = flags(rest, ['mode', 'dag', 'planned', 'supporting'], ['planned', 'supporting']);
   if (!f || !['engine', 'manual'].includes(f.mode) || (f.mode === 'engine') !== (f.dag !== undefined)) { process.stderr.write(USAGE + '\n'); return 2; }
   const d = f.dag === undefined ? null : readDag(resolve(f.dag));
@@ -617,12 +639,14 @@ function contractCommand(rest) {
   return 0;
 }
 
-/** `lint --plan P`: the same rule function as `check`, on the plan file alone (no git, no START); prints the contract output. */
+/** `lint --plan P`: the same rule function as `check`, plus the plan-format check, on the plan file alone (no git, no START); prints the contract block. */
 function lintCommand(rest) {
   const f = flags(rest, ['plan']);
   if (!f || !f.plan) { process.stderr.write(USAGE + '\n'); return 2; }
   const text = readText(f.plan, 'plan_unreadable');
   const b = validatePlanText(text);
+  const format = planFormatProblems(text);
+  if (format.length) refuse(format[0].code, format.map((p) => `${p.code}: ${p.message}`).join('; '));
   printContract(contractOutput(b.body));
   process.stderr.write(`check-pr-scope lint: PASS${text.includes(BEGIN) ? '' : ' (draft: no RUN-STATE)'}\n`);
   return 0;

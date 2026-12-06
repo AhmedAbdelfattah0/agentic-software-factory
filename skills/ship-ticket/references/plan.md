@@ -66,6 +66,8 @@ through `ExitPlanMode`, and record the miss in the run state. The PLAN debate ru
 only through the read-only relay ([cross-model.md](cross-model.md)); the relay's own
 out-dir and the staged per-ticket drafts, both under the host session scratchpad, are the only writes besides the plan file.
 
+Planning runs without owner steps: the Factory never asks the owner for permission to enter Plan Mode, start a review or a debate, revise the plan or move between planning stages; only the final, internally validated plan is presented, once, through ExitPlanMode. Intake, discovery, entering Plan Mode, the first plan, complexity and risk classification, the independent planning reviews, the debate where required, resolving material disagreements, refinement and validation are all the Factory's work. The owner never sees a draft, a pre-debate or post-review version, or competing reviewers' plans.
+
 **Only `ExitPlanMode` approves.** Chat text, an `AskUserQuestion` answer and a
 typed "approve" are not plan approval; never ask the user to type one.
 `AskUserQuestion` is allowed only to resolve planning questions before
@@ -73,10 +75,10 @@ typed "approve" are not plan approval; never ask the user to type one.
 is the only exception.
 
 **The plan is complete before it is presented.** Every template section is
-filled with repository facts: real paths, the DAG, the risks, section 3b and the
+filled with repository facts: real paths, the DAG, the scenarios, the risks, the typed test plan, Appendix 3b and the
 routing. No stub, "TBD", "to be decided" or placeholder remains; an open product
-question is either resolved first or stated in Outstanding decisions with a
-recommendation.
+question is either resolved first or stated under Decisions for the owner (section 5) with a
+recommendation. Sections 1 to 6 are plain language the owner can approve without reading source: no file paths, no hashes, no machine blocks (those are the Appendix).
 
 **One unified plan, one approval.** For several tickets handed over together
 (a batch, a sprint or an extended run), the owner approves ONE unified plan
@@ -112,8 +114,9 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    attestation hash and DAG digest; each ticket's staged plan embedded verbatim,
    byte for byte; and the "After approval" statement: "For each ticket below,
    the Factory will copy its plan file, retain its debate bundle and record its
-   START with these digests and run ids." The ExitPlanMode text quotes each
-   ticket's scope-contract block. A ticket's own plan may carry its
+   START with these digests and run ids." Each embedded plan is in the
+   same shape (sections 1 to 6, then the Appendix), so every ticket's approval
+   reads the same way. A ticket's own plan may carry its
    optional `config.budget` token estimate (see the template).
 4. After the one approval the Factory, without asking again, reads the APPROVED
    unified file back from disk (not the scratchpad draft) and records its path
@@ -210,19 +213,62 @@ The YAML header above this body carries (plain text in this template; a debate_p
          #   carve_out_approved_by: <a named human>
          #   carve_out_date: <YYYY-MM-DD>
 
+## 1. What & why (read this first)
+<2–4 plain sentences: what the user gets when this is done, and the approach in
+one line. No jargon — write it for the person approving, not for the builder.>
+
+## 2. How it works today
+<The behaviour the owner can see now, in plain words: what happens, what is
+missing or wrong, and the existing parts this change reuses. No file paths, no
+hashes: those go in the Appendix.>
+
+## 3. How it will work
+<The expected behaviour after this ticket, in plain words, including what stays
+the same, what the change affects (features, APIs, data, security boundaries,
+deployment, performance) and how the approach follows from section 2.>
+
+## 4. Scenarios
+<Happy path, alternative flows, invalid input, authorization and authentication
+failures, concurrency and duplicates, partial and external failures, recovery,
+regression and security abuse: every one that applies. A scenario that does not
+apply is left out, not padded. Every row names what proves it.>
+
+| Scenario | Expected outcome | Covered by (test type from section 6) |
+|---|---|---|
+| <an empty search result> | <the empty state is shown, no error> | <unit, acceptance> |
+
+## 5. Risks & unknowns
+| Risk / unknown | Why it matters | What I'll do |
+|---|---|---|
+| <spec doesn't say what happens on empty results> | blocks the empty state | ask user / assume Y and flag it |
+<or: "None found — checked <what you checked>.">
+
+**Decisions for the owner:** <each decision that genuinely needs the owner, with the recommendation; or "none">.
+**Not in this ticket:** <explicitly out of scope>.
+**Rejected alternative:** <one line: the other approach considered, and why not>.
+
+## 6. Test plan
+<Typed, and written before the build. Types: unit, integration, end-to-end, regression, security, adversarial, database, performance, acceptance. A security-sensitive ticket lists the failing test that comes FIRST. Tests assert behavior, not implementation. Types that do not apply: one `Not applicable:` line with the reason for each.>
+
+| Type | What it shows | Scenarios covered |
+|---|---|---|
+| <regression> | <the old behaviour still holds> | <scenario names from section 4> |
+
+Not applicable: <type>: <one-line reason>, ...
+
+## Appendix — technical details (for builders and reviewers; approved with this plan)
+<Everything below is part of the one approved plan: the START digest binds the whole narrative, so editing any line here voids the approval. Machine content (the scope contract, security pairs, debate dispositions, digests, the batch's `wave:` line) lives only here, never in sections 1 to 6. Other documents refer to these sections as section 3a, 3b, 7 and 8 of the plan; they mean Appendix 3a, 3b, 7 and 8. The lint (`check-pr-scope.mjs lint`) checks the shape: the six sections in order, a scenario table and a typed test plan with no unfilled cell, and no machine content before the Appendix. It does not read prose, so plain words and no file paths in sections 1 to 6 stay the writer's and the reviewers' duty.>
+
+### Appendix 1. Shape and review profile
 **Shape:** <FE / BE / full-stack> · security-sensitive: <yes/no> · review:
 <STANDARD/ELEVATED>
 <The structural path floor (`risk-floor.mjs`, project paths from `.ship-ticket/risk-paths.json` at base) and your semantic assessment both apply: the review profile is the higher of the two and of the recorded claim. A floor of ELEVATED requires review ELEVATED; the §7 Planning Debate runs for every implementation plan, whatever the review profile. A floor only raises, and an unmatched path is not evidence of low risk. Git-ignored untracked files are outside release scope (a force-added one appears in the index/HEAD diffs); release-gating `reassess` should use `--head <final commit sha>`, since WORKTREE is a snapshot. Advisory unless the run is bound with the opt-in test-kinds policy, where the engine reassesses it (`engine-gates.mjs`). Deferred: a plan-record check (exactly one strict floor-record header line, final >= floor and claim, review_profile >= final, debate-status allowlist, duplicate keys fail) and a measured text-matching corpus experiment (findings of the dropped keyword floor: lowerCamel, digit-adjacent, single-character separators, encodings, inflections).>
 <Security-sensitive selects ELEVATED and requires explicit attack and security
 outcomes. It does not change attack-class applicability.>
 
-## 1. What & why (read this first)
-<2–4 plain sentences: what the user gets when this is done, and the approach in
-one line. No jargon — write it for the person approving, not for the builder.>
+### Appendix 2. Integration contract and execution DAG
 
-## 2. Integration contract and execution DAG
-
-### Integration contract
+#### Integration contract
 <For full-stack work or any shared API/event/schema. Otherwise: NOT_TRIGGERED —
 no producer/consumer boundary changes.>
 
@@ -243,7 +289,7 @@ no producer/consumer boundary changes.>
 | frontend compatibility | ACCEPTED — <path-backed evidence> |
 | backend compatibility | ACCEPTED — <path-backed evidence> |
 
-### Execution DAG
+#### Execution DAG
 | ID | Owner | Step (plain words) | Files touched | Depends on | Exclusive resources |
 |---|---|---|---|---|---|
 | contract | orchestrator | Materialize the approved contract artifact | `<real path>` | — | generator outputs |
@@ -257,8 +303,6 @@ no producer/consumer boundary changes.>
 {"v":1,"mode":"<engine|manual>","dag":"<sha256 of the DAG file, or null in manual mode>","planned":[<the DAG writes, or literal paths in manual mode>],"supporting":[<test or docs directories, e.g. "tests">]}
 ```
 
-contract body: <the `contract body: sha256:<hex>` line printed by `check-pr-scope.mjs contract`>
-
 **Recording paths:** `.specs/plans/<TICKET>.md` (this plan) and the predeclared ticket-keyed `session-log.md` entry. Both are committed with the ticket, so the commit has two files more than the contract lists; they are not contract paths and are never added to the block above. State this line next to the scope when presenting it to the owner.
 
 **Decomposition:** <ONE unit (no unit fields) / SPLIT into N units: names> ·
@@ -269,13 +313,7 @@ unit · file ownership · expected size and risk · overhead vs value>. <If spli
 
 **Token estimate (optional):** `config.budget`: `{ "ticket_tokens": <positive integer> }` (optionally `phase_tokens`), or leave `config.budget` out. A value the engine cannot read is recorded as no estimate. Token usage never gates anything: the estimate is passive telemetry recorded beside the actual usage and the difference for retrospective analysis, never a ceiling, and usage over it by any amount needs no re-plan, approval or new START ([execution-harness.md](execution-harness.md) "Token telemetry").
 
-## 3. Risks & unknowns
-| Risk / unknown | Why it matters | What I'll do |
-|---|---|---|
-| <spec doesn't say what happens on empty results> | blocks the empty state | ask user / assume Y and flag it |
-<or: "None found — checked <what you checked>.">
-
-### 3a. Security risk assessment
+### Appendix 3a. Security risk assessment
 <Required when ELEVATED, security-sensitive, `riskLabels` non-empty or a vapt trigger fires; paste `security-plan.mjs select` output (`rows_md`). Otherwise paste the three-line compact form `select` prints for an empty selection: the line "No security-relevant surface: <evidence>", the `security-pairs` line and the machine block. See [security-risk.md](security-risk.md).>
 
 Baseline: catalog v<N> `<catalog digest>`, policy 2, <N> controls / <M> pairs, unknown facts: <list or none>.
@@ -289,7 +327,7 @@ Excluded: <control: reason from the catalog, or none>.
 security-pairs sha256:<hex>
 <!-- security-plan: {...} -->
 
-### 3b. Impact and check applicability
+### Appendix 3b. Impact and check applicability
 <Always required. One row per component, flow or dependency the change touches. 3a's facts cite the business flows and data named here. Rules below the template.>
 
 | Component / flow / dependency touched | Risk (technical · security · business · data-integrity · regression) | Check that covers it (test type, security control id, review skill or gate) | Runs when | Re-runs when | Status |
@@ -300,18 +338,7 @@ security-pairs sha256:<hex>
 
 Not applicable: <check>: <one-line reason>, ...
 
-## 4. How I'll prove it works
-- <one bullet per build step: the test or check that shows it's done>
-- <security-sensitive: the failing test that comes FIRST>
-- <tests assert behavior, not implementation>
-
-## 5. Not in this ticket
-- <explicitly out of scope>
-
-## 6. Rejected alternative
-<one line: the other approach considered, and why not>
-
-## 7. Cross-model planning debate
+### Appendix 7. Cross-model planning debate
 <Every implementation plan; the debate rules live in cross-model.md "PLAN debate". Freeze this section before the final confirmation request. The Markdown below is the human-readable ledger only and is never authoritative.>
 **Participants:** <host identity> ↔ <counterpart identity and CLI version>
 **Result:** <CONVERGED / UNRESOLVED / SKIPPED (only with the owner exception) and why, for the reader; the authoritative outcome is the one in the dispositions line below>
@@ -329,7 +356,7 @@ debate-dispositions-v1: <canonical JSON printed by debate-serialize --dispositio
 needed; or none>. Model agreement is advice, not approval. A finding without a
 disposition row is pending and blocks START.
 
-## 8. Proof and review routing
+### Appendix 8. Proof and review routing
 | Work | Scope for this ticket | Execution |
 |---|---|---|
 | parity | <reference-backed screen paths, or not triggered> | primary workflow's frontend partition performs one complete comparison; a repair gets only a targeted affected-slice confirmation |
@@ -371,7 +398,7 @@ rule. Never edit the narrative after START: the digest no
 longer matches and the run is not executable. A CRLF plan and its LF twin have
 different digests; the tool does not normalise line ends.
 
-## Section 3b: impact and check applicability
+## Appendix 3b: impact and check applicability
 
 Section 3b is the plan's applicability ledger. Name every component, user or
 business flow, data set and dependency the change touches, the risk it carries,
@@ -557,7 +584,7 @@ guesses is worse than serialising.
 ## Formatting rules that keep it readable
 
 - **Section 1 is the approval surface.** A reader should be able to approve from
-  sections 1–3, plus any *rejected blocker* row in section 7, in under a minute.
+  sections 1–6 (what changes, scenarios and the test plan), plus any *rejected blocker* row in Appendix 7, in under a minute.
 - **Plain words in the Step column** — "Build the login form", not "Instantiate
   the auth presentational component per NG-ARCH-03". Rule IDs belong in the
   contract, not here.
@@ -647,23 +674,21 @@ updates the artifact. Do not silently build past the plan the user approved.
 Generate it rather than typing it: `node scripts/check-pr-scope.mjs contract
 --mode engine --dag <dag.json> --supporting tests` (planned is the DAG write set)
 or `node scripts/check-pr-scope.mjs contract --mode manual --planned src/checkout
---supporting tests`. It prints the three-line block, the `contract body:` line and
-the four-backtick quote for the ExitPlanMode request. A manual-mode example:
+--supporting tests`. It prints the three-line block. A manual-mode example:
 
 ````
 ```scope-contract
 {"v":1,"mode":"manual","dag":null,"planned":["src/checkout","src/checkout/page.tsx"],"supporting":["tests"]}
 ```
 
-contract body: sha256:<64 hex of the JSON line>
 ````
 
 The rules, which `lint --plan` checks before approval and `check` re-checks on the
 approved file, the RUN-STATE body included:
 
 - exactly one block, at column 0, before RUN-STATE, with a blank line directly
-  before and after it, and exactly one `contract body:` line equal to the SHA-256
-  of the JSON line;
+  before and after it (the START digest binds the whole narrative, so the block
+  is never restated as a second hash);
 - no other fenced code block anywhere in the plan (examples go in 4-space
   indented code or inline code), and no run of three backticks or tildes before
   the block;
@@ -695,13 +720,8 @@ useful in manual mode. In manual mode `[ ]` and `{ }` are literal characters
 (`app/[id]/page.tsx`); `*` and `?` are refused. Entries are printable ASCII
 without `` ` ``, `|`, `"`, `<`, `>` or `&`.
 
-**Approval of the scope (owner policy, qualified surface).** Scope approval is valid only from a native ExitPlanMode approval given on a qualified approval surface: a surface that shows the complete, untruncated plan and does not let raw HTML or Markdown extensions hide or run content. Qualified surfaces: the Claude Code terminal, Claude Desktop, and Plannotator's Approve action. Plannotator is a view and approve layer over the same native ExitPlanMode result: its Deny returns feedback and a revised plan needs a fresh approval. Merely viewing or rendering a plan is never approval; chat text and AskUserQuestion are never approval. Editing the plan after START voids it through the START digest binding (`approval_mismatch`). Known accepted residual: an agent-written START, an auto-approving hook, or a local request to an approval UI endpoint (e.g. Plannotator `/api/approve`, no token or origin check in the installed build) cannot be detected by the engine; the owner accepted this for the current local workflow; `approval_surface` is audit metadata only, never evidence. The canonical contract is still verified byte for byte with `contract --verify-quote`.
-The bytes the owner approves are the plan text: the `scope-contract` block and the `debate-dispositions-v1:` line must be in the plan itself, not only in chat, so a surface that shows only the plan shows them. The four-backtick quote in the ExitPlanMode text is the input `--verify-quote` byte-compares with the plan block (a FAIL blocks SHIP); what the owner approves is the plan text.
-The ExitPlanMode request quotes the block inside a four-backtick fence (the
-`contract` helper prints it); for `--verify-quote` the orchestrator extracts ONLY the four-backtick quote block from the approval request it sent and saves that, nothing else (a precise input definition, not an attempt to detect contradictory prose). Browser, GitHub and editor previews are never valid
-approval surfaces. A successful `--verify-quote` does not by itself prove what the
-owner saw and does not authorize execution: native ExitPlanMode approval remains
-mandatory. If the approval was not a native ExitPlanMode approval on a qualified surface,
+**Approval of the scope (owner policy, qualified surface).** Scope approval is valid only from a native ExitPlanMode approval given on a qualified approval surface: a surface that shows the complete, untruncated plan and does not let raw HTML or Markdown extensions hide or run content. Qualified surfaces: the Claude Code terminal, Claude Desktop, and Plannotator's Approve action. Plannotator is a view and approve layer over the same native ExitPlanMode result: its Deny returns feedback and a revised plan needs a fresh approval. Merely viewing or rendering a plan is never approval; chat text and AskUserQuestion are never approval. Editing the plan after START voids it through the START digest binding (`approval_mismatch`). Known accepted residual: an agent-written START, an auto-approving hook, or a local request to an approval UI endpoint (e.g. Plannotator `/api/approve`, no token or origin check in the installed build) cannot be detected by the engine; the owner accepted this for the current local workflow; `approval_surface` is audit metadata only, never evidence.
+The bytes the owner approves are the plan text: the technical Appendix, with the `scope-contract` block and the `debate-dispositions-v1:` line, is part of the plan itself, not only of chat, so a surface that shows only the plan shows them, and the START digest binds all of it. Browser, GitHub and editor previews are never valid approval surfaces. No check proves what the owner saw or authorizes execution: native ExitPlanMode approval remains mandatory. If the approval was not a native ExitPlanMode approval on a qualified surface,
 fail closed and report exactly `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build`, never a verified
 approval. Raw HTML in a plan is no longer refused by `check-pr-scope.mjs`: a
 viewer that lets it hide or run content does not qualify, by this policy, not by code. The mode is part of the approved text: a run whose engine init failed
