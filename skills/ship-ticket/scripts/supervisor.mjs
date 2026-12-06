@@ -291,6 +291,8 @@ const defaultDeps = () => ({
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
   observeDeployment: (input, env) => verifyDeployments({ ...input, gh: ghRunner(env) }), // ASTF-158: the deployment observation (read-only GitHub deployments)
+  publishIdentity, // ASTF-152: the work tree's remote names one github.com repository (a seam only: a test world has no real remote)
+  verifyRemoteBase, // the recorded merge base is in the remote base branch (a seam only, as above)
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
@@ -905,7 +907,7 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'owner_publish') {
     // nextStep is fresh this tick; publishStep reads only the journal until its ops are recorded, then hands over its record
     if (ctx.publication !== 'pull_request') return mergeStep(J, ctx, t, S, null);
-    const bound = await bindPublishTarget(J, t, S); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
+    const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
     if (!bound.t) return bound;
     const p = await publishStep(J, ctx, bound.t, S, n, SUP); // PR-6a: push + PR (never a merge)
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
@@ -1214,16 +1216,21 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const rec = (k) => doc?.ship_ready?.[k];
     const end = (k) => (doc?.blocked?.[k] ? 'blocked' : rec(k) ? (rec(k).shipped === true ? 'shipped' : 'owner')
       : r.out.publication !== 'pull_request' && r.out.decisions?.[k] === 'ship_ready' ? 'ship_ready' : null);
-    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (r.out.tickets?.[k]?.parked ? `parked:${r.out.tickets[k].parked}` : 'running')]));
+    // an op whose effect may or may not have happened (a lost response) is probed read-only by every tick and never replayed (D11): it is
+    // reported as such, not as work in progress
+    const unsure = (k) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.state === 'ambiguous');
+    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (r.out.tickets?.[k]?.parked ? `parked:${r.out.tickets[k].parked}` : unsure(k).length ? 'ambiguous' : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
         : r.out.tickets?.[k]?.parked ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null,
-          waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) } : null]).filter(([, v]) => v));
-    const running = (o) => o.state !== 'recorded' && !(o.state === 'intent' && !o.pid); // an op at intent with no process is waiting, not running
+          waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
+          : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
+    // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
+    const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
     const liveOps = doc ? Object.values(doc.ops ?? {}).some(running) : true;
     const done = keys.length > 0 && keys.every((k) => end(k));
     if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks } };
-    const sig = JSON.stringify([r.out.outcome, per, r.out.tickets]);
+    const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     same = !liveOps && sig === last ? same + 1 : 0;
     last = sig;
     if (same >= RUN_STALLED_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause (e.g. create the one SHIP commit) and run again (state and evidence are kept)' } };
@@ -1402,14 +1409,14 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
  * next tick retries). A pinned run needs none of it (its S.base is the target; the push child re-checks the identity).
  * -> { t } the ticket to publish with | { parked, reason } | { blocked }
  */
-async function bindPublishTarget(J, t, S) {
+async function bindPublishTarget(J, t, S, deps) {
   // the run the ticket is bound to first: another run's state never Blocks this ticket (publishStep parks it)
   if (typeof t.run_id === 'string' && S?.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${JSON.stringify(S?.run_id ?? null)}, the publication is run ${t.run_id}` };
   // the ticket branch names the ticket, whether or not the run is pinned (the manifest branch is what is pushed)
   const keyed = new RegExp(`(^|[^A-Za-z0-9])${t.key.replace(/[.]/g, '\\.')}($|[^A-Za-z0-9])`).test(String(t.branch));
   if (!BRANCH_RE.test(String(t.branch)) || !keyed) return { blocked: await J.block(t.key, 'publish_branch_unapproved', `the manifest branch ${JSON.stringify(t.branch)} does not carry the ticket key ${t.key}: publication pushes only the ticket's own branch`) };
   if (isObj(S?.base) && typeof S.base.identity === 'string') { // a pinned run: its S.base is the target; a re-pointed remote parks (repairable), the push child re-checks it
-    const pi = publishIdentity(t.worktree, S.base.remote);
+    const pi = deps.publishIdentity(t.worktree, S.base.remote);
     if (!pi.ok || pi.identity.toLowerCase() !== S.base.identity.toLowerCase()) return { parked: 'publish_identity_mismatch', reason: pi.ok ? `remote ${S.base.remote} names ${pi.identity}, the run is bound to ${S.base.identity}` : pi.reason };
     return { t };
   }
@@ -1418,7 +1425,7 @@ async function bindPublishTarget(J, t, S) {
   const bound = J.doc.publish_targets?.[t.key] ?? null;
   const remote = bound?.remote ?? S.config?.pinnedBase?.remote ?? 'origin';
   if (!REMOTE_RE.test(remote)) return { parked: 'publish_target_unbound', reason: `${JSON.stringify(remote)} is not a remote name` };
-  const idr = publishIdentity(t.worktree, remote);
+  const idr = deps.publishIdentity(t.worktree, remote);
   if (!idr.ok) return { parked: idr.code, reason: idr.reason };
   if (bound && (bound.remote !== remote || bound.identity !== idr.identity))
     return { parked: 'publish_target_changed', reason: `bound to ${bound.identity} through ${bound.remote}; the work tree now names ${idr.identity}: the remote was re-pointed` };
@@ -1429,7 +1436,7 @@ async function bindPublishTarget(J, t, S) {
   const pushed = Object.values(J.doc.ops).some((o) => o.ticket === t.key && ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op));
   const where = publishTarget(S, tt); // the one target rule (merge base recorded, branch publishable); a refusal is publishStep's to Block
   if (!pushed && where.ok) {
-    const vb = verifyRemoteBase(t.worktree, where.remote, where.base, where.merge_base);
+    const vb = deps.verifyRemoteBase(t.worktree, where.remote, where.base, where.merge_base);
     if (!vb.ok) return { parked: vb.code, reason: vb.reason };
     target.verified = true;
   }

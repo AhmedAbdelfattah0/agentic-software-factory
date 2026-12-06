@@ -11,7 +11,7 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
   runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
@@ -662,6 +662,8 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
 /** One fake-gh world per ticket: the child reads FAKE_GH from its env, so each ticket's env points at its own world. */
 const deps = (dir, over = {}) => worldDeps(dir, { readManifest: () => ({ ok: true, manifest: JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), digest: worldDeps(dir).verifyWave().digest, problems: [] }),
   stateFile: (t) => join(dir, 'state', `${t.key}.json`),
+  // ASTF-152: the fake worktrees have no remote: the repository the work tree names is the one the run is pinned to (read from the world's state)
+  publishIdentity: (wt) => ({ ok: true, identity: JSON.parse(readFileSync(join(dir, 'state', `${basename(wt)}.json`), 'utf8')).base?.identity }),
   env: { ...process.env, SUP_WORLD: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}` }, ...over });
 
 test('supervisor, Automatic Merge: only the all-green ticket merges; each other ticket is prevented or parked alone; no publication -> not armed', { skip: SKIP }, async (t) => {

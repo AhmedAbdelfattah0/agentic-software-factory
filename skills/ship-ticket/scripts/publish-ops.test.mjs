@@ -1381,7 +1381,7 @@ test('ASTF-152: `run` is the one entry: a batch of one reaches its hand-off with
 
 test('ASTF-152: one task and the same task inside a batch of three leave identical per-task records, and each task has its own PR', { skip: SKIP, timeout: 300000 }, async (t) => {
   const one = pubWorld(t, { keys: ['T1'] });
-  const three = pubWorld(t, { keys: ['T1', 'T2', 'T3'] });
+  const three = pubWorld(t, { keys: ['T1', 'T2', 'T3'], slots: 1 }); // one slot: the fake gh's PR store is not safe for three concurrent creates
   assert.equal((await runUnified(one)).out.outcome, 'settled');
   assert.equal((await runUnified(three)).out.outcome, 'settled');
   const solo = taskShape(one, 'T1');
@@ -1402,6 +1402,15 @@ test('ASTF-152: `run` never hangs waiting for the SHIP commit: it ends `stalled`
   const again = await runUnified(w);
   assert.equal(again.out.outcome, 'settled', JSON.stringify(again.out));
   assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
+});
+
+test('ASTF-152: a lost PR response that no probe can see ends `run` as `stalled` naming the ambiguous op: never replayed, never reported as progress', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = pubWorld(t, { pub: { lost_create: true, hide: 100000 } });
+  const r = await runUnified(w);
+  assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
+  assert.equal(r.out.tickets.T1, 'ambiguous');
+  assert.ok(r.out.reasons.T1.ambiguous.some((o) => /:pr:/.test(o.op)), JSON.stringify(r.out.reasons));
+  assert.equal(count(w.dir, 'gh:create'), 1, 'the create is never replayed');
 });
 
 test('ASTF-152: one journal manages a run: a second journal (another state directory) over the same run parks and acts on nothing', { skip: SKIP, timeout: 300000 }, async (t) => {
