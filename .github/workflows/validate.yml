@@ -76,18 +76,15 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mutation == 'true'
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: ['22']
-    runs-on: ${{ matrix.os }}
+    # Linux only: a mutant patches source text and asks whether a tagged test fails, which does not depend on the OS, and the
+    # POSIX-only suites skip themselves elsewhere. Platform behaviour is covered by the three-OS `behaviour` job.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
       - name: Test-effectiveness (mutation) checks
         run: npm run verify:mutation
