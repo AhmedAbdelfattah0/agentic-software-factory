@@ -2,9 +2,9 @@
 /**
  * Fixture benchmark for the durable run engine (AIS-HARNESS-2). Measured, no estimates.
  * Builds a temp git repo with an approved plan, a DAG (two dependency waves + one join) and a
- * fake provider CLI, then executes it twice: `manual` (the documented hand-run loop) and `engine`.
+ * fake provider CLI, then executes it under the engine (the only execution route, ASTF-182).
  *
- * CLI: engine-bench.mjs [--nodes 6] [--json]     exit 0 only when every node of both modes completed
+ * CLI: engine-bench.mjs [--nodes 6] [--json]     exit 0 only when every engine node completed
  *      engine-bench.mjs --scenario <S1..S10|all> [--json]     one result per scenario (engine-bench-scenarios.mjs);
  *                                                             exit 0 only when every scenario is ok; on Windows every
  *                                                             scenario is skipped (limit N7) with ok false, so it exits 1
@@ -58,7 +58,7 @@ function sandbox(root, label, nodes) {
   else writeFileSync(join(bin, 'claude.cmd'), `@node "%~dp0fake.mjs" %*\r\n`);
   const sep = POSIX ? ':' : ';';
   const env = { ...process.env, PATH: bin + sep + process.env.PATH, Path: bin + sep + (process.env.Path ?? process.env.PATH) };
-  warmFakeClaude(bin, env); // one-time, untimed: sandbox() runs before manual()/engine start their clocks
+  warmFakeClaude(bin, env); // one-time, untimed: sandbox() runs before engine() starts its clock
   const prompts = {};
   for (const n of nodes) { prompts[n.id] = join(dir, `prompt-${n.id}.txt`); writeFileSync(prompts[n.id], `NODE=${n.id}\n`); }
   const dag = { schema: 'ship-ticket-engine-dag-v1',
@@ -81,28 +81,6 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
 const run = (file, args, env, cwd) => spawnSync(process.execPath, [file, ...args], { env, cwd, encoding: 'utf8', timeout: 120000 });
 
-function manual(sb, nodes) {
-  const t0 = Date.now(); let commands = 0, bytes = 0, completed = 0;
-  const logArgs = (verb, id, extra = []) => [SCRIPT('run-log.mjs'), verb, '--repo', sb.repo, '--ticket', TICKET, '--run-id', RUN,
-    '--kind', 'phase', '--name', 'BUILD', '--event-id', `${id}-build`, ...extra];
-  for (const n of nodes) {
-    const resultFile = join(sb.dir, `${n.id}.message.json`), config = join(sb.dir, `${n.id}.dispatch.json`);
-    writeFileSync(config, JSON.stringify({ phase: 'BUILD', provider: 'claude', nodeId: n.id, workdir: sb.repo, repoRoot: sb.repo,
-      approval: { ticket: TICKET, runId: RUN, approvedPlanDigest: sb.approved }, ownership: { writes: [`src/${n.id}.txt`], othersOwned: [] },
-      promptFile: sb.prompts[n.id], complexity: 'low', timeoutMs: 30000, resultFile }));
-    const step = (args) => { commands++; return spawnSync(process.execPath, args, { env: sb.env, encoding: 'utf8', timeout: 120000 }); };
-    const started = step(logArgs('start', n.id));
-    const carrier = step([SCRIPT('carrier.mjs'), 'run', config]);
-    const ended = step(logArgs('end', n.id, ['--outcome', carrier.status === 0 ? 'pass' : 'fail']));
-    commands += 2; // the orchestrator reads the result JSON and the message file
-    bytes += Buffer.byteLength(carrier.stdout ?? '') + (existsSync(resultFile) ? readFileSync(resultFile).length : 0);
-    let ok = false;
-    try { ok = started.status === 0 && ended.status === 0 && carrier.status === 0 && JSON.parse(carrier.stdout).succeeded === true; } catch { /* not JSON */ }
-    if (ok) completed++;
-  }
-  return { orchestrator_commands: commands, bytes_read: bytes, wall_ms: Date.now() - t0, nodes_completed: completed };
-}
-
 function engine(sb, nodes) {
   const t0 = Date.now(); let commands = 0, bytes = 0, last = null;
   for (const verb of ['init', 'drive', 'status']) {
@@ -120,9 +98,8 @@ export function bench({ nodes: count = 6 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-bench-')));
   try {
     const nodes = buildNodes(count);
-    const m = manual(sandbox(root, 'manual', nodes), nodes);
     const e = engine(sandbox(root, 'engine', nodes), nodes);
-    return { nodes: count, manual: m, engine: e, ok: m.nodes_completed === count && e.nodes_completed === count };
+    return { nodes: count, engine: e, ok: e.nodes_completed === count };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -140,7 +117,7 @@ if (isEntrypoint(import.meta.url)) {
     if (!Number.isInteger(n) || n < 1) { process.stderr.write('Usage: engine-bench.mjs [--nodes 6] [--json] | --scenario <S1..S10|all> [--json]\n'); process.exit(1); }
     const r = bench({ nodes: n });
     if (argv.includes('--json')) process.stdout.write(JSON.stringify(r, null, 2) + '\n');
-    else for (const k of ['manual', 'engine']) process.stdout.write(`${k}: ${JSON.stringify(r[k])}\n`);
+    else process.stdout.write(`engine: ${JSON.stringify(r.engine)}\n`);
     process.exitCode = r.ok ? 0 : 1;
   }
 }

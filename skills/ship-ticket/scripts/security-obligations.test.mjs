@@ -336,7 +336,7 @@ test('accountability over the REAL catalog: every legacy selection (format 2) ve
   }
 });
 
-test('security-plan.mjs obligations CLI prints the matrix (manual flow, no engine module)', () => {
+test('security-plan.mjs obligations CLI prints the matrix (standalone, no engine module)', () => {
   const dir = dirname(OB.GATED_PATH);
   const plan = join(dir, 'plan.md');
   writeFileSync(plan, OB.planOf(OB.approved3(GC)));
@@ -986,7 +986,7 @@ test('[S95] [S96] R6 L4: a forged format-3 block with a dot-segment surface path
   const raw = JSON.parse(line.slice('<!-- security-plan: '.length, -' -->'.length));
   const replayed = refused(SP.obligationMatrix(GC, raw), 'plan_block_invalid');
   assert.ok(replayed.reasons.some((x) => x.includes("has a '.' or '..' segment")), J(replayed.reasons)); // the R6 refusal, not only X1's path rule
-  // the CLI (manual flow)
+  // the CLI (standalone)
   const dir = dirname(OB.writeCatalog({}));
   writeFileSync(join(dir, 'forged.md'), plan);
   mkdirSync(join(dir, 'src'), { recursive: true }); writeFileSync(join(dir, 'src', 'orders.ts'), 'export const bearerOnly = 1;\n');

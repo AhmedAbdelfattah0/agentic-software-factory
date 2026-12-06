@@ -461,7 +461,7 @@ developing:
 | Reciprocal PLAN debate is the default for every plan, skipped only with an owner exception | §4.4, §5.7: debate depends on task classification |
 | The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules; the engine has security and test-kind waivers | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
-| Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless or manual fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
+| Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
 
 One difference is not a conflict: the notes require one second opinion on every ticket, stricter than §4.4 and §12.2, which allow one reviewer for simple, low-risk tasks. The stricter rule stays.
 

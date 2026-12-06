@@ -61,16 +61,12 @@ test('ship.md states the ship-ready check; brief.md holds the base-drift placeme
   assert.ok(!t.includes('Pin `config.base`'));
   assert.ok(t.includes('`ship-ready-check.mjs check\n--run-state <plan> --engine-log <log> --run-id <ID> --require-event`'));
   assert.ok(t.includes('nonzero stops (`WAIT_FOR_USER`)'));
-  // Harness degradation: ELEVATED or security-sensitive runs still stop for explicit approval before the commit;
-  // STANDARD runs record it with the manual confirmations in SHIP_READY and the PR body and proceed.
+  // SHIP has no degraded route (ASTF-182): a nonzero result is a gate failure only.
   const flat = t.replace(/\s+/g, ' ');
-  assert.ok(flat.includes('A nonzero result is a gate failure, never relabelled as degradation.'));
-  assert.ok(flat.includes('Not applicable after degradation: record `harness degraded` and the results of the read-only confirmations above in the SHIP_READY event and the PR body.'));
-  assert.ok(flat.includes('On an ELEVATED or security-sensitive run this is an assurance exception: get explicit user approval (`WAIT_FOR_USER`) before the commit.'));
-  assert.ok(flat.includes('A STANDARD run then commits without a second approval.'));
+  assert.ok(flat.includes('A nonzero result is a gate failure; SHIP has no degraded route.'));
   assert.ok(!flat.includes('the one plan approval already covers it'));
   const hi = ref('harness-internals.md').replace(/\s+/g, ' ');
-  assert.ok(hi.includes('On an ELEVATED or security-sensitive run, get explicit user approval (`WAIT_FOR_USER`) before the commit; a STANDARD run records it in the PR body and commits.'));
+  assert.ok(hi.includes('When the engine cannot write the pair, SHIP does not proceed'));
   const b = ref('brief.md');
   assert.ok(b.includes('leave `config.base` as is'));
   assert.ok(b.includes('base-drift.mjs check --repo <R> --base <SHA>'));
@@ -84,7 +80,7 @@ test('harness-internals.md names the .attempts copy destination and has no narra
   const t = ref('harness-internals.md');
   assert.ok(t.includes('<run-id>-<n>.attempts`, a sibling'));
   assert.ok(!t.includes('Owner exception'));
-  assert.ok(t.includes('`harness degraded`'));
+  assert.ok(!t.includes('`harness degraded`'));
 });
 
 test('the multi-line assertions hold on a CRLF checkout of the same files', () => {
@@ -192,7 +188,7 @@ test('RC-1 headline rules are pinned: native Plan Mode approval, section 3b, the
   assert.ok(harness.includes('Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`)'));
   assert.ok(!/\|\s*`host_(blocked|held|labels_conflict)`/.test(harness), 'no judgment row for host codes that are emitted nowhere');
   assert.ok(skill.includes('Never force-push without explicit owner authority'));
-  assert.ok(skill.includes('a nonzero `ship-ready-check` (a gate failure and forgery detection, never relabelled as harness degradation and never a bounded-repair case)'));
+  assert.ok(skill.includes('a nonzero `ship-ready-check` (a gate failure and forgery detection, never a bounded-repair case)'));
 });
 
 test('RC-1 release and stop rules are pinned where they are executed: ship.md block list, the spine stop list, Resume', () => {
@@ -203,27 +199,21 @@ test('RC-1 release and stop rules are pinned where they are executed: ship.md bl
   assert.ok(flat(ref('ship.md')).includes('Any other status (`planned`, `partially verified`, `unverified`, `failed`, or no status) needs the owner\'s explicit acceptance for this candidate, otherwise `WAIT_FOR_USER`.'));
   assert.ok(flat(ref('plan.md')).includes('`failed` (it ran and did not pass)'));
   assert.ok(stops.includes('an applicable security check in plan section 3b whose status is anything other than `verified` or `not applicable` at release'));
-  assert.ok(stops.includes('a degraded harness at SHIP on an ELEVATED or security-sensitive run'));
+  assert.ok(!stops.includes('a degraded harness at SHIP'));
   assert.ok(stops.includes('a REPAIR the ledger does not authorize'));
   assert.ok(!stops.includes('classification_missing'), 'the engine reports reassess_unclassified; classifying is routine');
   assert.ok(skill.includes('On Claude that means re-entering Plan Mode (`EnterPlanMode`), updating the plan file and presenting the revised plan with `ExitPlanMode`'));
   assert.ok(skill.includes('Chat text, an `AskUserQuestion` answer and a typed "approve" are not plan approval'));
 });
 
-test('S3c: manual-flow fallback stops at fallback time on ELEVATED runs, and an internal plan defect recovers inside Plan Mode', () => {
+test('S3c: no manual-flow fallback stop exists (ASTF-182), and an internal plan defect recovers inside Plan Mode', () => {
   const flat = (text) => text.replace(/\s+/g, ' ');
   const skill = flat(load(fileURLToPath(new URL('../SKILL.md', import.meta.url))));
   const stops = skill.slice(skill.indexOf('## When execution may yield'), skill.indexOf('Use **FAIL** for:'));
   const assurance = stops.slice(stops.indexOf('- **security or assurance exceptions:**'), stops.indexOf('- **engine and gate safety refusals:**'));
   const resume = skill.slice(skill.indexOf('## Resume'), skill.indexOf('## Scope boundary'));
   assert.ok(assurance.length > 300 && resume.length > 500, 'the stop category and Resume sections were found');
-  const exh = flat(ref('execution-harness.md'));
-  // Fallback-time stop, with the ELEVATED qualifier inside each pinned string.
-  assert.ok(skill.includes('On an ELEVATED or security-sensitive run, falling back to the manual (engine-less) flow after plan approval is an assurance exception at fallback time: **WAIT_FOR_USER** for the owner\'s recorded approval (approve the manual flow, or restore the engine and resume on it); a STANDARD run records the degraded path with a warning and continues.'));
-  assert.ok(assurance.includes('a fallback to the manual flow after plan approval on an ELEVATED or security-sensitive run'));
-  assert.ok(exh.includes('On an ELEVATED or security-sensitive run, falling back to the manual flow after plan approval is **WAIT_FOR_USER** at fallback time (SKILL.md); a STANDARD run records `harness degraded` with a warning.'));
-  assert.ok(exh.includes('on an ELEVATED or security-sensitive run that is **WAIT_FOR_USER** at fallback time, SKILL.md stop list'));
-  assert.ok(flat(ref('review.md')).includes('on an ELEVATED or security-sensitive run that is **WAIT_FOR_USER** at fallback time, SKILL.md stop list'));
+  assert.ok(!assurance.includes('manual flow'));
   // Internal Factory plan defect recovery, in Resume.
   assert.ok(resume.includes('Approved plan that fails the Factory\'s own prerequisites'));
   assert.ok(resume.includes('and `init` has not run: this bullet takes precedence over the one above.'));
@@ -472,4 +462,23 @@ test('challenge exchange: its outcomes fit the existing review gate and record (
   // A finding with no disposition is still refused: an exchange verdict never stands in for the host's ruling.
   const none = gateReview(input({ second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }), reconciliation: { dispositions: [] } }));
   assert.equal(none.code, 'missing_reconciliation');
+});
+
+// ASTF-182: the engine-less manual/degraded route is removed. Every sentence that supported it stays out of the skill
+// prose and the gate's own refusal text. Historical runs that recorded `harness degraded` stay readable; no prose
+// or code here tells an agent to continue without the Engine.
+test('ASTF-182: no prose or gate text lets an agent continue without the Engine', () => {
+  const dir = fileURLToPath(new URL('../', import.meta.url));
+  const files = { 'SKILL.md': load(join(dir, 'SKILL.md')), 'scripts/gate.mjs': load(join(dir, 'scripts', 'gate.mjs')) };
+  for (const f of readdirSync(join(dir, 'references')).filter((n) => n.endsWith('.md'))) files[`references/${f}`] = load(join(dir, 'references', f));
+  const RETIRED = [
+    /record `harness degraded`/i, /harness degraded:/i, /manual \(engine-less\) flow/i, /documented fallback when the engine/i,
+    /stays manual for the rest of the ticket/i, /fall(?:s|ing)? back to the manual (?:event|flow)/i, /the manual flow applies/i,
+    /continue the rest of the\s+ticket in the manual workflow/i, /degraded harness at SHIP/i, /on the manual flow the orchestrator appends/i,
+    /use the documented manual flow/i, /Without the engine,/i, /With the (?:run )?engine, [a-z]/i, /When Node is available, derive/i, /stays engine mode until a new plan version/i, /hand-run flow[^.]*stays valid/i, /Unavailable is not refused/i, /Not applicable after degradation/i,
+  ];
+  assert.ok(Object.keys(files).length > 10, 'the skill files were found');
+  for (const [name, text] of Object.entries(files)) {
+    for (const re of RETIRED) assert.ok(!re.test(text.replace(/\s+/g, ' ')), `${name} still carries ${re}`);
+  }
 });

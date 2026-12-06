@@ -2,8 +2,7 @@
 /**
  * PR scope check (S6, F07; design v3, option B): classifies every path of the candidate as planned, supporting or
  * material against the ONE fenced scope-contract block of the approved plan, and writes a `ship-ticket-scope-v1`
- * record. The orchestrator runs it before announcing REVIEW and again on the frozen candidate at SHIP (manual flow
- * included). No gate, engine step or ship-ready check reads it, and the engine never imports it: it adds no authority.
+ * record. The orchestrator runs it before announcing REVIEW and again on the frozen candidate at SHIP. No gate, engine step or ship-ready check reads it, and the engine never imports it: it adds no authority.
  * The Files touched table is explanation for the approver and is read by no script.
  * Dependency-free Node >= 22; git and candidate-id.mjs through spawnSync with an argument list, no shell.
  *

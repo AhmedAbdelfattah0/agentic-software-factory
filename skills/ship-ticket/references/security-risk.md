@@ -549,7 +549,7 @@ refused. `SECURITY_REASSESSED` is engine-recorded.
 
 `node scripts/security-plan.mjs obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--waived <pair ids json>] [--catalog <path>]`
 prints the full surface x control matrix of an approved block (format 2 or 3). It
-imports no engine module, so it runs in the manual flow too. Each cell is derived
+imports no engine module, so it also runs standalone. Each cell is derived
 from the block and the catalog independently and gets exactly one of `proven`,
 `waived`, `dropped-by-fact` (with the facts and citations), `dropped-by-kind` or
 `excluded-by-change-fact` (section 5). The matrix fails closed:
