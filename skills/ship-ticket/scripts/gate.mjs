@@ -575,7 +575,7 @@ const sameIdentity = (a, b) => {
  * Two reviewers are one when their identities are the same or share '<provider>:<model>' (a role
  * suffix such as ':primary' and ':second' does not make the same model a second reviewer).
  */
-const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b)
+export const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b)
   && canonicalIdentity(a).split(':').slice(0, 2).join(':') === canonicalIdentity(b).split(':').slice(0, 2).join(':'));
 const DEFAULT_MODEL = ':provider-default';
 /**

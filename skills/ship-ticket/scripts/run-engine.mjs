@@ -634,6 +634,10 @@ async function initLocked(ctx, placement) {
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
     if (debate.errors.length) throw coded(debate.errors[0].code, debate.errors.map((e) => e.message).join('; '));
     const classification = bindClassification(text.slice(0, text.indexOf(BEGIN)), debate.attested); // every run, not only test-kinds runs
+    // the debate a plan owes also follows what the validated DAG already shows (risk labels, a high node, bound control pairs): a plan that
+    // records low but is sensitive, or has no readable record, cannot start implementation without verified evidence (BRD 5.7)
+    const facts = { config: dag.config, nodes: Object.fromEntries(dag.nodes.map((n) => [n.id, n])) };
+    if (classObligations(classification, facts).debate && !debate.attested) throw coded('planning_debate_missing', 'this plan owes a planning debate (BRD 5.7: no explicit low + STANDARD classification, or a sensitive DAG) and has no verified evidence');
     const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === ctx.runId);
     const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
