@@ -653,13 +653,16 @@ test('R1-2 (MAJOR-2) gate red killed during a setup step: re-entry refuses runne
       { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }] });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   const inp = join(fx.root, 'red-in.json'); writeFileSync(inp, JSON.stringify({ node: 'r', command: 'unit' }));
+  // the killed runner's export root is the engine's own recorded leftover (S.succession.red_trees); this test never re-enters to let the engine remove it
+  let leftovers = []; // read while the state still exists: the fixture's own teardown removes it first
+  t.after(() => { for (const p of leftovers) rmSync(p, { recursive: true, force: true }); rmSync(marks, { recursive: true, force: true }); });
   const c = fx.spawnCli('gate red', { input: inp });
   const started = () => readdirSync(marks).filter(f => f.startsWith('m-'));
   for (let i = 0; i < 300 && !started().length; i++) await new Promise(r => setTimeout(r, 100));
   assert.equal(started().length, 1, 'the setup step started');
   for (let i = 0; i < 100 && !stateOf(fx).attempts.some(a => a.setup === 0 && a.status === 'running'); i++) await new Promise(r => setTimeout(r, 100));
   c.kill('SIGKILL'); await new Promise(r => c.on('exit', r));
-  const before = stateOf(fx);
+  const before = stateOf(fx); leftovers = before.succession?.red_trees ?? [];
   const holder = before.locks['db:main'];
   assert.ok(holder && before.attempts.find(a => a.attempt_id === holder)?.setup === 0, 'the killed setup holds db:main');
   refused(fx.gate('red', { node: 'r', command: 'unit' }), 'runner_alive');
@@ -781,7 +784,7 @@ test('R2-3 (m10, PROBE-B) RED left without base_commit (a kill between gateRed\'
 
 test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used by a bare setup command; HOME and TMPDIR are pinned inside the export root', { skip: SKIP }, (t) => {
   const out = join(realpathSync(tmpdir()), `pr4b-r24-${process.pid}-${Date.now()}.json`);
-  t.after(() => { try { spawnSync('rm', ['-f', out]); } catch { /* none */ } });
+  t.after(() => { try { rmSync(out, { force: true }); } catch { /* none */ } });
   const { fx } = run(t, { config: { ...PIN, succession: { version: 1 }, redEnvironment: { setup: [{ cmd: 'pr4b-tool', args: [] }] } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   const bin = join(fx.repo, 'node_modules', '.bin'), sys = join(fx.root, 'sysbin'), mark = join(fx.root, 'candidate-tool-ran');
