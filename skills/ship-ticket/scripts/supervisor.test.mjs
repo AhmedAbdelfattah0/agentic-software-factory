@@ -507,6 +507,10 @@ test('ASTF-148: a hung drive whose every signal stays silent is cancelled after 
   await silentTicks(dir, clock, over, 4, 25_000); // observed, then cancelled again
   const second = driveOps(dir, 'A').find((o) => o.op_id !== a1.op_id);
   await waitFor(() => journal(dir).ops[second.op_id].state === 'recorded', 'the second stall cancelled');
+  // a stall of a drive that had already dispatched moved the engine's seq and is recorded `ran`: the next drive starts a NEW state chain, and the
+  // evidence must still be seen across it
+  const J = journal(dir); for (const o of Object.values(J.ops)) if (o.ticket === 'A' && o.op === 'drive') o.result = { ...o.result, outcome: 'ran' }; writeFileSync(journalFile(dir), JSON.stringify(J));
+  const S = readState(dir, 'A'); S.seq += 5; writeState(dir, 'A', S);
   clock.now += 3_600_000; // the back-off is long over: the evidence, not the clock, decides now
   const parked = (await tick(opts(dir), worldDeps(dir, over))).out.tickets.A;
   assert.equal(parked.parked, 'no_progress', JSON.stringify(parked));
