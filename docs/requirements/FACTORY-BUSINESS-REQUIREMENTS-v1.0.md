@@ -2,9 +2,9 @@
 
 **Document:** FACTORY-BUSINESS-REQUIREMENTS-v1.0.md  
 **Owner:** Product Owner  
-**Status:** Consolidated Draft — Pending Final Approval  
-**Repository revision (2026-12-06):** Sections 1–29 are the Product Owner's consolidated text, unchanged. Appendix A (after Section 29) records the later approved Product Owner decisions that Sections 1–29 do not state explicitly. Section numbers are unchanged.  
-**Product:** Agentic Software Factory
+**Status:** Approved — consolidated requirements (Product Owner instruction, 2026-12-06)  
+**Product:** Agentic Software Factory  
+**Decision history:** Appendix A is a historical register of the Product Owner decisions integrated into this document. It is not a source of requirements; Sections 1–29 are.
 
 ---
 
@@ -428,6 +428,8 @@ The objective is to improve the plan before implementation.
 
 Planning Debate must use existing capabilities rather than introducing an unnecessary additional planning framework.
 
+Planning, classification and Planning Debate run autonomously. They require no owner step before the single plan approval in Section 6.2.
+
 ## 5.8 Readable Implementation Plans
 
 Implementation plans must be understandable to the Product Owner.
@@ -495,7 +497,7 @@ Planning waves are an organizational mechanism for preparing and presenting plan
 
 The Factory must prepare the complete set of task plans and present them for approval.
 
-The Product Owner approves the planned work once before execution.
+The Product Owner approves the planned work once, as one final consolidated plan approval, before execution. Execution starts automatically after that approval.
 
 The Factory must not introduce additional routine approval checkpoints after execution has been authorized.
 
@@ -531,11 +533,13 @@ Blocked tasks must not prevent independent tasks from progressing.
 
 Dependencies must reflect actual implementation and integration requirements rather than arbitrary planning order.
 
+A task that depends on another task's code starts only after that code is actually merged into the required base and the dependent branch includes it. SHIP_READY, or SHIPPED while a user-controlled merge is pending, does not satisfy a code dependency. Deployment is a dependency only when the approved plan requires it.
+
 ## 6.6 Plan Revalidation
 
 Before starting an approved task, the Factory must verify that its plan remains valid against the current project state.
 
-Changes introduced by previously completed tasks must be incorporated automatically when necessary.
+Changes introduced by previously merged tasks (base drift) must be incorporated automatically when necessary, including rebasing and resolving recoverable conflicts.
 
 Routine plan adjustments must not require additional approval.
 
@@ -562,11 +566,14 @@ The Factory must not introduce additional routine approval requirements for:
 - Technical decisions.
 - Test additions.
 - Security remediation.
+- Base drift, rebasing and conflict resolution.
 - Review findings.
 - Root cause analysis.
 - Recovery.
 - Model escalation.
 - Necessary related improvements.
+
+Owner involvement after plan approval is limited to the cases in Sections 7.3, 7.5, 17.10 and 18.7.
 
 ## 7.2 Controlled Scope Flexibility
 
@@ -629,6 +636,8 @@ Independent tasks must continue.
 The Factory must execute multiple independent tasks concurrently using the agreed execution-slot model.
 
 Execution slots represent the permitted level of concurrent task execution.
+
+A task holds its slot from start until it is SHIPPED (Section 9.10), and the slot is released then. Work after SHIPPED holds no slot, such as the user's merge in manual delivery, deployment monitoring, and external task closure.
 
 ## 8.2 No Host Admission or Resource-Based Execution Gates
 
@@ -699,11 +708,11 @@ Cleanup must preserve resources still required by active tasks and must not dele
 
 The Factory must preserve a clear, engine-controlled execution lifecycle based on the existing execution model:
 
-INIT → BUILD → RED → PROVE → REVIEW → SHIP_READY → Delivery
+INIT → BUILD → RED → PROVE → REVIEW → SHIP_READY → Delivery → SHIPPED
 
 Each stage must have a defined purpose and completion conditions.
 
-The same underlying lifecycle must support individual tasks, groups of tasks, and sprint execution.
+The same underlying lifecycle must support individual tasks, groups of tasks, and sprint execution. A single task is a group of one. Every task runs under the Engine (Section 21.1); there is no manual, engine-less or degraded execution route.
 
 ## 9.2 INIT
 
@@ -780,6 +789,15 @@ When a later stage identifies a problem, the Factory must return to the affected
 
 The entire lifecycle must not restart unnecessarily.
 
+## 9.10 SHIPPED
+
+SHIPPED means the task's delivery in the selected mode is complete and verified:
+
+- Automatic delivery: SHIPPED after the merge is verified.
+- Manual delivery: SHIPPED after the pull request is verified as handed over (pushed, prepared, and required CI passed). SHIPPED in manual delivery does not imply a merge.
+
+SHIPPED must not be reported as merged, deployed or closed unless that is also true (Section 16.6).
+
 **Acceptance criteria**
 
 - A task progresses through the lifecycle automatically.
@@ -787,6 +805,7 @@ The entire lifecycle must not restart unnecessarily.
 - Failed mandatory verification prevents SHIP_READY.
 - A localized review finding triggers targeted correction and revalidation.
 - SHIP_READY accurately represents verified readiness rather than completed delivery.
+- SHIPPED is reached only after the delivery step of the selected mode is verified, and releases the execution slot.
 
 ---
 
@@ -1460,7 +1479,7 @@ The Factory must follow applicable repository conventions for:
 
 Task branches must use appropriate base revisions based on actual dependencies and the current repository state.
 
-Changes from required completed tasks must be incorporated before dependent implementation or delivery.
+Changes from required merged tasks (Section 6.5) must be incorporated before dependent implementation or delivery.
 
 ## 15.5 Conflict Resolution
 
@@ -1479,6 +1498,8 @@ The Factory must prepare pull requests containing relevant implementation inform
 - Independent review outcomes.
 - Applicable evidence.
 - Known remaining limitations.
+
+Each task is published through one publication mechanism and has one pull request. An interrupted and resumed publication must reuse the existing branch and pull request and must not create a duplicate. This does not restrict how many Git commits a task contains.
 
 ## 15.7 Smart Workspace Cleanup
 
@@ -1544,8 +1565,8 @@ When automatic delivery is selected, the Factory must perform applicable authori
 - Completing required verification.
 - Completing required reviews.
 - Resolving recoverable conflicts.
-- Merging according to repository policy.
-- Executing the applicable deployment workflow.
+- Merging according to repository policy (the task is SHIPPED when the merge is verified).
+- Executing the applicable deployment workflow, monitored after SHIPPED without holding an execution slot.
 - Verifying deployment.
 - Updating external task status.
 - Closing completed tasks.
@@ -1566,7 +1587,7 @@ When manual delivery is selected, the Factory must:
 
 The Factory must not automatically merge or deploy the change.
 
-It must clearly report that the pull request awaits user-controlled delivery.
+It must clearly report that the pull request awaits user-controlled delivery. The task is SHIPPED when the pull request handover is verified (Section 9.10).
 
 ## 16.4 Project-Specific Deployment
 
@@ -1597,6 +1618,7 @@ The Factory must distinguish between:
 - Review complete.
 - SHIP_READY.
 - Pull request created.
+- SHIPPED.
 - Merged.
 - Deployed.
 - Closed.
@@ -1657,7 +1679,7 @@ Recovery may include:
 - Resolving conflicts.
 - Recreating invalid temporary resources.
 - Reusing valid completed work.
-- Retrying a recoverable operation.
+- Retrying a recoverable operation when there is evidence that its cause was resolved (Section 17.4).
 - Changing the engineering approach.
 - Escalating to a more capable model.
 
@@ -1668,6 +1690,8 @@ Repeated attempts must demonstrate meaningful progress.
 The Factory must not enter indefinite loops that repeat equivalent unsuccessful operations.
 
 When the current approach stops producing progress, the Factory must diagnose the problem and change its approach or escalate.
+
+Environmental failures (an unavailable service, a database connection failure, an occupied port) are recovered by a retry only when there is evidence that the cause was resolved. Recovery does not require an artificial code change, preserves the original failure evidence, and needs no owner approval. A failed check on unchanged work is never re-run merely to obtain a passing result. The mechanism that discarded a failed check's evidence so unchanged work could be re-run (UNIT_CLEAR) is retired.
 
 ## 17.5 Targeted Resume
 
@@ -1785,7 +1809,7 @@ The Factory must not blindly trust stale execution records.
 
 ## 18.6 Duplicate Operation Prevention
 
-Resuming execution must not unnecessarily repeat completed operations or create duplicate pull requests, commits, deployments, or external task updates.
+Resuming execution must not unnecessarily repeat completed operations or create duplicate pull requests, commits, deployments, or external task updates (see Section 15.6).
 
 ## 18.7 Resume Without Reapproval
 
@@ -1867,6 +1891,7 @@ Detailed supporting evidence must remain available without requiring it to be di
 Group and sprint execution must provide a final summary containing:
 
 - Completed tasks.
+- SHIPPED tasks.
 - Merged tasks.
 - Deployed tasks.
 - Closed tasks.
@@ -1887,7 +1912,7 @@ Reports must clearly distinguish completed work, pending work, failed work, and 
 - Periodic updates accurately reflect recorded execution state.
 - Reporting does not require unnecessary AI calls.
 - Significant failures and recoveries are visible.
-- Task reports distinguish SHIP_READY from actual delivery.
+- Task reports distinguish SHIP_READY, SHIPPED, merged and deployed.
 - Final reports identify completed and remaining work clearly.
 
 ---
@@ -1993,7 +2018,7 @@ Performance and cost improvements must not reduce mandatory functional, security
 
 ## 21.1 Engine-Led Execution
 
-The Engine must control the execution lifecycle.
+The Engine must control the execution lifecycle. Engine-controlled execution is mandatory for every task; no engine-less, manual or degraded execution route exists.
 
 It must determine:
 
@@ -2299,7 +2324,7 @@ Independent tasks execute concurrently.
 
 ### Slot Release
 
-An eligible task starts when an execution slot becomes available.
+A slot is released when its task is SHIPPED, and an eligible task starts when an execution slot becomes available.
 
 ### Cross-Wave Execution
 
@@ -2307,7 +2332,7 @@ A later-wave task starts without waiting for unrelated earlier-wave tasks.
 
 ### Dependencies
 
-Dependent tasks wait for actual prerequisites while independent tasks continue.
+Dependent tasks wait for actual prerequisites (for a code dependency, the actual merge) while independent tasks continue.
 
 ### Resource Sharing
 
@@ -2351,7 +2376,11 @@ Authorized automatic delivery completes applicable merge, deployment, closure, a
 
 ### Manual Delivery
 
-The Factory prepares and verifies the pull request without unauthorized merge or deployment.
+The Factory prepares and verifies the pull request without unauthorized merge or deployment, and the task is SHIPPED after verified handover.
+
+### Publication
+
+An interrupted and resumed publication yields one pull request and no duplicate.
 
 ### Self-Healing
 
@@ -2498,6 +2527,14 @@ The following requirements apply across all Factory capabilities and take preced
 29. Improvements must be supported by evidence rather than theoretical architectural preferences.
 
 30. No mandatory capability may be removed merely to reduce execution time, token consumption, or implementation complexity.
+
+31. Every task runs under the Engine; no engine-less, manual or degraded execution route exists.
+
+32. No waiver may bypass a mandatory quality, security, authorization or verification requirement.
+
+33. A code dependency is satisfied only by the actual merge; an execution slot is held until SHIPPED and released then.
+
+34. Each task has one publication mechanism and one pull request.
 
 ---
 
@@ -2751,6 +2788,8 @@ Where the existing implementation already satisfies a requirement, it should be 
 
 Any proposed removal or material alteration of an approved business capability requires an explicit Product Owner decision.
 
+Appendix A records the decisions integrated into this document. Where Appendix A and Sections 1–29 differ, Sections 1–29 govern.
+
 Routine engineering decisions necessary to implement approved capabilities do not require repeated approval.
 
 The final objective is a reliable, autonomous, efficient, secure, maintainable software execution product that performs real engineering work consistently and delivers verifiable results.
@@ -2759,49 +2798,38 @@ The final objective is a reliable, autonomous, efficient, secure, maintainable s
 
 ---
 
-# Appendix A. Approved Product Owner Decisions Consolidated After Sections 1–29
+# Appendix A. Decision Register (Historical)
 
-This appendix adds no new requirement. It records approved Product Owner decisions, with their source, in one place. Sections 1–29 keep their numbering and wording. Where a decision is already stated in Sections 1–29, the table points to it. Where it is not, Part 2 states it.
+This register records where each approved Product Owner decision is stated in this document and where its source can be found. It adds no requirement. Sections 1–29 are the requirements.
 
-## A.1 Traceability
+## A.1 Integrated decisions
 
-| # | Approved decision | Where stated |
-|---|---|---|
-| 1 | One unified execution lifecycle for one or many tasks | §9.1 |
-| 2 | Mandatory Engine-controlled execution; no engine-less fallback | §21.1, §25 items 6–8; A.2-1 |
-| 3 | AI agents do the assigned engineering work; they do not control lifecycle transitions | §9.8, §21.8 |
-| 4 | Autonomous planning, classification, reviews and debate | §4.1, §5.7, §12.4; A.2-2 |
-| 5 | One final consolidated plan approval | §6.2, §7.1 |
-| 6 | Automatic execution after approval | §7.1, §25 item 8 |
-| 7 | Technical autonomy within the approved business objective | §7.2, §7.3 |
-| 8 | No routine owner approval for technical adjustments, security remediation, base drift or recovery | §7.1 (base drift: A.2-3) |
-| 9 | No security or test waivers that bypass mandatory assurance | §7.4 |
-| 10 | Retirement of UNIT_CLEAR and blind retries | A.2-4 |
-| 11 | Evidence-based environmental recovery without artificial code changes | §17.2, §17.3; A.2-4 |
-| 12 | A code dependency requires the actual merge | A.2-5 |
-| 13 | Execution slots are released at SHIPPED | A.2-6 |
-| 14 | Automatic mode: SHIPPED after verified merge | A.2-6 |
-| 15 | Manual mode: SHIPPED after verified PR handover | A.2-6 |
-| 16 | Deployment monitoring does not retain an execution slot | A.2-6 |
-| 17 | Agreed concurrency, no host admission or CPU/memory restrictions | §8.1, §8.2, §25 item 11 |
-| 18 | One publication mechanism and one PR per task | A.2-7 |
-| 19 | Native project verification tooling | §3.2, §11.2, §25 item 5 |
-| 20 | Independent tasks continue during unrelated failures | §7.5, §17.9, §25 item 21 |
-| 21 | Automatic, safe resource cleanup | §8.6, §15.7, §15.8 |
-| 22 | Minimum sufficient architectural complexity | §1.5 |
-| 23 | The Factory stays independent of any future Product Discovery or Requirements product | §1.3 |
+| # | Approved decision | Stated in | Source |
+|---|---|---|---|
+| 1 | One unified execution lifecycle for one or many tasks | §9.1 | PO decision 2026-12-03 |
+| 2 | Mandatory Engine-controlled execution; no engine-less fallback | §9.1, §21.1, §25 item 31 | Jira ASTF-182 |
+| 3 | AI agents do the assigned engineering work; they do not control lifecycle transitions | §9.8, §21.8 | Original requirements |
+| 4 | Autonomous planning, classification, reviews and debate | §5.7, §7.1, §12.4 | PO decision 2026-12-03 |
+| 5 | One final consolidated plan approval | §6.2, §7.1 | Original requirements; PO decision 2026-12-03 |
+| 6 | Automatic execution after approval | §6.2, §7.1 | PO decision 2026-12-03 |
+| 7 | Technical autonomy within the approved business objective | §7.2, §7.3 | Original requirements |
+| 8 | No routine owner approval for technical adjustments, security remediation, base drift or recovery | §6.6, §7.1 | Jira ASTF-133 |
+| 9 | No security or test waivers that bypass mandatory assurance | §7.4, §25 item 32 | PO decision 2026-12-03 |
+| 10 | Retirement of UNIT_CLEAR and blind retries | §17.4 | Jira ASTF-133, ASTF-183 |
+| 11 | Evidence-based environmental recovery without artificial code changes | §17.4 | Jira ASTF-133 |
+| 12 | A code dependency requires the actual merge | §6.5, §25 item 33 | Jira ASTF-157 |
+| 13 | Execution slots are released at SHIPPED | §8.1, §9.10 | Jira ASTF-143 |
+| 14 | Automatic mode: SHIPPED after verified merge | §9.10, §16.2 | Jira ASTF-143 |
+| 15 | Manual mode: SHIPPED after verified PR handover | §9.10, §16.3 | Jira ASTF-143 |
+| 16 | Deployment monitoring does not retain an execution slot | §8.1, §16.2 | Jira ASTF-143 |
+| 17 | Agreed concurrency, no host admission or CPU/memory-based restrictions | §8.1, §8.2, §25 item 11 | Original requirements; Jira ASTF-129 |
+| 18 | One publication mechanism and one PR per task (no commit-count restriction) | §15.6, §25 item 34 | Jira ASTF-155 |
+| 19 | Native project verification tooling | §3.2, §11.2, §25 item 5 | Original requirements |
+| 20 | Independent tasks continue during unrelated failures | §7.5, §17.9, §25 item 21 | Original requirements |
+| 21 | Automatic, safe resource cleanup | §8.6, §15.7, §15.8 | Original requirements |
+| 22 | Minimum sufficient architectural complexity | §1.5 | Original requirements |
+| 23 | The Factory stays independent of any future Product Discovery or Requirements product | §1.3 | Original requirements |
 
-## A.2 Decisions added to the requirements
+## A.2 Source discrepancies
 
-1. **Engine mandatory.** Every task runs through the Engine, including a single task. There is no manual or engine-less execution route and no degraded fallback to one. (Jira ASTF-182; PO decision 2026-12-03, unified execution model.)
-2. **Autonomous planning.** Planning, classification, planning debate and review debate run without owner steps. The owner's single decision is the final consolidated plan approval; execution starts automatically after it. (PO decision 2026-12-03.)
-3. **Base drift.** Base changes from merged tasks, rebase and conflict resolution, and security defect remediation need no owner approval. (Jira ASTF-133, PO decisions 2026-12-03.)
-4. **UNIT_CLEAR and blind retries retired.** A failed unit check recovers through a change of the work it checks, or through evidence that an environmental cause was resolved (an unavailable service, a database connection failure, an occupied port). The original failure evidence is kept. An unchanged failed check is never re-run only to obtain a pass. (Jira ASTF-133, ASTF-183.)
-5. **Actual merge for code dependencies.** A task that depends on another task's code starts only when that code is merged into the required base. SHIP_READY, or SHIPPED awaiting a user merge, does not satisfy it. Deployment is a dependency only when the plan says so. (Jira ASTF-157; `skills/ship-ticket/references/sprint.md`.)
-6. **SHIPPED and slots.** SHIPPED follows SHIP_READY (§9.7). In automatic mode a task is SHIPPED after its merge is verified. In manual mode it is SHIPPED after the pull request is verified as handed over, with required CI passed, and this does not imply a merge. The execution slot is held until SHIPPED and released then. Deployment monitoring, the user's merge and tracker closure after SHIPPED hold no slot. §16.6 still applies: SHIPPED must not be reported as merged, deployed or closed unless that is true. (Jira ASTF-143.)
-7. **One publication, one PR.** Each task is published through one mechanism and produces one pull request. An interrupted and resumed delivery yields one commit and one pull request. (Jira ASTF-155.)
-
-## A.3 Source discrepancies
-
-- Jira ASTF-133 still describes SECURITY_WAIVER and TEST_KIND_WAIVER as owner-only security exceptions. §7.4 (PO decision 2026-12-03, no waivers) supersedes that text. The tickets that retire the waiver mechanisms remain the implementation scope; this document does not edit Jira.
-- Sections 9.1 and 16.6 do not list SHIPPED in their stage and status lists. A.2-6 defines it. Sections 9 and 16 are not rewritten.
+- Jira ASTF-133 still describes SECURITY_WAIVER and TEST_KIND_WAIVER as owner-only security exceptions and lists permitted security exceptions among owner approvals. §7.1 and §7.4 govern; that Jira wording is historical.

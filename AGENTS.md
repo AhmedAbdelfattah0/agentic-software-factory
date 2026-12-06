@@ -11,12 +11,23 @@ this had already drifted by 76 lines.
 
 ## What this repo is
 
-Single source of truth for a personal Claude Code **skill library**. Each skill is a folder
-`skills/<name>/` containing a `SKILL.md` (plus optional `references/` and `scripts/`). The repo is
-**symlinked into the agent's skills directory** (via `install.sh`) — `~/.claude/skills` for
-Claude Code, `~/.agents/skills` for Codex, `~/.gemini/skills` for Gemini — so editing a `SKILL.md`
-here makes it live immediately — the "update" and "backup" loops are the same `git commit`. There is no
-application to build or run; the artifacts are the skills themselves.
+Source of truth for the Agentic Software Factory and the skill library around it. Each skill is a
+folder `skills/<name>/` containing a `SKILL.md` (plus optional `references/` and `scripts/`). The
+Factory's runtime is the `ship-ticket` skill and its bundled Node engine scripts; there is no
+separate application to build or run. Installed into the agent's skills directory (`~/.claude/skills`
+for Claude Code, `~/.agents/skills` for Codex, `~/.gemini/skills` for Gemini), a clone install is
+**symlinked** so editing a `SKILL.md` here is live immediately, and an `npx` install is **copied**
+(see "Install mode" under Commands).
+
+**Which text governs.** In order: (1) the approved BRD
+(`docs/requirements/FACTORY-BUSINESS-REQUIREMENTS-v1.0.md`) and later explicit Product Owner
+decisions; (2) the development instructions in this file, which are the sections "Developing this
+repository", "Commands", "The eight invariants the validator enforces", "Skill anatomy" (except the
+runtime descriptions under "Current implementation notes"), "Reuse first, with a value test",
+"Privacy expectations" and "Adding or editing a skill"; (3) the descriptive notes on the
+current implementation under "Current implementation notes" and "Script-delivery patterns". The notes record what the code does
+today. Where a note differs from the BRD, the BRD governs and the difference is remaining
+implementation scope (see "Known differences from the BRD").
 
 ## Developing this repository (Factory development policy)
 
@@ -28,7 +39,7 @@ section as its own runtime behavior.
 ### BRD-first engineering
 
 - The authoritative requirements are `docs/requirements/FACTORY-BUSINESS-REQUIREMENTS-v1.0.md`
-  (Sections 1–29 plus Appendix A), together with later explicit Product Owner decisions.
+  (Sections 1–29; Appendix A is a historical decision register, not a source of requirements), together with later explicit Product Owner decisions.
   Jira defines the assigned implementation scope. Existing code, tests and docs are
   evidence of current behavior, not requirements.
 - Read the relevant BRD sections before planning, implementing, reviewing and
@@ -431,6 +442,29 @@ kind describes the changed code and that other component may be unchanged; so a
 narrowed predicate cannot hide a surface. **Never point it at production or shared
 staging**; that rule of engagement is load-bearing, not boilerplate.
 
+## Current implementation notes (descriptive, not requirements)
+
+Everything from here to "Reuse first, with a value test", including "Script-delivery patterns", describes how the skills and the `ship-ticket`
+engine behave today, with the mechanisms and measurements behind them. It does not define intended
+behavior. Where it differs from the BRD, the BRD governs.
+
+**Known differences from the BRD.** These notes describe behavior the BRD does not require or
+contradicts. They are implementation scope for the assigned Jira work, not rules to follow when
+developing:
+
+| Current behavior described below | BRD requirement |
+|---|---|
+| REVIEW accepts at most one consolidated repair batch and one targeted confirmation; a failed confirmation is the result | §12.8–12.12: per underlying finding, at most two repair rounds with the same approach; the third occurrence triggers root cause analysis and a changed approach; genuinely new findings continue to be fixed |
+| PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
+| A Design Contract expansion always returns to human approval | §7.1–7.3, §18.7: technical expansion within the approved objective is autonomous; approval is reserved for material business changes, new external authorization and destructive actions on protected user resources |
+| An Integration Contract drift returns to human approval; an explicitly authorized retry gets a new REVIEW execution ID | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
+| Reciprocal PLAN debate is the default for every plan, skipped only with an owner exception | §4.4, §5.7: debate depends on task classification |
+| The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules; the engine has security and test-kind waivers | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
+| The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
+| Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless or manual fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
+
+One difference is not a conflict: the notes require one second opinion on every ticket, stricter than §4.4 and §12.2, which allow one reviewer for simple, low-risk tasks. The stricter rule stays.
+
 **Spec-artifact root: `.specs/`.** One home for on-disk artifacts across the
 library — `ship-ticket` (`.specs/plans/`, `.specs/design-parity/`) and `vapt`
 (`.specs/vapt/`). The removed `spec-driven` skill historically
@@ -506,7 +540,7 @@ deleted because they made workflow bookkeeping cost more than code review.
 same turn. Only `WAIT_FOR_USER`, `FAIL` and final `COMPLETE` end the assistant turn.
 A phase announcement, finding, tool result, timeout fallback or degradation report
 is not a stopping condition. Required capability is preflighted before REVIEW;
-Codex loss falls back to Fable and concurrency loss serializes, neither ends the run.
+Codex loss falls back to Fable and the loss of a concurrency capability serializes (never host load or memory, BRD 8.2), neither ends the run.
 The approved plan is scoped authorization for that ticket or batch (one unified plan, one native approval; a wave is a presentation label, not an approval boundary or an execution barrier): routine
 decisions inside it take the recommended default and are recorded, and the spine's
 "When execution may yield" list is the single owner of the stop points.
@@ -581,7 +615,7 @@ repository — they must never harden into fixed globs or an assumed runner.
 **`ship-ticket` selects the opposite-model counterpart from the host.** Claude
 uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every implementation plan, STANDARD or ELEVATED
 (`SKIPPED` only with an explicit owner exception frozen in the plan; Fable stands
-in as the declared degraded carrier, `carrier.degraded: true`, when Codex is
+in as the declared substitute carrier, `carrier.degraded: true`, when Codex is
 unavailable): the host drafts and responds, the counterpart challenges and checks
 revisions, and the same counterpart session defends or concedes. There is no
 default call or minute cap. It stops on evidence: `CONVERGED` needs the
@@ -707,8 +741,9 @@ already names (the DeepSeek harness, pinned commit
 
 This rule exists because re-deriving already-researched mechanisms cost days, and
 because byte-level and Git-semantics detours on a small evidence requirement cost many
-review rounds. When the same class of review finding fails twice, stop patching, challenge the
-design, and escalate to the owner.
+review rounds. When the same underlying finding fails two repairs with the same approach, do root
+cause analysis at the third occurrence and change the approach (BRD 12.8–12.10). Go to the owner only
+for a genuine owner-authority decision.
 
 ## Privacy expectations
 
