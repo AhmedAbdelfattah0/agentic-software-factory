@@ -303,7 +303,7 @@ A structural path floor and the task classification are recorded for EVERY plan.
 and record its strict record line plus `classification: complexity=<low|medium|high>`, also when the repository declares no
 `.ship-ticket/risk-paths.json` (the line then reads `declaration=none`): the Engine classifies every task from these lines, a plan
 without them gets the full review treatment (a planning debate and two independent reviews), and only an explicit low complexity with
-STANDARD severity gets one independent review and no routine debate. Test kinds (the plan's test-kinds tag line, or a repository
+STANDARD severity, with a DAG that has no risk label, no high-complexity node and no control pair, gets one independent review and no routine debate. Test kinds (the plan's test-kinds tag line, or a repository
 test-kinds declaration file under `.ship-ticket/` at base; both are named in `references/test-kinds.md`) need the same record. The
 repository declares its
 sensitive paths in `.ship-ticket/risk-paths.json` (read from the base commit; see

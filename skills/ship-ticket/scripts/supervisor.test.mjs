@@ -2228,6 +2228,11 @@ test('ASTF-139 supervised: a duplicate reviewer model is refused before ANY laun
   assert.ok(J.blocked.T1, 'the ticket is blocked, not shipped');
   assert.equal(J.ship_ready.T1, undefined);
   assert.deepEqual(agentLegs(full.dir), [], 'no reviewer was launched');
+  // the gate's own predicate: the same provider and model with a different suffix is the same reviewer, refused before any launch
+  const suffixed = classedWorld(t, { cx: 'medium', routes: [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x:relay' }] });
+  const Js = await settleAll(suffixed.dir);
+  assert.equal(Js.blocked.T1?.code, 'second_opinion_not_distinct', JSON.stringify(Js.blocked));
+  assert.deepEqual(agentLegs(suffixed.dir), [], 'no reviewer was launched');
   const light = classedWorld(t, { routes: same });
   assert.ok((await settleAll(light.dir)).ship_ready.T1, 'one reviewer has no second to duplicate');
   assert.deepEqual(agentLegs(light.dir), ['primary:original']);
