@@ -1217,7 +1217,7 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
     }
     const lists = [...yml.matchAll(/^\s+node:\s*\[([^\]]*)\]/gm)].map((m) => m[1].replace(/['\s]/g, ''));
     for (const l of lists) assert.equal(l, String(NODE_FLOOR), `${f} matrix node list`);
-    if (f === 'validate.yml') assert.equal(lists.length, 2, 'cli and harness matrices were found');
+    if (f === 'validate.yml') assert.equal(lists.length, 1, 'only the three-OS behaviour matrix exists; mutation is Linux only (ASTF-193)');
     // Every top-level job (two-space indent under jobs:) declares a timeout.
     const jobsText = yml.slice(yml.indexOf('\njobs:'));
     const blocks = jobsText.split(/^  (?=[A-Za-z][\w-]*:\s*$)/m).slice(1);
@@ -1226,7 +1226,10 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
       const name = b.split(':')[0];
       assert.match(b, /^    timeout-minutes:\s*\d+\s*$/m, `${f} job ${name} has timeout-minutes`);
     }
-    if (f === 'validate.yml') assert.equal(blocks.length, 4, 'validate, cli, harness, engine-properties');
+    if (f === 'validate.yml') {
+      assert.equal(blocks.length, 4, 'validate, behaviour, scope, mutation');
+      assert.match(blocks.find((b) => b.startsWith('mutation:')), /^    runs-on:\s*ubuntu-latest\s*$/m, 'mutation runs on Linux only');
+    }
   }
 });
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { CODES, depthOf, idStr, isTimestamp, LIMITS, shapeProblem, validate } from './shape.mjs';
 import { SHAPES, shapeProblem as ciShapeProblem } from '../ci-snapshot.mjs';
 import { classify, loadMutationSource, runMutant as runTreeMutant } from './mutation.test-helper.mjs';
+import { mutationTest } from './mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const codes = (v, s, o) => validate(v, s, o).problems.map((p) => `${p.path}:${p.code}`);
@@ -319,7 +320,7 @@ test('mutation of the loader itself: without its CRLF normalisation the CRLF tes
   const intact = classify(runMutant(SRC, { env, args: ['--test-name-pattern', CRLF_TEST] })); // control: the unmutated loader passes
   assert.equal(intact.verdict, 'survived');
 });
-test('mutation: every mutant of shape.mjs is killed by a real assertion failure (never by a load error, crash or timeout)', { skip: process.env.SHAPE_MUTANT_RUN === '1' || LOADER_CHILD }, () => {
+mutationTest('mutation: every mutant of shape.mjs is killed by a real assertion failure (never by a load error, crash or timeout)', { skip: process.env.SHAPE_MUTANT_RUN === '1' || LOADER_CHILD }, () => {
   const bad = [];
   for (const [name, from, to] of MUTANTS) {
     assert.equal(SRC.split(from).length - 1, 1, `mutant "${name}": anchor must occur exactly once`);

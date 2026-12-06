@@ -94,7 +94,7 @@ test('ASTF-133 (e): no skill file names a retired event, command or reader outsi
       const p = join(dir, name);
       if (statSync(p).isDirectory()) { walk(p); continue; }
       if (!/\.(m?js|md|json|sh|ya?ml|txt)$/.test(name)) continue;
-      readFileSync(p, 'utf8').split('\n').forEach((l, i) => {
+      readFileSync(p, 'utf8').split(/\r?\n/).forEach((l, i) => {
         if (!l.match(RE)) return;
         if (relative(SKILLS, p).split('\\').join('/') === 'ship-ticket/scripts/run-state.mjs' && l === DEFINITION) return;
         hits.push(`${relative(SKILLS, p)}:${i + 1}: ${l.trim().slice(0, 120)}`);
@@ -103,5 +103,5 @@ test('ASTF-133 (e): no skill file names a retired event, command or reader outsi
   };
   walk(SKILLS);
   assert.deepEqual(hits, []);
-  assert.ok(readFileSync(join(SKILLS, 'ship-ticket/scripts/run-state.mjs'), 'utf8').split('\n').includes(DEFINITION), 'the one definition exists');
+  assert.ok(readFileSync(join(SKILLS, 'ship-ticket/scripts/run-state.mjs'), 'utf8').split(/\r?\n/).includes(DEFINITION), 'the one definition exists');
 });

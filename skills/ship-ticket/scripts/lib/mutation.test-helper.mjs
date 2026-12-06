@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+import nodeTest from 'node:test';
 
 // Anchors are LF text: a Windows checkout (autocrlf) has CRLF, so the source is normalised to LF before matching, and every
 // mutant is written back as LF. ONE loader, used by every mutation harness and by the CRLF tests alike.
@@ -103,4 +104,18 @@ export function runMutantAsync({ root, testRel, overrides = {}, env, args = [], 
     child.on('error', (e) => { error = e; });
     child.on('close', (status, signal) => { clearTimeout(timer); rmSync(dir, { recursive: true, force: true }); resolve({ status, signal, stdout, stderr, error }); });
   });
+}
+
+/**
+ * Expensive test-EFFECTIVENESS checks (mutation runs, seeded corpora) are separate from behavioural verification: they run
+ * in `npm run verify:mutation` (VERIFY_MUTATION=1), and are skipped, with that reason, in `npm run verify:behaviour`.
+ * `mutationTest` is `test` plus that gate; a title that the mutation script's `--test-name-pattern` would not select throws
+ * at load time, so a gated test can never be skipped in BOTH runs.
+ */
+export const MUTATION_RUN = process.env.VERIFY_MUTATION === '1';
+export const MUTATION_NAME = /mutation|mutant|seeded/; // case-sensitive, like node's --test-name-pattern in verify:mutation
+export function mutationTest(title, opts, fn) {
+  if (typeof opts === 'function') { fn = opts; opts = {}; }
+  if (!MUTATION_NAME.test(title)) throw new Error(`mutationTest title must match ${MUTATION_NAME} so verify:mutation selects it: ${title}`);
+  return nodeTest(title, { ...opts, skip: opts.skip || (MUTATION_RUN ? false : 'test-effectiveness check: runs in npm run verify:mutation') }, fn);
 }

@@ -5,10 +5,10 @@
 // with no reason. The `cp` seam replays that spelling on every OS, so these tests are red on the old harness everywhere.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { assertionFailures, classify, copyMutantTree, runMutant } from './mutation.test-helper.mjs';
+import { assertionFailures, classify, copyMutantTree, runMutant, MUTATION_NAME } from './mutation.test-helper.mjs';
 
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
 const TEST_REL = join('lib', 'deep', 't.test.mjs');
@@ -103,4 +103,9 @@ test('assertionFailures: only a test that failed by an assertion counts; a timeo
   ].join('\n');
   assert.deepEqual(assertionFailures(tap), ['[S1] killed by an assertion']);
   assert.deepEqual(assertionFailures('ok 1 - fine\n'), []);
+});
+
+test('verify:mutation selects exactly what mutationTest() requires of a title (the two patterns cannot drift apart)', () => {
+  const scripts = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', '..', '..', 'package.json'), 'utf8')).scripts;
+  assert.ok(scripts['verify:mutation'].includes(`--test-name-pattern="${MUTATION_NAME.source}"`), scripts['verify:mutation']);
 });

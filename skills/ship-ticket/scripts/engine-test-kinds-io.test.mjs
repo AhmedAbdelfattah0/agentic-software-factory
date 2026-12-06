@@ -25,6 +25,7 @@ import { tkVerdict, recordUsable } from './engine-test-kinds-reuse.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { globMatches } from './risk-floor.mjs';
 import { matcher, matches } from './engine-test-kinds-base.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SKILLS = join(HERE, '..', '..');
@@ -1552,7 +1553,7 @@ test('mutants: every target text occurs exactly once in the module it names, and
   }
 });
 
-test('mutation: the control passes every tagged test; every mutant loads and is killed by an assertion in the test it names', { timeout: 55 * 60 * 1000 }, async (t) => {
+mutationTest('mutation: the control passes every tagged test; every mutant loads and is killed by an assertion in the test it names', { timeout: 55 * 60 * 1000 }, async (t) => {
   assert.equal(new Set(MUTANTS.map((m) => m.name)).size, MUTANTS.length, 'mutant names are distinct');
   for (const m of MUTANTS) { assert.notEqual(m.from, m.to, m.name); assert.match(m.tag, /^P4r-\d+$/, m.name); }
   const live = MUTANTS.filter((m) => !(m.posix && process.platform === 'win32'));
