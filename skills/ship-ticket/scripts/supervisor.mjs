@@ -224,7 +224,7 @@ export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
 /**
  * ASTF-160 (BRD 15.7, 15.8): once a ticket's delivery is SHIPPED (manual: the PR's required CI passed; automatic: merged) and no
  * deployment is still to be verified, remove its local work tree and branch. Re-evaluated every tick until it is `cleaned`, so a
- * deferred cleanup (dirty tree, active or depended-on ticket) completes by itself once its prerequisite holds, and an
+ * deferred cleanup (dirty tree, active ticket) completes by itself once its prerequisite holds, and an
  * interrupted one resumes (workspace-cleanup.mjs looks only at what exists). The outcome is recorded on the ticket's ship_ready
  * record; nothing here reaches the remote branch or the pull request. A required deployment keeps the local work until ASTF-158.
  */
@@ -237,17 +237,17 @@ export async function cleanupPass(J, manifest, deps, out) {
       if (merged && rec.cleanup?.reason !== 'deployment_pending') { rec.cleanup = { outcome: 'deferred', reason: 'deployment_pending' }; await J.commit(); }
       continue;
     }
-    const open = opsOf(J, t.key).some(live), dependent = manifest.tickets.find((x) => x.key !== t.key && (x.deps ?? []).includes(t.key) && !J.doc.ship_ready[x.key]);
+    const open = opsOf(J, t.key).some(live), pub = rec.publication ?? {};
     let common = rec.cleanup?.common ?? null;
     try { common ??= realpathSync(commonGitDir(t.worktree)); } catch { /* the work tree is gone and no record of its git dir: deferred by the cleanup */ }
     // recorded BEFORE any removal: a crash after the work tree is gone must still find the repository to finish the branch
     if (common && rec.cleanup?.common !== common) { rec.cleanup = { ...(rec.cleanup ?? {}), outcome: 'deferred', reason: 'in_progress', common }; await J.commit(); }
     let r;
     try {
-      r = await deps.cleanup({ common, worktree: t.worktree, branch: t.branch, remote: rec.pushed?.remote, oid: rec.pushed?.oid ?? rec.commit,
-        active: open, inUse: dependent?.key ?? null, archived: rec.cleanup?.archived ?? null, archive: async () => deps.archiveRun(t) });
+      r = await deps.cleanup({ common, worktree: t.worktree, branch: t.branch, remote: pub.pushed?.remote, oid: pub.pushed?.oid ?? pub.commit,
+        active: open, merged, archived: rec.cleanup?.archived ?? null, archive: async () => deps.archiveRun(t) });
     } catch (e) { r = { outcome: 'deferred', reason: `cleanup_error:${e?.code ?? e?.message ?? 'error'}` }; }
-    const next = { outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(common ? { common } : {}), ...(r.archived ? { archived: r.archived } : {}) };
+    const next = { outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(common ? { common } : {}), ...((r.archived ?? rec.cleanup?.archived) ? { archived: r.archived ?? rec.cleanup.archived } : {}) };
     if (JSON.stringify(next) !== JSON.stringify(rec.cleanup ?? null)) { rec.cleanup = next; await J.commit(); }
     (out.cleanup ??= {})[t.key] = r.outcome === 'cleaned' ? 'cleaned' : r.reason;
   }

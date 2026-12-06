@@ -6,7 +6,9 @@ import { cleanupPass } from './supervisor.mjs';
 
 const OID = 'a'.repeat(40);
 const ticket = (key, deps = []) => ({ key, worktree: `/nonexistent/${key}`, branch: `feat/${key}`, run_id: 'run-1', deps });
-const rec = (over = {}) => ({ merge: 'awaiting_owner_merge', shipped: true, commit: OID, pushed: { remote: 'origin', ref: 'refs/heads/x', oid: OID }, ...over });
+// the shape mergeStep writes: { at_seq, ...rec, publication: published } with published as publishStep returns it (publish-ops.mjs)
+const rec = (over = {}) => ({ at_seq: 3, merge: 'awaiting_owner_merge', shipped: true, validation: { failures: [] },
+  publication: { candidate: 'c', commit: OID, pushed: { remote: 'origin', ref: 'refs/heads/feat/T1', oid: OID }, pr: { repo: 'o/r', number: 7, url: null, base: 'main' } }, ...over });
 function setup(ship, tickets, cleanup) {
   const calls = [];
   const J = { doc: { ship_ready: ship, blocked: {}, ops: {} }, commits: 0, async commit() { this.commits++; } };
@@ -20,7 +22,7 @@ test('a SHIPPED manual ticket is cleaned once and recorded; a cleaned ticket is 
   await run(s); await run(s);
   assert.equal(s.calls.length, 1);
   assert.deepEqual(s.J.doc.ship_ready.T1.cleanup, { outcome: 'cleaned', archived: '/a' });
-  assert.equal(s.calls[0].oid, OID); assert.equal(s.calls[0].remote, 'origin'); assert.equal(s.calls[0].branch, 'feat/T1');
+  assert.equal(s.calls[0].oid, OID); assert.equal(s.calls[0].remote, 'origin'); assert.equal(s.calls[0].branch, 'feat/T1'); // read from rec.publication
 });
 
 test('the git dir is recorded before any removal, so an interrupted cleanup can resume after the work tree is gone', async () => {
@@ -52,11 +54,19 @@ test('a deferred cleanup is retried on the next tick and completes when its prer
   assert.equal(s.calls.length, 2);
 });
 
-test('a ticket another ticket depends on, or one with a live op, is reported to the cleanup as in use / active', async () => {
-  const s = setup({ T1: rec() }, [ticket('T1'), ticket('T2', ['T1'])], () => ({ outcome: 'deferred', reason: 'x' }));
+test('a ticket with a live op is reported to the cleanup as active; a merged record is passed as proof', async () => {
+  const s = setup({ T1: rec(), T2: rec({ merge: 'merged', deploy_obligations: [] }) }, [ticket('T1'), ticket('T2')], () => ({ outcome: 'deferred', reason: 'x' }));
   s.J.doc.ops = { o1: { ticket: 'T1', state: 'intent' } };
   await run(s);
-  assert.equal(s.calls[0].inUse, 'T2'); assert.equal(s.calls[0].active, true);
+  assert.deepEqual([s.calls[0].active, s.calls[0].merged, s.calls[1].active, s.calls[1].merged], [true, false, false, true]);
+});
+
+test('a thrown cleanup keeps the recorded archive path (no second archive next tick)', async () => {
+  const s = setup({ T1: rec() }, [ticket('T1')], () => { throw new Error('x'); });
+  s.J.doc.ship_ready.T1.cleanup = { outcome: 'deferred', reason: 'in_progress', archived: '/a', common: '/c' };
+  await run(s);
+  assert.equal(s.J.doc.ship_ready.T1.cleanup.archived, '/a');
+  assert.equal(s.calls[0].archived, '/a');
 });
 
 test('automatic delivery: merged without a deployment obligation is cleaned; a required or unknown deployment keeps the local work', async () => {

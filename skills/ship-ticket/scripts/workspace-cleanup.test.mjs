@@ -72,10 +72,9 @@ test('unpushed work is preserved: a newer local commit, and a branch the remote 
   assert.ok(existsSync(v.wt) && v.branches().includes('feat/T1'));
 });
 
-test('an active ticket and a work tree another ticket still depends on are untouched', async (t) => {
+test('an active ticket is untouched', async (t) => {
   const w = world(t);
   assert.equal((await cleanupWorkspace(w.input({ active: true }))).reason, 'ticket_active');
-  assert.equal((await cleanupWorkspace(w.input({ inUse: 'T2' }))).reason, 'in_use_by:T2');
   assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1') && w.calls.length === 0);
 });
 
@@ -129,6 +128,40 @@ test('the run records archived by run-engine survive the removal of the work tre
   assert.equal(readFileSync(join(r.archived, 'state.json'), 'utf8'), JSON.stringify({ run_id: 'run-1', seq: 0 }), 'the state outlives the work tree');
   assert.equal(readFileSync(join(r.archived, 'engine.jsonl'), 'utf8'), '{"seq":0}\n');
   assert.ok(existsSync(join(r.archived, 'manifest.json')));
+});
+
+test('the host deleted the head branch after the merge: a recorded merge lets cleanup finish; without it the work stays', async (t) => {
+  const w = world(t);
+  G(w.main, 'push', '-q', 'origin', ':refs/heads/feat/T1');
+  assert.equal((await cleanupWorkspace(w.input())).reason, 'not_pushed');
+  assert.ok(existsSync(w.wt));
+  const r = await cleanupWorkspace(w.input({ merged: true }));
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.ok(!existsSync(w.wt) && !w.branches().includes('feat/T1'));
+});
+
+test('a merged record does not excuse a remote branch that holds a DIFFERENT commit', async (t) => {
+  const w = world(t);
+  G(w.main, 'push', '-q', '-f', 'origin', 'main:refs/heads/feat/T1');
+  assert.equal((await cleanupWorkspace(w.input({ merged: true }))).reason, 'not_pushed');
+  assert.ok(existsSync(w.wt));
+});
+
+test('only this ticket\'s stale registration is removed, not another missing work tree', async (t) => {
+  const w = world(t);
+  const other = join(w.root, 'wt-T2');
+  G(w.main, 'worktree', 'add', '-q', '-b', 'feat/T2', other);
+  rmSync(other, { recursive: true, force: true }); rmSync(w.wt, { recursive: true, force: true });
+  assert.equal((await cleanupWorkspace(w.input())).outcome, 'cleaned');
+  assert.match(G(w.main, 'worktree', 'list', '--porcelain'), /wt-T2/, 'the other ticket registration is untouched');
+});
+
+test('a caller GIT_DIR cannot redirect the checks to another repository', async (t) => {
+  const w = world(t), decoy = world(t);
+  const saved = process.env.GIT_DIR; process.env.GIT_DIR = decoy.common;
+  t.after(() => { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; });
+  assert.equal((await cleanupWorkspace(w.input())).outcome, 'cleaned');
+  assert.ok(existsSync(decoy.wt), 'the decoy repository is untouched');
 });
 
 test('a locked work tree is refused by git (no --force) and everything stays; a recorded archive is not repeated', async (t) => {

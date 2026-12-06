@@ -6,10 +6,10 @@
  * no-op and a call after an interruption completes only what is left (BRD 15.8: interrupted cleanup resumes safely).
  *
  * Preserved, never removed: a work tree with uncommitted or untracked files, a HEAD that is not the recorded pushed commit, a
- * branch whose recorded commit the remote does not hold, an active ticket, a work tree another ticket still depends on, the
+ * branch whose recorded commit the remote does not hold, an active ticket, the
  * remote branch and the open pull request (nothing here touches the remote). `git worktree remove` runs WITHOUT --force.
  *
- * input:  { common, worktree, branch, remote, oid, archive?, archived?, active?, inUse? }
+ * input:  { common, worktree, branch, remote, oid, archive?, archived?, active?, merged? }
  *   common    absolute git common dir (recorded before the first removal, so a resume works after the work tree is gone)
  *   archive   async () => path: copies the run's durable records out of the work tree (run-engine archive). Called once;
  *             `archived` carries the path of an earlier call.
@@ -20,12 +20,14 @@ import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
 const GIT_MS = 60 * 1000;
+// the caller's GIT_* variables must not redirect these reads to another repository, and nothing may prompt
+const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE|CEILING_DIRECTORIES)$/.test(k))), GIT_TERMINAL_PROMPT: '0' });
 const git = (common, args, cwd) => {
-  const r = spawnSync('git', ['--git-dir', common, ...args], { cwd: cwd ?? undefined, encoding: 'utf8', timeout: GIT_MS });
+  const r = spawnSync('git', ['--git-dir', common, ...args], { cwd: cwd ?? undefined, encoding: 'utf8', timeout: GIT_MS, env: env() });
   return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
 };
 const inTree = (worktree, args) => {
-  const r = spawnSync('git', args, { cwd: worktree, encoding: 'utf8', timeout: GIT_MS });
+  const r = spawnSync('git', args, { cwd: worktree, encoding: 'utf8', timeout: GIT_MS, env: env() });
   return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
 };
 const canon = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
@@ -43,13 +45,12 @@ function listWorktrees(common) {
 }
 
 export async function cleanupWorkspace(input) {
-  const { common, worktree, branch, remote, oid, active = false, inUse = null } = input;
+  const { common, worktree, branch, remote, oid, active = false, merged = false } = input;
   const steps = []; let archived = input.archived ?? null;
   const defer = (reason) => ({ outcome: 'deferred', reason, ...(archived ? { archived } : {}), steps });
   if (!common || !existsSync(common)) return defer('common_git_dir_missing');
   if (typeof branch !== 'string' || !branch || typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid) || typeof worktree !== 'string' || !worktree) return defer('record_incomplete');
   if (active) return defer('ticket_active');
-  if (inUse) return defer(`in_use_by:${inUse}`);
 
   const trees = listWorktrees(common);
   if (trees === null) return defer('worktrees_unreadable');
@@ -72,10 +73,12 @@ export async function cleanupWorkspace(input) {
     if (st.out) return defer('dirty');
   }
   // the work must exist on the remote before anything local goes (unpushed work is never removed)
+  // (a recorded merge of this commit is the proof once the host deleted the head branch after merging it)
   if (registered || haveBranch) {
     const ls = git(common, ['ls-remote', remote, `refs/heads/${branch}`]);
     if (ls.status !== 0) return defer('remote_unreadable');
-    if (ls.out.split(/\s+/)[0] !== oid) return defer('not_pushed');
+    const theirs = ls.out.split(/\s+/)[0];
+    if (!(merged && theirs === '') && theirs !== oid) return defer('not_pushed');
     if (haveBranch && localTip.out !== oid) return defer('branch_moved');
   }
   if (registered && onDisk) {
@@ -86,10 +89,13 @@ export async function cleanupWorkspace(input) {
     if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
     steps.push('worktree_removed');
   } else if (registered && !onDisk) {
-    git(common, ['worktree', 'prune']); // its directory is already gone: only the stale registration is left
+    const rm = git(common, ['worktree', 'remove', worktree]); // its directory is already gone: only this registration is left (not a repository-wide prune)
+    if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
     steps.push('worktree_pruned');
   }
   if (haveBranch) {
+    const tip = git(common, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]); // nothing new on the branch since the checks above
+    if (tip.out !== oid) return defer('branch_moved');
     let del = git(common, ['branch', '-d', branch]);
     // `git branch -d` only trusts a configured upstream or a merge into HEAD; the engine pushes by refspec, so neither exists.
     // The remote tip was just verified equal to this branch's tip, which is the same guarantee -d gives.

@@ -305,10 +305,13 @@ state, engine log and usage ledger outlive the work tree), runs `git worktree re
 without `--force`, then `git branch -d` (`-D` only when the remote branch was just verified
 to hold the same commit). It preserves and defers while the tree is dirty or untracked
 files exist, HEAD is not the recorded pushed commit, the remote does not hold the branch,
-the ticket has a live operation, or another unshipped ticket depends on it; a deferred
+or the ticket has a live operation; a deferred
 cleanup is retried every tick and an interrupted one resumes. The remote branch and the open
 pull request are never touched. A required (or unknown) deployment keeps the local work
-until ASTF-158. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
+until ASTF-158. When the remote head branch is gone, cleanup proceeds only for a recorded merge of that commit (a manual
+ticket the owner merged later stays deferred: nothing proves the work is on the remote). Git-ignored files in the work tree
+(dependency caches, local env files, report directories) are not preserved by `git worktree remove`; the archive keeps the
+run's records only. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
 
 Each ticket has exactly one closer. The PR links every ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
