@@ -2,7 +2,7 @@
 // record; workspace-cleanup.test.mjs covers WHAT is removed against real repositories.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanupPass } from './supervisor.mjs';
+import { cleanupPass, prMergedViaGh } from './supervisor.mjs';
 
 const OID = 'a'.repeat(40);
 const ticket = (key, deps = []) => ({ key, worktree: `/nonexistent/${key}`, branch: `feat/${key}`, run_id: 'run-1', deps });
@@ -99,4 +99,25 @@ test('the archive path is journaled by the time the cleanup returns from archivi
   s.deps.cleanup = async (i) => { await i.archive(); seen = JSON.stringify(s.J.doc.ship_ready.T1.cleanup); return { outcome: 'cleaned', archived: '/arch/T1/run-1-1' }; };
   await run(s);
   assert.match(seen, /"archived":"\/arch\/T1\/run-1-1"/);
+});
+
+test('a manual ticket gets the merged-PR evidence function; an automatic merged one does not need it', async () => {
+  const s = setup({ T1: rec(), T2: rec({ merge: 'merged', deploy_obligations: [] }) }, [ticket('T1'), ticket('T2')], () => ({ outcome: 'deferred', reason: 'x' }));
+  s.deps.prMerged = async (r) => r.publication.pr.number === 7;
+  await run(s);
+  assert.equal(await s.calls[0].mergeEvidence(), true);
+  assert.equal(s.calls[1].mergeEvidence, null);
+});
+
+test('prMergedViaGh is true only for MERGED with this exact head; any doubt is false', () => {
+  const R = rec();
+  const ran = (stdout, status = 0) => { const seen = []; const spawn = (c, a) => { seen.push([c, ...a]); return { status, stdout }; }; return { spawn, seen }; };
+  const yes = ran(JSON.stringify({ state: 'MERGED', headRefOid: OID }));
+  assert.equal(prMergedViaGh(R, { spawn: yes.spawn }), true);
+  assert.deepEqual(yes.seen[0].slice(0, 6), ['gh', 'pr', 'view', '7', '--repo', 'o/r']);
+  for (const out of [{ state: 'OPEN', headRefOid: OID }, { state: 'MERGED', headRefOid: 'b'.repeat(40) }, { state: 'CLOSED', headRefOid: OID }])
+    assert.equal(prMergedViaGh(R, { spawn: ran(JSON.stringify(out)).spawn }), false);
+  assert.equal(prMergedViaGh(R, { spawn: ran('not json').spawn }), false);
+  assert.equal(prMergedViaGh(R, { spawn: ran(JSON.stringify({ state: 'MERGED', headRefOid: OID }), 1).spawn }), false);
+  assert.equal(prMergedViaGh({ publication: {} }, { spawn: yes.spawn }), false);
 });

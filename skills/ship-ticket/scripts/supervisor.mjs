@@ -210,6 +210,19 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
 /** The bound of the `run-engine archive` call made before a delivered work tree is removed (it copies a few small files). */
 export const ARCHIVE_BOUND_MS = 120 * 1000;
 /** ASTF-160: copy the run's durable records out of the work tree (the engine's own `archive`, never retiring) -> the archive path. */
+/**
+ * ASTF-160: the host's own record of the PR: MERGED, and its head is the commit this ticket published. Used only when the
+ * remote head branch is gone (deleted by the host after the owner merged), so that is no reason to defer the cleanup forever.
+ * Any doubt (no gh, no network, another head, not merged) is `false`: the work stays.
+ */
+export function prMergedViaGh(rec, { spawn = spawnSync } = {}) {
+  const pr = rec?.publication?.pr, oid = rec?.publication?.pushed?.oid;
+  if (!pr || typeof pr.repo !== 'string' || !Number.isSafeInteger(pr.number) || typeof oid !== 'string') return false;
+  const r = spawn('gh', ['pr', 'view', String(pr.number), '--repo', pr.repo, '--json', 'state,headRefOid'],
+    { encoding: 'utf8', timeout: 60 * 1000, killSignal: 'SIGKILL', env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  try { const v = JSON.parse(r.stdout); return r.status === 0 && v.state === 'MERGED' && v.headRefOid === oid; } catch { return false; }
+}
+
 export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
   const r = spawn(process.execPath, [RUN_ENGINE, 'archive', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id],
     { encoding: 'utf8', timeout: ARCHIVE_BOUND_MS, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
@@ -246,7 +259,7 @@ export async function cleanupPass(J, manifest, deps, out) {
     let r;
     try {
       r = await deps.cleanup({ common, worktree: t.worktree, branch: t.branch, remote: pub.pushed?.remote, oid: pub.pushed?.oid ?? pub.commit,
-        active: open, merged, archived: rec.cleanup?.archived ?? null,
+        active: open, merged, mergeEvidence: merged ? null : async () => deps.prMerged(rec), archived: rec.cleanup?.archived ?? null,
         archive: async () => { const a = await deps.archiveRun(t); if (a) { rec.cleanup = { ...(rec.cleanup ?? {}), archived: a }; await J.commit(); } return a; } }); // the path is journaled before the removal
     } catch (e) { r = { outcome: 'deferred', reason: `cleanup_error:${e?.code ?? e?.message ?? 'error'}` }; }
     const next = { outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(common ? { common } : {}), ...((r.archived ?? rec.cleanup?.archived) ? { archived: r.archived ?? rec.cleanup.archived } : {}) };
@@ -275,6 +288,7 @@ const defaultDeps = () => ({
   succeed: (t, rca) => succeedViaEngine(t, rca),
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
+  prMerged: (rec) => prMergedViaGh(rec),
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)

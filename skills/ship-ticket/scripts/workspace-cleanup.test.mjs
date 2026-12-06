@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { legacyPaths } from './lib/run-placement.mjs';
 import { archiveViaEngine } from './supervisor.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
-import { cleanupWorkspace } from './workspace-cleanup.mjs';
+import { cleanupWorkspace, deleteBranchAt } from './workspace-cleanup.mjs';
 
 const G = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
 
@@ -16,7 +16,7 @@ function world(t) {
   const root = tmpDir('wscl-', t);
   const remote = join(root, 'remote.git'), main = join(root, 'main'), wt = join(root, 'wt-T1');
   G(root, 'init', '-q', '--bare', remote);
-  mkdirSync(main); G(main, 'init', '-q', '-b', 'main'); writeFileSync(join(main, 'a.txt'), 'a'); G(main, 'add', '-A'); G(main, 'commit', '-q', '-m', 'base');
+  mkdirSync(main); G(main, 'init', '-q', '-b', 'main'); writeFileSync(join(main, 'a.txt'), 'a'); writeFileSync(join(main, '.gitignore'), '.env.local\nreport/\nnode_modules/\n'); G(main, 'add', '-A'); G(main, 'commit', '-q', '-m', 'base');
   G(main, 'remote', 'add', 'origin', remote); G(main, 'push', '-q', 'origin', 'main');
   G(main, 'worktree', 'add', '-q', '-b', 'feat/T1', wt);
   writeFileSync(join(wt, 'b.txt'), 'b'); G(wt, 'add', '-A'); G(wt, 'commit', '-q', '-m', 'work');
@@ -206,4 +206,87 @@ test('a branch still checked out in another work tree is kept, even though its c
   const r = await cleanupWorkspace(w.input());
   assert.equal(r.reason, 'branch_checked_out', JSON.stringify(r));
   assert.ok(w.branches().includes('feat/T1') && existsSync(other));
+});
+
+// ---- git-ignored files (BRD 15.8: user modifications) ----
+const kept = (w, rel) => join(w.common, 'ai-skills', 'ship-ticket', 'preserved', 'feat_T1', rel);
+
+test('ignored files are preserved at their own path in the primary work tree; generated directories are dropped; the primary stays clean', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.wt, '.env.local'), 'SECRET=1');
+  mkdirSync(join(w.wt, 'report', 'sub'), { recursive: true }); writeFileSync(join(w.wt, 'report', 'sub', 'r.html'), 'evidence');
+  mkdirSync(join(w.wt, 'node_modules', 'x'), { recursive: true }); writeFileSync(join(w.wt, 'node_modules', 'x', 'i.js'), 'cache');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(readFileSync(join(w.main, '.env.local'), 'utf8'), 'SECRET=1');
+  assert.equal(readFileSync(join(w.main, 'report', 'sub', 'r.html'), 'utf8'), 'evidence');
+  assert.equal(existsSync(join(w.main, 'node_modules')), false, 'generated output is not carried over');
+  assert.equal(G(w.main, 'status', '--porcelain'), '', 'preserved files stay ignored in the primary: never committable');
+  assert.ok(r.steps.some((x) => x.startsWith('preserved_ignored:2+0')), JSON.stringify(r.steps));
+});
+
+test('an identical file already in the primary is a duplicate; a different one is never overwritten and both versions survive', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.wt, '.env.local'), 'mine'); writeFileSync(join(w.main, '.env.local'), 'mine');
+  mkdirSync(join(w.wt, 'report')); writeFileSync(join(w.wt, 'report', 'a.txt'), 'ticket version');
+  mkdirSync(join(w.main, 'report')); writeFileSync(join(w.main, 'report', 'a.txt'), 'user version');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(readFileSync(join(w.main, 'report', 'a.txt'), 'utf8'), 'user version', 'the user file is untouched');
+  assert.equal(readFileSync(kept(w, 'report/a.txt'), 'utf8'), 'ticket version');
+  assert.equal(existsSync(kept(w, '.env.local')), false, 'an identical duplicate is dropped');
+  assert.equal(readFileSync(join(w.main, '.env.local'), 'utf8'), 'mine');
+});
+
+test('an earlier aside copy is never overwritten: a different version gets the next numbered name', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.main, '.env.local'), 'user'); writeFileSync(join(w.wt, '.env.local'), 'one');
+  mkdirSync(dirname(kept(w, '.env.local')), { recursive: true }); writeFileSync(kept(w, '.env.local'), 'older aside');
+  await cleanupWorkspace(w.input());
+  assert.equal(readFileSync(kept(w, '.env.local'), 'utf8'), 'older aside');
+  assert.equal(readFileSync(kept(w, '.env.local') + '.1', 'utf8'), 'one');
+});
+
+test('a file that is not ignored in the primary is kept beside the repository, never placed where it could be committed', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.root, 'wt-excludes'), 'ticket-only.txt\n');
+  G(w.main, 'config', 'extensions.worktreeConfig', 'true');
+  G(w.wt, 'config', '--worktree', 'core.excludesFile', join(w.root, 'wt-excludes')); // ignored for the ticket work tree only
+  writeFileSync(join(w.wt, 'ticket-only.txt'), 'x');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(existsSync(join(w.main, 'ticket-only.txt')), false);
+  assert.equal(readFileSync(kept(w, 'ticket-only.txt'), 'utf8'), 'x');
+});
+
+test('a preservation failure keeps the work tree and the branch', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.wt, '.env.local'), 'x'); writeFileSync(join(w.main, '.env.local'), 'different');
+  mkdirSync(join(w.common, 'ai-skills', 'ship-ticket'), { recursive: true });
+  writeFileSync(join(w.common, 'ai-skills', 'ship-ticket', 'preserved'), 'a file where the directory must be');
+  const r = await cleanupWorkspace(w.input());
+  assert.match(r.reason, /^preserve_failed/);
+  assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1'));
+});
+
+// ---- the host's record of a merged PR whose head branch was deleted ----
+test('a deleted head branch is accepted when the host reports this exact head merged, and refused when it does not', async (t) => {
+  const w = world(t);
+  G(w.main, 'push', '-q', 'origin', ':refs/heads/feat/T1');
+  assert.equal((await cleanupWorkspace(w.input({ mergeEvidence: async () => false }))).reason, 'not_pushed');
+  assert.ok(existsSync(w.wt));
+  assert.equal((await cleanupWorkspace(w.input({ mergeEvidence: async () => true }))).outcome, 'cleaned');
+});
+
+// ---- the compare-and-delete, without a race: the branch is simply not at the commit the caller names ----
+test('deleteBranchAt refuses a branch that is not at the named commit, and deletes one that is', (t) => {
+  const w = world(t);
+  G(w.main, 'checkout', '-q', '-b', 'side'); writeFileSync(join(w.main, 's.txt'), 's'); G(w.main, 'add', '-A'); G(w.main, 'commit', '-q', '-m', 'unmerged');
+  const tip = G(w.main, 'rev-parse', 'HEAD'); G(w.main, 'checkout', '-q', 'main');
+  G(w.main, 'branch', 'feat/moved', tip);
+  const r = deleteBranchAt(w.common, 'feat/moved', w.oid); // the caller verified w.oid, but the branch now holds `tip`
+  assert.equal(r.ok, false);
+  assert.ok(w.branches().includes('feat/moved'), 'a commit added after the check is never lost');
+  assert.equal(deleteBranchAt(w.common, 'feat/moved', tip).ok, true);
+  assert.ok(!w.branches().includes('feat/moved'));
 });

@@ -15,9 +15,10 @@
  *             `archived` carries the path of an earlier call.
  * output: { outcome: 'cleaned' | 'deferred', reason?, noop?, archived?, steps }
  */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, symlinkSync, mkdirSync, copyFileSync, readFileSync, constants as fsConstants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { resolve, join, dirname } from 'node:path';
 
 const GIT_MS = 60 * 1000;
 // the caller's GIT_* variables must not redirect these reads to another repository, and nothing may prompt
@@ -31,6 +32,72 @@ const inTree = (worktree, args) => {
   return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
 };
 const canon = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+
+/**
+ * Delete `branch` only while it still is exactly `oid`: `git branch -d` first (git's own merged check), else a compare-and-delete
+ * (`update-ref -d <ref> <oid>`, which refuses when the branch moved) unless a remaining work tree has it checked out.
+ * -> { ok: true } | { ok: false, reason }. Exported so the refusal can be tested without a race.
+ */
+export function deleteBranchAt(common, branch, oid) {
+  let del = git(common, ['branch', '-d', branch]);
+  if (del.status !== 0) {
+    const trees = listWorktrees(common);
+    if (trees === null || trees.some((x) => x.branch === branch)) return { ok: false, reason: 'branch_checked_out' };
+    del = git(common, ['update-ref', '-d', `refs/heads/${branch}`, oid]);
+  }
+  return del.status === 0 ? { ok: true } : { ok: false, reason: `branch_delete_refused:${del.err.split('\n')[0]}` };
+}
+
+/** Generated, re-creatable directories: never worth keeping, and not walked. */
+const DISPOSABLE = new Set(['node_modules', '.cache', 'dist', 'build', 'coverage', '__pycache__', '.next', '.turbo', '.parcel-cache']);
+const disposable = (rel) => rel.split('/').some((seg) => DISPOSABLE.has(seg));
+const digest = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
+
+function* filesUnder(root, rel) {
+  let st; try { st = lstatSync(join(root, rel)); } catch { return; }
+  if (!st.isDirectory()) { yield rel; return; }
+  for (const e of readdirSync(join(root, rel))) { const r = `${rel}/${e}`; if (!disposable(r)) yield* filesUnder(root, r); }
+}
+
+/** Put one preserved file at `dst` without overwriting: absent -> copied and verified (true); identical -> true; different -> false. */
+function placeNew(src, dst, st) {
+  let have; try { have = lstatSync(dst); } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e; have = null; }
+  if (have === null) {
+    mkdirSync(dirname(dst), { recursive: true });
+    if (st.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
+    else { copyFileSync(src, dst, fsConstants.COPYFILE_EXCL); if (digest(src) !== digest(dst)) throw new Error(`the copy of ${src} does not match`); }
+    return true;
+  }
+  return st.isSymbolicLink() ? have.isSymbolicLink() && readlinkSync(src) === readlinkSync(dst) : have.isFile() && digest(src) === digest(dst);
+}
+
+/**
+ * BRD 15.8 (user modifications): before the work tree goes, keep its git-ignored files that are not generated build output.
+ * Each lands at its own relative path in the primary work tree when absent there and ignored there (so it can never be
+ * committed); an identical file is a duplicate and dropped; a file that differs, or whose place is not ignored there, is kept
+ * under <git dir>/ai-skills/ship-ticket/preserved/<branch>/ (never overwriting, numbered when needed). Every copy is verified
+ * byte for byte. Throws on any failure, so the caller keeps the work tree.
+ */
+export function preserveIgnored({ worktree, primary, common, branch }) {
+  const ls = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], { cwd: worktree, encoding: 'utf8', timeout: GIT_MS, env: env(), maxBuffer: 256 * 1024 * 1024 });
+  if (ls.status !== 0) throw new Error('the ignored files could not be listed');
+  const kept = join(common, 'ai-skills', 'ship-ticket', 'preserved', branch.replace(/[^A-Za-z0-9._-]+/g, '_'));
+  const out = { copied: 0, kept_aside: 0 };
+  for (const entry of ls.stdout.split('\0').filter(Boolean)) {
+    const top = entry.replace(/\/$/, '');
+    for (const rel of filesUnder(worktree, top)) {
+      const src = join(worktree, rel), st = lstatSync(src);
+      if (!st.isFile() && !st.isSymbolicLink()) continue;
+      const ignoredThere = Boolean(primary) && inTree(primary, ['check-ignore', '-q', '--', rel]).status === 0;
+      if (ignoredThere && placeNew(src, join(primary, rel), st)) { out.copied++; continue; }
+      for (let n = 0; ; n++) { // both versions survive: a numbered copy under the git dir
+        if (placeNew(src, join(kept, rel) + (n ? `.${n}` : ''), st)) { out.kept_aside++; break; }
+        if (n > 1000) throw new Error(`no free place to keep ${rel}`);
+      }
+    }
+  }
+  return out;
+}
 
 /** Work trees registered with the repository: [{ path, branch }] (the main one first). */
 function listWorktrees(common) {
@@ -84,7 +151,9 @@ export async function cleanupWorkspace(input) {
     const ls = git(common, ['ls-remote', remote, `refs/heads/${branch}`]);
     if (ls.status !== 0) return defer('remote_unreadable');
     const theirs = ls.out.split(/\s+/)[0];
-    if (!(merged && theirs === '') && theirs !== oid) return defer('not_pushed');
+    // a merged PR whose head branch the host deleted: the recorded merge, or the host's own record of this exact head, is the proof
+    const gone = theirs === '' && (merged || (typeof input.mergeEvidence === 'function' && await input.mergeEvidence()));
+    if (!gone && theirs !== oid) return defer('not_pushed');
     if (haveBranch && localTip.out !== oid) return defer('branch_moved');
   }
   if (registered && onDisk) {
@@ -93,6 +162,8 @@ export async function cleanupWorkspace(input) {
     }
     const why = inspect(); // the remote lookup and the archive took time: look again immediately before removing
     if (why) return defer(why);
+    try { const kept = preserveIgnored({ worktree, primary: main, common, branch }); if (kept.copied || kept.kept_aside) steps.push(`preserved_ignored:${kept.copied}+${kept.kept_aside}`); }
+    catch (e) { return defer(`preserve_failed:${e?.message ?? e}`); }
     const rm = git(common, ['worktree', 'remove', worktree]); // never --force: a locked, dirty or modified tree is refused
     if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
     steps.push('worktree_removed');
@@ -104,17 +175,8 @@ export async function cleanupWorkspace(input) {
   if (haveBranch) {
     const tip = git(common, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]); // nothing new on the branch since the checks above
     if (tip.out !== oid) return defer('branch_moved');
-    let del = git(common, ['branch', '-d', branch]);
-    // `git branch -d` only trusts a configured upstream or a merge into HEAD; the engine pushes by refspec, so neither exists.
-    // The remote tip was just verified equal to this branch's tip (or a recorded merge holds it): the same guarantee -d gives.
-    // The delete is then a compare-and-delete on that exact commit, so a commit added meanwhile is never lost; git still
-    // refuses it for a branch checked out in a remaining work tree (checked here, as update-ref does not).
-    if (del.status !== 0) {
-      const again = listWorktrees(common);
-      if (again === null || again.some((x) => x.branch === branch)) return defer('branch_checked_out');
-      del = git(common, ['update-ref', '-d', `refs/heads/${branch}`, oid]);
-    }
-    if (del.status !== 0) return defer(`branch_delete_refused:${del.err.split('\n')[0]}`);
+    const del = deleteBranchAt(common, branch, oid);
+    if (!del.ok) return defer(del.reason);
     steps.push('branch_deleted');
   }
   return { outcome: 'cleaned', ...(steps.length ? {} : { noop: true }), ...(archived ? { archived } : {}), steps };
