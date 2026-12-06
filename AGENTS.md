@@ -5,8 +5,8 @@ Code, Codex, Gemini, or anything else that reads a repo-level guidance file.
 
 This file is agent-neutral on purpose. `SKILL.md` is an open standard consumed by
 several tools (see `install --target`), so the repository's own instructions
-should not be branded to one of them. `CLAUDE.md` is a pointer to this file; do
-not duplicate content between them — the two hand-maintained copies that preceded
+should not be branded to one of them. `CLAUDE.md` imports this file with `@AGENTS.md`;
+do not duplicate content between them — the two hand-maintained copies that preceded
 this had already drifted by 76 lines.
 
 ## What this repo is
@@ -17,6 +17,91 @@ Single source of truth for a personal Claude Code **skill library**. Each skill 
 Claude Code, `~/.agents/skills` for Codex, `~/.gemini/skills` for Gemini — so editing a `SKILL.md`
 here makes it live immediately — the "update" and "backup" loops are the same `git commit`. There is no
 application to build or run; the artifacts are the skills themselves.
+
+## Developing this repository (Factory development policy)
+
+These rules govern how agents and people change **this repository**. They are not part
+of any installed skill or of the Factory's runtime instructions for target projects;
+`install` copies only `skills/<name>/`, never this file. A skill must not cite this
+section as its own runtime behavior.
+
+### BRD-first engineering
+
+- The authoritative requirements are `docs/requirements/FACTORY-BUSINESS-REQUIREMENTS-v1.0.md`
+  (Sections 1–29 plus Appendix A), together with later explicit Product Owner decisions.
+  Jira defines the assigned implementation scope. Existing code, tests and docs are
+  evidence of current behavior, not requirements.
+- Read the relevant BRD sections before planning, implementing, reviewing and
+  disposing of findings. Give reviewers the same sections.
+- Correct legacy behavior that contradicts the BRD. If the BRD and a source genuinely
+  conflict, report the exact gap; do not guess.
+
+### Architectural simplicity
+
+- Build the simplest reliable implementation that satisfies the requirements. Reuse
+  existing capabilities and standard tooling (see "Reuse first, with a value test").
+- Challenge an unlikely scenario before adding a defensive mechanism. Remove behavior
+  instead of adding complexity to support it.
+- Add no redundant engine, scheduler, framework, state store, approval system or
+  orchestration layer, and no scope for speculative future requirements.
+
+### Development workflow
+
+- Develop the Factory with ordinary engineering workflows, not the installed Factory
+  and not `/ship-ticket`.
+- Do only the Jira issue you were assigned. Start from the latest remote `main` in an
+  isolated branch and worktree. Coordinate overlapping files with other sessions.
+- Implement, verify, review independently, merge, update Jira and clean up. Do not pick
+  another task afterwards.
+
+### Review convergence
+
+- Use independent reviewers in proportion to complexity, risk and severity. High-risk,
+  security-sensitive and authority-related changes need two different models.
+- Review everything once, comprehensively. Later reviews cover unresolved findings,
+  changed code and affected behavior.
+- Track each finding by its underlying cause and the approach tried. After two failed
+  repairs of the same finding with the same approach, do a substantive root-cause
+  analysis at the third occurrence and change the approach.
+- Challenge a finding the requirements or reproducible evidence do not support. Do not
+  add complexity to satisfy a reviewer, and never weaken mandatory assurance to get
+  approval.
+
+### Local CI and verification
+
+- Equivalent successful local verification is enough to merge when repository
+  protection allows it. GitHub Actions availability is not a delivery dependency.
+- Reuse the repository's own CI commands (`.github/workflows/validate.yml`). Run them on
+  native macOS, in Docker Linux, and in other environments where they apply.
+- Verify an immutable candidate or isolated snapshot. Keep successful checks a later
+  change does not affect; re-run the affected checks after a rebase or concurrent merge.
+- Diagnose a failure before retrying and keep the original failure evidence. Do not
+  claim a check passed that you did not run, and do not call a failure load-related
+  without evidence.
+- Coordinate heavy test runs between sessions when needed, without a permanent
+  resource-admission mechanism.
+
+### Resource lifecycle
+
+- Remove the temporary directories, repositories, processes, timers, polling loops and
+  containers you create. Use standard test teardown and existing helpers.
+- Keep active workspaces, user work, shared resources and needed evidence. Never touch
+  another session's resources. Report confirmed leaks and cleanup you could not do.
+
+### Findings and reporting
+
+- Report genuine blockers, findings, follow-ups, repeated review failures and
+  architectural concerns: the practical problem, the BRD section, the real impact and
+  the simplest sufficient fix. Separate confirmed defects from hypotheses.
+- Map findings to existing backlog items. Do not create duplicate tickets or widen
+  product scope. Escalate real business ambiguity, not routine technical decisions.
+  Keep routine status short.
+
+### Completion
+
+A task is complete only when its implementation, verification, independent reviews,
+merge, Jira updates and cleanup are done. Say plainly which of these is partial,
+pending, merged or fully closed, and name the exact remaining scope.
 
 ## Commands
 
