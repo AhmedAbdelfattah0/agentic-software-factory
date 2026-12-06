@@ -610,11 +610,13 @@ test('R16 init refuses candidateExclusions other than the exact pinned pair', as
 
 // ------------------------------------------------------------------ R17 CI matrix
 
-test('R17 every ship-ticket test file runs in the CI harness matrix', () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const workflow = readFileSync(join(here, '..', '..', '..', '.github', 'workflows', 'validate.yml'), 'utf8');
-  const missing = readdirSync(here).filter(f => f.endsWith('.test.mjs')).filter(f => !workflow.includes(`skills/ship-ticket/scripts/${f}`));
-  assert.deepEqual(missing, []);
+test('R17 every test file runs in the one verification definition (the verify:behaviour glob), local and CI', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
+  // the globs are the definition: a test file under either root is run with no list to keep in step
+  assert.ok(scripts['verify:behaviour'].includes('"skills/**/*.test.mjs"') && scripts['verify:behaviour'].includes('"scripts/*.test.mjs"'), scripts['verify:behaviour']);
+  const workflow = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
+  assert.ok(workflow.includes('npm run verify:behaviour'), 'CI runs the same script');
 });
 
 // ------------------------------------------------------------------ also-fix items

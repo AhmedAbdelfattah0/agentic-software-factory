@@ -26,6 +26,7 @@ import { waitFor } from './test-wait.test-helper.mjs';
 import { fixture, primaryReview, secondOpinion, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { acquireLock } from './lib/durable-io.mjs';
 import { importMutant } from './lib/mutation.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -918,7 +919,7 @@ const SUP_MUTANTS = [
   ['publishing-always', "publishing: ctx.publication === 'pull_request' });", 'publishing: true });', 'shipReady'],
 ];
 for (const [name, from, to, scenario] of SUP_MUTANTS) {
-  test(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
+  mutationTest(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
     const mutant = await loadMutant(t, join(HERE, 'supervisor.mjs'), from, to, name); // a private temp dir, never scripts/ (ASTF-186)
     await assert.rejects(SLOT[scenario](t, mutant.tick), (e) => e instanceof assert.AssertionError, `mutant ${name} survived ${scenario}`);
   });

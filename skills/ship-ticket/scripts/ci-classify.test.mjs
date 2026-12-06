@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { buildSnapshot, readSnapshot, CONCLUSIONS } from './ci-snapshot.mjs';
 import { classifySnapshot, classifyNormal, validateSnapshot, durationSeconds, parseStrictJson, main, NOTE, BILLING_MAX_SECONDS, BILLING_ALLOWLIST_VERSION, BILLING_ANNOTATION_ALLOWLIST, CLASSIFICATIONS, CI_STATES, SCHEMA, INVALID_CODES, MAX_INPUT_BYTES, EMPTY_ANNOTATIONS_SHA256 } from './ci-classify.mjs';
 import { classify as classifyMutant, loadMutationSource, runMutant as runTreeMutant } from './lib/mutation.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const CLI = join(HERE, 'ci-classify.mjs');
@@ -944,7 +945,7 @@ test('mutation harness self-test: a broken module is INVALID, an identical copy 
   assert.equal(classifyMutant(runMutant(SRC)).verdict, 'survived');
   assert.equal(classifyMutant(runMutant(SRC.replace(MUTANTS[1][1], MUTANTS[1][2]))).verdict, 'killed');
 });
-test('mutation: every mutant of ci-classify.mjs is killed by a real assertion failure (never a load error, crash or timeout)', { skip: IN_CHILD }, () => {
+mutationTest('mutation: every mutant of ci-classify.mjs is killed by a real assertion failure (never a load error, crash or timeout)', { skip: IN_CHILD }, () => {
   const bad = [];
   for (const [name, from, to] of MUTANTS) {
     assert.equal(SRC.split(from).length - 1, 1, `mutant "${name}": anchor must occur exactly once`);

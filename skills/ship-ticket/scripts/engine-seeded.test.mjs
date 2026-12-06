@@ -25,6 +25,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { POSIX } from './engine-test-fixture.mjs';
 import { Driver } from './engine-explore.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit D4)';
 const J = JSON.stringify;
@@ -129,7 +130,7 @@ async function reduce(t, seed, actions, property) {
   return cur;
 }
 
-test(`seeded: ${seeds().length} seed(s) x ${COMMANDS} commands of random worlds through the real CLI, oracle-checked after every command`, { skip: WIN_SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
+mutationTest(`seeded: ${seeds().length} seed(s) x ${COMMANDS} commands of random worlds through the real CLI, oracle-checked after every command`, { skip: WIN_SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
   const list = seeds(), results = [];
   const started = Date.now();
   for (let i = 0; i < list.length; i += CONCURRENCY) {

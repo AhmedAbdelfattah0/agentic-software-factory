@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SKILLS = join(HERE, '..', '..');
@@ -102,7 +103,7 @@ async function runMutant(t, mutant) {
   return { invalid: false, ...r, killers, passed, tail: r.out.slice(-1500) };
 }
 
-test('fail-closed recognition mutation: the control passes, every guard and table-row mutant loads and is killed by an assertion in an [R#] test', { timeout: 20 * 60 * 1000 }, async (t) => {
+mutationTest('fail-closed recognition mutation: the control passes, every guard and table-row mutant loads and is killed by an assertion in an [R#] test', { timeout: 20 * 60 * 1000 }, async (t) => {
   const src = lf(readFileSync(join(HERE, 'test-kinds.mjs'), 'utf8'));
   const rows = rowMutants(src);
   const { MARKERS } = await import('./test-kinds.mjs');

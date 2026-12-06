@@ -24,7 +24,12 @@
     "install:skills": "node scripts/cli.mjs install",
     "validate": "node scripts/cli.mjs validate",
     "update:skills": "node scripts/cli.mjs update",
-    "autoupdate": "node scripts/cli.mjs autoupdate"
+    "autoupdate": "node scripts/cli.mjs autoupdate",
+    "verify": "npm run verify:validate && npm run verify:behaviour && npm run verify:mutation",
+    "verify:validate": "node scripts/cli.mjs validate",
+    "verify:behaviour": "node --test \"skills/**/*.test.mjs\" \"scripts/*.test.mjs\"",
+    "verify:mutation": "VERIFY_MUTATION=1 ENGINE_MUTATION=1 ENGINE_SECURITY_MUTATION=1 ENGINE_RECORD_MUTATION=1 ENGINE_BASE_MUTATION=1 ENGINE_ADOPT_MUTATION=1 ENGINE_IDENTITY_MUTATION=1 EVENTS_MUTATION=1 node --test --test-concurrency=1 --test-name-pattern=\"mutation|mutant|seeded\" \"skills/**/*.test.mjs\" \"scripts/*.test.mjs\"",
+    "verify:scope": "git diff --name-only ${VERIFY_BASE:-origin/main}...HEAD | grep -qE '^(skills/(ship-ticket|vapt)/.*\\.(mjs|cjs|json)|scripts/.*\\.mjs|package\\.json|\\.github/workflows/)' && echo mutation || echo behaviour-only"
   },
   "repository": {
     "type": "git",

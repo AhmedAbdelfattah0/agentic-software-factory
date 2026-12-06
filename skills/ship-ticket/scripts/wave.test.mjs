@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as real from './wave.mjs';
 import { planDigest } from './brief.mjs';
 import { importMutant } from './lib/mutation.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, 'wave.mjs');
@@ -737,7 +738,7 @@ const MUTANTS = [
 // a mutant whose only killer cannot run on this platform is not applicable here (root-name-trimmed: no trailing-space names on Windows)
 const NOT_HERE = new Set(process.platform === 'win32' ? ['root-name-trimmed'] : []);
 for (const [name, from, to, killers] of MUTANTS.filter(([n]) => !NOT_HERE.has(n))) {
-  test(`wave mutant ${name} is killed by an assertion`, async () => {
+  mutationTest(`wave mutant ${name} is killed by an assertion`, async () => {
     const { mod, cleanup } = await importMutant(SRC, from, to, name); // a private temp dir, never scripts/ (ASTF-186)
     try {
       const killed = [];

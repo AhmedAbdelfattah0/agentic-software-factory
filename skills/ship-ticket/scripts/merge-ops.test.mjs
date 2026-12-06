@@ -21,6 +21,7 @@ import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock,
 import { waitFor } from './test-wait.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
 import { fakeGh, installFakeGh, greenWorld, greenState, mergeCalls, calls, REPO, HEAD, BASE, MB, MERGED, X } from './merge-ops.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const POSIX = process.platform !== 'win32';
@@ -1288,7 +1289,7 @@ async function shippedOnGreenCi(t, tick) {
 }
 
 test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, (t) => shippedOnGreenCi(t, tick));
-test('ASTF-143: supervisor mutant shipped-flag-ignored is killed by an assertion', { skip: SKIP, timeout: 300000 }, async (t) => {
+mutationTest('ASTF-143: supervisor mutant shipped-flag-ignored is killed by an assertion', { skip: SKIP, timeout: 300000 }, async (t) => {
   const from = 'shipped: Boolean(J.doc.ship_ready[x.id])';
   const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(src.split(from).length - 1, 1, 'mutation site matches exactly once');

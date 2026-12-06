@@ -27,6 +27,7 @@ import { planNarrativeDigest } from './engine-dag.mjs';
 import { durablePaths } from './lib/run-placement.mjs';
 import { CODEX_ROUTE, makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -1458,7 +1459,7 @@ const PUB_MUTANTS = [
   ['no-refill-after-shipped', "      // a slot released by SHIPPED in the publication pass goes to a ticket ready at tick start in this same tick\n      await admitRounds();\n", ''],
 ];
 for (const [name, from, to] of PUB_MUTANTS) {
-  test(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
+  mutationTest(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
     const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
     assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
     const file = join(HERE, `supervisor.mutant-${name}.${process.pid}.mjs`);

@@ -16,6 +16,7 @@ import { join, resolve, dirname } from 'node:path';
 import * as B from './brief.mjs';
 import { parseRunState, malformedReason, runStateEvents } from './run-state.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const CLI = fileURLToPath(new URL('./brief.mjs', import.meta.url));
 const RUN_LOG = fileURLToPath(new URL('./run-log.mjs', import.meta.url));
@@ -939,7 +940,7 @@ const OTHER_MUTANTS = [
     }],
 ];
 for (const [name, find, replace, refuses] of OTHER_MUTANTS) {
-  test(`mutation: ${name} — the mutant accepts the defect, the real code refuses it`, { skip: name.startsWith('retain') && POSIX_ONLY }, async (t) => {
+  mutationTest(`mutation: ${name} — the mutant accepts the defect, the real code refuses it`, { skip: name.startsWith('retain') && POSIX_ONLY }, async (t) => {
     const m = await mutant(find, replace);
     // No catch anywhere: a throwing mutant fails the test. `true` is the exact positive refusal signal, `false` full acceptance;
     // anything else (another refusal code, another classifier result) is neither and fails.
@@ -948,7 +949,7 @@ for (const [name, find, replace, refuses] of OTHER_MUTANTS) {
   });
 }
 for (const [name, find, replace, make] of MUTANTS) {
-  test(`mutation: ${name} — the mutant accepts the defect, the real checker refuses it`, async (t) => {
+  mutationTest(`mutation: ${name} — the mutant accepts the defect, the real checker refuses it`, async (t) => {
     const m = await mutant(find, replace);
     const { x, text = x.text, code, rest = [] } = make(t);
     assert.ok(codes(B.debateCheck(text, { bundleDir: x.bundle, repo: REPO })).includes(code), `real checker refuses with ${code}`);
@@ -986,7 +987,7 @@ const START_MUTANTS = [
     (t) => { const x = converged(t); return { x, startOver: { debate_attestation_sha256: undefined }, code: 'debate_attestation_missing', rest: ['debate_attestation_changed'] /* layered: an absent hash also differs from the line's */ }; }],
 ];
 for (const [name, find, replace, make] of START_MUTANTS) {
-  test(`mutation (START): ${name} — the mutant accepts the defect, the real start-check refuses it`, async (t) => {
+  mutationTest(`mutation (START): ${name} — the mutant accepts the defect, the real start-check refuses it`, async (t) => {
     const m = await mutant(find, replace);
     const { x, lines, code, noStartHash, startOver, ancestorLink, rest = [] } = make(t);
     if (ancestorLink && win) return;

@@ -24,6 +24,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { testKindsVerdict, CODES, POINTS, LIMITS } from './engine-test-kinds.mjs';
 import { KINDS, TAGS, SURFACE_TAGS, ITEM_ID, PROTECTED_TAGS, requiredFor, checkTitles, validateDeclaration, kindsForClasses, CHANGED } from './test-kinds.mjs';
+import { mutationTest } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SKILLS = join(HERE, '..', '..');
@@ -640,7 +641,7 @@ async function runMutant(t, mutant) {
   return { invalid: false, ...r, killers, passed, tail: r.out.slice(-1500) };
 }
 
-test('mutation: the control passes every [R#] test; every guard mutant loads and is killed by an assertion', { timeout: 30 * 60 * 1000 }, async (t) => {
+mutationTest('mutation: the control passes every [R#] test; every guard mutant loads and is killed by an assertion', { timeout: 30 * 60 * 1000 }, async (t) => {
   assert.ok(MUTANTS.length >= 1, 'mutants are declared');
   assert.equal(new Set(MUTANTS.map((m) => m.name)).size, MUTANTS.length, 'mutant names are distinct');
   for (const m of MUTANTS) assert.notEqual(m.from, m.to, m.name);
