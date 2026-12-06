@@ -54,7 +54,7 @@ import { resolvePinned, isSelf } from './engine-runtime.mjs'; // ASTF-131
 import { gitPath, fingerprints } from './engine-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
-import { securityOn, sha, planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
+import { securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor } from './engine-dag.mjs';
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
@@ -307,11 +307,13 @@ export function acceptedView(input) {
   if (!X) block('candidate_unavailable', 'unknown', `the current candidate cannot be computed: ${input.candidate?.reason ?? 'unknown'}`);
   const ix = gateIndex(input.logText, S, files.log);
   const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e?.format && !e.evidence).map(([k]) => k);
+  // ASTF-149: per pending node, the runners that name its pinned spec set (the reach preflight proved); a lone formatted runner stays the default
+  const forNode = Object.fromEntries((statusOut.red_pending ?? []).filter(id => S.nodes?.[id]).map(id => [id, runners.length === 1 ? runners : redRunnersFor(S.config ?? {}, S.nodes[id])]));
   return { ...base, exists: true, candidate: { id: X, ...(X ? {} : { reason: input.candidate?.reason ?? null }) }, last: L,
     freshness: { problems: freshnessProblems(input.freshness) }, blockers,
     phases: phases({ S, X, at, L, statusOut, sec: input.sec, freshness: input.freshness }),
     gates: Object.fromEntries(['red', 'reassess', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix)])),
-    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null } };
+    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, freeze: S.freeze?.candidate ?? null } };
 }
 
 // ---------------------------------------------------------------------------- next
@@ -341,7 +343,7 @@ export function nextStep(v) {
   };
   const red = v.phases.find(x => x.phase === 'RED');
   // A drive cannot finish while RED is owed (the barrier holds the dependents), so an owed RED is what settles BUILD/PROVE then.
-  const redOwed = red?.code === 'red_pending' && v.facts.red_runners.length === 1 ? cmd('gate red', { node: red.nodes[0], command: v.facts.red_runners[0] }) : null;
+  const redOwed = red?.code === 'red_pending' && v.facts.red_runners_by_node?.[red.nodes[0]]?.length === 1 ? cmd('gate red', { node: red.nodes[0], command: v.facts.red_runners_by_node[red.nodes[0]][0] }) : null;
   for (const p of v.phases) {
     if (['accepted', 'not_applicable'].includes(p.state)) continue;
     if (p.state === 'unknown') return stop(p.phase, 'acceptance_unknown', 'unknown', `${p.phase}: ${p.reason}`, p.evidence,
@@ -350,7 +352,7 @@ export function nextStep(v) {
       case 'INIT': return stop('INIT', p.code ?? 'init_not_accepted', 'owner', p.reason, p.evidence);
       case 'BUILD': case 'PROVE': case 'RED': {
         if (red.code === 'red_pending') {
-          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but the DAG has ${v.facts.red_runners.length} RED runners`, red.evidence);
+          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but ${v.facts.red_runners_by_node?.[red.nodes[0]]?.length ?? 0} of the DAG's ${v.facts.red_runners.length} RED runners name its pinned specs (exactly one is required; next supplies no input specs, so only named {file,name} redSpecs pins are selectable)`, red.evidence);
           return gated('RED', 'red', go('RED', 'run', redOwed, null, `accepted RED is owed for ${red.nodes[0]} before its dependents run`, red.evidence));
         }
         return go(p.phase, 'run', cmd('drive'), 'builder', `${p.reason}: drive dispatches them through the carrier`, p.evidence);

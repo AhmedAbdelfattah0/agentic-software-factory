@@ -842,3 +842,22 @@ test('B59 (ASTF-183) pure core: SHIP_READY is accepted only while the local proo
   assert.equal(ship(open(false)).state, 'not_accepted', 'an unresolved failure of X');
   assert.equal(ship(open(true)).state, 'accepted', 'control: a failure resolved by a diagnosed re-run');
 });
+
+test('ASTF-149 pure core: next selects the runner that names the pending node\'s specs; unreachable or truly ambiguous stays a stop', () => {
+  const R = (spec) => ({ cmd: 'x', args: ['--test', spec], format: 'tap' });
+  const owed = (runners, node = 's1') => (i) => { i.S.nodes.a.redSpecs = [{ file: node, name: 'n' }]; i.statusOut.red_pending = ['a']; i.S.config.testCommands = runners; };
+  const two = { suiteA: R('s1'), suiteB: R('s2') };
+  const a = pureNext(owed(two, 's1'));
+  assert.equal(a.command.cmd, 'gate red');
+  assert.equal(a.command.input.command, 'suiteA', 'the runner naming the node\'s spec');
+  assert.equal(pureNext(owed(two, 's2')).command.input.command, 'suiteB', 'the other disjoint suite for the other node');
+  const none = pureNext(owed(two, 's3'));
+  assert.equal(none.code, 'red_runner_ambiguous', 'no runner reaches the spec: refused before work');
+  assert.equal(none.action, 'stop');
+  const both = pureNext(owed({ suiteA: R('s1'), suiteB: R('s1') }, 's1'));
+  assert.equal(both.code, 'red_runner_ambiguous', 'two runners that both name the spec: truly ambiguous, never an arbitrary pick');
+  assert.equal(pureNext(owed({ unit: R('s9') }, 's1')).command.input.command, 'unit', 'a lone formatted runner stays the default');
+  const multi = (i) => { owed({ one: R('s1'), both: { cmd: 'x', args: ['s1', 's2'], format: 'tap' } })(i); i.S.nodes.a.redSpecs = [{ file: 's1', name: 'n' }, { file: 's2', name: 'm' }]; };
+  assert.equal(pureNext(multi).command.input.command, 'both', 'a node with several named specs needs the runner naming all of them');
+  assert.equal(pureNext(owed({ ev: { ...R('s1'), evidence: { report: 'fd', covers: ['x'], files: false, config_paths: [] } }, plain: R('s1'), other: R('s2') }, 's1')).command.input.command, 'plain', 'an evidence runner is never a RED choice');
+});
