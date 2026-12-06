@@ -635,6 +635,30 @@ test('R7 the primary and the second opinion must be different reviewers', () => 
     'an identity that extends a builder identity is that builder');
 });
 
+test('ASTF-128: a different spelling of the same served model is never a second reviewer (alias, case, dated snapshot)', () => {
+  const pair = (a, b) => gateReview(reviewInput({ primary: primary({ reviewer_identity: a }), second_opinion: second({ reviewer_identity: b }) }));
+  for (const [a, b] of [['claude:opus-5-5', 'anthropic:opus-5-5'], ['claude:opus-5-5', 'claude:opus-5-5-20261101'],
+    ['claude:opus-5-5-20261101', 'anthropic:opus-5-5'], ['Claude:Opus-5-5', 'claude:opus-5-5:second'], ['codex:gpt-5', 'openai:gpt-5-20261101'], ['codex:gpt-5', 'openai:gpt-5-2026-11-01'], ['claude:opus-5-5', 'anthropic :opus-5-5'], ['claude:opus-5-5', ' claude: opus-5-5 ']]) {
+    assert.equal(pair(a, b).code, 'reviewers_not_distinct', `${a} vs ${b}`);
+  }
+  // genuinely distinct models (same provider or not) pass; a different model is never folded into another
+  assert.equal(pair('claude:opus-5-5', 'codex:gpt-5').ok, true);
+  assert.equal(pair('claude:opus-5-5', 'claude:sonnet-5-5').ok, true);
+  assert.equal(pair('claude:opus-5-5', 'claude:opus-5-6').ok, true, 'a different version is a different model');
+});
+
+test('ASTF-128: a builder is recognised under any spelling of its identity (alias, dated snapshot, unresolved default)', () => {
+  const asBuilder = (identity, reviewer) => gateReview(reviewInput({ state: { ...reviewState(), builders: [{ node: 'n1', identity }] },
+    primary: primary({ reviewer_identity: reviewer }) }));
+  assert.equal(asBuilder('claude:opus-5-5', 'anthropic:opus-5-5').code, 'reviewer_is_builder');
+  assert.equal(asBuilder('anthropic:opus-5-5-20261101', 'claude:opus-5-5').code, 'reviewer_is_builder');
+  assert.equal(asBuilder('anthropic:provider-default', 'claude:opus-5-5').code, 'reviewer_is_builder', 'an unresolved default covers the provider under its alias too');
+  assert.equal(asBuilder('claude:opus-5-5', 'codex:gpt-5').ok, true);
+  const conf = gateReview(confirmInput({ state: { ...reviewState(), builders: [{ node: 'n1', identity: 'claude:sonnet-5-5' }], frozen_candidate: 'sha256:c2', review_chain: [failedRecord, repairRecord] },
+    primary: { reviewer_identity: 'anthropic:sonnet-5-5-20261101', candidate_id: 'sha256:c2', checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } }));
+  assert.equal(conf.code, 'reviewer_is_builder', 'the confirmation applies the same canonical comparison');
+});
+
 test('counts or a route name alone are never accepted as a review', () => {
   const r = gateReview({ state: reviewState(), review_execution: 'rx-1', kind: 'original', route: 'opus', rounds: 1 });
   assert.equal(r.ok, false);

@@ -680,6 +680,18 @@ export function redRunner(config, name) {
   return hit ? { name: hit[0], ...hit[1] } : null;
 }
 
+/** ASTF-149: whether a runner entry names every spec file verbatim as an argument (the reach test preflight applies, BRD 9.8, 21.6). */
+export const runnerNames = (e, specs) => specs.every(s => (e.args ?? []).includes(s.file));
+
+/**
+ * The formatted non-evidence runners that name this node's RED spec set: the node-specific choice `gate red` is owed with.
+ * Exactly one is an executable choice; zero or several is not (the caller refuses rather than guessing).
+ */
+export function redRunnersFor(config, node) {
+  const specs = pinnedSpecs(node).specs ?? [];
+  return Object.keys(config.testCommands ?? {}).map(k => redRunner(config, k)).filter(e => e && e.evidence === undefined && specs.length && runnerNames(e, specs)).map(e => e.name);
+}
+
 /**
  * Risk evidence with `red_accepted` derived from accepted RED gates in engine state and `exists`
  * from the `exists(path)` probe (engine-io.mjs evidenceExists), never from input. `stale(ev)` is true when the RED's spec bytes changed.

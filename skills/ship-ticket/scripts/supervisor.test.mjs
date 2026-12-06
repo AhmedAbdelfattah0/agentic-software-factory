@@ -1117,7 +1117,8 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   w.art('second-original', s1);
   // the supervisor stamps the second opinion's route and identity from what it launched: the reconciler echoes the stamped artifact
   const s1Stamped = { ...s1, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' };
-  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: p1, second_opinion: s1Stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } });
+  const p1Stamped = { ...p1, reviewer_identity: 'claude:claude-strong-x' }; // ASTF-128: the primary's identity is stamped from its launch too
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: p1Stamped, second_opinion: s1Stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'review.reconcile'));
   const held = await lockOf(w.fx); // the collect launches while the run lock is held
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'review' && x.state === 'recorded'));
@@ -1235,6 +1236,30 @@ test('second opinion provenance: a launched model that differs from the requeste
   // the reported model matching the request passes
   const dir3 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { second: 'claude-fable-5' } } }], { routes: [FABLE_ROUTE] });
   assert.ok((await settleAll(dir3)).ship_ready.T1);
+});
+
+test('ASTF-128: the primary reviewer identity is stamped from its launch, never its own text; a served-model mismatch refuses before the gate; initial prompts carry no peer findings', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]);
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  const prim = J.ops['rtest:T1:review.primary:rx-1'];
+  assert.deepEqual(prim.launched, prim.requested, 'the primary launch is stamped like the second opinion');
+  const input = JSON.parse(readFileSync(J.ops['rtest:T1:review:rx-1'].files.input, 'utf8'));
+  assert.equal(input.primary.reviewer_identity, `${prim.launched.provider}:${prim.launched.model}`, 'identity from the launch, not the self-reported primary-claude');
+  // blind initial reviews: neither initial prompt names a peer finding or artifact; only the reconcile prompt carries them
+  for (const leg of ['review.primary', 'review.second']) {
+    const prompt = readFileSync(J.ops[`rtest:T1:${leg}:rx-1`].files.prompt, 'utf8');
+    assert.doesNotMatch(prompt, /primary-claude|second-codex|"outcome"|"findings"/, `${leg} prompt is blind to the peer review`);
+  }
+  assert.match(readFileSync(J.ops['rtest:T1:review.reconcile:rx-1'].files.prompt, 'utf8'), /"outcome"/, 'only the reconcile leg sees both artifacts');
+  // the provider reports it served another model than the primary's requested one: refused before any gate review
+  const bad = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { primary: 'claude-other-model' } } }]);
+  const JB = await settleAll(bad);
+  assert.equal(JB.blocked.T1?.code, 'second_opinion_provenance_mismatch', JSON.stringify(JB.blocked));
+  assert.match(JB.blocked.T1.reason, /claude-other-model/);
+  assert.equal(count(bad, (e) => e.kind === 'gate review'), 0);
+  const ok = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { report_model: { primary: prim.launched.model } } }]);
+  assert.ok((await settleAll(ok)).ship_ready.T1, 'the exact served model passes');
 });
 
 test('wave validation: an unknown provider or a missing second_opinion route is refused before any effect', { skip: SKIP }, async (t) => {

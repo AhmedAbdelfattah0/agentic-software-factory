@@ -56,7 +56,8 @@ import { gitPath, fingerprints } from './engine-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { redChanges } from './engine-attempts.mjs';
-import { securityOn, sha, planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
+import { securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor, redRunner, runnerNames } from './engine-dag.mjs';
+import { successionOn } from './engine-succession.mjs';
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
@@ -216,7 +217,9 @@ function addendumSlots({ S, sec, addendumRed }) {
     for (const node of [...new Set(a.pairs.map(p => p.node))]) {
       const specs = a.pairs.filter(p => p.node === node).flatMap(p => p.specs), key = `${a.addendum_id}/${node}`, ev = S.gates?.red_addendum?.[key];
       if (!ev && S.nodes?.[node] && !['done', 'cancelled'].includes(S.nodes[node].state)) continue; // its node (which writes the spec) is not built yet: drive owes that first
-      const binds = ev && specs.every(s => (ev.specs ?? []).some(x => x.file === s.file && x.name === s.name)) && addendumRed?.[key] === null;
+      // a slot the gate committed but did not finish (no base_commit, or no base tree on a succession run) never binds; redChanges alone would skip the base compare
+      const complete = ev && typeof ev.base_commit === 'string' && (!successionOn(S) || ev.base_tree);
+      const binds = complete && specs.every(s => (ev.specs ?? []).some(x => x.file === s.file && x.name === s.name)) && addendumRed?.[key] === null;
       out.push({ key, addendum: a.addendum_id, node, specs, state: !ev ? 'absent' : binds ? 'valid' : 'stale' });
     }
   }
@@ -229,7 +232,7 @@ function withAddendumRed(R, redP) {
   if (!slots.length || !['accepted', 'not_applicable', 'unknown'].includes(redP.state)) return redP;
   const owed = slots.find(x => x.state !== 'valid');
   if (owed) return P('RED', 'not_accepted', `the RED evidence of addendum ${owed.addendum} for node ${owed.node} is ${owed.state === 'absent' ? 'not recorded' : 'stale (a pinned spec or the base moved since it was taken)'}`,
-    redP.evidence, { code: owed.state === 'absent' ? 'red_addendum_owed' : 'red_addendum_stale', addendum: owed.addendum, node: owed.node });
+    redP.evidence, { code: owed.state === 'absent' ? 'red_addendum_owed' : 'red_addendum_stale', addendum: owed.addendum, node: owed.node, specs: owed.specs });
   const ev = slots.map(x => R.at(['gates', 'red_addendum', x.key, 'base_commit'], R.S.gates.red_addendum[x.key].base_commit));
   return redP.state !== 'not_applicable' ? { ...redP, evidence: [...redP.evidence, ...ev] }
     : P('RED', 'accepted', 'every trusted addendum has RED evidence that still binds its pinned specs and the base', ev);
@@ -342,11 +345,18 @@ export function acceptedView(input) {
   if (!X) block('candidate_unavailable', 'unknown', `the current candidate cannot be computed: ${input.candidate?.reason ?? 'unknown'}`);
   const ix = gateIndex(input.logText, S, files.log);
   const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e?.format && !e.evidence).map(([k]) => k);
+  // ASTF-149: per pending node, the runners that name its pinned spec set (the reach preflight proved); a lone formatted runner stays the default
+  const forNode = Object.fromEntries((statusOut.red_pending ?? []).filter(id => S.nodes?.[id]).map(id => [id, runners.length === 1 ? runners : redRunnersFor(S.config ?? {}, S.nodes[id])]));
+  const phs = phases({ S, X, at, L, statusOut, sec: input.sec, freshness: input.freshness, addendumRed: input.addendum_red });
+  // ASTF-150: the runners that name the owed addendum slot's pinned specs (a lone formatted runner stays the default, as for a node's RED)
+  const addSpecs = phs.find(x => x.phase === 'RED')?.specs;
+  const addRunners = !addSpecs ? null : runners.length === 1 ? runners : Object.keys(S.config?.testCommands ?? {}).map(k => redRunner(S.config, k))
+    .filter(e => e && e.evidence === undefined && addSpecs.length && runnerNames(e, addSpecs)).map(e => e.name);
   return { ...base, exists: true, candidate: { id: X, ...(X ? {} : { reason: input.candidate?.reason ?? null }) }, last: L,
     freshness: { problems: freshnessProblems(input.freshness) }, blockers,
-    phases: phases({ S, X, at, L, statusOut, sec: input.sec, freshness: input.freshness, addendumRed: input.addendum_red }),
+    phases: phs,
     gates: Object.fromEntries(['red', 'reassess', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix)])),
-    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, freeze: S.freeze?.candidate ?? null } };
+    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, red_addendum_runners: addRunners, freeze: S.freeze?.candidate ?? null } };
 }
 
 // ---------------------------------------------------------------------------- next
@@ -376,15 +386,16 @@ export function nextStep(v) {
   };
   const red = v.phases.find(x => x.phase === 'RED');
   // A drive cannot finish while RED is owed (the barrier holds the dependents), so an owed RED is what settles BUILD/PROVE then.
-  const redOwed = red?.code === 'red_pending' && v.facts.red_runners.length === 1 ? cmd('gate red', { node: red.nodes[0], command: v.facts.red_runners[0] }) : null;
+  const redOwed = red?.code === 'red_pending' && v.facts.red_runners_by_node?.[red.nodes[0]]?.length === 1 ? cmd('gate red', { node: red.nodes[0], command: v.facts.red_runners_by_node[red.nodes[0]][0] }) : null;
+  const addOwed = ['red_addendum_owed', 'red_addendum_stale'].includes(red?.code);
+  const addCmd = addOwed && v.facts.red_addendum_runners?.length === 1 ? cmd('gate red', { node: red.node, command: v.facts.red_addendum_runners[0], addendum: red.addendum }) : null;
   for (const p of v.phases) {
     if (['accepted', 'not_applicable'].includes(p.state)) continue;
     // ASTF-150: a stale or absent addendum RED slot is renewed by the same gate, targeted at that addendum and node, BEFORE a drive
-    // can build what its spec is meant to fail against
-    if (['BUILD', 'PROVE', 'RED'].includes(p.phase) && ['red_addendum_owed', 'red_addendum_stale'].includes(red?.code)) {
-      if (v.facts.red_runners.length !== 1) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED of addendum ${red.addendum} is owed for ${red.node} but the DAG has ${v.facts.red_runners.length} RED runners`, red.evidence);
-      return gated('RED', 'red', go('RED', 'run', cmd('gate red', { node: red.node, command: v.facts.red_runners[0], addendum: red.addendum }), null,
-        `${red.reason}: run gate red for that addendum and node (a fresh proof of its own pinned specs)`, red.evidence));
+    // can build what its spec is meant to fail against (so also where an unknown INIT/BUILD/PROVE would be settled by a drive)
+    if (addOwed && ['INIT', 'BUILD', 'PROVE', 'RED'].includes(p.phase) && !(p.phase === 'INIT' && p.state === 'not_accepted')) {
+      if (!addCmd) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED of addendum ${red.addendum} is owed for ${red.node} but ${v.facts.red_addendum_runners?.length ?? 0} of the DAG's ${v.facts.red_runners.length} RED runners name its pinned specs (exactly one is required)`, red.evidence);
+      return gated('RED', 'red', go('RED', 'run', addCmd, null, `${red.reason}: run gate red for that addendum and node (a fresh proof of its own pinned specs)`, red.evidence));
     }
     if (p.state === 'unknown') return stop(p.phase, 'acceptance_unknown', 'unknown', `${p.phase}: ${p.reason}`, p.evidence,
       { settle_with: p.settle !== 'drive' ? null : ['BUILD', 'PROVE'].includes(p.phase) && redOwed ? redOwed : cmd('drive') });
@@ -392,7 +403,7 @@ export function nextStep(v) {
       case 'INIT': return stop('INIT', p.code ?? 'init_not_accepted', 'owner', p.reason, p.evidence);
       case 'BUILD': case 'PROVE': case 'RED': {
         if (red.code === 'red_pending') {
-          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but the DAG has ${v.facts.red_runners.length} RED runners`, red.evidence);
+          if (!redOwed) return stop('RED', 'red_runner_ambiguous', 'unknown', `RED is owed for ${red.nodes[0]} but ${v.facts.red_runners_by_node?.[red.nodes[0]]?.length ?? 0} of the DAG's ${v.facts.red_runners.length} RED runners name its pinned specs (exactly one is required; next supplies no input specs, so only named {file,name} redSpecs pins are selectable)`, red.evidence);
           return gated('RED', 'red', go('RED', 'run', redOwed, null, `accepted RED is owed for ${red.nodes[0]} before its dependents run`, red.evidence));
         }
         return go(p.phase, 'run', cmd('drive'), 'builder', `${p.reason}: drive dispatches them through the carrier`, p.evidence);
@@ -439,12 +450,13 @@ function readFreshness(repoRoot, S, planFile) {
 
 /** The current reassessment tuple parts (installed catalog digest, trusted addendum ids), read-only. */
 async function readSecurity(S) {
+  let addenda = [];
+  try { addenda = securityEvents(S).addenda.map(a => ({ addendum_id: a.addendum_id, pairs: a.pairs.map(({ node, specs }) => ({ node, specs })) })); } catch { /* read below */ }
   try {
     const cat = (await securityPlan()).loadCatalog({});
-    if (!cat.ok) return { error: `catalog ${cat.code}` };
-    const addenda = securityEvents(S).addenda;
-    return { catalog_digest: cat.digest, addendum_set: addenda.map(a => a.addendum_id).sort(), addenda: addenda.map(a => ({ addendum_id: a.addendum_id, pairs: a.pairs.map(({ node, specs }) => ({ node, specs })) })) };
-  } catch (e) { return { error: e.message }; }
+    if (!cat.ok) return { error: `catalog ${cat.code}`, addenda };
+    return { catalog_digest: cat.digest, addendum_set: addenda.map(a => a.addendum_id).sort(), addenda };
+  } catch (e) { return { error: e.message, addenda }; }
 }
 
 /** Per addendum RED slot the engine recorded: null when redChanges (the engine's own RED predicate) finds nothing moved, else what moved; unreadable -> absent key. */

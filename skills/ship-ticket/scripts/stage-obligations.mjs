@@ -22,7 +22,7 @@
  */
 import { createHash } from 'node:crypto';
 import { resolveExecutable } from './engine-prove.mjs'; // S5's resolver (side-effect-free module): one PATH semantics for proof and feasibility
-import { pinnedSpecs, redRunner } from './engine-dag.mjs'; // the engine's OWN RED contract (gate red): feasibility never re-implements it
+import { pinnedSpecs, redRunner, runnerNames } from './engine-dag.mjs'; // the engine's OWN RED contract (gate red): feasibility never re-implements it
 
 const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -173,7 +173,7 @@ export function feasibility({ policy, config, nodes, ticket, repoRoot, riskLabel
   const runHere = policy.deferred.filter(d => inRun.has(policy.rows.find(r => r.id === d.row).check));
   if (runHere.length) throw coded('stage_deferral_invalid', `deferred row(s) ${runHere.map(d => d.row).join(', ')} name a check this run executes (config.testCommands or a node check): a current-stage control is never deferred`);
   const eligible = Object.keys(tc).map(k => redRunner(config, k)).filter(e => e && e.evidence === undefined && executable(e.cmd, repoRoot, env));
-  const names = (e, specs) => specs.every(s => (e.args ?? []).includes(s.file));
+  const names = runnerNames;
   const unreachable = [];
   for (const n of nodes.filter(x => (x.redSpecs ?? []).length)) {
     const named = pinnedSpecs(n); // no input specs: the named set when the node has one, else a refusal (plain pins only)

@@ -827,6 +827,16 @@ test('T8 pure core: an addendum RED slot is valid, stale (moved or unread freshn
   assert.equal(r.phase, 'RED');
   const ar = pureNext((i) => { one(i); refusal(1, 'red', 'spec_not_failing')(i); });
   assert.equal(ar.code, 'gate_refused', 'a refused addendum RED is a stop, never re-named');
+  // ASTF-150 review: the runner is the one that names the addendum's pinned specs (ASTF-149's rule), not "the only runner"
+  const two = (i) => { one(i); i.S.config.testCommands = { other: { cmd: 'y', args: ['o.test.mjs'], format: 'tap' }, unit: { cmd: 'x', args: ['s'], format: 'tap' } }; };
+  assert.equal(pureNext(two).command.input.command, 'unit', 'the runner naming the spec file');
+  // a slot the gate committed but never finished (no base_commit) does not bind, even with unmoved spec bytes
+  assert.equal(red(on({ specs: slot.specs }, { 'add-1/x': null })).code, 'red_addendum_stale', 'incomplete slot');
+  // an unverified binding (no usable --last) still names the addendum RED, never a drive that would build past it
+  const unsettled = pureNext((i) => { one(i); i.last = null; });
+  assert.deepEqual([unsettled.action, unsettled.command?.cmd, unsettled.command?.input?.addendum], ['run', 'gate red', 'add-1']);
+  // an unreadable catalog does not hide the trusted addenda's slots
+  assert.equal(red((i) => { on(null)(i); i.sec = { error: 'catalog unavailable', addenda: [AD] }; }).code, 'red_addendum_owed');
 });
 
 test('T8 pure core: the refusal key\'s identity: an unjoinable or null candidate STOPs as identity_unavailable; a known one as gate_refused', () => {
@@ -907,4 +917,23 @@ test('B59 (ASTF-183) pure core: SHIP_READY is accepted only while the local proo
     i.S.proof_failures = [{ id: 'proof-failure-1-x', candidate_id: X, merge_base: 'm1', failed: [{ name: 'control b:VAPT-API-01', class: 'verification' }], ...(rerun ? { rerun: { seq: 9 } } : {}) }]; };
   assert.equal(ship(open(false)).state, 'not_accepted', 'an unresolved failure of X');
   assert.equal(ship(open(true)).state, 'accepted', 'control: a failure resolved by a diagnosed re-run');
+});
+
+test('ASTF-149 pure core: next selects the runner that names the pending node\'s specs; unreachable or truly ambiguous stays a stop', () => {
+  const R = (spec) => ({ cmd: 'x', args: ['--test', spec], format: 'tap' });
+  const owed = (runners, node = 's1') => (i) => { i.S.nodes.a.redSpecs = [{ file: node, name: 'n' }]; i.statusOut.red_pending = ['a']; i.S.config.testCommands = runners; };
+  const two = { suiteA: R('s1'), suiteB: R('s2') };
+  const a = pureNext(owed(two, 's1'));
+  assert.equal(a.command.cmd, 'gate red');
+  assert.equal(a.command.input.command, 'suiteA', 'the runner naming the node\'s spec');
+  assert.equal(pureNext(owed(two, 's2')).command.input.command, 'suiteB', 'the other disjoint suite for the other node');
+  const none = pureNext(owed(two, 's3'));
+  assert.equal(none.code, 'red_runner_ambiguous', 'no runner reaches the spec: refused before work');
+  assert.equal(none.action, 'stop');
+  const both = pureNext(owed({ suiteA: R('s1'), suiteB: R('s1') }, 's1'));
+  assert.equal(both.code, 'red_runner_ambiguous', 'two runners that both name the spec: truly ambiguous, never an arbitrary pick');
+  assert.equal(pureNext(owed({ unit: R('s9') }, 's1')).command.input.command, 'unit', 'a lone formatted runner stays the default');
+  const multi = (i) => { owed({ one: R('s1'), both: { cmd: 'x', args: ['s1', 's2'], format: 'tap' } })(i); i.S.nodes.a.redSpecs = [{ file: 's1', name: 'n' }, { file: 's2', name: 'm' }]; };
+  assert.equal(pureNext(multi).command.input.command, 'both', 'a node with several named specs needs the runner naming all of them');
+  assert.equal(pureNext(owed({ ev: { ...R('s1'), evidence: { report: 'fd', covers: ['x'], files: false, config_paths: [] } }, plain: R('s1'), other: R('s2') }, 's1')).command.input.command, 'plain', 'an evidence runner is never a RED choice');
 });
