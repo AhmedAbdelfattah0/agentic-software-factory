@@ -4,7 +4,7 @@
  * Builds a temp git repo with an approved plan, a DAG (two dependency waves + one join) and a
  * fake provider CLI, then executes it under the engine (the only execution route, ASTF-182).
  *
- * CLI: engine-bench.mjs [--nodes 6] [--json]     exit 0 only when every node of both modes completed
+ * CLI: engine-bench.mjs [--nodes 6] [--json]     exit 0 only when every engine node completed
  *      engine-bench.mjs --scenario <S1..S10|all> [--json]     one result per scenario (engine-bench-scenarios.mjs);
  *                                                             exit 0 only when every scenario is ok; on Windows every
  *                                                             scenario is skipped (limit N7) with ok false, so it exits 1

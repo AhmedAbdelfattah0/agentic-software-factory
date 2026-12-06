@@ -123,7 +123,7 @@ concurrently, then join once:
   lists every applicable row that is not `verified`;
 - no unrelated user changes would enter the commit.
 
-Re-run `base-drift.mjs check` (brief.md) before SHIP. With the engine, after
+Re-run `base-drift.mjs check` (brief.md) before SHIP. After
 SHIP_READY is appended and before the commit, run `ship-ready-check.mjs check
 --run-state <plan> --engine-log <log> --run-id <ID> --require-event`; nonzero stops (`WAIT_FOR_USER`). A nonzero result is a gate failure; SHIP has no degraded route.
 

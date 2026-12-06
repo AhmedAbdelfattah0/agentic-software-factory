@@ -33,6 +33,7 @@ test('E1/E2 an unreadable runner output blocks only its task; a native runner re
     assert.equal(blocked.out?.judgment_point, true);
     assert.equal(blocked.out?.degraded, false, 'no degraded route exists');
     assert.equal(fx.readState().gates.red.api, undefined, 'no RED evidence from unreadable output');
+    assert.ok(fx.readState().events.some(e => e.type === 'RED_REFUSED' && e.node === 'api'), 'the refusal is recorded');
     assert.equal(fx.cli('drive').status, 0);
     const S1 = fx.cli('status').out;
     assert.deepEqual(fx.cli('status').out.red_pending, ['api'], 'the blocker is named');

@@ -475,8 +475,9 @@ test('ASTF-182: no prose or gate text lets an agent continue without the Engine'
     /record `harness degraded`/i, /harness degraded:/i, /manual \(engine-less\) flow/i, /documented fallback when the engine/i,
     /stays manual for the rest of the ticket/i, /fall(?:s|ing)? back to the manual (?:event|flow)/i, /the manual flow applies/i,
     /continue the rest of the\s+ticket in the manual workflow/i, /degraded harness at SHIP/i, /on the manual flow the orchestrator appends/i,
-    /use the documented manual flow/i, /hand-run flow[^.]*stays valid/i, /Unavailable is not refused/i, /Not applicable after degradation/i,
+    /use the documented manual flow/i, /Without the engine,/i, /With the (?:run )?engine, (?:also|after)/i, /When Node is available, derive/i, /stays engine mode until a new plan version/i, /hand-run flow[^.]*stays valid/i, /Unavailable is not refused/i, /Not applicable after degradation/i,
   ];
+  assert.ok(Object.keys(files).length > 10, 'the skill files were found');
   for (const [name, text] of Object.entries(files)) {
     for (const re of RETIRED) assert.ok(!re.test(text.replace(/\s+/g, ' ')), `${name} still carries ${re}`);
   }

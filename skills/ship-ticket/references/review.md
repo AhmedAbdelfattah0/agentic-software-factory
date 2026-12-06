@@ -585,7 +585,7 @@ the `CONFIRM` event after a repair) also carries the parity machine fields `run_
 `parity_outcome`, `graded_artifacts.parity` (the engine's existing field: the sha256 of the parity artifact the reviewer graded) and
 `at`; a `CONFIRM` carries the FINAL outcome (`PASS` or `FAIL`, never the confirmation's own `NOT_TRIGGERED`) and restates the REVIEW's `graded_artifacts.parity`, defined in [design-parity.md](design-parity.md) (CI); the reviewer never edits the artifact.
 
-With the run engine, also evaluate each review artifact through `gate.mjs`
+Also evaluate each review artifact through `gate.mjs`
 (`gateReview` for the original and the confirmation, `gateShipReady` before
 SHIP), recorded with `run-engine.mjs gate review|ship-ready` (unit reviews: `gate unit-review`, [units.md](units.md)). They bind the artifact
 chain, reviewer identity, candidate ID and second opinion, and refuse an incomplete or
@@ -601,8 +601,7 @@ finding-bound repair, records it, and the confirmation reviews the repaired cand
 Any other accepted FAIL (an overflow FAIL, or one with no finding to fix) opens no
 repair. A new original review after a FAIL needs
 a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; the owner's for security or a moved base until ASTF-134/ASTF-135) naming its predecessor execution, appended while nothing
-dispatched is live (a line that appears while a worker or runner could run is never honoured). Without the engine, the manual
-record above is the fallback. Details: [execution-harness.md](execution-harness.md).
+dispatched is live (a line that appears while a worker or runner could run is never honoured). Details: [execution-harness.md](execution-harness.md).
 
 - Clean primary PASS, with a usable second opinion whose findings are all
   reconciled (its own `outcome` need not be PASS) → `COMPLETE` for this phase and

@@ -570,7 +570,7 @@ Read the plan and Design Contract from disk before writing.
   not authorize is **WAIT_FOR_USER**, never a hand-edit of the state file.
 - Schedule the execution DAG continuously: whenever a node finishes, dispatch
   every newly ready conflict-free node without waiting for unrelated siblings.
-  When Node is available, derive waves with the harness `schedule` (run ID as
+  Derive waves with the harness `schedule` (run ID as
   `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
   writers through `carrier.mjs run` so approval, billing and ownership are
   enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.

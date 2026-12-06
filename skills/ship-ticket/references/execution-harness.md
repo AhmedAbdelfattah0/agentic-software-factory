@@ -869,7 +869,7 @@ exactly one END (a duplicate or stray END, a second BEGIN, a missing END, a mark
 event's JSON); the carrier's `verifyApproval` refuses the same blocks. The refusal says how to repair the block: in a separate edit, deleting a non-JSON `{` line
 rather than editing it into JSON, then re-appending any owner event as a new, distinct line once
 nothing is live. `RETRY`, `UNIT_CLEAR` and `DAG_BOUND` authority stays the orchestrator's RUN-STATE write,
-as without the engine, and the engine honours an authority line only from
+and the engine honours an authority line only from
 `state.authority.trusted` (`engine-authority.mjs`). At the start and end of every locked
 command it classifies each new `START`/`DAG_BOUND`/`RETRY`/`UNIT_CLEAR` line: trusted only when no attempt
 (worker, RED runner or proof runner) was started since its last quiescent observation,
