@@ -630,6 +630,7 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
   // registered BEFORE the directory's removal (hooks run in order): a failing test must never leave a detached op group (a trigger runner,
   // a gated deployment command) running; they own files in `dir`, and removing it under them is the ENOTEMPTY teardown failure
   t.after(() => {
+    if (!dir) return; // the setup failed before the directory existed
     const live = Object.values(journal(dir)?.ops ?? {}).filter((o) => o.pgid && o.state !== 'recorded');
     for (const o of live) { try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } // every group, even when one is already gone
     const end = Date.now() + 5000; // and wait until they are gone: nothing may still own files when the directory is removed
