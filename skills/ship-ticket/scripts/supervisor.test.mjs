@@ -1467,6 +1467,61 @@ test('ASTF-147 U-26 (BRD 17.4): a persistent eventless refusal (worktree_mismatc
   assert.ok(J2.ship_ready.T1, 'recovered immediately once the fingerprint changed');
 });
 
+test('ASTF-147 U-26: the real input fingerprint (HEAD, tracked content, untracked names) parks an unchanged permanent refusal and re-arms on each real change', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'ship_owed', behaviour: { 'gate ship-ready': 'refuse_noevent' } }, { key: 'T2' }]);
+  const wt = join(dir, 'wt', 'T1'), git = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: wt }).status, 0, a.join(' '));
+  git('init', '-q'); writeFileSync(join(wt, 'f.txt'), '1'); git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const gates = () => Object.values(journal(dir).ops).filter((o) => o.ticket === 'T1' && o.op === 'gate.ship-ready').length;
+  await tickN(dir, 4);
+  assert.equal(gates(), 1, 'parked on the unchanged real fingerprint');
+  writeFileSync(join(wt, 'f.txt'), '2'); // a content edit of a tracked file
+  await tickN(dir, 2); await waitLive(dir);
+  assert.equal(gates(), 2, 'a tracked-content change re-arms at once');
+  writeFileSync(join(wt, 'f.txt'), '3'); await tickN(dir, 2); await waitLive(dir);
+  assert.equal(gates(), 3, 'a second edit of the already-modified file is seen too');
+  writeFileSync(join(wt, 'new.txt'), 'x'); await tickN(dir, 2); await waitLive(dir);
+  assert.equal(gates(), 4, 'a new untracked file re-arms');
+  await tickN(dir, 3);
+  assert.equal(gates(), 4, 'and an unchanged one parks again');
+});
+
+test('ASTF-147 (BRD 17.9, 21.5): a slot holder whose worktree vanishes (its ops settled) releases its slot, so an independent peer advances', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', owns: ['src/x'] }, { key: 'B', owns: ['src/x/b'] }], { slots: 1 });
+  await tick(opts(dir), worldDeps(dir));
+  await idleExcept(dir);
+  setTicketState(dir, 'A', { state: 'running', reason: 'work_live' }); // A's engine worker still runs: it keeps the slot while its op settles
+  const held = await tick(opts(dir), worldDeps(dir));
+  assert.ok(held.out.held?.B, `A holds the only slot: ${JSON.stringify(held.out)}`);
+  await idleExcept(dir);
+  rmSync(join(dir, 'wt', 'A'), { recursive: true, force: true });
+  setTicketState(dir, 'A', { state: 'corrupt', reason: 'no_state' }); // the production reader's answer for a missing worktree
+  const r = await tick(opts(dir), worldDeps(dir));
+  assert.ok(r.out.tickets?.B?.launched, `the peer advanced past the vanished holder: ${JSON.stringify(r)}`);
+  assert.equal(journal(dir).blocked.A, undefined);
+});
+
+test('ASTF-147 U-30: a reconciler that fails once is retried, reaches SHIP_READY, and the recovery is recorded', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { fail_reconcile: 'once' } }]);
+  let now = 1e12; const over = { now: () => now };
+  const first = await settleAll(dir, over);
+  assert.equal(first.blocked.T1, undefined);
+  assert.equal(first.ship_ready.T1, undefined);
+  now += 61 * 1000;
+  const J = await settleAll(dir, over);
+  assert.ok(J.ship_ready.T1);
+  assert.ok((J.unblocked?.T1 ?? []).some((e) => e.code === 'review_leg_failed'), JSON.stringify(J.unblocked));
+});
+
+test('ASTF-147 U-30: the only eligible second-opinion route fails once while the fallback is ineligible: retried, never Blocked', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail_once' } } }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
+  writeState(dir, 'T1', { ...readState(dir, 'T1'), builders: ['claude:provider-default'], config: { provider: 'codex', modelMap: { strong: 'codex-primary-x' } } }); // the fallback provider (claude) is ineligible
+  let now = 1e12; const over = { now: () => now };
+  const first = await settleAll(dir, over);
+  assert.equal(first.blocked.T1, undefined, 'one provider failure is no Block even though the fallback cannot run');
+  now += 61 * 1000;
+  assert.ok((await settleAll(dir, over)).ship_ready.T1, 'the retry succeeded');
+});
+
 test('ASTF-147 (BRD 17.9, 18.5): a ticket whose worktree is missing idles with no launch while its independent peer advances; the restored worktree continues at once', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1' }, { key: 'T2' }]);
   rmSync(join(dir, 'wt', 'T1'), { recursive: true, force: true });
