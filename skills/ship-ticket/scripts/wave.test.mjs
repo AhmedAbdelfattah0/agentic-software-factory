@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, copyFileSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as real from './wave.mjs';
 import { planDigest } from './brief.mjs';
@@ -1014,5 +1014,14 @@ test('ASTF-145: a FIFO among the unlisted plan files fails closed without blocki
     const v = JSON.parse(r.stdout);
     assert.deepEqual([v.ok, v.code, v.problems[0]?.code], [false, 'wave_unapproved', 'plan_unreadable']);
     assert.equal(v.unlisted.length, 1, 'an unreadable file that may claim the wave stops the whole wave: manifest authority, not ticket eligibility');
+  } finally { rmSync(w.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-145: a manifest reached through a symlink still verifies (the owner\'s own file)', { skip: process.platform === 'win32' }, () => {
+  const w = waveRepo([{ key: 'A' }]);
+  try {
+    const link = join(w.root, 'alias'); mkdirSync(link);
+    symlinkSync(w.manifestPath, join(link, basename(w.manifestPath)));
+    assert.equal(real.verifyWave(join(link, basename(w.manifestPath))).ok, true);
   } finally { rmSync(w.root, { recursive: true, force: true }); }
 });

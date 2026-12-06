@@ -43,7 +43,7 @@
  * CLI (exit 0 ok, 2 refused/not ok, 1 usage): wave.mjs verify|status --wave <manifest> [--skills-dir <dir>]
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync, readdirSync, statSync, realpathSync, openSync, closeSync, fstatSync, constants as FS } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -535,18 +535,19 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
 }
 /**
  * ASTF-145: a plan, manifest or log read never blocks and never follows a link at the file itself. Opened O_NOFOLLOW|O_NONBLOCK, so a
- * FIFO or a device cannot hang the tick (BRD 17.9); only a regular file within the size cap is read. Anything else throws (a symlink: ELOOP).
+ * FIFO or a device cannot hang the tick (BRD 17.9); only a regular file within the size cap is read (the manifest alone may be reached through a symlink). Anything else throws (a symlink: ELOOP).
  */
 const READ_CAP = 16 * 1024 * 1024;
-function readRegular(p) {
-  const fd = openSync(p, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+function readRegular(p, { follow = false } = {}) {
+  const fd = openSync(p, FS.O_RDONLY | (follow ? 0 : FS.O_NOFOLLOW) | FS.O_NONBLOCK);
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > READ_CAP) throw Object.assign(new Error(`not a readable regular file: ${p}`), { code: 'ENOTREG' });
-    return readFileSync(fd, 'utf8');
+    if (!fstatSync(fd).isFile()) throw Object.assign(new Error(`not a regular file: ${p}`), { code: 'ENOTREG' });
+    const buf = Buffer.alloc(READ_CAP + 1), n = readSync(fd, buf, 0, READ_CAP + 1, 0);
+    if (n > READ_CAP) throw Object.assign(new Error(`file over the read cap: ${p}`), { code: 'ENOTREG' });
+    return buf.toString('utf8', 0, n);
   } finally { closeSync(fd); }
 }
-const readText = (p) => { try { return readRegular(p); } catch { return null; } };
+const readText = (p, o) => { try { return readRegular(p, o); } catch { return null; } };
 /** ASTF-189: whether engine state `S` records a gate that RAN (ok) for run `runId`: true | false, or null when `S` is not that run's. */
 export function gateRanOf(S, runId) {
   if (S?.run_id !== runId || !Array.isArray(S?.events)) return null;
@@ -582,7 +583,7 @@ function pinnedWave(cmd, manifestPath) {
 export function verifyWave(manifestPath) {
   const handed = pinnedWave('verify', manifestPath);
   if (handed) return handed;
-  const text = readText(manifestPath);
+  const text = readText(manifestPath, { follow: true }); // the owner's own file: an alias of it is allowed, a FIFO still never blocks here
   if (text === null) return { ok: false, code: 'wave_manifest_unreadable', problems: [{ code: 'wave_manifest_unreadable', detail: manifestPath }] };
   const parsed = parseManifest(text);
   if (!parsed.ok) return { ok: false, code: parsed.problems[0].code, problems: parsed.problems, digest: parsed.digest };
