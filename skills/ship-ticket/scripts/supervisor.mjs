@@ -1129,12 +1129,14 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   const clock = resolveSweepClock(deps.sweepClock);
   // D10: duration telemetry only. Each live op (and the running tick) is reported with its measured duration against its
   // recorded estimate; nothing is signalled, killed or settled because of elapsed time.
-  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null }; };
+  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null, measured: seen.measured }; };
   for (const o of Object.values(doc.ops)) {
     if (!live(o) || !o.pgid || !o.deadline) continue;
     out.ops[o.op_id] = seenOf(o.deadline);
   }
   if (doc.tick?.deadline) out.tick = seenOf(doc.tick.deadline);
+  const seenAll = [...Object.values(out.ops), out.tick].filter((x) => x && typeof x === 'object');
+  if (seenAll.some((x) => x.measured === false)) out.measurement = 'partial'; // an unreadable boot id measures nothing: never reported as measured
   return { code: 0, out };
 }
 

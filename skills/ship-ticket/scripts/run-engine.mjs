@@ -936,11 +936,9 @@ export async function reconcileDeadlines(ctx) {
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
       if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
-      const identity = groupIdentity(a, E.alive);
-      const row = { attempt_id: a.attempt_id, kind: a.kind, identity };
       const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
-      row.charged_ms = m.charged_ms;
-      if (m.boot_ended) {
+      const row = { attempt_id: a.attempt_id, kind: a.kind, charged_ms: m.charged_ms, measured: m.measured };
+      if (m.boot_ended) { // boot identity proves the group gone: its saved pgid is never probed (after a reboot it may be anyone's)
         if (runner(a) || E.foreign) {
           await retire(E.S, a, E.alive, runner(a) ? 'abandoned' : 'crashed', { bootEnded: true });
           const item = a.kind === 'repair' ? E.S.repairs.find(r => r.id === a.node) : E.S.nodes[a.node];
@@ -949,10 +947,11 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, identity: 'gone_by_boot', action: 'settled', status: a.status });
         continue;
       }
-      swept.push({ ...row, action: 'none', status: a.status });
+      swept.push({ ...row, identity: groupIdentity(a, E.alive), action: 'none', status: a.status });
     }
-    if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement: 'measured', swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
-    return { ticket: ctx.ticket, run_id: ctx.runId, measurement: 'measured', swept };
+    const measurement = swept.every((r) => r.measured !== false) ? 'measured' : 'partial'; // an unreadable boot id measures nothing: never reported as measured
+    if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
+    return { ticket: ctx.ticket, run_id: ctx.runId, measurement, swept };
   }, { foreign: true });
 }
 

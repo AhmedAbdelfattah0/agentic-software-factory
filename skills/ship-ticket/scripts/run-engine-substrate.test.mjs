@@ -324,6 +324,7 @@ test('the CLI sweep (real clock, no injection) measures a live attempt and signa
   assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.action]), [[a.attempt_id, 'none']]);
   assert.ok(groupAlive(a.pgid), 'never signalled');
   assert.equal(typeof r.out.swept[0].charged_ms, 'number', 'the measured duration is recorded');
+  assert.equal(r.out.swept[0].identity, 'verified', 'a live same-boot group keeps its verified identity');
   const b = attemptOf(fx.repo, a.attempt_id);
   assert.equal(b.status, 'launched');
   assert.equal(b.deadline.last_sweep, undefined);
