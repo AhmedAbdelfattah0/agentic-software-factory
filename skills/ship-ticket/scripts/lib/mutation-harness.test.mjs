@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { classify, copyMutantTree, runMutant } from './mutation.test-helper.mjs';
+import { assertionFailures, classify, copyMutantTree, runMutant } from './mutation.test-helper.mjs';
 
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
 const TEST_REL = join('lib', 'deep', 't.test.mjs');
@@ -81,4 +81,26 @@ test('an INVALID verdict carries the child\'s real failure reason and exit statu
   const crashed = classify({ status: null, signal: 'SIGKILL', stdout: '', stderr: 'out of memory\n' });
   assert.equal(crashed.verdict, 'invalid');
   assert.equal(crashed.why, 'SIGKILL: out of memory');
+});
+
+test('assertionFailures: only a test that failed by an assertion counts; a timeout or a crash is not a kill (ASTF-186)', () => {
+  const tap = [
+    'not ok 1 - [S1] killed by an assertion',
+    '  ---',
+    "  failureType: 'testCodeFailure'",
+    "  code: 'ERR_ASSERTION'",
+    '  ...',
+    'not ok 2 - [S2] timed out under load',
+    '  ---',
+    "  failureType: 'testTimeoutFailure'",
+    "  code: 'ERR_TEST_FAILURE'",
+    '  ...',
+    'not ok 3 - [S3] crashed',
+    '  ---',
+    "  failureType: 'uncaughtException'",
+    '  ...',
+    'ok 4 - [S4] passed',
+  ].join('\n');
+  assert.deepEqual(assertionFailures(tap), ['[S1] killed by an assertion']);
+  assert.deepEqual(assertionFailures('ok 1 - fine\n'), []);
 });

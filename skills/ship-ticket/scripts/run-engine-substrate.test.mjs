@@ -27,6 +27,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { fixture, POSIX, waitUntil, codes, gitPath } from './engine-test-fixture.mjs';
 import { acquireLock } from './lib/durable-io.mjs';
+import { PUBLISH_SRC } from './test-wait.test-helper.mjs';
 import { processInfo } from './engine-quiesce.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups (Windows quiescence is unknown, known limit D4)';
@@ -466,12 +467,13 @@ test('N4 race: of 6 processes recovering one stale lock under one stale marker a
   // Every contender reports ready, waits for `go`, decides, reports, and holds (the winner keeps the lock) until the parent
   // has collected every decision (`done`): no contender can decide after the winner has exited.
   const src = (i) => `import { acquireLock } from ${JSON.stringify(DURABLE_IO)};
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+${PUBLISH_SRC}
 writeFileSync(${JSON.stringify(join(dir, `ready-${i}`))}, '');
 while (!existsSync(${JSON.stringify(go)})) await new Promise(r => setTimeout(r, 1));
 let out;
 try { await acquireLock({ lockFile: ${JSON.stringify(lockFile)}, runId: 'race' }); out = 'won'; } catch (e) { out = 'lost:' + e.code; }
-writeFileSync(${JSON.stringify(join(dir, `result-${i}`))}, out);
+publish({ writeFileSync, renameSync }, ${JSON.stringify(join(dir, `result-${i}`))}, out);
 while (!existsSync(${JSON.stringify(done)})) await new Promise(r => setTimeout(r, 5));`;
   const kids = Array.from({ length: 6 }, (_, i) => spawn(process.execPath, ['--input-type=module', '-e', src(i)], { stdio: ['ignore', 'ignore', 'inherit'] }));
   const exits = kids.map(k => new Promise(r => k.on('exit', r)));
