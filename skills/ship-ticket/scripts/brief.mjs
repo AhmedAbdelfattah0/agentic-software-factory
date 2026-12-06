@@ -1429,7 +1429,8 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
     acceptance: checkedList('acceptance', node.acceptance, { ticks: true }),
     redSpecs: asList(node.redSpecs).map((r, i) => (typeof r === 'string'
       ? { file: checked(`redSpecs[${i}]`, r, { ticks: true }) }
-      : { file: checked(`redSpecs[${i}].file`, r && r.file, { ticks: true }), name: r && r.name !== undefined ? checked(`redSpecs[${i}].name`, r.name) : undefined })),
+      : { file: checked(`redSpecs[${i}].file`, r && r.file, { ticks: true }), name: r && r.name !== undefined ? checked(`redSpecs[${i}].name`, r.name) : undefined,
+        kind: r && r.kind !== undefined ? checked(`redSpecs[${i}].kind`, r.kind) : undefined })),
   };
   const risk = checkedList('risk', node.risk);
   for (const k of ['phase', 'role', 'complexity', 'modelTier', 'unit']) if (node[k] !== undefined && node[k] !== null) checked(k, String(node[k]));
@@ -1480,7 +1481,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   const tests = [];
   if (f.redSpecs.length) {
     tests.push('RED specs (write each, run it, and see it fail first):', '');
-    for (const s of f.redSpecs) tests.push(`- ${code(displayPath(s.file))}${s.name ? ` "${oneLine(s.name)}"` : ''}`);
+    for (const s of f.redSpecs) tests.push(`- ${code(displayPath(s.file))}${s.name ? ` "${oneLine(s.name)}"` : ''}${s.kind ? ` (proves ${code(s.kind)})` : ''}`);
     tests.push('', 'Each test\'s result name (the TAP name) must equal the quoted name above exactly: no `describe` wrapper, no prefix.', '');
   }
   if (f.checks.length) tests.push(`Checks (named test commands): ${f.checks.map(code).join(', ')}`, '');

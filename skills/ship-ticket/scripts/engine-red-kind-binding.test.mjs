@@ -8,6 +8,8 @@
  *   K3  both kinds, each a named spec in the file, accepted -> no missing_risk_evidence; a spec rewritten to pass
  *       afterwards (stale RED, invalidated) -> missing again.
  *   K4  an unknown `kind` on a redSpecs entry is refused at init (fail closed).
+ *   K6  stale RED: a kinded spec rewritten to pass after its dependent finished loses the kind credit (ASTF-184 acceptance:
+ *       stale-candidate evidence refused); K7 a legitimately strengthened spec (still failing at the base) regains it with one gate red.
  *   K5  gate input cannot claim a kind: a plain-path pin plus input specs carrying `kind` earns nothing.
  */
 import test from 'node:test';
@@ -74,4 +76,36 @@ test('K5 a plain-path pin plus input specs that claim kinds earns no kind credit
   const specs = [{ file: SPEC, name: 'failure', kind: 'failure-path-spec' }, { file: SPEC, name: 'replay', kind: 'idempotency-spec' }];
   assert.equal(fx.gate('red', { node: 'api', command: 'unit', specs }).out?.code, 'red_accepted');
   assert.deepEqual(missing(fx), KINDS);
+});
+
+/** A kinded RED node with a finished dependent: the case leafRedRefusal does not judge (the node is consumed). */
+function consumed(t) {
+  const fx = fixture(t, { commit: true, config: { width: 1, riskLabels: ['payments'], testCommands: { unit: TAP } },
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: [{ file: SPEC, name: 'failure', kind: 'failure-path-spec' }, { file: SPEC, name: 'replay', kind: 'idempotency-spec' }] },
+      { id: 'impl', deps: ['api'], writes: ['src'] }],
+    behaviour: { api: { write: { [SPEC]: two('false') } }, impl: { write: { 'src/impl.txt': 'done' } } } });
+  spawnSync('git', ['add', '-A'], { cwd: fx.repo });
+  spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'fixture base'], { cwd: fx.repo });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  assert.equal(fx.cli('drive').status, 0, 'drive impl');
+  assert.deepEqual(missing(fx), [], 'credited before the rewrite');
+  return fx;
+}
+
+test('K6 a kinded spec rewritten to pass after its dependent finished no longer earns the kind', { skip: WIN_SKIP }, (t) => {
+  const fx = consumed(t);
+  writeFileSync(join(fx.repo, SPEC), two('true'));
+  const r = fx.gate('ship-ready', { risk_evidence: evidence });
+  assert.deepEqual(r.out?.missing, KINDS, JSON.stringify(r.out));
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'spec_not_failing', 'a weakened spec cannot re-earn RED');
+});
+
+test('K7 a strengthened spec (still failing at the base) regains the kind after one gate red', { skip: WIN_SKIP }, (t) => {
+  const fx = consumed(t);
+  writeFileSync(join(fx.repo, SPEC), two('false') + `test('extra', () => { assert.ok(false); });\n`);
+  assert.deepEqual(fx.gate('ship-ready', { risk_evidence: evidence }).out?.missing, KINDS);
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  assert.deepEqual(missing(fx), []);
 });
