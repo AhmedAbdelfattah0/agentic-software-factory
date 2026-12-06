@@ -329,9 +329,11 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.equal(creates.length, 1);
   assert.ok(creates[0].argv.includes('--title=T1: Widget: add a'), creates[0].argv.join(' '));
   assert.deepEqual(ghState(w.dir).prs.map((p) => [p.number, p.headRefName, p.baseRefName, p.headRefOid]), [[100, 'feat/T1', 'main', w.commit]]);
-  const n = effects(w.dir).length;
+  // ASTF-157: a recorded Owner Merge hand-off is observed by one read-only `gh api` GET of the PR per tick; nothing else is called
+  const writes = () => effects(w.dir).filter((e) => !(e.kind === 'gh:call' && e.argv?.[0] === 'api' && e.argv.length === 2));
+  const n = writes().length;
   await settleAll(w.dir);
-  assert.equal(effects(w.dir).length, n, 'idempotent: later ticks add no effect and no probe');
+  assert.equal(writes().length, n, 'idempotent: later ticks add no effect and no probe (the read-only observation of the owner merge aside)');
   assert.ok(!effects(w.dir).some((e) => (e.argv ?? []).includes('merge')), 'nothing merges');
   // the journal carries the exact-head binding of every op
   // the DEFAULT strategy is Owner Merge (approved M1/M2: "prepares and validates"): one read-only validate child, never a merge

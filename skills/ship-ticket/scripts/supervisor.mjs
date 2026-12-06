@@ -107,7 +107,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 // ---- PR-6b merge (begin) ----
-import { mergeStep, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+import { mergeStep, observeOwnerMerge, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
 
@@ -288,6 +288,7 @@ const defaultDeps = () => ({
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
+  observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
@@ -1092,6 +1093,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       await admitRounds();
       out.held = held.length ? Object.fromEntries(held.map((h) => [h.id, h.reason])) : undefined;
       ctx.taskGate = null;
+      // ASTF-157: an Owner Merge hand-off stays awaiting until the owner's merge is OBSERVED (one bounded read-only GitHub read per tick through
+      // merge-ops' existing probe); the recorded merge commit is what releases a dependent. Advisory: a failure never Blocks
+      for (const t of w.manifest.tickets) {
+        if (J.doc.ship_ready[t.key]?.merge !== 'awaiting_owner_merge' || J.doc.blocked[t.key] || stepped.has(t.key)) continue;
+        try { out.tickets[t.key] = await observeOwnerMerge(J, ctx, t); } catch (e) { out.tickets[t.key] = { observe_failed: e.code ?? e.message }; }
+      }
       reconcile();
       await cleanupPass(J, w.manifest, deps, out);
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
