@@ -18,7 +18,7 @@
  */
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { gateReview, canonicalProvider } from './gate.mjs';
+import { gateReview, canonicalProvider, reviewRecordsOf, findingRecurrence } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
@@ -167,6 +167,8 @@ export function unitReviewGate(E, input, candidate) {
   if (auditOn(S)) policy.recordVerdicts = true; // W3-record: engine-set from the bound DAG, never from the input
   const R = S.unit_reviews[u], rv = reviewStates(S, states)[u];
   const { approved_plan_digest: _a, dag_digest: _d, base_commit: _b, unit: _u, ...review } = input;
+  // ASTF-136: a unit's third occurrence of a finding opens no repair either; its RCA is the same succession generation
+  policy.rcaFirst = { records: reviewRecordsOf(S), generations: S.succession?.generations ?? [] };
   const v = gateReview({ ...review, state: { builders: S.builders, frozen_candidate: ev.id, review_chain: R.chain } }, policy);
   const bind = { unit: u, evidence_id: ev.id, tree_candidate: ev.candidate_id, base_commit: ev.binding.base_commit,
     approved_plan_digest: S.plan_digest, dag_digest: S.dag_digest, risky: risk.risky, risk_labels: risk.labels };
@@ -192,6 +194,9 @@ function original(E, input, u, rv, v, bind, candidate) {
       + 'once status shows nothing live, re-append a distinct RETRY (owner or factory, e.g. with a timestamp)'], { judgment_point: true });
     if (!retry) return no('retry_unauthorized', [`unit ${u} review ${rv.review_execution} is terminal; a new unit review needs a RUN-STATE RETRY `
       + `{ review_execution: ${rx}, predecessor: ${rv.review_execution}, authorized_by }`]);
+    // ASTF-136 (BRD 12.8): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
+    const due = findingRecurrence(reviewRecordsOf(S), S.succession?.generations).needs_rca;
+    if (due.length) return no('rca_required', [`finding ${due.map(k => k.key).join(', ')} failed review ${due[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
     // ASTF-133: as at the final gate, a factory RETRY never re-reviews unit evidence that already FAILed (change the work first)
     const evidence = S.unit_checks?.[u]?.evidence?.id;
     if (classedAuthority(S) && actorClass(retry.authorized_by) === 'factory'
@@ -243,7 +248,8 @@ function original(E, input, u, rv, v, bind, candidate) {
   if (record.outcome === 'FAIL' && !opensNow) {
     return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: [v.record.overflow ? 'overflow FAIL: no repair opens'
       : S.freeze ? 'a unit FAIL after the REVIEW freeze opens no repair'
-      : 'FAIL with no finding to fix: no repair opens', 'continuing needs an owner RETRY linked to this execution'] };
+      : v.rca_required ? `finding ${v.rca_required.join(', ')} failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first`
+      : 'FAIL with no finding to fix: no repair opens', v.rca_required ? 'then an owner or factory RETRY linked to this execution' : 'continuing needs an owner RETRY linked to this execution'] };
   }
   return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record, ...(opensNow ? { repair: { id: `repair-${rx}`, write_set: [...write_set] } } : {}) };
 }

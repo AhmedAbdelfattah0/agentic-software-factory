@@ -16,7 +16,7 @@
  *         harness; no checkout node_modules ancestor; no declared environment -> red_baseline_missing (Blocked); a declared
  *         setup prepares the base worktree (base dependencies, never the checkout's), a failing setup refuses
  *   P4-8  crash at each point of the transition: exactly one authoritative generation; --prepare retains the pre-rebase head
- *   P4-9  two unsuccessful rounds -> a further review-opening generation needs an RCA record (no review-reset loophole)
+ *   P4-9  a finding's third failed review -> a further review-opening generation needs an RCA record (no review-reset loophole)
  *   P4-10 guards: a run without the flag keeps its frozen route, wording and refusals; DAG validation; the policy twin
  *   P4-11 units: two consecutive base moves rebind unit evidence; re-checks spend no ceiling and count no storm
  */
@@ -369,7 +369,7 @@ test('P4-8b --prepare before a destructive rebase retains the pre-rebase head; t
   assert.equal(o.sha(g.out.generation.git.retained_ref), preRebase, 'the rewritten predecessor commit stays reachable');
 });
 
-test('P4-9 real FAIL rounds across generations: a moved base never ships an unfinished review line; the third review needs an RCA', { skip: SKIP }, (t) => {
+test('P4-9 real FAIL rounds across generations: a moved base never ships an unfinished review line; the third occurrence of one finding needs an RCA', { skip: SKIP }, (t) => {
   const { fx, o } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } },
     fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } }, fix2: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 2\n' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
@@ -389,14 +389,28 @@ test('P4-9 real FAIL rounds across generations: a moved base never ships an unfi
   refused(fx.gate('review', failReview('rx2', c, 'src/impl.mjs', fx.prompt('fix2'))), 'retry_unauthorized'); // without generation: 1
   ok(fx.gate('review', { ...failReview('rx2', c, 'src/impl.mjs', fx.prompt('fix2')), generation: 1 }), 'round 2: the generation-authorized original FAILs');
   ok(fx.cli('drive'), 'repair 2');
-  // two unsuccessful rounds: a further generation that opens a review needs an RCA; nothing reset the count
+  // ASTF-136 (BRD 12.8): two unsuccessful rounds on the SAME finding are not yet a third occurrence: the next generation needs no RCA
   chmodSync(join(fx.repo, 'src', 'impl.mjs'), 0o755);
-  refused(succeed(fx, { kind: 'mode', reason: 'exec bit', paths: ['src/impl.mjs'] }), 'rca_required');
-  const g2 = succeed(fx, { kind: 'mode', reason: 'exec bit', paths: ['src/impl.mjs'], rca: { differs: 'record the mode bit as its own generation instead of a third identical review', evidence: ['rx2 finding F1'] } });
-  ok(g2);
-  assert.equal(g2.out.generation.rounds_before, 2);
-  assert.deepEqual(g2.out.generation.rca.evidence, ['rx2 finding F1']);
-  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'the chain is append-only across generations');
+  const g2 = succeed(fx, { kind: 'mode', reason: 'exec bit' , paths: ['src/impl.mjs'] });
+  ok(g2, 'two occurrences of one finding: no RCA yet');
+  assert.equal(g2.out.generation.rounds_before, 2, 'the failed-round total stays telemetry');
+  assert.equal(g2.out.generation.rca, undefined);
+  // the third occurrence of the same finding (same class and path, however reworded) requires the RCA, and the RCA answers it
+  const c3 = candidate(fx, stateOf(fx));
+  ok(fx.gate('review', { ...failReview('rx3', c3, 'src/impl.mjs', fx.prompt('fix2')), generation: 2 }), 'round 3: the same finding fails again');
+  assert.equal(stateOf(fx).repairs.filter(r => r.review_execution === 'rx3').length, 0, 'the third occurrence opens no ordinary repair (BRD 12.8): the RCA comes first');
+  writeFileSync(join(fx.repo, 'src', 'impl.mjs'), IMPL_V2 + '// the different path\n');
+  // a RETRY is no way past the third occurrence either: the RCA (a generation) comes first
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx4', predecessor: 'rx3', authorized_by: 'factory:bounded-retry' });
+  refused(fx.gate('review', failReview('rx4', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix2'))), 'rca_required');
+  refused(succeed(fx, { kind: 'correction', reason: 'different path', paths: ['src/impl.mjs'] }), 'rca_required');
+  refused(succeed(fx, { kind: 'correction', reason: 'different path', paths: ['src/impl.mjs'], rca: { differs: 'x', evidence: ['y'], finding_keys: ['not-a-due-finding@src/none'] } }), 'bad_input'); // an RCA answers a finding that is due
+  refused(succeed(fx, { kind: 'correction', reason: 'different path', paths: ['src/impl.mjs'], rca: { differs: 'x', evidence: ['y'], finding_keys: [] } }), 'bad_input');
+  const g3 = succeed(fx, { kind: 'correction', reason: 'different path', paths: ['src/impl.mjs'], rca: { differs: 'change the engineering approach, not the wording of the same patch', evidence: ['rx3 finding F1, third occurrence'] } });
+  ok(g3);
+  assert.deepEqual(g3.out.generation.rca.evidence, ['rx3 finding F1, third occurrence']);
+  assert.deepEqual(g3.out.generation.rca_answered, ['rx1:original', 'rx2:original', 'rx3:original'], 'the RCA answers the failed reviews of the finding it was required for');
+  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 3, 'the chain is append-only across generations');
 });
 
 test('P4-10 guards: a run without the flag keeps the frozen route, refusals and wording; DAG validation', { skip: SKIP }, (t) => {

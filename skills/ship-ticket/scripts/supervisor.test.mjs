@@ -11,12 +11,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findingRecurrence } from './gate.mjs';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS, HONOURED_AUTHORITY_EVENTS, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 /** A retired waiver (ASTF-133): honoured by nothing, still refused everywhere the supervisor could write it. */
 const WAIVER = RETIRED_AUTHORITY_EVENTS[1];
-import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
 import * as SUP_ATT from './engine-attempts.mjs';
 import { prepareAgentTask } from './carrier.mjs';
@@ -167,7 +168,8 @@ test('Automatic Merge without publication is refused up front (owner Q3: nothing
 });
 
 test('routing: every review leg and the RCA run on modelMap[tier] of their route (tier strong); drive carries no model (the engine routes it)', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession' } } }]);
+  // T1 reviews twice (the same finding fails twice: no RCA yet); T3 starts at its finding's third occurrence: the one RCA
+  const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' } } }, { key: 'T3', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession' } } }]);
   await settleAll(dir);
   const agents = effects(dir).filter((e) => e.kind === 'agent');
   // original: primary, second, reconcile; confirmation: primary, second (no reconciliation); then one RCA
@@ -190,14 +192,15 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
 // ------------------------------------------------------------------------------------------------- crash recovery
 
 const BOUNDARIES = ['after-tick-start', 'after-intent', 'after-receipt', 'after-pid', 'after-release', 'after-acted'];
-/** A wave whose run reaches every op kind: T1 drive -> review (FAIL) -> repair drive -> confirmation (FAIL) -> RCA -> succeed; T2 the PASS path to gate ship-ready. */
-const FULL = () => [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession' } } }, { key: 'T2' }];
+/** A wave whose run reaches every op kind: T1 drive -> review (FAIL) -> repair drive -> confirmation (FAIL) -> RETRY owed; T2 the PASS path to gate ship-ready; T3 a finding at its third occurrence -> RCA -> succeed. */
+const FULL = () => [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' } } }, { key: 'T2' }, { key: 'T3', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession' } } }];
 const tally = (dir) => { const m = {}; for (const e of effects(dir)) { const k = `${e.ticket}:${kindOf(e)}`; m[k] = (m[k] ?? 0) + 1; } return m; };
 test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, async (t) => {
   const base = world(t, FULL());
   const B = await settleAll(base);
   const baseline = tally(base);
-  assert.equal(B.blocked.T1.code, 'not_a_repo', 'PR-4b: the real succeed adapter runs the engine; this fake world has no engine run, so the engine refuses');
+  assert.equal(B.blocked.T3.code, 'not_a_repo', 'PR-4b: the real succeed adapter runs the engine; this fake world has no engine run, so the engine refuses');
+  assert.equal(B.blocked.T1.code, 'authority_required', 'the same finding failed twice: no RCA, the further round is the owner\'s RETRY');
   assert.ok(B.ship_ready.T2);
   const kinds = new Set(Object.values(B.ops).map((o) => o.op));
   for (const k of ['drive', 'review.primary', 'review.second', 'review.reconcile', 'review', 'confirmation.primary', 'confirmation.second', 'confirmation', 'rca', 'succeed', 'gate.ship-ready'])
@@ -218,8 +221,8 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
       const J = await settleAll(dir);
       const got = tally(dir);
       for (const [k, c] of Object.entries(got)) assert.ok(c <= (baseline[k] ?? 0), `${b}:${n}: ${k} ran ${c} times, ${baseline[k] ?? 0} without a crash`);
-      for (const key of ['T1', 'T2']) {
-        const same = key === 'T2' ? Boolean(J.ship_ready.T2) : J.blocked.T1?.code === 'not_a_repo';
+      for (const key of ['T1', 'T2', 'T3']) {
+        const same = key === 'T2' ? Boolean(J.ship_ready.T2) : J.blocked[key]?.code === (key === 'T1' ? 'authority_required' : 'not_a_repo');
         if (same) continue;
         assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
         assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
@@ -350,9 +353,17 @@ test('ASTF-142: a first dispatch interrupted before its release is re-released o
   assert.equal(count(dir, (e) => e.ticket === 'B' && e.kind === 'drive'), 1, 'released once, under the same op id');
 });
 
+// ASTF-136 (BRD 12.8, 12.11): review-chain records as the real gate writes them, to seed a ticket's failure history
+const KEY_A = 'unclassified@src/a.txt', KEY_B = 'unclassified@src/b.txt';
+const origFail = (rx, id, key) => ({ review_execution: rx, kind: 'original', outcome: 'FAIL', fix_findings: [id], findings: [{ id, paths: [key.split('@')[1]], disposition: 'fix', finding_key: key }] });
+const confFail = (rx, ...keys) => ({ review_execution: rx, kind: 'confirmation', outcome: 'FAIL', finding_keys: keys });
+const repair = (rx) => ({ review_execution: rx, kind: 'repair' });
+/** The same finding failing three times, the last two reworded (other ids): A, A-reworded, A. */
+const THIRD_A = [origFail('rx-1', 'f1', KEY_A), repair('rx-1'), confFail('rx-1', KEY_A), origFail('rx-2', 'F-reworded', KEY_A)];
+
 test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing a (retired) waiver -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'terminal' },
-    { key: 'T2', phase: 'confirmation_fail', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL' }, { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL' }],
+    { key: 'T2', phase: 'confirmation_fail', chain: THIRD_A,
       behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession', authority: [WAIVER] } } },
     { key: 'T3' }]);
   const J = await settleAll(dir);
@@ -364,27 +375,45 @@ test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an 
   assert.ok(!JSON.stringify(J).match(new RegExp(`"event":"(${AUTHORITY_EVENTS.join('|')})"`)), 'no authority event in the journal');
 });
 
-test('two failed rounds -> RCA -> a different evidence-backed path (succession; an engine refusal -> Blocked); no third review (§14.4 #9)', { skip: SKIP }, async (t) => {
+test('a finding failing review a third time -> RCA -> a different evidence-backed path (succession; an engine refusal -> Blocked); no further review (§14.4 #9)', { skip: SKIP }, async (t) => {
   const different = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture instead of patching the parser', path: 'succession' };
-  const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: different } }, { key: 'T2' }]);
+  const dir = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: different } }, { key: 'T2' }]);
   const J = await settleAll(dir);
-  assert.equal(failedRounds(readState(dir, 'T1')), 2);
-  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent' && e.leg === 'primary'), 2, 'original + confirmation: no third review');
+  assert.equal(failedRounds(readState(dir, 'T1')), 3, 'the failed-round total is telemetry; the stop is the finding\'s third occurrence');
+  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent' && e.leg === 'primary'), 0, 'no further review of the recurring finding');
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent' && e.leg === 'rca'), 1, 'one RCA');
   assert.equal(J.blocked.T1.code, 'not_a_repo', 'the default adapter ran run-engine succeed, which refused (no engine run in this world)');
   assert.deepEqual(J.blocked.T1.rca, different, 'the RCA record (what differs and why) is attached');
   assert.ok(J.ship_ready.T2, 'independent ticket continued, no owner interruption');
   // with a succession executor (PR-4b) the different path proceeds; a same-approach RCA is Blocked instead
-  const dir2 = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: different } }]);
+  const dir2 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: different } }]);
   const calls = [];
   const J2 = await settleAll(dir2, { succeed: async (tk, rec) => { calls.push([tk.key, rec.differs]); return { generation: 2 }; } });
   assert.deepEqual(calls, [['T1', different.differs]]);
   assert.equal(J2.blocked.T1, undefined);
-  const dir3 = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: { hypothesis: 'h', evidence: [], differs: 'retry the same patch', path: 'succession' } } }]);
+  const dir3 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: { hypothesis: 'h', evidence: [], differs: 'retry the same patch', path: 'succession' } } }]);
   assert.equal((await settleAll(dir3)).blocked.T1.code, 'recovery_no_different_path');
 });
 
-test('PR-4b seam smoke (fake providers): after two failed rounds the RCA path calls the REAL run-engine succeed; the engine records one generation carrying the RCA', { skip: SKIP }, async (t) => {
+test('ASTF-136: A then unrelated B needs no RCA; A, A-reworded, A needs one, the third occurrence arriving after a restart', { skip: SKIP }, async (t) => {
+  const both = { review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', fix_findings: ['f1', 'f2'],
+    findings: [{ id: 'f1', paths: ['src/a.txt'], disposition: 'fix', finding_key: KEY_A }, { id: 'f2', paths: ['src/b.txt'], disposition: 'fix', finding_key: KEY_B }] };
+  const rca = { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
+  const dir = world(t, [
+    { key: 'T1', phase: 'confirmation_fail', chain: [both, repair('rx-1'), confFail('rx-1', KEY_B)] },
+    { key: 'T2', phase: 'confirmation_fail', chain: [origFail('rx-1', 'f1', KEY_A), repair('rx-1'), confFail('rx-1', KEY_A)], behaviour: { rca } }]); // A twice
+  await settleAll(dir);
+  const rcas = (k) => count(dir, (e) => e.ticket === k && e.kind === 'agent' && e.leg === 'rca');
+  assert.deepEqual([rcas('T1'), rcas('T2')], [0, 0], 'no finding has failed three times: no RCA, nothing recounted across tickets');
+  // the supervisor restarts (a new settle over the engine state on disk); T2's reworded finding fails a third time meanwhile
+  assert.equal(journal(dir).blocked.T2.needs, 'RETRY', 'the further round is the RETRY the owner (or the factory) writes');
+  const J = journal(dir); delete J.blocked.T2; writeFileSync(journalFile(dir), JSON.stringify(J)); // that RETRY is written; the ticket continues
+  const S = readState(dir, 'T2'); S.review_chain.push(origFail('rx-2', 'F-reworded', KEY_A)); writeState(dir, 'T2', S);
+  await settleAll(dir);
+  assert.deepEqual([rcas('T1'), rcas('T2')], [0, 1], 'only the third occurrence of the same finding runs the RCA');
+});
+
+test('PR-4b seam smoke (fake providers): after the third failed review of one finding the RCA path calls the REAL run-engine succeed; the engine records one generation carrying the RCA', { skip: SKIP }, async (t) => {
   // a real succession run: reviewed, then an in-scope correction in the work tree (what the RCA's different path changed)
   const fx = fixture(t, { config: { width: 1, base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] },
     testCommands: { unit: { cmd: process.execPath, args: ['-e', ''] } } }, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
@@ -392,11 +421,11 @@ test('PR-4b seam smoke (fake providers): after two failed rounds the RCA path ca
   for (const [cmd, flags] of [['init', { dag: fx.dagFile }], ['drive', {}]]) { const r = fx.cli(cmd, flags); assert.equal(r.status, 0, r.stdout + r.stderr); }
   const rv = fx.gate('review', passReview('rx1', fx.candidate()));
   assert.equal(rv.status, 0, rv.stdout + rv.stderr);
+  fx.editState((S) => { S.review_chain.push(...THIRD_A); }); // the finding's history the engine and the supervisor both read: its third occurrence
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'a2: the different path');
   // the supervisor's world: the same ticket key and run id, its worktree the real engine repository
   const rca = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture instead of patching the parser', path: 'succession' };
-  const fail = (kind) => ({ review_execution: 'rx1', kind, outcome: 'FAIL', fix_findings: ['f1'] });
-  const dir = world(t, [{ key: 'T-1', phase: 'terminal', chain: [fail('original'), { review_execution: 'rx1', kind: 'repair' }, fail('confirmation')], behaviour: { rca } }]);
+  const dir = world(t, [{ key: 'T-1', phase: 'terminal', chain: THIRD_A, behaviour: { rca } }]);
   const M = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   Object.assign(M.tickets[0], { worktree: fx.repo, run_id: 'run-1' });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(M));
@@ -1132,7 +1161,7 @@ test('real run lock held (as the sweep reconcile holds it): the drive records no
   void r;
 });
 
-test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> confirmation FAIL -> RCA; a collect under a held run lock is re-collected once', { skip: SKIP, timeout: 600000 }, async (t) => {
+test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> confirmation FAIL (no RCA at the second occurrence); a collect under a held run lock is re-collected once', { skip: SKIP, timeout: 600000 }, async (t) => {
   const w = realWave(t, {}, { a: { write: { 'src/a.txt': 'a1' } }, 'repair-rx-1': { write: { 'src/a.txt': 'fixed' } } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // returns once the drive has finished, before its settle
   const c1 = w.fx.candidate();
@@ -1161,8 +1190,14 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   const c2 = w.fx.candidate();
   w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still reproduces' });
   w.art('second-confirmation', { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'x' });
-  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'rca'));
+  await w.run((J) => J.blocked['T-1']);
   assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL']]);
+  // ASTF-136: the real gate recorded the finding's key and the confirmation's failed fix; the same finding failing twice is not yet an RCA (BRD 12.8)
+  const rec = findingRecurrence(w.S().review_chain);
+  assert.deepEqual(rec.keys.map((k) => [k.key, k.occurrences]), [['unclassified@src/a.txt', 2]], 'the one finding failed twice');
+  assert.deepEqual(rec.needs_rca, []);
+  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 0, 'no RCA at the second occurrence');
+  assert.equal(w.J().blocked['T-1'].needs, 'RETRY', 'the further round is an owner RETRY');
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 2, 'no third review');
 });
 

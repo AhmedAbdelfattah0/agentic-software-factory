@@ -264,6 +264,7 @@ function review({ S, X, at }) {
   if (last.kind === 'original' && last.outcome === 'FAIL') {
     if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only an owner RETRY continues', ev, { code: 'review_terminal' });
     if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: only an owner RETRY continues', ev, { code: 'review_fail_no_repair' });
+    if (Array.isArray(last.write_set) && !last.write_set.length) return P('REVIEW', 'not_accepted', 'a finding failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first', ev, { code: 'rca_required' });
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });

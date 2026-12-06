@@ -39,7 +39,7 @@
  *                                              PR), each a journal op with its own classifier; then (PR-6b) merge-ops.mjs
  *                                              mergeStep per the persisted strategy (Owner Merge: validate and record
  *                                              awaiting_owner_merge; Automatic Merge: scope, the recorded publication, merge op)
- *   stop after two failed review rounds     -> an RCA op (routed agent task) -> a different evidence-backed path ->
+ *   a finding's third failed review         -> an RCA op (routed agent task) -> a different evidence-backed path ->
  *                                              `succeed` (PR-4b: run-engine succeed --plan, then the record with the RCA;
  *                                              a refusal -> ticket Blocked), else ticket Blocked
  *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
@@ -91,6 +91,7 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
+import { findingRecurrence, reviewRecordsOf } from './gate.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
@@ -146,8 +147,6 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 /** D10: outcomes of a finished op that carry a valid result (an agent that exited 0, an engine command that recorded its own). */
 const VALID_OUTCOMES = new Set(['ran', 'collected', 'refused']);
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
-/** Two unsuccessful review rounds on a candidate line end the review/repair loop (§7.1 rule 2). */
-export const MAX_FAILED_ROUNDS = 2;
 /** The ONLY engine commands the supervisor launches. None of them writes RUN-STATE. */
 export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
 /** The engine commands nextStep may name that the supervisor launches as ops (gate review is the collect op). */
@@ -196,7 +195,7 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
   };
   const plan = call(['--plan', 'true']).transition;
   const record = { kind: plan.kind, reason: `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`, ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
-    rca: { differs: rca.differs, evidence: rca.evidence } };
+    rca: { differs: rca.differs, evidence: rca.evidence, ...(Array.isArray(rca.finding_keys) && rca.finding_keys.length ? { finding_keys: rca.finding_keys } : {}) } };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
@@ -360,8 +359,10 @@ const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === ke
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
 const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
-/** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). */
+/** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). Telemetry: the RCA stop is per finding (needsRca). */
 export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
+/** ASTF-136 (BRD 12.8, 12.11): the findings on their third occurrence since their last RCA, from the engine's own review chain and generations. */
+const needsRca = (S) => findingRecurrence(reviewRecordsOf(S), S?.succession?.generations).needs_rca;
 const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution === c.rx && r.kind === c.kind);
 
 // ---------------------------------------------------------------------------------------------------- launch ops
@@ -808,14 +809,17 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
 
 // ---------------------------------------------------------------------------------------------------- recovery (§7.1)
 
-/** After two failed rounds: one RCA op (routed agent task); its record decides succession (PR-4b) or ticket-local Blocked. */
+/** After a finding's third failed review (ASTF-136): one RCA op (routed agent task); its record decides succession (PR-4b) or ticket-local Blocked. */
 async function recover(J, ctx, t, S) {
-  const rx = (S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx';
+  // one RCA per set of findings at their third occurrence: a later threshold (another finding, a later occurrence) is a new op, never the recorded one
+  const due = createHash('sha256').update(JSON.stringify(needsRca(S).map((k) => [k.key, k.occurrences]))).digest('hex').slice(0, 8);
+  const rx = `${(S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx'}-${due}`;
   const id = opId(ctx.repo(t), t.key, 'rca', rx);
   const o = J.op(id);
   if (!o) {
     const findings = (S?.review_chain ?? []).filter((r) => r.outcome === 'FAIL').map((r) => ({ kind: r.kind, review_execution: r.review_execution, fix_findings: r.fix_findings ?? [], candidate_id: r.candidate_id ?? null }));
-    const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`, `Two review rounds failed on ${rx}. Findings: ${JSON.stringify(findings)}.`,
+    const recurring = needsRca(S).map(({ key, occurrences, approaches }) => ({ key, occurrences, approaches }));
+    const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`, `The same finding failed review a third time (${rx}). Recurring: ${JSON.stringify(recurring)}. Failed rounds: ${JSON.stringify(findings)}.`,
       'Reply with ONLY JSON { "hypothesis": string, "evidence": [string], "differs": string (what the new path changes vs the failed approach and why the evidence supports it), "path": "succession" | "blocked" }.', ''].join('\n\n');
     return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
       route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } }) };
@@ -834,7 +838,7 @@ async function recover(J, ctx, t, S) {
   if (s) return { waiting: 'succession unsettled' }; // settle() resolves an interrupted call (ambiguous, bounded)
   await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'succeed', gen: rx, rca_op: id });
   try {
-    const result = await ctx.deps.succeed(t, record);
+    const result = await ctx.deps.succeed(t, { ...record, finding_keys: needsRca(S).map((k) => k.key) });
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
@@ -855,8 +859,7 @@ async function stepTicket(J, ctx, t) {
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
   // a ticket of another version is parked, never driven, published or merged by this code
   try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
-  const rounds = failedRounds(S);
-  if (rounds >= MAX_FAILED_ROUNDS) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
+  if (needsRca(S).length) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
   const engineRun = async (cmd, input, extra = []) => {
