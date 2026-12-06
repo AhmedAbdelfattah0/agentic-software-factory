@@ -454,15 +454,36 @@ function dispositionGaps(f, d, label) {
   return gaps;
 }
 /**
+ * ASTF-128 (BRD 12.3): one canonical spelling of a '<provider>:<model>[:<suffix>]' identity, so a different SPELLING of the same
+ * served model is never a second reviewer: the provider's vendor name is its carrier id (anthropic -> claude, openai -> codex),
+ * case never matters, and a dated snapshot of a model (`-YYYYMMDD`) is that model. Anything else stays exact (a different model
+ * is distinct). The supervisor stamps the reviewer identity from the launch itself; this is the gate's backstop for any other
+ * route that supplies one.
+ */
+const PROVIDER_ALIASES = Object.freeze({ anthropic: 'claude', openai: 'codex' });
+export function canonicalIdentity(id) {
+  if (!nonEmpty(id)) return id;
+  const [provider, model, ...rest] = id.trim().toLowerCase().split(':');
+  const p = PROVIDER_ALIASES[provider] ?? provider;
+  return model === undefined ? p : [p, model.replace(/-\d{8}$/, ''), ...rest].join(':');
+}
+/** The canonical provider of an identity (the cross-model rule of a risky unit compares this, never the spelling). */
+export const canonicalProvider = (id) => String(canonicalIdentity(id)).split(':')[0];
+/**
  * Identities are '<provider>:<model>' (builders, from the engine's real dispatches); a reviewer
  * identity that equals a builder identity or extends it with ':<suffix>' is that builder.
  */
-const sameIdentity = (a, b) => nonEmpty(a) && nonEmpty(b) && (a === b || a.startsWith(b + ':') || b.startsWith(a + ':'));
+const sameIdentity = (a, b) => {
+  if (!nonEmpty(a) || !nonEmpty(b)) return false;
+  const x = canonicalIdentity(a), y = canonicalIdentity(b);
+  return x === y || x.startsWith(y + ':') || y.startsWith(x + ':');
+};
 /**
  * Two reviewers are one when their identities are the same or share '<provider>:<model>' (a role
  * suffix such as ':primary' and ':second' does not make the same model a second reviewer).
  */
-const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b) && a.split(':').slice(0, 2).join(':') === b.split(':').slice(0, 2).join(':'));
+const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b)
+  && canonicalIdentity(a).split(':').slice(0, 2).join(':') === canonicalIdentity(b).split(':').slice(0, 2).join(':'));
 const DEFAULT_MODEL = ':provider-default';
 /**
  * The builder `identity` names, if any. A builder recorded as '<provider>:provider-default' ran the
@@ -471,7 +492,7 @@ const DEFAULT_MODEL = ':provider-default';
  */
 const builderOf = (state, identity) => (state.builders ?? []).find((b) => sameIdentity(identity, b?.identity)
   || (nonEmpty(identity) && nonEmpty(b?.identity) && b.identity.endsWith(DEFAULT_MODEL)
-    && identity.startsWith(b.identity.slice(0, -DEFAULT_MODEL.length) + ':')));
+    && canonicalIdentity(identity).startsWith(canonicalIdentity(b.identity).slice(0, -DEFAULT_MODEL.length) + ':')));
 
 /**
  * Accept an original review (primary + second opinion + reconciliation) or a confirmation of its repair.
