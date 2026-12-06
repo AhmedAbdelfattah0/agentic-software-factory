@@ -682,11 +682,11 @@ export function redRunner(config, name) {
 
 /**
  * Risk evidence with `red_accepted` derived from accepted RED gates in engine state and `exists`
- * from the `exists(path)` probe (engine-io.mjs evidenceExists), never from input.
+ * from the `exists(path)` probe (engine-io.mjs evidenceExists), never from input. `stale(ev)` is true when the RED's spec bytes changed.
  */
-export const boundRiskEvidence = (S, list, exists) => list.map(e => ({ ...e,
+export const boundRiskEvidence = (S, list, exists, stale = () => true) => list.map(e => ({ ...e,
   // ASTF-184 (BRD 9.7, 14.4): a *-spec kind is satisfied only by an accepted RED of a named spec that declares that same kind and file
   // the kind comes from the bound DAG's named pin, never from the evidence (a plain-path pin lets gate input carry any extra key)
-  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => (S.nodes?.[ev.node]?.redSpecs ?? []).some(p => isObj(p) && p.file === e.path && p.kind === e.kind
+  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => !stale(ev) && (S.nodes?.[ev.node]?.redSpecs ?? []).some(p => isObj(p) && p.file === e.path && p.kind === e.kind
     && (ev.specs ?? []).some(s => s.file === p.file && s.name === p.name))),
   exists: typeof e.path === 'string' && e.path.length > 0 && exists(e.path) }));

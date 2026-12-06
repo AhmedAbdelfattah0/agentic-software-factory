@@ -400,8 +400,8 @@ export function citationRefusal(sec) {
  * so a done RED-bearing node with no done dependent had a spec rewritten after RED unchecked. A changed spec drops the
  * evidence (invalidateRed, recorded) and the node owes RED again: `gate red` re-establishes it (a spec restored to failing
  * bytes is accepted again; one that passes is spec_not_failing). A node with a done dependent keeps the
- * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here) unless its pins carry a risk-evidence
- * `kind` (ASTF-184: the credit must bind the spec bytes), and a moved
+ * drive's rules (checked when the dependent dispatched; a later spec repair is not re-judged here; a risk-evidence kind credit does re-bind
+ * the spec bytes, boundRiskEvidence), and a moved
  * config.base alone is not judged here (B02 binds the proof to the base instead: unbindStaleProof). -> null | red_missing refusal (every owed node, redOwed). Before the proof
  * the caller only skips the S1 evidence runner on it (gateShipReady reports red_missing with every other reason); after
  * the proof it is the refusal.
@@ -410,10 +410,7 @@ function leafRedRefusal(E) {
   const S = E.S, readers = new Map();
   const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
   for (const [d, n] of Object.entries(S.nodes)) {
-    // ASTF-184: a consumed node is re-judged only when its RED is credited as a risk-evidence kind (a kinded pin): that credit must bind the
-    // spec bytes the proof runs (a weakened spec loses it; a strengthened one regains it with one `gate red`). Other consumed RED keeps the drive's rules.
-    const kinded = (n.redSpecs ?? []).some(p => p?.kind !== undefined);
-    if (n.state !== 'done' || (consumed.has(d) && !kinded) || !(n.redSpecs ?? []).length) continue;
+    if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length) continue;
     const ev = S.gates?.red?.[d];
     if (!ev || typeof ev !== 'object' || !Object.hasOwn(S.gates.red, d)) continue;
     let what;
@@ -440,7 +437,10 @@ async function shipReadyGate(E, input, candidate) {
   // be invalidated between calls) and exists from the work tree (a git-ignored evidence file can go).
   const rebind = () => {
     const list = input.risk_evidence ?? S.risk_evidence;
-    if (list !== undefined) S.risk_evidence = boundRiskEvidence(S, list.map(({ kind, path }) => ({ kind, path })), io.evidenceExists(E.ctx.repoRoot));
+    // ASTF-184: a kind credit holds only while the accepted RED's spec bytes are unchanged (stale evidence earns nothing; restored bytes restore it)
+    const readers = new Map();
+    const stale = (ev) => { try { return Boolean(redChanges(E, ev, readers)?.changed.length); } catch { return true; } };
+    if (list !== undefined) S.risk_evidence = boundRiskEvidence(S, list.map(({ kind, path }) => ({ kind, path })), io.evidenceExists(E.ctx.repoRoot), stale);
   };
   const owed = leafRedRefusal(E); // ASTF-124: before rebind, so red_accepted is derived from what remains accepted
   rebind();

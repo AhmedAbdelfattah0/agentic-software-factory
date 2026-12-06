@@ -1252,7 +1252,10 @@ provider facts, not token budgets.
   `failure-path-spec`, `idempotency-spec`; migration, schema → `replay-check`,
   `rollback-compat-check`; ui → `parity-measurements`. Each needs a path, and
   kinds ending in `-spec` also need an accepted RED of a named `redSpecs` entry that declares that
-  kind (`{ file, name, kind }`) in that file; a RED of another spec or kind in the same file does not count (ASTF-184). Presence is checked in code;
+  kind (`{ file, name, kind }`) in that file; a RED of another spec or kind in the same file does not count (ASTF-184).
+  The credit holds only while that RED's spec bytes are unchanged (`missing_risk_evidence` otherwise; restoring the
+  bytes restores it). A strengthened spec needs a new accepted RED (outside succession RED runs on the work tree, so
+  after the implementation only a succession run's base-tree RED can re-earn it). Presence is checked in code;
   the reviewer judges adequacy. `red_accepted` and `exists` are re-derived on every
   `gate ship-ready` (the stored list too, when the input names none) and again after the proof
   ran, as are the graded artifact digests: a git-ignored evidence file or artifact is outside the
