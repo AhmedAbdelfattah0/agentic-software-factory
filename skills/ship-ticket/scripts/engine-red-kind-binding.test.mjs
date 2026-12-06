@@ -7,9 +7,8 @@
  *   K2  a spec of one kind satisfies only that kind; the other stays missing.
  *   K3  both kinds, each a named spec in the file, accepted -> no missing_risk_evidence; a spec rewritten to pass
  *       afterwards (stale RED, invalidated) -> missing again.
-
- *   K5  gate input cannot claim a kind: a plain-path pin plus input specs carrying `kind` earns nothing.
  *   K4  an unknown `kind` on a redSpecs entry is refused at init (fail closed).
+ *   K5  gate input cannot claim a kind: a plain-path pin plus input specs carrying `kind` earns nothing.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
