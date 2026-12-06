@@ -143,8 +143,8 @@ test('the hash restatement and --verify-quote are gone from the whole skill and 
 test('the two labelled owner items cannot be satisfied by a comment, a table cell, a bare none, a bare label, a placeholder or a neighbouring label', () => {
   const sec3 = (...lines) => narrative('T1', { replace: { 3: ['## 3. How it will work', 'Refused at once.', ...lines] } });
   const sec5 = (...lines) => narrative('T1', { replace: { 5: ['## 5. Risks & unknowns', 'None found.', ...lines, '**Decisions for the owner:** none.'] } });
-  for (const bad of ['<!-- Acceptance criteria: x -->', '| Acceptance criteria: | x |', 'Acceptance criteria: none', '**Acceptance criteria:**', 'Acceptance criteria: <what must be true>']) assert.deepEqual(codes(sec3(bad)), ['plan_acceptance_missing'], bad);
-  for (const bad of ['<!-- Security considerations: x -->', '| Security considerations: | x |', 'Security considerations: none', 'Security considerations: none: <why>', '**Security considerations:**', 'Security considerations: <who could abuse this>']) assert.deepEqual(codes(sec5(bad)), ['plan_security_considerations_missing'], bad);
+  for (const bad of ['<!-- Acceptance criteria: x -->', '| Acceptance criteria: | x |', 'Acceptance criteria: none', '**Acceptance criteria:**', 'Acceptance criteria: <what must be true>', '**Acceptance criteria:**\n- **Decisions for the owner:** none.', 'Acceptance criteria:\nsecurity considerations: x', 'Acceptance criteria: <!-- a > b -->', 'Acceptance criteria:\n| x | y |']) assert.deepEqual(codes(sec3(bad)), ['plan_acceptance_missing'], bad);
+  for (const bad of ['<!-- Security considerations: x -->', '| Security considerations: | x |', 'Security considerations: none', 'Security considerations: none: <why>', 'Security considerations: none: TBD', 'Security considerations: none —', 'Security considerations: none - <why>', '**Security considerations:**', 'Security considerations: <who could abuse this>']) assert.deepEqual(codes(sec5(bad)), ['plan_security_considerations_missing'], bad);
   for (const good of ['Acceptance criteria: - an empty input is refused', '**Acceptance criteria:**\n- an empty input is refused', '- Acceptance criteria: every other input behaves as before']) assert.deepEqual(codes(sec3(good)), [], good);
   for (const good of ['Security considerations: none: the change only rejects input earlier', '**Security considerations:** a caller without a session is refused']) assert.deepEqual(codes(sec5(good)), [], good);
 });
@@ -191,7 +191,7 @@ test('BRD 6.2 and 5.8-5.9: no per-ticket Plan Mode cycle, and no hash restated t
   assert.ok(plan.includes('stage them in the one native plan file, one section per ticket, and extract each section byte for byte'));
   assert.ok(plan.includes('There is never a Plan Mode cycle or an approval per ticket.'));
   assert.ok(plan.includes('then a technical Appendix, the last part of the unified plan, holding the table of each ticket\'s narrative digest, the attestation hash its final pre-approval `debate-check` printed and its DAG digest (the owner-facing batch summary above it carries no hash)'));
-  assert.ok(plan.includes('and extract each section byte for byte (the markers step 4 uses) into the relay\'s own out-dir'));
+  assert.ok(plan.includes('and extract each section byte for byte, between a `<!-- ticket KEY -->` line and a `<!-- end KEY -->` line'));
   assert.ok(skill.includes('carried forward unchanged; never recomputed after approval'));
   for (const f of ['scripts/brief.mjs']) assert.ok(!readFileSync(join(SKILL, f), 'utf8').includes('stated at ExitPlanMode'), `${f} still names the retired approval-text hash`);
   assert.ok(!cross.includes('state `attestation_sha256` in the text accompanying `ExitPlanMode`') && !skill.includes('in the text accompanying `ExitPlanMode`'));

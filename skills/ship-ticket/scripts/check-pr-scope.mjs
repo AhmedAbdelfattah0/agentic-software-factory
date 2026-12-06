@@ -392,12 +392,19 @@ export function planFormatProblems(text) {
     const head = new RegExp(`^(?:[-*]\\s+)?(?:\\*\\*)?${label}(?:\\*\\*)?\\s*:(?:\\*\\*)?\\s*`, 'i');
     const at = b.findIndex((l) => head.test(l.trim()));
     if (at < 0) return false;
-    const plain = (t) => t.trim().replace(/^[-*]\s+/, '').replace(/\*\*/g, '').trim();
-    const filled = (t) => { const v = plain(t); return v !== '' && !isPlaceholder(v) && !/^(none|n\/a|nothing)\.?$/i.test(v) && !/^(none|n\/a)\s*:\s*(<[^>]*>)?\s*$/i.test(v); };
+    // one normalised view of a value: comments dropped, list marker and bold removed
+    const plain = (t) => t.replace(/<!--.*?-->/g, '').trim().replace(/^[-*]\s+/, '').replace(/\*\*/g, '').trim();
+    const unfinished = (v) => v === '' || isPlaceholder(v) || /^<[^>]*>/.test(v) || /^[|>]/.test(v);
+    const filled = (t) => {
+      const v = plain(t);
+      if (unfinished(v)) return false;
+      const bare = /^(none|n\/a|nothing)\b\s*[:\u2014\u2013-]?\s*(.*)$/i.exec(v);
+      return !bare || !unfinished(bare[2].trim());
+    };
     const inline = b[at].trim().replace(head, '');
     if (plain(inline)) return filled(inline);
     const after = b.slice(at + 1).find((l) => l.trim());
-    return Boolean(after) && !/^\*\*[^*]+:\*\*|^[A-Z][A-Za-z ]+:\s/.test(after.trim()) && filled(after);
+    return Boolean(after) && !/^[A-Za-z][A-Za-z ]{2,40}:(\s|$)/.test(plain(after)) && filled(after);
   };
   if (!labelled('3', 'acceptance criteria')) add('plan_acceptance_missing', 'section 3 (How it will work) needs an `Acceptance criteria:` item with checkable statements');
   if (!labelled('5', 'security considerations')) add('plan_security_considerations_missing', 'section 5 needs a `Security considerations:` item in plain words (or `none: <why>`, the reason is required)');
