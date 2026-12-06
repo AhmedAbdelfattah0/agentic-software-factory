@@ -532,8 +532,13 @@ test('T7 usage errors exit 1 and write nothing; view always exits 0', async (t) 
 const CATALOG = SP.loadCatalog();
 const BOOLS = Object.entries(CATALOG.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
 const SEC_SPEC = 'spec/sec.test.mjs';
+const ADD_SPEC = { file: 'spec2/added.test.mjs', name: 'added:VAPT-API-01' };
+const ADD_SPEC_TEXT = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
+  + `test(${JSON.stringify(ADD_SPEC.name)}, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
+const ADDENDUM = { run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'add-1', authorized_by: 'owner', reason: 'more controls',
+  pairs: [{ boundary: 'added', control: 'VAPT-API-01', node: 'extra', specs: [ADD_SPEC] }] };
 /** A policy-2 run: node api writes one spec per pair (fails until src/impl.txt exists), node impl writes it; node extra owns spec2/ (addenda). */
-function secFx(t) {
+function secFx(t, { addSpec = false } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
@@ -543,10 +548,10 @@ function secFx(t) {
   const spec = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
     + `for (const id of ${JSON.stringify(ids)}) test(id, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SEC_SPEC], format: 'tap' } },
+    config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SEC_SPEC, ...(addSpec ? [ADD_SPEC.file] : [])], format: 'tap' } },
       securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }, { id: 'extra', writes: ['spec2'] }],
-    behaviour: { api: { write: { [SEC_SPEC]: spec } }, impl: { write: { 'src/impl.txt': 'done' } }, extra: { write: { 'spec2/added.test.mjs': '// added\n' } } } });
+    behaviour: { api: { write: { [SEC_SPEC]: spec } }, impl: { write: { 'src/impl.txt': 'done' } }, extra: { write: { [ADD_SPEC.file]: addSpec ? ADD_SPEC_TEXT : '// added\n' } } } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
   g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
   fx.review = (rx) => { const c = fx.candidate(); return passReview(rx, c, { primary: primaryReview(c, { rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' },
@@ -603,8 +608,75 @@ test('T10 policy 2: a reassessment of another candidate, or one taken before a t
   assert.match(phaseOf(v, 'REASSESS').reason, /addendum_set/);
   const d2 = drive(fx);
   const n = next(fx, { last: d2.file });
-  assert.ok(n.out.command?.cmd === 'gate reassess' || n.out.code === 'red_runner_ambiguous' || n.out.action === 'stop', n.stdout);
+  assert.ok(n.out.command?.cmd === 'gate red' || n.out.code === 'red_runner_ambiguous' || n.out.action === 'stop', n.stdout);
   assert.notEqual(n.out.action, 'dispatch', 'never a reviewer dispatch on a stale reassessment');
+});
+
+// ASTF-150 (BRD 9.8, 10.7, 14.8, 14.10): the RED evidence a trusted addendum owes is read from the engine's recorded slot, on the real engine.
+/** Policy-2 run with a trusted addendum whose spec must fail before node impl builds: api RED taken, addendum trusted, nothing else yet. */
+function addendumRun(t) {
+  const fx = secFx(t, { addSpec: true });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const d0 = drive(fx); // api and extra are built; impl waits on api's RED
+  ok(fx.gate('red', { node: 'api' }));
+  fx.appendRunState(ADDENDUM);
+  ok(fx.cli('resume')); // the engine observes (trusts) the addendum line
+  return { fx, d0 };
+}
+
+test('ASTF-150 an addendum RED slot: absent -> next names gate red for it before any drive; recorded and binding -> continuation; stale -> renewed', { skip: WIN_SKIP }, async (t) => {
+  const { fx, d0 } = addendumRun(t);
+
+  // absent: the gate never recorded this addendum's RED; it must be taken before drive builds what its spec fails against
+  let n = next(fx, { last: d0.file });
+  assert.deepEqual(step(n), { phase: 'RED', action: 'run', cmd: 'gate red', role: null });
+  assert.deepEqual(n.out.command.input, { node: 'extra', command: 'unit', addendum: 'add-1' });
+  assert.equal(phaseOf(view(fx, { last: d0.file }).out, 'RED').code, 'red_addendum_owed');
+
+  // recorded and binding: continuation (the map's presence alone was never the evidence)
+  ok(fx.gate('red', n.out.command.input));
+  const d1 = drive(fx);
+  assert.equal(d1.r.out.outcome, 'done', d1.r.stdout);
+  const v = view(fx, { last: d1.file }).out;
+  assert.equal(phaseOf(v, 'RED').state, 'accepted', JSON.stringify(phaseOf(v, 'RED')));
+  assert.ok(phaseOf(v, 'RED').evidence.some(e => e.pointer.includes('red_addendum')), 'the slot is cited');
+  assert.equal(step(next(fx, { last: d1.file })).cmd, 'gate reassess');
+
+  // stale: a pinned spec's recorded bytes no longer match -> renewal by the same gate, a targeted fresh proof
+  fx.editState((S) => { S.gates.red_addendum['add-1/extra'].spec_digests[ADD_SPEC.file] = 'sha256:moved'; });
+  assert.equal(phaseOf(view(fx, { last: d1.file }).out, 'RED').code, 'red_addendum_stale');
+  n = next(fx, { last: d1.file });
+  assert.deepEqual(step(n), { phase: 'RED', action: 'run', cmd: 'gate red', role: null });
+  assert.equal(n.out.command.input.addendum, 'add-1');
+});
+
+// Codex review of ASTF-150: while ordinary RED is also owed, can a drive build the implementation past an outstanding addendum RED?
+test('ASTF-150 the ordinary RED barrier holds the implementation while node RED and addendum RED are both outstanding', { skip: WIN_SKIP }, async (t) => {
+  const fx = secFx(t, { addSpec: true });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  drive(fx); // api and extra are built; impl waits on api's RED
+  fx.appendRunState(ADDENDUM); ok(fx.cli('resume'));
+  const d = drive(fx); // node RED of api still owed, addendum RED owed: a drive here must not build impl
+  assert.equal(fx.readState().nodes.impl.state, 'pending', 'impl is held by the RED barrier of api');
+  assert.equal(existsSync(join(fx.repo, 'src', 'impl.txt')), false, 'the implementation did not land');
+  let n = next(fx, { last: d.file });
+  assert.equal(n.out.command?.cmd, 'gate red', 'node RED is named first');
+  assert.equal(n.out.command.input.addendum, undefined);
+  ok(fx.gate('red', n.out.command.input));
+  n = next(fx, { last: d.file });
+  assert.deepEqual(n.out.command.input, { node: 'extra', command: 'unit', addendum: 'add-1' }, 'then the addendum RED, before any drive');
+  ok(fx.gate('red', n.out.command.input)); // the spec still fails: impl has not been built
+});
+
+test('ASTF-150 a slot that does not name every spec the addendum pins is stale, and a slot of no trusted addendum is never evidence', { skip: WIN_SKIP }, async (t) => {
+  const { fx, d0 } = addendumRun(t);
+  ok(fx.gate('red', { node: 'extra', command: 'unit', addendum: 'add-1' }));
+  const d = drive(fx);
+  fx.editState((S) => { S.gates.red_addendum['add-1/extra'].specs = []; });
+  assert.equal(phaseOf(view(fx, { last: d.file }).out, 'RED').code, 'red_addendum_stale');
+  fx.editState((S) => { delete S.gates.red_addendum['add-1/extra']; S.gates.red_addendum['add-9/extra'] = { specs: [ADD_SPEC], spec_digests: {} }; });
+  assert.equal(phaseOf(view(fx, { last: d.file }).out, 'RED').code, 'red_addendum_owed', 'a slot of an untrusted addendum changes nothing: add-1 is still owed');
+  void d0;
 });
 
 // ------------------------------------------------------------------ pure core: classes a policy-1 fixture cannot reach
@@ -751,16 +823,38 @@ test('T8 pure core: a drive output of another run or ticket, drifted nodes or un
   assert.equal(stale.code, 'dag_mismatch', 'a binding judgment is taken even when freshness also fails');
 });
 
-test('T8 pure core: a RED slot owed by an addendum is unknown with NO settle_with (no drive settles it); a refused RED gate is a stop', () => {
-  const n = pureNext((i) => { i.S.nodes.a.redSpecs = [{ file: 's', name: 'n' }]; i.S.gates.red.a = { seq: 1, baseline_candidate: X }; i.S.gates.red_addendum = { 'add-1/a': {} }; });
-  assert.equal(n.code, 'acceptance_unknown');
-  assert.equal(n.phase, 'RED');
-  assert.equal(n.facts.settle_with, null);
+test('T8 pure core: an addendum RED slot is valid, stale (moved or unread freshness) or absent; a refused RED gate is still a stop', () => {
+  const AD = { addendum_id: 'add-1', pairs: [{ node: 'x', specs: [{ file: 's', name: 'n' }] }] };
+  const slot = { specs: [{ file: 's', name: 'n' }], base_commit: 'b' };
+  const on = (ev, fresh) => (i) => { i.S.config.securityPolicy = 2; i.S.security = { reassessed: { candidate_id: X, plan_digest: 'sha256:p', catalog_digest: 'sha256:c', addendum_set: ['add-1'] } };
+    i.sec = { catalog_digest: 'sha256:c', addendum_set: ['add-1'], addenda: [AD] }; i.S.gates.red_addendum = ev ? { 'add-1/x': ev } : {}; i.addendum_red = fresh ?? {}; i.S.nodes.x = { phase: 'BUILD', state: 'done', redSpecs: [] }; i.last.value.nodes.x = { state: 'done' }; };
+  const red = (over) => phaseOf(acceptedView(crafted(over)), 'RED');
+  assert.equal(red(on(slot, { 'add-1/x': null })).state, 'accepted', 'valid');
+  assert.equal(pureNext(on(slot, { 'add-1/x': null })).action, 'dispatch', 'valid: continuation to the review');
+  for (const [name, o] of [['moved', on(slot, { 'add-1/x': { changed: ['s'], moved: false } })], ['freshness unread', on(slot, {})], ['specs missing', on({ ...slot, specs: [] }, { 'add-1/x': null })]])
+    assert.equal(red(o).code, 'red_addendum_stale', name);
+  assert.equal(red(on(null)).code, 'red_addendum_owed', 'absent');
+  const one = (i) => { on(null)(i); i.S.config.testCommands = { unit: { cmd: 'x', format: 'tap' } }; };
+  const n = pureNext(one);
+  assert.deepEqual([n.command.cmd, n.command.input], ['gate red', { node: 'x', command: 'unit', addendum: 'add-1' }], 'absent: the targeted fresh proof');
+  assert.equal(pureNext((i) => { one(i); i.S.config.testCommands.u2 = { cmd: 'y', format: 'tap' }; }).code, 'red_runner_ambiguous', 'no runner is guessed');
   const owed = (i) => { i.S.nodes.a.redSpecs = [{ file: 's', name: 'n' }]; i.statusOut.red_pending = ['a']; i.S.config.testCommands = { unit: { cmd: 'x', format: 'tap' } }; };
   assert.equal(pureNext(owed).command.cmd, 'gate red', 'control: RED owed is named');
   const r = pureNext((i) => { owed(i); refusal(1, 'red', 'spec_not_failing')(i); });
   assert.equal(r.code, 'gate_refused');
   assert.equal(r.phase, 'RED');
+  const ar = pureNext((i) => { one(i); refusal(1, 'red', 'spec_not_failing')(i); });
+  assert.equal(ar.code, 'gate_refused', 'a refused addendum RED is a stop, never re-named');
+  // ASTF-150 review: the runner is the one that names the addendum's pinned specs (ASTF-149's rule), not "the only runner"
+  const two = (i) => { one(i); i.S.config.testCommands = { other: { cmd: 'y', args: ['o.test.mjs'], format: 'tap' }, unit: { cmd: 'x', args: ['s'], format: 'tap' } }; };
+  assert.equal(pureNext(two).command.input.command, 'unit', 'the runner naming the spec file');
+  // a slot the gate committed but never finished (no base_commit) does not bind, even with unmoved spec bytes
+  assert.equal(red(on({ specs: slot.specs }, { 'add-1/x': null })).code, 'red_addendum_stale', 'incomplete slot');
+  // an unverified binding (no usable --last) still names the addendum RED, never a drive that would build past it
+  const unsettled = pureNext((i) => { one(i); i.last = null; });
+  assert.deepEqual([unsettled.action, unsettled.command?.cmd, unsettled.command?.input?.addendum], ['run', 'gate red', 'add-1']);
+  // an unreadable catalog does not hide the trusted addenda's slots
+  assert.equal(red((i) => { on(null)(i); i.sec = { error: 'catalog unavailable', addenda: [AD] }; }).code, 'red_addendum_owed');
 });
 
 test('T8 pure core: the refusal key\'s identity: an unjoinable or null candidate STOPs as identity_unavailable; a known one as gate_refused', () => {
