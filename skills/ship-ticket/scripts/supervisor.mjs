@@ -1129,7 +1129,7 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   const clock = resolveSweepClock(deps.sweepClock);
   // D10: duration telemetry only. Each live op (and the running tick) is reported with its measured duration against its
   // recorded estimate; nothing is signalled, killed or settled because of elapsed time.
-  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null, measured: seen.measured }; };
+  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null, ...(seen.measured ? {} : { measured: false }) }; };
   for (const o of Object.values(doc.ops)) {
     if (!live(o) || !o.pgid || !o.deadline) continue;
     out.ops[o.op_id] = seenOf(o.deadline);
