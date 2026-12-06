@@ -7,6 +7,8 @@
  *   K2  a spec of one kind satisfies only that kind; the other stays missing.
  *   K3  both kinds, each a named spec in the file, accepted -> no missing_risk_evidence; a spec rewritten to pass
  *       afterwards (stale RED, invalidated) -> missing again.
+
+ *   K5  gate input cannot claim a kind: a plain-path pin plus input specs carrying `kind` earns nothing.
  *   K4  an unknown `kind` on a redSpecs entry is refused at init (fail closed).
  */
 import test from 'node:test';
@@ -61,4 +63,16 @@ test('K4 an unknown kind on a redSpecs entry is refused at init', { skip: WIN_SK
   const r = run(t, [{ file: SPEC, name: 'failure', kind: 'whatever-spec' }], { init: false });
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /redSpecs kind must be one of/);
+});
+
+test('K5 a plain-path pin plus input specs that claim kinds earns no kind credit', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { width: 1, riskLabels: ['payments'], testCommands: { unit: TAP } },
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: [SPEC] }], behaviour: { api: { write: { [SPEC]: two('false') } } } });
+  spawnSync('git', ['add', '-A'], { cwd: fx.repo });
+  spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'fixture base'], { cwd: fx.repo });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
+  const specs = [{ file: SPEC, name: 'failure', kind: 'failure-path-spec' }, { file: SPEC, name: 'replay', kind: 'idempotency-spec' }];
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit', specs }).out?.code, 'red_accepted');
+  assert.deepEqual(missing(fx), KINDS);
 });

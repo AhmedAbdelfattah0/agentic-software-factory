@@ -463,7 +463,7 @@ are refused, never dropped.
   `complexity`, `modelTier`, `estimatedMemoryMb`, `promptFile`,
   `phase` (`BUILD|PROVE|SHIP`; REPAIR is never a node: the engine dispatches repairs from review
   records only, so a REPAIR node is `dag_invalid`), `role` (`builder|repair|evidence`),
-  `evidence`, `redSpecs`, and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
+  `evidence`, `redSpecs` (`{ file, name, kind? }`; `kind` is a `*-spec` risk-evidence kind this spec proves), and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
   (PR-4b, succession runs only: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
 - `acceptance` and `config.acceptanceIds` are legal on a DAG without units; [units.md](units.md) applies only when a node has `unit`.
 

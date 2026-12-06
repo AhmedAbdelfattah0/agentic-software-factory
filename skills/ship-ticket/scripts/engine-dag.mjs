@@ -686,5 +686,7 @@ export function redRunner(config, name) {
  */
 export const boundRiskEvidence = (S, list, exists) => list.map(e => ({ ...e,
   // ASTF-184 (BRD 9.7, 14.4): a *-spec kind is satisfied only by an accepted RED of a named spec that declares that same kind and file
-  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => (ev.specs ?? []).some(s => s.file === e.path && s.kind === e.kind)),
+  // the kind comes from the bound DAG's named pin, never from the evidence (a plain-path pin lets gate input carry any extra key)
+  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => (S.nodes?.[ev.node]?.redSpecs ?? []).some(p => isObj(p) && p.file === e.path && p.kind === e.kind
+    && (ev.specs ?? []).some(s => s.file === p.file && s.name === p.name))),
   exists: typeof e.path === 'string' && e.path.length > 0 && exists(e.path) }));
