@@ -5,7 +5,7 @@
  * appended to `<world>.calls.jsonl`.
  *
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
- *          environments, rules, deployments: [{ id, sha, environment }] (newest first), deployment_statuses: { <id>: [{ state }] } (newest first),
+ *          merged_sha (the merge commit a merge produces; default MERGED), environments, rules, deployments: [{ id, sha, environment }] (newest first), deployment_statuses: { <id>: [{ state }] } (newest first),
  *          compare_status: { '<a>...<b>': 'ahead' | 'identical' | 'behind' | 'diverged' }, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
  *          raw: { <path prefix>: body } (that body verbatim, as a 200),
@@ -77,11 +77,11 @@ export function fakeGh(worldFile) {
         if (strict) return fail(1, 'Head branch is not up to date with the base branch');
       }
       // a listed refusal text while the merge DID apply on the same head (refusal text is never trusted over a read)
-      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED; save(); return fail(1, 'Base branch was modified'); }
+      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = W.merged_sha ?? MERGED; save(); return fail(1, 'Base branch was modified'); }
       // a listed refusal text while the PR was closed unmerged: not benign (moved)
       if (W.merge === 'close_then_refuse') { W.pr.state = 'closed'; save(); return fail(1, 'Base branch was modified'); }
       if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
-      W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
+      W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = W.merged_sha ?? MERGED;
       if (W.shared_base) writeFileSync(W.shared_base, 'e'.repeat(40)); // the merge advanced the shared base branch
       if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
       save();
@@ -112,6 +112,23 @@ export function fakeGh(worldFile) {
     m = /\/deployments\/(\d+)\/statuses/.exec(path);
     if (m) return ok(W.deployment_statuses?.[m[1]] ?? []);
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
+    // ASTF-158: a workflow_dispatch (POST) starts a run of the world's `dispatch_runs`; the runs are listed, one read by id, a commit's tree is fixed
+    if (args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST') {
+      const wf = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path)?.[1];
+      if (!wf) return fail(2, 'fake gh: unsupported POST');
+      const mode = W.dispatch ?? 'ok', ref = args[args.indexOf('-f') + 1]?.replace(/^ref=/, '');
+      if (mode === 'reject') return fail(1, 'gh: Workflow does not have workflow_dispatch trigger (HTTP 422)');
+      if (mode === 'rate') return fail(1, 'gh: API rate limit exceeded (HTTP 429)');
+      if (mode === 'down') return fail(1, 'gh: Bad Gateway (HTTP 502)');
+      W.dispatches = [...(W.dispatches ?? []), { workflow: decodeURIComponent(wf), ref }];
+      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: W.dispatch_conclusion ?? 'success' }, ...(W.dispatch_runs ?? [])];
+      save();
+      return mode === 'applied_lost' ? fail(1, 'gh: Bad Gateway (HTTP 502)') : { status: 0, stdout: '', stderr: '' };
+    }
+    if (/\/actions\/workflows\/[^/]+\/runs\?/.test(path)) return ok({ workflow_runs: W.dispatch_runs ?? [] });
+    m = /\/actions\/runs\/(\d+)$/.exec(path);
+    if (m && (W.dispatch_runs ?? []).some((r) => r.id === Number(m[1]))) return ok(W.dispatch_runs.find((r) => r.id === Number(m[1])));
+    if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? 'e'.repeat(40) } } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)
