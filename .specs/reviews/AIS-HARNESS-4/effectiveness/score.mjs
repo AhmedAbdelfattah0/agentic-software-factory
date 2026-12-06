@@ -1,12 +1,12 @@
 // Deterministic scorer for the vapt effectiveness measurement. The rules are fixed in prereg.json; this file
-// implements them and nothing else. Selection is done by selected() from ../../controls.mjs, the one evaluator.
+// implements them and nothing else. Selection is done by selected() from skills/vapt/controls.mjs, the one evaluator.
 // CLI: node score.mjs --write | --block | --report <path> | --hashes
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { selected, assertFacts, unknownish, catalogDigest } from '../../controls.mjs';
-import { boundaryUniversal, computeBaselines } from '../selector.mjs';
+import { selected, assertFacts, unknownish, catalogDigest } from '../../../../skills/vapt/controls.mjs';
+import { boundaryUniversal, computeBaselines } from '../../../../skills/vapt/fixtures/selector.mjs';
 
 export { selected };
 

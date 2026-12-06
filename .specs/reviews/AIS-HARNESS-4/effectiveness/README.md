@@ -3,6 +3,13 @@
 One measurement run of the control catalog, with its rules, inputs, scorer and report. Start
 with [`REPORT.md`](REPORT.md).
 
+**Archived.** This experiment closed on 2026-11-10 (see `../closure.md`). It moved here from
+`skills/vapt/fixtures/effectiveness/` and `skills/vapt/effectiveness.test.mjs`; no CI step runs it,
+and the data files are byte-identical to the sealed ones. Paths named inside `REPORT.md` and
+`prereg.json` are the original locations. Its scorer reads the live `skills/vapt/controls.json`, so
+`node --test .specs/reviews/AIS-HARNESS-4/effectiveness/effectiveness.test.mjs` is expected to fail
+its real-data check after any catalog change; that is the freeze it no longer imposes.
+
 | File | What it is |
 |---|---|
 | `prereg.json` | The rules: what is counted, how cases are picked, which sentences the report may use. Fixed before any run. |

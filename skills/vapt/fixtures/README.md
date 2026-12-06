@@ -54,8 +54,9 @@ Selector scoring against these labels runs in
 ## Effectiveness measurement
 
 A separate measurement, on real pre-fix code and on public advisories from other
-projects, is in [`effectiveness/`](effectiveness/README.md); read its
-[`REPORT.md`](effectiveness/REPORT.md). Under the rule fixed in advance for that run, the
+projects, is archived in the repository at
+`.specs/reviews/AIS-HARNESS-4/effectiveness/` (its `README.md` and `REPORT.md`; it is
+history and is not part of an installed skill). Under the rule fixed in advance for that run, the
 public corpus did not show useful selection, so no claim of security improvement or
 generalization is made.
 
