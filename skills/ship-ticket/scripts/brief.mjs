@@ -372,7 +372,7 @@ function readDispositions(narr) {
  * later on the SAME line, so no comment can span, and hide, another line. `<!-->` and `<!--->` have no later `-->` and
  * are refused (fail closed); a single-line comment such as the mandated `<!-- security-plan: ... -->` line is allowed.
  * Only the exact substring `<!--` opens a comment (HTML recognises no other opener). Other hiding techniques in a
- * rendered view are not scanned: the verbatim quote of the dispositions line in the ExitPlanMode text is the control.
+ * rendered view are not scanned: the dispositions line carried in the approved plan text itself (Appendix 7) is the control.
  */
 function hiddenMarkup(narr) {
   const lines = normalise(narr.replace(RUN_STATE_BEGIN, '').replace(RUN_STATE_END, '')).split('\n');
@@ -958,7 +958,7 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
     return;
   }
   if (policy.value !== '2') { put('debate_policy_missing', policy.count > 1 ? 'the plan header holds more than one debate_policy line' : `debate_policy ${policy.value} is unknown (expected 2)`); return; }
-  if (!nonEmpty(start.debate_attestation_sha256)) { put('debate_attestation_missing', 'START has no debate_attestation_sha256 (the attestation hash stated at ExitPlanMode)'); return; }
+  if (!nonEmpty(start.debate_attestation_sha256)) { put('debate_attestation_missing', 'START has no debate_attestation_sha256 (the attestation hash `brief.mjs debate-check` printed on the final pre-approval run)'); return; }
   const got = readAttestation(planText);
   if (!got.ok) { put(got.error.code, got.error.message); return; }
   if (start.debate_attestation_sha256 !== got.sha256) add('debate_attestation_changed', `the plan's attestation line hashes ${got.sha256}, not the approved ${start.debate_attestation_sha256}`);
