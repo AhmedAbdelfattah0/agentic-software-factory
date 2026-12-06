@@ -406,6 +406,72 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 /** A finding's paths: `paths[]`, or the review.md single `path`. */
 const pathsOf = (f) => (Array.isArray(f?.paths) ? f.paths : nonEmpty(f?.path) ? [f.path] : []);
+
+/**
+ * ASTF-136 (BRD 12.8, 12.11): a finding is its defect class plus the paths it names, never its wording or id. `defect_class` is the
+ * reviewer's own short label (review.md asks it to reuse the label already recorded for the same defect); a finding without one is
+ * 'unclassified'. The recorded key is that label plus the sorted paths; two failures are the SAME finding when their path sets
+ * intersect and their classes are equal; a failure without a class joins one group only (the first it shares a path with), so a
+ * reworded finding, an added path or a later-supplied class keeps its count, while a different class or other paths is another finding.
+ */
+const slug = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+const normPath = (p) => String(p).trim().replace(/\/+/g, '/').replace(/^(\.\/)+/, '');
+export const findingKey = (f) => `${slug(f?.defect_class) || 'unclassified'}@${[...new Set(pathsOf(f).map(normPath))].sort().join(',')}`;
+const APPROACH_MAX = 200;
+const UNATTRIBUTED = 'unattributed';
+/** The finding keys one FAIL record counts against: a FAIL original its findings to fix, a FAIL confirmation the fixes that did not hold. */
+function failedKeys(r, chain) {
+  if (r.kind === 'original') {
+    const keys = (r.findings ?? []).filter((f) => f?.disposition === 'fix').map((f) => f.finding_key ?? findingKey(f));
+    return keys.length ? keys : [UNATTRIBUTED]; // a FAIL naming nothing to fix (overflow, all refuted) still counts, against one shared key
+  }
+  if (Array.isArray(r.finding_keys) && r.finding_keys.length) return r.finding_keys;
+  const original = chain.find((o) => o.review_execution === r.review_execution && o.kind === 'original');
+  return original ? failedKeys(original, chain) : [UNATTRIBUTED]; // a record that predates finding_keys: every fix it confirmed
+}
+const parseKey = (k) => { const [cls, ...rest] = String(k).split('@'); return { cls, paths: new Set(rest.join('@').split(',').filter(Boolean)) }; };
+const overlap = (a, b) => [...b.paths].some((p) => a.paths.has(p));
+const classified = (n) => n.cls !== 'unclassified' && n.cls !== UNATTRIBUTED;
+/**
+ * How many times each finding has failed a review (original or confirmation FAIL records; append-only, so it survives a restart), and how
+ * many of those an RCA generation already answered (by record, so an answered occurrence never counts again whatever group it later falls in). A finding needs an RCA on its third occurrence since its last one (BRD 12.8).
+ * Occurrences are the groups built below over every failed key (a deterministic function of the append-only chain). Each entry's `key` is its first recorded key; `approaches` are the planned repairs recorded for it (history, never matched).
+ */
+export function findingRecurrence(chain = [], generations = []) {
+  const nodes = [];
+  chain.forEach((r, at) => {
+    if (r?.outcome !== 'FAIL' || !['original', 'confirmation'].includes(r.kind)) return;
+    const approaches = new Map((r.kind === 'original' ? r.findings ?? [] : []).filter((f) => f?.disposition === 'fix' && f.approach).map((f) => [f.finding_key ?? findingKey(f), f.approach]));
+    for (const key of new Set(failedKeys(r, chain))) nodes.push({ at: `${r.review_execution}:${r.kind}`, key, ...parseKey(key), approach: approaches.get(key) });
+  });
+  // Groups: classified failures of one class that share a path; all unattributed failures; an unclassified failure joins the FIRST classified
+  // group it shares a path with (else the earlier unclassified failures it shares one with), and never joins two groups to each other.
+  const root = nodes.map((_, i) => i);
+  const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+  const join = (a, b) => { root[find(b)] = find(a); };
+  nodes.forEach((n, b) => {
+    for (let a = 0; a < b; a++) {
+      const m = nodes[a];
+      if (classified(n) && classified(m) && n.cls === m.cls && overlap(m, n)) join(a, b);
+      else if (n.cls === UNATTRIBUTED && m.cls === UNATTRIBUTED) join(a, b);
+    }
+  });
+  nodes.forEach((n, b) => {
+    if (n.cls !== 'unclassified') return;
+    const first = nodes.findIndex((m) => classified(m) && overlap(m, n));
+    if (first >= 0) return join(first, b);
+    const earlier = nodes.findIndex((m, a) => a < b && m.cls === 'unclassified' && overlap(m, n));
+    if (earlier >= 0) join(earlier, b);
+  });
+  // an RCA generation answers the failed records (review_execution:kind) of the findings it named; a later record is a new occurrence
+  const answered = new Set(generations.flatMap((g) => (Array.isArray(g?.rca_answered) ? g.rca_answered : [])));
+  const groups = new Map();
+  nodes.forEach((n, i) => { const g = groups.get(find(i)) ?? { key: n.key, records: new Set(), members: new Set(), approaches: [] }; g.records.add(n.at); g.members.add(n.key); if (n.approach) g.approaches.push(n.approach); groups.set(find(i), g); });
+  const keys = [...groups.values()].map((g) => ({ key: g.key, occurrences: g.records.size, since_rca: [...g.records].filter((id) => !answered.has(id)).length, approaches: g.approaches, members: [...g.members].sort(), record_ids: [...g.records] }));
+  return { keys, needs_rca: keys.filter((k) => k.since_rca >= 3) };
+}
+/** Every review chain of a run: the final review's and each unit review's (a unit's repair loop is a review loop too). */
+export const reviewRecordsOf = (S) => [...(S?.review_chain ?? []), ...Object.values(S?.unit_reviews ?? {}).flatMap((u) => (Array.isArray(u?.chain) ? u.chain : []))];
 /** review.md rows: non-empty, each an object with the named non-empty fields and an outcome from `outcomes`. */
 const rowsOk = (rows, keys, outcomes) => rows.length > 0 && rows.every((r) => isObj(r) && keys.every((k) => nonEmpty(r[k])) && outcomes.has(r.outcome));
 
@@ -568,10 +634,14 @@ export function gateReview(input, policy = {}) {
 
   // Canonical review-chain record: the engine's finding-bound REPAIR authorization and eval read exactly this.
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
-  const repairs = p.outcome === 'FAIL' && fixes.length > 0 && !overflow;
+  const repairable = p.outcome === 'FAIL' && fixes.length > 0 && !overflow;
+  const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
+    paths: [...pathsOf(f)], disposition: d.disposition, ...(nonEmpty(f.defect_class) ? { finding_key: findingKey(f) } : {}), ...(d.disposition === 'fix' && nonEmpty(d.approach) ? { approach: String(d.approach).slice(0, APPROACH_MAX) } : {}) }; });
+  // ASTF-136 (BRD 12.8, 12.9): a finding's third occurrence opens no ordinary repair: the RCA and a changed approach come first
+  // policy.rcaFirst = { records, generations }: every review chain of the run (the final review's and each unit's) and its RCA generations
+  const rcaFirst = repairable && policy.rcaFirst ? findingRecurrence([...policy.rcaFirst.records, { review_execution: rx, kind: 'original', outcome: 'FAIL', findings }], policy.rcaFirst.generations).needs_rca : [];
+  const repairs = repairable && !rcaFirst.length;
   const write_set = repairs ? [...new Set([...fixes.flatMap(pathsOf), ...(input.repair_ownership ?? [])])].sort() : [];
-  const findings = all.map(([f, pr]) => ({ id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
-    paths: [...pathsOf(f)], disposition: dispOf(f.id, pr).disposition }));
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
@@ -580,7 +650,8 @@ export function gateReview(input, policy = {}) {
     return { ok: true, code: 'review_terminal', judgment_point: true, terminal: true, record,
       reasons: ['overflow FAIL is terminal: no repair opens; continuing needs an explicitly authorized retry (RUN-STATE RETRY linked to this execution)'] };
   }
-  const out = { ok: true, code: 'review_accepted', reasons: [], record };
+  const out = { ok: true, code: 'review_accepted', reasons: rcaFirst.map((k) => `finding ${k.key} failed review ${k.since_rca} times: no repair opens, an RCA naming a different approach comes first (BRD 12.8)`), record };
+  if (rcaFirst.length) out.rca_required = rcaFirst.map((k) => k.key);
   if (repairs) out.repair = { review_execution: rx, write_set: [...write_set] };
   return out;
 }
@@ -633,6 +704,20 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
     reviewer_identity: p.reviewer_identity, checked_findings: [...p.checked_findings] };
   if (hasSo) Object.assign(record, { outcome: p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
     second_opinion_route: so.route, second_opinion_identity: so.reviewer_identity, second_opinion_outcome: so.outcome });
+  if (record.outcome === 'FAIL') {
+    // ASTF-136: which fixes did not hold. A reviewer names them (failed_findings, among the fixes); naming none means every fix; a failure
+    // that is none of the fixes (a new regression) counts against the one shared unattributed key, never against a fix that held.
+    const fixIds = original.fix_findings ?? [];
+    const failing = [p, ...(hasSo ? [so] : [])].filter((r) => r.outcome === 'FAIL');
+    const named = failing.map((r) => (Array.isArray(r.failed_findings) && r.failed_findings.length ? r.failed_findings : fixIds));
+    const failedIds = new Set(named.flat().filter((id) => fixIds.includes(id)));
+    const strays = named.flat().some((id) => !fixIds.includes(id)); // a failure that is none of the fixes (a new regression)
+    const keys = [...new Set((original.findings ?? []).filter((f) => f.disposition === 'fix' && failedIds.has(f.id)).map((f) => f.finding_key ?? findingKey(f)))].sort();
+    // recorded only when it says more than the record already does (every fix, derived from the original's paths and classes)
+    const allKeys = [...new Set((original.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => f.finding_key ?? findingKey(f)))].sort();
+    if (allKeys.length && (strays || !keys.length)) record.finding_keys = [...keys, UNATTRIBUTED];
+    else if (allKeys.length && keys.join() !== allKeys.join()) record.finding_keys = keys;
+  }
   if (recording.recordVerdicts === true) record.primary_outcome = p.outcome;
   return { ok: true, code: 'review_accepted', reasons: [], record };
 }

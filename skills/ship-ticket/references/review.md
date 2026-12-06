@@ -349,7 +349,7 @@ rule_rows[]: subject_id · outcome · evidence
 parity_outcome: PASS | FAIL | NOT_TRIGGERED
 attack_review_outcome: PASS | FAIL | NOT_TRIGGERED
 security_outcome: PASS | FAIL | NOT_TRIGGERED
-findings[]: id · severity · path · quoted evidence · consequence · fix shape
+findings[]: id · severity · path · defect_class · quoted evidence · consequence · fix shape
 overflow: true | false
 outcome: PASS | FAIL
 ```
@@ -376,7 +376,7 @@ Give every finding one disposition:
 
 | Disposition | When | Evidence required |
 |---|---|---|
-| `fix` | a real in-scope defect | affected contract path and planned repair |
+| `fix` | a real in-scope defect | affected contract path and planned repair (the row's `approach`, short, is recorded for the RCA) |
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
 | `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
@@ -485,7 +485,7 @@ touches a `concurrency`-labelled node, or repairs a security or architecture
 finding (the security or architecture class of Repair routing in [units.md](units.md)), the second opinion on the repair (Codex;
 Fable if it is unavailable) runs before this confirmation and returns `PASS` or `FAIL`
 with evidence. Record it as the confirmation's `second_opinion` (`route`,
-`reviewer_identity`, `candidate_id`, `checked_findings`, `outcome`, `evidence`): the
+`reviewer_identity`, `candidate_id`, `checked_findings`, `outcome`, `evidence`, and on a FAIL `failed_findings`, the fixes that did not hold): the
 gate counts a supplied one (the confirmation is PASS only when both are), and
 requires it (`missing_second_opinion`) when the repair's write set overlaps a node
 labelled `concurrency` or `security` (its reads or writes), or touches an effective
@@ -525,16 +525,29 @@ the cap. A new attempt starts through a RUN-STATE `RETRY` for ticket runs (see b
 Factory-dev PRs, a recorded owner-approved revised plan or strategy.
 
 A failed confirmation is the terminal `FAIL` above. When cycle 2 still returns a qualifying Major or Blocker,
-STOP automatic repair and write a structured Root-Cause / Architecture Assessment. The same applies when the
-confirmation fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
-including a failed check: any confirmation that fails on the same defect class requires re-assessment, never
-another patch. There is no third repair cycle inside one review execution, and no second repair batch clears it. For
+STOP automatic repair: this review execution gets no further repair, and a new original review needs the `RETRY` below.
+A confirmation that fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
+including a failed check, is that finding's second occurrence, and the next review that fails it again is its third:
+only the third requires the structured Root-Cause / Architecture Assessment (the RCA below), never another patch of the same approach. There is no third repair cycle inside one review execution, and no second repair batch clears it. For
 a ticket run the Factory resumes on its own, by writing the assessment and then a `RETRY` (`authorized_by`
 `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
 makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
 progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
-total round count is reported, never a stop (D11). Owner approval is required when two consecutive rounds
+total round count is reported, never a stop (D11).
+
+**Recurrence is per finding, never per ticket (BRD 12.8, 12.11).** A finding's identity is its `defect_class` (a short label the
+reviewer gives it; reuse the label an earlier review recorded for the same defect, never a synonym) and its paths, never its id or
+wording: failures with intersecting paths and the same class (or a missing one) are the same finding, so a reworded finding, an added
+path or a later-supplied class keeps its count, and a different class or different paths is another finding. A finding that has a class is recorded with its
+`finding_key` (without one it derives from its recorded paths), and the disposition's optional `approach` (kept to 200 characters, history for the RCA, never matched). A FAIL confirmation
+counts the fixes that did not hold: name them in `failed_findings` (default: every fix); a failure that is none of the fixes counts
+against one shared `unattributed` key. Only a finding's third occurrence since its last RCA needs the RCA and a changed approach: that third FAIL
+opens no repair, a RETRY is refused until a succession generation carrying `rca` (which answers only the findings it names) is recorded, and two failed rounds on unrelated findings
+never need one. The history is the append-only review chain (unit reviews' included), so it survives a restart. A new original review after two
+failures on one finding is the existing RETRY (the engine allows one repair and one confirmation per review execution).
+
+Owner approval is required when two consecutive rounds
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
 review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, and for a

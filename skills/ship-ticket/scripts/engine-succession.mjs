@@ -15,8 +15,9 @@
  * ONE fresh full original review (primary plus independent second opinion, the review gate's normal contract) naming the
  * generation, with no RETRY written or synthesized. There is no assessment, no review retention and no classification of
  * free text (the lexical classifier work is permanently stopped). RED and the local proof are renewed on the new approved base.
- * The fresh review counts in the two-round rule: after two unsuccessful review rounds any review-opening generation needs an
- * RCA record { differs, evidence } naming the different path (§7.1). Rounds and the review chain are never reset.
+ * The fresh review counts toward a finding's recurrence (ASTF-136): once one finding has failed review a third time since its last RCA,
+ * any review-opening generation needs an RCA record { differs, evidence, finding_keys? } naming the different path (BRD 12.8-12.10).
+ * The review chain is never reset; an RCA answers only the findings it names.
  *
  * ONE lifecycle owner for the transition (succeed): the predecessor stays authoritative until the successor's ONE atomic state
  * commit. Before it, the transition is recorded `prepared` in the state (old head, run-private retained ref) and the
@@ -33,7 +34,7 @@
 import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reconcileRedRunners } from './gate.mjs';
+import { reconcileRedRunners, findingRecurrence, reviewRecordsOf } from './gate.mjs';
 import { tmpdir, devNull } from 'node:os';
 import { join, posix } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -118,7 +119,7 @@ const authorizingReview = (S) => {
   return last && ['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS' ? last : null;
 };
 
-/** Unsuccessful review rounds on this run, across every generation: FAIL originals and confirmations (append-only chain). */
+/** Unsuccessful review rounds on this run, across every generation: FAIL originals and confirmations (append-only chain). Telemetry: the stop is per finding (findingRecurrence). */
 export const unsuccessfulRounds = (S) => (S.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
 
 // ---------------------------------------------------------------------------
@@ -622,9 +623,9 @@ function inputRefusal(input) {
   if (input.kind !== 'base' && !(Array.isArray(input.paths) && input.paths.length && input.paths.every(nonEmpty)))
     return no('succession_record_missing', [`a ${input.kind} record declares the paths it changes (paths: [..])`]);
   const evidence = input.rca?.evidence;
-  if (input.rca !== undefined && !(isObj(input.rca) && Object.keys(input.rca).every(k => ['differs', 'evidence'].includes(k)) && nonEmpty(input.rca.differs)
+  if (input.rca !== undefined && !(isObj(input.rca) && Object.keys(input.rca).every(k => ['differs', 'evidence', 'finding_keys'].includes(k)) && (input.rca.finding_keys === undefined || (Array.isArray(input.rca.finding_keys) && input.rca.finding_keys.length > 0 && input.rca.finding_keys.every(nonEmpty))) && nonEmpty(input.rca.differs)
     && (nonEmpty(evidence) || (Array.isArray(evidence) && evidence.length > 0 && evidence.every(nonEmpty)))))
-    return no('bad_input', ['rca is { differs, evidence } (what this path does differently, and the evidence for it: a string or non-empty strings)']);
+    return no('bad_input', ['rca is { differs, evidence, finding_keys? } (what this path does differently, and the evidence for it: a string or non-empty strings)']);
   return null;
 }
 
@@ -722,9 +723,19 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   }
   // C2 (a): any original on the chain (a PASS, a FAIL, a repair or a pending confirmation included) means review evidence to renew
   const review_required = S.review_chain.some(r => r.kind === 'original');
-  const rounds = unsuccessfulRounds(S);
-  if (review_required && rounds >= 2 && input.rca === undefined)
-    return no('rca_required', [`${rounds} unsuccessful review rounds on this run: the same loop stops; a generation that opens a new review needs an RCA record { differs, evidence } naming the different path (§7.1)`]);
+  const rounds = unsuccessfulRounds(S); // telemetry only (rounds_before): a count of failed rounds never stops anything (BRD 12.8)
+  // ASTF-136 (BRD 12.8, 12.11): only the third occurrence of the SAME finding requires an RCA; an unrelated finding is repaired normally
+  const recurrence = findingRecurrence(reviewRecordsOf(S), S.succession?.generations);
+  const named = input.rca?.finding_keys;
+  const due = recurrence.needs_rca;
+  const answers = (k) => !named ? due.length === 1 : k.members.some(m => named.includes(m));
+  if (input.rca !== undefined && named && named.some(n => !due.some(k => k.members.includes(n))))
+    return no('bad_input', [`finding_keys names no finding that is due (${due.map(k => k.members.join('|')).join(', ') || 'none'}): ${named.filter(n => !due.some(k => k.members.includes(n))).join(', ')}`]);
+  if (input.rca !== undefined && due.length > 1 && !named)
+    return no('bad_input', [`${recurrence.needs_rca.length} findings are at their third occurrence (${recurrence.needs_rca.map(k => k.key).join(', ')}): the rca names which it answers in finding_keys`]);
+  const unanswered = due.filter(k => input.rca === undefined || !answers(k)); // any generation resumes the same work: every due finding is answered first
+  if (unanswered.length)
+    return no('rca_required', [`finding ${unanswered.map(k => `${k.key} (${k.since_rca} occurrences)`).join(', ')} failed review a third time: the same repair stops; a generation that opens a new review needs an RCA record { differs, evidence } naming the different path (BRD 12.8-12.10)`]);
 
   // Prepared (or resumed) before anything is installed: the predecessor stays authoritative through every point below
   const prepared = await prepare(E, predecessorHead(E.ctx.repoRoot, S.succession.head ?? null));
@@ -751,7 +762,7 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
       freeze: review_required ? N.freeze ?? null : null, units: [] },
     renewal_required: { red: invalidRed, red_addendum: addenda, local_proof: true, review: review_required, units: [] },
     renewed: { red: {}, red_addendum: {}, local_proof: null, review: null },
-    review_required, rounds_before: rounds, ...(input.rca ? { rca: input.rca } : {}),
+    review_required, rounds_before: rounds, ...(input.rca ? { rca: { differs: input.rca.differs, evidence: input.rca.evidence }, rca_answered: [...new Set(due.filter(answers).flatMap(k => k.record_ids))].sort() } : {}),
     git: { old_head: T.old_head, old_head_source: T.old_head_source, new_head, retained_ref: kept.preserved ? T.retained_ref : null, preserved: kept.preserved, ...(kept.reason ? { reason: kept.reason } : {}) } };
   N.local_proof = null;
   delete N.ship_ready;

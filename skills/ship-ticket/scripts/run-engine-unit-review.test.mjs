@@ -284,7 +284,9 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
+  // ASTF-136: two different defects, so the FAIL past the allowance is not a third occurrence of one finding (that one needs its RCA first)
+  const defect = (cls) => ({ primary: { findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt', defect_class: cls }] } });
+  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt', ...defect('first-defect') })));
   ok(fx.cli('drive'));
   const c = fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' }));
   assert.equal(c.status, 2, c.stdout);
@@ -301,7 +303,7 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'factory:bounded-retry' });
   refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' })), 'retry_unauthorized');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'owner' });
-  const again = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt' }));
+  const again = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt', ...defect('second-defect') }));
   ok(again);
   assert.deepEqual([again.out.ok, again.out.code, again.out.record.repair_opened, 'ceiling_refused' in again.out.record], [true, 'unit_review_accepted', true, false]);
   const after = fx.cli('status').out;
@@ -313,6 +315,24 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'unit_reviews_missing');
   refused(fx.gate('ship-ready', {}), 'unit_reviews_missing');
   assert.equal(fx.runs('fix').length, 1);
+});
+
+test('ASTF-136: a unit finding failing review a third time opens no repair, says so, and a RETRY is refused until the RCA', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  const same = { primary: { findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt', defect_class: 'same-defect' }] } };
+  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt', ...same })));
+  ok(fx.cli('drive'));
+  const c = fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' })); // the second occurrence
+  assert.equal(c.out.code, 'unit_review_terminal', c.stdout);
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'owner' });
+  const third = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt', ...same }));
+  assert.equal(third.out.code, 'unit_review_terminal', third.stdout);
+  assert.match(third.out.reasons.join(' '), /failed review a third time: no repair opens/, 'it names the RCA, not a missing finding');
+  assert.equal(fx.runs('fix').length, 1, 'no second repair');
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-3', predecessor: 'urx-2', authorized_by: 'owner' });
+  refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-3', { fail: 'src/a.txt', ...same })), 'rca_required');
 });
 
 test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL past the allowance opens its own repair (D11) and strands neither; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, async (t) => {

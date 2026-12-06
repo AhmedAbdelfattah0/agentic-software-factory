@@ -370,7 +370,9 @@ export class Oracle {
       if (kinds.filter(x => x === 'unit_rereview').length > 1) bad('P8', `two re-review spends in one gate`);
       // D11: no count makes a unit FAIL terminal: an accepted FAIL with findings to fix, before the freeze, opens its one repair
       const rec = res.out.record;
-      if (rec.kind === 'original' && rec.outcome === 'FAIL' && rec.fix_findings?.length && !rec.overflow && !S.freeze && !rec.repair_opened)
+      // ASTF-136 (BRD 12.8): except a finding failing review a third time, whose repair waits for the RCA (rca_required on the response)
+      if (rec.kind === 'original' && rec.outcome === 'FAIL' && rec.fix_findings?.length && !rec.overflow && !S.freeze && !rec.repair_opened && !res.out.rca_required
+        && !res.out.reasons?.some(r => /failed review a third time/.test(r)))
         bad('P8', `D11: unit ${action.unit}'s FAIL ${rec.review_execution} with findings to fix opened no repair`);
     }
 

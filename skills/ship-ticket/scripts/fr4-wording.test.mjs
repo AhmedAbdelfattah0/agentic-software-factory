@@ -66,9 +66,10 @@ test('an implementation attempt is never reset by a commit or new head', () => {
   assert.ok(section.includes('RUN-STATE `RETRY`'));
 });
 
-test('a same-class failed confirmation, even a Minor or a failed check, still requires re-assessment', () => {
+test('a same-class failed confirmation, even a Minor or a failed check, counts as the finding\'s second occurrence; only the third requires re-assessment (ASTF-136, BRD 12.8)', () => {
   assert.ok(section.includes('fails on the same defect class as a primary finding, whatever its severity (including a Minor) and including a failed check'));
-  assert.ok(section.includes('requires re-assessment, never another patch'));
+  assert.ok(section.includes('only the third requires the structured Root-Cause / Architecture Assessment'));
+  assert.ok(section.includes('never another patch of the same approach'));
 });
 
 test('manual versus engine enforcement is stated and no non-existent check is promised', () => {

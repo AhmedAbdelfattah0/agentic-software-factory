@@ -6,12 +6,12 @@
  *   C2  unit re-checks past the allowance and a third invalidation run and are recorded; no parent_ceiling, no storm;
  *   C3  cycle integrity (the one check that replaced an incidental ceiling refusal): a unit confirmation whose cycle hold was
  *       released (stale, then restored) is refused `unit_review_open`, and a fresh original review is accepted;
- *   C4  the two-round rule is unchanged in the engine: one repair and one confirmation per review execution, a failed
+ *   C4  the per-execution round limit is unchanged in the engine: one repair and one confirmation per review execution, a failed
  *       confirmation opens no third cycle and a second confirmation is `confirmation_spent`;
  *   C5  supervisor: a persistent nothing-ran outcome is re-launched past the former limit of 4, one launch per tick, counted
  *       and reported, never Blocked;
- *   C5b supervisor: two failed review rounds still lead to ONE RCA and no third review, beside a ticket whose nothing-ran
- *       count grows (the two-round rule's counter is separate from every demoted one; a positive anchor, green on ba182b3);
+ *   C5b supervisor: two failed review rounds on one finding run no RCA and no third review (ASTF-136: the RCA is the third
+ *       occurrence), beside a ticket whose nothing-ran count grows (a positive anchor);
  *   C6  supervisor: a launch op whose group never quiesces is re-probed past MAX_PROBES, counted, never Blocked, and nothing
  *       is replayed or launched beside it for that ticket;
  *   C6b supervisor: an ambiguous launch (killed after its pid record) re-probed past MAX_PROBES while its identity is
@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { tick, failedRounds } from './supervisor.mjs';
+import { findingRecurrence } from './gate.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -114,7 +115,7 @@ test('C3: a unit confirmation whose cycle hold was released (stale, then restore
   assert.equal(fx.cli('status').out.units.api.review.state, 'pass');
 });
 
-test('C4: the two-round rule is unchanged: one repair, one confirmation; a failed confirmation opens no third cycle', { skip: SKIP }, (t) => {
+test('C4: the per-execution round limit is unchanged: one repair, one confirmation; a failed confirmation opens no third cycle', { skip: SKIP }, (t) => {
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
@@ -124,7 +125,8 @@ test('C4: the two-round rule is unchanged: one repair, one confirmation; a faile
   failed.primary.outcome = 'FAIL';
   fx.gate('review', failed);
   assert.equal(fx.readState().review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'two failed rounds recorded');
-  assert.equal(failedRounds(fx.readState()), 2, 'the supervisor reads two failed rounds (its RCA trigger)');
+  assert.equal(failedRounds(fx.readState()), 2, 'two failed rounds are telemetry');
+  assert.deepEqual(findingRecurrence(fx.readState().review_chain).needs_rca, [], 'one finding that failed twice is not yet an RCA (BRD 12.8)');
   fx.cli('drive');
   fx.cli('drive');
   assert.equal(fx.runs('fix').length, 1, 'no second repair inside the execution');
@@ -175,15 +177,15 @@ test('C5: a persistent nothing-ran is re-launched past the former limit, one per
   assert.ok(out.tickets.T2.nothing_ran?.count >= 4, `the count is reported: ${J(out.tickets.T2)}`);
 });
 
-test('C5b: two failed review rounds still lead to one RCA and no third review, beside a growing nothing-ran count (positive anchor)', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('C5b: two failed review rounds on one finding run no RCA and no third review, beside a growing nothing-ran count (positive anchor)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const rca = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture', path: 'succession' };
   const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca } }, { key: 'T2', behaviour: { drive: 'lock' } }]);
   const { J: jr } = await ticks(dir, 14); // asserts only T1, whose path does not depend on T2: the same on ba182b3
   const kinds = effects(dir).filter(e => e.ticket === 'T1' && e.kind === 'agent');
   assert.equal(failedRounds(readState(dir, 'T1')), 2);
   assert.equal(kinds.filter(e => e.leg === 'primary').length, 2, 'original + confirmation: no third review');
-  assert.equal(kinds.filter(e => e.leg === 'rca').length, 1, 'one RCA');
-  assert.ok(jr.blocked.T1?.rca, `the RCA's record decides the next path (here the default succession adapter refused): ${J(jr.blocked.T1)}`);
+  assert.equal(kinds.filter(e => e.leg === 'rca').length, 0, 'the finding has failed twice, not three times: no RCA yet (BRD 12.8)');
+  assert.equal(jr.blocked.T1?.rca, undefined, J(jr.blocked.T1));
 });
 
 test('C6: a drive whose process group never quiesces is re-probed past MAX_PROBES, counted, never Blocked, and nothing is launched beside it', { skip: SKIP, timeout: 300000 }, async (t) => {
