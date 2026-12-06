@@ -301,6 +301,21 @@ test('BRD 24.6: the production sweep (no injected clock) settles an attempt whos
   assert.equal(b.deadline.unmeasured.find(u => u.reason === 'boot_changed')?.to_boot, bootId());
 });
 
+test('BRD 24.6: after a reboot an attempt that left no envelope is settled by identity too: its pgid is not probed (it may belong to anyone now) and the sweep does not report it settled while it stays stuck', { skip: SKIP }, async (t) => {
+  const { bootId } = await import('./lib/deadline.mjs');
+  if (bootId() === null) return t.skip('this host has no readable boot id');
+  const { fx, a } = await orphanedHang(t); // a live group, no envelope: before the reboot the sweep would leave it alone
+  const file = stateOf(fx.repo), s0 = readJson(file);
+  s0.attempts.find(x => x.attempt_id === a.attempt_id).deadline.boot_id = 'another-boot';
+  writeFileSync(file, JSON.stringify(s0));
+  const r = fx.cli('reconcile', { deadlines: 'true' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.identity, x.action]), [[a.attempt_id, 'gone_by_boot', 'settled']]);
+  assert.ok(groupAlive(a.pgid), 'the (here still running) group was not signalled');
+  const b = readJson(file).attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.equal(b.quiesced, true, 'settled for real: the group that answered signal 0 is not this attempt after a reboot');
+});
+
 test('the CLI sweep (real clock, no injection) measures a live attempt and signals nothing', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
   const r = fx.cli('reconcile', { deadlines: 'true' });
@@ -308,6 +323,7 @@ test('the CLI sweep (real clock, no injection) measures a live attempt and signa
   assert.equal(r.out.measurement, 'measured');
   assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.action]), [[a.attempt_id, 'none']]);
   assert.ok(groupAlive(a.pgid), 'never signalled');
+  assert.equal(typeof r.out.swept[0].charged_ms, 'number', 'the measured duration is recorded');
   const b = attemptOf(fx.repo, a.attempt_id);
   assert.equal(b.status, 'launched');
   assert.equal(b.deadline.last_sweep, undefined);

@@ -326,7 +326,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     return;
   }
   if (!env) {
-    let alive = E.alive(a.pgid);
+    let alive = bootEnded ? false : E.alive(a.pgid); // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
     for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
     if (!env) ({ raw, env } = workerResult(a, how));
     if (!env && alive === true) return 'live'; // a live group, or a launcher still running beside an on-disk envelope: never signalled
