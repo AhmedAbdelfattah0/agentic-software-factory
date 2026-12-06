@@ -1296,3 +1296,64 @@ test('ASTF-143: supervisor mutant shipped-flag-ignored is killed by an assertion
   const mutant = await import(pathToFileURL(file).href);
   await assert.rejects(shippedOnGreenCi(t, mutant.tick), (e) => e instanceof assert.AssertionError, 'the mutant survived');
 });
+
+// ------------------------------------------------------------------------------------------------- ASTF-157: observe the owner's merge
+
+/** The tick output of one more supervisor tick (the journal is read by the caller). */
+const tickOut = async (dir, over = {}) => (await tick(opts(dir), deps(dir, { env: { ...deps(dir).env, FAKE_GH_DIR: dir }, ...over }))).out;
+const setWorld = (dir, key, patch) => { const f = join(dir, `gh-${key}.json`); writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), ...patch })); };
+
+test('ASTF-157: Owner Merge: the owner merges A while B waits for merged A: A is recorded merged with its merge commit, B becomes ready once, and the Factory never merges', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir, heads } = await wave(t, [{ key: 'A' }, { key: 'B', deps: ['A'], published: false }], { strategy: 'owner' });
+  let J = await runWith(dir, 6);
+  assert.equal(J.ship_ready.A.merge, 'awaiting_owner_merge');
+  assert.equal(J.ship_ready.B, undefined);
+  const before = await tickOut(dir);
+  assert.notEqual(before.decisions.B, 'ready', 'B waits while A is unmerged');
+  // the owner merges A on GitHub (the recorded head, the recorded base): the supervisor only observes it
+  const w = JSON.parse(readFileSync(join(dir, 'gh-A.json'), 'utf8'));
+  setWorld(dir, 'A', { pr: { ...w.pr, merged: true, state: 'closed', merge_commit_sha: MERGED } });
+  J = await runWith(dir, 4);
+  assert.deepEqual([J.ship_ready.A.merge, J.ship_ready.A.merge_commit_sha, J.ship_ready.A.shipped], ['merged', MERGED, true], JSON.stringify(J.ship_ready.A));
+  assert.equal(J.ship_ready.A.publication.pushed.oid, heads.A, 'the publication record is kept');
+  const after = await tickOut(dir);
+  assert.equal(after.decisions.B, 'ready', `B starts on the recorded merge: ${JSON.stringify(after.decisions)}`);
+  assert.deepEqual(perTicketMerges(dir), {}, 'Manual never merges');
+  const probes = Object.values(journal(dir).ops).filter((o) => o.ticket === 'A' && o.op === 'merge.probe');
+  await runWith(dir, 2);
+  assert.equal(Object.values(journal(dir).ops).filter((o) => o.ticket === 'A' && o.op === 'merge.probe').length, probes.length, 'no further observation once merged');
+});
+
+test('ASTF-157: an unmerged PR, a merge onto another base or another head is never recorded merged', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'A' }], { strategy: 'owner' });
+  await runWith(dir, 6);
+  const w = JSON.parse(readFileSync(join(dir, 'gh-A.json'), 'utf8'));
+  const merged = { ...w.pr, merged: true, state: 'closed', merge_commit_sha: MERGED };
+  for (const [label, pr] of [['not merged', w.pr], ['other base', { ...merged, base: { ...merged.base, ref: 'release' } }], ['other head', { ...merged, head: { ...merged.head, sha: 'e'.repeat(40) } }]]) {
+    setWorld(dir, 'A', { pr });
+    const J = await runWith(dir, 3);
+    assert.equal(J.ship_ready.A.merge, 'awaiting_owner_merge', label);
+    assert.equal(J.ship_ready.A.merge_commit_sha, undefined, label);
+  }
+});
+
+test('ASTF-157: the owner merge is observed after the work tree is gone (cleaned after SHIPPED)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'A' }], { strategy: 'owner' });
+  await runWith(dir, 6);
+  const wt = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).tickets[0].worktree;
+  rmSync(wt, { recursive: true, force: true });
+  const w = JSON.parse(readFileSync(join(dir, 'gh-A.json'), 'utf8'));
+  setWorld(dir, 'A', { pr: { ...w.pr, merged: true, state: 'closed', merge_commit_sha: MERGED } });
+  const J = await runWith(dir, 10);
+  assert.deepEqual([J.ship_ready.A.merge, J.ship_ready.A.merge_commit_sha], ['merged', MERGED], JSON.stringify(Object.values(J.ops).filter((o) => o.op === 'merge.probe').map((o) => [o.state, o.result, o.cwd, o.pid, o.failures])));
+});
+
+test('ASTF-157: a validation held because the engine state moved is run again, not recorded as final', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
+  let n = 0;
+  const over = fakeDeps((input) => (input.mode === 'validate' ? (++n === 1 ? { acted: false, outcome: 'held', failures: [{ code: 'engine_state_moved', kind: 'pending', detail: 'a gate ran' }] } : { outcome: 'validated', failures: [] }) : HELD));
+  for (let i = 0; i < 12 && !journal(dir)?.ship_ready?.T1; i++) await tick(opts(dir), deps(dir, over));
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.merge, rec.validation], ['awaiting_owner_merge', { failures: [] }], 'the later validation is the record');
+  assert.equal(Object.values(journal(dir).ops).filter((o) => o.op === 'merge.validate').length, 2);
+});
