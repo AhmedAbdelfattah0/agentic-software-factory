@@ -68,7 +68,7 @@ export function assertNoAuthority(value, where = 'record') {
   walk(value, where);
 }
 
-const fresh = (waveId) => ({ schema: JOURNAL_SCHEMA, wave_id: waveId, binding: null, tick: null, ops: {}, blocked: {}, ship_ready: {} });
+const fresh = (waveId) => ({ schema: JOURNAL_SCHEMA, wave_id: waveId, binding: null, tick: null, ops: {}, blocked: {}, unblocked: {}, ship_ready: {} });
 
 /** Lock-free read (the sweep): the last committed document, or a fresh one. A partial document cannot exist (atomic rename). */
 export function readJournal(paths, waveId) {
@@ -154,6 +154,15 @@ function journalApi(paths, doc, hooks) {
       o.last_probe = note;
       await J.commit();
       return o.probes >= MAX_PROBES;
+    },
+    /**
+     * ASTF-147: a recovery record. A transient failure (a review leg, a second-opinion round) is retried, never Blocked; once the retry ran,
+     * the failure that would otherwise have ended the ticket is recorded here, once per op, beside the failed ops that remain as evidence.
+     */
+    async unblocked(ticket, entry) {
+      const list = (doc.unblocked ??= {})[ticket] ??= [];
+      if (!list.some((e) => e.op_id === entry.op_id && e.code === entry.code)) { list.push(entry); await J.commit(); }
+      return list;
     },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {

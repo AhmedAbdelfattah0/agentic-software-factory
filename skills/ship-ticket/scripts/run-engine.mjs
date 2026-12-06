@@ -1118,6 +1118,13 @@ export async function main(argv) {
 }
 
 /**
+ * ASTF-147: an engine error (exit 1) also names its code on stdout, the one stream the supervisor's launcher keeps, so a refusal that
+ * cannot succeed unchanged (approval_mismatch, dag_unbound, worktree_mismatch) is told apart from a transient one (lock_held) without
+ * parsing stderr. No code (an uncoded failure): stdout stays empty and the supervisor reads it as transient.
+ */
+const errorOut = (e) => (typeof e?.code === 'string' && /^[a-z][a-z0-9_]*$/.test(e.code) ? JSON.stringify({ error: true, code: e.code, message: String(e.message) }) + '\n' : '');
+
+/**
  * ASTF-131: THE handoff interface between engine versions, frozen: an installed engine of any later version calls the
  * `cli(argv)` of a run's pinned copy and writes what it returns, so the pinned version owns its whole CLI contract (output,
  * stderr text and exit code: 0, 2 for a judgment or a refused gate, 1 for an error). Never throws.
@@ -1127,7 +1134,7 @@ export async function cli(argv) {
     const r = await main(argv);
     const code = r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true)) ? 2 : 0;
     return { stdout: JSON.stringify(r, null, 2) + '\n', stderr: '', code };
-  } catch (e) { return { stdout: '', stderr: `run-engine: ${e.message}\n`, code: 1 }; }
+  } catch (e) { return { stdout: errorOut(e), stderr: `run-engine: ${e.message}\n`, code: 1 }; }
 }
 
 /** `runtime`: the code this run is executed by (served by its pinned copy when it has one): where to run its scripts from. */
@@ -1148,7 +1155,7 @@ if (isEntrypoint(import.meta.url, { pinned: false })) { // ASTF-131: hands over 
   // A gate reports a runtime refusal as every other gate refusal (exit 2, judgment point); other commands exit 1.
   const refused = (e) => (argv[0] === 'gate' && ['runtime_unavailable', 'runtime_mismatch'].includes(e?.code)
     ? { stdout: JSON.stringify({ gate: argv[1], ...gateNo(e.code, [e.message], { judgment_point: true }) }, null, 2) + '\n', stderr: '', code: 2 }
-    : { stdout: '', stderr: `run-engine: ${e?.message}\n`, code: 1 });
+    : { stdout: errorOut(e), stderr: `run-engine: ${e?.message}\n`, code: 1 });
   Promise.resolve().then(() => pinnedEngine(argv, import.meta.url, { skillCommit }))
     .then(url => (url ? import(url).then(m => m.cli(argv)) : cli(argv)), refused).catch(refused)
     .then(r => { if (r.stdout) process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); process.exitCode = r.code; });

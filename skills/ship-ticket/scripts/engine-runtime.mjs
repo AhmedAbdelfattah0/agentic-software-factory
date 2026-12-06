@@ -18,7 +18,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fstatSync, readSync, constants as FS } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { enginePaths } from './lib/run-placement.mjs';
@@ -275,6 +275,22 @@ export function readRunState(repoRoot, ticket, moduleUrl) {
 }
 
 /**
+ * ASTF-145/147: THE safe read of a plan, manifest or log (BRD 17.9). Opened O_NONBLOCK, and without following a link at the file itself
+ * unless `follow` (the manifest alone may be reached through an alias), so a FIFO or a device cannot hang the caller; only a regular file
+ * within the size cap is read. Anything else throws (a symlink: ELOOP).
+ */
+const READ_CAP = 16 * 1024 * 1024;
+export function readRegular(p, { follow = false } = {}) {
+  const fd = openSync(p, FS.O_RDONLY | (follow ? 0 : FS.O_NOFOLLOW) | FS.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw Object.assign(new Error(`not a regular file: ${p}`), { code: 'ENOTREG' });
+    const buf = Buffer.alloc(READ_CAP + 1), n = readSync(fd, buf, 0, READ_CAP + 1, 0);
+    if (n > READ_CAP) throw Object.assign(new Error(`file over the read cap: ${p}`), { code: 'ENOTREG' });
+    return buf.toString('utf8', 0, n);
+  } finally { closeSync(fd); }
+}
+
+/**
  * The Factory version a wave command (supervisor tick/sweep, wave verify/status) runs on, chosen from the manifest's raw ticket
  * locators only, BEFORE the caller's own code reads, validates or acts on the wave. null: run here (no pinned run, the
  * caller is their copy, or the manifest is not readable raw: the caller's own validation then reports it). `{ dir }`: the
@@ -283,7 +299,7 @@ export function readRunState(repoRoot, ticket, moduleUrl) {
  */
 export function waveRuntimeChoice(manifestPath, selfUrl, { rebuild = true } = {}) {
   let tickets;
-  try { tickets = JSON.parse(readFileSync(manifestPath, 'utf8'))?.tickets; } catch { return null; }
+  try { tickets = JSON.parse(readRegular(manifestPath, { follow: true }))?.tickets; } catch { return null; } // a FIFO at the manifest path never blocks (ASTF-147)
   if (!Array.isArray(tickets)) return null;
   const pinned = new Map();
   for (const t of tickets) {

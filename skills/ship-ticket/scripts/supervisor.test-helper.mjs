@@ -119,9 +119,10 @@ process.stdin.on('end', () => {
       out = beh.tamper ? { kind, review_execution: rx, primary: { ...arts.primary, outcome: 'PASS' }, second_opinion: arts.second_opinion, reconciliation: { dispositions } }
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
-    if (beh['fail_' + leg]) process.exit(3);
+    const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
+    if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
-    if (sp === 'fail') process.exit(3);
+    if (sp === 'fail' || (sp === 'fail_once' && once(key + '-second-' + provider))) process.exit(3);
     if (sp === 'usage_limit') { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\n'); return; }
     // each provider's real final-message shape (worker-report.mjs finalMessage parses them)
     process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
