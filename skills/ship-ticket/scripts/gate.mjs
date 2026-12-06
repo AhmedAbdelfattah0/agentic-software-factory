@@ -456,16 +456,16 @@ function dispositionGaps(f, d, label) {
 /**
  * ASTF-128 (BRD 12.3): one canonical spelling of a '<provider>:<model>[:<suffix>]' identity, so a different SPELLING of the same
  * served model is never a second reviewer: the provider's vendor name is its carrier id (anthropic -> claude, openai -> codex),
- * case never matters, and a dated snapshot of a model (`-YYYYMMDD`) is that model. Anything else stays exact (a different model
+ * case never matters, and a dated snapshot of a model (`-YYYYMMDD`, `-YYYY-MM-DD`) is that model. Anything else stays exact (a different model
  * is distinct). The supervisor stamps the reviewer identity from the launch itself; this is the gate's backstop for any other
  * route that supplies one.
  */
 const PROVIDER_ALIASES = Object.freeze({ anthropic: 'claude', openai: 'codex' });
 export function canonicalIdentity(id) {
   if (!nonEmpty(id)) return id;
-  const [provider, model, ...rest] = id.trim().toLowerCase().split(':');
+  const [provider, model, ...rest] = id.toLowerCase().split(':').map((x) => x.trim()); // a padded segment is the same segment
   const p = PROVIDER_ALIASES[provider] ?? provider;
-  return model === undefined ? p : [p, model.replace(/-\d{8}$/, ''), ...rest].join(':');
+  return model === undefined ? p : [p, model.replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, ''), ...rest].join(':');
 }
 /** The canonical provider of an identity (the cross-model rule of a risky unit compares this, never the spelling). */
 export const canonicalProvider = (id) => String(canonicalIdentity(id)).split(':')[0];

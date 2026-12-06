@@ -594,7 +594,7 @@ Write `reviewer_identity` as `<provider>:<model>` (a suffix may follow): the gat
 refuses a reviewer equal to any builder the engine dispatched and a second opinion
 equal to the primary (also when only the suffix differs, or only the spelling: the
 vendor name `anthropic`/`openai` is `claude`/`codex`, case is ignored and a dated
-snapshot `-YYYYMMDD` is its model). Under the supervisor both reviewers' identities
+snapshot `-YYYYMMDD` or `-YYYY-MM-DD` is its model). Under the supervisor both reviewers' identities
 are stamped from what each launch actually ran, never from the reviewer's own text. A builder recorded as
 `<provider>:provider-default` ran the CLI's unresolved default model, so it counts
 as every model of that provider: a reviewer of that provider is `reviewer_is_builder`
