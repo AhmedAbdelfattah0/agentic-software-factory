@@ -615,7 +615,7 @@ test('R17 every tracked test file runs in the one verification definition (the v
   const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
   // the globs are the definition: a test file under either root is run with no list to keep in step
-  assert.ok(scripts['verify:behaviour'].includes('"skills/**/*.test.mjs"') && scripts['verify:behaviour'].includes('"scripts/*.test.mjs"'), scripts['verify:behaviour']);
+  assert.equal(scripts['verify:behaviour'], 'node --test "skills/**/*.test.mjs" "scripts/*.test.mjs"', 'the behavioural definition is exactly the two globs (no name filter, no file list)');
   assert.ok(readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8').includes('npm run verify:behaviour'), 'CI runs the same script');
   // a test file the globs cannot reach (another extension, another directory) would never run and never fail
   const tracked = spawnSync('git', ['ls-files', '--', '*.test.mjs', '*.test.cjs', '*.test.js'], { cwd: root, encoding: 'utf8' });
