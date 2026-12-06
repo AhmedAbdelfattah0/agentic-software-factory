@@ -740,5 +740,4 @@ The bytes the owner approves are the plan text: the technical Appendix, with the
 fail closed and report exactly `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build`, never a verified
 approval. Raw HTML in a plan is no longer refused by `check-pr-scope.mjs`: a
 viewer that lets it hide or run content does not qualify, by this policy, not by code. The mode is part of the approved text: a run whose engine init failed
-stays engine mode until a new plan version with `"mode":"manual"` is re-approved
-through `ExitPlanMode`.
+stays an engine run and goes to autonomous recovery; it never moves to a manual run.

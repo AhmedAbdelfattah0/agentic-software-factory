@@ -553,27 +553,24 @@ Read the plan and Design Contract from disk before writing.
 
 - Reuse an existing ticket branch. If it contains unknown WIP commits, use
   **WAIT_FOR_USER** for the preserve-or-squash decision.
-- With Node available, drive BUILD and PROVE with `run-engine.mjs`: bind the
+- Drive BUILD and PROVE with `run-engine.mjs`: bind the
   approved DAG at approval (`DAG_BOUND`), run `init` then `drive`, and read only
   `status`. Record RED, review and ship-ready with `run-engine.mjs gate
   red|review|ship-ready --repo <dir> --ticket <key> --run-id <id> --input <json-file>`
   rather than hand-run loops; a `gate review` FAIL enqueues its finding-bound repair,
   which the next `drive` dispatches. When any node has `unit` or the DAG sets `config.unitReview`, follow
   [units.md](references/units.md); unit reviews do not replace the final review, which stays mandatory. Judgment points (`status.judgments`) come back to you or the
-  user. The manual flow below is the documented fallback when the engine or gate
-  module is unavailable (record `harness degraded`). On an ELEVATED or
-  security-sensitive run, falling back to the manual (engine-less) flow after plan
-  approval is an assurance exception at fallback time: **WAIT_FOR_USER** for the
-  owner's recorded approval (approve the manual flow, or restore the engine and
-  resume on it); a STANDARD run records the degraded path with a
-  warning and continues. A run that falls back after
-  `init` stays manual for the rest of the ticket: do not `resume`, `drive` or `gate`
-  it again, since its ledger no longer reflects the work. While that state file
-  exists the carrier still treats it as REPAIR authority, so a REPAIR the ledger does
+  user. **The Engine is mandatory.** `/ship-ticket` chooses Factory-managed execution, and no BUILD, RED, PROVE, REVIEW or
+  SHIP step runs outside it: there is no manual, hand-run or degraded route. An engine or helper
+  failure goes to the existing autonomous recovery (recoverable prerequisites and provider
+  failures re-armed, confirmed stalls recovered, provider fallback under Engine control). When
+  recovery cannot continue safely, block only the affected task, keep its state and evidence,
+  report the actual blocker and continue the independent eligible tasks; restoring the
+  capability resumes the blocked task without redoing unrelated work. A REPAIR the ledger does
   not authorize is **WAIT_FOR_USER**, never a hand-edit of the state file.
 - Schedule the execution DAG continuously: whenever a node finishes, dispatch
   every newly ready conflict-free node without waiting for unrelated siblings.
-  When Node is available, derive waves with the harness `schedule` (run ID as
+  Derive waves with the harness `schedule` (run ID as
   `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
   writers through `carrier.mjs run` so approval, billing and ownership are
   enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.
@@ -593,7 +590,7 @@ Read the plan and Design Contract from disk before writing.
   while its design is in context.
 - **Red before production code.** For security-sensitive work, and for any bug
   fix, the plan's test node runs first and ends with a `RED` event (see
-  [references/ship.md](references/ship.md)). On an engine run the RED record is the `gate red` evidence and no hand-written RUN-STATE RED line is required; on the manual flow the orchestrator appends the RED line. Unsupported runner output (a refused `gate red`) falls back to the manual event, marked degraded. Until that event exists, write
+  [references/ship.md](references/ship.md)). The RED record is the `gate red` evidence; no hand-written RUN-STATE RED line exists. A refused `gate red` (unsupported runner output) is resolved through the project's native runner and format and re-run; if no safe native verification exists, only that node and its dependents stay blocked with the named blocker. Until that event exists, write
   only test files, fixtures and test stubs; no other Design Contract path. The
   red run must fail on a behavioral assertion. A missing module, import or type
   error is not red: stub the seam the test needs (a bare export or signature
@@ -806,7 +803,7 @@ and predeclared session-log entry, then create one commit.
 Publish it once: on GitHub, a single-ticket engine run uses the publication entry
 after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"),
 which pushes the exact commit and opens one PR with the evidence body, and is run
-again on resume; manual-flow, degraded and stack runs, and other hosts, keep the hand
+again on resume; multi-ticket stack runs and other hosts keep the hand
 route with the same PR sections. Link the PR in the tracker. Wait for the enumerated CI
 gate, not optional PR review bots. When CI is green, apply the tracker action the
 delivery obligations permit ([references/ship.md](references/ship.md) "Complete the
@@ -832,15 +829,12 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   security check in plan section 3b whose status is anything other than
   `verified` or `not applicable` at release (a future-stage row deferred as an
   open obligation excepted, [references/ship.md](references/ship.md)), no safe local environment for
-  required attacks, a fallback to the manual flow after plan
-  approval on an ELEVATED or security-sensitive run, a degraded harness at SHIP on an ELEVATED or
-  security-sensitive run ([references/ship.md](references/ship.md)), an
+  required attacks, an
   `ADD_CONTROLS` reassessment awaiting the owner's `SECURITY_ADDENDUM`, or a
   security-plan refusal of `plan_block_missing` or `plan_block_invalid`
   ([references/security-risk.md](references/security-risk.md));
 - **engine and gate safety refusals:** a nonzero `ship-ready-check` (a gate
-  failure and forgery detection, never relabelled as harness degradation and never
-  a bounded-repair case), a REPAIR the ledger does not
+  failure and forgery detection, never a bounded-repair case), a REPAIR the ledger does not
   authorize, an engine judgment point the judgment-code table sends to the owner (the
   table governs; a code it does not list goes to the owner; the listed Factory
   codes are resolved in scope), or an unresolved
@@ -874,8 +868,7 @@ says which codes go to the owner.
 
 Everything else inside the approved scope takes the recommended default and is
 recorded: for example, a fixable input refusal is corrected and rerun, a Codex
-outage switches to Fable, and on a STANDARD run a degraded harness is recorded
-with SHIP's manual confirmations in the SHIP_READY event and the PR body.
+outage switches to Fable.
 
 **Standing corrective authority (project level).** In a repository the owner has put the
 Factory to work on (a run exists there under a native plan approval), a routine delivery

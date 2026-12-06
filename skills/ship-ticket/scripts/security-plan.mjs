@@ -818,7 +818,7 @@ export function verifyMatrix(matrix, { surfaces = [], controls = [] } = {}) {
 
 /**
  * The full surface x control obligation matrix of an approved block (format 2 or 3), standalone (no engine module,
- * runnable in the manual flow): `addenda` are the pair ids trusted SECURITY_ADDENDUMs added, `waived` the pair ids
+ * runnable standalone): `addenda` are the pair ids trusted SECURITY_ADDENDUMs added, `waived` the pair ids
  * trusted SECURITY_WAIVERs accept for the candidate (each must be effective, else ignored as waiverState does).
  * Each cell is derived independently from the block and the catalog: a cell the block both pairs and drops, a
  * dropped pair the catalog would not pair, or an obligated cell neither paired nor dropped fails closed.

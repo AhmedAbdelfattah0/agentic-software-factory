@@ -9,7 +9,7 @@ const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)),
 const flat = (s) => s.replace(/\s+/g, ' ');
 const doc = (name) => flat(read(`../references/${name}`));
 const skill = flat(read('../SKILL.md'));
-const RED_RULE = 'On an engine run the RED record is the `gate red` evidence and no hand-written RUN-STATE RED line is required; on the manual flow the orchestrator appends the RED line. Unsupported runner output (a refused `gate red`) falls back to the manual event, marked degraded.';
+const RED_RULE = 'The RED record is the `gate red` evidence; no hand-written RUN-STATE RED line exists. A refused `gate red` (unsupported runner output) is resolved through the project\'s native runner and format and re-run; if no safe native verification exists, only that node and its dependents stay blocked with the named blocker.';
 
 test('F-1: direct Vitest applies only with a vitest config; the Angular unit-test builder gets an sh -c wrapper recipe', () => {
   const t = doc('execution-harness.md');
@@ -239,11 +239,11 @@ test('ASTF-154: no per-class merge scope or "deploy is a separate decision" word
 
 test('ASTF-155: SHIP publishes through the one publication path, once, with the evidence body; resume re-runs it', () => {
   const ship = doc('ship.md');
-  assert.ok(skill.includes('Publish it once: on GitHub, a single-ticket engine run uses the publication entry after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and is run again on resume; manual-flow, degraded and stack runs, and other hosts, keep the hand route with the same PR sections.'));
+  assert.ok(skill.includes('Publish it once: on GitHub, a single-ticket engine run uses the publication entry after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and is run again on resume; multi-ticket stack runs and other hosts keep the hand route with the same PR sections.'));
   assert.ok(ship.includes('On GitHub, a single-ticket engine run publishes through the Factory\'s one publication path, never a hand-written `git push` and `gh pr create`.'));
   assert.ok(ship.includes('node <skill-dir>/scripts/supervisor.mjs publish --repo <work tree> --ticket <KEY>'));
   assert.ok(ship.includes('The PR body is built from the approved plan and the engine\'s records: objective, changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are defused, so the PR never closes a ticket.'));
   assert.ok(ship.includes('An interruption after the act marker whose effect cannot be observed stays ambiguous; it is probed, never replayed, and needs the owner. It never merges, deploys or changes a tracker item.'));
-  assert.ok(ship.includes('A manual-flow run, a degraded run and a multi-ticket stack (one PR for several tickets) keep the hand route below'));
+  assert.ok(ship.includes('A multi-ticket stack (one PR for several tickets) keep the hand route below'));
   assert.ok(!/then create one commit and push once/.test(skill), 'the retired hand-push wording is gone');
 });
