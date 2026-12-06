@@ -322,7 +322,7 @@ function runEngine(argv, timeout) {
 /**
  * Verify and read the wave. A wave whose manifest is intact but some TICKETS fail their binding (an unreadable or moved plan,
  * e.g. a finished ticket's worktree removed) is `partial`: those tickets are listed in `unbound` and parked, the others
- * continue. The caller accepts a partial wave only after a fully verified first tick bound the same digest.
+ * continue. A first tick needs at least one ticket bound (ASTF-145); a changed manifest binds none.
  */
 function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   const v = deps.verifyWave(manifestPath);
@@ -961,9 +961,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
     return await withJournal(paths, w.manifest.wave_id, async (J) => {
       const info = processInfo(process.pid);
       J.doc.tick = { pid: process.pid, start_identity: info.startTime ?? null, deadline: armRecord(TICK_BOUND_MS, deps.armClock ?? undefined) };
-      if (w.partial && J.doc.binding?.manifest_digest !== w.digest) {
+      // ASTF-145 (BRD 7.5, 17.9): the manifest's authority (its digest, listed plans, no unlisted claim) is verified before this point;
+      // a ticket whose own binding fails is ineligible and parked, never a reason to stop its independent peers. A first tick still
+      // needs at least one ticket bound to this digest: a changed manifest leaves none bound, so nothing starts and nothing is recorded
+      if (w.partial && J.doc.binding?.manifest_digest !== w.digest && Object.keys(w.unbound).length >= w.manifest.tickets.length) {
         J.doc.tick = null; await J.commit();
-        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'a wave starts only fully bound' } };
+        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'no ticket of the wave is bound to this manifest' } };
       }
       // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
       if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
