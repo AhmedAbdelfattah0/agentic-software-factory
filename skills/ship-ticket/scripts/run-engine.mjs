@@ -54,6 +54,7 @@ import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2:
 import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
+import { debateEvidence } from './brief.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
@@ -629,7 +630,10 @@ async function initLocked(ctx, placement) {
     if (idBound && !idBound.ok) throw coded(idBound.code, idBound.reasons.join('; '));
     const pin = pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null; // before the declaration read: it reads at the base
     const testKinds = await bindTestKinds(ctx, dag.config, text, pin ? { base: pin.base, config: dag.config } : null);
-    const classification = bindClassification(text.slice(0, text.indexOf(BEGIN)), start); // every run, not only test-kinds runs
+    // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
+    const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
+    if (debate.errors.length) throw coded(debate.errors[0].code, debate.errors.map((e) => e.message).join('; '));
+    const classification = bindClassification(text.slice(0, text.indexOf(BEGIN)), debate.attested); // every run, not only test-kinds runs
     const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === ctx.runId);
     const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;

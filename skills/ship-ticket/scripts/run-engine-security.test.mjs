@@ -34,7 +34,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import * as DAG from './engine-dag.mjs';
 // The one cutoff constant (never a copy of its value here: it is finalized at merge).
 const SECURITY_POLICY_CUTOFF = DAG.SECURITY_POLICY_CUTOFF;
@@ -826,4 +826,49 @@ test('C1 meta: every ENGINE_SECURITY_CODES code executes a refusing case and an 
     assert.equal(refusedCode, code, `${code}: the refusing case (CLI)`);
     assert.equal(accepted, 'ok', `${code}: the accepting twin (CLI)`);
   }
+});
+
+// ------------------------------------------------------------------ ASTF-139: light tasks under policy 2
+
+/** A policy-2 run whose approved plan records the classification (the way the plan skill writes it), approved after the debate cutoff. */
+function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites } = {}) {
+  const fx = secFx(t, { surfaces, implWrites, startAt: '2026-12-05T00:00:00Z', narrative: (sel) => `${SP.renderSection3a(sel)}\nFLOOR_LINE\nCX_LINE` });
+  if (decl) { mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true }); writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), J({ version: 1, classes: [{ name: 'ledger', floor: 'ELEVATED', globs: ['src/ledger/**'] }] }));
+    spawnSync('git', ['add', '-A'], { cwd: fx.repo }); spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'decl'], { cwd: fx.repo }); }
+  const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+  const floor = `${policyLine}risk-floor: floor=STANDARD; classes=none; claimed=${final}; ai=${final}; final=${final}; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  const text = readFileSync(fx.planFile, 'utf8');
+  const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', floor).replace('CX_LINE', `classification: complexity=${cx}`);
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`) };
+  writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${J(start)}\n${END}\n`);
+  return fx;
+}
+const oneReviewSec = (fx, rx) => { const r = secReview(fx, rx); delete r.second_opinion; return r; };
+
+test('ASTF-139: a real policy-2 run with an evidenced EMPTY selection and a recorded low + STANDARD classification reaches SHIP_READY with ONE reviewer, and every security obligation still applies', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t);
+  ok(fx.cli('init', { dag: fx.dagFile }), 'init: policy 2 binds, the light plan owes no debate');
+  assert.equal(fx.readState().classification.complexity, 'low');
+  ok(fx.cli('drive')); ok(fx.cli('drive'));
+  refused(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'reassess_stale'); // the security reassessment is still required before review
+  ok(fx.gate('reassess', {}), 'reassess');
+  ok(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'one reviewer is enough');
+  ok(fx.gate('ship-ready', {}), 'SHIP_READY');
+});
+
+test('ASTF-139: a sensitive policy-2 selection (bound pairs) is not light even when the plan records low: it needs two reviewers', { skip: WIN_SKIP }, (t) => {
+  const fx = built(lightFx(t, { surfaces: true }));
+  refused(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'missing_second_opinion');
+  assert.deepEqual([fx.cli('status').out.review_obligations.light, fx.cli('status').out.review_obligations.reviewers], [false, 2]);
+});
+
+test('ASTF-139: a light plan with no planning debate that the changed paths raise to ELEVATED cannot ship: two reviews and planning_debate_missing', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.cli('drive')); ok(fx.gate('reassess', {}));
+  refused(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'missing_second_opinion'); // reclassified up: the single review is refused
+  assert.equal(fx.readState().classification.severity, 'ELEVATED');
+  ok(fx.gate('review', secReview(fx, 'rx-1')), 'two reviews');
+  const ship = fx.gate('ship-ready', {});
+  assert.equal(ship.status, 2, ship.stdout);
+  assert.ok(ship.out.reasons.includes('planning_debate_missing'), 'the raise owes the debate the plan never had: ' + ship.stdout);
 });

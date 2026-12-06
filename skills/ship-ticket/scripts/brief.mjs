@@ -950,6 +950,19 @@ export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
  * retained bundle (never the original scratch paths) and, unless CONVERGED or SKIPPED, a disposition that authorizes for
  * every outstanding canonical finding in the approved digest.
  */
+/**
+ * The planning-debate part of start-check for the Engine's init, so EVERY entry point (supervised wave, direct init) refuses a run whose
+ * plan owes a debate it cannot show: the same verification `start-check` runs (policy marker, attestation hash, retained evidence),
+ * never a second implementation. `attested` is true only for verified policy-2 evidence or a START approved before the debate cutoff.
+ */
+export function debateEvidence(planText, start, { repo } = {}) {
+  const errors = [];
+  const bundleDir = repo ? retainedDirFor(planText, repo)?.dir ?? null : null;
+  debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
+  const policy2 = debatePolicy(narrativeOf(planText)).value === '2';
+  return { errors, attested: errors.length === 0 && (policy2 || debateLegacyApproval(start)) };
+}
+
 /** BRD 4.4 / 5.7 (ASTF-139): only an explicit recorded low complexity with STANDARD severity is exempt from the planning debate. Anything unreadable or missing is not light. */
 export function isLightPlan(narrative) {
   try { return !profileElevated(narrative) && recordedSeverity(parseRecordedLine(narrative)) === 'STANDARD' && parseRecordedComplexity(narrative) === 'low'; } catch { return false; }

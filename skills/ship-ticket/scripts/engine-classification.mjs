@@ -9,7 +9,7 @@
  * STANDARD severity with explicit low complexity is relaxed to one independent review without a planning debate.
  */
 import * as rf from './risk-floor.mjs';
-import { note, securityOn } from './engine-dag.mjs';
+import { note } from './engine-dag.mjs';
 import { riskLabels } from './gate.mjs';
 
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
@@ -17,22 +17,23 @@ const RISK_LINE = /^(?:risk_floor:[ \t]*)?risk-floor:/;
 const STRICT = Object.freeze({ complexity: 'high', severity: 'ELEVATED' });
 
 /** The classification of the approved plan, or null (nothing valid recorded: the full treatment applies). */
-export function bindClassification(narrativeHead, start) {
+export function bindClassification(narrativeHead, debateAttested) {
   let rec, complexity;
   try { rec = rf.parseRecordedLine(narrativeHead); complexity = rf.parseRecordedComplexity(narrativeHead); } catch { return null; }
   const line = narrativeHead.split(/\r?\n/).map((l) => l.trimStart()).find((l) => RISK_LINE.test(l));
-  return { complexity: complexity ?? 'medium', severity: rf.profileElevated(narrativeHead) ? 'ELEVATED' : rf.recordedSeverity(rec), base: rec.base, line, debate_attested: nonEmpty(start?.debate_attestation_sha256) };
+  return { complexity: complexity ?? 'medium', severity: rf.profileElevated(narrativeHead) ? 'ELEVATED' : rf.recordedSeverity(rec), base: rec.base, line, debate_attested: debateAttested === true };
 }
 
 /**
  * What a classification obliges (BRD 4.4, 12.2): one independent review and no routine planning debate only for explicit
  * low + STANDARD, and only when the run carries no sensitivity fact the engine already holds: a risk label (config, recorded or
- * node), a high-complexity node, or an active security policy. Any of those owes the full treatment, so a plan that records
+ * node), a high-complexity node, or a bound security selection (controlCoverage pairs; an evidenced EMPTY selection is not sensitive and
+ * every security obligation of policy 2 still applies to a light task). Any of those owes the full treatment, so a plan that records
  * "low" cannot lighten work the engine itself routes as sensitive.
  */
 export function obligations(cls, S = null) {
   const nodes = S && S.nodes && typeof S.nodes === 'object' ? Object.values(S.nodes) : [];
-  const sensitive = S ? riskLabels(S).length > 0 || nodes.some((n) => n?.complexity === 'high') || securityOn(S) : false;
+  const sensitive = S ? riskLabels(S).length > 0 || nodes.some((n) => n?.complexity === 'high') || (S.config?.controlCoverage ?? []).length > 0 : false;
   const light = Boolean(cls) && cls.severity === 'STANDARD' && cls.complexity === 'low' && !sensitive;
   return { light, reviewers: light ? 1 : 2, debate: !light };
 }

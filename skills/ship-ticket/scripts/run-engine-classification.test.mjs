@@ -17,15 +17,15 @@ const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.st
 const refused = (r, code) => { assert.equal(r.status, 2, r.stdout + r.stderr); assert.equal(r.out.code, code, r.stdout); };
 
 /** A committed fixture whose approved plan carries the recorded classification (the way the plan skill writes it). */
-function classed(t, { cx = 'low', final = 'STANDARD', decl = false, attested = false, nodes, behaviour, config, record = true } = {}) {
+function classed(t, { cx = 'low', final = 'STANDARD', decl = false, attested = false, post = false, policy = false, nodes, behaviour, config, record = true } = {}) {
   const fx = fixture(t, { commit: true, nodes: nodes ?? [{ id: 'a', writes: ['src/a.txt'] }], config: { modelMap: { strong: 'opus', economy: 'haiku', inherit: 'sonnet' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
     behaviour: behaviour ?? { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } }, narrativeExtra: 'FLOOR_LINE\nCX_LINE\n' });
   if (decl) { mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true }); writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), DECL); }
   git(fx.repo, 'add', '-A'); git(fx.repo, 'commit', '-q', '--allow-empty', '-m', 'base');
   const base = git(fx.repo, 'rev-parse', 'HEAD').stdout.trim();
   const text = readFileSync(fx.planFile, 'utf8');
-  const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', record ? line(base, final) : '').replace('CX_LINE', record && cx ? `classification: complexity=${cx}` : '');
-  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`),
+  const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', (policy ? 'debate_policy: 2\n' : '') + (record ? line(base, final) : '')).replace('CX_LINE', record && cx ? `classification: complexity=${cx}` : '');
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', ...(post ? { approved_at: '2026-12-05T00:00:00Z' } : {}), approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`),
     ...(attested ? { debate_attestation_sha256: `sha256:${'a'.repeat(64)}` } : {}) };
   writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${JSON.stringify(start)}\n${END}\n`);
   return fx;
@@ -68,14 +68,15 @@ test('two reviews must be on different models; a reviewer that built the work ne
   }
 });
 
-test('a high-complexity task without a recorded planning debate is refused at ship-ready; with one, and two distinct reviews, it ships', POSIX_ONLY, (t) => {
-  const fx = built(classed(t, { cx: 'high' }));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const s = fx.gate('ship-ready', {});
-  assert.equal(s.status, 2); assert.ok(s.out.reasons.includes('planning_debate_missing'), s.stdout);
-  const fx2 = built(classed(t, { cx: 'high', attested: true }));
-  ok(fx2.gate('review', passReview('rx-1', fx2.candidate())));
-  ok(fx2.gate('ship-ready', {}));
+test('a plan that owes a planning debate cannot start without VALID debate evidence, whatever the entry point; a placeholder or forged record is refused at init', POSIX_ONLY, (t) => {
+  const initCode = (o) => { const fx = classed(t, { post: true, ...o }); const r = fx.cli('init', { dag: fx.dagFile }); assert.equal(r.status, 1, JSON.stringify(o) + r.stdout + r.stderr); return r.stderr; };
+  assert.match(initCode({ cx: 'high' }), /debate_policy_missing/, 'high complexity, no debate_policy');
+  assert.match(initCode({ final: 'ELEVATED' }), /debate_policy_missing/, 'ELEVATED, no debate_policy');
+  assert.match(initCode({ cx: 'medium' }), /debate_policy_missing/, 'medium (full treatment), no debate_policy');
+  assert.match(initCode({ record: false }), /debate_policy_missing/, 'no valid record: full treatment');
+  assert.match(initCode({ cx: 'high', policy: true }), /debate_attestation_(missing|invalid)/, 'debate_policy: 2 with no attestation');
+  assert.match(initCode({ cx: 'high', policy: true, attested: true }), /debate_(attestation|evidence)_\w+/, 'a placeholder attestation hash is refused: the marker alone is no evidence');
+  assert.match(initCode({ policy: true, attested: true }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
 });
 
 test('reclassification (BRD 4.2): a plan that claims low but touches a sensitive path is raised, persisted, and its single review is refused', POSIX_ONLY, (t) => {
@@ -89,8 +90,6 @@ test('reclassification (BRD 4.2): a plan that claims low but touches a sensitive
   refused(fx.gate('review', oneReview(fx)), 'missing_second_opinion');
   assert.equal(fx.readState().events.filter(e => e.type === 'CLASSIFICATION_RAISED').length, 1, 'a raise is recorded once');
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const ship = fx.gate('ship-ready', {});
-  assert.ok(ship.out.reasons.includes('planning_debate_missing'), 'the raised classification now owes the planning debate: ' + ship.stdout);
 });
 
 test('a review accepted as light is not enough once the task is reclassified up: ship-ready refuses the missing second review', POSIX_ONLY, (t) => {

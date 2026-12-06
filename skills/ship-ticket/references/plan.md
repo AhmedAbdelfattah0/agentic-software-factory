@@ -200,7 +200,7 @@ The YAML header above this body carries (plain text in this template; a debate_p
      plan_mode_carrier: codex|claude|headless
      host_agent: claude|codex|other|unknown
      counterpart_agent: codex|claude|fable|other|unavailable
-     debate_policy: 2                    every new implementation plan (START refuses a new plan without it)
+     debate_policy: 2                    every new implementation plan except an explicit low + STANDARD one (START and the Engine's init refuse a plan that owes a debate without verified evidence)
      plan_debate: {outcome: CONVERGED|UNRESOLVED|SKIPPED (LIMIT_REACHED is reserved and refused; SKIPPED only with an owner exception in the debate-dispositions-v1 line), carrier: {agent, kind, degraded}}   known before the freeze; round counts, calls, minutes and timing live only in the plan-resident attestation `metrics` (RUN-STATE body, outside the digest)
      codex_route: {dispatch, fresh_result, resume, cancellation, coverage}   PLAN carrier probe: each pass|fail with class permission_denied|auth|provider|relay
      worker_width: <available concurrent workers>

@@ -331,7 +331,7 @@ export function parseRecordedLine(text) {
 export const recordedSeverity = (rec) => [rec.floor, rec.claimed, rec.ai, rec.final].includes('ELEVATED') ? 'ELEVATED' : 'STANDARD';
 
 /** A plan whose own `review_profile:` line says ELEVATED is never light, whatever its risk-floor record says (ASTF-139). */
-export const profileElevated = (text) => typeof text === 'string' && /^[ \t]*review_profile:[ \t]*ELEVATED\b/m.test(text);
+export const profileElevated = (text) => typeof text === 'string' && /^[ \t]*review_profile:[ \t]*["']?ELEVATED\b/m.test(text);
 
 /** The optional recorded `classification: complexity=<level>` line (ASTF-138): at most one, strict. Returns the level or null. */
 export function parseRecordedComplexity(text) {

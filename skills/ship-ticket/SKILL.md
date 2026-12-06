@@ -299,12 +299,12 @@ complexity-driven review treatment lands (ASTF-139). The
 preflight may also select it when the reviewed scope has a material, explicitly
 recorded uncertainty.
 
-A structural path floor runs alongside your own judgement, only when the repository declares
-it. When `.ship-ticket/risk-paths.json` does not exist at the base commit and the plan does not
-opt into test kinds (the plan's test-kinds tag line, or a repository
-test-kinds declaration file under `.ship-ticket/` at base; both are named in `references/test-kinds.md`), skip `risk-floor.mjs` and record the single plan line `risk_floor: not
-declared`; your assessment is then the only protection. An opted-in test-kinds plan still runs
-`check` and records its strict record line (`declaration=none`), because test kinds require it. The
+A structural path floor and the task classification are recorded for EVERY plan. Run `risk-floor.mjs check` (with `--complexity`)
+and record its strict record line plus `classification: complexity=<low|medium|high>`, also when the repository declares no
+`.ship-ticket/risk-paths.json` (the line then reads `declaration=none`): the Engine classifies every task from these lines, a plan
+without them gets the full review treatment (a planning debate and two independent reviews), and only an explicit low complexity with
+STANDARD severity gets one independent review and no routine debate. Test kinds (the plan's test-kinds tag line, or a repository
+test-kinds declaration file under `.ship-ticket/` at base; both are named in `references/test-kinds.md`) need the same record. The
 repository declares its
 sensitive paths in `.ship-ticket/risk-paths.json` (read from the base commit; see
 [references/risk-paths.example.json](references/risk-paths.example.json); a pattern also covers
