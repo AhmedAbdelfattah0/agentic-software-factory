@@ -59,6 +59,7 @@ export const MUTANTS = [
  * Copy the scripts dir, apply `mutant` (null: the control), run the target test files (default: the
  * property harness); resolve its exit code and failing test names.
  */
+// ASTF-194: the harness needs the FULL exploration (its exhaustive test, VERIFY_EXHAUSTIVE=1), not the short representative that stays in verify:behaviour.
 export async function runHarness(t, mutant, { tests = ['engine-explore.test.mjs'] } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-mutant-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -70,7 +71,7 @@ export async function runHarness(t, mutant, { tests = ['engine-explore.test.mjs'
     writeFileSync(file, text.replace(mutant.from, mutant.to));
   }
   const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
-  const child = spawn(process.execPath, ['--test', ...tests], { cwd: dir, env: { ...env, ENGINE_EXPLORE_BUDGET: BUDGET }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--test', '--test-skip-pattern=exploration \\(short\\)', ...tests], { cwd: dir, env: { ...env, ENGINE_EXPLORE_BUDGET: BUDGET, VERIFY_EXHAUSTIVE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', timedOut = false;
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });

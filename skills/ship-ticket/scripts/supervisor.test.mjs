@@ -27,6 +27,7 @@ import { fixture, primaryReview, secondOpinion, withOrigin, passReview, failRevi
 import { acquireLock } from './lib/durable-io.mjs';
 import { importMutant } from './lib/mutation.test-helper.mjs';
 import { mutationTest } from './lib/mutation.test-helper.mjs';
+import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -196,7 +197,8 @@ const BOUNDARIES = ['after-tick-start', 'after-intent', 'after-receipt', 'after-
 /** A wave whose run reaches every op kind: T1 drive -> review (FAIL) -> repair drive -> confirmation (FAIL) -> RCA -> gate rca; T2 the PASS path to gate ship-ready. */
 const FULL = () => [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: RCA_REPLY } }, { key: 'T2' }];
 const tally = (dir) => { const m = {}; for (const e of effects(dir)) { const k = `${e.ticket}:${kindOf(e)}`; m[k] = (m[k] ?? 0) + 1; } return m; };
-test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, async (t) => {
+/** Kill the supervisor at hit 1..maxHit of every act boundary of a full wave (every hit when maxHit is Infinity). */
+async function actBoundarySweep(t, maxHit) {
   const base = world(t, FULL());
   const B = await settleAll(base);
   const baseline = tally(base);
@@ -208,6 +210,7 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
   const landed = {};
   for (const b of BOUNDARIES) {
     for (let n = 1; ; n++) {
+      if (n > maxHit) { landed[b] = n - 1; break; }
       const dir = world(t, FULL());
       let killed = false;
       for (let i = 0; i < 30 && !killed; i++) {
@@ -233,7 +236,11 @@ test('kill -9 at every hit of every act boundary across a full wave: 0 duplicate
   // every boundary was killed at least once, at every one of its hits
   for (const b of BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`kills landed per boundary: ${JSON.stringify(landed)}`);
-});
+}
+// Representative (every OS): the first two hits of every act boundary.
+test('kill -9 at the first two hits of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, 2));
+// Exhaustive (Linux, when the supervisor code changes): every hit of every act boundary.
+exhaustiveTest('exhaustive: kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, Infinity));
 
 test('a review in flight at session loss is collected exactly once from its receipt (§14.4 #4)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 1500, second: 1500 } } }]);

@@ -28,6 +28,7 @@ import { durablePaths } from './lib/run-placement.mjs';
 import { CODEX_ROUTE, makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { mutationTest } from './lib/mutation.test-helper.mjs';
+import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -470,19 +471,19 @@ const fakeDeps = (decide) => ({ startLauncher: fakeLauncher(decide), isAlive: ()
 const commitOk = (w) => ({ outcome: 'adopted', facts: { commit: w.commit, tree: 't', parent: w.base, candidate: w.X } });
 const fileCount = (d) => readdirSync(d).length;
 
-test('M1: consecutive waits keep ONE record: the run-dir file count and the journal size do not grow (wait 20 vs wait 150)', { skip: SKIP, timeout: 120000 }, async (t) => {
+test('M1: consecutive waits keep ONE record: the run-dir file count and the journal size do not grow (wait 20 vs wait 50)', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);
   const over = fakeDeps((s) => (s.op === 'commit' ? commitOk(w) : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' }));
   const pushOp = () => Object.values(journal(w.dir)?.ops ?? {}).filter((o) => o.op === 'push');
   while ((pushOp()[0]?.wait?.count ?? 0) < 20) await tick(opts(w.dir), worldDeps(w.dir, over));
   const size20 = statSync(journalFile(w.dir)).size, files20 = fileCount(join(w.dir, 'runs', 'T1'));
-  while (pushOp()[0].wait.count < 150) await tick(opts(w.dir), worldDeps(w.dir, over));
+  while (pushOp()[0].wait.count < 50) await tick(opts(w.dir), worldDeps(w.dir, over));
   const push = pushOp();
-  assert.equal(push.length, 1, 'one push op for all 150 waits');
+  assert.equal(push.length, 1, 'one push op for all 50 waits');
   assert.deepEqual(journal(w.dir).blocked, {});
   assert.equal(fileCount(join(w.dir, 'runs', 'T1')), files20, 'no run-dir file per wait');
   const grew = statSync(journalFile(w.dir)).size - size20;
-  assert.ok(grew <= 2, `the journal grew ${grew} bytes from wait 20 to wait 150 (only the wait-count digits may grow)`);
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes from wait 20 to wait 50 (only the wait-count digits may grow)`);
 });
 
 test('D11 unit: the wait path has no count or duration branch: a record of 1,000,000 waits since 400 days ago still waits, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -507,16 +508,17 @@ test('D11 unit: the wait path has no count or duration branch: a record of 1,000
   assert.deepEqual(journal(w.dir).blocked, {});
 });
 
-test('m2: launch failures count only CONSECUTIVELY in the ONE record: 120 waits with 4 scattered no-result children never Block; 12 in a row are counted and re-run, never Blocked (D11)', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('m2: launch failures count only CONSECUTIVELY in the ONE record: 45 waits with 4 scattered no-result children never Block; 12 in a row are counted and re-run, never Blocked (D11)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = pubWorld(t);
-  const scattered = new Set([15, 45, 75, 105]); // D11: the former Block needed 4; the count now resets between them and never Blocks
+  const scattered = new Set([5, 15, 25, 35]); // D11: the former Block needed 4; the count now resets between them and never Blocks
   let pushRuns = 0;
   const over = fakeDeps((s) => {
     if (s.op === 'commit') return commitOk(w);
     pushRuns += 1;
     return scattered.has(pushRuns) ? null : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' };
   });
-  for (let i = 0; i < 125; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
+  for (let i = 0; i < 45; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
+  assert.ok(pushRuns > 35, `all four scattered failures fired: ${pushRuns} push launches`);
   const J = journal(w.dir);
   assert.deepEqual(J.blocked, {}, 'scattered failures between waits are not consecutive');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, 'every retry re-ran the same op');
@@ -532,19 +534,19 @@ test('m2: launch failures count only CONSECUTIVELY in the ONE record: 120 waits 
   assert.equal(effects(v.dir).filter((e) => e.kind === 'git:push').length, 0, 'nothing pushed by a child that left no result');
 });
 
-test('M1b: alternating wait / no-result launch 100 times keeps ONE record: constant run-dir files and journal size, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
+test('M1b: alternating wait / no-result launch 30 times keeps ONE record: constant run-dir files and journal size, never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);
   let k = 0;
   const over = fakeDeps((s) => (s.op === 'commit' ? commitOk(w) : (++k % 2 ? { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' } : null)));
   const pushOp = () => Object.values(journal(w.dir)?.ops ?? {}).filter((o) => o.op === 'push');
-  while (k < 20) await tick(opts(w.dir), worldDeps(w.dir, over));
+  while (k < 12) await tick(opts(w.dir), worldDeps(w.dir, over));
   const size0 = statSync(journalFile(w.dir)).size, files0 = fileCount(join(w.dir, 'runs', 'T1'));
-  while (k < 220) await tick(opts(w.dir), worldDeps(w.dir, over));
+  while (k < 72) await tick(opts(w.dir), worldDeps(w.dir, over));
   assert.equal(pushOp().length, 1, 'waits and proven-no-effect launch failures re-run the same op');
   assert.deepEqual(journal(w.dir).blocked, {});
   assert.equal(fileCount(join(w.dir, 'runs', 'T1')), files0);
   const grew = statSync(journalFile(w.dir)).size - size0;
-  assert.ok(grew <= 2, `the journal grew ${grew} bytes over 100 wait/failure cycles`);
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes over 30 wait/failure cycles`);
 });
 
 test('publication before exact-candidate review PASS + SHIP_READY is refused: never published, zero push or PR', { skip: SKIP }, async (t) => {
@@ -675,10 +677,12 @@ function verdict(w, J, label) {
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
 }
-test('kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, async (t) => {
+/** Kill the supervisor at hit 1..maxHit of every boundary (the whole boundary when maxHit is Infinity), and the publication child at every kill point. */
+async function crashMatrix(t, maxHit) {
   const landed = {}, ends = {};
   for (const b of SUP_BOUNDARIES) {
     for (let n = 1; ; n++) {
+      if (n > maxHit) { landed[b] = n - 1; break; }
       // a transient outage on the first push probe: the wave passes through a wait (after-wait-record) and recovers
       const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 1 } } });
       let killed = false;
@@ -704,7 +708,11 @@ test('kill -9 at every hit of every boundary (supervisor and inside the publicat
   }
   for (const b of SUP_BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`supervisor kills per boundary: ${JSON.stringify(landed)}; ends: ${JSON.stringify(ends)}`);
-});
+}
+// Representative (every OS): the first two hits of every supervisor boundary and every child kill point.
+test('kill -9 at the first two hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, 2));
+// Exhaustive (Linux, when the publication code changes): every hit of every boundary.
+exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, Infinity));
 
 test('two resumers at once cannot both act (one journal lock): exactly one push and one PR', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);

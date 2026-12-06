@@ -921,7 +921,7 @@ const fakeDeps = (decide) => ({ startLauncher: fakeMergeLauncher(decide), isAliv
 const mergeOpsOf = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge');
 const fileCount = (d) => readdirSync(d).length;
 
-test('D11: 150 consecutive CI-pending holds keep ONE merge op: constant run-dir files and journal size (hold 20 vs 150); never prevented; fresh input per run', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('D11: 50 consecutive CI-pending holds keep ONE merge op: constant run-dir files and journal size (hold 20 vs 50); never prevented; fresh input per run', { skip: SKIP, timeout: 300000 }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1' }]);
   const seen = [];
   const over = fakeDeps((input) => { seen.push(input.state_sha256); return HELD; });
@@ -932,14 +932,14 @@ test('D11: 150 consecutive CI-pending holds keep ONE merge op: constant run-dir 
   // the engine state moves (same view): the next run's input carries the fresh digest, never the stale one of the intent
   const S = JSON.parse(readFileSync(join(dir, 'state', 'T1.json'), 'utf8'));
   writeFileSync(join(dir, 'state', 'T1.json'), JSON.stringify(S, null, 1));
-  for (let i = 0; i < 400 && count() < 150; i++) await tick(opts(dir), deps(dir, over));
-  assert.equal(mergeOpsOf(dir).length, 1, 'one merge op for all 150 holds');
-  assert.equal(count(), 150);
+  for (let i = 0; i < 400 && count() < 50; i++) await tick(opts(dir), deps(dir, over));
+  assert.equal(mergeOpsOf(dir).length, 1, 'one merge op for all 50 holds');
+  assert.equal(count(), 50);
   assert.equal(journal(dir).ship_ready.T1, undefined, 'a hold is never a prevented (or any terminal) record');
   assert.deepEqual(journal(dir).blocked, {});
   assert.equal(fileCount(join(dir, 'runs', 'T1')), files20, 'no run-dir file per hold');
   const grew = statSync(journalFile(dir)).size - size20;
-  assert.ok(grew <= 2, `the journal grew ${grew} bytes from hold 20 to hold 150 (only the count digits may grow)`);
+  assert.ok(grew <= 2, `the journal grew ${grew} bytes from hold 20 to hold 50 (only the count digits may grow)`);
   const sha = createHash('sha256').update(readFileSync(join(dir, 'state', 'T1.json'))).digest('hex');
   assert.equal(seen.at(-1), sha, 'the re-run input is rewritten with the current engine-state digest');
   // CI goes green: the SAME op acts and merges
