@@ -1009,7 +1009,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // a wave without publication hands the ticket over at the Engine's SHIP_READY (nothing more is recorded): the supervisor is done with it
-      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key]) { try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* never blocks the tick */ } }
+      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded')) { try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* never blocks the tick */ } }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
@@ -1221,16 +1221,20 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // an op whose effect may or may not have happened (a lost response) is probed read-only by every tick and never replayed (D11): it is
     // reported as such, not as work in progress
     const unsure = (k) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.state === 'ambiguous');
-    // a deliberate wait (an admission back-off, a slot another ticket holds) is progress to wait for, never a stall
-    const waits = (k) => r.out.tickets?.[k]?.held !== undefined || r.out.tickets?.[k]?.retry_after_ms !== undefined || r.out.held?.[k] !== undefined;
+    // the one deliberate, self-ending wait is an admission back-off (the host claim store holds the command; the pacing says when it is
+    // retried). A refusal (`init_refused`) is parked with its cause, and a slot or reservation hold is another ticket's work: it stalls
+    // with that ticket, or moves with it (its running ops keep `liveOps` true)
+    const waits = (k) => r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k);
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
+    const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
-    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
+    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: r.out.tickets?.[k]?.held ?? r.out.held?.[k] ?? 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
-        : decided(k) && !parkedOf(k) ? { decision: decided(k) }
-        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null,
+        : waits(k) ? { held: 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
+        : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
+        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,
           waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one

@@ -1747,3 +1747,12 @@ test('ASTF-152: a wave without publication hands the ticket over at the Engine\'
   await tick(opts(dir), worldDeps(dir));
   assert.ok(existsSync(marker), 'a regressed state is the supervisor\'s again');
 });
+
+test('ASTF-152: a refused INIT is reported by `run` as that ticket\'s blocker (parked init_refused, with its cause), not retried silently as a hold', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, waitOps } = initWorld(t, { dagTamper: true }); // the DAG the manifest names no longer matches the approved plan: init refuses it
+  void fx;
+  const r = await SUP.run(o, { ...deps, runPaceMs: 20, sleep: async () => { await waitOps(); } });
+  assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
+  assert.equal(r.out.tickets['T-1'], 'parked:init_refused', JSON.stringify(r.out));
+  assert.equal(r.out.reasons['T-1'].parked, 'init_refused');
+});
