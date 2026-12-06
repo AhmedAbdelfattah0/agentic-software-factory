@@ -100,6 +100,7 @@ jobs:
           skills/ship-ticket/scripts/counter-limits-passive.test.mjs
           skills/ship-ticket/scripts/gate.test.mjs
           skills/ship-ticket/scripts/engine-red-owed.test.mjs
+          skills/ship-ticket/scripts/engine-red-kind-binding.test.mjs
           skills/ship-ticket/scripts/engine-proof-base.test.mjs
           skills/ship-ticket/scripts/engine-proof-flaky.test.mjs
           skills/ship-ticket/scripts/lib/durable-io.test.mjs

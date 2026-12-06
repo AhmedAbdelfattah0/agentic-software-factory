@@ -31,7 +31,7 @@ const DAG = {
     {
       id: 'api', deps: [], reads: ['docs/spec.md'], writes: ['src/api.js', 'src/api.test.js'], othersOwned: ['src/ui.js'],
       resources: ['port:3000'], risk: ['auth', 'concurrency'], complexity: 'medium', modelTier: 'balanced', promptFile: 'p.md',
-      phase: 'BUILD', role: 'builder', redSpecs: [{ file: 'src/api.test.js', name: 'rejects an anonymous caller' }], acceptance: ['AC1'],
+      phase: 'BUILD', role: 'builder', redSpecs: [{ file: 'src/api.test.js', name: 'rejects an anonymous caller', kind: 'authorization-spec' }], acceptance: ['AC1'],
     },
     { id: 'ui', deps: ['api'], writes: ['src/ui.js'], othersOwned: [], promptFile: 'p2.md' },
   ],
@@ -116,7 +116,7 @@ test('the report block example parses with parseWorkerReport', () => {
 
 test('redSpecs, a risk label and othersOwned reach the brief', () => {
   const text = build();
-  assert.match(sectionBody(text, 'Required tests'), /`src\/api\.test\.js` "rejects an anonymous caller"/);
+  assert.match(sectionBody(text, 'Required tests'), /`src\/api\.test\.js` "rejects an anonymous caller" \(proves `authorization-spec`\)/);
   assert.match(sectionBody(text, 'Required tests'), /result name \(the TAP name\) must equal the quoted name above exactly/);
   assert.match(sectionBody(text, 'Required tests'), /Risk labels: auth, concurrency/);
   assert.match(sectionBody(text, 'Required tests'), /`authorization-spec`.*`interleaving-spec`.*`negative-spec`/);

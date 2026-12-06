@@ -513,6 +513,12 @@ unit need its own independent review before the final review
 ([units.md](units.md), Unit review).
 New runs may set `config.auditRecord: true` to keep both reviewers' verdicts and timestamps (opt-in, off by default; see harness-internals.md).
 
+**Risk-evidence specs name their kind.** When a risk label requires a `*-spec` evidence kind
+(`RISK_EVIDENCE` in `harness.mjs`; e.g. payments → `failure-path-spec`, `idempotency-spec`), the DAG node that
+writes that spec lists it as a named `redSpecs` entry carrying the kind: `{ "file", "name", "kind" }`, one entry
+per kind. Ship-ready credits a kind only to an accepted RED of such an entry; the worker brief states the kind each
+spec must prove.
+
 ### Decomposition: split or not
 
 Every plan records a **split/no-split rationale** in the template's
