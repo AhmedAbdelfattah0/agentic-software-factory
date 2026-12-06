@@ -1743,7 +1743,7 @@ const RETIRED_VOCABULARY = [
   // Round 2: a negation right before the phrase ("no", "not", "never", "without") is allowed text, never a rule.
   [/(?<!\b(?:no|not|never|without) `?)(?:\b(?:approved|token) budget is spent\b|\b(?:ownership|approval),? (?:or )?spent[- ]budget\b|\bspent[- ]budget class\b|\bconfig\.budget`? token (?:budget )?ceiling\b|\btoken (?:budget )?ceilings? (?:(?:is|was) (?:spent|reached)|(?:must |will |shall )?stops?)\b|\bconfig\.budget`? headroom)/gi, 'D9: config.budget is a passive estimate, never a ceiling, stop or owner class', ['ship-ticket']],
   // Owner decision (2026-12): the per-PR review-rounds ledger and its CI check are retired; BRD 12.8-12.12 counts repair rounds per finding.
-  [/\breview-rounds\.(?:mjs|jsonl)\b|\breview-rounds ledgers?\b/gi,
+  [/\breview-rounds\.(?:test\.)?(?:mjs|jsonl)\b|\breview-rounds ledgers?\b/gi,
     'the per-PR review-rounds ledger and its script were retired; BRD 12.8-12.12 sets the rule per underlying finding'],
 ];
 
