@@ -117,6 +117,7 @@
  *   merge-ops.mjs run   --input <file>    (the detached merge child; prints one JSON result)
  *   merge-ops.mjs probe --input <file>    (a read-only probe of an ambiguous merge)
  */
+import { obligations } from './engine-classification.mjs'; // ASTF-139
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync, linkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
@@ -219,7 +220,8 @@ export function engineFailures(S, X) {
   else {
     if (last.candidate_id !== X || S.freeze?.candidate !== X) f.push(hard('review_not_exact_head', `review ${last.candidate_id}, freeze ${S.freeze?.candidate}, head candidate ${X}`));
     // AC3: an independent second-opinion PASS on that same record; a primary PASS alone (or no recorded verdict) is not one
-    if (!(typeof last.second_opinion_route === 'string' && last.second_opinion_route) || last.second_opinion_outcome !== 'PASS')
+    // ASTF-139 (BRD 4.4, 12.2): a run whose classification owes one review (explicit low + STANDARD, nothing sensitive) merges on that one; any other run needs the second
+    if (obligations(S?.classification ?? null, S).reviewers === 2 && (!(typeof last.second_opinion_route === 'string' && last.second_opinion_route) || last.second_opinion_outcome !== 'PASS'))
       f.push(hard('second_opinion_pass_unproven', `second_opinion_outcome ${JSON.stringify(last.second_opinion_outcome ?? null)}`));
   }
   const lp = S?.local_proof;

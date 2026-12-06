@@ -768,7 +768,7 @@ export function exactExclusions(list, ticket) {
 }
 
 /** Ticket-level `config.riskLabels` (any evidence label, incl. `ui`) united with recorded and node risk labels. */
-function riskLabels(state) {
+export function riskLabels(state) {
   const nodeRisk = isObj(state.nodes) ? Object.values(state.nodes).flatMap((n) => (Array.isArray(n?.risk) ? n.risk : [])) : [];
   return [...new Set([...(state.risk_labels ?? []), ...(state.config?.riskLabels ?? []), ...nodeRisk])];
 }

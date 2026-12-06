@@ -37,7 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
-import { parseRecordedLine, parseRecordedComplexity } from './risk-floor.mjs';
+import { parseRecordedLine, parseRecordedComplexity, profileElevated, recordedSeverity } from './risk-floor.mjs';
 import { parseRunState, malformedReason, splitLines, eventLine } from './run-state.mjs';
 
 export const SECTIONS = [
@@ -952,7 +952,7 @@ export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
  */
 /** BRD 4.4 / 5.7 (ASTF-139): only an explicit recorded low complexity with STANDARD severity is exempt from the planning debate. Anything unreadable or missing is not light. */
 export function isLightPlan(narrative) {
-  try { return parseRecordedLine(narrative).final === 'STANDARD' && parseRecordedComplexity(narrative) === 'low'; } catch { return false; }
+  try { return !profileElevated(narrative) && recordedSeverity(parseRecordedLine(narrative)) === 'STANDARD' && parseRecordedComplexity(narrative) === 'low'; } catch { return false; }
 }
 
 function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
@@ -960,7 +960,7 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   const put = (code, message) => { added += 1; add(code, message); };
   const policy = debatePolicy(narrativeOf(planText));
   if (policy.count === 0) {
-    if (isLightPlan(narrativeOf(planText))) return; // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
+    if (isLightPlan(narrativeOf(planText))) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
     if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
     return;
   }

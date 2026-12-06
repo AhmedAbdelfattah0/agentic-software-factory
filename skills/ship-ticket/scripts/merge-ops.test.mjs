@@ -124,6 +124,12 @@ test('engine conditions: exact-head review + second-opinion PASS, final gates on
   assert.deepEqual(f({ review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'FAIL' }] }), ['second_opinion_pass_unproven']);
   assert.deepEqual(f({ review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex' }] }), ['second_opinion_pass_unproven']);
   assert.deepEqual(f({ review_chain: [{ kind: 'confirmation', outcome: 'PASS', candidate_id: X }] }), ['second_opinion_pass_unproven'], 'a confirmation without a second opinion');
+  // ASTF-139: an explicit low + STANDARD run with nothing sensitive merges on its one review; a risk label or ELEVATED owes the second
+  const light = { review_chain: [{ kind: 'original', outcome: 'PASS', candidate_id: X }], classification: { complexity: 'low', severity: 'STANDARD' } };
+  assert.deepEqual(f(light), [], 'light: one independent review is enough');
+  assert.deepEqual(f({ ...light, risk_labels: ['auth'] }), ['second_opinion_pass_unproven'], 'a risk label owes the full treatment');
+  assert.deepEqual(f({ ...light, classification: { complexity: 'low', severity: 'ELEVATED' } }), ['second_opinion_pass_unproven']);
+  assert.deepEqual(f({ ...light, classification: { complexity: 'medium', severity: 'STANDARD' } }), ['second_opinion_pass_unproven']);
   assert.deepEqual(f({ local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } }), ['local_gates_not_green'], 'gate red');
   assert.deepEqual(f({ local_proof: { candidate_id: X, commands: [] } }), ['local_gates_not_green']);
   assert.deepEqual(f({ ship_ready: { candidate_id: X } }), ['range_unbound']);

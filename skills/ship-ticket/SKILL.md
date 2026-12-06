@@ -254,7 +254,7 @@ table, and an in-flight worker is not one of them.
   any new or changed `false`/disabled feature switch and blocks on it, unless
   the human asked for that switch to be off (record the request in the plan).
 - Coverage is applicability-driven. Every ticket checks every applicable rule,
-  screen and trust boundary, and every ticket gets the mandatory second opinion
+  screen and trust boundary, and every ticket owed two reviews gets the mandatory second opinion
   (Codex in a fresh session when available and within quota; otherwise a fresh
   Fable session, recorded as a same-provider independent review; CodeRabbit is
   optional extra coverage, never required; leave `config.unitReview` off when

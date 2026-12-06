@@ -575,7 +575,7 @@ are different decisions*: every applicable rule, owned screen, trust boundary an
 attack class is checked. Reviewer redundancy is evidence-based: a standard ticket
 gets one independent checklist-backed semantic review workflow; a material
 full-stack diff may partition frontend, backend and shared-contract coverage
-inside that one workflow. Every ticket, standard or elevated, also gets one mandatory
+inside that one workflow. Every ticket owed two reviews (everything except an explicit low + STANDARD task, ASTF-139) also gets one mandatory
 second opinion: Codex in a fresh session when available, else a fresh Fable session
 recorded as a same-provider review; CodeRabbit is optional extra coverage. Security-sensitive work is elevated and
 requires explicit attack and security outcomes, but attack applicability still

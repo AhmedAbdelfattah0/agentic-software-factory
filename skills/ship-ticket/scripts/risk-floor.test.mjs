@@ -445,3 +445,13 @@ test('ASTF-138 review fixes: failure paths fail closed on both dimensions; recla
   const o = out(cli(['check', '--base', r.base, '--planned-paths', paths, '--claimed', 'STANDARD', '--ai', 'STANDARD', '--complexity', 'low', '--repo', r.dir]));
   assert.deepEqual(o.classification, { complexity: 'low', severity: 'STANDARD' });
 });
+
+test('ASTF-139: a contradictory recorded line (final below the claim, assessment or floor) is never read as STANDARD', () => {
+  const ln = (floor, claimed, ai, final) => ({ floor, claimed, ai, final });
+  assert.equal(RF.recordedSeverity(ln('STANDARD', 'STANDARD', 'STANDARD', 'STANDARD')), 'STANDARD');
+  for (const [a, b, c] of [['STANDARD', 'ELEVATED', 'ELEVATED'], ['STANDARD', 'ELEVATED', 'STANDARD'], ['STANDARD', 'STANDARD', 'ELEVATED'], ['ELEVATED', 'STANDARD', 'STANDARD']]) {
+    assert.equal(RF.recordedSeverity(ln(a, b, c, 'STANDARD')), 'ELEVATED', `${a}/${b}/${c}`);
+  }
+  assert.equal(RF.profileElevated('x\nreview_profile: ELEVATED\n'), true);
+  assert.equal(RF.profileElevated('review_profile: STANDARD'), false);
+});

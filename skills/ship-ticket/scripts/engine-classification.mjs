@@ -9,7 +9,8 @@
  * STANDARD severity with explicit low complexity is relaxed to one independent review without a planning debate.
  */
 import * as rf from './risk-floor.mjs';
-import { note } from './engine-dag.mjs';
+import { note, securityOn } from './engine-dag.mjs';
+import { riskLabels } from './gate.mjs';
 
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 const RISK_LINE = /^(?:risk_floor:[ \t]*)?risk-floor:/;
@@ -20,12 +21,19 @@ export function bindClassification(narrativeHead, start) {
   let rec, complexity;
   try { rec = rf.parseRecordedLine(narrativeHead); complexity = rf.parseRecordedComplexity(narrativeHead); } catch { return null; }
   const line = narrativeHead.split(/\r?\n/).map((l) => l.trimStart()).find((l) => RISK_LINE.test(l));
-  return { complexity: complexity ?? 'medium', severity: rec.final, base: rec.base, line, debate_attested: nonEmpty(start?.debate_attestation_sha256) };
+  return { complexity: complexity ?? 'medium', severity: rf.profileElevated(narrativeHead) ? 'ELEVATED' : rf.recordedSeverity(rec), base: rec.base, line, debate_attested: nonEmpty(start?.debate_attestation_sha256) };
 }
 
-/** What a classification obliges (BRD 4.4): one independent review and no routine planning debate only for explicit low + STANDARD. */
-export function obligations(cls) {
-  const light = Boolean(cls) && cls.severity === 'STANDARD' && cls.complexity === 'low';
+/**
+ * What a classification obliges (BRD 4.4, 12.2): one independent review and no routine planning debate only for explicit
+ * low + STANDARD, and only when the run carries no sensitivity fact the engine already holds: a risk label (config, recorded or
+ * node), a high-complexity node, or an active security policy. Any of those owes the full treatment, so a plan that records
+ * "low" cannot lighten work the engine itself routes as sensitive.
+ */
+export function obligations(cls, S = null) {
+  const nodes = S && S.nodes && typeof S.nodes === 'object' ? Object.values(S.nodes) : [];
+  const sensitive = S ? riskLabels(S).length > 0 || nodes.some((n) => n?.complexity === 'high') || securityOn(S) : false;
+  const light = Boolean(cls) && cls.severity === 'STANDARD' && cls.complexity === 'low' && !sensitive;
   return { light, reviewers: light ? 1 : 2, debate: !light };
 }
 
@@ -33,21 +41,27 @@ export function obligations(cls) {
 export const classOf = (S) => S.classification ?? null;
 
 /**
- * Recompute from the changed paths and raise what the facts require: automatic, raise-only, no approval. A recomputation
- * that fails (an unreachable base, an unreadable repository) decides this call with the strictest classification and is
- * never stored, so a transient failure cannot permanently reclassify a run.
+ * Recompute from the changed paths (read-only). A failed recomputation (an unreachable base, an unreadable repository) is
+ * the strictest classification for this call and is never stored. Directory breadth is only reported (`signals`).
  */
-export async function reclassify(E, point) {
-  const S = E.S, cls = classOf(S);
-  if (!cls) return { cls: null };
+export function recompute(E) {
+  const cls = classOf(E.S);
+  if (!cls) return { cls: null, signals: [] };
   const r = rf.reassess({ repo: E.ctx.repoRoot, base: cls.base, head: 'WORKTREE', recordedLine: `${cls.line}\nclassification: complexity=${cls.complexity}`,
     claimed: cls.severity, ai: cls.severity, complexity: cls.complexity });
-  if (!r.ok) return { cls: { ...cls, ...STRICT }, failed: r.errors };
-  const next = r.classification;
-  if (next.complexity !== cls.complexity || next.severity !== cls.severity) {
-    S.classification = { ...cls, ...next };
-    note(S, 'CLASSIFICATION_RAISED', { point, from: { complexity: cls.complexity, severity: cls.severity }, to: next });
+  if (!r.ok) return { cls: { ...cls, ...STRICT }, failed: r.errors, signals: [] };
+  return { cls: { ...cls, ...r.classification }, signals: r.complexity_signals ?? [] };
+}
+
+/** Raise what the facts require and persist it: automatic, raise-only, no approval. */
+export async function reclassify(E, point) {
+  const S = E.S, cls = classOf(S);
+  const r = recompute(E);
+  if (!cls || r.failed) return r;
+  if (r.cls.complexity !== cls.complexity || r.cls.severity !== cls.severity) {
+    S.classification = r.cls;
+    note(S, 'CLASSIFICATION_RAISED', { point, from: { complexity: cls.complexity, severity: cls.severity }, to: { complexity: r.cls.complexity, severity: r.cls.severity }, signals: r.signals });
     await E.commit();
   }
-  return { cls: S.classification };
+  return { ...r, cls: S.classification };
 }

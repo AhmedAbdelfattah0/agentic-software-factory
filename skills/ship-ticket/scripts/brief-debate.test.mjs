@@ -416,6 +416,9 @@ test('ASTF-139 (BRD 4.4, 5.7): a plan recorded as explicit low + STANDARD needs 
     assert.deepEqual(codes(run(head)), ['debate_policy_missing'], what);
   }
   assert.equal(B.isLightPlan(rec('STANDARD', 'low') + rec('STANDARD', 'low')), false, 'two record lines are not a valid record');
+  assert.equal(B.isLightPlan('review_profile: ELEVATED\n' + rec('STANDARD', 'low')), false, 'a plan that profiles itself ELEVATED is never light');
+  assert.equal(B.isLightPlan(rec('STANDARD', 'low').replace('claimed=STANDARD', 'claimed=ELEVATED')), false, 'a claim above the recorded final is a contradictory record');
+  assert.deepEqual(codes(run(rec('STANDARD', 'low').replace('classification: complexity=low', '<!--\nclassification: complexity=low\n-->'))).includes('debate_narrative_hidden_markup') || codes(run(rec('STANDARD', 'low') + '<!--\nhidden\n-->\n')).includes('debate_narrative_hidden_markup'), true, 'a light plan is still scanned for hidden markup');
 });
 
 test('the S4 cutoff is one parseable constant; before it a plan without debate_policy is legacy, from it on it is refused', () => {

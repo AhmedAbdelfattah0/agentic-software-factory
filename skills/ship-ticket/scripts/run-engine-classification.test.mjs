@@ -131,3 +131,34 @@ test('status names the review obligations before any reviewer is launched: revie
   const f = full.cli('status').out.review_obligations;
   assert.deepEqual([f.light, f.reviewers, f.debate], [false, 2, true]);
 });
+
+test('a plan that records low + STANDARD cannot lighten work the engine already treats as sensitive: a risk label or a high-complexity node owes the full treatment', POSIX_ONLY, (t) => {
+  for (const nodes of [[{ id: 'a', writes: ['src/a.txt'], risk: ['auth'] }], [{ id: 'a', writes: ['src/a.txt'], complexity: 'high' }]]) {
+    const fx = built(classed(t, { attested: true, nodes }));
+    const o = fx.cli('status').out.review_obligations;
+    assert.deepEqual([o.light, o.reviewers], [false, 2], JSON.stringify(nodes));
+    refused(fx.gate('review', oneReview(fx)), 'missing_second_opinion');
+  }
+});
+
+test('status shows the obligations a reviewer launched NOW would face, including a raise not yet persisted, and the breadth signal', POSIX_ONLY, (t) => {
+  const fx = built(classed(t, { decl: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }] }));
+  assert.equal(fx.cli('status').out.review_obligations.reviewers, 1);
+  mkdirSync(join(fx.repo, 'src/auth'), { recursive: true }); writeFileSync(join(fx.repo, 'src/auth/late.txt'), 'late');
+  const o = fx.cli('status').out.review_obligations;
+  assert.deepEqual([o.classification.severity, o.reviewers], ['ELEVATED', 2], 'the raise is visible before any review is submitted');
+  assert.equal(fx.readState().classification.severity, 'STANDARD', 'status itself persists nothing');
+  assert.ok(Array.isArray(o.complexity_signals));
+});
+
+test('a contradictory recorded severity (final below the claim) binds as ELEVATED: the full treatment applies', POSIX_ONLY, (t) => {
+  const fx = classed(t, { attested: true });
+  const text = readFileSync(fx.planFile, 'utf8');
+  // rewrite the record so claimed=ELEVATED but final=STANDARD, keeping the START digest consistent
+  const narrative = text.slice(0, text.indexOf(BEGIN)).replace('claimed=STANDARD', 'claimed=ELEVATED');
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`), debate_attestation_sha256: `sha256:${'a'.repeat(64)}` };
+  writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${JSON.stringify(start)}\n${END}\n`);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  assert.equal(fx.readState().classification.severity, 'ELEVATED');
+  refused(fx.gate('review', oneReview(fx)), 'missing_second_opinion');
+});

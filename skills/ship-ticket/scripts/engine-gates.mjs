@@ -264,7 +264,7 @@ async function reviewGate(E, input, candidate) {
   if (tk && !tk.ok) return tk; // F1/F4 (S-01b2 P5r): before gateReview, so a refusal writes none of the protected fields
   // ASTF-139 (BRD 4.1, 4.2, 4.4): reclassify upward from the changed paths first, then let the CURRENT classification pick the review count
   const reclass = await reclassify(E, input.kind === 'confirmation' ? 'F4' : 'F1');
-  const ob = classObligations(reclass.cls);
+  const ob = classObligations(reclass.cls, S);
   const frozen = retry || byGeneration || !S.freeze ? candidate : S.freeze.candidate;
   const { units_consumed: consumedUnits, generation: _generation, ...review } = input;
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
@@ -475,7 +475,7 @@ async function shipReadyGate(E, input, candidate) {
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate);
   if (early) return owed ? { ...early, reasons: [...early.reasons, ...owed.reasons] } : early; // ASTF-124: an owed RED is never hidden
   const reclass = await reclassify(E, 'S1');
-  const ob = classObligations(reclass.cls);
+  const ob = classObligations(reclass.cls, S);
   const current = { candidate_id: candidate, obligations: { reviewers: ob.reviewers, debate: reclass.cls ? ob.debate : false, debate_attested: S.classification?.debate_attested === true },
     exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
     ...(sec ? { control_pairs: controlPairs(E, sec, candidate) } : {}) };

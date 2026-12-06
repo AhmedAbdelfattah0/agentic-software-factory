@@ -243,7 +243,11 @@ The Engine carries one recorded classification for every run (BRD 4.1, `status` 
 - **Explicit low complexity with STANDARD severity:** one independent review, no second opinion and no routine planning debate. The mandatory security, quality and proof checks are unchanged.
 - **Everything else, including a missing or unreadable record, medium or omitted complexity, high complexity and ELEVATED severity:** a planning debate and two independent reviews on different models. The gate refuses `missing_second_opinion` or `second_review_missing` without the second review and `planning_debate_missing` without the debate record.
 
-Before launching a reviewer, read `review_obligations` from `status`: it names the reviewer count and the builder identities (ASTF-128 canonical `<provider>:<model>`). Choose a reviewer model that is not among them and, when two reviews are owed, not the other reviewer's; the gate refuses `reviewer_is_builder` and `reviewers_not_distinct` otherwise, so a duplicate-model launch is wasted work.
+Light also requires that the run holds no risk label (config, recorded or node), no high-complexity node and no active security policy: a plan that records "low" never lightens work the Engine already treats as sensitive. A recorded line whose `final` is below its claim, assessment or floor, or a plan whose `review_profile:` is ELEVATED, is read as ELEVATED. Only declared risk classes raise severity automatically, and complexity is the plan's recorded claim: directory breadth is shown as `complexity_signals` in `status` for the reviewer and never raises anything. Presence of the debate record is what the Engine checks (`debate_attestation_sha256` bound at START, `planning_debate_missing`); the evidence itself is verified by `brief.mjs start-check` before START, as before.
+
+A raise after START cannot be undone inside the run: the raised task owes two reviews (a new original review after a RETRY if one was already accepted) and, when it had no planning debate, `planning_debate_missing` stays until the plan is re-planned with the debate and re-approved with a new START. That is the intended fail-closed outcome. The supervised wave runner still runs both review legs for every task (stricter than required, never weaker); one-review execution there is not part of ASTF-139.
+
+Before launching a reviewer, read `review_obligations` from `status` (it recomputes from the current changed paths, so a raise is visible before the first review is submitted): it names the reviewer count and the builder identities (ASTF-128 canonical `<provider>:<model>`). Choose a reviewer model that is not among them and, when two reviews are owed, not the other reviewer's; the gate refuses `reviewer_is_builder` and `reviewers_not_distinct` otherwise, so a duplicate-model launch is wasted work.
 
 Reclassification is automatic and raise-only: the review and ship-ready gates recompute from the changed paths and raise the recorded classification (`CLASSIFICATION_RAISED`), which raises these obligations at once, with no approval. Directory breadth is a reported signal only. A run whose recompute fails is decided strictly for that call and is never stored.
 
@@ -251,7 +255,7 @@ Reclassification is automatic and raise-only: the review and ship-ready gates re
 
 When the classification owes two reviews (every task that is not explicit low + STANDARD):
 
-On every ticket, start Codex in a fresh session, concurrently with the primary
+Start Codex in a fresh session, concurrently with the primary
 workflow when resources allow. It is a free-form second opinion, not another rule
 pass or approver. A route falls back only on an actual failure: the Fable
 fallback runs after Codex only when Codex is unavailable, fails, is refused or is

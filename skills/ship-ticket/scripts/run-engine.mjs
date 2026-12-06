@@ -54,7 +54,7 @@ import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2:
 import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
-import { bindClassification, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
+import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
@@ -352,6 +352,7 @@ function view(E, transient = []) {
   const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review')
     .map(r => judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`));
   const budget = budgetVerdict(E);
+  const live = recompute(E); // read-only: the obligations a reviewer launched now would face, including a raise not yet persisted
   const cache = {}, units = hasUnits(S) ? unitStates(S, E.ctx.repoRoot, cache) : null;
   return { schema: STATUS_SCHEMA, ticket: S.ticket, run_id: S.run_id,
     nodes: Object.fromEntries(Object.entries(S.nodes).map(([id, n]) => [id, { state: n.state, attempts: n.attempts, retries: n.retries }])),
@@ -359,7 +360,7 @@ function view(E, transient = []) {
     judgments: [...S.judgments, ...transient.filter(j => !(j.code === 'security_reapproval' && S.security?.reapproval)), ...failed, ...failedRepairs,
       ...redInvalidJudgments(S), ...(units ? unitJudgments(S, units) : []), ...(unitReviewOn(S) ? unitReviewJudgments(S, units) : []), ...securityJudgments(S)],
     // ASTF-139 launch preflight (BRD 4.4, 12.2): what the recorded classification obliges, and the builder identities a reviewer must not share.
-    ...(S.classification ? { review_obligations: { ...classObligations(S.classification), classification: { complexity: S.classification.complexity, severity: S.classification.severity },
+    ...(S.classification ? { review_obligations: { ...classObligations(live.cls, S), classification: { complexity: live.cls.complexity, severity: live.cls.severity }, complexity_signals: live.signals,
       builder_identities: [...new Set((S.builders ?? []).map(b => canonicalIdentity(b.identity)).filter(Boolean))] } } : {}),
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
     budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
