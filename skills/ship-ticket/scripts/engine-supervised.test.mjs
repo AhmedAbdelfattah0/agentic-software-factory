@@ -5,12 +5,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { supervisedRefusal, writeMarker, markerPath, SUPERVISOR_ENV, STATE_CHANGING } from './engine-supervised.mjs';
+import { supervisedRefusal, writeMarker, releaseMarker, markerPath, SUPERVISOR_ENV, STATE_CHANGING } from './engine-supervised.mjs';
 import { legacyPaths } from './lib/run-placement.mjs';
 import { childEnv } from './provider-env.mjs';
 import { POSIX, fixture } from './engine-test-fixture.mjs';
@@ -112,4 +112,21 @@ test('one journal manages a run (a second journal conflicts), and a marker is fo
   // a legacy-placed run: the marker beside its state is found even when the durable placement holds nothing
   writeMarker(legacyPaths(repo, 'T-7').dir, { ticket: 'T-7', runId: 'run-7', waveId: WAVE, journal: j1 });
   assert.equal(supervisedRefusal({ repoRoot: repo, ticket: 'T-7', runId: 'run-7', cmd: 'gate', env: {} })?.code, 'supervised_run');
+});
+
+test('a corrupt marker is replaced by its own supervisor in one step (no recursion); releaseMarker removes only the marker of its own journal', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sup-mark2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const run = join(dir, 'runs', 'T-5');
+  mkdirSync(run, { recursive: true });
+  for (const bad of ['{broken', 'null', '[]']) {
+    writeFileSync(markerPath(run, 'T-5'), bad);
+    assert.equal(writeMarker(run, { ticket: 'T-5', runId: 'run-5', waveId: WAVE, journal: '/j/a.json' }), null, bad);
+    assert.equal(JSON.parse(readFileSync(markerPath(run, 'T-5'), 'utf8')).journal, '/j/a.json');
+  }
+  releaseMarker(run, 'T-5', '/j/other.json');
+  assert.ok(existsSync(markerPath(run, 'T-5')), 'another journal\'s marker is left alone');
+  releaseMarker(run, 'T-5', '/j/a.json');
+  assert.equal(existsSync(markerPath(run, 'T-5')), false);
+  assert.deepEqual(readdirSync(run), [], 'no temporary file is left behind');
 });

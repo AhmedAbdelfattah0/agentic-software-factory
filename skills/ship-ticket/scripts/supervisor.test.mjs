@@ -1722,3 +1722,28 @@ test('ASTF-152 V-01: a single task is a batch of one: the Engine takes it from a
   assert.deepEqual([entry.code, entry.out.outcome, entry.out.tickets['T-1']], [2, 'settled', 'ship_ready'], JSON.stringify(entry.out)); // `run` ends at the hand-over and adds no stage
   assert.equal(Object.values(J().ops).length, ops.length, 'a later `run` repeats nothing');
 });
+
+// ------------------------------------------------------------------------------------------------- ASTF-152: `run` waits for what is waiting, and releases the run
+
+test('ASTF-152: `run` never ends `stalled` inside an admission back-off: a held drive is a wait it keeps making ticks through', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
+  let sleeps = 0;
+  const sleep = async () => { if (++sleeps > 12) throw new Error('STILL_WAITING'); await waitLive(dir); };
+  await assert.rejects(SUP.run(opts(dir), { ...worldDeps(dir, { now: () => 1e12 }), sleep, runPaceMs: 0 }), /STILL_WAITING/, 'run kept waiting (RUN_STALLED_TICKS is 3): it did not return a stall');
+  assert.deepEqual(journal(dir).blocked, {}, 'an admission hold is never a Block');
+});
+
+test('ASTF-152: a wave without publication hands the ticket over at the Engine\'s SHIP_READY: the supervisor releases the run (its marker goes), and takes it again if the state regresses', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const marker = join(dir, 'runs', 'T1.supervised.json');
+  await tick(opts(dir), worldDeps(dir));
+  assert.ok(existsSync(marker), 'the supervisor manages the ticket it steps');
+  await waitLive(dir);
+  setTicketState(dir, 'T1', { state: 'ship_ready', reason: 'ship_ready' });
+  await tick(opts(dir), worldDeps(dir));
+  assert.equal(existsSync(marker), false, 'handed over: the owner\'s archive and gates are no longer refused');
+  setTicketState(dir, 'T1', { state: 'pending', reason: 'resumable' });
+  await waitLive(dir);
+  await tick(opts(dir), worldDeps(dir));
+  assert.ok(existsSync(marker), 'a regressed state is the supervisor\'s again');
+});

@@ -37,7 +37,7 @@ function manages(m, ticket) {
  * Supervisor side: record that wave `waveId` (its `journal` file) manages `ticket`'s run `runId`. Idempotent. ONE journal manages a
  * run: another journal's live marker for the same run is returned as `{ conflict: { wave_id, journal } }` and nothing is written.
  */
-export function writeMarker(dir, { ticket, runId, waveId, journal }) {
+export function writeMarker(dir, { ticket, runId, waveId, journal }, retry = true) {
   const file = markerPath(dir, ticket), want = JSON.stringify({ wave_id: waveId, ticket, run_id: runId, journal });
   let cur = null;
   try { cur = JSON.parse(readFileSync(file, 'utf8')); } catch { /* absent or unreadable: written below */ }
@@ -47,15 +47,21 @@ export function writeMarker(dir, { ticket, runId, waveId, journal }) {
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, want, { mode: 0o600 });
   try {
-    if (cur) renameSync(tmp, file); // ours, stale or another run's: replaced
+    if (cur || existsSync(file)) renameSync(tmp, file); // ours, stale, another run's or unreadable: replaced
     else {
       try { linkSync(tmp, file); } finally { unlinkSync(tmp); } // a first claim is exclusive: a concurrent first claim by another journal loses here
     }
   } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
-    return writeMarker(dir, { ticket, runId, waveId, journal }); // re-read what the winner wrote
+    if (e.code !== 'EEXIST' || !retry) throw e;
+    return writeMarker(dir, { ticket, runId, waveId, journal }, false); // re-read what the winner wrote, once
   }
   return null;
+}
+
+/** Supervisor side: the supervisor is done with `ticket` without a journal record (an Engine SHIP_READY hand-over of a wave without publication): its marker, if this journal's, goes. */
+export function releaseMarker(dir, ticket, journal) {
+  const file = markerPath(dir, ticket);
+  try { if (JSON.parse(readFileSync(file, 'utf8'))?.journal === journal) unlinkSync(file); } catch { /* absent, unreadable or another journal's: left alone */ }
 }
 
 /**
