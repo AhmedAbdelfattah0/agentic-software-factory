@@ -570,14 +570,18 @@ Read the plan and Design Contract from disk before writing.
 
 - Reuse an existing ticket branch. If it contains unknown WIP commits, use
   **WAIT_FOR_USER** for the preserve-or-squash decision.
-- Drive BUILD and PROVE with `run-engine.mjs`: bind the
-  approved DAG at approval (`DAG_BOUND`), run `init` then `drive`, and read only
-  `status`. Record RED, review and ship-ready with `run-engine.mjs gate
-  red|review|ship-ready --repo <dir> --ticket <key> --run-id <id> --input <json-file>`
-  rather than hand-run loops; a `gate review` FAIL enqueues its finding-bound repair,
-  which the next `drive` dispatches. When any node has `unit` or the DAG sets `config.unitReview`, follow
-  [units.md](references/units.md); unit reviews do not replace the final review, which stays mandatory. Judgment points (`status.judgments`) come back to you or the
-  user. **The Engine is mandatory.** `/ship-ticket` chooses Factory-managed execution, and no BUILD, RED, PROVE, REVIEW or
+- **The Engine runs the ticket; you start it and never steer it.** A single task is a batch of one (BRD 9.1): the same
+  supervisor, journal, publication, merge and SHIPPED records as any batch. Bind the approved DAG at approval (`DAG_BOUND`),
+  and before the one plan approval put the line `wave.mjs one` prints (its one-ticket manifest) in the plan, as
+  [plan.md](references/plan.md) says. After approval the ONLY execution command is
+  `node <skill-dir>/scripts/supervisor.mjs run --wave <manifest>`: it initializes the run, drives BUILD and PROVE, records RED,
+  dispatches the reviews and their repairs, records ship-ready, publishes the PR and delivers it, and ends at SHIPPED, a named
+  blocker or a stall. Run it again after any interruption: it resumes, and no stage is repeated. You never run `init`, `drive`
+  or `gate ...`, never decide a transition and never read `status` to choose the next step; the Engine refuses a hand-run
+  state-changing command of a supervised run (`supervised_run`, naming the supervisor that holds it). Your work is the worker
+  and reviewer tasks the Engine dispatches. When any node has `unit` or the DAG sets `config.unitReview`, follow
+  [units.md](references/units.md); unit reviews do not replace the final review, which stays mandatory. A judgment or owner
+  stop the Engine reports is returned to the owner as the actual blocker. **The Engine is mandatory.** `/ship-ticket` chooses Factory-managed execution, and no BUILD, RED, PROVE, REVIEW or
   SHIP step runs outside it: there is no manual, hand-run or degraded route. An engine or helper
   failure goes to the existing autonomous recovery (recoverable prerequisites and provider
   failures re-armed, confirmed stalls recovered, provider fallback under Engine control). When
@@ -585,15 +589,15 @@ Read the plan and Design Contract from disk before writing.
   report the actual blocker and continue the independent eligible tasks; restoring the
   capability resumes the blocked task without redoing unrelated work. A REPAIR the ledger does
   not authorize is **WAIT_FOR_USER**, never a hand-edit of the state file.
-- Schedule the execution DAG continuously: whenever a node finishes, dispatch
+- The Engine schedules the execution DAG continuously (never you): whenever a node finishes it dispatches
   every newly ready conflict-free node without waiting for unrelated siblings.
-  Derive waves with the harness `schedule` (run ID as
-  `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
-  writers through `carrier.mjs run` so approval, billing and ownership are
-  enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.
-  Copy each scheduled node's `risk` and `complexity` into its dispatch JSON, and
+  It derives waves with the harness `schedule` (run ID as
+  `groupPrefix`), admits each wave before dispatch, and dispatches external-CLI
+  writers through `carrier.mjs` so approval, billing and ownership are
+  enforced (it records the duration estimate and never stops a worker for it; usage is imported from the activity's end event).
+  Each scheduled node's `risk` and `complexity` go into its dispatch JSON, and
   its `model` (if any) as `modelTier`, the carrier's model-tier input: the
-  carrier routes the tier only from those fields, so omitting them turns a
+  carrier routes the tier only from those fields, so a node that omits them turns a
   high-risk node's required `strong` tier into `inherit` and drops a requested tier.
 - On full-stack work, after the Integration Contract is materialized and frozen,
   dispatch frontend and backend implementation workers concurrently. Neither
@@ -813,15 +817,13 @@ waves especially:
 
 Load [references/ship.md](references/ship.md).
 
-Verify the approved-plan digest and recompute the candidate ID. It must equal the
-reviewed final candidate. Append only the compact **SHIP_READY** execution event
-and predeclared session-log entry, then create one commit.
+The Engine verifies the approved-plan digest and the candidate ID (it must equal the reviewed final candidate) and records the
+**SHIP_READY** decision itself; you append only the predeclared session-log entry, then create the ONE SHIP commit. The supervisor
+parks publication until that commit exists (a stalled entry names it); run the entry again after you create it.
 
-Publish it once: on GitHub, a single-ticket engine run uses the publication entry
-after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"),
-which pushes the exact commit and opens one PR with the evidence body, and is run
-again on resume; multi-ticket stack runs and other hosts keep the hand
-route with the same PR sections. Link the PR in the tracker. Wait for the enumerated CI
+Publication is the supervisor's, for one task and for N alike ([references/ship.md](references/ship.md)
+"Open and link the PR"): the same entry that ran the ticket adopts the one SHIP commit, pushes that exact commit and opens one PR
+with the evidence body, then applies the chosen delivery; you never push or open a PR by hand. Link the PR in the tracker. Wait for the enumerated CI
 gate, not optional PR review bots. When CI is green, apply the tracker action the
 delivery obligations permit ([references/ship.md](references/ship.md) "Complete the
 tracker item") and report the PR. Under Owner Merge that action is awaiting owner
@@ -957,9 +959,9 @@ message look like completion.
 
 - Sprint or extended run: read the queue file under `<git-common-dir>/ai-skills/ship-ticket/sprints/` and the existing artifacts, then name the next permitted action ([references/sprint.md](references/sprint.md)).
 - Approved plan, no review result: recheck ticket ownership and resume the phase
-  that stopped. Do not repeat the planning debate. When an engine state file
-  exists, run `run-engine.mjs resume`: it reconciles attempts, staleness and
-  pending events, and never starts a second writer. Then take `skill_dir` from
+  that stopped. Do not repeat the planning debate. Run `supervisor.mjs run --wave <manifest>`
+  again: the Engine reconciles attempts, staleness and pending events, never starts a second
+  writer and repeats no stage. Then take `skill_dir` from
   `run-engine.mjs runtime` again (the run's pinned version).
   `runtime_unavailable` or `runtime_mismatch` is a stop for the owner. Never
   work around it with the installed scripts.

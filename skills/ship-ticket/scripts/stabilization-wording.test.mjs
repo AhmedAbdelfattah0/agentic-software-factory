@@ -242,13 +242,19 @@ test('ASTF-154: no per-class merge scope or "deploy is a separate decision" word
   assert.deepEqual(hits, []);
 });
 
-test('ASTF-155: SHIP publishes through the one publication path, once, with the evidence body; resume re-runs it', () => {
+test('ASTF-155/152: SHIP publishes through the one supervisor path, once, with the evidence body; a single task is a batch of one with no separate publication path', () => {
   const ship = doc('ship.md');
-  assert.ok(skill.includes('Publish it once: on GitHub, a single-ticket engine run uses the publication entry after a fresh drive ([references/ship.md](references/ship.md) "Open and link the PR"), which pushes the exact commit and opens one PR with the evidence body, and is run again on resume; multi-ticket stack runs and other hosts keep the hand route with the same PR sections.'));
-  assert.ok(ship.includes('On GitHub, a single-ticket engine run publishes through the Factory\'s one publication path, never a hand-written `git push` and `gh pr create`.'));
-  assert.ok(ship.includes('node <skill-dir>/scripts/supervisor.mjs publish --repo <work tree> --ticket <KEY>'));
-  assert.ok(ship.includes('The PR body is built from the approved plan and the engine\'s records: objective, changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are defused, so the PR never closes a ticket.'));
-  assert.ok(ship.includes('An interruption after the act marker whose effect cannot be observed stays ambiguous; it is probed, never replayed, and needs the owner. It never merges, deploys or changes a tracker item.'));
-  assert.ok(ship.includes('A multi-ticket stack (one PR for several tickets) keep the hand route below'));
+  const flatShip = flat(ship);
+  assert.ok(flat(skill).includes('Publication is the supervisor\'s, for one task and for N alike'), 'SKILL.md: the supervisor publishes, never the model');
+  assert.ok(flat(skill).includes('node <skill-dir>/scripts/supervisor.mjs run --wave <manifest>'), 'SKILL.md: the one execution entry');
+  assert.ok(flatShip.includes('On GitHub the supervisor publishes every task, a batch of one or of N, through the Factory\'s one publication path'));
+  assert.ok(flatShip.includes('there is no separate single-ticket publication command'));
+  assert.ok(flatShip.includes('The PR body is built from the approved plan and the engine\'s records: objective, changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are defused, so the PR never closes a ticket.'));
+  assert.ok(flatShip.includes('each task has its own PR'));
   assert.ok(!/then create one commit and push once/.test(skill), 'the retired hand-push wording is gone');
+  // the retired parallel path: its journal, op directory, owner claim and CLI entry exist nowhere in code or guidance
+  const code = (f) => read(f);
+  for (const [f, re] of [['supervisor.mjs', /publishTicket|publish\.\$\{|publicationOwner|supervisor\.mjs publish/], ['publish-ops.mjs', /claimPublication|publicationOwner|publication\.owner/]])
+    assert.ok(!re.test(code(f)), `${f} still carries the retired single-ticket publication path`);
+  for (const f of ['SKILL.md', 'references/ship.md']) assert.ok(!/supervisor\.mjs publish\b/.test(read('../' + f)), `${f} still names the retired publish command`);
 });

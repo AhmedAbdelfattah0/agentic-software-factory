@@ -51,6 +51,7 @@ import { successionOn, isObj } from './engine-dag.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
+import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
@@ -1075,6 +1076,8 @@ export async function main(argv) {
       throw new Error('Usage: run-engine.mjs succeed --repo <dir> --ticket <key> --run-id <id> [--input <record.json> | --plan true | --prepare true]');
     let input;
     if (flags.input) try { input = JSON.parse(readFileSync(flags.input, 'utf8')); } catch (e) { throw new Error(`succeed input ${flags.input}: ${e.message}`); }
+    const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
+    if (held) throw coded(held.code, held.reason);
     return succeed({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], ...(input !== undefined ? { input } : {}),
       ...(flags.plan ? { mode: 'plan' } : flags.prepare ? { mode: 'prepare' } : {}) });
   }
@@ -1088,6 +1091,12 @@ export async function main(argv) {
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}) };
+  // ASTF-152: a state-changing command of a run a supervisor manages is refused unless the supervisor issued it (typed, names the holder)
+  const held = supervisedRefusal({ repoRoot: ctx.repoRoot, ticket: ctx.ticket, runId: ctx.runId, cmd });
+  if (held) {
+    if (cmd === 'gate') return { gate: gateKind, ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
+    throw coded(held.code, held.reason);
+  }
   // PR-2: a heavy command of a run whose policy requires a host claim is refused, on the locked snapshot, without one.
   if (cmd === 'drive' || cmd === 'gate') ctx.authorize = hostClaimAuthorizer(cmd, gateKind);
   const commands = { init: () => init({ ...ctx, pinRuntime: true }), status, drive, resume, runtime: () => runtimeInfo(ctx),

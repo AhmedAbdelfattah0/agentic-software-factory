@@ -51,7 +51,7 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
-import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, linkSync, unlinkSync } from 'node:fs';
+import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
@@ -130,8 +130,8 @@ export function publishPreconditions(S, n) {
  */
 export function publishTarget(S, t) {
   const no = (reason) => ({ ok: false, reason });
-  // ASTF-155: a run without a pinned repository identity (the default config) publishes to the target the single-ticket
-  // publish entry resolved ONCE from the work tree and bound in its journal (supervisor.mjs publish); every child re-checks
+  // ASTF-155/152: a run without a pinned repository identity (the default config) publishes to the target the supervisor
+  // resolved ONCE from the work tree and bound in the wave journal (supervisor.mjs bindPublishTarget); every child re-checks
   // that the remote still names that repository. The merge base is the one the run recorded (ASTF-125 proof inputs).
   if (!(isObj(S?.base) && typeof S.base.identity === 'string') && isObj(t?.publish_target)) {
     const P = t.publish_target;
@@ -440,39 +440,14 @@ function blockIn(J, ticket, code, reason, extra = {}) {
 }
 
 /**
- * One publication step of a SHIP_READY ticket (called from the supervisor's owner_publish branch, or from its single-ticket
- * `publish` entry, the normal SHIP handoff (ASTF-155), under the journal lock). Under
+ * One publication step of a SHIP_READY ticket (called from the supervisor's owner_publish branch, for a batch of one or of N,
+ * under the journal lock). Under
  * the lock it reads ONLY the journal and the engine state already read; every git/gh command (the commit check included) is a
  * detached launch. At most one new op per call. `sup` = the supervisor's launch protocol { launch, opFiles }.
  */
-/**
- * ASTF-155: ONE publication owner per run. The first entry to publish a run (a wave tick or the single-ticket `publish`) claims
- * `<runDir>/publication.owner` exclusively; the other entry parks `publication_owned_elsewhere` and never acts. -> null | parked.
- */
-export function claimPublication(ctx, t) {
-  const o = ctx?.publicationOwner;
-  if (!o || typeof o.file !== 'function') return null;
-  const file = o.file(t);
-  // published ATOMICALLY (a complete temp file hard-linked to the claim name: never visible empty, as merge-ops' claims)
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    writeDurable(tmp, { owner: o.id, ticket: t.key, run_id: t.run_id ?? null });
-    try { linkSync(tmp, file); } finally { try { unlinkSync(tmp); } catch { /* gone */ } }
-    return null;
-  }
-  catch (e) {
-    if (e.code !== 'EEXIST') return { parked: 'publication_claim_unwritable', reason: e.message };
-    const cur = readJson(file);
-    return cur?.owner === o.id ? null : { parked: 'publication_owned_elsewhere', reason: `${cur?.owner ?? 'an unreadable claim'} publishes this run (${file})` };
-  }
-}
-
 export async function publishStep(J, ctx, t, S, n, sup) {
   // the engine state read for this step is the PUBLISHED run's (state lookup is by ticket; a later run is another publication)
   if (typeof t?.run_id === 'string' && S?.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${JSON.stringify(S?.run_id ?? null)}, the publication is run ${t.run_id}` };
-  const owned = claimPublication(ctx, t);
-  if (owned) return owned;
   const pre = publishPreconditions(S, n);
   // B59 (ASTF-183): every precondition here mirrors what `next` (engine-accepted.mjs) itself requires for owner_publish (the review
   // PASS and freeze on X, the accepted ship-ready decision, a proof of X that still holds). `next` is fresh this tick and said

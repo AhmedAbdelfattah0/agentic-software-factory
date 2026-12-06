@@ -1025,3 +1025,15 @@ test('ASTF-145: a manifest reached through a symlink still verifies (the owner\'
     assert.equal(real.verifyWave(join(link, basename(w.manifestPath))).ok, true);
   } finally { rmSync(w.root, { recursive: true, force: true }); }
 });
+
+test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-ticket manifest bound by the same plan line as any wave', () => {
+  const r = real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: '/w/t1', branch: 'feat/T-1-a', dag: '.specs/plans/T-1.dag.json', routes: [{ provider: 'codex', model: 'codex-strong-5' }] });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const parsed = real.parseManifest(r.text);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.problems));
+  assert.deepEqual([parsed.manifest.tickets.length, parsed.manifest.heavy_slots, parsed.manifest.publication, parsed.manifest.wave_id], [1, 1, 'pull_request', 'T-1-run-1']);
+  assert.equal(r.file, 'T-1-run-1.wave.json');
+  assert.equal(r.wave_line, `wave: T-1-run-1 ${parsed.digest}`);
+  assert.deepEqual(real.waveLines(`# plan\n${r.wave_line}\n`).lines, [{ wave_id: 'T-1-run-1', digest: parsed.digest }], 'the plan line is the one the binding check reads');
+  assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
+});

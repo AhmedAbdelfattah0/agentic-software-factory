@@ -7,6 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
+export const SUPERVISOR_ENV = 'AI_SKILLS_SUPERVISOR';
 const SAFE_ARG = /^[A-Za-z0-9_.,:=@%+\/\[\]-]{1,256}$/;
 function fail(message) { throw new Error(message); }
 
@@ -22,6 +24,7 @@ export const BILLING_ENV = Object.freeze({
 /** Child environment: provider billing variables removed (case-insensitively) unless API billing is authorized. */
 export function childEnv(provider, billing, base = process.env) {
   const env = { ...base };
+  delete env[SUPERVISOR_ENV]; // ASTF-152: no model (a reviewer, a worker) inherits the supervisor's authority over the run's engine commands
   if (billing !== 'subscription') return env;
   const deny = new Set(BILLING_ENV[provider].map(k => k.toUpperCase()));
   for (const key of Object.keys(env)) if (deny.has(key.toUpperCase())) delete env[key];

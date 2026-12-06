@@ -34,6 +34,8 @@ the capability resumes it without redoing unrelated work. A *safety refusal* blo
 
 ## Lifecycle integration
 
+The commands below are what the ENGINE runs for each phase under `supervisor.mjs run` (`SKILL.md` "BUILD"); the orchestrator never runs the `drive` and `gate` entries by hand, and the Engine refuses them on a supervised run (`supervised_run`).
+
 | Phase | Helper use |
 |---|---|
 | UNDERSTAND | `harness.mjs resources` once, to record host capacity |
@@ -280,6 +282,8 @@ that file for its token telemetry.
 
 ## Run engine
 
+These are the Engine's own commands, issued by the supervisor (`supervisor.mjs run --wave <manifest>`) for every task, one or N. On a run a supervisor manages the Engine refuses every state-changing one issued by hand (`supervised_run`, naming the holder; `engine-supervised.mjs`); `status`, `runtime`, `preflight` and `reconcile` stay available. A hand-run form below is for diagnosis of a run no supervisor manages, never a route around the supervisor.
+
 ```bash
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs init   --repo <R> --ticket <T> --run-id <ID> --dag /abs/dag.json
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs status --repo <R> --ticket <T> --run-id <ID>   # the only thing the orchestrator reads
@@ -353,7 +357,8 @@ stage, of the merge stage, of another stage than its row's, of a section 3a pair
 (`required_artifact_outside_contract`); a run with no test command at all (`proof_runner_missing`: the local proof at
 SHIP_READY needs at least one, with or without RED specs); a RED-bearing node with no legal `gate red` invocation under
 the engine's own RED contract (`redRunner` + `pinnedSpecs`): named pins need ONE formatted, non-evidence, executable test
-command naming all of them verbatim as arguments, while each plain-path pin needs some such command naming it
+command naming all of them verbatim as arguments (a plain-path pin is refused at preflight and init, `dag_invalid`: the Engine
+supplies the specs, never a model, so every `redSpecs` entry is `{ file, name }`; ASTF-152)
 (`red_runner_missing`: a necessary condition only, with no selector parser, so a directory, glob or option reach is
 refused as unproven; naming is not execution, and an entry that names the spec but runs something else fails closed at
 `gate red`); a test command that is not executable (`runner_not_executable`); and a file-shaped planned write that raises a
@@ -1048,8 +1053,7 @@ agent reads `status` (judgments, node `reason`, counters), decides, and continue
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
 journal Block is the owner's (a new wave journal).
 
-**Judgment points** (`status.judgments[].code`) stop the engine and go back to
-the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
+**Judgment points** (`status.judgments[].code`) stop the engine; the supervisor reports each as that task's actual blocker (`supervisor.mjs run` names it) and it goes to the user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 `crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,

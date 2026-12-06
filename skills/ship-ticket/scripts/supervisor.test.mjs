@@ -1661,3 +1661,98 @@ for (const kind of ['fifo', 'symlink']) {
     await waitFor(() => ops.filter((x) => x.pgid).every((x) => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid)), 'peer ops'); // teardown: no process outlives the test
   });
 }
+
+// ------------------------------------------------------------------------------------------------- ASTF-152: V-01, a single task is a batch of one
+
+test('ASTF-152 V-01: a single task is a batch of one: the Engine takes it from approved INIT to a verified SHIP_READY with no model-issued command, one transition per stage across a real kill and a duplicate tick', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const { fx, deps, o, J, waitOps, manifest } = initWorld(t);
+  const arts = join(fx.root, 'arts');
+  mkdirSync(arts);
+  const agent = join(fx.root, 'agent.cjs'); // the dispatched reviewers: each answers with the artifact the test placed for its leg (the model's only work)
+  writeFileSync(agent, `const fs = require('node:fs'); let p = ''; process.stdin.on('data', (c) => { p += c; }); process.stdin.on('end', () => {
+    const leg = /leg (\\w+)/.exec(p)?.[1] || 'rca', kind = /# ship-ticket (\\w+) review/.exec(p)?.[1] || 'rca';
+    const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
+    const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
+    process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
+      : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
+  deps.agentSpec = (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false });
+  const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
+  let last = null;
+  const go = async (until, max = 40) => {
+    for (let i = 0; i < max; i++) {
+      const sup = await fx.runModule('supervisor.mjs'); // ASTF-131: the run's pinned copy once init pinned it
+      const r = await sup.tick(o, deps);
+      last = r.out.tickets;
+      await waitOps();
+      if (until(J(), r)) return r;
+    }
+    throw new Error(`not reached: ${JSON.stringify({ last, blocked: J().blocked, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result?.outcome ?? null, x.launched ?? null]), cfg: { provider: S().config.provider, mm: S().config.modelMap }, gates: S().events.filter((e) => e.type === 'GATE').map((e) => [e.gate, e.ok, e.code]) })}`);
+  };
+  const ran = (op) => (J) => Object.values(J.ops).some((x) => x.op === op && x.state === 'recorded' && ['ran', 'collected'].includes(x.result?.outcome));
+  // a real SIGKILL of the first tick right after it released the init child; the restart settles it and proceeds
+  assert.equal(killedTick(fx, o, manifest, 'after-release').signal, 'SIGKILL');
+  await waitOps();
+  await go((j) => Object.values(j.ops).some((x) => x.op === 'drive')); // the drive has finished, its tick not yet settled it: no review leg has started
+  // the run is now the supervisor's: a hand-run gate is refused by the Engine (naming the wave), and changes nothing
+  const hand = fx.gate('ship-ready', {});
+  assert.equal(hand.out?.code, 'supervised_run', hand.stdout + hand.stderr);
+  // the model's only work: the reviewers' findings for the candidate the Engine built
+  const c = fx.candidate();
+  const p = primaryReview(c), s = secondOpinion(c);
+  writeFileSync(join(arts, 'primary-original.json'), JSON.stringify(p));
+  writeFileSync(join(arts, 'second-original.json'), JSON.stringify(s));
+  writeFileSync(join(arts, 'reconcile-original.json'), JSON.stringify({ kind: 'original', review_execution: 'rx-1', primary: { ...p, reviewer_identity: 'claude:claude-strong-x' },
+    second_opinion: { ...s, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } }));
+  const sup = await fx.runModule('supervisor.mjs');
+  await Promise.all([sup.tick(o, deps), sup.tick(o, deps)]); // a duplicate tick: one journal lock, one effect
+  await waitOps();
+  await go((j, r) => r.out.decisions?.['T-1'] === 'ship_ready'); // no publication authorized: the Engine's SHIP_READY is the hand-over
+  assert.deepEqual(J().blocked, {});
+  const ops = Object.values(J().ops);
+  const recorded = (op) => ops.filter((x) => x.op === op && x.state === 'recorded' && ['ran', 'collected'].includes(x.result?.outcome));
+  assert.equal(recorded('init').length, 1, 'one init');
+  assert.equal(recorded('review').length, 1, 'one review collected');
+  assert.equal(recorded('gate.ship-ready').length, 1, 'one ship-ready decision');
+  // every gate the engine recorded was issued by a supervisor op: nothing else ever ran one
+  const gates = S().events.filter((e) => e.type === 'GATE' && e.ok !== false).map((e) => e.gate);
+  assert.deepEqual([gates.filter((g) => g === 'review').length, gates.filter((g) => g === 'ship-ready').length], [1, 1], `one transition per stage: ${JSON.stringify(gates)}`);
+  assert.equal(S().review_chain.length, 1, 'one review in the chain');
+  assert.equal(S().ship_ready?.candidate_id, c, 'SHIP_READY is accepted for exactly the reviewed candidate');
+  const entry = await (await fx.runModule('supervisor.mjs')).run(o, { ...deps, runPaceMs: 50 });
+  assert.deepEqual([entry.code, entry.out.outcome, entry.out.tickets['T-1']], [2, 'settled', 'ship_ready'], JSON.stringify(entry.out)); // `run` ends at the hand-over and adds no stage
+  assert.equal(Object.values(J().ops).length, ops.length, 'a later `run` repeats nothing');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-152: `run` waits for what is waiting, and releases the run
+
+test('ASTF-152: `run` never ends `stalled` inside an admission back-off: a held drive is a wait it keeps making ticks through', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
+  let sleeps = 0;
+  const sleep = async () => { if (++sleeps > 12) throw new Error('STILL_WAITING'); await waitLive(dir); };
+  await assert.rejects(SUP.run(opts(dir), { ...worldDeps(dir, { now: () => 1e12 }), sleep, runPaceMs: 0 }), /STILL_WAITING/, 'run kept waiting (RUN_STALLED_TICKS is 3): it did not return a stall');
+  assert.deepEqual(journal(dir).blocked, {}, 'an admission hold is never a Block');
+});
+
+test('ASTF-152: a wave without publication hands the ticket over at the Engine\'s SHIP_READY: the supervisor releases the run (its marker goes), and takes it again if the state regresses', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const marker = join(dir, 'runs', 'T1.supervised.json');
+  await tick(opts(dir), worldDeps(dir));
+  assert.ok(existsSync(marker), 'the supervisor manages the ticket it steps');
+  await waitLive(dir);
+  setTicketState(dir, 'T1', { state: 'ship_ready', reason: 'ship_ready' });
+  await tick(opts(dir), worldDeps(dir));
+  assert.equal(existsSync(marker), false, 'handed over: the owner\'s archive and gates are no longer refused');
+  setTicketState(dir, 'T1', { state: 'pending', reason: 'resumable' });
+  await waitLive(dir);
+  await tick(opts(dir), worldDeps(dir));
+  assert.ok(existsSync(marker), 'a regressed state is the supervisor\'s again');
+});
+
+test('ASTF-152: a refused INIT is reported by `run` as that ticket\'s blocker (parked init_refused, with its cause), not retried silently as a hold', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, waitOps } = initWorld(t, { dagTamper: true }); // the DAG the manifest names no longer matches the approved plan: init refuses it
+  void fx;
+  const r = await SUP.run(o, { ...deps, runPaceMs: 20, sleep: async () => { await waitOps(); } });
+  assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
+  assert.equal(r.out.tickets['T-1'], 'parked:init_refused', JSON.stringify(r.out));
+  assert.equal(r.out.reasons['T-1'].parked, 'init_refused');
+});
