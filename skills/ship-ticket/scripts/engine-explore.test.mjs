@@ -17,6 +17,7 @@ import { POSIX } from './engine-test-fixture.mjs';
 import { Driver, explore, twoUnitWorld, twoUnitRoots, PASS_CMD } from './engine-explore.test-helper.mjs';
 import { drive } from './run-engine.mjs';
 import { WORKER_FAILURE_BOUND_MS } from './test-wait.test-helper.mjs';
+import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit D4)';
 const BUDGET = Number(process.env.ENGINE_EXPLORE_BUDGET ?? 50);
@@ -28,18 +29,30 @@ const clean = (d) => assert.deepEqual(d.violations, [], shown(d.violations));
 
 const PLAN = [[0, 'fail'], [1, 'infra'], [2, 'sleeper'], [3, 'pass'], [4, 'sleeper']];
 
-test('exploration: two units + a unit-less integration node, ceilings 0-4: no property violation in any explored state', { skip: WIN_SKIP, concurrency: PLAN.length }, async (t) => {
+/** Explore the two-unit world once per [ceiling, mode] of `plan`, `budget` transitions each, the explorations running at once. */
+async function explorePlan(t, plan, budget) {
   const results = [];
-  await Promise.all(PLAN.map(([k, mode]) => t.test(`ceiling ${k}, integration node ${mode}`, async (st) => {
+  await Promise.all(plan.map(([k, mode]) => t.test(`ceiling ${k}, integration node ${mode}`, async (st) => {
     const started = Date.now();
-    const r = await explore(st, twoUnitWorld(mode), { unitRecheckCeiling: k }, { budget: BUDGET, roots: twoUnitRoots(mode) });
+    const r = await explore(st, twoUnitWorld(mode), { unitRecheckCeiling: k }, { budget, roots: twoUnitRoots(mode) });
     results.push(r);
     st.diagnostic(J({ ceiling: k, mode, ms: Date.now() - started, states: r.states, transitions: r.transitions, expanded: r.expanded,
       maxDepth: r.maxDepth, contexts: r.labelsTried, actions: r.actionsTried, observed: r.observed }));
-    assert.equal(r.transitions, BUDGET, 'the exploration ran its whole budget');
+    assert.equal(r.transitions, budget, 'the exploration ran its whole budget');
     assert.deepEqual(r.violations, [], shown(r.violations));
   })));
-  // Positive signals: the explored states include the interactions the contract is about (reached from the default budget up).
+  return results;
+}
+
+// Representative (every OS): a short exploration of the two modes that retry and that pass, no property violation in any explored state.
+test('exploration (short): two units + a unit-less integration node, a failing-infra and a passing integration node: no property violation in any explored state', { skip: WIN_SKIP }, async (t) => {
+  await explorePlan(t, [PLAN[1], PLAN[3]], Math.min(BUDGET, 12));
+});
+
+// Exhaustive (Linux, when the engine changes): the whole plan at the full budget, with the positive signals that the explored states
+// include the interactions the contract is about (reached from the default budget up).
+exhaustiveTest('exhaustive: exploration: two units + a unit-less integration node, ceilings 0-4: no property violation in any explored state', { skip: WIN_SKIP, concurrency: PLAN.length }, async (t) => {
+  const results = await explorePlan(t, PLAN, BUDGET);
   if (BUDGET < 50) return;
   const total = (k) => results.reduce((n, r) => n + r.observed[k], 0);
   assert.ok(total('confirmations') > 0, 'a unit repair was confirmed');

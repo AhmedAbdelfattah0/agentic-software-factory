@@ -88,3 +88,21 @@ jobs:
           node-version: '22'
       - name: Test-effectiveness (mutation) checks
         run: npm run verify:mutation
+
+  # Exhaustive recovery sweeps (every hit of every crash boundary, the engine state search): the three-OS `behaviour` job
+  # runs a representative of each, this job runs the whole sweep on Linux when the code it protects changes (same trigger as
+  # `mutation`, via `verify:scope`) and on every push to main.
+  exhaustive:
+    needs: scope
+    if: needs.scope.outputs.mutation == 'true'
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exhaustive recovery sweeps
+        run: npm run verify:exhaustive

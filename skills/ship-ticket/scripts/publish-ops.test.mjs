@@ -28,6 +28,7 @@ import { durablePaths } from './lib/run-placement.mjs';
 import { CODEX_ROUTE, makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { mutationTest } from './lib/mutation.test-helper.mjs';
+import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -675,10 +676,12 @@ function verdict(w, J, label) {
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
 }
-test('kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, async (t) => {
+/** Kill the supervisor at hit 1..maxHit of every boundary (the whole boundary when maxHit is Infinity), and the publication child at every kill point. */
+async function crashMatrix(t, maxHit) {
   const landed = {}, ends = {};
   for (const b of SUP_BOUNDARIES) {
     for (let n = 1; ; n++) {
+      if (n > maxHit) { landed[b] = n - 1; break; }
       // a transient outage on the first push probe: the wave passes through a wait (after-wait-record) and recovers
       const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 1 } } });
       let killed = false;
@@ -704,7 +707,11 @@ test('kill -9 at every hit of every boundary (supervisor and inside the publicat
   }
   for (const b of SUP_BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`supervisor kills per boundary: ${JSON.stringify(landed)}; ends: ${JSON.stringify(ends)}`);
-});
+}
+// Representative (every OS): the first two hits of every supervisor boundary and every child kill point.
+test('kill -9 at the first two hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, 2));
+// Exhaustive (Linux, when the publication code changes): every hit of every boundary.
+exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, Infinity));
 
 test('two resumers at once cannot both act (one journal lock): exactly one push and one PR', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);

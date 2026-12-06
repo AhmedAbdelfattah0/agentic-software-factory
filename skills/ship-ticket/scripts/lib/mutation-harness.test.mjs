@@ -9,6 +9,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writ
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { assertionFailures, classify, copyMutantTree, runMutant, MUTATION_NAME } from './mutation.test-helper.mjs';
+import { EXHAUSTIVE_PREFIX, exhaustiveTest } from './exhaustive.test-helper.mjs';
 
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
 const TEST_REL = join('lib', 'deep', 't.test.mjs');
@@ -108,4 +109,13 @@ test('assertionFailures: only a test that failed by an assertion counts; a timeo
 test('verify:mutation selects exactly what mutationTest() requires of a title (the two patterns cannot drift apart)', () => {
   const scripts = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', '..', '..', 'package.json'), 'utf8')).scripts;
   assert.ok(scripts['verify:mutation'].includes(`--test-name-pattern="${MUTATION_NAME.source}"`), scripts['verify:mutation']);
+});
+
+test('verify:exhaustive selects exactly the titles exhaustiveTest() requires, with the env that unskips them', () => {
+  const root = join(import.meta.dirname, '..', '..', '..', '..');
+  const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
+  assert.ok(scripts['verify:exhaustive'].includes(`--test-name-pattern="^${EXHAUSTIVE_PREFIX}"`), scripts['verify:exhaustive']);
+  assert.ok(scripts['verify:exhaustive'].includes('--env-file=scripts/verify-exhaustive.env'));
+  assert.equal(readFileSync(join(root, 'scripts', 'verify-exhaustive.env'), 'utf8').trim(), 'VERIFY_EXHAUSTIVE=1');
+  assert.throws(() => exhaustiveTest('a sweep without the prefix', () => {}), /must start with "exhaustive: "/);
 });

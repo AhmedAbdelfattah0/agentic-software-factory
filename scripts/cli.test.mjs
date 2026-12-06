@@ -1227,8 +1227,8 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
       assert.match(b, /^    timeout-minutes:\s*\d+\s*$/m, `${f} job ${name} has timeout-minutes`);
     }
     if (f === 'validate.yml') {
-      assert.equal(blocks.length, 4, 'validate, behaviour, scope, mutation');
-      assert.match(blocks.find((b) => b.startsWith('mutation:')), /^    runs-on:\s*ubuntu-latest\s*$/m, 'mutation runs on Linux only');
+      assert.equal(blocks.length, 5, 'validate, behaviour, scope, mutation, exhaustive');
+      for (const j of ['mutation:', 'exhaustive:']) assert.match(blocks.find((b) => b.startsWith(j)), /^    runs-on:\s*ubuntu-latest\s*$/m, `${j} runs on Linux only`);
     }
   }
 });
