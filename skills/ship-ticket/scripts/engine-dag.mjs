@@ -120,6 +120,7 @@ export const pairKey = (p) => `${p.boundary}:${p.control}`;
 const PAIR_ID = /^(.+):(VAPT-[A-Z]+-\d\d)$/;
 /** Whether the pair id of (boundary, control) splits back into exactly that boundary and control. */
 export const pairRoundTrips = (boundary, control) => { const m = PAIR_ID.exec(`${boundary}:${control}`); return Boolean(m) && m[1] === boundary && m[2] === control; };
+const SPEC_KINDS = new Set(Object.values(RISK_EVIDENCE).flat().filter(k => k.endsWith('-spec')));
 const specKey = (s) => `${s.file}\u0000${s.name}`;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const isSpec = (s) => isObj(s) && Object.keys(s).length === 2 && typeof s.file === 'string' && s.file.length > 0 && typeof s.name === 'string' && s.name.length > 0;
@@ -362,6 +363,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
     if (!NODE_PHASES.includes(n.phase ?? 'BUILD')) bad(`node ${n.id}: phase must be ${NODE_PHASES.join('|')} (REVIEW is never dispatched; REPAIR only from a review record)`);
     if (typeof n.promptFile !== 'string') bad(`node ${n.id}: promptFile required`);
     for (const k of ['othersOwned', 'evidence', 'redSpecs']) if (n[k] !== undefined && !Array.isArray(n[k])) bad(`node ${n.id}: ${k} must be an array`);
+    for (const r of (n.redSpecs ?? []).filter(isObj)) if (r.kind !== undefined && !SPEC_KINDS.has(r.kind)) bad(`node ${n.id}: redSpecs kind must be one of ${[...SPEC_KINDS].join(', ')}`);
     return { deps: [], reads: [], writes: [], othersOwned: [], resources: [], risk: [], complexity: 'medium', modelTier: 'inherit',
       estimatedMemoryMb: 0, phase: 'BUILD', evidence: [], redSpecs: [], ...n };
   });
@@ -683,5 +685,8 @@ export function redRunner(config, name) {
  * from the `exists(path)` probe (engine-io.mjs evidenceExists), never from input.
  */
 export const boundRiskEvidence = (S, list, exists) => list.map(e => ({ ...e,
-  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => (ev.specs ?? []).some(s => s.file === e.path)),
+  // ASTF-184 (BRD 9.7, 14.4): a *-spec kind is satisfied only by an accepted RED of a named spec that declares that same kind and file
+  // the kind comes from the bound DAG's named pin, never from the evidence (a plain-path pin lets gate input carry any extra key)
+  red_accepted: Object.values(S.gates?.red ?? {}).some(ev => (S.nodes?.[ev.node]?.redSpecs ?? []).some(p => isObj(p) && p.file === e.path && p.kind === e.kind
+    && (ev.specs ?? []).some(s => s.file === p.file && s.name === p.name))),
   exists: typeof e.path === 'string' && e.path.length > 0 && exists(e.path) }));
