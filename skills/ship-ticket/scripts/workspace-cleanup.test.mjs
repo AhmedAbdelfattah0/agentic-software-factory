@@ -3,12 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, symlinkSync, readlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { legacyPaths } from './lib/run-placement.mjs';
 import { archiveViaEngine } from './supervisor.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
-import { cleanupWorkspace, deleteBranchAt } from './workspace-cleanup.mjs';
+import { cleanupWorkspace, deleteBranchAt, preserveIgnored } from './workspace-cleanup.mjs';
 
 const G = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
 
@@ -267,6 +267,72 @@ test('a preservation failure keeps the work tree and the branch', async (t) => {
   const r = await cleanupWorkspace(w.input());
   assert.match(r.reason, /^preserve_failed/);
   assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1'));
+});
+
+test('a build-named directory inside a user directory is kept; generated top-level output (.venv, target) is dropped', async (t) => {
+  const w = world(t);
+  G(w.main, 'config', 'core.excludesFile', join(w.root, 'ex')); writeFileSync(join(w.root, 'ex'), '.private/\n.venv/\ntarget/\n');
+  mkdirSync(join(w.wt, '.private', 'build'), { recursive: true }); writeFileSync(join(w.wt, '.private', 'build', 'plan.md'), 'plan');
+  mkdirSync(join(w.wt, '.venv', 'bin'), { recursive: true }); writeFileSync(join(w.wt, '.venv', 'bin', 'python'), 'x');
+  mkdirSync(join(w.wt, 'target')); writeFileSync(join(w.wt, 'target', 'o.bin'), 'x');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(readFileSync(join(w.main, '.private', 'build', 'plan.md'), 'utf8'), 'plan');
+  assert.equal(existsSync(join(w.main, '.venv')) || existsSync(join(w.main, 'target')), false);
+});
+
+test('a place in the primary that cannot take the file (a file where a directory must be) sends it aside instead of deferring forever', async (t) => {
+  const w = world(t);
+  G(w.main, 'config', 'core.excludesFile', join(w.root, 'ex')); writeFileSync(join(w.root, 'ex'), 'foo\n');
+  writeFileSync(join(w.main, 'foo'), 'a file named foo in the primary');
+  mkdirSync(join(w.wt, 'foo')); writeFileSync(join(w.wt, 'foo', 'bar'), 'ticket');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(readFileSync(join(w.main, 'foo'), 'utf8'), 'a file named foo in the primary');
+  assert.equal(readFileSync(kept(w, 'foo/bar'), 'utf8'), 'ticket');
+});
+
+test('a symlink is preserved as a symlink and never followed out of the destination', { skip: process.platform === 'win32' && 'symlinks' }, async (t) => {
+  const w = world(t), outside = join(w.root, 'outside');
+  mkdirSync(outside);
+  symlinkSync('a.txt', join(w.wt, '.env.local')); // an ignored symlink to a tracked file
+  symlinkSync(outside, join(w.main, 'report-dir')); // a symlinked parent in the primary
+  mkdirSync(join(w.wt, 'report-dir')); writeFileSync(join(w.wt, 'report-dir', 'x'), 'x');
+  G(w.main, 'config', 'core.excludesFile', join(w.root, 'ex')); writeFileSync(join(w.root, 'ex'), 'report-dir/\n');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(readlinkSync(join(w.main, '.env.local')), 'a.txt');
+  assert.deepEqual(readdirSync(outside), [], 'nothing was written through the symlinked parent');
+  assert.equal(readFileSync(kept(w, 'report-dir/x'), 'utf8'), 'x');
+});
+
+test('an earlier preserved symlink is never written through when a later file lands below it', { skip: process.platform === 'win32' && 'symlinks' }, async (t) => {
+  const w = world(t), outside = join(w.root, 'outside');
+  mkdirSync(outside); mkdirSync(dirname(kept(w, 'report/x')), { recursive: true }); rmSync(dirname(kept(w, 'report/x')), { recursive: true });
+  symlinkSync(outside, kept(w, 'report')); // what an earlier cleanup of this branch left: `report` was a symlink
+  writeFileSync(join(w.main, 'report'), 'a file named report in the primary'); // so the primary cannot take report/x either
+  mkdirSync(join(w.wt, 'report')); writeFileSync(join(w.wt, 'report', 'x'), 'x');
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.deepEqual(readdirSync(outside), [], 'nothing was written through the symlink');
+});
+
+test('a file changed after the first preservation pass is caught by the second: both versions survive', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.wt, '.env.local'), 'v1');
+  const first = preserveIgnored({ worktree: w.wt, primary: w.main, common: w.common, branch: 'feat/T1' });
+  assert.deepEqual(first, { copied: 1, kept_aside: 0 });
+  writeFileSync(join(w.wt, '.env.local'), 'v2 edited meanwhile');
+  const second = preserveIgnored({ worktree: w.wt, primary: w.main, common: w.common, branch: 'feat/T1' });
+  assert.deepEqual(second, { copied: 0, kept_aside: 1 });
+  assert.equal(readFileSync(join(w.main, '.env.local'), 'utf8'), 'v1');
+  assert.equal(readFileSync(kept(w, '.env.local'), 'utf8'), 'v2 edited meanwhile');
+});
+
+test('an edit hidden by BOTH assume-unchanged and skip-worktree is treated as dirty', async (t) => {
+  const w = world(t);
+  G(w.wt, 'update-index', '--assume-unchanged', '--skip-worktree', 'b.txt'); writeFileSync(join(w.wt, 'b.txt'), 'hidden');
+  assert.equal((await cleanupWorkspace(w.input())).reason, 'hidden_index_flags');
 });
 
 // ---- the host's record of a merged PR whose head branch was deleted ----

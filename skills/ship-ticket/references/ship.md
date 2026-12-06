@@ -302,16 +302,25 @@ request is published and its required CI passed; automatic: merged) and no deplo
 left to verify, the supervisor tick removes its local work tree and branch, once, through
 `scripts/workspace-cleanup.mjs`: it archives the run's records (`run-engine archive`, so the
 state, engine log and usage ledger outlive the work tree), runs `git worktree remove`
-without `--force`, then `git branch -d` (`-D` only when the remote branch was just verified
-to hold the same commit). It preserves and defers while the tree is dirty or untracked
-files exist, HEAD is not the recorded pushed commit, the remote does not hold the branch,
-or the ticket has a live operation; a deferred
-cleanup is retried every tick and an interrupted one resumes. The remote branch and the open
-pull request are never touched. A required (or unknown) deployment keeps the local work
-until ASTF-158. When the remote head branch is gone, cleanup proceeds only for a recorded merge of that commit (a manual
-ticket the owner merged later stays deferred: nothing proves the work is on the remote). Git-ignored files in the work tree
-(dependency caches, local env files, report directories) are not preserved by `git worktree remove`; the archive keeps the
-run's records only. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
+without `--force`, then `git branch -d` (when git refuses because the engine pushed by
+refspec and no upstream exists, a compare-and-delete of exactly the verified commit). It
+preserves and defers while the tree is dirty or untracked files exist (or edits are hidden by
+`assume-unchanged`/`skip-worktree`), HEAD is not the recorded pushed commit, the remote does
+not hold the branch, or the ticket has a live operation or a live leftover process group; a
+deferred cleanup is retried every tick and an interrupted one resumes. The remote branch and
+the open pull request are never touched. Manual delivery never waits for the owner's merge or
+for a deployment; automatic delivery waits for the merge and a verified deployment (a required or
+unknown deployment keeps the local work until ASTF-158).
+
+Git-ignored files are not lost: before removal each one that is not generated output
+(a top-level `node_modules`, `build`, `dist`, `target`, `.venv` and similar cache or build
+directory, and `node_modules` anywhere, are dropped) is verified byte for byte and kept at its own path
+in the primary work tree when absent and ignored there (never committable), dropped when
+identical, and kept under `<git dir>/ai-skills/ship-ticket/preserved/<branch>/` (numbered, never
+overwriting) when it differs, is not ignored there or cannot be placed there. A second pass just before
+removal catches a file changed meanwhile; any failure keeps the work tree. If the remote head branch is gone, cleanup proceeds when the
+recorded merge, or the host's own record (`gh pr view`: MERGED with this exact head), shows the
+work is merged. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
 
 Each ticket has exactly one closer. The PR links every ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so

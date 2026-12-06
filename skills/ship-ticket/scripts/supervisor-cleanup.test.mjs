@@ -114,7 +114,7 @@ test('prMergedViaGh is true only for MERGED with this exact head; any doubt is f
   const ran = (stdout, status = 0) => { const seen = []; const spawn = (c, a) => { seen.push([c, ...a]); return { status, stdout }; }; return { spawn, seen }; };
   const yes = ran(JSON.stringify({ state: 'MERGED', headRefOid: OID }));
   assert.equal(prMergedViaGh(R, { spawn: yes.spawn }), true);
-  assert.deepEqual(yes.seen[0].slice(0, 6), ['gh', 'pr', 'view', '7', '--repo', 'o/r']);
+  assert.deepEqual(yes.seen[0].slice(0, 6), ['gh', 'pr', 'view', '7', '--repo', 'github.com/o/r']);
   for (const out of [{ state: 'OPEN', headRefOid: OID }, { state: 'MERGED', headRefOid: 'b'.repeat(40) }, { state: 'CLOSED', headRefOid: OID }])
     assert.equal(prMergedViaGh(R, { spawn: ran(JSON.stringify(out)).spawn }), false);
   assert.equal(prMergedViaGh(R, { spawn: ran('not json').spawn }), false);

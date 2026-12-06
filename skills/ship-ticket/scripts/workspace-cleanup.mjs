@@ -15,14 +15,14 @@
  *             `archived` carries the path of an earlier call.
  * output: { outcome: 'cleaned' | 'deferred', reason?, noop?, archived?, steps }
  */
-import { existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, symlinkSync, mkdirSync, copyFileSync, readFileSync, constants as fsConstants } from 'node:fs';
+import { existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, symlinkSync, mkdirSync, copyFileSync, openSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { resolve, join, dirname } from 'node:path';
+import { resolve, join, dirname, sep } from 'node:path';
 
 const GIT_MS = 60 * 1000;
 // the caller's GIT_* variables must not redirect these reads to another repository, and nothing may prompt
-const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE|CEILING_DIRECTORIES)$/.test(k))), GIT_TERMINAL_PROMPT: '0' });
+const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))), GIT_TERMINAL_PROMPT: '0' });
 const git = (common, args, cwd) => {
   const r = spawnSync('git', ['--git-dir', common, ...args], { cwd: cwd ?? undefined, encoding: 'utf8', timeout: GIT_MS, env: env() });
   return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
@@ -48,22 +48,37 @@ export function deleteBranchAt(common, branch, oid) {
   return del.status === 0 ? { ok: true } : { ok: false, reason: `branch_delete_refused:${del.err.split('\n')[0]}` };
 }
 
-/** Generated, re-creatable directories: never worth keeping, and not walked. */
-const DISPOSABLE = new Set(['node_modules', '.cache', 'dist', 'build', 'coverage', '__pycache__', '.next', '.turbo', '.parcel-cache']);
-const disposable = (rel) => rel.split('/').some((seg) => DISPOSABLE.has(seg));
-const digest = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
+/**
+ * Generated, re-creatable output that is never worth keeping (and would not work moved): matched on the FIRST path segment, plus
+ * node_modules at any depth, so a user's own `notes/build/plan.md` is never taken for a build directory.
+ */
+const DISPOSABLE = new Set(['node_modules', '.cache', 'dist', 'build', 'coverage', '__pycache__', '.next', '.turbo', '.parcel-cache', '.angular',
+  '.venv', 'venv', '.tox', '.pytest_cache', '.mypy_cache', 'target', '.gradle', '.terraform', 'Pods', '.dart_tool', '.svelte-kit']);
+const disposable = (rel) => { const seg = rel.split('/'); return DISPOSABLE.has(seg[0]) || seg.includes('node_modules'); };
+const digest = (f) => { // streamed: an ignored database dump or image can exceed what one read allows
+  const h = createHash('sha256'), fd = openSync(f, 'r'), buf = Buffer.allocUnsafe(1 << 20);
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  return h.digest('hex');
+};
 
+/** Every file below `rel` (a path git listed, so it exists: any lstat failure is an error, never a silent skip). */
 function* filesUnder(root, rel) {
-  let st; try { st = lstatSync(join(root, rel)); } catch { return; }
+  if (disposable(rel)) return;
+  const st = lstatSync(join(root, rel));
   if (!st.isDirectory()) { yield rel; return; }
-  for (const e of readdirSync(join(root, rel))) { const r = `${rel}/${e}`; if (!disposable(r)) yield* filesUnder(root, r); }
+  for (const e of readdirSync(join(root, rel))) yield* filesUnder(root, `${rel}/${e}`);
 }
 
-/** Put one preserved file at `dst` without overwriting: absent -> copied and verified (true); identical -> true; different -> false. */
-function placeNew(src, dst, st) {
+/**
+ * Put one preserved file at `dst` inside `root` without overwriting: absent -> copied and verified (true); identical -> true;
+ * different -> false. Throws when `dst` cannot be placed (a file where a directory must be, a parent that leaves `root`).
+ */
+function placeNew(root, src, dst, st) {
   let have; try { have = lstatSync(dst); } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e; have = null; }
   if (have === null) {
     mkdirSync(dirname(dst), { recursive: true });
+    const inside = realpathSync.native(dirname(dst)), base = realpathSync.native(root);
+    if (inside !== base && !inside.startsWith(base + sep)) throw new Error(`${dst} would leave ${root}`); // a symlinked parent
     if (st.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
     else { copyFileSync(src, dst, fsConstants.COPYFILE_EXCL); if (digest(src) !== digest(dst)) throw new Error(`the copy of ${src} does not match`); }
     return true;
@@ -71,29 +86,42 @@ function placeNew(src, dst, st) {
   return st.isSymbolicLink() ? have.isSymbolicLink() && readlinkSync(src) === readlinkSync(dst) : have.isFile() && digest(src) === digest(dst);
 }
 
+/** Which of `rels` the primary work tree ignores: one git call (a path git reads as pathspec magic is refused: the caller then defers). */
+function ignoredIn(primary, rels) {
+  if (!primary || !rels.length) return new Set();
+  const r = spawnSync('git', ['check-ignore', '--stdin', '-z'], { cwd: primary, input: rels.join('\0') + '\0', encoding: 'utf8', timeout: GIT_MS,
+    env: env(), maxBuffer: 256 * 1024 * 1024 });
+  if (r.status === 0 || r.status === 1) return new Set(r.stdout.split('\0').filter(Boolean));
+  // one path git refuses (beyond a symbolic link, pathspec magic) fails the whole batch: ask per path; a refused path is not ignored
+  return new Set(rels.filter((rel) => inTree(primary, ['check-ignore', '-q', '--', rel]).status === 0));
+}
+
 /**
- * BRD 15.8 (user modifications): before the work tree goes, keep its git-ignored files that are not generated build output.
+ * BRD 15.8 (user modifications): before the work tree goes, keep its git-ignored files that are not generated output.
  * Each lands at its own relative path in the primary work tree when absent there and ignored there (so it can never be
- * committed); an identical file is a duplicate and dropped; a file that differs, or whose place is not ignored there, is kept
- * under <git dir>/ai-skills/ship-ticket/preserved/<branch>/ (never overwriting, numbered when needed). Every copy is verified
- * byte for byte. Throws on any failure, so the caller keeps the work tree.
+ * committed); an identical file is a duplicate and dropped; a file that differs, is not ignored there, or cannot be placed there
+ * is kept under <git dir>/ai-skills/ship-ticket/preserved/<branch>/ (never overwriting, numbered). Every copy is verified byte for
+ * byte. Throws on any failure, so the caller keeps the work tree. Idempotent: run again, it finds its own copies identical.
  */
 export function preserveIgnored({ worktree, primary, common, branch }) {
   const ls = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], { cwd: worktree, encoding: 'utf8', timeout: GIT_MS, env: env(), maxBuffer: 256 * 1024 * 1024 });
   if (ls.status !== 0) throw new Error('the ignored files could not be listed');
   const kept = join(common, 'ai-skills', 'ship-ticket', 'preserved', branch.replace(/[^A-Za-z0-9._-]+/g, '_'));
+  const items = [];
+  for (const entry of ls.stdout.split('\0').filter(Boolean))
+    for (const rel of filesUnder(worktree, entry.replace(/\/$/, ''))) { const st = lstatSync(join(worktree, rel)); if (st.isFile() || st.isSymbolicLink()) items.push({ rel, st }); }
+  const ignored = ignoredIn(primary, items.map((i) => i.rel));
   const out = { copied: 0, kept_aside: 0 };
-  for (const entry of ls.stdout.split('\0').filter(Boolean)) {
-    const top = entry.replace(/\/$/, '');
-    for (const rel of filesUnder(worktree, top)) {
-      const src = join(worktree, rel), st = lstatSync(src);
-      if (!st.isFile() && !st.isSymbolicLink()) continue;
-      const ignoredThere = Boolean(primary) && inTree(primary, ['check-ignore', '-q', '--', rel]).status === 0;
-      if (ignoredThere && placeNew(src, join(primary, rel), st)) { out.copied++; continue; }
-      for (let n = 0; ; n++) { // both versions survive: a numbered copy under the git dir
-        if (placeNew(src, join(kept, rel) + (n ? `.${n}` : ''), st)) { out.kept_aside++; break; }
-        if (n > 1000) throw new Error(`no free place to keep ${rel}`);
-      }
+  for (const { rel, st } of items) {
+    const src = join(worktree, rel);
+    let placed = false;
+    if (ignored.has(rel)) { try { placed = placeNew(primary, src, join(primary, rel), st); } catch { placed = false; } }
+    if (placed) { out.copied++; continue; }
+    for (let n = 0; ; n++) { // both versions survive: a numbered copy under the git dir (a flat name when a parent collides)
+      const name = n ? `${rel}.${n}` : rel;
+      let ok; try { ok = placeNew(kept, src, join(kept, name), st); } catch { ok = placeNew(kept, src, join(kept, '_flat', name.replace(/\//g, '__')), st); }
+      if (ok) { out.kept_aside++; break; }
+      if (n > 1000) throw new Error(`no free place to keep ${rel}`);
     }
   }
   return out;
@@ -141,7 +169,7 @@ export async function cleanupWorkspace(input) {
     if (st.out) return 'dirty';
     const flags = inTree(worktree, ['ls-files', '-v']); // assume-unchanged (h) and skip-worktree (S) hide edits from status
     if (flags.status !== 0) return 'status_unreadable';
-    if (flags.out.split('\n').some((l) => /^[hS] /.test(l))) return 'hidden_index_flags';
+    if (flags.out.split('\n').some((l) => /^[hsS] /.test(l))) return 'hidden_index_flags';
     return null;
   };
   if (registered && onDisk) { const why = inspect(); if (why) return defer(why); }
@@ -162,8 +190,11 @@ export async function cleanupWorkspace(input) {
     }
     const why = inspect(); // the remote lookup and the archive took time: look again immediately before removing
     if (why) return defer(why);
-    try { const kept = preserveIgnored({ worktree, primary: main, common, branch }); if (kept.copied || kept.kept_aside) steps.push(`preserved_ignored:${kept.copied}+${kept.kept_aside}`); }
-    catch (e) { return defer(`preserve_failed:${e?.message ?? e}`); }
+    try {
+      const kept = preserveIgnored({ worktree, primary: main, common, branch });
+      if (kept.copied || kept.kept_aside) steps.push(`preserved_ignored:${kept.copied}+${kept.kept_aside}`);
+      preserveIgnored({ worktree, primary: main, common, branch }); // a file changed or added while the first pass copied
+    } catch (e) { return defer(`preserve_failed:${e?.message ?? e}`); }
     const rm = git(common, ['worktree', 'remove', worktree]); // never --force: a locked, dirty or modified tree is refused
     if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
     steps.push('worktree_removed');
