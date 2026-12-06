@@ -1411,7 +1411,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         if (J.doc.blocked[t.key] || stepped.has(t.key) || J.doc.ship_ready[t.key]?.merge !== 'merged') continue;
         try {
           if (deploymentOwed(J.doc.ship_ready[t.key])) (out.deployment ??= {})[t.key] = await observeDeployment(J, ctx, t);
-          const d = await settleDelivery(J, t.key); // the delivery the tracker follows: complete (no deployment, or verified) -> closure due
+          const d = await settleDelivery(J, ctx, t.key); // the delivery the tracker follows: complete (no deployment, or verified) -> closure due
           if (d) { (out.delivery ??= {})[t.key] = d; if (d.tracker === 'due') (out.tracker_due ??= []).push(t.key); }
         } catch (e) { (out.deployment ??= {})[t.key] = { observe_failed: e.code ?? e.message }; }
       }

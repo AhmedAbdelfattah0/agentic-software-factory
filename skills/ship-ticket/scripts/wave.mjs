@@ -115,7 +115,8 @@ const TICKET_SCHEMA = { object: {
 // ASTF-158: the owner-authorized, project-native way to run a deployment that needs an explicit trigger: per environment, one of the
 // project's own workflow files (dispatched on the base branch) or one argv command (run at the base tip). Part of the digest-bound
 // approved manifest, so it is exactly what the owner authorized; an environment without an entry is only adopted, never triggered.
-const DEPLOY_SCHEMA = { object: { environment: 'string', workflow: '?string', command: { arrayOf: 'string', optional: true } } };
+const DEPLOY_SCHEMA = { object: { environment: 'string', repo: '?string', workflow: '?string', command: { arrayOf: 'string', optional: true } } };
+const DEPLOY_REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const DEPLOY_WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml$/;
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
@@ -160,12 +161,15 @@ export const reviewRoutesOf = (m, role) => (Array.isArray(m?.review_routes) ? m.
 function deploymentProblems(m) {
   if (m.deployment === undefined) return [];
   if (m.merge_strategy !== 'automatic') return ['deployment triggers need merge_strategy automatic: Manual Delivery never deploys'];
-  const out = [], seen = new Set();
+  const out = [], seen = new Set(), flows = new Set();
   for (const d of m.deployment) {
     const e = typeof d.environment === 'string' ? d.environment : '';
     if (!e || e.length > 100 || /[\0\r\n]/.test(e)) { out.push('a deployment entry needs a single-line environment'); continue; }
-    if (seen.has(e)) out.push(`environment ${JSON.stringify(e)} is listed twice`);
-    seen.add(e);
+    const key = `${(d.repo ?? '').toLowerCase()}|${e}`;
+    if (seen.has(key)) out.push(`environment ${JSON.stringify(e)} is listed twice`);
+    seen.add(key);
+    if (d.repo !== undefined && !DEPLOY_REPO.test(d.repo)) out.push(`environment ${JSON.stringify(e)}: repo must be owner/name`);
+    if (d.workflow !== undefined) { if (flows.has(d.workflow)) out.push(`workflow ${JSON.stringify(d.workflow)} serves two environments: its runs could not be told apart`); flows.add(d.workflow); }
     if ((d.workflow === undefined) === (d.command === undefined)) out.push(`environment ${JSON.stringify(e)} needs exactly one of workflow or command`);
     else if (d.workflow !== undefined && !DEPLOY_WORKFLOW.test(d.workflow)) out.push(`environment ${JSON.stringify(e)}: workflow must be a file name under .github/workflows`);
     else if (d.command !== undefined && !(d.command.length > 0 && d.command.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 500 && !a.includes('\0'))))

@@ -1611,7 +1611,7 @@ test('ASTF-158: an authorized COMMAND runs once at the base tip in a detached ch
   spawnSync('git', ['init', '--bare', '-q', remote]);
   g('remote', 'add', 'origin', remote); g('push', '-q', 'origin', 'HEAD:refs/heads/main');
   const tip = g('rev-parse', 'HEAD');
-  setWorld(dir, 'T1', { compare_status: { [`${MERGED}...${tip}`]: 'ahead' } });
+  setWorld(dir, 'T1', { merged_sha: tip }); // the merge produced a real commit of the base the command runs at
   await runWith(dir, 6);
   const out = await deployTicks(dir, 1, {}, false);
   await waitFor(() => existsSync(marker), 'the command started');
@@ -1654,6 +1654,7 @@ test('ASTF-158: a deployment command interrupted mid-run (its runner killed) is 
   const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   spawnSync('git', ['init', '--bare', '-q', remote]);
   g('remote', 'add', 'origin', remote); g('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  setWorld(dir, 'T1', { merged_sha: g('rev-parse', 'HEAD') });
   await runWith(dir, 6);
   await deployTicks(dir, 8);
   const rec = journal(dir).ship_ready.T1;
@@ -1661,4 +1662,85 @@ test('ASTF-158: a deployment command interrupted mid-run (its runner killed) is 
   assert.deepEqual([rec.deployment.state, rec.cleanup?.reason, rec.tracker], ['needs_owner', 'deployment_needs_owner', undefined], JSON.stringify(rec.deployment));
   for (const cwd of readFileSync(marker, 'utf8').trim().split('\n')) rmSync(cwd, { recursive: true, force: true }); // the killed runner could not remove its detached checkout
   spawnSync('git', ['-C', wt, 'worktree', 'prune']);
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-158 (part 3): the review's repairs
+
+test('ASTF-158: a crash around the trigger send resumes the SAME generation: before the op existed it sends once, with the op recorded it is never sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
+  // window 1: the trigger intent is durable but the launch never happened (no op): the first tick after the restart sends it, once
+  let { dir } = await merged(t, [{ key: 'T1' }], { deployment: WF });
+  await withJournal(journalPaths(join(dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
+    J.doc.deploy_triggers = { 'production.t1': { id: 'production.t1', repo: REPO, env: 'production', base: 'main', kind: 'workflow', covers: { T1: MERGED }, known: [], state: 'launching', absent: 0, sends: 1, key: 'T1', op_id: 'rtest:T1:deploy.run:production.t1.s1' } };
+    await J.commit();
+  });
+  await deployTicks(dir, 8);
+  assert.equal(posts(dir).length, 1, 'sent exactly once after the crash');
+  assert.equal(journal(dir).ship_ready.T1.deployment.state, 'verified');
+  // window 2: the op exists (intent) and was released by the settle pass: still one send, and a further restart adds nothing
+  ({ dir } = await merged(t, [{ key: 'T1' }], { deployment: WF }));
+  await deployTicks(dir, 1);
+  const J1 = journal(dir);
+  assert.equal(J1.deploy_triggers['production.t1'].op_id, 'rtest:T1:deploy.run:production.t1.s1', 'the op identity is recorded with the intent');
+  await deployTicks(dir, 6);
+  assert.equal(posts(dir).length, 1);
+});
+
+test('ASTF-158: a deployment command that prints a lot to stdout still yields a clean result (its output goes to a private log), and a pre-existing foreign run is not adopted', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const base = tmp(t, 'mo-out-');
+  const remote = join(base, 'remote.git'), script = join(base, 'deploy.mjs');
+  writeFileSync(script, "process.stdout.write('x'.repeat(200000) + '\\n{not json}\\n'); console.error('progress');");
+  const { dir } = await wave(t, [{ key: 'T1' }], { world: { environments: ['production'] }, deployment: [{ environment: 'production', command: [process.execPath, script] }] });
+  const wt = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).tickets[0].worktree;
+  const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  spawnSync('git', ['init', '--bare', '-q', remote]);
+  g('remote', 'add', 'origin', remote); g('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  const tip = g('rev-parse', 'HEAD');
+  setWorld(dir, 'T1', { merged_sha: tip }); // the merge produced a real commit of the base the command runs at
+  await runWith(dir, 6);
+  await deployTicks(dir, 4);
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deployment.state, rec.deployment.environments.production.via], ['verified', 'command'], JSON.stringify(rec.deployment));
+  assert.ok(Object.values(journal(dir).ops).filter((o) => o.op === 'deploy.run').every((o) => readFileSync(o.files.out, 'utf8').length < 2000), 'the result file holds only the result');
+  // the foreign run: a failed run that existed before the dispatch is never taken for ours
+  const w = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch_runs: [{ id: 777, head_sha: OTHER, head_branch: 'main', created_at: '2020-01-01T00:00:00Z', status: 'completed', conclusion: 'failure' }] } });
+  await deployTicks(w.dir, 6);
+  const r2 = journal(w.dir).ship_ready.T1.deployment;
+  assert.deepEqual([r2.state, r2.environments.production.sha], ['verified', MERGED], 'our run, not the foreign one');
+});
+
+test('ASTF-158: a merge that lands while a release is running is covered by it (no second deployment); an unresolved trigger stops every later send of its unit', { skip: SKIP, timeout: 300000 }, async (t) => {
+  // T2 merges only after T1, while T1's run is still in progress; when it succeeds at a tip containing both, T2 adopts it
+  const a = await merged(t, [{ key: 'T1' }, { key: 'T2', deps: ['T1'] }], { deployment: WF, world: { dispatch_status: 'in_progress', dispatch_conclusion: null } });
+  await deployTicks(a.dir, 5);
+  assert.equal(journal(a.dir).ship_ready.T2?.merge, 'merged', 'T2 merged while the release runs');
+  assert.equal(JSON.parse(readFileSync(join(a.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'T2 did not start a second deployment while T1\'s ran');
+  for (const k of ['T1', 'T2']) setWorld(a.dir, k, { dispatch_runs: JSON.parse(readFileSync(join(a.dir, 'gh-T1.json'), 'utf8')).dispatch_runs.map((r) => ({ ...r, status: 'completed', conclusion: 'success' })) });
+  await deployTicks(a.dir, 6);
+  const J = journal(a.dir);
+  assert.deepEqual([J.ship_ready.T1.deployment.state, J.ship_ready.T2.deployment.state], ['verified', 'verified']);
+  assert.equal(JSON.parse(readFileSync(join(a.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'one deployment for the whole release unit');
+  // an unresolved (ambiguous) trigger blocks the unit: the later ticket is the owner's, and nothing more is sent
+  const b = await merged(t, [{ key: 'T1' }, { key: 'T2', deps: ['T1'] }], { deployment: WF, world: { dispatch: 'ghost' } });
+  await deployTicks(b.dir, 16);
+  const K = journal(b.dir);
+  assert.deepEqual([K.ship_ready.T1.deployment.state, K.ship_ready.T2?.deployment?.state], ['needs_owner', 'needs_owner']);
+  assert.equal(JSON.parse(readFileSync(join(b.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'never sent again');
+});
+
+test('ASTF-158: a declared trigger makes its environment an obligation (never "not required"); an entry for another repository triggers nothing; a workflow cannot serve two environments', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const a = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { environments: [] } });
+  await deployTicks(a.dir, 6);
+  const rec = journal(a.dir).ship_ready.T1;
+  assert.deepEqual([rec.deploy_obligations, rec.deployment.state], [['production'], 'verified'], 'the declared environment was added to the obligations the coupling read found');
+  const b = await merged(t, [{ key: 'T1' }], { deployment: [{ environment: 'production', workflow: 'deploy.yml', repo: 'someone/else' }] });
+  await deployTicks(b.dir, 4);
+  assert.equal(posts(b.dir).length, 0, 'an entry for another repository is never run here');
+  assert.equal(journal(b.dir).ship_ready.T1.deployment.state, 'pending');
+  const { validateManifest } = await import('./wave.mjs');
+  const m = { ...JSON.parse(readFileSync(join(b.dir, 'manifest.json'), 'utf8')) };
+  const bad = (d) => JSON.stringify(validateManifest({ ...m, deployment: d })).includes('wave_deployment_invalid');
+  assert.ok(bad([{ environment: 'a', workflow: 'd.yml' }, { environment: 'b', workflow: 'd.yml' }]));
+  assert.ok(bad([{ environment: 'a', workflow: 'd.yml', repo: 'not a slug' }]));
+  assert.ok(bad([{ environment: 'a\nb', workflow: 'd.yml' }]));
+  assert.ok(!bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/r' }, { environment: 'a', workflow: 'e.yml', repo: 'o/other' }]));
 });

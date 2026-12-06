@@ -5,7 +5,7 @@
  * appended to `<world>.calls.jsonl`.
  *
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
- *          environments, rules, deployments: [{ id, sha, environment }] (newest first), deployment_statuses: { <id>: [{ state }] } (newest first),
+ *          merged_sha (the merge commit a merge produces; default MERGED), environments, rules, deployments: [{ id, sha, environment }] (newest first), deployment_statuses: { <id>: [{ state }] } (newest first),
  *          compare_status: { '<a>...<b>': 'ahead' | 'identical' | 'behind' | 'diverged' }, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
  *          raw: { <path prefix>: body } (that body verbatim, as a 200),
@@ -77,11 +77,11 @@ export function fakeGh(worldFile) {
         if (strict) return fail(1, 'Head branch is not up to date with the base branch');
       }
       // a listed refusal text while the merge DID apply on the same head (refusal text is never trusted over a read)
-      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED; save(); return fail(1, 'Base branch was modified'); }
+      if (W.merge === 'apply_then_refuse') { W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = W.merged_sha ?? MERGED; save(); return fail(1, 'Base branch was modified'); }
       // a listed refusal text while the PR was closed unmerged: not benign (moved)
       if (W.merge === 'close_then_refuse') { W.pr.state = 'closed'; save(); return fail(1, 'Base branch was modified'); }
       if (W.merge === 'refuse_moved' || head !== W.pr.head.sha) { W.pr.head.sha = 'e'.repeat(40); save(); return fail(1, 'Head branch was modified'); }
-      W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = MERGED;
+      W.pr.merged = true; W.pr.state = 'closed'; W.pr.merge_commit_sha = W.merged_sha ?? MERGED;
       if (W.shared_base) writeFileSync(W.shared_base, 'e'.repeat(40)); // the merge advanced the shared base branch
       if (W.merge === 'lost') { W.lose_next_pull = true; save(); return fail(1, 'timeout'); }
       save();

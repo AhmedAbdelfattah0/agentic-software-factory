@@ -43,7 +43,7 @@
  *   deploy coupling (AC4) verified BEFORE merge from the effective configuration: every repository environment, every
  *                   environment a workflow of the base tip or the head names, remote reusable workflows and org required
  *                   workflows. Each coupled environment is a deployment OBLIGATION recorded on the result (`deploy_obligations`,
- *                   ASTF-154; GitHub enforces the environment's own protection rules, the Factory deploys nothing); a coupling
+ *                   ASTF-154; GitHub enforces the environment's own protection rules, this merge never deploys: deploy-ops.mjs adopts or runs the authorized deployment after SHIPPED); a coupling
  *                   it cannot determine is needs-owner-authority (`deploy_coupling_undetermined`, never assumed none);
  *                   an unreadable configuration is fail-closed (held, named reason), never assumed safe. The one exception
  *                   (owner 2026-11-29): a DEFINITE refusal (ghJson `refused`: HTTP 404 or a feature-unavailable 403) of the rules endpoint means no
@@ -934,8 +934,8 @@ export const deploymentOwed = (rec) => rec?.merge === 'merged' && rec.observed !
 /**
  * Verify, by the project's own GitHub deployments, that every obligation environment runs the merged revision: one list read
  * per environment (its newest 20), a `compare` for a deployment of another revision (it counts only when that revision CONTAINS the merge commit:
- * a batched release, never recency), and the newest status of the deployment that decides. Reads only; the Factory creates no
- * deployment, so a restart or a repeated tick adopts the same deployment. Never conflates: `verified` (every environment
+ * a batched release, never recency), and the newest status of the deployment that decides. Reads only (deploy-ops.mjs runs an
+ * authorized trigger); a restart or a repeated tick adopts the same deployment. Never conflates: `verified` (every environment
  * succeeded on the revision), `failed` (a deployment of the revision failed or errored; re-read, a later one may contain it), and
  * `pending` (nothing yet: a release still to come, in progress, or unreadable). -> { state, revision, environments } | { unreadable }.
  */
