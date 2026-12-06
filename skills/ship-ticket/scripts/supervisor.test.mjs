@@ -125,9 +125,9 @@ test('supervisor source: no RUN-STATE writer, and only the allowed engine comman
   const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8') + readFileSync(join(HERE, 'supervisor-journal.mjs'), 'utf8');
   for (const w of ['appendRunStateOnce', 'eventLine', 'runStateAppendOnly', 'workerRunStateAppend', 'appendFileSync']) assert.ok(!src.includes(w), `no RUN-STATE writer: ${w}`);
   assert.ok(!/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/.test(src), 'never runs launchctl');
-  assert.deepEqual(ENGINE_COMMANDS, ['drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
+  assert.deepEqual(ENGINE_COMMANDS, ['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
   const t = { key: 'T1', worktree: '/w', run_id: 'r' };
-  for (const bad of ['init', 'mark', 'archive', 'adopt', 'rebind', 'clear-unit', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
+  for (const bad of ['mark', 'archive', 'adopt', 'rebind', 'clear-unit', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
   assert.deepEqual(engineArgv('drive', t).slice(2), ['drive', '--repo', '/w', '--ticket', 'T1', '--run-id', 'r']);
 });
 
@@ -925,7 +925,7 @@ test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive
   await waitOps();
   const t3 = await sup.tick(o, deps); // the stand-in reviewers wrote nothing: T-1 is Blocked, and its slot is refilled in this tick
   assert.equal(J().blocked['T-1']?.code, 'second_opinion_unavailable');
-  assert.deepEqual(t3.out.tickets['T-2'], { parked: 'init_not_supervised' }, 'T-2 was admitted at once; the real engine names init (the owner starts a run)');
+  assert.deepEqual(t3.out.tickets['T-2'], { parked: 'init_dag_not_named' }, 'T-2 was admitted at once; the real engine names init and the manifest names no DAG for it (ASTF-144)');
   assert.deepEqual(t3.out.slots.held_by, [], 'T-2 launched nothing, so it holds no slot');
   assert.equal(Object.values(J().ops).filter((x) => x.ticket === 'T-2').length, 0);
 });
@@ -1437,4 +1437,88 @@ test('uninstall works for a manifest with no or invalid routes', { skip: SKIP },
   const r = installPlan({ ...o, remove: true, write: true }, worldDeps(dir));
   assert.equal(r.code, 0);
   assert.equal(r.out.outcome, 'removed');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-144: approved INIT to supervised dispatch
+
+/** A real engine run that is approved (trusted START, bound DAG) but not initialized, supervised by a one-ticket manifest. */
+function initWorld(t, { dagTamper = false } = {}) {
+  const cfg = { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } };
+  const fx = fixture(t, { commit: true, config: cfg });
+  const dagRel = '.specs/plans/T-1.dag.json';
+  writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile) + (dagTamper ? '\n' : '')); // the manifest names a DAG inside the worktree; a tampered one no longer matches the plan's digest
+  for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-1 base']]) assert.equal(spawnSync('git', args, { cwd: fx.repo }).status, 0); // a clean checkout, as a wave worktree is
+  const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim();
+  const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'W-I', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch, deps: [], dep_mode: 'merged', resources: [], dag: dagRel }] };
+  const D = 'sha256:' + '3'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+  const o = { manifestPath: join(fx.root, 'W-I.wave.json'), stateDir: join(fx.root, 'journal') };
+  const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-I', 'journal.json'), 'utf8'));
+  const waitOps = async () => { for (const x of Object.values(J().ops)) if (x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); };
+  return { fx, deps, o, J, waitOps, manifest };
+}
+/** A real SIGKILL of a real tick process at the named act boundary (the in-process hook cannot: a throw is caught and Blocks the ticket). */
+function killedTick(fx, o, manifest, boundary) {
+  const src = `const sup = await import(${JSON.stringify(fx.moduleUrl('supervisor.mjs'))}); const m = ${JSON.stringify(manifest)};
+    const deps = { verifyWave: () => ({ ok: true, digest: 'sha256:' + '3'.repeat(64) }), readManifest: () => ({ ok: true, manifest: m, digest: 'sha256:' + '3'.repeat(64), problems: [] }),
+      admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: process.env, verifySubscription: () => true,
+      agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }),
+      hooks: { boundary: async (b) => { if (b === ${JSON.stringify(boundary)}) process.kill(process.pid, 'SIGKILL'); } } };
+    await sup.tick(${JSON.stringify(o)}, deps);`;
+  return spawnSync(process.execPath, ['--input-type=module', '-e', src], { env: fx.env, encoding: 'utf8' });
+}
+const initOps = (J) => Object.values(J().ops).filter((x) => x.op === 'init');
+const hasState = (fx) => spawnSync(process.execPath, [join(HERE, 'run-engine.mjs'), 'status', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1'], { encoding: 'utf8', env: fx.env }).status === 0;
+
+test('ASTF-144: an approved run with no engine state is initialized by the tick, once, and proceeds to BUILD with no owner step (BRD 9.2, 9.8, 21.4)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps } = initWorld(t);
+  let sup = await fx.runModule('supervisor.mjs');
+  assert.equal(hasState(fx), false, 'precondition: no engine state');
+  const [a, b] = await Promise.all([sup.tick(o, deps), sup.tick(o, deps)]); // a duplicate tick
+  assert.ok([a, b].some((r) => r.out?.tickets?.['T-1']?.launched), JSON.stringify([a.out, b.out]));
+  await waitOps();
+  assert.equal(hasState(fx), true, 'the run is initialized');
+  sup = await fx.runModule('supervisor.mjs'); // ASTF-131: init pinned the run; its pinned copy supervises it from here
+  await sup.tick(o, deps); // settles the init op, then proceeds to BUILD (a real drive), not another init
+  await waitOps();
+  await sup.tick(o, deps);
+  assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'exactly one init ran');
+  assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'the initialized run proceeds to its BUILD drive');
+  assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'still one init');
+  assert.deepEqual(J().blocked, {});
+});
+
+test('ASTF-144: a crash at the init boundary and a restart still yield exactly one initialized run', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps, manifest } = initWorld(t);
+  let sup = await fx.runModule('supervisor.mjs');
+  assert.equal(killedTick(fx, o, manifest, 'after-receipt').signal, 'SIGKILL'); // the tick process dies before the init child is released
+  assert.equal(hasState(fx), false, 'the crash was before init ran');
+  assert.ok(initOps(J).length >= 1 && initOps(J).every((x) => x.state !== 'recorded'), 'an unsettled init intent survives the crash');
+  assert.equal(killedTick(fx, o, manifest, 'after-pid').signal, 'SIGKILL'); // dies after recording the launcher's pid, before releasing it
+  assert.equal(killedTick(fx, o, manifest, 'after-release').signal, 'SIGKILL'); // the restarted tick dies right after releasing it
+  await waitOps();
+  sup = await fx.runModule('supervisor.mjs'); // pinned by the init that ran
+  for (let i = 0; i < 4; i++) { await sup.tick(o, deps); await waitOps(); }
+  assert.equal(hasState(fx), true);
+  const ran = initOps(J).filter((x) => x.result?.outcome === 'ran');
+  assert.equal(ran.length, 1, JSON.stringify(initOps(J).map((x) => [x.op_id, x.state, x.result?.outcome])));
+  assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'and it proceeds to BUILD');
+});
+
+test('ASTF-144: a DAG whose digest the approved plan does not bind is refused by init, writes no state, and parks only that ticket', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps } = initWorld(t, { dagTamper: true });
+  const sup = await fx.runModule('supervisor.mjs');
+  for (let i = 0; i < 3; i++) { await sup.tick(o, deps); await waitOps(); }
+  assert.equal(hasState(fx), false, 'nothing was initialized');
+  assert.ok(initOps(J).length >= 1, 'init was attempted by the supervisor, and refused by the engine');
+  assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 0);
+  assert.deepEqual(J().blocked, {}, 'refused, never a journal Block: only this ticket waits');
+  assert.equal(initOps(J).length, 1, 'a refusal is retried on the paced hold, not once per tick');
+  assert.equal(initOps(J)[0].result.outcome, 'held');
+  const again = await sup.tick(o, deps);
+  assert.equal(again.out.tickets['T-1'].parked, 'init_refused', 'only this ticket is parked, with its cause visible');
+  assert.equal(initOps(J).length, 1);
 });
