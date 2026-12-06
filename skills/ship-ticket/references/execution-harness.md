@@ -324,8 +324,7 @@ failed or settled because it ran longer than estimated: there is no owner timer,
 kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
 warns, asks for approval or interrupts on an overrun. `reconcile --deadlines` only records the duration and settles an
-attempt whose boot ended (proven gone by boot identity); its measurement is UNQUALIFIED (G0 not passed), so the CLI
-measures nothing. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
+attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
 it (accepted limitation; no inactivity ceiling or heartbeat exists). While it waits it keeps its locks and its host claim

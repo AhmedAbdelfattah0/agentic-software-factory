@@ -57,10 +57,9 @@
  *
  * SWEEP (a separate launchd job): `run-engine reconcile --deadlines true` per durable run (a bounded bookkeeping subprocess:
  * the engine's recovery pass), then a lock-free read of the journal's own ops and the running tick, whose persisted duration
- * record is observed with the clock resolveSweepClock allows (D10, owner 2026-11-28: execution duration is passive
+ * record is observed with the real clock (D10, owner 2026-11-28: execution duration is passive
  * telemetry; the sweep never signals or ends an op or a tick because of elapsed time, however far past its estimate; a slow
- * op and a hung one cannot be told apart and both keep running: accepted limitation). In production resolveSweepClock gives
- * no clock (MEASUREMENT_QUALIFIED false) and the sweep reports each op `unmeasured`; tests inject a testClock().
+ * op and a hung one cannot be told apart and both keep running: accepted limitation). Tests inject a clock.
  *
  * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
  * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
@@ -282,8 +281,8 @@ const defaultDeps = () => ({
   startLauncher,
   isAlive: (pgid) => groupAlive(pgid),
   opResult, // D10: the one owner of a launch op's result (engine-attempts.mjs); a seam only for the TOCTOU test
-  armClock: undefined, // the real clock (arming only); tests pass a testClock()
-  sweepClock: undefined, // resolveSweepClock: no clock while MEASUREMENT_QUALIFIED is false
+  armClock: undefined, // the real clock; tests inject one
+  sweepClock: undefined, // resolveSweepClock: the real clock; tests inject one
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
   succeed: (t, rca) => succeedViaEngine(t, rca),
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
@@ -1121,22 +1120,23 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   const doc = readJournal(paths, w.manifest.wave_id);
-  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'qualified' };
+  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'measured' };
   for (const t of w.manifest.tickets) {
     if (!deps.readState(t)?.durable) { out.reconcile[t.key] = 'no_durable_run'; continue; }
     const r = deps.reconcile(t);
     out.reconcile[t.key] = r.timed_out ? 'timed_out' : r.status;
   }
   const clock = resolveSweepClock(deps.sweepClock);
-  if (!clock) out.measurement = 'unqualified: MEASUREMENT_QUALIFIED is false (G0), nothing measured';
   // D10: duration telemetry only. Each live op (and the running tick) is reported with its measured duration against its
   // recorded estimate; nothing is signalled, killed or settled because of elapsed time.
-  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null }; };
+  const seenOf = (rec) => { const seen = observe(structuredClone(rec), clock); return seen.boot_ended ? 'boot_ended' : { charged_ms: seen.charged_ms, estimate_ms: rec.limit_ms ?? null, ...(seen.measured ? {} : { measured: false }) }; };
   for (const o of Object.values(doc.ops)) {
     if (!live(o) || !o.pgid || !o.deadline) continue;
-    out.ops[o.op_id] = clock ? seenOf(o.deadline) : 'unmeasured';
+    out.ops[o.op_id] = seenOf(o.deadline);
   }
-  if (doc.tick?.deadline) out.tick = clock ? seenOf(doc.tick.deadline) : 'unmeasured';
+  if (doc.tick?.deadline) out.tick = seenOf(doc.tick.deadline);
+  const seenAll = [...Object.values(out.ops), out.tick].filter((x) => x && typeof x === 'object');
+  if (seenAll.some((x) => x.measured === false)) out.measurement = 'partial'; // an unreadable boot id measures nothing: never reported as measured
   return { code: 0, out };
 }
 

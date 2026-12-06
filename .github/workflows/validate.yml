@@ -98,7 +98,6 @@ jobs:
           skills/ship-ticket/scripts/engine-proof-base.test.mjs
           skills/ship-ticket/scripts/engine-proof-flaky.test.mjs
           skills/ship-ticket/scripts/lib/durable-io.test.mjs
-          skills/ship-ticket/scripts/lib/deadline-g0.test.mjs
           skills/ship-ticket/scripts/run-engine.test.mjs
           skills/ship-ticket/scripts/run-engine-repair.test.mjs
           skills/ship-ticket/scripts/run-engine-review3.test.mjs

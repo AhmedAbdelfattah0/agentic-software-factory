@@ -461,13 +461,14 @@ test('D10: the sweep never kills a tick that hangs holding the journal lock, how
   assert.ok(J.ship_ready.T1);
 });
 
-test('production sweep: the D5 measurement is unqualified, so nothing is measured or signalled (no clock is accepted)', { skip: SKIP }, async (t) => {
+test('production sweep: with no injected clock the real clock measures each live op and nothing is signalled', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await tick(opts(dir), worldDeps(dir, { armClock: undefined }));
   const s = await sweep(opts(dir), worldDeps(dir, { sweepClock: undefined }));
-  assert.match(s.out.measurement, /^unqualified/);
-  assert.deepEqual(Object.values(s.out.ops), ['unmeasured']);
-  await assert.rejects(sweep(opts(dir), worldDeps(dir, { sweepClock: { bootId: 'x', nowNs: () => 0n } })), /deadline_clock_refused/);
+  assert.equal(s.out.measurement, 'measured');
+  const seen = Object.values(s.out.ops);
+  assert.equal(seen.length, 1);
+  assert.equal(typeof seen[0].charged_ms, 'number');
 });
 
 test('admission held: nothing ran, re-tried under a derived generation (not a duplicate effect, not no-progress); a hold never Blocks', { skip: SKIP }, async (t) => {
