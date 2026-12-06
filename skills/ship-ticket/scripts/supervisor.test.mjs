@@ -6,7 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -1522,3 +1522,44 @@ test('ASTF-144: a DAG whose digest the approved plan does not bind is refused by
   assert.equal(again.out.tickets['T-1'].parked, 'init_refused', 'only this ticket is parked, with its cause visible');
   assert.equal(initOps(J).length, 1);
 });
+
+// ------------------------------------------------------------------------------------------------- ASTF-144 follow-up: non-regular plan/DAG inputs
+
+/** One tick in a child process with a hard timeout: a supervisor blocked on a synchronous read fails the test instead of hanging it. */
+function boundedTick(fx, o, manifest, timeout = 90000) {
+  const src = `const sup = await import(${JSON.stringify(fx.moduleUrl('supervisor.mjs'))}); const m = ${JSON.stringify(manifest)};
+    const deps = { verifyWave: () => ({ ok: true, digest: 'sha256:' + '4'.repeat(64) }), readManifest: () => ({ ok: true, manifest: m, digest: 'sha256:' + '4'.repeat(64), problems: [] }),
+      admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: process.env, verifySubscription: () => true,
+      agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+    const r = await sup.tick(${JSON.stringify(o)}, deps); process.stdout.write(JSON.stringify(r.out));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', src], { env: fx.env, encoding: 'utf8', timeout, killSignal: 'SIGKILL' });
+  return { timedOut: r.error?.code === 'ETIMEDOUT', status: r.status, out: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+}
+const commitAll = (repo, msg) => { for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', msg]]) assert.equal(spawnSync('git', args, { cwd: repo }).status, 0); };
+
+for (const kind of ['fifo', 'symlink']) {
+  test(`ASTF-144: a ${kind} named as the DAG never blocks the supervisor or leaves the worktree; only that ticket parks, an independent peer proceeds (BRD 11.5, 17.4, 21.5, 21.7)`, { skip: SKIP || process.platform === 'win32', timeout: 300000 }, async (t) => {
+    const cfg = { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } };
+    const fx = fixture(t, { commit: true, config: cfg }), fx2 = fixture(t, { commit: true, config: cfg });
+    assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0); // the peer T-1: initialized, so its next step is a drive
+    commitAll(fx.repo, 'T-1 base');
+    mkdirSync(join(fx2.repo, '.specs', 'plans'), { recursive: true });
+    writeFileSync(join(fx2.repo, '.specs', 'plans', 'T-2.md'), readFileSync(join(fx2.repo, '.specs', 'plans', 'T-1.md')));
+    const dagRel = '.specs/plans/T-2.dag.json';
+    if (kind === 'fifo') assert.equal(spawnSync('mkfifo', [join(fx2.repo, dagRel)]).status, 0);
+    else symlinkSync(fx2.dagFile, join(fx2.repo, dagRel)); // a real DAG, but outside the worktree
+    commitAll(fx2.repo, 'T-2 base');
+    const branchOf = (repo) => spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+    const tk = (key, repo, dag) => ({ key, plan: `.specs/plans/${key === 'T-2' ? 'T-2' : 'T-1'}.md`, run_id: 'run-1', worktree: repo, branch: branchOf(repo), deps: [], dep_mode: 'merged', resources: [], ...(dag ? { dag } : {}) });
+    const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'W-F', endpoint: 'SHIP_READY', heavy_slots: 2, review_routes: [CODEX_ROUTE], tickets: [tk('T-1', fx.repo), tk('T-2', fx2.repo, dagRel)] };
+    const o = { manifestPath: join(fx.root, 'W-F.wave.json'), stateDir: join(fx.root, 'journal') };
+    const r = boundedTick(fx, o, manifest);
+    assert.equal(r.timedOut, false, 'the tick returned: a FIFO or foreign path did not block the supervisor');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.tickets['T-2'].parked, 'init_input_invalid', JSON.stringify(r.out.tickets));
+    assert.ok(r.out.tickets['T-1'].launched, `the independent peer advanced: ${JSON.stringify(r.out.tickets)}`);
+    const ops = Object.values(JSON.parse(readFileSync(join(o.stateDir, 'W-F', 'journal.json'), 'utf8')).ops);
+    assert.equal(ops.filter((x) => x.ticket === 'T-2').length, 0, 'nothing was launched for the invalid ticket');
+    await waitFor(() => ops.filter((x) => x.pgid).every((x) => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid)), 'peer ops'); // teardown: no process outlives the test
+  });
+}
