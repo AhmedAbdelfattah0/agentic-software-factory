@@ -2158,4 +2158,74 @@ test('ASTF-152: a refused INIT is reported by `run` as that ticket\'s blocker (p
   assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
   assert.equal(r.out.tickets['T-1'], 'parked:init_refused', JSON.stringify(r.out));
   assert.equal(r.out.reasons['T-1'].parked, 'init_refused');
+// ------------------------------------------------------------------------------------------------- ASTF-139: proportional review in the supervised path
+
+const agentLegs = (dir, key = 'T1') => effects(dir).filter((e) => e.kind === 'agent' && e.ticket === key).map((e) => `${e.leg}:${e.review_kind}`);
+const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' });
+/** A world whose ticket worktree is a real repository with a recorded classification (what the engine binds at init). */
+function classedWorld(t, { cx = 'low', severity = 'STANDARD', decl = false, routes, behaviour } = {}) {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', ...(behaviour ? { behaviour } : {}) }], routes ? { routes } : undefined);
+  const wt = join(dir, 'wt', 'T1');
+  gitIn(wt, 'init', '-q', '-b', 'main');
+  if (decl) { mkdirSync(join(wt, '.ship-ticket'), { recursive: true }); writeFileSync(join(wt, '.ship-ticket/risk-paths.json'), JSON.stringify({ version: 1, classes: [{ name: 'auth', floor: 'ELEVATED', globs: ['src/auth/**'] }] })); }
+  writeFileSync(join(wt, 'README.md'), 'x'); gitIn(wt, 'add', '-A'); gitIn(wt, 'commit', '-q', '-m', 'base');
+  const base = gitIn(wt, 'rev-parse', 'HEAD').stdout.trim().slice(0, 12);
+  const line = `risk-floor: floor=${severity}; classes=none; claimed=${severity}; ai=${severity}; final=${severity}; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  writeState(dir, 'T1', { ...readState(dir, 'T1'), classification: { complexity: cx, severity, base, line, debate_attested: true } });
+  writeFileSync(join(wt, 'a.txt'), 'change');
+  return { dir, wt };
+}
+
+test('ASTF-139 supervised: an explicit low + STANDARD task launches ONE reviewer (no second, no reconcile) and reaches SHIP_READY', { skip: SKIP }, async (t) => {
+  const { dir } = classedWorld(t);
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original'], 'one reviewer launch, nothing else');
+  assert.equal(J.ops['rtest:T1:review.second:rx-1'], undefined);
+});
+
+test('ASTF-139 supervised: anything not explicitly low + STANDARD launches both reviewers and a reconcile leg (no classification, medium, ELEVATED)', { skip: SKIP }, async (t) => {
+  for (const o of [{ cx: 'medium' }, { severity: 'ELEVATED' }, { cx: 'high' }]) {
+    const { dir } = classedWorld(t, o);
+    const J = await settleAll(dir);
+    assert.ok(J.ship_ready.T1, JSON.stringify(o) + JSON.stringify(J.blocked));
+    assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original'], JSON.stringify(o));
+  }
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]); // a run with no recorded classification: the full treatment
+  assert.ok((await settleAll(dir)).ship_ready.T1);
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+});
+
+test('ASTF-139 supervised: a change that reclassifies the task up before review launches both reviewers (the raise updates the obligations)', { skip: SKIP }, async (t) => {
+  const { dir, wt } = classedWorld(t, { decl: true });
+  mkdirSync(join(wt, 'src/auth'), { recursive: true }); writeFileSync(join(wt, 'src/auth/guard.txt'), 'g'); // a declared sensitive path changed
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+});
+
+test('ASTF-139 supervised: a sensitivity fact the engine holds (a risk label) keeps the second reviewer even when the plan records low', { skip: SKIP }, async (t) => {
+  const { dir } = classedWorld(t);
+  writeState(dir, 'T1', { ...readState(dir, 'T1'), risk_labels: ['auth'] });
+  assert.ok((await settleAll(dir)).ship_ready.T1);
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+});
+
+test('ASTF-139 supervised: a duplicate reviewer model is refused before ANY launch when two reviews are owed, and is moot for one', { skip: SKIP }, async (t) => {
+  const same = [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x' }]; // the primary runs claude:claude-strong-x
+  const full = classedWorld(t, { cx: 'medium', routes: same });
+  const J = await settleAll(full.dir);
+  assert.ok(J.blocked.T1, 'the ticket is blocked, not shipped');
+  assert.equal(J.ship_ready.T1, undefined);
+  assert.deepEqual(agentLegs(full.dir), [], 'no reviewer was launched');
+  const light = classedWorld(t, { routes: same });
+  assert.ok((await settleAll(light.dir)).ship_ready.T1, 'one reviewer has no second to duplicate');
+  assert.deepEqual(agentLegs(light.dir), ['primary:original']);
+});
+
+test('ASTF-139 supervised: a light task with findings goes through the existing disposition, repair and confirmation path with ONE reviewer each time (no debate, no second)', { skip: SKIP }, async (t) => {
+  const { dir } = classedWorld(t, { behaviour: { outcomes: { original: 'FAIL', confirmation: 'PASS' } } });
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'reconcile:original', 'primary:confirmation']);
 });

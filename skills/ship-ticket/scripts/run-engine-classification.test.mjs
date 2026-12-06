@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fixture, BEGIN, END, narrativeDigest, passReview, failReview, primaryReview, secondOpinion, runStateEvents } from './engine-test-fixture.mjs';
+import { fixture, BEGIN, END, narrativeDigest, passReview, failReview, confirmReview, primaryReview, secondOpinion, runStateEvents } from './engine-test-fixture.mjs';
 
 const POSIX_ONLY = { skip: process.platform === 'win32' && 'windows: the fixture runs a POSIX shim' };
 const git = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' });
@@ -161,4 +161,12 @@ test('a contradictory recorded severity (final below the claim) binds as ELEVATE
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   assert.equal(fx.readState().classification.severity, 'ELEVATED');
   refused(fx.gate('review', oneReview(fx)), 'missing_second_opinion');
+});
+
+test('the real gate accepts the one-reviewer shape the supervisor sends for a light task with findings: disposition, repair, confirmation, SHIP_READY', POSIX_ONLY, (t) => {
+  const fx = built(classed(t));
+  ok(fx.gate('review', { ...failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix')), second_opinion: undefined }), 'original FAIL, one reviewer');
+  ok(fx.cli('drive'), 'repair');
+  ok(fx.gate('review', confirmReview('rx-1', fx.candidate())), 'confirmation by the same single reviewer');
+  ok(fx.gate('ship-ready', {}), 'SHIP_READY');
 });

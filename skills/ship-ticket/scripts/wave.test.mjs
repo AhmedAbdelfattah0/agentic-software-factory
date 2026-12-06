@@ -1037,6 +1037,15 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.equal(r.wave_line, `wave: T-1-run-1 ${parsed.digest}`);
   assert.deepEqual(real.waveLines(`# plan\n${r.wave_line}\n`).lines, [{ wave_id: 'T-1-run-1', digest: parsed.digest }], 'the plan line is the one the binding check reads');
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
+// ASTF-139 (BRD 4.4, 5.7): the supervised path verifies every ticket's START through the existing brief.mjs start-check, so the planning
+// debate evidence is checked once, at wave verification, and a placeholder cannot stand in for it; only an explicit low + STANDARD plan skips it.
+test('wave binding: a post-cutoff plan needs verified debate evidence unless it records explicit low + STANDARD', () => {
+  const t = tk('T1'), d = `sha256:${'a'.repeat(64)}`;
+  const rec = (sev, cx) => `risk-floor: floor=STANDARD; classes=none; claimed=${sev}; ai=${sev}; final=${sev}; paths=1; matched=0; base=${'a'.repeat(12)}; head=planned; declaration=none\n${cx ? `classification: complexity=${cx}\n` : ''}`;
+  const reason = (head, over = {}) => real.checkPlanBinding(planFor(t, `wave: W-A ${d}\n${head}`, { approved_at: '2026-12-01T10:00:00Z', ...over }), { waveId: 'W-A', digest: d, runId: t.run_id }).reason;
+  assert.equal(reason(rec('STANDARD', 'low')), null, 'explicit low + STANDARD: no planning debate');
+  for (const head of ['', rec('STANDARD', 'medium'), rec('STANDARD', null), rec('ELEVATED', 'low')]) assert.match(reason(head), /^start_check_failed:.*debate_policy_missing/, head);
+  assert.match(reason(`debate_policy: 2\n${rec('ELEVATED', 'high')}`, { debate_attestation_sha256: `sha256:${'b'.repeat(64)}` }), /^start_check_failed:.*debate_/, 'a placeholder attestation hash is refused, not trusted');
 });
 
 test('ASTF-147: a FIFO at the manifest path never blocks runtime selection, verify or status (BRD 17.9); the engine names its refusal code on stdout', { skip: process.platform === 'win32', timeout: 120000 }, () => {
