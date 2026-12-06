@@ -1037,6 +1037,8 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.equal(r.wave_line, `wave: T-1-run-1 ${parsed.digest}`);
   assert.deepEqual(real.waveLines(`# plan\n${r.wave_line}\n`).lines, [{ wave_id: 'T-1-run-1', digest: parsed.digest }], 'the plan line is the one the binding check reads');
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
+});
+
 // ASTF-139 (BRD 4.4, 5.7): the supervised path verifies every ticket's START through the existing brief.mjs start-check, so the planning
 // debate evidence is checked once, at wave verification, and a placeholder cannot stand in for it; only an explicit low + STANDARD plan skips it.
 test('wave binding: a post-cutoff plan needs verified debate evidence unless it records explicit low + STANDARD', () => {

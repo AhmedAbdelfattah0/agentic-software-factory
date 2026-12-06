@@ -18,7 +18,7 @@
  * PR-5b (S7 Option A) adds the optional `review_routes`: an ORDERED, owner-configured list of generic review routes
  * `{ role, provider, model, budget_ms? }` (role/provider safe ids, model a model id, budget_ms 1000..3600000: an informational duration estimate, never a kill bound, owner D10). It is shape-only
  * here: which provider ids exist is the carrier's adapter lookup, and which roles a supervised wave needs is the supervisor's
- * check (supervisor.mjs loadWave: a `second_opinion` route is required). Bound to approval by the manifest digest like every key.
+ * check (supervisor.mjs: a `second_opinion` route is needed only by a task that owes two reviews, ASTF-139). Bound to approval by the manifest digest like every key.
  * PR-6a adds `publication` ('none' | 'pull_request', absent = none): whether the owner-approved wave authorizes the supervisor
  * to push each SHIP_READY ticket's branch and open its PR (never merge). Absent keeps the PR-5 owner_publish handoff.
  * DIGEST = sha256 of the manifest FILE BYTES (LF only; CRLF refused). It holds no plan digest (that would be circular).
@@ -833,12 +833,12 @@ export function main(argv) {
     return 0;
   }
   if (cmd === 'one') { // ASTF-152: prints the one-ticket manifest and its plan line (writes nothing; the planner saves them before approval)
-    const need = ['ticket', 'run-id', 'repo', 'branch', 'second-opinion'];
-    const extra = Object.keys(flags).filter((k) => ![...need, 'dag', 'merge', 'publication'].includes(k));
-    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --second-opinion <provider:model>[,<provider:model>...] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
-    const parts = flags['second-opinion'].split(',');
+    const need = ['ticket', 'run-id', 'repo', 'branch'];
+    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'dag', 'merge', 'publication'].includes(k));
+    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
+    const parts = typeof flags['second-opinion'] === 'string' ? flags['second-opinion'].split(',') : []; // optional (ASTF-139): only a task owed two reviews needs a route
     const problem = (code, detail) => { process.stdout.write(JSON.stringify({ ok: false, problems: [{ code, detail }] }, null, 2) + '\n'); return 2; };
-    if (!parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', '--second-opinion is provider:model[,provider:model...]');
+    if (parts.length && !parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', '--second-opinion is provider:model[,provider:model...]');
     const routes = parts.map((x) => { const i = x.indexOf(':'); return { provider: x.slice(0, i), model: x.slice(i + 1) }; });
     // publication needs a base to publish against (BRD 21.6): refused now, while the plan can still name one, not after BUILD
     if ((flags.publication ?? 'pull_request') === 'pull_request') {

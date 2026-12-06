@@ -1650,12 +1650,10 @@ test('ASTF-128: the primary reviewer identity is stamped from its launch, never 
   assert.ok((await settleAll(ok)).ship_ready.T1, 'the exact served model passes');
 });
 
-test('wave validation: an unknown provider or a missing second_opinion route is refused before any effect', { skip: SKIP }, async (t) => {
+test('wave validation: an unknown provider is refused before any effect; a missing second_opinion route blocks only a task that owes two reviews (ASTF-139)', { skip: SKIP }, async (t) => {
   const cases = [
     [[{ role: 'second_opinion', provider: 'nosuch', model: 'm-1' }], 'review_route_provider_unknown'],
     [[{ role: 'second_opinion', provider: 'gemini', model: 'm-1' }], 'review_route_provider_unknown'], // a carrier provider without a verified adapter
-    [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], 'second_opinion_route_missing'],
-    [null, 'second_opinion_route_missing'],
   ];
   for (const [routes, code] of cases) {
     const dir = world(t, [{ key: 'T1' }], { routes });
@@ -1664,6 +1662,16 @@ test('wave validation: an unknown provider or a missing second_opinion route is 
     assert.equal(r.out.code, code, JSON.stringify(r.out));
     assert.equal(effects(dir).length, 0);
     assert.equal((await sweep(opts(dir), worldDeps(dir))).code, 0, 'the sweep never stops enforcing on a route problem');
+  }
+  // no second_opinion route: a task owed two reviews is Blocked before any reviewer launches; an explicit low + STANDARD task ships on one
+  for (const routes of [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], null]) {
+    const full = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes });
+    const J = await settleAll(full);
+    assert.equal(J.blocked.T1?.code, 'second_opinion_route_missing', JSON.stringify(J.blocked));
+    assert.equal(agentLegs(full).length, 0, 'no reviewer launched');
+    const l = classedWorld(t, { routes: routes ?? [{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }] });
+    assert.ok((await settleAll(l.dir)).ship_ready.T1, 'light ships with no second_opinion route');
+    assert.deepEqual(agentLegs(l.dir), ['primary:original']);
   }
   // other roles are optional and ignored (no effect on routing)
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [{ role: 'primary', provider: 'codex', model: 'codex-primary-5' }, CODEX_ROUTE] });
@@ -1923,7 +1931,7 @@ test('a fallback second opinion the gate refuses Blocks the ticket second_opinio
 });
 
 test('uninstall works for a manifest with no or invalid routes', { skip: SKIP }, (t) => {
-  const dir = world(t, [{ key: 'T1' }], { routes: null });
+  const dir = world(t, [{ key: 'T1' }], { routes: [{ role: 'second_opinion', provider: 'nosuch', model: 'm-1' }] }); // ASTF-139: no route at all is valid; an unknown provider is not
   const o = { manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal'), home: join(dir, 'h') };
   assert.equal(installPlan(o, worldDeps(dir)).code, 2, 'install still refuses');
   const r = installPlan({ ...o, remove: true, write: true }, worldDeps(dir));
@@ -2158,6 +2166,8 @@ test('ASTF-152: a refused INIT is reported by `run` as that ticket\'s blocker (p
   assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
   assert.equal(r.out.tickets['T-1'], 'parked:init_refused', JSON.stringify(r.out));
   assert.equal(r.out.reasons['T-1'].parked, 'init_refused');
+});
+
 // ------------------------------------------------------------------------------------------------- ASTF-139: proportional review in the supervised path
 
 const agentLegs = (dir, key = 'T1') => effects(dir).filter((e) => e.kind === 'agent' && e.ticket === key).map((e) => `${e.leg}:${e.review_kind}`);

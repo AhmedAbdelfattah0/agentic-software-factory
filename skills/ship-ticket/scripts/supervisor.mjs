@@ -76,7 +76,7 @@
  * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
  * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
  * wave binding, so a changed list is `wave_plan_changed`). A provider id is resolved only through the carrier's adapter lookup
- * (supportsAgentProvider; an unknown id or no second_opinion route refuses the wave). ONE attempt per route, in order; the
+ * (supportsAgentProvider; an unknown id refuses the wave; no second_opinion route blocks only a task that owes two reviews). ONE attempt per route, in order; the
  * next route only after the previous one ACTUALLY failed (non-zero exit, refusal, launch failure, provider unavailable, usage
  * limit, no artifact). Owner D10: duration is passive telemetry, so a second-opinion leg has NO deadline: a slow leg keeps
  * its ticket waiting (ticket-local, never skipped, never accepted); a route's budget_ms is informational only. None usable
@@ -418,8 +418,9 @@ function reviewRoutesCheck(m) {
   const all = Array.isArray(m?.review_routes) ? m.review_routes : [];
   const unknown = all.find((r) => !isObj(r) || !supportsAgentProvider(r.provider));
   if (unknown) return { ok: false, code: 'review_route_provider_unknown', detail: `review route provider ${JSON.stringify(unknown?.provider)} has no verified carrier adapter` };
+  // ASTF-139: a wave of explicit low + STANDARD tasks never launches a second opinion, so its absence is not a wave refusal; a task that
+  // OWES two reviews and finds no route is Blocked in review() (`second_opinion_route_missing`), before any reviewer launches.
   const second = reviewRoutesOf(m, 'second_opinion');
-  if (!second.length) return { ok: false, code: 'second_opinion_route_missing', detail: 'the approved wave manifest names no second_opinion review route: the mandatory second opinion has no route' };
   return { ok: true, all, second: second.map((r) => ({ provider: r.provider, model: r.model })) };
 }
 
