@@ -107,6 +107,32 @@ function unverifiedLeader(a) {
   return !a.leader_start && Boolean(a.pgid) && processInfo(a.pgid).alive;
 }
 
+/**
+ * ASTF-148 (BRD 17.1, 17.3): PROGRESS evidence of a live group, never elapsed time alone. CPU seconds consumed by every member of
+ * process group `pgid` (`ps cputime`, one string per sample; null when unreadable or on Windows). A group that burns CPU is working.
+ */
+export function groupCpu(pgid, run = spawnSync) {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return null;
+  const r = run('ps', ['-axo', 'pgid=,cputime='], { encoding: 'utf8', timeout: 5000 });
+  if (r.status !== 0 || typeof r.stdout !== 'string') return null;
+  const mine = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => Number(c[0]) === pgid);
+  return mine.length ? mine.map((c) => c[1]).join(',') : null;
+}
+/**
+ * The quiet window: a live attempt or op whose EVERY progress signal (group CPU, output growth, owned-path state, the engine's own
+ * records) is unchanged for this long is a confirmed stall. Not a duration limit: any signal that moves restarts it, and an
+ * unreadable signal is never a stall. It is a window of observed silence, so a slow worker that works is never cancelled.
+ */
+export const STALL_QUIET_MS = 30 * 60 * 1000;
+/**
+ * Fold one observation into the persisted record `prev` ({ sig, since }): `sig` is the digest of this observation's signals
+ * (null when any could not be read: unknown is never a stall). -> { rec, stalled }. Pure.
+ */
+export function observeProgress(prev, sig, now, quietMs = STALL_QUIET_MS) {
+  if (sig == null || prev?.sig !== sig) return { rec: { sig: sig ?? null, since: now }, stalled: false };
+  return { rec: prev, stalled: now - prev.since >= quietMs };
+}
+
 /** SIGTERM then SIGKILL the group, waiting for it to go; returns the final liveness (null when unknowable). */
 export async function killGroup(pgid, isAlive) {
   for (const sig of ['SIGTERM', 'SIGKILL']) {

@@ -52,6 +52,9 @@
  * permanent engine code (worktree_mismatch, approval_mismatch, dag_unbound ...) is relaunched only when the ticket's input fingerprint
  * (worktree presence, HEAD, branch, status, engine seq) changed, then at once; a held lock or an uncoded failure stays one launch per tick.
  * A missing worktree parks the ticket (`worktree_missing`) with no launch until it is restored.
+ * ASTF-148: a live op whose progress signals (group CPU, output, the engine's records) stay silent for the quiet window and whose group is
+ * POSITIVELY identified is cancelled, reconciled from the engine's record and retried on the existing pacing (`held`, cause `no_progress`);
+ * a ticket whose worktree is gone with unsettled ops is parked alone (`version_unknown`), never a refusal of the whole wave.
  * Never drives or repairs a ticket while any op of it is live (a review in flight included). A third review of the same
  * loop is never dispatched: two FAILs in the engine's review_chain route to recovery.
  *
@@ -85,7 +88,7 @@
  * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
  * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, constants as FS } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
@@ -101,7 +104,7 @@ import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgen
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
-import { groupIdentity, leaderStart, processInfo } from './engine-quiesce.mjs';
+import { groupIdentity, leaderStart, processInfo, killGroup, groupCpu, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
@@ -439,7 +442,7 @@ function heldWait(ctx, g) {
   const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
   const since = g.firstHeld?.result?.at;
   if (!Number.isFinite(at) || now >= at + wait) return null;
-  return { held: 'admission', attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
+  return { held: 'admission', ...(g.last.result.cause === 'no_progress' ? { cause: 'no_progress' } : {}), attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
 }
 /**
  * ASTF-147: the same pacing for a failed provider attempt (a review leg or a second-opinion round that ended `failed`): the k-th failure
@@ -573,6 +576,55 @@ function classify(ctx, o, env) {
   return { outcome: 'nothing_ran', cause };
 }
 
+/**
+ * ASTF-148 (BRD 17.1, 17.3): the progress evidence of a live launch op, specific to what it is. Its own group's CPU time and the growth of
+ * its output; for an engine command also the engine's own records (the event seq, the CPU and output of every live worker attempt the
+ * run reports, the ticket's owned-path fingerprint). null when any signal cannot be read: unknown is never a stall.
+ */
+function opSignature(ctx, o) {
+  const { deps } = ctx, cpuOf = deps.groupCpu ?? groupCpu;
+  const size = (f) => { try { return statSync(f).size; } catch { return -1; } };
+  const cpu = cpuOf(o.pgid);
+  if (cpu == null) return null;
+  const parts = [cpu, size(o.files.out)];
+  if (o.spec_kind === 'engine') {
+    const t = ctx.ticket(o.ticket), S = t ? deps.readState(t) : null;
+    if (!S) return null;
+    const fp = inputFingerprint(ctx, t, S);
+    if (fp == null) return null;
+    parts.push(fp);
+    for (const a of S.attempts ?? []) if (LIVE.includes(a.status) && a.pgid) parts.push(a.attempt_id, cpuOf(a.pgid), size(a.out_file));
+  }
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+}
+/**
+ * Whether verified-live op `o` is a CONFIRMED stall: an agent task or an engine command whose signature has not moved for the quiet
+ * window. The observation is persisted on the op (`progress`) so the window spans ticks and restarts; any change restarts it.
+ */
+async function stalledOp(J, ctx, o) {
+  if (o.spec_kind !== 'agent' && o.spec_kind !== 'engine') return false; // publication and merge ops keep their own settle
+  const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
+  if (JSON.stringify(rec) !== JSON.stringify(o.progress)) await J.update(o.op_id, { progress: rec });
+  return stalled;
+}
+/**
+ * Cancel a confirmed stall: ONLY this op's own group, whose identity was verified by the caller (groupIdentity 'verified': never an
+ * unidentified process, never another task's work). Then the actual outcome is reconciled before anything can replay: a result the op
+ * wrote first is used; else the engine's own record decides (the same classify as a lost launcher). Work that took effect is recorded
+ * `ran` and resumes from the engine state; no effect is a `held` retry on the existing exponential pacing (never an immediate
+ * equivalent relaunch, no ceiling); an agent leg is `failed` (retried by the review's own paced provider retry).
+ */
+async function cancelStalled(J, ctx, o, reprobe) {
+  const { deps } = ctx;
+  if ((await killGroup(o.pgid, deps.isAlive)) !== false) return reprobe('stalled group survived the signal');
+  const { env } = deps.opResult(o);
+  const result = classify(ctx, o, env ?? { exit_code: null, signal: 'no_progress' });
+  const evidence = { no_progress: { since: o.progress?.since ?? null, quiet_ms: ctx.deps.stallQuietMs ?? STALL_QUIET_MS } };
+  if (env && VALID_OUTCOMES.has(result.outcome)) return J.move(o.op_id, 'recorded', { result });
+  if (result.outcome === 'nothing_ran') return J.move(o.op_id, 'recorded', { result: { outcome: 'held', at: deps.now(), cause: 'no_progress', ...evidence } });
+  return J.move(o.op_id, 'recorded', { result: { ...result, cause: 'no_progress', ...evidence } });
+}
+
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
@@ -630,7 +682,10 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     }
     return J.move(o.op_id, 'recorded', { result });
   }
-  if (id === 'verified') return o; // still running, however long (D10: elapsed time never ends it)
+  if (id === 'verified') { // still running, however long: elapsed time never ends it (D10); only a CONFIRMED stall does (ASTF-148)
+    if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
+    return cancelStalled(J, ctx, o, reprobe);
+  }
   if ((o.state === 'acted' || o.op === 'init') && id === 'gone') { // init is idempotent (state_exists), so it is decided from the engine's record even before its release
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -1029,6 +1084,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps);
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code, problems: w.problems } };
+  // ASTF-148 (BRD 23.4-23.6, INV-26): a ticket whose worktree is gone cannot show its Factory version, so its unsettled ops are never settled or
+  // driven by code that may be another version's (its durable run outlives the worktree). That is ticket-local: only that ticket is parked
+  // (`version_unknown`, reported in `out.version_unknown`) and its independent peers continue. The owner restores its worktree or removes it from the wave.
+  const orphans = new Set(unsettledWithoutWorktree(manifestPath, stateDir));
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
@@ -1058,7 +1117,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
-      for (const o of Object.values(J.doc.ops).filter(live)) {
+      for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
         catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
       }
@@ -1077,6 +1136,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
             : !existsSync(t.worktree) ? 'idle' // ASTF-147: a missing worktree holds no running work: its slot is not kept on an unreadable state
               : failed || read?.state === 'corrupt' ? 'unknown' : 'idle';
         if (J.doc.blocked[t.key]) state = 'failed';
+        else if (orphans.has(t.key)) { state = 'waiting_owner'; reason = 'version_unknown'; } // ASTF-148: parked, never stepped; its ops stay as they are
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else if (read) ({ state, reason } = read);
@@ -1137,6 +1197,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       ctx.taskGate = launchGate; // every task launch path in stepTicket (engineRun, review, recover) and every deferred release
       const step = async (key) => {
         stepped.add(key);
+        if (orphans.has(key)) { out.tickets[key] = { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' }; return; } // ASTF-148
         try {
           const claim = writeMarker(dirname(deps.runDir(byKey.get(key))), { ticket: key, runId: byKey.get(key).run_id, waveId: w.manifest.wave_id, journal: paths.file });
           // ONE journal manages a run (two state directories would be two locks over one run): the second never acts
@@ -1212,6 +1273,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id), ...(unread.length ? { unknown: unread } : {}) };
       out.blocked = J.doc.blocked;
       if (w.partial) out.unbound = w.unbound;
+      if (orphans.size) { // ASTF-148: parked tickets; restore the worktree or take them out of the wave
+        out.version_unknown = [...orphans].sort();
+        for (const k of out.version_unknown) out.tickets[k] ??= { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' };
+      }
       J.doc.tick = null;
       await J.commit();
       return { code: 0, out };
@@ -1409,11 +1474,6 @@ function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
-  // A ticket whose worktree is gone cannot show its version: its unsettled ops are never settled by code that may be another
-  // version's (its durable run outlives the worktree). The owner restores the worktree or removes the ticket from the wave.
-  const orphaned = unsettledWithoutWorktree(manifestPath, stateDir);
-  if (orphaned.length) return refused('ticket_version_unknown', `${orphaned.join(', ')}: unsettled ops of a run whose worktree no longer locates it, `
-    + 'and whose Factory version this code cannot show to be its own; nothing is settled. Restore the worktree, or take the ticket out of the wave');
   if (!found) return null;
   // the copy runs as a child with only the manifest and state dir: a library caller's injected dependencies would be lost
   if (Object.keys(deps).length) return refused('handover_with_overrides', `this wave runs on the Factory version at ${found.dir}; `

@@ -327,7 +327,15 @@ check, early check, evidence), review leg, repair, carrier dispatch, T0 check or
 failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
 kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
-warns, asks for approval or interrupts on an overrun. `reconcile --deadlines` only records the duration and settles an
+warns, asks for approval or interrupts on an overrun. **A confirmed stall is not an overrun** (ASTF-148, BRD 17.1, 17.3): a
+live worker attempt (engine recovery: `reconcile`, `resume`, `drive`) or a live supervisor agent or engine op is cancelled only when its
+group is positively identified as ours (`groupIdentity` verified; anything else is never signalled) AND every operation-specific
+progress signal, its group's CPU time, its output size, the owned paths (engine) or the engine's own records and live workers (supervisor op),
+has been unchanged for the quiet window (`STALL_QUIET_MS`, a window of observed silence: any change restarts it, an unreadable signal is
+never a stall, the observation persists on the attempt or op). A cancelled worker is `no_progress`, its locks released, and it takes the node's
+existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op is reconciled from the
+engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing exponential pacing; an agent leg: `failed`, retried on the
+provider pacing). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
@@ -591,8 +599,8 @@ started on.
   are pinned to. A wave whose runs are pinned to several versions is refused before anything is
   settled or written (`wave_runtime_mixed`): a wave runs on one version, and a mixed wave's sweep
   and status are the owner's, ticket by ticket. A ticket whose worktree is gone while ops of it are
-  unsettled refuses the tick (`ticket_version_unknown`): its version cannot be shown, so nothing of
-  it is settled. `wave.mjs` `readTicket`, `verifyWave` and `waveStatus` follow the same choice,
+  unsettled is parked alone (`version_unknown`, `out.version_unknown`; ASTF-148): its version cannot be
+  shown, so nothing of it is settled, signalled or driven, while the wave's other tickets continue. `wave.mjs` `readTicket`, `verifyWave` and `waveStatus` follow the same choice,
   read-only (a missing copy is reported, never rebuilt there). A library call of `tick`/`sweep`
   with injected dependencies is refused rather than handed over without them.
 - **Library callers.** `engine-accepted.mjs` `readRun`, which the supervisor uses, hands a pinned
