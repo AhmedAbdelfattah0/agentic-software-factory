@@ -47,7 +47,7 @@ function policy2() {
   const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map(k => [k, false])),
     evidence: Object.fromEntries(bools.map(k => [k, 'docs/in.txt:1'])) });
   assert.ok(sel.ok, 'empty selection');
-  return { startAt: '2026-12-02T00:00:00Z', narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } };
+  return { startAt: '2026-11-15T00:00:00Z', narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } };
 }
 const gitIn = (repo) => (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' });
 /** This test's own scratch directory, outside every repository (never part of a candidate; no path shared with concurrent runs). */

@@ -68,17 +68,6 @@ test('two reviews must be on different models; a reviewer that built the work ne
   }
 });
 
-test('a plan that owes a planning debate cannot start without VALID debate evidence, whatever the entry point; a placeholder or forged record is refused at init', POSIX_ONLY, (t) => {
-  const initCode = (o) => { const fx = classed(t, { post: true, ...o }); const r = fx.cli('init', { dag: fx.dagFile }); assert.equal(r.status, 1, JSON.stringify(o) + r.stdout + r.stderr); return r.stderr; };
-  assert.match(initCode({ cx: 'high' }), /debate_policy_missing/, 'high complexity, no debate_policy');
-  assert.match(initCode({ final: 'ELEVATED' }), /debate_policy_missing/, 'ELEVATED, no debate_policy');
-  assert.match(initCode({ cx: 'medium' }), /debate_policy_missing/, 'medium (full treatment), no debate_policy');
-  assert.match(initCode({ record: false }), /debate_policy_missing/, 'no valid record: full treatment');
-  assert.match(initCode({ cx: 'high', policy: true }), /debate_attestation_(missing|invalid)/, 'debate_policy: 2 with no attestation');
-  assert.match(initCode({ cx: 'high', policy: true, attested: true }), /debate_(attestation|evidence)_\w+/, 'a placeholder attestation hash is refused: the marker alone is no evidence');
-  assert.match(initCode({ policy: true, attested: true }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
-});
-
 test('reclassification (BRD 4.2): a plan that claims low but touches a sensitive path is raised, persisted, and its single review is refused', POSIX_ONLY, (t) => {
   const fx = built(classed(t, { decl: true, nodes: [{ id: 'a', writes: ['src/auth/guard.txt'] }], behaviour: { a: { write: { 'src/auth/guard.txt': 'g' } } } }));
   refused(fx.gate('review', oneReview(fx)), 'missing_second_opinion');

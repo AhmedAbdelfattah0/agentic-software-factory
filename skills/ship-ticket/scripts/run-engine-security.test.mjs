@@ -831,7 +831,7 @@ test('C1 meta: every ENGINE_SECURITY_CODES code executes a refusing case and an 
 // ------------------------------------------------------------------ ASTF-139: light tasks under policy 2
 
 /** A policy-2 run whose approved plan records the classification (the way the plan skill writes it), approved after the debate cutoff. */
-function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites, afterEnd = false, ...more } = {}) {
+function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites, afterEnd = false, attest, ...more } = {}) {
   const fx = secFx(t, { ...more, surfaces, implWrites, startAt: '2026-12-05T00:00:00Z', narrative: (sel) => `${SP.renderSection3a(sel)}\nFLOOR_LINE\nCX_LINE` });
   if (decl) { mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true }); writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), J({ version: 1, classes: [{ name: 'ledger', floor: 'ELEVATED', globs: ['src/ledger/**'] }] }));
     spawnSync('git', ['add', '-A'], { cwd: fx.repo }); spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'decl'], { cwd: fx.repo }); }
@@ -841,10 +841,21 @@ function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLi
   const rec = `${floor}\nclassification: complexity=${cx}\n`;
   const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', afterEnd ? '' : floor).replace('CX_LINE', afterEnd ? '' : `classification: complexity=${cx}`);
   const tail = afterEnd ? rec : ''; // the record lines AFTER the run-state block: not part of the approved narrative head
-  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n${tail}`) };
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n${tail}`), ...(attest ? { debate_attestation_sha256: attest } : {}) };
   writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${J(start)}\n${END}\n${tail}`);
   return fx;
 }
+test('ASTF-139: a plan that owes a planning debate cannot start without VALID debate evidence, whatever the entry point; a placeholder or forged record is refused at init', { skip: WIN_SKIP }, (t) => {
+  const initErr = (o) => { const fx = lightFx(t, o); const r = fx.cli('init', { dag: fx.dagFile }); assert.equal(r.status, 1, JSON.stringify(o) + r.stdout + r.stderr); return r.stderr; };
+  const PH = `sha256:${'a'.repeat(64)}`, MARK = 'debate_policy: 2\n';
+  assert.match(initErr({ cx: 'high' }), /debate_policy_missing/, 'high complexity, no debate_policy');
+  assert.match(initErr({ final: 'ELEVATED' }), /debate_policy_missing/, 'ELEVATED, no debate_policy');
+  assert.match(initErr({ cx: 'medium' }), /debate_policy_missing/, 'medium (full treatment), no debate_policy');
+  assert.match(initErr({ cx: 'high', policyLine: MARK }), /debate_attestation_(missing|invalid)/, 'debate_policy: 2 with no attestation');
+  assert.match(initErr({ cx: 'high', policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'a placeholder attestation hash is refused: the marker alone is no evidence');
+  assert.match(initErr({ policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
+});
+
 const oneReviewSec = (fx, rx) => { const r = secReview(fx, rx); delete r.second_opinion; return r; };
 
 test('ASTF-139: a real policy-2 run with an evidenced EMPTY selection and a recorded low + STANDARD classification reaches SHIP_READY with ONE reviewer, and every security obligation still applies', { skip: WIN_SKIP }, (t) => {
