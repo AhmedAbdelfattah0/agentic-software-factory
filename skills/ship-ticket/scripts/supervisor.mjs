@@ -99,7 +99,8 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
-import { findingRecurrence, reviewRecordsOf } from './gate.mjs';
+import { rcaCandidates, reviewRecordsOf, earlierFixFindings } from './gate.mjs';
+import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
@@ -225,24 +226,38 @@ export const SUCCEED_BOUND_MS = 120 * 1000;
  * (nothing changed, out of scope, an engine without succession, a run without config.succession) throws its engine code, so
  * recover() Blocks the ticket alone. -> { generation, kind } on success.
  */
-export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+export async function succeedViaEngine(t, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
   const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
-  const call = (extra) => {
-    const r = run(process.execPath, [...argv, ...extra], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
-    let out = null;
-    try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
-    if (r.status === 0 && out?.ok === true) return out;
-    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'succession_timeout' : 'succession_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine succeed exited ${r.status}`));
-  };
+  const call = (extra) => engineJson(run, [...argv, ...extra], timeout, 'succession');
   const plan = call(['--plan', 'true']).transition;
-  const record = { kind: plan.kind, reason: `RCA: ${String(rca.hypothesis ?? '').trim() || rca.differs}`, ...(plan.kind === 'base' ? {} : { paths: plan.paths }),
-    rca: { differs: rca.differs, evidence: rca.evidence, ...(Array.isArray(rca.finding_keys) && rca.finding_keys.length ? { finding_keys: rca.finding_keys } : {}) } };
+  // ASTF-137: the RCA is not an input here: the engine reads the recorded, digest-bound RCA remedy it carried out (engine-rca.mjs)
+  const record = { kind: plan.kind, reason: 'RCA remedy carried out', ...(plan.kind === 'base' ? {} : { paths: plan.paths }) };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
     writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
     const out = call(['--input', file]);
     return { generation: out.generation.g, kind: out.generation.kind };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** One bounded engine CLI call; the JSON of an ok answer, or its engine code thrown (recover() Blocks the ticket alone). */
+function engineJson(run, args, timeout, what) {
+  const r = run(process.execPath, args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  if (r.error?.code === 'ETIMEDOUT') throw coded(`${what}_timeout`, `run-engine ${what} outlived its bound: its outcome is unknown`); // whatever it printed first, the call did not finish
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if (r.status === 0 && out?.ok === true) return out;
+  throw coded(out?.code ?? `${what}_failed`, out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine ${what} exited ${r.status}`));
+}
+/** ASTF-137: record the RCA of the findings now due with the engine (`gate rca`), which checks its substance and enqueues its remedy repair. */
+export async function rcaViaEngine(t, record, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-rca-'));
+  try {
+    const file = join(dir, 'rca.json');
+    writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const out = engineJson(run, [RUN_ENGINE, 'gate', 'rca', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--input', file], timeout, 'rca');
+    return { repair: out.record?.id, digest: out.record?.digest };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -326,7 +341,8 @@ const defaultDeps = () => ({
   armClock: undefined, // the real clock; tests inject one
   sweepClock: undefined, // resolveSweepClock: the real clock; tests inject one
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
-  succeed: (t, rca) => succeedViaEngine(t, rca),
+  succeed: (t) => succeedViaEngine(t),
+  rca: (t, record) => rcaViaEngine(t, record),
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -405,10 +421,11 @@ const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === ke
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
 const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
-/** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). Telemetry: the RCA stop is per finding (needsRca). */
+/** Failed review rounds of the engine's review chain (original or confirmation FAIL records; counted, never reset). Telemetry: the RCA stop is per finding (rcaWork). */
 export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL').length;
 /** ASTF-136 (BRD 12.8, 12.11): the findings on their third occurrence since their last RCA, from the engine's own review chain and generations. */
-const needsRca = (S) => findingRecurrence(reviewRecordsOf(S), S?.succession?.generations).needs_rca;
+/** ASTF-137: the findings an RCA is owed for (third occurrence, or a confirmation that just failed a second time), and the remedy in flight. */
+const rcaWork = (S) => { const c = rcaCandidates(S); return { work: [...c.due, ...c.stalled], remedy: openRemedy(S) }; };
 const inChain = (S, c) => (S?.review_chain ?? []).some((r) => r.review_execution === c.rx && r.kind === c.kind);
 
 // ---------------------------------------------------------------------------------------------------- launch ops
@@ -684,8 +701,15 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
-  if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated (no direct probe can
-    // resolve it, so its probe count still ends in the evidence-carrying Block: the owner's hand-off, D11 keeps it)
+  if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
+    // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
+    // generation naming the remedy): recorded, never re-run, never a Block. One the engine did not commit has no direct probe: its probe count still ends
+    // in the evidence-carrying Block, the owner's hand-off (D11 keeps it)
+    if (['rcarec', 'succeed'].includes(o.op) && o.state !== 'recorded') {
+      const t = ctx.ticket(o.ticket), S = t ? deps.readState(t) : null;
+      const done = !S ? false : o.op === 'rcarec' ? rcaRepairs(S).some((r) => r.rca?.ref === o.gen && r.state !== 'cancelled') : (S.succession?.generations ?? []).some((g) => g.rca_repair === o.gen);
+      if (done) return J.move(o.op_id, 'recorded', { result: { outcome: o.op === 'rcarec' ? 'recorded' : 'succeeded', reconciled: true } });
+    }
     if (o.state === 'intent') o = await J.move(o.op_id, 'ambiguous', { why: 'interrupted between the call and its record' });
     if ((o.probes ?? 0) >= MAX_PROBES) return o;
     if (await J.probe(o.op_id, 'no direct probe for a succession call')) await J.block(o.ticket, 'ambiguous_unresolved', `op ${o.op_id} stayed ambiguous after ${MAX_PROBES} probes`, { op_id: o.op_id });
@@ -756,13 +780,16 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
 
 const LEGS = ['primary', 'second', 'reconcile'];
 
-function reviewPrompt(t, leg, kind, rx, facts, artifacts = null) {
+function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   return [`# ship-ticket ${kind} review, leg ${leg}`, `ticket ${t.key}, run ${t.run_id}, review_execution ${rx}, candidate ${facts.candidate_id}.`,
     `Excluded reviewer identities (builders): ${JSON.stringify(facts.excluded_reviewers ?? [])}.`,
     leg === 'reconcile'
-      ? `Reconcile the two artifacts below. Reply with ONLY the JSON input of run-engine.mjs gate review (kind ${kind}, review_execution ${rx}), whose primary and second_opinion are these artifacts unchanged.\n${JSON.stringify(artifacts)}`
-      : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.`,
+      ? `Reconcile the two artifacts below. Reply with ONLY the JSON input of run-engine.mjs gate review (kind ${kind}, review_execution ${rx}), whose primary and second_opinion are these artifacts unchanged.`
+        + (kind === 'original' ? ` On every disposition row "fix" give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect).` : '')
+        + `\n${JSON.stringify(artifacts)}`
+      : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.`
+        + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge whether the remedy below was actually carried out as recorded and whether it removed the cause, in addition to the full review: ${JSON.stringify(rcaNote)}` : ''),
     ''].join('\n\n');
 }
 
@@ -833,11 +860,17 @@ function secondVerdict(o) {
  * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
  * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header).
  */
-async function review(J, ctx, t, S, { kind, rx, facts }) {
+async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   const repo = ctx.repo(t), prefix = kind === 'original' ? 'review' : 'confirmation';
   const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
   const primaryRequested = { provider: primaryRoute.provider, model: primaryRoute.modelMap.strong }; // REVIEW is always the strong tier
   const soRoutes = ctx.secondRoutes ?? [];
+  // a generation review is told what the recorded RCA promised (the reviewers judge it; the supervisor judges nothing)
+  // (the latest RCA generation at or before this one: a re-recording of the work before the review never drops it)
+  const gens = S?.succession?.generations ?? [];
+  const reviewedAt = gens.filter((g) => g.g < generation && g.renewed?.review).at(-1)?.g ?? 0; // a generation whose review already ran closes every RCA before it
+  const genRca = generation ? gens.filter((g) => g.g <= generation && g.g > reviewedAt && g.rca).at(-1)?.rca ?? null : null;
+  const rcaNote = genRca ? { cause: genRca.cause, remedy: genRca.remedy, verification: genRca.verification, finding_keys: genRca.finding_keys } : null;
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => ({ provider: r.provider, modelMap: { strong: r.model }, billing: S?.config?.billing });
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
@@ -872,7 +905,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     const w = P.last ? providerWait(ctx, P.k, P.last.result.at, 'primary') : null;
     if (w) return w;
     started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: primaryRequested, nodeId: `${prefix}-primary`,
-      prompt: reviewPrompt(t, 'primary', kind, rx, facts) }));
+      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote) }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
@@ -897,7 +930,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
         continue;
       }
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
-        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts) }));
+        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
       so = 'started';
     } else if (live(o)) so = 'live';
     else {
@@ -927,7 +960,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     const w = R.last ? providerWait(ctx, R.k, R.last.result.at, 'reconcile') : null;
     if (w) return w;
     return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-reconcile`,
-      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts) })] };
+      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S))) })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
@@ -937,7 +970,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
     || JSON.stringify(input.primary) !== JSON.stringify(artifacts.primary) || JSON.stringify(input.second_opinion) !== JSON.stringify(artifacts.second_opinion))
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
   // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
-  const fields = Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file'));
+  const fields = { ...Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file')), ...(generation ? { generation } : {}) };
   return collect(J, ctx, t, { prefix, kind, rx, input: fields, provenance });
 }
 
@@ -999,41 +1032,88 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
 
 // ---------------------------------------------------------------------------------------------------- recovery (§7.1)
 
-/** After a finding's third failed review (ASTF-136): one RCA op (routed agent task); its record decides succession (PR-4b) or ticket-local Blocked. */
+/**
+ * ASTF-137: recovery of a finding at its third occurrence (or whose confirmation just failed a second time), in three engine-owned steps:
+ *   1. one RCA agent op -> `gate rca` (the engine checks its substance and enqueues the remedy repair; a refusal Blocks the ticket alone);
+ *   2. `drive` carries the remedy out through the carrier (the engine's own `next` names it: repair_owed);
+ *   3. once the remedy is done, `succeed` records it as a generation (digest-bound RCA); the generation owes its ONE fresh review.
+ * Ops are keyed by the set of findings due (and the remedy id), so a later threshold is a new op, never a recorded one.
+ */
 async function recover(J, ctx, t, S) {
-  // one RCA per set of findings at their third occurrence: a later threshold (another finding, a later occurrence) is a new op, never the recorded one
-  const due = createHash('sha256').update(JSON.stringify(needsRca(S).map((k) => [k.key, k.occurrences]))).digest('hex').slice(0, 8);
-  const rx = `${(S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx'}-${due}`;
-  const id = opId(ctx.repo(t), t.key, 'rca', rx);
-  const o = J.op(id);
-  if (!o) {
-    const findings = (S?.review_chain ?? []).filter((r) => r.outcome === 'FAIL').map((r) => ({ kind: r.kind, review_execution: r.review_execution, fix_findings: r.fix_findings ?? [], candidate_id: r.candidate_id ?? null }));
-    const recurring = needsRca(S).map(({ key, occurrences, approaches }) => ({ key, occurrences, approaches }));
-    const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`, `The same finding failed review a third time (${rx}). Recurring: ${JSON.stringify(recurring)}. Failed rounds: ${JSON.stringify(findings)}.`,
-      'Reply with ONLY JSON { "hypothesis": string, "evidence": [string], "differs": string (what the new path changes vs the failed approach and why the evidence supports it), "path": "succession" | "blocked" }.', ''].join('\n\n');
-    return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
-      route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } }) };
+  const { work, remedy } = rcaWork(S);
+  if (remedy?.state === 'done') return succeedStep(J, ctx, t, S, remedy);
+  // a remedy that failed AFTER changing the work is the owner's: the engine refuses to supersede it, so no RCA agent is spent on it
+  if (remedy?.state === 'failed' && remedy.edited) return { blocked: await J.block(t.key, 'rca_remedy_edited', `remedy ${remedy.id} failed after changing the work (${remedy.reason ?? 'unknown'}): partial edits are the owner's to judge`, { op_id: remedy.id }) };
+  const due = createHash('sha256').update(JSON.stringify([remedy?.id ?? null, ...work.map((k) => [k.key, k.occurrences])])).digest('hex').slice(0, 8);
+  const rx0 = `${(S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx'}-${due}`;
+  // two attempts: a refusal of the first RCA (the engine's reasons) is given back to a second agent; a second refusal Blocks the ticket alone
+  let refusal = null;
+  for (const attempt of [1, 2]) {
+    const rx = attempt === 1 ? rx0 : `${rx0}.a2`;
+    const id = opId(ctx.repo(t), t.key, 'rca', rx), rid = opId(ctx.repo(t), t.key, 'rcarec', rx);
+    const o = J.op(id), r = J.op(rid);
+    if (!o) {
+      const failed = reviewRecordsOf(S).filter((x) => x.outcome === 'FAIL').map((x) => ({ kind: x.kind, review_execution: x.review_execution, fix_findings: x.fix_findings ?? [], findings: (x.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => ({ id: f.id, paths: f.paths, approach: f.approach ?? null })) }));
+      const findings = work.map(({ key, occurrences, since_rca, approaches, record_ids }) => ({ key, occurrences, since_rca, approaches, record_ids }));
+      const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`,
+        `These findings keep failing review (${rx}): ${JSON.stringify(findings)}. Failed rounds: ${JSON.stringify(failed)}.`,
+        ...(remedy?.state === 'failed' ? [`The previous remedy ${remedy.id} FAILED (${remedy.reason ?? 'unknown'}): it was ${JSON.stringify(remedy.rca?.remedy)}. Do not repeat it.`] : []),
+        ...(refusal ? [`Your previous RCA was refused by the engine: ${refusal}. Fix exactly that.`] : []),
+        'Find why the earlier attempts failed (symptom or cause, misunderstood requirement, wrong approach, insufficient verification, model capability) and name a CHANGED approach: restating the earlier repair in other words is not a change.',
+        'Reply with ONLY JSON { "cause": string (why the earlier attempts failed), "evidence": [string] (cite EACH finding you answer by its key above, e.g. "rx-1:F1 failed twice because ..."; a record id or a path alone is no evidence), "remedy": string (what now changes, concretely), "verification": string (how the change is verified), "paths": [string] (the files the remedy may change), "finding_keys": [string] (optional: when given, exactly the keys above; one RCA answers them all), "path": "succession" | "blocked" }.', ''].join('\n\n');
+      return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
+        route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing } }) };
+    }
+    if (live(o)) return { waiting: 'rca live' };
+    if (r?.state === 'recorded') {
+      if (r.result?.outcome === 'recorded') return { rca_recorded: r.result };
+      refusal = `${r.result?.code ?? 'refused'}: ${r.result?.reason ?? ''}`;
+      if (attempt === 1) continue; // one more try with the engine's reasons
+      return { blocked: await J.block(t.key, r.result?.code ?? 'rca_failed', refusal, { op_id: id }) };
+    }
+    if (r) return { waiting: 'rca record unsettled' }; // an interrupted call: settle() reads the engine's own state (committed: recorded) or leaves it ambiguous (bounded)
+    const rca = o.result?.outcome === 'ran' ? agentJson(o) : null;
+    if (!isObj(rca)) return { blocked: await J.block(t.key, 'rca_unreadable', `RCA ${id} left no readable record`, { op_id: id }) };
+    const wants = [rca.event, ...(Array.isArray(rca.authority) ? rca.authority : [])].filter((e) => AUTHORITY_EVENTS.includes(e));
+    if (wants.length) return { blocked: await requestAuthority(J, t.key, wants[0], `RCA ${id} proposes an authority event`) };
+    const str = (v) => (typeof v === 'string' ? v : '');
+    const list = (v) => (Array.isArray(v) ? v.map(String) : []);
+    const record = { cause: str(rca.cause ?? rca.hypothesis), evidence: list(rca.evidence), remedy: str(rca.remedy ?? rca.differs), verification: str(rca.verification), paths: list(rca.paths), ref: rx,
+      ...(Array.isArray(rca.finding_keys) && rca.finding_keys.length ? { finding_keys: list(rca.finding_keys) } : {}) };
+    if (rca.path === 'blocked' || !record.remedy.trim() || !record.evidence.length)
+      return { blocked: await J.block(t.key, 'recovery_no_different_path', 'the RCA names no different, evidence-backed remedy', { op_id: id, rca: record }) };
+    await J.intent({ op_id: rid, ticket: t.key, kind: 'call', op: 'rcarec', gen: rx, rca_op: id });
+    try {
+      const result = await ctx.deps.rca(t, record);
+      await J.move(rid, 'recorded', { result: { outcome: 'recorded', ...(isObj(result) ? { detail: result } : {}) } });
+      return { rca_recorded: J.op(rid).result };
+    } catch (e) {
+      if (/_timeout$/.test(e.code ?? '')) return { waiting: 'rca call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
+      await J.move(rid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'rca_failed', reason: e.message } });
+      if (attempt === 2 || !RCA_RETRYABLE.has(e.code)) return { blocked: await J.block(t.key, e.code ?? 'rca_failed', e.message, { op_id: id, rca: record }) };
+      refusal = `${e.code}: ${e.message}`; // the next tick runs the second attempt with these reasons
+      return { parked: 'rca_refused', code: e.code };
+    }
   }
-  if (live(o)) return { waiting: 'rca live' };
-  const rca = o.result?.outcome === 'ran' ? agentJson(o) : null;
-  if (!isObj(rca)) return { blocked: await J.block(t.key, 'rca_unreadable', `RCA ${id} left no readable record`, { op_id: id }) };
-  const wants = [rca.event, ...(Array.isArray(rca.authority) ? rca.authority : [])].filter((e) => AUTHORITY_EVENTS.includes(e));
-  if (wants.length) return { blocked: await requestAuthority(J, t.key, wants[0], `RCA ${id} proposes an authority event`) };
-  const record = { hypothesis: String(rca.hypothesis ?? ''), evidence: Array.isArray(rca.evidence) ? rca.evidence.map(String) : [], differs: String(rca.differs ?? ''), path: rca.path };
-  if (record.path !== 'succession' || !record.differs.trim() || !record.evidence.length)
-    return { blocked: await J.block(t.key, 'recovery_no_different_path', 'the RCA names no different, evidence-backed path', { op_id: id, rca: record }) };
-  const sid = opId(ctx.repo(t), t.key, 'succeed', rx);
+}
+/** A substance refusal of the engine (not an infrastructure failure) is given back once to a second RCA agent. */
+const RCA_RETRYABLE = new Set(['rca_not_substantive', 'incomplete_contract', 'rca_out_of_scope', 'bad_input']);
+
+/** The remedy is done: record it as a succession generation (once per remedy); the engine reads the recorded RCA, never an input. */
+async function succeedStep(J, ctx, t, S, remedy) {
+  const sid = opId(ctx.repo(t), t.key, 'succeed', remedy.id);
   const s = J.op(sid);
   if (s?.state === 'recorded') return { succeeded: s.result };
-  if (s) return { waiting: 'succession unsettled' }; // settle() resolves an interrupted call (ambiguous, bounded)
-  await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'succeed', gen: rx, rca_op: id });
+  if (s) return { waiting: 'succession unsettled' }; // an interrupted call: settle() reads the engine's own state (committed: recorded) or leaves it ambiguous (bounded)
+  await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'succeed', gen: remedy.id, rca_digest: remedy.rca?.digest ?? null });
   try {
-    const result = await ctx.deps.succeed(t, { ...record, finding_keys: needsRca(S).map((k) => k.key) });
+    const result = await ctx.deps.succeed(t);
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
+    if (/_timeout$/.test(e.code ?? '')) return { waiting: 'succession call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
-    return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: id, rca: record }) };
+    return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: sid }) };
   }
 }
 
@@ -1049,7 +1129,9 @@ async function stepTicket(J, ctx, t) {
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
   // a ticket of another version is parked, never driven, published or merged by this code
   try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
-  if (needsRca(S).length) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S); // §7.1: the loop ends; never a third review, never a stale drive
+  // ASTF-137: an RCA is owed (recorded + carried out + generation) before any further review or drive of the same approach; a remedy in flight is driven by `next`
+  const { work, remedy } = rcaWork(S);
+  if (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length)) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
@@ -1072,6 +1154,8 @@ async function stepTicket(J, ctx, t) {
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, extra), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
+  // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
+  if (remedy && ['pending', 'running'].includes(remedy.state)) return engineRun('drive');
   if (n.action === 'run') {
     // ASTF-144 (BRD 9.2, 9.8, 21.4): an approved run starts without a prompt. The manifest (owner-approved, digest-bound) names the
     // ticket's DAG; init itself refuses without a trusted START and a DAG bound by the plan, so the supervisor never approves anything.
@@ -1086,8 +1170,9 @@ async function stepTicket(J, ctx, t) {
   if (n.action === 'dispatch') {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
-    if (kind === 'original' && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {} });
+    const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
+    if (kind === 'original' && !generation && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {}, generation });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

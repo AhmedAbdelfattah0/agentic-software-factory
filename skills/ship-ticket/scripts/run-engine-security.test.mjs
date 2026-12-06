@@ -478,7 +478,7 @@ test('[S18] a repair touching a pair spec file needs the second-opinion confirma
   const fx = built(secFx(t, { behaviour: { fix: { write: { [SPEC_FILE]: specText(fx0.ids) + '// reviewed\n' } } } }));
   const cand = fx.candidate();
   const review = secReview(fx, 'rx-1', { primary: { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: SPEC_FILE }] } });
-  ok(fx.gate('review', { ...review, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] },
+  ok(fx.gate('review', { ...review, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'fix it' }] },
     repair_prompt_file: fx.prompt('fix') }), `FAIL accepted on ${cand}`);
   ok(fx.cli('drive'), 'the repair runs');
   ok(fx.gate('reassess', {}), 'reassess the repaired candidate');

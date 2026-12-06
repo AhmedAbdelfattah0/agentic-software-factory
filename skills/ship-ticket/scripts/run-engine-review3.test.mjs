@@ -243,7 +243,7 @@ test('E a second-opinion overflow is terminal on FAIL and inconsistent with PASS
   refused(fx.gate('review', pass), 'outcome_inconsistent');
   const fail = failReview('rx-1', cand, 'src/a.txt', fx.prompt('fix'));
   fail.second_opinion = so;
-  fail.reconciliation.dispositions.push({ finding_id: 'S1', source: 'codex', disposition: 'fix' });
+  fail.reconciliation.dispositions.push({ finding_id: 'S1', source: 'codex', disposition: 'fix', approach: 'fix it' });
   assert.equal(fx.gate('review', fail).out?.code, 'review_terminal');
   assert.deepEqual(fx.readState().repairs, []);
 });

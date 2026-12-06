@@ -169,8 +169,15 @@ function changes(E, a) {
 
 const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_file) : null);
 
-/** Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. */
+/**
+ * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy that CHANGED the work (`edited`) is never superseded by the engine itself: partial edits are the owner's to
+ * judge, as for every failed repair (the standing repair_failed / crash_with_writes judgments); one that changed nothing is superseded by a new RCA.
+ */
 function record(E, a, item, env) {
+  recordOutcome(E, a, item, env);
+  if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; } // (a candidate that cannot be read is no proof the work is untouched)
+}
+function recordOutcome(E, a, item, env) {
   const { S } = E;
   a.envelope = env;
   const out = io.readIfExists(env.stdout_file);
@@ -209,6 +216,14 @@ function record(E, a, item, env) {
   item.reason = out === null ? 'worker left no output file' : env.spawn_error ? `spawn error ${env.spawn_error}` : `provider error (exit ${env.exit_code})`;
 }
 
+/** Re-bind the fingerprints of the nodes a repair's paths touch (the engine's own authorized edits are no drift). -> the closure's node ids. */
+function rebindFps(E, paths) {
+  const { S, ctx } = E;
+  const hit = Object.entries(S.nodes).filter(([, n]) => [...n.reads, ...n.writes].some(p => paths.some(q => overlap(p, q)))).map(([id]) => id);
+  const ids = closure(S, hit);
+  for (const id of ids) if (S.nodes[id].fps) S.nodes[id].fps = io.fingerprints(ctx.repoRoot, Object.keys(S.nodes[id].fps));
+  return ids;
+}
 /**
  * After an authorized REPAIR: re-bind the affected closure's fingerprints, append the repair record
  * { kind:'repair', review_execution, old_candidate, new_candidate, write_set, attempt_id } and
@@ -216,9 +231,16 @@ function record(E, a, item, env) {
  */
 function completeRepair(E, repair, a, paths) {
   const { S, ctx } = E;
-  const hit = Object.entries(S.nodes).filter(([, n]) => [...n.reads, ...n.writes].some(p => paths.some(q => overlap(p, q)))).map(([id]) => id);
-  const ids = closure(S, hit);
-  for (const id of ids) if (S.nodes[id].fps) S.nodes[id].fps = io.fingerprints(ctx.repoRoot, Object.keys(S.nodes[id].fps));
+  if (repair.kind === 'rca') { // (before any re-binding: a remedy that cannot be shown to have changed the work binds nothing) // ASTF-137: the generation that follows records it; no chain record, no freeze. The remedy must have CHANGED the work, and that outcome is what the generation records
+    const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+    if (!c.candidate_id || c.candidate_id === (repair.start_candidate ?? repair.old_candidate)) { repair.state = 'failed'; repair.reason = c.candidate_id ? 'the remedy changed nothing: a changed approach must change the work' : `the remedied candidate is not computable: ${c.reason}`; return; }
+    rebindFps(E, paths); // the remedy's own, authorized edits are no drift
+    repair.rca.result_candidate = c.candidate_id;
+    if (!S.freeze) repair.consumed = 'pre-review'; // no review has frozen the work: nothing to record as a generation, changed work is simply re-run
+    note(S, 'RCA_REMEDY_DONE', { repair: repair.id, candidate: c.candidate_id });
+    return;
+  }
+  const ids = rebindFps(E, paths);
   if (repair.kind === 'unit-review') return recordUnitRepair(E, repair, a); // pre-freeze: no freeze, no final confirmation
   if (repair.kind !== 'review') return;
   S.confirmation = { review_execution: repair.review_execution, closure: ids };
@@ -365,11 +387,13 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   const changed = changes(E, a);
   if (changed === null) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
+    if (item.kind === 'rca') item.edited = true; // unknown whether it wrote: the owner's
     pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
     return;
   }
   if (changed.length) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
+    if (item.kind === 'rca') item.edited = true; // partial edits of a crashed remedy are the owner's
     pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
@@ -558,6 +582,10 @@ function authorize(S, r, batchOpen) {
     if (!r.writes?.length || !r.writes.every(p => under(p, fail.write_set))) return { code: 'repair_unauthorized', reason: 'repair writes exceed the finding paths' };
     return { allowed: r.writes, phase: 'REPAIR' };
   }
+  if (r.kind === 'rca') { // ASTF-137: the remedy of a recorded RCA (engine-rca.mjs); its writes were validated against the approved scope when it was recorded
+    if (!r.writes?.length || !r.rca?.digest) return { code: 'repair_unauthorized', reason: 'an rca repair carries its recorded RCA and the paths it may change' };
+    return { allowed: r.writes, phase: 'REPAIR' };
+  }
   if (r.kind === 'prove') {
     if (S.rounds.prove_repair_batches >= MAX_PROVE_BATCHES && !batchOpen) return { code: 'round_limit', reason: 'two PROVE repair batches already used' };
     return { allowed: r.writes, phase: 'PROVE' };
@@ -589,19 +617,21 @@ export async function runRepairs(E, transient) {
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
+    if (r.kind === 'rca') { const c0 = baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions); r.start_candidate = c0.candidate_id ?? null; } // the remedy must change the work FROM HERE (a failed earlier remedy may have left edits)
     if (r.kind === 'unit-review' && !unitRepairCurrent(E, r)) continue;
     const onLaunch = () => {
       if (r.kind === 'review' || r.kind === 'unit-review') {
         const rounds = repairRounds(S, r);
         if (!r.round_held) rounds[r.review_execution] = (rounds[r.review_execution] ?? 0) + 1;
         r.round_held = true;
+      } else if (r.kind === 'rca') { r.round_held = true; // no review round and no PROVE batch is spent
       } else if (!batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; }
     };
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
-    const complexity = affected.some(n => n.complexity === 'high') ? 'high' : undefined;
+    const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; // a repeat RCA's remedy routes up (BRD 12.12)
     await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
-      promptFile: r.promptFile, reviewExecution: r.review_execution, onLaunch, risk, complexity });
+      promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity }); // an rca remedy names its own id (carrier: the round being repaired)
   }
 }

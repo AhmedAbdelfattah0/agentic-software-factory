@@ -403,8 +403,8 @@ transition is first recorded `prepared` and the predecessor head is retained und
 `git update-ref` (expected old value: none), so a crash leaves the old run, a prepared transition that the next `succeed`
 resumes, or the committed generation (old and new head OIDs and the ref in its `git` record). Every generation that
 follows a review requires ONE fresh full review (primary and second opinion) naming it (`generation: <g>` on `gate
-review`, no RETRY written, of exactly the candidate the generation recorded: a later change needs `succeed` again); there is no assessment and no review retention. It counts toward a finding's recurrence (ASTF-136): once a finding has failed review a third time since its last RCA, a
-review-opening generation needs `rca { differs, evidence, finding_keys? }` (`rca_required`; `finding_keys` names which findings it answers when more than one is due), and that third FAIL opens no repair and no RETRY is accepted before it. A base generation
+review`, no RETRY written, of exactly the candidate the generation recorded: a later change needs `succeed` again); there is no assessment and no review retention. A generation after a recorded RCA copies that RCA and its digest and answers the failed records it named (ASTF-137; `rca_required` while a due finding has no recorded, carried-out remedy; `succession_busy` while its remedy repair is open).
+A base generation
 invalidates every RED (evidence without its base binding included); a correction or mode generation invalidates the RED
 whose recorded inputs changed (spec, overlaid inputs) and the RED of every node whose own writes (its test inputs, not a
 dependent's implementation writes) the delta touches; the proof is always renewed; ship-ready refuses
@@ -1059,7 +1059,7 @@ What remains: G1 an ambiguous effect is never replayed (it is re-probed read-onl
 can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
 from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
 automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
-holds 60 s doubling to 30 min); G5 a finding's third failed review (same defect class and paths, however reworded) leads to the RCA, then a different path or a Block; an unrelated finding never shares its count (ASTF-136); G6 every
+holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a Block only if the RCA is refused; a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count (ASTF-137); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A

@@ -349,7 +349,7 @@ rule_rows[]: subject_id · outcome · evidence
 parity_outcome: PASS | FAIL | NOT_TRIGGERED
 attack_review_outcome: PASS | FAIL | NOT_TRIGGERED
 security_outcome: PASS | FAIL | NOT_TRIGGERED
-findings[]: id · severity · path · defect_class · quoted evidence · consequence · fix shape
+findings[]: id · severity · path · quoted evidence · consequence · fix shape
 overflow: true | false
 outcome: PASS | FAIL
 ```
@@ -536,16 +536,24 @@ progress). A Factory retry is allowed after the first no-progress round; stop af
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
 total round count is reported, never a stop (D11).
 
-**Recurrence is per finding, never per ticket (BRD 12.8, 12.11).** A finding's identity is its `defect_class` (a short label the
-reviewer gives it; reuse the label an earlier review recorded for the same defect, never a synonym) and its paths, never its id or
-wording: failures with intersecting paths and the same class (or a missing one) are the same finding, so a reworded finding, an added
-path or a later-supplied class keeps its count, and a different class or different paths is another finding. A finding that has a class is recorded with its
-`finding_key` (without one it derives from its recorded paths), and the disposition's optional `approach` (kept to 200 characters, history for the RCA, never matched). A FAIL confirmation
-counts the fixes that did not hold: name them in `failed_findings` (default: every fix); a failure that is none of the fixes counts
-against one shared `unattributed` key. Only a finding's third occurrence since its last RCA needs the RCA and a changed approach: that third FAIL
-opens no repair, a RETRY is refused until a succession generation carrying `rca` (which answers only the findings it names) is recorded, and two failed rounds on unrelated findings
-never need one. The history is the append-only review chain (unit reviews' included), so it survives a restart. A new original review after two
-failures on one finding is the existing RETRY (the engine allows one repair and one confirmation per review execution).
+**Recurrence is per finding, never per ticket, and a finding's identity is a recorded judgment (BRD 12.8, 12.11).** A fix finding is
+`<review_execution>:<id>` unless its reconciliation row says it `repeats: "<rx>:<id>"` an earlier fix finding of the run (the same underlying
+finding, however it is worded), which then keeps that finding's identity and count. The reconciler (the existing reconciliation judgment, given the
+earlier fix findings) must state `repeats` or `distinct: true` on a fix row whose paths intersect an earlier fix finding's, resolved or not: the gate
+refuses the review without it (`incomplete_contract`), and nothing infers identity from wording, class or paths, so two defects in one file do not share
+a count and a reworded finding does not reset one. The row's `approach` (the planned repair, kept to 200 characters) is recorded with each occurrence. A FAIL
+confirmation counts the fixes that did not hold (`failed_findings`, default every fix; a failure that is none of the fixes counts against one shared `unattributed`
+identity).
+
+A finding's approach counts as CHANGED only through a recorded RCA (BRD 12.10: restating the same repair in other words is no change), which
+restarts its count; two failed reviews of one finding are the most the same approach gets. The engine's checks are machine checks on recorded facts: the RCA
+(`gate rca`) answers EVERY finding owed one at once, states a cause, a remedy and its verification (three different statements), cites EACH of those findings by its own key (a record id or a path alone is no
+evidence), adds at least one word of its own to every recorded approach and earlier remedy (a floor against restatement, never a judgment of meaning), and keeps its paths contained in an approved write. Whether the approach really changed is shown by the successor's review, never by a
+similarity score. The recorded RCA is bound by its digest to ONE remedy repair, carried out through the carrier (a repeat RCA of an already-answered finding routes
+that remedy at high complexity; a remedy that changes nothing fails and is superseded by a new RCA, the failed one kept; the generation records exactly the outcome the remedy produced), and a generation records it (`succeed`; it copies the RCA and its digest and answers exactly the failed records it named, the
+history staying in the chain). That generation owes its ONE fresh review, authorized without a RETRY, whose reviewers are told what the RCA promised and judge whether it was carried out. A finding's third occurrence opens no repair and no RETRY is accepted
+before its RCA; a finding whose confirmation just failed the second time takes the same RCA path instead of waiting for a RETRY. In a run with no frozen review (unit reviews
+only) a carried-out remedy releases the unit it answered once, without a generation or a RETRY.
 
 Owner approval is required when two consecutive rounds
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
