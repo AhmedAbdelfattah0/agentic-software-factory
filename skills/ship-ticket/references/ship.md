@@ -252,7 +252,7 @@ a deployment obligation that native policy attaches to the merge
 
 **Deployment (BRD 15.7, 16.2, 16.4-16.6).** The project's own deployment process deploys, and the
 Factory adopts or runs it; it imposes no strategy and holds no execution slot for it. After SHIPPED
-each supervisor tick handles every merged ticket whose deployment is still owed
+each supervisor tick (`run` ends at SHIPPED; the installed tick keeps going, with no slot held) handles every merged ticket whose deployment is still owed
 (`scripts/deploy-ops.mjs`; recorded as `ship_ready[<ticket>].deployment`):
 
 - **Adopt.** A deployment GitHub already holds for an obligation environment, on the merge
