@@ -550,12 +550,14 @@ test('ASTF-148: the REAL CPU signal of a live durable launch is flat while its w
 
 test('ASTF-148: cancelling a stalled wrapped drive also cancels the detached group it started (nothing survives holding the run lock); the cancel is reconciled before any relaunch', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang_detached' } }]);
-  t.after(() => { killAll(dir); try { process.kill(Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  const detachedPid = () => { try { return Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8')); } catch { return null; } };
+  let child0 = null;
+  t.after(() => { killAll(dir); try { process.kill(child0 ?? detachedPid(), 'SIGKILL'); } catch { /* gone */ } });
   const clock = { now: 5_000_000 };
   const over = { now: () => clock.now, stallQuietMs: 60_000, fingerprint: () => 'fp' };
   await tick(opts(dir), worldDeps(dir, over));
   await waitFor(() => existsSync(join(dir, 'detached-A.pid')), 'detached child started');
-  const child = Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8'));
+  const child = child0 = Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8'));
   const [a1] = driveOps(dir, 'A');
   await silentTicks(dir, clock, over, 4, 25_000);
   assert.equal(alive(a1.pgid), false);

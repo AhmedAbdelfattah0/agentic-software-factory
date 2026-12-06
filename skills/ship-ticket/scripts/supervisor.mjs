@@ -170,10 +170,11 @@ const unchangedRefusal = (ctx, t, S, g) => g.last?.result?.outcome === 'nothing_
  * seq) is an equivalent unsuccessful retry: parked until that state changes, not relaunched. The first retry is justified (the relaunch
  * reconciles whatever the cancelled run left); no count or time ceiling is involved.
  */
+const stallFp = (ctx, t, S) => { const fp = inputFingerprint(ctx, t, S, false), owned = ownedContent(ctx, t); return fp == null || owned == null ? null : `${fp}:${owned}`; };
 const stalledAgain = (ctx, t, S, g) => {
   const a = g.last?.result, b = g.prev?.result;
   if (a?.cause !== 'no_progress' || b?.cause !== 'no_progress' || a.no_progress?.fp == null || a.no_progress.fp !== b.no_progress?.fp) return false;
-  return a.no_progress.fp === inputFingerprint(ctx, t, S, false);
+  return a.no_progress.fp === stallFp(ctx, t, S);
 };
 /** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
 export const HOLD_RETRY_BASE_MS = 60 * 1000;
@@ -620,7 +621,10 @@ function ownedContent(ctx, t) {
   const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, 'ls-files', '-m', '-o', '--exclude-standard', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024 });
   if (r.status !== 0) return null;
   const h = createHash('sha256');
-  for (const f of r.stdout.split('\0').filter(Boolean).sort().slice(0, 5000)) { try { const st = statSync(join(t.worktree, f)); h.update(`${f}\0${st.size}\0${st.mtimeMs}\0`); } catch { h.update(`${f}\0gone\0`); } }
+  for (const f of r.stdout.split('\0').filter(Boolean).sort()) {
+    try { const st = statSync(join(t.worktree, f)); h.update(`${f}\0${st.size}\0${st.mtimeMs}\0`); }
+    catch (e) { if (e.code !== 'ENOENT') return null; h.update(`${f}\0gone\0`); } // unreadable is unknown, never silence
+  }
   return h.digest('hex').slice(0, 16);
 }
 /**
@@ -646,14 +650,17 @@ async function cancelStalled(J, ctx, o, reprobe) {
   if (groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive) !== 'verified') return reprobe('the group is no longer positively identified');
   // the groups its members started (the wrapped engine runs in its own detached group, as do workers it launched) are attributable by
   // parentage to this verified group: signalled first, so nothing it started survives holding the run lock or a claim
+  const below = (deps.descendantGroups ?? descendantGroups)(o.pgid);
+  if (below === null) return reprobe('the process table cannot be read: what the group started is unknown'); // never assume it started nothing
   const gone = [];
-  for (const g of (deps.descendantGroups ?? descendantGroups)(o.pgid)) gone.push(await killGroup(g, deps.isAlive));
+  for (const g of below) gone.push(await killGroup(g, deps.isAlive));
+  if (groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive) !== 'verified') return reprobe('the group is no longer positively identified'); // again, right before its own signal
   gone.push(await killGroup(o.pgid, deps.isAlive));
   if (gone.some((x) => x !== false)) return reprobe('a stalled group survived the signal');
   const { env } = deps.opResult(o);
   const result = classify(ctx, o, env ?? { exit_code: null, signal: 'no_progress' });
   const t = ctx.ticket(o.ticket);
-  const evidence = { no_progress: { since: o.progress?.since ?? null, quiet_ms: deps.stallQuietMs ?? STALL_QUIET_MS, ...(o.spec_kind === 'engine' && t ? { fp: inputFingerprint(ctx, t, deps.readState(t), false) } : {}) } };
+  const evidence = { no_progress: { since: o.progress?.since ?? null, quiet_ms: deps.stallQuietMs ?? STALL_QUIET_MS, ...(o.spec_kind === 'engine' && t ? { fp: stallFp(ctx, t, deps.readState(t)) } : {}) } };
   if (env && VALID_OUTCOMES.has(result.outcome)) return J.move(o.op_id, 'recorded', { result });
   if (result.outcome === 'nothing_ran') return J.move(o.op_id, 'recorded', { result: { outcome: 'held', at: deps.now(), cause: 'no_progress', ...evidence } });
   return J.move(o.op_id, 'recorded', { result: { ...result, cause: 'no_progress', ...evidence } });

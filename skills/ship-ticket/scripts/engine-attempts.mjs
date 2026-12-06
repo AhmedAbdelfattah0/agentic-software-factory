@@ -353,8 +353,10 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     if (!env && alive === true) { if (owned || raw || !confirmedStall(E, a)) return 'live'; stalled = true; }
     if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
-  if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
-  if (stalled) { ({ raw, env } = workerResult(a, how)); if (env) stalled = false; } // the launcher may have finished while the stall was probed: its valid result wins
+  if (stalled) { // a confirmed stall is retired strictly (a verified group, proven gone), then the launcher's own result is read AGAIN: a valid one that arrived meanwhile wins
+    if (!(await retire(S, a, E.alive, 'exited', how))) return unquiet(S, a, item);
+    ({ raw, env } = workerResult(a, how)); if (env) stalled = false;
+  } else if (!(await retireOrLeave(S, a, E.alive, 'exited', how, () => completedValid(E, a, env)))) return unquiet(S, a, item);
   if (env) return record(E, a, item, env);
   // Released and ran, but left no envelope (a crash): its usage is recorded as unknown, never zero
   // (passive telemetry: it gates nothing).
