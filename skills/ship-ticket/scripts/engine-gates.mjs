@@ -622,16 +622,17 @@ function runnerVersion(repo) {
 /** Everything a decision derives, from scratch: identity, the {files} to run, the command, reassessed classes, the verdict. */
 function derive(E, M, point) {
   const S = E.S, T = S.test_kinds, name = T.entry, entry = flatEntry(name, S.config.testCommands[name]), repo = E.ctx.repoRoot;
+  const cls = T.classification ?? { complexity: 'medium', severity: T.floor.claimed };
   let c;
   try { c = M.io.candidate(repo, T.base_sha, S.pinned_exclusions); } catch (e) { const r = M.io.refusalOf(e, 'evidence_unavailable'); return { refusal: gateNo(r.code, [`test-kind evidence identity: ${r.detail ?? r.code}`]) }; }
   const ctx = { work: 0, max: 1e6, glob: { steps: 0 } }, globs = M.io.matcher([...M.io.BUILTIN_TEST_GLOBS, ...T.tests.globs]), covers = M.io.matcher(entry.covers);
   const command = evidenceCommand(entry, c.paths.filter(p => M.io.applicable(c.top, p, globs, covers, ctx) === null));
-  const rf = M.rf.reassess({ repo, base: T.base_sha, head: 'WORKTREE', recordedLine: T.floor.line, claimed: T.floor.claimed, ai: T.floor.ai });
+  const rf = M.rf.reassess({ repo, base: T.base_sha, head: 'WORKTREE', recordedLine: `${T.floor.line}\nclassification: complexity=${cls.complexity}`, claimed: cls.severity, ai: T.floor.ai, complexity: cls.complexity });
   if (!rf.ok) return { refusal: gateNo('risk_floor_unavailable', [`risk-floor reassess: ${rf.errors.join(', ')}`]) };
   const rec = T.records[name], records = command && rec ? { [name]: rec } : {}; // nothing to run: a stored record cannot be current
   const v = M.reuse.tkVerdict({ repo, baseSha: T.base_sha, exclusions: S.pinned_exclusions, dagDigest: S.dag_digest.replace(/^sha256:/, ''), entries: [entry],
     commands: command ? { [name]: command } : {}, records, tests: { globs: T.tests.globs }, bound: T.bound, declaration: T.declaration, reassessed: rf.floor_classes, S }, point);
-  return { c, entry, command, v, classes: rf.floor_classes, digest: command && M.io.commandDigest(command.cmd, command.args) };
+  return { c, entry, command, v, classes: rf.floor_classes, classification: rf.classification, digest: command && M.io.commandDigest(command.cmd, command.args) };
 }
 const verdictReasons = (v) => [`test kinds ${v.code}: missing ${[...v.missing_kinds.map(k => `kind:${k}`), ...v.unmapped_items.map(i => `plan:${i}`)].join(', ') || 'none'}`
   + `; records ${JSON.stringify(v.records)}; runner_uncovered ${v.voids?.runner_uncovered ?? 0}${v.detail ? `; ${v.detail}` : ''} (claim ${v.claim})`];
@@ -649,6 +650,12 @@ export async function ensureEvidence(E, point, expected) {
   const d = derive(E, M, point);
   if (d.refusal) return d.refusal;
   if (point !== 'S2') note(S, 'RISK_REASSESSED', { point, classes: d.classes });
+  const was = T.classification;
+  if (!was || was.complexity !== d.classification.complexity || was.severity !== d.classification.severity) { // ASTF-138: automatic, raise-only, no approval
+    T.classification = d.classification;
+    note(S, 'CLASSIFICATION_RAISED', { point, from: was ?? null, to: d.classification });
+    await E.commit();
+  }
   const stored = T.refused && T.refused.evidence_id === d.c.evidence_id && T.refused.command_digest === d.digest ? T.refused : null;
   if (stored) return gateNo(stored.code, [`the evidence run on this identity was refused (${stored.code}, attempt ${stored.attempt_id}); change the candidate to run again`], { judgment_point: TYPED_RUNNER_REFUSALS.has(stored.code) });
   const state = d.v.records?.[T.entry];

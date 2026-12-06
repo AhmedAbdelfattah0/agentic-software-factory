@@ -216,7 +216,7 @@ export function verifyReviewExecution(repoRoot, approval, reviewExecution, write
  * unresolved strong tier is refused.
  */
 function resolveRoute(phase, config) {
-  const tier = routeModel(phase, { risk: config.risk ?? [], complexity: config.complexity ?? 'medium', model: config.modelTier });
+  const tier = routeModel(phase, { risk: config.risk ?? [], complexity: config.complexity ?? 'medium', model: config.modelTier, severity: config.severity });
   const mapped = config.modelMap?.[tier];
   if (mapped !== undefined && (typeof mapped !== 'string' || !MODEL_ID.test(mapped))) fail('invalid model ID in modelMap');
   const verified = VERIFIED.has(config.provider);

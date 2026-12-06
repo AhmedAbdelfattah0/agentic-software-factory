@@ -294,7 +294,10 @@ Determine these during UNDERSTAND and record them in the plan:
 
 **ELEVATED** applies to auth, authorization, tenancy, billing, payments, secrets,
 migrations, schemas, public APIs or events, shared contracts/components, unusually
-broad cross-subsystem changes, or an explicit repository/user requirement. The
+broad cross-subsystem changes, or an explicit repository/user requirement. Breadth is not
+severity (BRD 4.1): the script never raises severity from breadth, it raises **complexity**;
+your own judgement may still select ELEVATED review for a broad change until the
+complexity-driven review treatment lands (ASTF-139). The
 preflight may also select it when the reviewed scope has a material, explicitly
 recorded uncertainty.
 
@@ -327,6 +330,20 @@ untrustworthy inputs mean ELEVATED. Record the `record_line` in the plan header.
 unless the run is bound with the opt-in test-kinds policy, where the engine reassesses it
 (`engine-gates.mjs`); otherwise you run it and record the line.
 Text/keyword matching was evaluated and dropped; a measured corpus experiment is deferred.
+
+**Classify on two independent dimensions before planning (BRD 4.1–4.3).** Severity is the
+profile above (STANDARD or ELEVATED: impact of a wrong implementation). Complexity is
+`low|medium|high` (difficulty to understand, build, test and review); pass your own
+assessment as `--complexity` to `check` and `reassess` (omitted means medium). The script
+raises complexity to `high` when the changed paths span four or more top-level areas
+(`broad_change`); that is a raise-only fact, never the sole basis, and it never raises
+severity. Both come back as `classification: {complexity, severity}`. Record
+`classification: complexity=<level>` as one extra plan line next to the `risk_floor:` line;
+`reassess` reads it (paste it with the `risk_floor:` line into `--recorded-line`; the Engine passes it itself and persists the raised values), never lowers either dimension, and reports `reclassified` when a
+dimension rose. A raise is automatic: it needs no approval, it changes routing (a node's
+`severity` ELEVATED routes to the strong tier, see `harness.mjs routeModel`; on a run bound with the opt-in test-kinds policy the Engine persists the classification and routes every dispatch on it, elsewhere the risk floor stays advisory and so does this routing) and the
+verification the new classes require, and it never widens the approved scope (the scope and
+Design Contract gates still refuse that). No mandatory gate changes at any level.
 
 If the independent primary route is absent, follow the capability procedure in
 the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use

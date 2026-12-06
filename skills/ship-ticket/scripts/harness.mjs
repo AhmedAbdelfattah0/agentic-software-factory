@@ -97,10 +97,11 @@ export function validateNodes(input) {
     assert(Array.isArray(risk) && risk.every(x => typeof x === 'string'), 'risk must be an array');
     assert(risk.every(x => HIGH_RISK.has(x)), 'unknown risk label (allowed: ' + [...HIGH_RISK].join(', ') + ')');
     if (node.model !== undefined) assert(VALID_MODELS.has(node.model), 'invalid model tier');
+    assert(node.severity === undefined || ['STANDARD', 'ELEVATED'].includes(node.severity), 'severity must be STANDARD or ELEVATED');
     assert(node.estimatedMemoryMb === undefined || (Number.isSafeInteger(node.estimatedMemoryMb) && node.estimatedMemoryMb >= 0),
       'estimatedMemoryMb must be a nonnegative integer');
     return { id: node.id, deps, resources, reads: normalizedPaths(node.reads ?? [], 'reads'),
-      writes: normalizedPaths(node.writes ?? [], 'writes'), risk, complexity: node.complexity ?? 'medium',
+      writes: normalizedPaths(node.writes ?? [], 'writes'), risk, complexity: node.complexity ?? 'medium', severity: node.severity,
       model: node.model, estimatedMemoryMb: node.estimatedMemoryMb ?? 0 };
   });
   for (const n of nodes) {
@@ -125,6 +126,9 @@ export function routeModel(phase, node) {
   const risk = node.risk ?? [];
   assert(Array.isArray(risk) && risk.every(r => HIGH_RISK.has(r)), 'unknown risk label (allowed: ' + [...HIGH_RISK].join(', ') + ')');
   if (risk.length) return 'strong';
+  // ASTF-138 (BRD 4.1-4.3): the task's recorded severity (risk-floor `classification.severity`) routes independently of complexity; a reclassified-up task is routed up.
+  assert(node.severity === undefined || ['STANDARD', 'ELEVATED'].includes(node.severity), 'severity must be STANDARD or ELEVATED');
+  if (node.severity === 'ELEVATED') return 'strong';
   if (node.complexity === 'high') return 'strong';
   if (node.model) {
     assert(VALID_MODELS.has(node.model), 'invalid model tier');
