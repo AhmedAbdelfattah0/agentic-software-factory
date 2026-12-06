@@ -117,10 +117,10 @@ export function publishPreconditions(S, n) {
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
   const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
   if (blocked) return no(`${blocked} (B59)`);
-  // ASTF-133 (BRD 7.4): an older engine (a run from before runtime pinning) may have accepted X under a waiver of X, now retired;
+  // ASTF-133 (BRD 7.4): an older engine (a run from before runtime pinning) may have accepted X under a waiver or a unit clear, now retired (the candidate field differs by event, so any retired line counts);
   // nobody can accept an unverified row, so that decision is never published (fail closed, no compat reading of the waiver)
-  const retired = (l) => { try { const e = JSON.parse(l); return RETIRED_AUTHORITY_EVENTS.includes(e?.event) && e.candidate === X; } catch { return false; } };
-  if ((Array.isArray(S.authority?.trusted) ? S.authority.trusted : []).some(retired)) return no(`a retired waiver of ${X} is in the trusted record: a decision accepted under it is never published (BRD 7.4)`);
+  const retired = (l) => { try { const e = JSON.parse(l); return RETIRED_AUTHORITY_EVENTS.includes(e?.event); } catch { return false; } };
+  if ((Array.isArray(S.authority?.trusted) ? S.authority.trusted : []).some(retired)) return no(`a retired waiver or unit-clear line is in the trusted record: a decision that an older engine may have accepted under it is never published (BRD 7.4)`);
   return { ok: true, candidate: X, ship_ready_seq: S.ship_ready.seq ?? null };
 }
 
