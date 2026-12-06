@@ -45,13 +45,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launcherArgs } from './launcher.mjs';
 import * as io from './engine-io.mjs';
-import { WORKER_FAILURE_BOUND_MS } from './test-wait.test-helper.mjs';
+import { WORKER_FAILURE_BOUND_MS, publish, PUBLISH_SRC } from './test-wait.test-helper.mjs';
 import { gateRed } from './gate.mjs';
 import { fixture, passReview } from './engine-test-fixture.mjs';
 
@@ -90,6 +90,7 @@ process.stdout.write(JSON.stringify(out));
  */
 const FIXTURE = String.raw`'use strict';
 const fs = require('fs');
+${PUBLISH_SRC}
 const { spawn, execFileSync } = require('child_process');
 const [mode, ...rest] = process.argv.slice(2);
 const exitWith = (text, code) => process.stdout.write(text, () => process.exit(code));
@@ -136,10 +137,10 @@ else if (mode === 'fifo-forge') {
   // keeps the channel open until a write fails (the launcher closed its end) or, with fallback > 0,
   // closes it after FALLBACK ms: inside the old 1 s drain, so the pre-latch launcher accepted it.
   const [fd, payload, genuine, code, dir, fallback, reportSrc] = rest;
-  const src = 'const fs=require("fs");const [fd,p,d,fb]=process.argv.slice(1).map((v,i)=>i===0||i===3?Number(v):v);'
+  const src = 'const publish=' + publish + ';const fs=require("fs");const [fd,p,d,fb]=process.argv.slice(1).map((v,i)=>i===0||i===3?Number(v):v);'
     + 'fs.writeFileSync(d+"/late.pid",String(process.pid));fs.writeSync(4,"R");fs.closeSync(4);'
     + 'process.stdin.resume();process.stdin.on("end",()=>{let wrote=false;try{fs.writeSync(fd,p);wrote=true;}catch{}if(wrote)fs.writeFileSync(d+"/late.wrote","1");'
-    + 'const end=(how)=>{clearInterval(t);clearTimeout(f);try{fs.closeSync(fd);}catch{}fs.writeFileSync(d+"/late.json",JSON.stringify({how,wrote}));setTimeout(()=>{},20000);};'
+    + 'const end=(how)=>{clearInterval(t);clearTimeout(f);try{fs.closeSync(fd);}catch{}publish(fs,d+"/late.json",JSON.stringify({how,wrote}));setTimeout(()=>{},20000);};'
     + 'const t=setInterval(()=>{try{fs.writeSync(fd,"\\n");}catch(e){end("closed:"+e.code);}},5);'
     + 'const f=fb>0?setTimeout(()=>end("fallback"),fb):null;});';
   const f = spawn(process.execPath, ['-e', src, fd, payload, dir, fallback], { detached: true,
@@ -176,9 +177,9 @@ else if (mode === 'fifo-forge') {
 } else if (mode === 'report-path-forge') {
   // S2a: a survivor rewrites the argv report path after the runner exits (barrier: its stdin hits EOF when we exit).
   const [reportSrc, reportPath, dir] = rest;
-  const src = 'const fs=require("fs");const [p,d]=process.argv.slice(1);fs.writeFileSync(d+"/pathforger.pid",String(process.pid));process.stdout.write("R");process.stdout.destroy();'
+  const src = 'const publish=' + publish + ';const fs=require("fs");const [p,d]=process.argv.slice(1);fs.writeFileSync(d+"/pathforger.pid",String(process.pid));process.stdout.write("R");process.stdout.destroy();'
     + 'process.stdin.resume();process.stdin.on("end",()=>{const errs={};let ok=0;for(let i=0;i<300;i++){try{fs.writeFileSync(p,"FORGED-REPORT");ok++;}catch(x){errs[x.code]=(errs[x.code]||0)+1;}}'
-    + 'fs.writeFileSync(d+"/pathforger.done",JSON.stringify({ok,errs}));process.exit(0);});';
+    + 'publish(fs,d+"/pathforger.done",JSON.stringify({ok,errs}));process.exit(0);});';
   const f = spawn(process.execPath, ['-e', src, reportPath, dir], { detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
   whenReady(f, () => { fs.writeFileSync(reportPath, fs.readFileSync(reportSrc)); exitWith('ok 1 - real\n', 0); });
 } else if (mode === 'report-holder') {
@@ -493,6 +494,24 @@ function holdHooks(w) { return { stopReads: true, pauseFile: join(w.dir, 'paused
 async function resumeWhenWrote(w) {
   if (await waitFor(() => existsSync(join(w.dir, 'late.wrote')), 9000)) writeFileSync(join(w.dir, 'resume'), '');
 }
+// ASTF-186: the survivor fixture's late.json is read by a parent that waits only for the file to exist. publish() is the
+// single atomic writer (the fixtures' call sites are not separately pinned: a call site that goes back to a plain write is not caught
+// here); this test holds a writer between "temp file complete" and "rename" and shows the reader's
+// existence check cannot yet succeed, and that the published file is complete the moment it exists.
+test('publish: a reader waiting for a fixture result file never sees it created but empty or partial', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'publish-'));
+  try {
+    const file = join(dir, 'late.json'), seen = [];
+    const fsLike = { writeFileSync, renameSync };
+    publish(fsLike, file, JSON.stringify({ how: 'closed:EPIPE', wrote: true }), () => {
+      seen.push({ finalExists: existsSync(file), tmpComplete: readFileSync(file + '.tmp', 'utf8') });
+    });
+    assert.deepEqual(seen, [{ finalExists: false, tmpComplete: '{"how":"closed:EPIPE","wrote":true}' }], 'held mid-publish: the final name does not exist yet');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { how: 'closed:EPIPE', wrote: true }, 'once it exists it is complete');
+    assert.equal(existsSync(file + '.tmp'), false, 'no temp file is left behind');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 /** A runner whose detached survivor writes PAYLOAD to fd `fd` once the runner exits (fixture `late-writer`). */
 async function lateWriter(t, { fd, payload, genuine, code, fallback, report = false }) {
   const w = world(t);

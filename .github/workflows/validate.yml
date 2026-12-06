@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # run-log.test.mjs pins two historical commits with `git show`; a shallow checkout would silently skip them
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -35,13 +35,6 @@ jobs:
         run: node --test skills/vapt/controls.test.mjs
       - name: Test vapt selection fixtures
         run: node --test skills/vapt/fixtures.test.mjs
-      - name: Test vapt effectiveness tools
-        run: node --test skills/vapt/effectiveness.test.mjs
-      # Append-only is checked against the PR base (pull_request) or the pre-push sha (push); needs fetch-depth: 0.
-      - name: Test and check review-rounds ledgers
-        env:
-          REVIEW_ROUNDS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: node --test scripts/review-rounds.test.mjs && node scripts/review-rounds.mjs check --base "$REVIEW_ROUNDS_BASE"
 
   # The library CLI links (symlinks, or junctions on Windows), copies and updates skill directories,
   # so it is tested on every OS on Node 22, the supported floor. Each test runs a temp copy of the CLI

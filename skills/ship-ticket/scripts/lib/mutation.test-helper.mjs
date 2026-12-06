@@ -5,7 +5,9 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
 
 // Anchors are LF text: a Windows checkout (autocrlf) has CRLF, so the source is normalised to LF before matching, and every
 // mutant is written back as LF. ONE loader, used by every mutation harness and by the CRLF tests alike.
@@ -29,6 +31,40 @@ export function classify(r) {
   const failing = blocks.map((b) => b.split('\n')[0].replace(/^\d+ - /, '')), nonAssert = blocks.filter((b) => !/code: 'ERR_ASSERTION'/.test(b));
   if (blocks.length === 0 || nonAssert.length || /ERR_MODULE_NOT_FOUND|SyntaxError/.test(r.stdout + r.stderr)) return { verdict: 'invalid', failing, why: `non-assertion failure (exit ${r.status}): ${tail(r)}` };
   return { verdict: 'killed', failing };
+}
+
+/**
+ * Import `srcPath` with the single text `find` replaced by `replace`, loaded from a private temp directory, never from the
+ * skill's own `scripts/` folder (a killed run used to leave `*.mutant-*.mjs` files in an installed skill; ASTF-186).
+ * Only `./x` specifiers (static `from` and `import()`) and `import.meta.url` are rewritten; `../x`, a bare `import './x'`, and
+ * `import.meta.dirname/filename` are not supported and fail loudly (module not found), never as a false kill. Relative imports and `import.meta.url` are rewritten to the original file's location, so the module behaves exactly as it
+ * would beside its siblings. Returns `{ mod, cleanup }`; the caller removes the temp directory with `cleanup()`.
+ */
+export async function importMutant(srcPath, find, replace, label) {
+  const orig = loadMutationSource(srcPath);
+  assert.equal(orig.split(find).length - 1, 1, `mutation site for ${label} must match exactly once`);
+  const here = pathToFileURL(dirname(srcPath)).href + '/';
+  const src = orig.replace(find, () => replace)
+    .replace(/(\bfrom\s+['"])\.\//g, (_m, head) => head + here)
+    .replace(/(\bimport\(\s*['"])\.\//g, (_m, head) => head + here)
+    .replace(/import\.meta\.url/g, JSON.stringify(pathToFileURL(srcPath).href));
+  const dir = mkdtempSync(join(tmpdir(), 'mutant-src-'));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    writeFileSync(join(dir, basename(srcPath)), src);
+    return { mod: await import(pathToFileURL(join(dir, basename(srcPath))).href), cleanup };
+  } catch (error) { cleanup(); throw error; }
+}
+
+/**
+ * Names of the tests in `tap` (the output of a `node --test` child) that failed by an assertion (`code: 'ERR_ASSERTION'`).
+ * A test that timed out, crashed or died on a load error is NOT in the list: under load such a failure is not evidence
+ * that the mutated guard was caught (ASTF-186).
+ */
+export function assertionFailures(tap) {
+  return tap.split(/^\s*not ok /m).slice(1)
+    .filter((b) => /code: 'ERR_ASSERTION'/.test(b.split(/^\s*\.\.\.\s*$/m)[0])) // only the failing test's own diagnostic block
+    .map((b) => b.split('\n')[0].replace(/^\d+ - /, ''));
 }
 
 /**

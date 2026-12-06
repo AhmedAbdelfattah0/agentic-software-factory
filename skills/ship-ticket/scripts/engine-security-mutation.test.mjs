@@ -17,6 +17,7 @@ import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { POSIX } from './engine-test-fixture.mjs';
+import { assertionFailures } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VAPT = join(HERE, '..', '..', 'vapt');
@@ -262,8 +263,9 @@ async function runMutant(t, mutant) {
   const code = await new Promise(r => child.on('close', r));
   clearTimeout(timer);
   const failed = [...out.matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1]);
+  const failedByAssertion = assertionFailures(out);
   const ran = [...out.matchAll(/^# pass (\d+)$/gm)].map(m => Number(m[1]))[0] ?? 0;
-  return { code, timedOut, failed, ran, tail: out.slice(-1500) };
+  return { code, timedOut, failed, failedByAssertion, ran, tail: out.slice(-1500) };
 }
 
 test('C2 mutation: the tagged security tests pass on the unpatched copy and each guard mutant fails a test carrying its tag', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
@@ -277,7 +279,8 @@ test('C2 mutation: the tagged security tests pass on the unpatched copy and each
   const [control, ...mutants] = results;
   assert.equal(control.code, 0, `the control passes every tagged test, or the mutation results mean nothing:\n${control.tail}`);
   assert.ok(control.ran >= tags.length, 'the control ran the tagged tests');
-  const caught = (r) => !r.timedOut && r.code !== 0 && r.failed.some(f => f.includes(`[${r.m.tag}]`));
+  // a kill is an ASSERTION failure of a test carrying the tag: a test-level timeout or crash under load is no evidence (ASTF-186)
+  const caught = (r) => !r.timedOut && r.code !== 0 && r.failedByAssertion.some(f => f.includes(`[${r.m.tag}]`));
   for (const r of mutants) t.diagnostic(JSON.stringify({ mutant: r.m.tag, name: r.m.name, caught: caught(r), exit: r.code, failing: r.failed }));
   const survivors = mutants.filter(r => !caught(r)).map(r => `${r.m.tag} ${r.m.name} (exit ${r.code}, failing ${r.failed.join(' | ') || 'none'})`);
   assert.deepEqual(survivors, [], 'every security mutant is caught by a test tagged with its guard');

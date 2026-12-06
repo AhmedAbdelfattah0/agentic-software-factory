@@ -20,6 +20,20 @@ import { tmpdir } from 'node:os';
 import { resourceSnapshot } from './harness.mjs';
 import { spawnSync } from 'node:child_process';
 
+/**
+ * Publish a fixture result file atomically (ASTF-186): write a sibling temp file, then rename it into place, so a
+ * reader that waits for the file to EXIST (and then parses it) can never see a created-but-empty or partial file.
+ * `fsLike` is injected so the same function runs in a test and, via PUBLISH_SRC, inside a child fixture process;
+ * `between` is a hook run after the temp file is complete and before the rename (a test holds the writer there).
+ */
+export function publish(fsLike, file, text, between) {
+  fsLike.writeFileSync(file + '.tmp', text);
+  if (between) between();
+  fsLike.renameSync(file + '.tmp', file);
+}
+/** Source of `publish` for a child process: `const publish = function publish(...)`. One definition, no second copy. */
+export const PUBLISH_SRC = `const publish=${publish};`;
+
 /** Upper bound for any handshake wait. A failure timeout, never a pass condition. */
 export const HANDSHAKE_BOUND_MS = 120000;
 

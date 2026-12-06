@@ -13,6 +13,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as real from './wave.mjs';
 import { planDigest } from './brief.mjs';
+import { importMutant } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, 'wave.mjs');
@@ -737,12 +738,8 @@ const MUTANTS = [
 const NOT_HERE = new Set(process.platform === 'win32' ? ['root-name-trimmed'] : []);
 for (const [name, from, to, killers] of MUTANTS.filter(([n]) => !NOT_HERE.has(n))) {
   test(`wave mutant ${name} is killed by an assertion`, async () => {
-    const src = readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n'); // Windows checkouts are CRLF; the mutation sites are LF
-    assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
-    const file = join(HERE, `wave.mutant-${name}.${process.pid}.mjs`);
-    writeFileSync(file, src.replace(from, to));
+    const { mod, cleanup } = await importMutant(SRC, from, to, name); // a private temp dir, never scripts/ (ASTF-186)
     try {
-      const mod = await import(pathToFileURL(file).href);
       const killed = [];
       for (const k of killers) {
         delete globalThis.__w1;
@@ -750,7 +747,7 @@ for (const [name, from, to, killers] of MUTANTS.filter(([n]) => !NOT_HERE.has(n)
       }
       delete globalThis.__w1;
       assert.ok(killed.length > 0, `mutant ${name} survived: no scenario of ${killers.join(', ')} failed`);
-    } finally { rmSync(file, { force: true }); }
+    } finally { cleanup(); }
   });
 }
 

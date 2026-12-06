@@ -22,6 +22,7 @@ import { startLauncher as realStartLauncher } from './engine-io.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { fixture, primaryReview, secondOpinion, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { acquireLock } from './lib/durable-io.mjs';
+import { importMutant } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -861,6 +862,11 @@ test('ASTF-143 repro (round-6 #2): a failed status read of an adopted running ti
 });
 
 // Source mutants of the supervisor's slot loop: each must die on an assertion of the scenarios above.
+async function loadMutant(t, srcPath, from, to, name) {
+  const { mod, cleanup } = await importMutant(srcPath, from, to, name);
+  t.after(cleanup);
+  return mod;
+}
 const SUP_MUTANTS = [
   ['capacity-ignored', "planAdmissions(view, { capacity: { heavy: slots },", "planAdmissions(view, { capacity: { heavy: 99 },", 'refill'],
   ['same-tick-outcomes-ignored', "const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);", 'const stateNow = (x) => x.state;', 'blocked'],
@@ -880,12 +886,7 @@ const SUP_MUTANTS = [
 ];
 for (const [name, from, to, scenario] of SUP_MUTANTS) {
   test(`supervisor slot mutant ${name} is killed by an assertion`, { skip: SKIP, timeout: 300000 }, async (t) => {
-    const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').replace(/\r\n/g, '\n');
-    assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
-    const file = join(HERE, `supervisor.mutant-${name}.${process.pid}.mjs`);
-    writeFileSync(file, src.replace(from, to));
-    t.after(() => rmSync(file, { force: true }));
-    const mutant = await import(pathToFileURL(file).href);
+    const mutant = await loadMutant(t, join(HERE, 'supervisor.mjs'), from, to, name); // a private temp dir, never scripts/ (ASTF-186)
     await assert.rejects(SLOT[scenario](t, mutant.tick), (e) => e instanceof assert.AssertionError, `mutant ${name} survived ${scenario}`);
   });
 }
