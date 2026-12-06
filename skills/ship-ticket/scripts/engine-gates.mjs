@@ -14,7 +14,7 @@ import { gateRed, gateReview, gateShipReady, specResults, redOwed } from './gate
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { retryEvent, securityEvents, waiverState, classedAuthority, actorClass } from './engine-authority.mjs';
+import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -631,7 +631,7 @@ function derive(E, M, point) {
   if (!rf.ok) return { refusal: gateNo('risk_floor_unavailable', [`risk-floor reassess: ${rf.errors.join(', ')}`]) };
   const rec = T.records[name], records = command && rec ? { [name]: rec } : {}; // nothing to run: a stored record cannot be current
   const v = M.reuse.tkVerdict({ repo, baseSha: T.base_sha, exclusions: S.pinned_exclusions, dagDigest: S.dag_digest.replace(/^sha256:/, ''), entries: [entry],
-    commands: command ? { [name]: command } : {}, records, tests: { globs: T.tests.globs }, bound: T.bound, declaration: T.declaration, reassessed: rf.floor_classes, S }, point);
+    commands: command ? { [name]: command } : {}, records, tests: { globs: T.tests.globs }, bound: T.bound, declaration: T.declaration, reassessed: rf.floor_classes }, point);
   return { c, entry, command, v, classes: rf.floor_classes, classification: rf.classification, digest: command && M.io.commandDigest(command.cmd, command.args) };
 }
 const verdictReasons = (v) => [`test kinds ${v.code}: missing ${[...v.missing_kinds.map(k => `kind:${k}`), ...v.unmapped_items.map(i => `plan:${i}`)].join(', ') || 'none'}`
@@ -661,7 +661,7 @@ export async function ensureEvidence(E, point, expected) {
   const state = d.v.records?.[T.entry];
   if (expected === undefined && d.command && (state === 'absent' || state?.startsWith('stale:'))) return runEvidence(E, M, d, point);
   if (expected !== undefined && d.c.evidence_id !== expected) return gateNo('candidate_moved', [`the evidence identity moved from ${expected} to ${d.c.evidence_id} during the proof`]);
-  return d.v.status === 'pass' ? { ok: true, evidence_id: d.c.evidence_id } : gateNo(d.v.code, verdictReasons(d.v), d.v.code === 'waiver_unauthorized' ? { judgment_point: true } : {});
+  return d.v.status === 'pass' ? { ok: true, evidence_id: d.c.evidence_id } : gateNo(d.v.code, verdictReasons(d.v));
 }
 
 /** V (informational): the verdict over the stored record; never runs, writes or blocks, and is computed only while nothing is live. */
@@ -728,27 +728,26 @@ export const catalogOptions = (ctx) => (ctx.catalogFile ? { catalogPath: ctx.cat
 
 /**
  * Everything a policy-2 decision on `candidate` reads, re-derived per call: the installed catalog, the
- * effective pairs (DAG coverage + trusted addenda), the waivers of this candidate and the freshness
- * tuple (candidate, approved plan digest, catalog digest, effective addendum set).
+ * effective pairs (DAG coverage + trusted addenda) and the freshness tuple (candidate, approved plan
+ * digest, catalog digest, effective addendum set). ASTF-133 (BRD 7.4): no waiver is read; every effective pair is proven.
  */
 export async function securityContext(E, candidate) {
   const sp = await securityPlan();
   const catalog = sp.loadCatalog(catalogOptions(E.ctx));
   const events = securityEvents(E.S);
-  const { waived, unauthorized, unclassed } = waiverState(E.S, events, candidate);
   const tuple = { candidate_id: candidate, plan_digest: E.S.plan_digest, catalog_digest: catalog.ok ? catalog.digest : null,
     addendum_set: events.addenda.map(a => a.addendum_id).sort() };
   // F12a: the approved block (bound by the plan digest) and its dropped pairs still not effective (an addendum reopens one).
   const block = sp.parsePlanSecurityBlock(io.readIfExists(E.P.plan) ?? '');
   const na = pendingNa(block, events);
   const formatMismatch = (block?.policy === 3) !== (E.policy?.semantics?.securityObligations === true);
-  return { sp, catalog, events, waived, unauthorized, unclassed, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
+  return { sp, catalog, events, tuple, block, na, formatMismatch, root: E.ctx.repoRoot };
 }
 const coverageOf = (sec) => ({ catalog_digest: sec.tuple.catalog_digest, addendum_set: [...sec.tuple.addendum_set] });
 const sameTuple = (a, b) => Boolean(a) && ['candidate_id', 'plan_digest', 'catalog_digest'].every(k => a[k] === b[k])
   && JSON.stringify(a.addendum_set) === JSON.stringify(b.addendum_set);
 
-/** F12a: the approved dropped pairs no trusted addendum has made effective (a reopened pair needs a proof or a trusted waiver, not a dropped-pair NOT_APPLICABLE row). */
+/** F12a: the approved dropped pairs no trusted addendum has made effective (a reopened pair needs a proof, not a dropped-pair NOT_APPLICABLE row). */
 export function pendingNa(block, events) {
   if (block?.policy !== 3) return [];
   const effective = new Set(events.pairs.map(pairKey));
@@ -767,11 +766,6 @@ export function securityRefusal(sec) {
   const open = forged.addenda.filter(e => !trustedIds.has(e.addendum_id));
   if (open.length) return gateNo('addendum_required', open.map(e => `SECURITY_ADDENDUM ${e.addendum_id} appeared while dispatched work could run, so it is not owner `
     + 'authority and adds nothing; once status shows nothing live (and no leftover process group of a finished attempt is alive), the owner re-appends it as a distinct line'), jp);
-  if (sec.unauthorized.length) return gateNo('waiver_unauthorized', sec.unauthorized.map(k => `a SECURITY_WAIVER of ${k} appeared while dispatched work could run: `
-    + 'not owner authority; once nothing is live (and no leftover process group of a finished attempt is alive) the owner re-appends a distinct line'), jp);
-  // ASTF-133: a trusted line of another actor class waives nothing; the owner's line (authorized_by "owner" or "owner:<detail>") does
-  if ((sec.unclassed ?? []).length) return gateNo('waiver_unauthorized', sec.unclassed.map(k => `the SECURITY_WAIVER of ${k} is not signed by the owner: `
-    + 'a waiver needs authorized_by "owner" or "owner:<detail>"; the owner appends it'), jp);
   // an id-less non-owner line adds nothing and blocks nothing (no owner line could ever share its id)
   const pendingClass = (sec.events.unclassed ?? []).filter(u => typeof u.addendum_id === 'string' && !trustedIds.has(u.addendum_id));
   if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; the owner appends it (the same addendum_id applies)`), jp);
@@ -799,17 +793,18 @@ export function coverageRefusal(S, sec) {
 
 /**
  * An original review under policy 2: exactly one primary rule_row per effective pair, subject_id
- * '<boundary>:<control>'; NOT_APPLICABLE only for a waived pair; security_outcome NOT_TRIGGERED only
- * when every effective pair is waived.
+ * '<boundary>:<control>'. ASTF-133 (BRD 7.4): an effective pair is never NOT_APPLICABLE (non-applicability
+ * is by evidence only: a dropped pair's cited fact), and security_outcome NOT_TRIGGERED is refused while
+ * any pair is effective.
  */
 export function securityRowsRefusal(p, sec) {
   const rows = p.rule_rows, keys = sec.events.pairs.map(pairKey);
   const wrong = keys.map(k => [k, rows.filter(r => r.subject_id === k).length]).filter(([, n]) => n !== 1);
   if (wrong.length) return gateNo('incomplete_contract', wrong.map(([k, n]) => `primary.rule_rows must hold exactly one row with subject_id ${k} (found ${n})`));
-  const escape = keys.filter(k => rows.find(r => r.subject_id === k).outcome === 'NOT_APPLICABLE' && !sec.waived.includes(k));
-  if (escape.length) return gateNo('security_row_escape', escape.map(k => `${k}: NOT_APPLICABLE needs a trusted SECURITY_WAIVER for this candidate`));
-  if (p.security_outcome === 'NOT_TRIGGERED' && keys.some(k => !sec.waived.includes(k)))
-    return gateNo('security_outcome_escape', ['security_outcome NOT_TRIGGERED while unwaived security pairs are effective']);
+  const escape = keys.filter(k => rows.find(r => r.subject_id === k).outcome === 'NOT_APPLICABLE');
+  if (escape.length) return gateNo('security_row_escape', escape.map(k => `${k}: an effective pair is never NOT_APPLICABLE: its spec must PASS (non-applicability is shown by a cited fact at planning, never accepted at review)`));
+  if (p.security_outcome === 'NOT_TRIGGERED' && keys.length)
+    return gateNo('security_outcome_escape', ['security_outcome NOT_TRIGGERED while security pairs are effective']);
   return naRowsRefusal(p, sec);
 }
 
@@ -817,7 +812,7 @@ export function securityRowsRefusal(p, sec) {
  * F12a accountability: every dropped (not applicable) pair still needs exactly one primary rule_row. NOT_APPLICABLE
  * agrees with its cited fact and its evidence must name a cited path; FAIL disputes the drop (recorded run-wide,
  * see disputedRefusal); PASS is refused (security_row_escape): a dropped pair has no spec, so nothing proves it.
- * security_outcome NOT_TRIGGERED (every effective pair waived) is refused here only for a current primary dropped-pair FAIL
+ * security_outcome NOT_TRIGGERED (no effective pair) is refused here only for a current primary dropped-pair FAIL
  * row; second-opinion and earlier recorded disputes block confirmation and ship-ready instead (disputedRefusal).
  */
 function naRowsRefusal(p, sec) {
@@ -861,20 +856,20 @@ export function recordDisputes(S, disputes, reviewExecution) {
 /**
  * F12a disputed-N/A hard stop: a dropped pair any accepted original review disputed (S.security.disputed_na, kept
  * run-wide so a RETRY review cannot launder it) blocks confirmation and ship-ready until it is EFFECTIVE again: only
- * a trusted SECURITY_ADDENDUM reopens it (then it is proven or waived like any pair) or a re-approved plan (a new run).
+ * a trusted SECURITY_ADDENDUM reopens it (then it is proven like any pair) or a re-approved plan (a new run).
  * Repair and confirmation never clear it. A confirmation adds no dispute (known limitation L2, security-risk.md section 13).
  */
 export function disputedRefusal(S, sec) {
   const effective = new Set(sec.events.pairs.map(pairKey));
   const open = (S.security?.disputed_na ?? []).filter(k => !effective.has(k));
   return open.length ? gateNo('security_na_disputed', open.map(k => `${k}: a reviewer disputed this dropped (not applicable) pair; repair and confirmation `
-    + 'cannot clear it: the owner reopens it with a SECURITY_ADDENDUM (then it is proven or waived like any pair) or re-approves the plan'), { judgment_point: true }) : null;
+    + 'cannot clear it: the owner reopens it with a SECURITY_ADDENDUM (then it is proven like any pair) or re-approves the plan'), { judgment_point: true }) : null;
 }
 
 /** F12a: the obligation matrix of a format-3 run on this security context (null for a format-2 run: unchanged). */
 function obligationsOf(sec) {
   if (sec.block?.policy !== 3) return null;
-  return sec.sp.obligationMatrix(sec.catalog, sec.block, { addenda: sec.events.addenda.flatMap(a => a.pairs.map(pairKey)), waived: sec.waived });
+  return sec.sp.obligationMatrix(sec.catalog, sec.block, { addenda: sec.events.addenda.flatMap(a => a.pairs.map(pairKey)) });
 }
 
 /** Ship-ready's matrix decision: { obligations (null for format 2), refusal (a gate refusal when the matrix does not verify) }. */
@@ -884,14 +879,14 @@ export function shipObligations(sec) {
 }
 
 /**
- * Per effective, unwaived pair: proven when its RED slot (node RED, or the addendum's) holds every
+ * Per effective pair: proven when its RED slot (node RED, or the addendum's) holds every
  * pair spec exactly, the RED still binds (no spec rewritten, base unmoved: the placeholder-file
  * guard), and this candidate's local proof shows each spec 'pass'.
  */
 function controlPairs(E, sec, candidate, given) { // `given`: the spec results of a run not yet bound (B59 failedControls)
   const S = E.S;
   const results = given ?? (S.local_proof?.candidate_id === candidate ? S.local_proof.spec_results ?? [] : []);
-  return sec.events.pairs.filter(p => !sec.waived.includes(pairKey(p))).map(p => {
+  return sec.events.pairs.map(p => {
     const ev = p.addendum ? S.gates.red_addendum?.[`${p.addendum}/${p.node}`] : S.gates.red?.[p.node];
     const red = Boolean(ev) && p.specs.every(s => (ev.specs ?? []).some(x => x.file === s.file && x.name === s.name)) && !redChanges(E, ev);
     const pass = p.specs.every(s => results.some(r => r.file === s.file && r.name === s.name && r.status === 'pass'));
@@ -1023,7 +1018,7 @@ const proveHooks = { runProof, unprovenControls: async (E, candidate) => {
 
 /**
  * B59 (ASTF-183): the failure rows of the controls a proof run of `candidate` did not prove (from its own spec results, before
- * any drift check, so a drop cannot erase them): an effective, unwaived pair
+ * any drift check, so a drop cannot erase them): an effective pair
  * whose RED still binds and whose spec did not pass in it (a pair without binding RED is renewed by gate red, not by a re-run).
  * None when a command of the run never started (its spec is missing because nothing ran: infrastructure).
  */

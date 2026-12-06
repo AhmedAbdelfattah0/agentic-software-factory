@@ -411,7 +411,7 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
-  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); a security waiver stays the owner's).
+  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); no class waives a requirement, BRD 7.4).
   An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Any security review,
   a stale or disputed security review, any FAIL carrying a security finding on any ticket tier, and a `RETRY` for a moved
   base still stop for the owner in this workflow until ASTF-134 (security remediation) and ASTF-135 (base and drift

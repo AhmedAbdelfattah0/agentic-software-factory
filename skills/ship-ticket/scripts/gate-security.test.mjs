@@ -16,9 +16,9 @@
  *   gateRed input.slot {map: 'red'|'red_addendum', key}; red_addendum skips dispatched_before_red.
  *   gateShipReady: current.control_pairs [{boundary, control, proven}] -> 'control_unproven' appended
  *   after every legacy reason, only when the local proof holds; missing += controlKind of each unproven pair.
- * engine-authority.mjs securityEvents(S) -> { pairs, addenda, waivers, forged, conflicts, outside };
- *   waiverState(S, sec, candidate) -> { waived, unauthorized }.
- * run-state.mjs   AUTHORITY_EVENTS gains SECURITY_ADDENDUM and SECURITY_WAIVER (not SECURITY_REASSESSED).
+ * engine-authority.mjs securityEvents(S) -> { pairs, addenda, forged, conflicts, outside }.
+ * run-state.mjs   AUTHORITY_EVENTS gains SECURITY_ADDENDUM (not SECURITY_REASSESSED); a retired waiver line
+ *   (RETIRED_AUTHORITY_EVENTS, ASTF-133) stays refused for a worker and is honoured by nothing.
  * ==================================================================================
  */
 import test from 'node:test';
@@ -140,7 +140,7 @@ test('[S2] no fixture or harness builds a START from the current clock without p
 test('ENGINE_SECURITY_CODES lists exactly the new engine refusal codes', () => {
   assert.deepEqual([...D.ENGINE_SECURITY_CODES].sort(), ['addendum_conflict', 'addendum_outside_contract', 'addendum_required', 'catalog_unavailable',
     'control_unproven', 'reassess_stale', 'reassess_unclassified', 'security_na_disputed', 'security_outcome_escape', 'security_pairs_mismatch', 'security_policy_required',
-    'security_reapproval', 'security_review_stale', 'security_row_escape', 'waiver_unauthorized']);
+    'security_reapproval', 'security_review_stale', 'security_row_escape']);
   assert.ok(Object.isFrozen(D.ENGINE_SECURITY_CODES));
 });
 
@@ -545,12 +545,12 @@ const authS = ({ trusted = [], untrusted = [], coverage = [PAIR], nodes } = {}) 
   authority: { through: 0, trusted: trusted.map(line), untrusted: untrusted.map(e => ({ line: line(e), seq: 1 })) } });
 const ADD = (over = {}) => ({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'add-1', authorized_by: 'owner', reason: 'reassess ADD_CONTROLS',
   pairs: [{ boundary: 'POST-orders', control: 'VAPT-API-02', node: 'api', specs: [SPEC2] }], ...over });
-const WAIVE = (over = {}) => ({ run_id: 'run-1', event: 'SECURITY_WAIVER', boundary: 'GET-orders', control: 'VAPT-API-01', candidate: 'c1',
+const WAIVE = (over = {}) => ({ run_id: 'run-1', event: R.RETIRED_AUTHORITY_EVENTS[1], boundary: 'GET-orders', control: 'VAPT-API-01', candidate: 'c1',
   policy_version: 2, authorized_by: 'owner', reason: 'accepted risk', ...over });
 const ids = (sec) => sec.pairs.map(p => `${p.boundary}:${p.control}`);
 
-test('run-state: SECURITY_ADDENDUM and SECURITY_WAIVER are owner authority (a worker append is refused); SECURITY_REASSESSED is not', () => {
-  assert.ok(R.AUTHORITY_EVENTS.includes('SECURITY_ADDENDUM') && R.AUTHORITY_EVENTS.includes('SECURITY_WAIVER'));
+test('run-state: SECURITY_ADDENDUM is authority and a retired waiver line stays refused for a worker; SECURITY_REASSESSED is not', () => {
+  assert.ok(R.AUTHORITY_EVENTS.includes('SECURITY_ADDENDUM') && R.AUTHORITY_EVENTS.includes(WAIVE().event));
   assert.equal(R.AUTHORITY_EVENTS.includes('SECURITY_REASSESSED'), false);
   const before = `# P\n${R.BEGIN}\n{"event":"START"}\n${R.END}\n`;
   const add = (e) => before.replace(R.END, J(e) + '\n' + R.END);
@@ -587,7 +587,7 @@ test('[S9] securityEvents: addendum_conflict (same id other bytes, pair already 
   assert.deepEqual(ids(bad), ['GET-orders:VAPT-API-01'], 'a refused addendum adds nothing');
 });
 
-test('[S24] securityEvents: an addendum needs authorized_by and a reason (like a waiver); without either it adds nothing (addendum_conflict)', () => {
+test('[S24] securityEvents: an addendum needs authorized_by and a reason; without either it adds nothing (addendum_conflict)', () => {
   for (const over of [{ reason: undefined }, { reason: '' }, { authorized_by: undefined }, { authorized_by: '' }]) {
     const sec = A.securityEvents(authS({ trusted: [ADD(over)] }));
     assert.deepEqual(ids(sec), ['GET-orders:VAPT-API-01'], J(over));
@@ -596,13 +596,8 @@ test('[S24] securityEvents: an addendum needs authorized_by and a reason (like a
   assert.deepEqual(ids(A.securityEvents(authS({ trusted: [ADD()] }))), ['GET-orders:VAPT-API-01', 'POST-orders:VAPT-API-02'], 'the twin with both');
 });
 
-test('[S10] waiverState: effective only when trusted, for the current candidate, for an effective pair; a matching untrusted one is unauthorized', () => {
-  const state = (o) => { const S = authS(o); return A.waiverState(S, A.securityEvents(S), 'c1'); };
-  assert.deepEqual(state({ trusted: [WAIVE()] }), { waived: ['GET-orders:VAPT-API-01'], unauthorized: [] });
-  assert.deepEqual(state({ trusted: [WAIVE({ candidate: 'c0' })] }), { waived: [], unauthorized: [] }, 'another candidate');
-  assert.deepEqual(state({ trusted: [WAIVE({ control: 'VAPT-API-09' })] }), { waived: [], unauthorized: [] }, 'not an effective pair');
-  assert.deepEqual(state({ trusted: [WAIVE({ policy_version: 1 })] }), { waived: [], unauthorized: [] }, 'another policy');
-  assert.deepEqual(state({ trusted: [WAIVE({ authorized_by: '' })] }), { waived: [], unauthorized: [] }, 'no authorizer');
-  assert.deepEqual(state({ untrusted: [WAIVE()] }), { waived: [], unauthorized: ['GET-orders:VAPT-API-01'] });
-  assert.deepEqual(state({ untrusted: [WAIVE({ candidate: 'c0' })] }), { waived: [], unauthorized: [] }, 'a stale forged waiver is irrelevant');
+test('ASTF-133 (a): a legacy waiver line, trusted or untrusted, derives nothing: securityEvents is the one without it', () => {
+  const none = A.securityEvents(authS());
+  for (const o of [{ trusted: [WAIVE()] }, { untrusted: [WAIVE()] }]) assert.deepEqual(A.securityEvents(authS(o)), none, J(o));
+  assert.deepEqual(Object.keys(A).filter(k => /waiver/i.test(k)), [], 'no waiver reader is exported');
 });

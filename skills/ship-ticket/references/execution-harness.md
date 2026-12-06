@@ -370,7 +370,8 @@ reads its caller's plan. This is a shape check under the same-user bound, not au
 plan that omits a stage that exists can defer that stage's row; only the owner's approval of the visible line controls it);
 a new-route signal raised by a client call such as `this.api.get(` stays unclassified (the ticket is Blocked, as before);
 recording an obligation does not enforce deployment. Section 3b status rules are unchanged; [ship.md](ship.md) names the open
-obligation as the route for a deferred future-stage row and keeps the waiver route for every other row.
+obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence
+(there is no waiver route, BRD 7.4).
 
 **Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, opt-in, UNQUALIFIED;
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
@@ -489,10 +490,11 @@ remediation, an overflow FAIL), except that the engine refuses one that would re
 already FAILed review (the work must change first: a review FAIL is a judgment of the work, so
 autonomy is never re-sampling reviewers until one passes); scope stays with the existing
 downstream gates until ASTF-133's recorded technical deviations; an additive `SECURITY_ADDENDUM` (add-only) and a unit's RETRY (same no-re-review rule) take `owner` or
-`factory`; a `UNIT_CLEAR` discards failed check evidence without a change of work and stays the owner's. Reserved for the owner: a security exception, i.e. a
-`SECURITY_WAIVER` of a catalog pair or a `TEST_KIND_WAIVER` (only a requirement the policy lets be
-waived; a protected one is never waived); a non-owner one waives nothing and is reported. The
-orchestrator applies the same rule to the plan-3b `SECURITY_WAIVER` it reads by hand (ship.md). The engine
+`factory`. No class, the owner's included, waives a mandatory requirement (BRD 7.4, ASTF-133): the security waiver,
+the test-kind waiver and the unit clear are retired. Their legacy lines stay parseable in RUN-STATE and state, are
+classified by nothing and authorize nothing, and a worker that appends one is still an ownership violation
+(run-state.mjs `RETIRED_AUTHORITY_EVENTS`). Non-applicability is shown by evidence only (a dropped pair's cited
+fact); a requirement that cannot be met safely blocks only its ticket. The engine
 writes no authority line itself. `authority_model` is a state flag, not a policy version: a state without
 it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules
 are those of the engine copy it pinned at init (ASTF-131). The workflow's own owner stops for a security
@@ -509,13 +511,12 @@ passed to git. The roadmap's S-27 AC3 says the commit is recorded in START, but 
 `init`, in engine state. START is an orchestrator-written RUN-STATE line, and the engine does not
 write it.
 
-This `policy_version` is the engine-state semantics version. It is unrelated to the
-`policy_version: 2` of a `SECURITY_WAIVER` and to `config.securityPolicy` (see [ship.md](ship.md)).
-Only the name is shared.
+This `policy_version` is the engine-state semantics version. It is unrelated to
+`config.securityPolicy` (see [ship.md](ship.md)). Only the name is shared.
 
 Every command that loads the state checks the run's version before anything else, using
 `scripts/engine-policy.mjs` (`policySemantics`). Those commands are `status`, `resume`, `drive`,
-`mark`, `clear-unit`, `rebind` and every `gate`. The carrier's REPAIR authorization and
+`mark`, `rebind` and every `gate`. The carrier's REPAIR authorization and
 `eval.mjs report` make the same check. A version this engine does not support is refused with
 `policy_version_unsupported` and nothing is written. A `gate` reports the refusal as exit 2, and
 every other command exits 1. `eval.mjs report` refuses the whole report, naming the ticket. A
@@ -859,7 +860,7 @@ attempt is ever ended by elapsed time).
 is a verified RUN-STATE append (`run-state.mjs` `runStateAppendOnly`), so a worker that
 edits the narrative is an `ownership_violation`. A worker's verified append is kept
 auditable as a `PLAN_APPENDED` engine event; a worker append of `START`, `DAG_BOUND`,
-`RETRY` or `UNIT_CLEAR`, of a line starting with `{` that is not JSON, or of any line break other than `\n` /
+`RETRY` or any other authority event (a retired one included), of a line starting with `{` that is not JSON, or of any line break other than `\n` /
 `\r\n` is an ownership violation (`run-state.mjs` `workerRunStateAppend`, for engine and carrier
 dispatches alike). RUN-STATE readers split lines on every break a common reader honours (list: [harness-internals.md](harness-internals.md)). A block holding one of those (other than `\r\n`), or a
 `{` line that is not JSON, is `run_state_malformed`: every mutating command refuses until the
@@ -867,10 +868,10 @@ owner normalizes the plan file. So is any marker count other than exactly one BE
 exactly one END (a duplicate or stray END, a second BEGIN, a missing END, a marker inside an
 event's JSON); the carrier's `verifyApproval` refuses the same blocks. The refusal says how to repair the block: in a separate edit, deleting a non-JSON `{` line
 rather than editing it into JSON, then re-appending any owner event as a new, distinct line once
-nothing is live. `RETRY`, `UNIT_CLEAR` and `DAG_BOUND` authority stays the orchestrator's RUN-STATE write,
+nothing is live. `RETRY` and `DAG_BOUND` authority stays the orchestrator's RUN-STATE write,
 and the engine honours an authority line only from
 `state.authority.trusted` (`engine-authority.mjs`). At the start and end of every locked
-command it classifies each new `START`/`DAG_BOUND`/`RETRY`/`UNIT_CLEAR` line: trusted only when no attempt
+command it classifies each new `START`/`DAG_BOUND`/`RETRY`/`SECURITY_ADDENDUM` line (a retired line is not classified): trusted only when no attempt
 (worker, RED runner or proof runner) was started since its last quiescent observation,
 otherwise `untrusted` (listed in `status.authority_untrusted`). Any dispatched code (a worker,
 a RED spec, a proof command) that appends one is therefore never honoured; an owner line
@@ -1019,8 +1020,8 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Factory (Owner when it carries a security finding, until ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling`, `unit_invalidation_storm` persisted by an older engine; D11: no count raises them now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and a `unit_check_failed` before the freeze (`mark failed->pending`); Owner: a post-freeze `unit_check_failed` and a `unit_invalidation_storm` (a `UNIT_CLEAR`, which discards failed evidence) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); the clear stays the owner's ([units.md](units.md)) |
-| any security refusal or waiver ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling` persisted by an older engine; D11: no count raises it now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and a `unit_check_failed` before the freeze (`mark failed->pending`: changed bound work, re-checked automatically); Owner: a post-freeze `unit_check_failed`, which has no in-run route (unchanged failed work is never re-run, ASTF-133), so the ticket is blocked and recovers by a new run | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); a persisted `unit_invalidation_storm` is dropped by `drive`/`resume` ([units.md](units.md)) |
+| any security refusal ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned; none is waived (BRD 7.4), so one that cannot be met safely blocks only its ticket |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
 Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
@@ -1190,8 +1191,8 @@ provider facts, not token budgets.
   (append-only, unique ids, event `PROOF_FAILED`) bound to the code it ran on (candidate and merge base; the base tip beside
   it). An attempt's failure is written and committed where its result first exists, before its runner is retired, so no
   later refusal (`quiescence_unknown`, its own included), drift drop or crash loses it. Its rows: a `testCommands` entry that
-  did not pass; with `config.earlyChecks`, an early check that ran and failed; and (security policy 2) an effective,
-  unwaived control whose RED binds but whose spec the run did not pass (a control evaluation that cannot complete is a
+  did not pass; with `config.earlyChecks`, an early check that ran and failed; and (security policy 2) an effective
+  control whose RED binds but whose spec the run did not pass (a control evaluation that cannot complete is a
   failure too). A command the runner could not start (a spawn error, or a typed refusal before the launcher started) is
   `infrastructure`, and the next gate simply runs it again (no control row comes from a run in which a command never ran);
   anything that ran and did not pass (an exit, a signal, a timeout, a typed refusal) is `verification`. A newer failure of

@@ -275,7 +275,7 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   without one). A re-running `gate prove` runs the entries without a reusable pass and their dependency closure: their declared `after` setups, every entry that declares `after` on a re-run entry, and every setup,
   consumer and teardown of a resource any re-run entry declares. A consumer that passed against an earlier setup
   execution is therefore re-run with the new one, never reused. Under security policy 2 every entry re-runs, and prove
-  (and REVIEW) also refuse `control_unproven` while an effective, unwaived pair spec is not `pass` (skipped, missing or
+  (and REVIEW) also refuse `control_unproven` while an effective pair spec is not `pass` (skipped, missing or
   truncated report), as ship-ready does. A runner that PASSED (an accepted result frame, exit 0, no binding drift) but whose process group
   cannot be proven gone gets one best-effort retire and is then recorded with a `leftover_process` note, its lock released
   (D10); a failing runner (a non-zero exit is a failed check) or one without a valid result whose group cannot be proven

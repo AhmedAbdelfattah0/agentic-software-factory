@@ -170,18 +170,18 @@ test('RC-1 headline rules are pinned: native Plan Mode approval, section 3b, the
   assert.ok(plan.includes('| Component / flow / dependency touched | Risk (technical · security · business · data-integrity · regression) | Check that covers it (test type, security control id, review skill or gate) | Runs when | Re-runs when | Status |'));
   assert.ok(plan.includes('**Status vocabulary:** `verified`, `partially verified`, `unverified`, `failed` (it ran and did not pass), `not applicable`'));
   assert.ok(plan.includes('anything other than `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is a security exception: it blocks SHIP'));
-  assert.ok(flat(ref('ship.md')).includes('`SECURITY_WAIVER` event with `boundary: "plan-3b"`'));
+  assert.ok(flat(ref('ship.md')).includes('No acceptance, the owner\'s included, waives it (BRD 7.4, ASTF-133); a row that cannot be verified safely blocks only this ticket.'), 'ASTF-133: no plan-3b waiver route');
   assert.ok(skill.includes('This list is the single owner of the stop points, by category'));
   // H6 Group O: the stagePolicy open-obligation exception, narrowed, with the risk-acceptance limits kept.
   assert.ok(flat(ref('ship.md')).includes('One exception, on a run with `config.stagePolicy` only: a row that the approved `stage-policy-v1` line defers to a later stage is an OPEN obligation, not an exception and not a waiver.'));
   assert.ok(flat(ref('ship.md')).includes('including any current-stage row, which can never be deferred.'));
   assert.ok(flat(ref('plan.md')).includes('A row deferred to a later stage in an approved `stage-policy-v1` line on a `config.stagePolicy` run is an open obligation instead ([ship.md](ship.md)); a current-stage row is never deferred.'));
   assert.ok(skill.includes('at release (a future-stage row deferred as an open obligation excepted, [references/ship.md](references/ship.md))'));
-  assert.ok(flat(ref('execution-harness.md')).includes('Section 3b status rules are unchanged; [ship.md](ship.md) names the open obligation as the route for a deferred future-stage row and keeps the waiver route for every other row.'));
+  assert.ok(flat(ref('execution-harness.md')).includes('Section 3b status rules are unchanged; [ship.md](ship.md) names the open obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence (there is no waiver route, BRD 7.4).'));
   const risk = flat(ref('security-risk.md'));
   assert.ok(risk.includes('A plan cannot accept risk.'));
   assert.ok(risk.includes('A stage deferral in an approved `stage-policy-v1` line is not a risk acceptance and not a waiver'));
-  assert.ok(risk.includes('The unattended supervisor never writes one.'));
+  assert.ok(risk.includes('Neither can the owner on an effective pair: there is no waiver, and a legacy waiver line in RUN-STATE authorizes nothing.'), 'ASTF-133');
   // H6 Group J: host codes in the judgment table.
   const harness = flat(ref('execution-harness.md'));
   assert.ok(harness.includes('| `host_claims_state_missing` | Owner |'));
@@ -196,7 +196,7 @@ test('RC-1 release and stop rules are pinned where they are executed: ship.md bl
   const skill = flat(load(fileURLToPath(new URL('../SKILL.md', import.meta.url))));
   const stops = skill.slice(skill.indexOf('## When execution may yield'), skill.indexOf('Use **FAIL** for:'));
   assert.ok(stops.length > 500, 'the stop list section was found');
-  assert.ok(flat(ref('ship.md')).includes('Any other status (`planned`, `partially verified`, `unverified`, `failed`, or no status) needs the owner\'s explicit acceptance for this candidate, otherwise `WAIT_FOR_USER`.'));
+  assert.ok(flat(ref('ship.md')).includes('Any other status (`planned`, `partially verified`, `unverified`, `failed`, or no status) blocks SHIP: run or fix the check, or show by evidence that the row does not apply.'));
   assert.ok(flat(ref('plan.md')).includes('`failed` (it ran and did not pass)'));
   assert.ok(stops.includes('an applicable security check in plan section 3b whose status is anything other than `verified` or `not applicable` at release'));
   assert.ok(!stops.includes('a degraded harness at SHIP'));

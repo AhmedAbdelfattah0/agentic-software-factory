@@ -68,7 +68,6 @@ import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
 import { runStateEvents } from './run-state.mjs';
-import { trustedEvents, authorizes } from './engine-authority.mjs';
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -292,15 +291,8 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('');
   const re = S.security?.reassessed;
   out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);
-  // ship.md: "The PR body lists every applicable row that is not verified": the plan-3b waivers recorded for this candidate, and
-  // every stage obligation deferred past this stage (still open)
-  // the engine's TRUSTED authority records only (an untrusted waiver waives nothing, engine-authority.mjs), for exactly this candidate;
-  // ASTF-133: a waiver is the owner's (a factory-signed one waives nothing)
-  let waivers = [];
-  try { waivers = trustedEvents(S, 'SECURITY_WAIVER').filter((w) => w?.candidate === X && w.run_id === t.run_id && w.policy_version === 2
-    && typeof w.reason === 'string' && w.reason.length > 0 && authorizes(S, w.authorized_by, { reserved: true })); } catch { waivers = []; } // the PUBLISHED run's
-  out.push(waivers.length ? `Security rows not verified (waived): ${joinCapped(capList(waivers.map((w) => `${String(w.boundary ?? '?')}:${String(w.control ?? '?')} by ${String(w.authorized_by ?? 'not recorded')}${w.reason ? ` (${String(w.reason).slice(0, 200)})` : ''}`)), '; ')}.`
-    : 'Security rows not verified (waived): none recorded.');
+  // ship.md: "The PR body lists every applicable row that is not verified": every stage obligation deferred past this stage
+  // (still open). ASTF-133 (BRD 7.4): no row is accepted unverified by a waiver, so there is no waived-rows line.
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');
   out.push(open.length ? `Open obligations deferred to a later stage: ${joinCapped(capList(open.map((o) => `${String(o.row ?? '?')} -> ${String(o.deferred_stage ?? '?')}`)), ', ')}.` : 'Open obligations deferred to a later stage: none recorded.', '');
   const limits = firstSection(planText, LIMITS);

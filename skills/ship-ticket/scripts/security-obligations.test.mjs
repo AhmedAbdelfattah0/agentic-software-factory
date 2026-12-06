@@ -46,6 +46,7 @@ import { securityRowsRefusal, disputedRefusal } from './engine-gates.mjs';
 import * as G from './engine-gates.mjs';
 import * as POL from './engine-policy.mjs';
 import * as AUTH from './engine-authority.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
 const J = JSON.stringify;
@@ -310,9 +311,11 @@ test('[S41] accountability: the matrix has one disposition per surface x control
   assert.equal(cell('K:VAPT-API-04').disposition, 'proven');
   assert.equal(cell('A:VAPT-WEB-01').disposition, 'dropped-by-kind');
   assert.equal(m.matrix.length, 3 * GC.catalog.controls.length);
+  // ASTF-133 (BRD 7.4): there is no waived disposition; a legacy `waived` option accepts nothing (every effective pair is proven)
+  assert.equal(SP.DISPOSITIONS.includes('waived'), false);
   const w = ok(SP.obligationMatrix(GC, b, { waived: ['K:VAPT-API-04', 'A:VAPT-API-04'] }));
-  assert.equal(w.matrix.find((c) => `${c.boundary_id}:${c.control_id}` === 'K:VAPT-API-04').disposition, 'waived');
-  assert.equal(w.matrix.find((c) => `${c.boundary_id}:${c.control_id}` === 'A:VAPT-API-04').disposition, 'dropped-by-fact', 'a waiver of a dropped pair is ignored (waivers only accept effective pairs)');
+  assert.deepEqual(w.matrix, m.matrix, 'the same matrix as without it');
+  assert.equal(SP.verifyMatrix([{ ...cell('K:VAPT-API-04'), boundary_id: 'K', control_id: 'VAPT-API-04', disposition: 'waived' }]).code, 'disposition_unknown');
   const re = ok(SP.obligationMatrix(GC, b, { addenda: ['A:VAPT-API-04'] }));
   assert.equal(re.matrix.find((c) => `${c.boundary_id}:${c.control_id}` === 'A:VAPT-API-04').disposition, 'proven', 'an addendum reopens it as an effective pair');
   // excluded-by-change-fact: a control the change facts never select
@@ -351,7 +354,7 @@ test('security-plan.mjs obligations CLI prints the matrix (standalone, no engine
 
 // ------------------------------------------------------------------ engine: rows and the disputed-N/A hard stop (unit)
 const NA = [{ pair_id: 'A:VAPT-API-04', facts: ['persistent_write'], evidence: { persistent_write: 'src/a.ts:saveNothing' } }];
-const sec = (over = {}) => ({ events: { pairs: [{ boundary: 'K', control: 'VAPT-API-04' }] }, waived: [], na: NA, ...over });
+const sec = (over = {}) => ({ events: { pairs: [{ boundary: 'K', control: 'VAPT-API-04' }] }, na: NA, ...over });
 const prim = (naRow, over = {}) => ({ rule_rows: [{ subject_id: 'K:VAPT-API-04', outcome: 'PASS', evidence: 'spec/k.test.mjs' }, ...(naRow ? [naRow] : [])], security_outcome: 'PASS', ...over });
 
 test('[S50] (h) review rows: a dropped pair needs exactly one row; NOT_APPLICABLE must cite its evidence; PASS is security_row_escape; NOT_TRIGGERED never with a dispute', () => {
@@ -367,24 +370,25 @@ test('[S50] (h) review rows: a dropped pair needs exactly one row; NOT_APPLICABL
   assert.equal(securityRowsRefusal({ rule_rows: [{ subject_id: 'A:VAPT-API-04', outcome: 'FAIL', evidence: 'src/a.ts' }], security_outcome: 'NOT_TRIGGERED' }, allNa)?.code, 'security_outcome_escape');
 });
 
-test('[S46] (h) a disputed dropped pair blocks until it is effective again (an addendum); a waiver alone never clears it', () => {
+test('[S46] (h) a disputed dropped pair blocks until it is effective again (an addendum); nothing else clears it', () => {
   const S = { security: { disputed_na: ['A:VAPT-API-04'] } };
   assert.equal(disputedRefusal(S, sec())?.code, 'security_na_disputed');
-  assert.equal(disputedRefusal(S, sec({ waived: ['A:VAPT-API-04'] }))?.code, 'security_na_disputed');
   assert.equal(disputedRefusal(S, sec({ events: { pairs: [{ boundary: 'K', control: 'VAPT-API-04' }, { boundary: 'A', control: 'VAPT-API-04' }] } })), null);
   assert.equal(disputedRefusal({}, sec()), null);
 });
 
-test('(c) a SECURITY_WAIVER of a dropped pair waives nothing and is never "unauthorized" noise; waivers of effective pairs behave as before', () => {
+test('(c) ASTF-133 (a): a legacy waiver line of a dropped or an effective pair, trusted or not, derives nothing and refuses nothing', () => {
   const pair = { boundary: 'K', control: 'VAPT-API-04', node: 'api', specs: [{ file: 'spec/k.test.mjs', name: 'k' }] };
-  const w = (boundary, control) => J({ run_id: 'run-1', event: 'SECURITY_WAIVER', boundary, control, candidate: 'c1', policy_version: 2, authorized_by: 'owner', reason: 'r' });
+  const w = (boundary, control) => J({ run_id: 'run-1', event: RETIRED_AUTHORITY_EVENTS[1], boundary, control, candidate: 'c1', policy_version: 2, authorized_by: 'owner', reason: 'r' });
   const S = (trusted, untrusted = []) => ({ run_id: 'run-1', config: { securityPolicy: 2, controlCoverage: [pair] }, nodes: { api: { id: 'api', writes: ['spec'] } },
     authority: { through: 0, trusted, untrusted: untrusted.map((line) => ({ line, seq: 1 })) } });
-  const st = (x) => AUTH.waiverState(x, AUTH.securityEvents(x), 'c1');
-  assert.deepEqual(st(S([w('A', 'VAPT-API-04')])), { waived: [], unauthorized: [] }, 'a trusted waiver of a dropped pair waives nothing');
-  assert.deepEqual(st(S([], [w('A', 'VAPT-API-04')])), { waived: [], unauthorized: [] });
-  assert.deepEqual(st(S([], [w('K', 'VAPT-API-04')])), { waived: [], unauthorized: ['K:VAPT-API-04'] }, 'a late waiver of an effective pair is still unauthorized');
-  assert.deepEqual(st(S([w('K', 'VAPT-API-04')])), { waived: ['K:VAPT-API-04'], unauthorized: [] });
+  const none = AUTH.securityEvents(S([]));
+  for (const x of [S([w('A', 'VAPT-API-04')]), S([], [w('A', 'VAPT-API-04')]), S([], [w('K', 'VAPT-API-04')]), S([w('K', 'VAPT-API-04')])]) {
+    const ev = AUTH.securityEvents(x);
+    assert.deepEqual(ev, none);
+    assert.equal(G.securityRefusal({ catalog: { ok: true }, events: ev, formatMismatch: false }), null, 'no waiver_unauthorized');
+    assert.equal(securityRowsRefusal({ rule_rows: [{ subject_id: 'K:VAPT-API-04', outcome: 'NOT_APPLICABLE', evidence: 'e' }], security_outcome: 'PASS' }, { events: ev, na: [] })?.code, 'security_row_escape');
+  }
 });
 
 test('policy version: a format-3 run records 3 (4 with test kinds); every other run keeps 1 or 2', () => {
@@ -624,14 +628,14 @@ test('F5 a malformed na_pairs entry is a null parse (typed refusal), never a Typ
 });
 
 test('[S54] formatMismatch: a format-3 block under a run without obligations semantics (or the reverse) is refused at every security gate', () => {
-  const base = { catalog: { ok: true }, events: { conflicts: [], outside: [], forged: { addenda: [] }, addenda: [] }, unauthorized: [] };
+  const base = { catalog: { ok: true }, events: { conflicts: [], outside: [], forged: { addenda: [] }, addenda: [] } };
   assert.equal(G.securityRefusal({ ...base, formatMismatch: true })?.code, 'security_pairs_mismatch');
   assert.equal(G.securityRefusal({ ...base, formatMismatch: false }), null);
 });
 
 test('[S55] ship-ready refuses a format-3 run whose obligation matrix does not verify', () => {
   const block = SP.parsePlanSecurityBlock(OB.planOf(OB.approved3(GC)));
-  const s = { sp: SP, catalog: GC, block, events: { addenda: [] }, waived: [] };
+  const s = { sp: SP, catalog: GC, block, events: { addenda: [] } };
   assert.equal(G.shipObligations(s).refusal, null);
   assert.equal(G.shipObligations({ ...s, block: { ...block, catalog_digest: 'sha256:' + '0'.repeat(64) } }).refusal?.code, 'catalog_invalid');
   assert.equal(G.shipObligations({ ...s, block: { ...block, policy: 2 } }).obligations, null, 'format 2: no matrix at ship-ready');
@@ -1355,7 +1359,11 @@ function x1Outputs(sp, catalog, x) {
     const plan = OB.planOf(f3), base = { plan, catalog, inventory: { surfaces: [] }, changed: { contract_paths: ['**'], files: x.files } };
     const first = sp.reassess({ ...base, classifications: [] });
     const final = sp.reassess({ ...base, classifications: (first.signals ?? []).filter((s) => s.class === null).map((s) => ({ signal_id: s.id, reason: 'reason-only dismissal (X1 differential)' })) });
-    out.rest = [x1Sum(first), x1Sum(final), x1Sum(sp.obligationMatrix(catalog, sp.parsePlanSecurityBlock(plan)))];
+    // ASTF-133 removed the `waived` disposition; S1's captured matrix carried its count, always 0 here (no waiver is passed), so
+    // the S1 shape is restored for the comparison only: every other byte must still equal S1's
+    const m = sp.obligationMatrix(catalog, sp.parsePlanSecurityBlock(plan));
+    const s1Shape = m.ok ? { ...m, counts: Object.fromEntries(Object.entries({ proven: m.counts.proven, waived: 0, ...m.counts })) } : m;
+    out.rest = [x1Sum(first), x1Sum(final), x1Sum(s1Shape)];
   }
   return out;
 }

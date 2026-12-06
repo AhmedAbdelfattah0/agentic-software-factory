@@ -955,7 +955,7 @@ test('meta: SECURITY_CODES equals the codes with a refusing case, each with an a
       () => OB.sel3(GC, [OB.surf('A', 'request-handler', 'src/a.ts', ['persistent_write']), OB.surf('K', 'request-handler', 'src/k.ts')])],
     disposition_unknown: [() => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'accepted-risk' }], { surfaces: ['A'], controls: ['VAPT-API-01'] }),
       () => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }], { surfaces: ['A'], controls: ['VAPT-API-01'] })],
-    disposition_duplicate: [() => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }, { boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'waived' }], { surfaces: ['A'], controls: ['VAPT-API-01'] }),
+    disposition_duplicate: [() => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }, { boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }], { surfaces: ['A'], controls: ['VAPT-API-01'] }),
       () => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }], { surfaces: ['A'], controls: ['VAPT-API-01'] })],
     disposition_missing: [() => SP.verifyMatrix([], { surfaces: ['A'], controls: ['VAPT-API-01'] }),
       () => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }], { surfaces: ['A'], controls: ['VAPT-API-01'] })],

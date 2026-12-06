@@ -10,9 +10,8 @@
  * Opt-in: nothing is required (`not_declared`, exit 0) unless the plan has a `test-triggers:` line or the repository commits
  * `.ship-ticket/test-triggers.json`, read from the BASE commit only (never the tree under check). Plan lines, all from the plan
  * narrative (RUN-STATE excluded): exactly one `test-triggers: <tag>[, <tag>...]` (or `none`); `lifecycle-item: <id> <text>`;
- * `test-waiver: <kind|item id> <reason>` (a requested owner disposition). A waiver NEVER removes a requirement here: it is only
- * reported in `waiver_requested` (not applied, needs trusted approval). Applying one needs the engine's pinned approval record
- * for the selected run (S-01b2); the plan file cannot carry that authority. The `risk_floor:` record line is TRUSTED advisory input as recorded
+ * `test-waiver: <kind|item id> <reason>` (a requested owner disposition). A waiver NEVER removes a requirement: it is only
+ * reported in `waiver_requested` (never applied, by anyone: BRD 7.4, ASTF-133). The `risk_floor:` record line is TRUSTED advisory input as recorded
  * in the approved plan (its base must equal --base; it is not recomputed here; absent = `risk_floor_missing`). Tag convention for test titles:
  * `[kind:<kind id>]` and `[plan:<item id>]`, exact and case-sensitive; one title may carry several.
  * Fail closed: an unknown tag, an unmapped risk class, an unmapped or unverifiable security surface, a malformed line or

@@ -48,8 +48,10 @@ export const SECURITY_MUTANTS = [
     from: 'for (const p of added) { pairs.push(p);', to: 'for (const p of added) {' },
   { tag: 'S9', name: 'addenda: a spec outside its node\'s writes is accepted', file: 'engine-authority.mjs',
     from: '      if (why.contract) { problem = { outside: why.contract }; break; }\n', to: '' },
-  { tag: 'S10', name: 'waivers: an untrusted waiver waives', file: 'engine-authority.mjs',
-    from: 'const waived = [...new Set(sec.waivers.filter(e => match(e) && owned(e))', to: 'const waived = [...new Set([...sec.waivers, ...sec.forged.waivers].filter(e => match(e) && owned(e))' },
+  // ASTF-133 (BRD 7.4): the waiver reader is gone (its mutant 'an untrusted waiver waives' went with it); the guard that survives,
+  // unconditional now, is that an effective pair is never NOT_APPLICABLE whatever line the run state holds
+  { tag: 'S10', name: 'review: an effective pair\'s NOT_APPLICABLE row is accepted (the waiver route reopened)', file: 'engine-gates.mjs',
+    from: "const escape = keys.filter(k => rows.find(r => r.subject_id === k).outcome === 'NOT_APPLICABLE');", to: 'const escape = [];' },
   { tag: 'S11', name: 'C11: a pair RED whose spec changed since still proves', file: 'engine-gates.mjs',
     from: ' && !redChanges(E, ev);', to: ';' },
   { tag: 'S12', name: 'C3: every run is treated as policy 2', file: 'engine-dag.mjs',

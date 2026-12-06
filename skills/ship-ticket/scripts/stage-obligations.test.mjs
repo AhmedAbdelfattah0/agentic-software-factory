@@ -1,5 +1,5 @@
 /**
- * PR-3 (STAB S4-min, plan §7 P6 / §8 P6): stage obligations instead of waivers, and plan-feasibility preflight. Every test
+ * PR-3 (STAB S4-min, plan §7 P6 / §8 P6): stage obligations, and plan-feasibility preflight. Every test
  * here is one §8 P6 negative (tagged [P6-Nx]) or its positive twin, written before the mechanism and shown RED on
  * origin/main 941d15e. The mechanism is opt-in: a DAG without `config.stagePolicy` keeps the frozen semantics ([P6-OFF], [P6-H*]).
  *
@@ -15,7 +15,7 @@
  *   nor a check this run executes; trigger or tracker required; repository-required artifacts declared; every RED/proof spec
  *   NAMED verbatim by a formatted, non-evidence runner entry; every runner command executable; path signal pre-scan of planned
  *   writes (the existing security-plan classifier, unchanged).
- * The engine never writes an authority event (no SECURITY_WAIVER, no authorized_by).
+ * The engine never writes an authority event (no waiver line, no authorized_by).
  * ================================================================================================
  */
 import test from 'node:test';
@@ -27,6 +27,7 @@ import { spawnSync } from 'node:child_process';
 import * as SP from './security-plan.mjs';
 import { POSIX, fixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents } from './engine-test-fixture.mjs';
 import { preflight } from './run-engine.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX only (fake CLI and executable bits)';
 const J = JSON.stringify;
@@ -123,7 +124,7 @@ test('[P6-N2] resume keeps the deferral: a fresh process (status, drive, resume)
   assert.deepEqual(fx.readState().stage.obligations.map((o) => [o.row, o.status]), [['R2', 'open']]);
 });
 
-test('[P6-236] replay: the production row ships as an open obligation; SHIP_READY covers the merge stage only; 0 SECURITY_WAIVER; no authority field written', { skip: WIN_SKIP }, async (t) => {
+test('[P6-236] replay: the production row ships as an open obligation; SHIP_READY covers the merge stage only; no waiver line; no authority field written', { skip: WIN_SKIP }, async (t) => {
   const { fx, cand, sr } = shipped(t);
   assert.equal(sr.out.code, 'ship_ready');
   assert.deepEqual(sr.out.stage, { verified_through: 'merge', obligations_open: ['R2'] });
@@ -132,7 +133,7 @@ test('[P6-236] replay: the production row ships as an open obligation; SHIP_READ
   assert.equal(ready.length, 1);
   assert.equal(ready[0].verified_through, 'merge');
   assert.deepEqual(ready[0].obligations_open, ['R2']);
-  assert.equal(events.filter((e) => e.event === 'SECURITY_WAIVER').length, 0, '0 SECURITY_WAIVER');
+  assert.equal(events.filter((e) => RETIRED_AUTHORITY_EVENTS.includes(e.event)).length, 0, 'no waiver line');
   const all = [...events, ...runLogEvents(fx.engineLog())];
   assert.equal(all.filter((e) => e.event !== 'START' && 'authorized_by' in e).length, 0, 'the engine writes no authority field');
   assert.equal(all.filter((e) => /VERIFIED/.test(e.event ?? '')).length, 0, 'no verification event of any kind');
@@ -214,7 +215,7 @@ test('[P6-N5] a failed CURRENT-stage control can never be deferred: an available
   const sr = red.gate('ship-ready', {});
   assert.notEqual(sr.status, 0, 'a failed local proof is never shipped');
   assert.equal(runStateEvents(red.planFile).filter((e) => e.event === 'SHIP_READY').length, 0);
-  assert.equal(runStateEvents(red.planFile).filter((e) => e.event === 'SECURITY_WAIVER').length, 0);
+  assert.equal(runStateEvents(red.planFile).filter((e) => RETIRED_AUTHORITY_EVENTS.includes(e.event)).length, 0);
 });
 
 test('[P6-N0] a row whose stage does not exist must be declared deferred; the stage policy must be in the approved narrative', { skip: WIN_SKIP }, async (t) => {

@@ -130,7 +130,7 @@ failed|cancelled|stale`, `attempts`, `retries`, fingerprints), `attempts`, `repa
 node, identity: "<provider>:<model>"}` from every real dispatch), `usage`,
 `telemetry_degraded`, `events[]` (sequenced; includes `RESUME`, `INFRA_RETRY`,
 `RED_INVALIDATED` (`ADMISSION_REFUSED` only in runs recorded before ASTF-129); with units also `UNIT_CHECKED`, `UNIT_INVALIDATED`,
-`UNIT_CHECK_RETRY`, `UNIT_CHECK_DROPPED`, `UNIT_RECHECK`, `UNIT_CLEARED`; with unit reviews also `UNIT_REVIEWED`,
+`UNIT_CHECK_RETRY`, `UNIT_CHECK_DROPPED`, `UNIT_RECHECK`, `UNIT_STORM_DROPPED`; with unit reviews also `UNIT_REVIEWED`,
 `UNIT_REVIEW_CYCLE`, `UNIT_REVIEW_RETRY`, `UNIT_REPAIR_ENQUEUED`, `UNIT_REPAIR_RECORDED`,
 `UNIT_REPAIR_BOUND`, `UNIT_REPAIR_UNBOUND`, `UNIT_REPAIR_CANCELLED`, `UNIT_CEILING_RELEASED`) and an outbox for the run-log and RUN-STATE
 sinks.

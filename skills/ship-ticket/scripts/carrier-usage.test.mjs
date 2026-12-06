@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { runStateAppendOnly, workerRunStateAppend, AUTHORITY_EVENTS, prepareDispatch, dispatch, childEnv, verifySubscription, verifyApproval, spawnSpec,
   ownershipViolations, orchestratorPathsChanged, verifyReviewExecution, BILLING_ENV, prepareAgentTask } from './carrier.mjs';
 import { extractUsage, summarizeUsage } from './usage.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { WORKER_FAILURE_BOUND_MS, waitFor, waitForFile, processGone } from './test-wait.test-helper.mjs';
 
 // Real output shapes captured from Claude Code 2.1.318 and Codex CLI 0.166.0 (content trimmed).
@@ -489,11 +490,11 @@ test('runStateAppendOnly accepts only insertions inside the RUN-STATE block', ()
   assert.equal(runStateAppendOnly('# no block\n', '# no block\nmore'), false, 'no markers');
 });
 
-test('workerRunStateAppend: an append-only change is exempt only when it inserts no START, DAG_BOUND, RETRY or UNIT_CLEAR', () => {
+test('workerRunStateAppend: an append-only change is exempt only when it inserts no authority event (a retired one included)', () => {
   const base = '# Plan\n<!-- RUN-STATE:BEGIN -->\n{"event":"START"}\n<!-- RUN-STATE:END -->\n';
   const add = (line) => base.replace('<!-- RUN-STATE:END -->', line + '\n<!-- RUN-STATE:END -->');
   assert.equal(workerRunStateAppend(base, add('{"event":"NOTE"}')), true);
-  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER']);
+  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'SECURITY_ADDENDUM', ...RETIRED_AUTHORITY_EVENTS]);
   for (const ev of AUTHORITY_EVENTS) assert.equal(workerRunStateAppend(base, add(`{"event":"NOTE"}\n  {"event":"${ev}"}`)), false, ev);
   assert.equal(workerRunStateAppend(base, add('{"event":"NOTE"}').replace('# Plan', '# Plan!')), false, 'still append-only first');
 });
@@ -501,7 +502,7 @@ test('workerRunStateAppend: an append-only change is exempt only when it inserts
 for (const [name, script] of [
   ['edits the approved plan outside RUN-STATE', `const p = '.specs/plans/T-1.md'; writeFileSync(p, readFileSync(p, 'utf8').replace('# Plan', '# Plan (worker edit)'));`],
   ['deletes the plan file', `rmSync('.specs/plans/T-1.md');`],
-  ...['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR'].map(ev => [`appends a ${ev} authority event inside RUN-STATE`,
+  ...['START', 'DAG_BOUND', 'RETRY', RETIRED_AUTHORITY_EVENTS[0]].map(ev => [`appends a ${ev} authority event inside RUN-STATE`,
     `const p = '.specs/plans/T-1.md'; writeFileSync(p, readFileSync(p, 'utf8').replace('<!-- RUN-STATE:END -->', '{"event":"${ev}","run_id":"run-1","authorized_by":"owner"}\\n<!-- RUN-STATE:END -->'));`]),
 ]) {
   test('integration: a worker that ' + name + ' is an ownership violation', async (t) => {

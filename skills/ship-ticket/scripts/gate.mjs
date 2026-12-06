@@ -713,7 +713,7 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
     && lp.commands.every((c) => nonEmpty(c?.cmd) && c.result === 'pass');
   if (!proofOk) add('missing_local_proof');
 
-  // Security policy 2: every effective, unwaived (boundary, control) pair the engine derived needs its own
+  // Security policy 2: every effective (boundary, control) pair the engine derived needs its own
   // proof (RED in its slot, spec not rewritten since, named spec 'pass' in this proof). Judged only once
   // the proof holds (the first call must reach the proof run, never loop on it) and after every legacy
   // reason, so a legacy verdict's reasons[0] never changes. Absent for policy-1 runs.

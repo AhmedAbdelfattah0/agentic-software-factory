@@ -472,7 +472,7 @@ test('[R3] engine: a final and a unit confirmation with primary PASS and second-
 // Section B imports (ES imports are hoisted; kept here so section A's lines stay as builder A left them).
 import { writeSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { init, drive, resume, status, mark, gate, rebind, archive, clearUnitCmd, stampAudit, gateAuditFields, AUDIT_REASONS_MAX, AUDIT_TEXT_MAX } from './run-engine.mjs';
+import { init, drive, resume, status, mark, gate, rebind, archive, stampAudit, gateAuditFields, AUDIT_REASONS_MAX, AUDIT_TEXT_MAX } from './run-engine.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { reviewStates } from './engine-unit-review.mjs';
 import { verifyReviewExecution } from './carrier.mjs';
@@ -794,7 +794,6 @@ test('[R5] ctx.now is accepted by every command that takes a context; the CLI ha
   assert.equal((await drive(ctx())).nodes.a.state, 'done');
   assert.equal((await resume(ctx())).run_id, 'run-1');
   await assert.rejects(rebind(ctx({ reason: 'r' })), { code: 'rebind_no_freeze' });
-  await assert.rejects(clearUnitCmd(ctx({ unit: 'u' })), (e) => e.code === 'unit_clear_refused' && /no unit u in the bound DAG/.test(e.message));
   assert.equal((await gate(ctx({ gate: 'review', input: passReview('rx-1', fx.candidate()) }))).code, 'review_accepted');
   assert.match((await archive(ctx())).archive, /run-1-1$/);
   for (const [where, at] of stamps(fx.readState())) assert.ok(c.given.includes(at), `${where}: ${at}`);

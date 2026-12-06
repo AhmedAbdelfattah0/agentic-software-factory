@@ -8,9 +8,11 @@
  * result counts. The stored check evidence is bound to the current fingerprints of the unit's
  * reads and writes, the resolved config.base commit, each node's attempt count and each dependency
  * unit's evidence; its validity is recomputed at every use (the projection is never authority).
- * Wave 2b-i adds the run-wide re-check allowance and the owner clearing path (`clearUnit`, authorized
- * by a trusted RUN-STATE UNIT_CLEAR). D11: the allowance and the invalidation count are telemetry; no
- * count raises a judgment (`parent_ceiling`, `unit_invalidation_storm` are read only in older runs).
+ * Wave 2b-i adds the run-wide re-check allowance. D11: the allowance and the invalidation count are
+ * telemetry; no count raises a judgment. ASTF-133 (BRD 7.4): a failed check is never discarded to re-run
+ * unchanged work; it recovers only when its bound work changes (re-checked automatically). A
+ * `unit_invalidation_storm` an older engine persisted is dropped by unitDrift (no owner action);
+ * `parent_ceiling` is read only in older runs.
  * `E` is run-engine.mjs's command context.
  */
 import { randomUUID } from 'node:crypto';
@@ -20,11 +22,10 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { note, judgment, closure, estimateMs, coded } from './engine-dag.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
-import { trustedEvents, untrustedEvents, authorizes } from './engine-authority.mjs';
 
 /**
  * Default of `config.unitRecheckCeiling`: the reported allowance of unit check re-runs (a unit checked
- * again after a failed, stale or cleared result) per run across ALL units together. D11: telemetry
+ * again after a failed or stale result) per run across ALL units together. D11: telemetry
  * only; spending past it is recorded, never refused.
  */
 export const DEFAULT_UNIT_RECHECK_CEILING = 4;
@@ -142,11 +143,16 @@ const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.c
  * Record the invalidation of every unit whose evidence no longer binds (drive and resume), in
  * dependency order, with its cause; the units of its dependent closure (engine-dag closure()) are
  * invalidated with it. D11: the invalidation count is telemetry; each invalidation is changed bound
- * bytes, so the unit is simply re-checked (no storm judgment).
+ * bytes, so the unit is simply re-checked (no storm judgment). ASTF-133: a `unit_invalidation_storm` an
+ * older engine persisted is dropped here (drive and resume, before any judgment check), recorded as
+ * UNIT_STORM_DROPPED; the unit's evidence and its causes stay, so a stale unit is re-checked and a failed
+ * one keeps its failure until its bound work changes.
  */
 export function unitDrift(E) {
   const { S } = E;
   if (!hasUnits(S)) return;
+  for (const j of S.judgments.filter(x => x.code === 'unit_invalidation_storm')) note(S, 'UNIT_STORM_DROPPED', { unit: j.node });
+  S.judgments = S.judgments.filter(x => x.code !== 'unit_invalidation_storm');
   const states = unitStates(S, E.ctx.repoRoot, E.unitCache ??= {}), all = units(S);
   const invalidate = (u, cause) => {
     const rec = S.unit_checks[u];
@@ -220,14 +226,12 @@ function recordRecheck(E, u) {
   // PR-4b: the one re-check a successor generation authorized for this unit spends no slot of the run-wide ceiling
   if (rec.generation?.recheck === true && rec.generation.evidence === rec.evidence?.id) {
     rec.generation.recheck = false;
-    delete rec.cleared;
     note(S, 'UNIT_RECHECK', { unit: u, kind: 'generation', generation: rec.generation.g, used: S.unit_ceiling?.used ?? 0, limit: ceiling(S).limit });
     return;
   }
   const { limit } = ceiling(S), held = holds(S, u, 'recheck');
-  const kind = rec.cleared ? 'cleared' : rec.evidence?.state === 'failed' ? 'rerun' : 'invalidation';
+  const kind = rec.evidence?.state === 'failed' ? 'rerun' : 'invalidation';
   const n = spendOne(S, { unit: u, kind, seq: S.seq, ...(held ? { reserved: true } : {}) }, held ? 'recheck' : null);
-  delete rec.cleared;
   note(S, 'UNIT_RECHECK', { unit: u, kind, used: n, limit, ...(held ? { reserved: true } : {}) });
 }
 
@@ -378,42 +382,6 @@ export function unverified(E) {
 }
 
 /**
- * The owner clearing path for a unit's dead end: a post-freeze `unit_check_failed` (and a
- * `unit_invalidation_storm` an older engine persisted). It requires a trusted RUN-STATE `UNIT_CLEAR` (engine-authority.mjs,
- * the RETRY model: observed while nothing dispatched could run) of this run naming the unit, the
- * unit's current evidence id as `predecessor`, `authorized_by` and `reason`; an untrusted match is
- * `unit_clear_unauthorized`, none is `unit_clear_refused`. It removes that unit's storm judgment and
- * resets only that unit's evidence and invalidation counter, so the next drive re-checks it. That
- * re-check is recorded against the run's allowance (telemetry; the counter and the unit's completed
- * rounds are never reset). D11: no storm judgment is raised any more; a storm judgment persisted by an
- * older engine is still cleared here. Returns the UNIT_CLEARED record.
- */
-export function clearUnit(E, u) {
-  const { S } = E;
-  if (!hasUnits(S) || !Object.hasOwn(S.unit_checks, u)) throw coded('unit_clear_refused', `no unit ${u} in the bound DAG`);
-  const rec = S.unit_checks[u];
-  const storm = S.judgments.some(j => j.code === 'unit_invalidation_storm' && j.node === u);
-  const failed = rec.evidence?.state === 'failed';
-  if (!storm && !(failed && S.freeze)) throw coded('unit_clear_refused', `unit ${u} is not at a dead end (a post-freeze unit_check_failed or a `
-    + `unit_invalidation_storm)${failed ? '; before the freeze, mark failed->pending one of its nodes' : ''}`);
-  const predecessor = rec.evidence.id;
-  // ASTF-133: a clear DISCARDS a failed check's evidence without a change of work, so it stays the owner's (never re-running failed work until it passes)
-  const match = (e) => e.run_id === S.run_id && e.unit === u && e.predecessor === predecessor
-    && typeof e.authorized_by === 'string' && e.authorized_by.trim() && authorizes(S, e.authorized_by, { reserved: true }) && typeof e.reason === 'string' && e.reason.trim();
-  const clear = trustedEvents(S, 'UNIT_CLEAR').find(match);
-  if (!clear && untrustedEvents(S, 'UNIT_CLEAR').some(match)) throw coded('unit_clear_unauthorized', `a UNIT_CLEAR for ${u} appeared while `
-    + 'dispatched work could run, so it is not owner authority; once status shows nothing live, the owner re-appends a distinct UNIT_CLEAR (e.g. with a timestamp)');
-  if (!clear) throw coded('unit_clear_unauthorized', `clearing unit ${u} needs a RUN-STATE UNIT_CLEAR { run_id: ${S.run_id}, unit: ${u}, `
-    + `predecessor: ${predecessor}, authorized_by, reason } appended by the owner while nothing is live`);
-  const cleared = storm ? ['unit_invalidation_storm'] : ['unit_check_failed'];
-  S.judgments = S.judgments.filter(j => !(j.code === 'unit_invalidation_storm' && j.node === u));
-  const entry = { seq: S.seq, predecessor, cleared, authorized_by: clear.authorized_by, reason: clear.reason };
-  Object.assign(rec, { evidence: null, stale: false, invalidations: 0, cleared: true, clears: [...(rec.clears ?? []), entry] });
-  note(S, 'UNIT_CLEARED', { unit: u, predecessor, cleared, authorized_by: clear.authorized_by });
-  return entry;
-}
-
-/**
  * `mark failed->pending` of node `id`: the other nodes of its unit that failed only because the
  * unit's checks failed return to done (they are not re-run; only `id` spends its retry).
  */
@@ -441,7 +409,7 @@ export function unitProjection(S, root, cache = {}) {
       evidence: ev ? { id: ev.id, state: ev.state, candidate_id: ev.candidate_id, base_commit: ev.binding.base_commit,
         results: ev.results.map(r => ({ name: r.name, result: r.result, exit_code: r.exit_code })), ...(ev.reason ? { reason: ev.reason } : {}) } : null,
       ...(states?.[u].cause ? { stale_cause: states[u].cause } : {}),
-      invalidations: rec.invalidations ?? 0, causes: rec.causes ?? [], ...(rec.clears ? { clears: rec.clears } : {}) }];
+      invalidations: rec.invalidations ?? 0, causes: rec.causes ?? [] }];
   }));
 }
 

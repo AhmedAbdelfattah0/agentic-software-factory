@@ -11,7 +11,7 @@
  * Legacy: a state WITHOUT the key is version 1 and is never back-filled (byte-identical behaviour).
  * Pinning: the semantics a command applies are those of the RUN's version (policySemantics), never
  *   the newest the engine knows; no command rewrites the recorded version.
- * Refusal: every command that loads an existing state (status, resume, drive, mark, clear-unit,
+ * Refusal: every command that loads an existing state (status, resume, drive, mark,
  *   rebind, every gate) refuses a version this engine does not support with
  *   `policy_version_unsupported` (naming both versions), before any other check and without
  *   writing. A present but malformed value (null, string, 0, fraction) is unsupported, not legacy.
@@ -197,7 +197,6 @@ const ENTRY = [
   ['resume', (fx) => fx.cli('resume'), 1],
   ['drive', (fx) => fx.cli('drive'), 1],
   ['mark', (fx) => fx.cli('mark', { node: 'a', transition: 'pending->cancelled', reason: 'policy test' }), 1],
-  ['clear-unit', (fx) => fx.cli('clear-unit', { unit: 'u1' }), 1],
   ['rebind', (fx) => fx.cli('rebind', { reason: 'policy test' }), 1],
   ['gate red', (fx) => fx.gate('red', { node: 'a' }), 2],
   ['gate review', (fx) => fx.gate('review', {}), 2],

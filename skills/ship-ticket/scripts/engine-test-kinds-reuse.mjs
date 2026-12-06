@@ -1,5 +1,5 @@
 /**
- * S-01b2 P4r: runner evidence I/O, the REUSE side (design rev 6 section 3) and the verdict: P2 input and P6 waiver policy
+ * S-01b2 P4r: runner evidence I/O, the REUSE side (design rev 6 section 3) and the verdict: P2 input
  * integration (owner amendment 2026-11-18: base = pure primitives, io = record construction and the shared rules, reuse = this).
  * The shared rules (current context, record schema), the claim (L-ran) and the record side are in `engine-test-kinds-io.mjs`;
  * this module adds no rule of its own beyond the four section 3 conditions, and calls the SAME functions buildRecord calls (I-A).
@@ -18,7 +18,6 @@
  */
 import { kindsForClasses, PROTECTED_TAGS } from './test-kinds.mjs';
 import { testKindsVerdict } from './engine-test-kinds.mjs';
-import { testKindWaivers } from './engine-authority.mjs';
 import { CLAIM, RUNNER, INTEGRITY, refuse, codeOf, refusalOf, own, ownOr, plain, matches, applicable, currentContext, validRecord } from './engine-test-kinds-io.mjs';
 
 /** The four section 3 conditions on a validated copy; `cur` carries the candidate. `{ok:true, evidence}` | `{ok:false, reason}`. */
@@ -60,13 +59,13 @@ export function recordUsable(R, cur) {
   } catch (e) { return { ok: false, reason: 'unavailable', ...refusalOf(e, 'test_kinds_error') }; }
 }
 
-// ---- the verdict (P2 input + P6 waivers; P4r never runs anything) ----
+// ---- the verdict (P2 input; P4r never runs anything; ASTF-133: no waiver removes a requirement) ----
 export const MULTI_ENTRY = 'multi_entry_unsupported_v0';
-const refusedVerdict = ({ code, detail }) => ({ status: 'refused', code, ...(detail ? { detail } : {}), codes: [code], required_kinds: [], required_items: [], protected_kinds: [], missing_kinds: [], unmapped_items: [], waived: [], counts: {}, evidence_id: null, claim: CLAIM, records: {}, voids: {} });
+const refusedVerdict = ({ code, detail }) => ({ status: 'refused', code, ...(detail ? { detail } : {}), codes: [code], required_kinds: [], required_items: [], protected_kinds: [], missing_kinds: [], unmapped_items: [], counts: {}, evidence_id: null, claim: CLAIM, records: {}, voids: {} });
 /**
  * tkVerdict(E, point) -> the P2 verdict plus { evidence_id, claim:'L-ran', records:{<entry>: 'current'|'absent'|'stale:<reason>'}, voids:{runner_uncovered:n} }.
- * CODES (D7): a refused verdict's `code` is a P4r refusal (base REFUSALS), a P2 code (`engine-test-kinds.mjs` CODES), or a P6 waiver
- * code from `testKindWaivers` (e.g. `test_kinds_waiver_state_invalid`), passed through unchanged. A P4r refusal carries `counts: {}`
+ * CODES (D7): a refused verdict's `code` is a P4r refusal (base REFUSALS) or a P2 code (`engine-test-kinds.mjs` CODES),
+ * passed through unchanged. A P4r refusal carries `counts: {}`
  * (nothing was counted) where a P2 verdict carries P2's zero counts; P5r must read `status`/`code`, not the shape of `counts`.
  * `reassessed` is the CALLER's (design 5.2 lists `reassess` as reused by the caller): P4r passes it to P2 and never calls `reassess`.
  * A refusal carries `detail` when one cause is worth naming (`submodule_unsupported_v0`, `path_alias`, `multi_entry_unsupported_v0`).
@@ -75,7 +74,7 @@ const refusedVerdict = ({ code, detail }) => ({ status: 'refused', code, ...(det
  * rule was added for is gone with R-3 (2026-11-19), so dropping this duplicate is a P5r-side decision, not made here.
  * E = { repo, baseSha, exclusions?, dagDigest, entries:[entry], commands:{<name>:{cmd,args}} (the CURRENT substituted commands;
  *       a name may be missing only when its record is), records:{<name>: R}, tests:{globs}, bound, declaration, reassessed:[class],
- *       S (the engine state for waivers), retryAuthorised? }.
+ *       retryAuthorised? }.
  * P2 is called through its REAL interface (the real `kindsForClasses`); held and open repairs are 0 (inert in V0). Never throws.
  */
 export function tkVerdict(E, point) {
@@ -105,15 +104,8 @@ function verdict(E, point) {
   let uncovered = 0;
   const coverSets = [...ctxt.per.values()].map((p) => p.covers);
   for (const p of c.paths) if (matches(testGlobs, p, ctx) && !coverSets.some((cv) => matches(cv, p, ctx))) uncovered++;
-  const S = own(E, 'S');
   const base = { bound: own(E, 'bound'), declaration: own(E, 'declaration'), reassessed: own(E, 'reassessed'), evidence: { kinds: [...kinds].sort(), items: [...items].sort(), unknown_markers: unknown } };
   const deps = { kindsForClasses, protectedTags: [...PROTECTED_TAGS] };
-  const run = (w) => testKindsVerdict({ ...base, waivers: w, state: { point, retry_authorised: ownOr(E, 'retryAuthorised', false) === true, held: 0, open_repairs: 0 } }, deps);
-  const v0 = run({ trusted: [], untrusted: [] });
-  const done = (v) => ({ ...v, evidence_id: c.evidence_id, claim: CLAIM, records: states, voids: { runner_uncovered: uncovered } });
-  if (['test_kinds_error', 'evidence_budget_exceeded'].includes(v0.code)) return done(v0);
-  // P6 owns waiver matching and trust: it needs the REQUIRED and PROTECTED sets P2 just recomputed, and the evidence identity as the candidate
-  const w = testKindWaivers(S, c.evidence_id, { required: [...v0.required_kinds.map((k) => `kind:${k}`), ...v0.required_items.map((i) => `plan:${i}`)], protected: v0.protected_kinds.map((k) => `kind:${k}`) });
-  if (!w.ok) return done({ ...v0, status: 'refused', code: w.code, codes: [w.code] });
-  return done(run({ trusted: w.waived, untrusted: w.unauthorized }));
+  const v = testKindsVerdict({ ...base, state: { point, retry_authorised: ownOr(E, 'retryAuthorised', false) === true, held: 0, open_repairs: 0 } }, deps);
+  return { ...v, evidence_id: c.evidence_id, claim: CLAIM, records: states, voids: { runner_uncovered: uncovered } };
 }
