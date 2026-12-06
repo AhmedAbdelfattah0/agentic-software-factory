@@ -807,6 +807,13 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
     const orig = chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
     if ((orig?.findings ?? []).some((f) => blockingSeverity(f.severity) && !BLOCKER_RESOLUTIONS.has(f.disposition))) add('unresolved_blocker');
   }
+  // ASTF-139 (BRD 4.4, 12.2): the engine derives what the CURRENT classification obliges (a reclassification updates it); absent = not judged here
+  const ob = current.obligations;
+  if (accepted && ob?.reviewers === 2) {
+    const orig2 = chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
+    if (!nonEmpty(orig2?.second_opinion_route)) add('second_review_missing');
+  }
+  if (ob?.debate === true && ob.debate_attested !== true) add('planning_debate_missing');
   if (accepted) {
     const graded = last.graded_artifacts ?? chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original')?.graded_artifacts ?? {};
     for (const [k, digest] of Object.entries(graded)) if (current.artifact_digests?.[k] !== digest) add('artifact_changed');

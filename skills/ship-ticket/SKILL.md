@@ -85,7 +85,7 @@ and execution continues; measurement must never become a new blocker.
 | Phase | Outcome |
 |---|---|
 | **UNDERSTAND** | full tracker specification, startable ticket, detected stack and commands, pinned UI design, review capability preflight |
-| **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate) and Design Contract |
+| **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate, except a recorded explicit low-complexity STANDARD task, see [review](references/review.md) "Risk-proportional review") and Design Contract |
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
 | **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); one bounded challenge exchange on findings only one reviewer reported, before repair; at most one repair and targeted confirmation |
@@ -679,7 +679,7 @@ Load [references/review.md](references/review.md).
 Compute the candidate ID. Dispatch one checklist-backed independent primary
 workflow. For a material full-stack diff, partition frontend, backend and shared
 contract coverage as defined in the review reference; otherwise use one reviewer.
-On every ticket, start the mandatory second opinion (Codex, else Fable)
+On every ticket the Engine's recorded classification decides the review count (see [review](references/review.md) "Risk-proportional review"); when two reviews are owed, start the mandatory second opinion (Codex, else Fable)
 concurrently in a fresh session when resources allow. Both reviews stay blind; findings
 only one reviewer reported then get one bounded challenge exchange before repair
 (review.md "Challenge exchange"), never a repeated review-repair loop.

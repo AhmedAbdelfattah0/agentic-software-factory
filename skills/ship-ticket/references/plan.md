@@ -211,7 +211,7 @@ The YAML header above this body carries (plain text in this template; a debate_p
      review_profile: STANDARD|ELEVATED
      review_profile_reasons: [<evidence-backed trigger>]
      risk_floor: <the `risk-floor.mjs check` record_line (planned paths), or `not declared` when the base has no `.ship-ticket/risk-paths.json` and the plan does not opt into test kinds>
-     classification: complexity=<low|medium|high>   the independent complexity dimension (BRD 4.1); severity is the review profile above; `reassess` raises, never lowers, either
+     classification: complexity=<low|medium|high>   the independent complexity dimension (BRD 4.1); severity is the review profile above; `reassess` raises, never lowers, either. Record `complexity=low` only for a task that is simple and low-risk: with STANDARD severity it is the one case that skips the planning debate and needs a single independent review (BRD 4.4, [review](review.md) "Risk-proportional review"); an omitted value means medium and keeps the full treatment
      risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release; omitted when risk_floor is `not declared`>
      review_timeouts: {primary: 12m, confirmation: 6m}   (optional ESTIMATES, recorded as telemetry only: never a ceiling or a stop; owner D10)
      second_opinion_estimate: 10m   (optional ESTIMATE, recorded as telemetry only: no ceiling, no fallback; owner D10)

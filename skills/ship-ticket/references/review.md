@@ -236,7 +236,20 @@ with at most three minors. More than twelve blockers/majors returns
 `overflow: true` and `outcome: FAIL`; it does not spend time narrating an
 unbounded catalogue.
 
+## Risk-proportional review
+
+The Engine carries one recorded classification for every run (BRD 4.1, `status` shows it as `review_obligations`): severity STANDARD or ELEVATED, complexity low, medium or high. It decides what review is owed (BRD 4.4, 12.2):
+
+- **Explicit low complexity with STANDARD severity:** one independent review, no second opinion and no routine planning debate. The mandatory security, quality and proof checks are unchanged.
+- **Everything else, including a missing or unreadable record, medium or omitted complexity, high complexity and ELEVATED severity:** a planning debate and two independent reviews on different models. The gate refuses `missing_second_opinion` or `second_review_missing` without the second review and `planning_debate_missing` without the debate record.
+
+Before launching a reviewer, read `review_obligations` from `status`: it names the reviewer count and the builder identities (ASTF-128 canonical `<provider>:<model>`). Choose a reviewer model that is not among them and, when two reviews are owed, not the other reviewer's; the gate refuses `reviewer_is_builder` and `reviewers_not_distinct` otherwise, so a duplicate-model launch is wasted work.
+
+Reclassification is automatic and raise-only: the review and ship-ready gates recompute from the changed paths and raise the recorded classification (`CLASSIFICATION_RAISED`), which raises these obligations at once, with no approval. Directory breadth is a reported signal only. A run whose recompute fails is decided strictly for that call and is never stored.
+
 ## The mandatory second opinion
+
+When the classification owes two reviews (every task that is not explicit low + STANDARD):
 
 On every ticket, start Codex in a fresh session, concurrently with the primary
 workflow when resources allow. It is a free-form second opinion, not another rule

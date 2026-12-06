@@ -381,7 +381,7 @@ References inside the attestation are relative to the bundle root; the original
 out-dir paths are provenance only and never locate evidence, so `start-check` in a
 new session verifies from the retained bundle after the scratch directories are
 gone. A failed copy is `WAIT_FOR_USER`, never a START without the retained
-evidence. Every newly approved implementation plan carries `debate_policy: 2`; for
+evidence. Every newly approved implementation plan carries `debate_policy: 2`, except a plan recorded as explicit low complexity with STANDARD severity (`brief.mjs` `isLightPlan`, BRD 4.4), which needs no routine debate; for
 it the attestation hash and resolvable evidence are mandatory. A plan without
 `debate_policy` is legacy only when its START was approved before the S4 cutoff
 (`DEBATE_POLICY_CUTOFF` in `brief.mjs`, finalized at merge).

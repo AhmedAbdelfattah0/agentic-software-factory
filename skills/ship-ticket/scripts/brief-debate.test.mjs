@@ -408,6 +408,16 @@ const startLine = (x, over = {}) => {
 };
 const sc = (text, bundleDir, o = {}) => B.startCheck(text, { runId: 'r1', now: NOW, bundleDir, repo: REPO, ...o });
 
+test('ASTF-139 (BRD 4.4, 5.7): a plan recorded as explicit low + STANDARD needs no planning debate at start-check; anything else still does', () => {
+  const rec = (final, cx) => `risk-floor: floor=STANDARD; classes=none; claimed=${final}; ai=${final}; final=${final}; paths=1; matched=0; base=${'a'.repeat(12)}; head=worktree; declaration=none\n${cx ? `classification: complexity=${cx}\n` : ''}`;
+  const run = (head) => { const narr = head + narrative({ policy: null }); return sc(planText(narr, [JSON.stringify({ run_id: 'r1', event: 'START', approved_plan_digest: digestOf(narr), approved_at: AFTER, approved_by: 'o' })]), null); };
+  assert.deepEqual(codes(run(rec('STANDARD', 'low'))), [], 'explicit low + STANDARD is light');
+  for (const [what, head] of [['no record', ''], ['medium', rec('STANDARD', 'medium')], ['complexity omitted', rec('STANDARD', null)], ['high', rec('STANDARD', 'high')], ['ELEVATED', rec('ELEVATED', 'low')]]) {
+    assert.deepEqual(codes(run(head)), ['debate_policy_missing'], what);
+  }
+  assert.equal(B.isLightPlan(rec('STANDARD', 'low') + rec('STANDARD', 'low')), false, 'two record lines are not a valid record');
+});
+
 test('the S4 cutoff is one parseable constant; before it a plan without debate_policy is legacy, from it on it is refused', () => {
   assert.ok(Number.isFinite(CUT), 'DEBATE_POLICY_CUTOFF parses');
   assert.ok(CUT >= Date.parse('2026-11-22T00:00:00Z'), 'the cutoff is not before the S4 debate itself');

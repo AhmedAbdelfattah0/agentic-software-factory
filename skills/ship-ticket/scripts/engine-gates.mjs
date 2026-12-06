@@ -28,6 +28,7 @@ import { earlyChecksOn } from './engine-dag.mjs';
 import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
+import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 
 export const gateNo = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
@@ -261,12 +262,15 @@ async function reviewGate(E, input, candidate) {
   if (idAt && !idAt.ok) return idAt;
   const tk = await ensureEvidence(E, input.kind === 'confirmation' ? 'F4' : 'F1');
   if (tk && !tk.ok) return tk; // F1/F4 (S-01b2 P5r): before gateReview, so a refusal writes none of the protected fields
+  // ASTF-139 (BRD 4.1, 4.2, 4.4): reclassify upward from the changed paths first, then let the CURRENT classification pick the review count
+  const reclass = await reclassify(E, input.kind === 'confirmation' ? 'F4' : 'F1');
+  const ob = classObligations(reclass.cls);
   const frozen = retry || byGeneration || !S.freeze ? candidate : S.freeze.candidate;
   const { units_consumed: consumedUnits, generation: _generation, ...review } = input;
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
-    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) } });
+    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) } });
   if (!v.ok) return { judgment_point: false, ...v };
   if (unitReviewOn(S)) {
     const stale = finalReviewRefusal(S, input);
@@ -470,7 +474,10 @@ async function shipReadyGate(E, input, candidate) {
   // bound to its base commit, environment and command identities too (the candidate id is a delta digest: a moved base keeps it)
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate);
   if (early) return owed ? { ...early, reasons: [...early.reasons, ...owed.reasons] } : early; // ASTF-124: an owed RED is never hidden
-  const current = { candidate_id: candidate, exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
+  const reclass = await reclassify(E, 'S1');
+  const ob = classObligations(reclass.cls);
+  const current = { candidate_id: candidate, obligations: { reviewers: ob.reviewers, debate: reclass.cls ? ob.debate : false, debate_attested: S.classification?.debate_attested === true },
+    exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
     ...(sec ? { control_pairs: controlPairs(E, sec, candidate) } : {}) };
   let v = gateShipReady({ state: S, current });
   // B59: a proof_diagnosis asks for a fresh run of a held proof even when the stored one is bound (a control-only failure keeps the
@@ -630,7 +637,7 @@ function runnerVersion(repo) {
 /** Everything a decision derives, from scratch: identity, the {files} to run, the command, reassessed classes, the verdict. */
 function derive(E, M, point) {
   const S = E.S, T = S.test_kinds, name = T.entry, entry = flatEntry(name, S.config.testCommands[name]), repo = E.ctx.repoRoot;
-  const cls = T.classification ?? { complexity: 'medium', severity: T.floor.claimed };
+  const cls = S.classification ?? { complexity: 'medium', severity: T.floor.claimed };
   let c;
   try { c = M.io.candidate(repo, T.base_sha, S.pinned_exclusions); } catch (e) { const r = M.io.refusalOf(e, 'evidence_unavailable'); return { refusal: gateNo(r.code, [`test-kind evidence identity: ${r.detail ?? r.code}`]) }; }
   const ctx = { work: 0, max: 1e6, glob: { steps: 0 } }, globs = M.io.matcher([...M.io.BUILTIN_TEST_GLOBS, ...T.tests.globs]), covers = M.io.matcher(entry.covers);
@@ -658,12 +665,6 @@ export async function ensureEvidence(E, point, expected) {
   const d = derive(E, M, point);
   if (d.refusal) return d.refusal;
   if (point !== 'S2') note(S, 'RISK_REASSESSED', { point, classes: d.classes });
-  const was = T.classification;
-  if (!was || was.complexity !== d.classification.complexity || was.severity !== d.classification.severity) { // ASTF-138: automatic, raise-only, no approval
-    T.classification = d.classification;
-    note(S, 'CLASSIFICATION_RAISED', { point, from: was ?? null, to: d.classification });
-    await E.commit();
-  }
   const stored = T.refused && T.refused.evidence_id === d.c.evidence_id && T.refused.command_digest === d.digest ? T.refused : null;
   if (stored) return gateNo(stored.code, [`the evidence run on this identity was refused (${stored.code}, attempt ${stored.attempt_id}); change the candidate to run again`], { judgment_point: TYPED_RUNNER_REFUSALS.has(stored.code) });
   const state = d.v.records?.[T.entry];
