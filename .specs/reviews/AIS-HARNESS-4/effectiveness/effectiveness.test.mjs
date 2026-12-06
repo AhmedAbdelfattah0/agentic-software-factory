@@ -2,7 +2,7 @@
 // Scorer tests run on a tiny made-up catalog (the evaluator is still the one in controls.mjs) and a prereg that
 // reuses the real measures/claim text with a three-finding development set. No test touches the network.
 // The last scorer test checks the real data folder; it fails until the orchestrator adds the data files.
-// Run: node --test skills/vapt/effectiveness.test.mjs
+// Run: node --test .specs/reviews/AIS-HARNESS-4/effectiveness/effectiveness.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, readdirSync, statSync, existsSync, rmSync } from 'node:fs';
@@ -11,14 +11,15 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as C from './controls.mjs';
-import * as E from './fixtures/effectiveness/score.mjs';
-import * as B from './fixtures/effectiveness/build-corpus2.mjs';
-import * as P from './fixtures/effectiveness/prep-local.mjs';
+import * as C from '../../../../skills/vapt/controls.mjs';
+import * as E from './score.mjs';
+import * as B from './build-corpus2.mjs';
+import * as P from './prep-local.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = join(here, '..', '..');
-const effDir = join(here, 'fixtures', 'effectiveness');
+const repoRoot = join(here, '..', '..', '..', '..');
+const vaptSrc = join(repoRoot, 'skills', 'vapt');
+const effDir = here;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const REAL_PREREG = JSON.parse(readFileSync(join(effDir, 'prereg.json'), 'utf8'));
 const tmp = (p) => mkdtempSync(join(tmpdir(), `${p}-`));
@@ -312,10 +313,10 @@ function writeSynthetic() {
   const vdir = join(root, 'skills', 'vapt');
   const eff = join(vdir, 'fixtures', 'effectiveness');
   mkdirSync(eff, { recursive: true });
-  copyFileSync(join(here, 'controls.json'), join(vdir, 'controls.json'));
-  for (const f of ['scenarios.json', 'labels.json', 'manifest.json', 'disagreements.json']) copyFileSync(join(here, 'fixtures', f), join(vdir, 'fixtures', f));
+  copyFileSync(join(vaptSrc, 'controls.json'), join(vdir, 'controls.json'));
+  for (const f of ['scenarios.json', 'labels.json', 'manifest.json', 'disagreements.json']) copyFileSync(join(vaptSrc, 'fixtures', f), join(vdir, 'fixtures', f));
   copyFileSync(join(effDir, 'prereg.json'), join(eff, 'prereg.json'));
-  const catalog = JSON.parse(readFileSync(join(here, 'controls.json'), 'utf8'));
+  const catalog = JSON.parse(readFileSync(join(vaptSrc, 'controls.json'), 'utf8'));
   const ids = catalog.controls.map((c) => c.id);
   const lab = (yes = []) => Object.fromEntries(ids.map((i) => [i, yes.includes(i) ? 'yes' : 'no']));
   const facts = (extra = {}) => ({ facts: { boundaries: ['request-handler'], principals: ['anonymous'], persistent_write: 'unknown', outbound_message: false, recipient_unproven: false, identity_claim_unproven: true, spends_or_reserves_value: false, shared_resource: false, caller_triggered_debit: false, state_transitions: false, plan_gated_feature: false, link_or_token_in_message: false, session_context: false, attempt_limit: false, sensitive_field_write: false, ...extra } });
