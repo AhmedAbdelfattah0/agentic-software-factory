@@ -81,10 +81,10 @@
  * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
  * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -802,6 +802,7 @@ async function stepTicket(J, ctx, t) {
     if (n.command.cmd === 'init') {
       if (!t.dag) return { parked: 'init_dag_not_named' };
       if (t.plan !== `.specs/plans/${t.key}.md`) return { parked: 'init_plan_path_mismatch' }; // init reads the canonical plan: it must be the one the wave verified
+      if (!inWorktreeFile(t, t.plan) || !inWorktreeFile(t, t.dag)) return { parked: 'init_input_invalid' }; // ASTF-144: a FIFO, symlink or foreign path is never read
       return engineRun('init', undefined, ['--dag', resolve(t.worktree, t.dag)]);
     }
     return engineRun(n.command.cmd, n.command.input);
@@ -827,8 +828,24 @@ async function stepTicket(J, ctx, t) {
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
 }
+/** A regular file whose real path is the worktree-relative path itself: lstat never blocks (a FIFO is refused unread), and a symlink anywhere in the path (also a parent) is refused. */
+function inWorktreeFile(t, rel) {
+  try {
+    const p = resolve(t.worktree, rel);
+    return lstatSync(p).isFile() && relative(realpathSync(t.worktree), realpathSync(p)) === relative(resolve(t.worktree), p);
+  } catch { return false; }
+}
 /** The digest of what init would approve (the plan and the DAG bytes): a corrected plan or DAG is a new init op, never a stale refusal. */
-const initDigest = (t) => { const h = createHash('sha256'); for (const f of [t.plan, t.dag]) { try { h.update(readFileSync(resolve(t.worktree, f))); } catch { h.update('?'); } h.update('\0'); } return h.digest('hex').slice(0, 12); };
+const initDigest = (t) => {
+  const h = createHash('sha256');
+  for (const f of [t.plan, t.dag]) {
+    let fd = null; // no symlink, no blocking open, a regular file within the output cap: a swap after inWorktreeFile cannot stall the tick
+    try { fd = openSync(resolve(t.worktree, f), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK); const st = fstatSync(fd); h.update(st.isFile() && st.size <= OUTPUT_CAP ? readFileSync(fd) : '?'); }
+    catch { h.update('?'); } finally { if (fd !== null) closeSync(fd); }
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 12);
+};
 const genSeq = (g) => Number(/^s(\d+)/.exec(String(g))?.[1] ?? -1);
 /**
  * Ops whose proven-no-effect retries re-run the SAME op (PR-6a rearm; owner D11): a publication op (not its probes) and the
