@@ -45,7 +45,7 @@ test('B-08 (PO 2026-12-03): security defect remediation is the Factory\'s: a fac
   const c = fx.candidate();
   const secFail = { review_execution: 'rx-1', kind: 'original', primary: primaryReview(c, { outcome: 'FAIL', security_outcome: 'FAIL',
     findings: [{ id: 'S1', severity: 'major', path: 'src/a.txt' }] }), second_opinion: secondOpinion(c),
-    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'primary', disposition: 'defer' }] } };
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } };
   assert.equal(fx.gate('review', secFail).out?.code, 'review_accepted');
   fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
   assert.equal(fx.gate('review', passReview('rx-2', c)).out?.code, 'retry_unauthorized', 'never a re-review of the same failed work');
@@ -104,7 +104,7 @@ test('B-08: a factory RETRY after an overflow FAIL is routine recovery on change
   const c = fx.candidate();
   const overflow = { review_execution: 'rx-1', kind: 'original', primary: primaryReview(c, { outcome: 'FAIL', overflow: true,
     findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }] }), second_opinion: secondOpinion(c),
-    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'defer' }] } };
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } };
   assert.equal(fx.gate('review', overflow).out?.code, 'review_terminal');
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'reworked');
   fx.appendRunState(retryLine('rx-2', 'rx-1', 'factory:bounded-retry'));
