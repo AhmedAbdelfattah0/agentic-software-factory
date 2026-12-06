@@ -5,7 +5,8 @@
  * appended to `<world>.calls.jsonl`.
  *
  * World: { repo, pr, compare_merge_base, repo_settings, check_runs, runs, jobs: { '<run>-<attempt>': [...] }, annotations,
- *          environments, rules, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
+ *          environments, rules, deployments: [{ id, sha, environment }] (newest first), deployment_statuses: { <id>: [{ state }] } (newest first),
+ *          compare_status: { '<a>...<b>': 'ahead' | 'identical' | 'behind' | 'diverged' }, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
  *          raw: { <path prefix>: body } (that body verbatim, as a 200),
  *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only),
@@ -100,17 +101,22 @@ export function fakeGh(worldFile) {
     if (f === '403-saml') return fail(1, 'gh: Resource protected by organization SAML enforcement. (HTTP 403)');
     if (f) return fail();
     const R = `repos/${W.repo}`;
+    let m;
     const page = (list, key) => (pages ? [{ total_count: list.length, [key]: list }] : { total_count: list.length, [key]: list });
     if (path === `${R}/pulls/${W.pr.number}`) {
       if (W.lose_next_pull) { W.lose_next_pull = false; save(); return fail(); }
       return ok(W.pr);
     }
-    if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base } });
+    // ASTF-158: the project's GitHub deployments (newest first), each one's statuses (newest first) and `compare` between revisions
+    if (path.startsWith(`${R}/deployments?`)) { const e = /[?&]environment=([^&]+)/.exec(path)?.[1]; return ok((W.deployments ?? []).filter((d) => !e || d.environment === decodeURIComponent(e))); }
+    m = /\/deployments\/(\d+)\/statuses/.exec(path);
+    if (m) return ok(W.deployment_statuses?.[m[1]] ?? []);
+    if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)
     if (path.startsWith(`${R}/actions/runs?`)) return ok(page(W.runs.map((r) => ({ head_sha: W.pr.head.sha, conclusion: r.status === 'completed' ? 'success' : null, ...r })), 'workflow_runs'));
-    let m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
+    m = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
     if (m) return ok(page(W.jobs[`${m[1]}-${m[2]}`] ?? [], 'jobs'));
     m = /\/check-runs\/(\d+)\/annotations/.exec(path);
     if (m) return ok(pages ? [W.annotations[m[1]] ?? []] : W.annotations[m[1]] ?? []);

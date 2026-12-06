@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
-  runMerge, runProbe, ghRunner, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
+  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
 import { tick, sweep } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
@@ -1369,4 +1369,143 @@ test('ASTF-157: a validation held because the engine state moved is run again, n
   const rec = journal(dir).ship_ready.T1;
   assert.deepEqual([rec.merge, rec.validation], ['awaiting_owner_merge', { failures: [] }], 'the later validation is the record');
   assert.equal(Object.values(journal(dir).ops).filter((o) => o.op === 'merge.validate').length, 2);
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-158: execute and verify native deployments
+
+const REL = '1'.repeat(40), OLD = '2'.repeat(40), OTHER = '3'.repeat(40);
+/** A world file with the project's own deployments (newest first), their statuses and the revisions' relation to the merge commit. */
+const deployWorld = (t, over = {}) => {
+  const f = join(tmp(t, 'mo-dep-'), 'gh.json');
+  writeFileSync(f, JSON.stringify(greenWorld(over)));
+  return f;
+};
+const verify = (f, obligations = ['production']) => verifyDeployments({ gh: fakeGh(f), repo: REPO, sha: MERGED, obligations });
+const writes = (f) => calls(f).filter((a) => a[0] !== 'api' || a.some((x) => /^(-X|--method|-f|-F|--field|--input)$/.test(x))); // anything but a read-only `gh api <path>`
+
+test('ASTF-158 fixtures: per-PR, batched release, no deployment yet and a failed deployment are four distinct outcomes, each on the exact revision', (t) => {
+  // per-PR: the deployment of the merge commit itself succeeded
+  let f = deployWorld(t, { deployments: [{ id: 1, sha: MERGED, environment: 'production' }], deployment_statuses: { 1: [{ state: 'success' }, { state: 'in_progress' }] } });
+  let r = verify(f);
+  assert.deepEqual([r.state, r.revision, r.environments.production.deployment_id, r.environments.production.sha], ['verified', MERGED, 1, MERGED]);
+  // batched release: a LATER revision that contains the merge commit (compare: ahead) succeeded; an older release does not count
+  f = deployWorld(t, { deployments: [{ id: 3, sha: REL, environment: 'production' }, { id: 2, sha: OLD, environment: 'production' }],
+    deployment_statuses: { 3: [{ state: 'success' }], 2: [{ state: 'success' }] }, compare_status: { [`${MERGED}...${REL}`]: 'ahead', [`${MERGED}...${OLD}`]: 'behind' } });
+  r = verify(f);
+  assert.deepEqual([r.state, r.environments.production.sha], ['verified', REL], 'the release that contains the merge');
+  // no deployment of the revision (the release has not happened, or the project deploys only on demand): pending, never verified, never failed
+  f = deployWorld(t, { deployments: [{ id: 2, sha: OLD, environment: 'production' }], deployment_statuses: { 2: [{ state: 'success' }] }, compare_status: { [`${MERGED}...${OLD}`]: 'behind' } });
+  r = verify(f);
+  assert.deepEqual([r.state, r.environments.production.reason], ['pending', 'other_revision_live'], 'an older release is live: the merge is not what runs yet');
+  assert.equal(verify(deployWorld(t)).state, 'pending', 'no deployment at all');
+  // merged change with a failed deployment (failure and error alike): failed, never verified
+  for (const st of ['failure', 'error']) {
+    f = deployWorld(t, { deployments: [{ id: 1, sha: MERGED, environment: 'production' }], deployment_statuses: { 1: [{ state: st }] } });
+    r = verify(f);
+    assert.deepEqual([r.state, r.environments.production.reason], ['failed', st]);
+  }
+  assert.equal(writes(f).length, 0, 'the observation only reads');
+});
+
+test('ASTF-158: the exact revision and every environment are verified; a different revision, an in-progress or an unreadable deployment is never verified', (t) => {
+  const base = { deployments: [{ id: 1, sha: MERGED, environment: 'production' }], deployment_statuses: { 1: [{ state: 'success' }] } };
+  // every obligation environment must run the revision: staging succeeded, production has nothing
+  assert.deepEqual([verify(deployWorld(t, { ...base, deployments: [{ id: 1, sha: MERGED, environment: 'staging' }] }), ['production', 'staging']).state], ['pending']);
+  assert.equal(verify(deployWorld(t, base), ['production', 'staging']).state, 'pending', 'one environment verified, the other not yet');
+  // an unrelated revision (diverged) never counts, even when it succeeded
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 5, sha: OTHER, environment: 'production' }], deployment_statuses: { 5: [{ state: 'success' }] } })).state, 'pending');
+  // in progress / queued / no status yet: pending
+  for (const statuses of [[{ state: 'in_progress' }], [{ state: 'queued' }], []])
+    assert.equal(verify(deployWorld(t, { ...base, deployment_statuses: { 1: statuses } })).state, 'pending');
+  // a superseded (inactive) deployment is not evidence; the newer release that contains the merge decides
+  const f = deployWorld(t, { deployments: [{ id: 4, sha: REL, environment: 'production' }, { id: 1, sha: MERGED, environment: 'production' }],
+    deployment_statuses: { 4: [{ state: 'failure' }], 1: [{ state: 'inactive' }] }, compare_status: { [`${MERGED}...${REL}`]: 'ahead' } });
+  assert.equal(verify(f).state, 'failed', 'a later release containing the merge failed: not verified by the older one');
+  // unreadable: a failed list, status or compare read is `unreadable` / pending, never a verdict
+  assert.ok(verify(deployWorld(t, { ...base, fail: { [`repos/${REPO}/deployments?`]: true } })).unreadable);
+  assert.equal(verify(deployWorld(t, { ...base, fail: { [`repos/${REPO}/deployments/1/statuses`]: true } })).state, 'pending');
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 3, sha: REL, environment: 'production' }], deployment_statuses: { 3: [{ state: 'success' }] }, fail: { [`repos/${REPO}/compare/`]: true } })).state, 'pending');
+});
+
+test('ASTF-158: a status or task for another environment never satisfies an obligation; a rollback and a later release; reads stay bounded and per environment', (t) => {
+  const ok = [{ state: 'success' }];
+  // a success whose status targets another environment, or a non-deploy task, never verifies this environment
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 1, sha: MERGED, environment: 'production' }], deployment_statuses: { 1: [{ state: 'success', environment: 'staging' }] } })).state, 'pending');
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 1, sha: MERGED, environment: 'production', task: 'migrate' }], deployment_statuses: { 1: ok } })).state, 'pending');
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 1, sha: MERGED, environment: 'production', task: 'deploy' }], deployment_statuses: { 1: [{ state: 'success', environment: 'production' }] } })).state, 'verified');
+  // a rollback: the newest successful deployment does not contain the merge, the merge's own deployment is inactive: pending, never verified
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 6, sha: OLD, environment: 'production' }, { id: 1, sha: MERGED, environment: 'production' }],
+    deployment_statuses: { 6: ok, 1: [{ state: 'inactive' }] }, compare_status: { [`${MERGED}...${OLD}`]: 'behind' } })).state, 'pending');
+  // failed, then a later release that contains the merge succeeds: verified
+  assert.equal(verify(deployWorld(t, { deployments: [{ id: 7, sha: REL, environment: 'production' }, { id: 1, sha: MERGED, environment: 'production' }],
+    deployment_statuses: { 7: ok, 1: [{ state: 'failure' }] }, compare_status: { [`${MERGED}...${REL}`]: 'ahead' } })).state, 'verified');
+  // the compare bound: more than ten distinct unrelated revisions are never read past the bound (pending, not a verdict)
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, sha: (i + 16).toString(16).repeat(20), environment: 'production' }));
+  const f = deployWorld(t, { deployments: many, deployment_statuses: {} });
+  assert.equal(verify(f).state, 'pending');
+  assert.ok(calls(f).filter((a) => /\/compare\//.test(a.join(' '))).length <= 10, 'at most ten compare reads');
+  // each environment is read on its own
+  const g = deployWorld(t, {});
+  verify(g, ['production', 'staging']);
+  assert.equal(calls(g).filter((a) => /deployments\?environment=/.test(a.join(' '))).length, 2);
+});
+
+test('ASTF-158: what is owed after a merge: nothing for no obligation or an owner merge; a verified deployment otherwise', () => {
+  const m = { merge: 'merged', shipped: true };
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: [] }), false, 'the coupling read found none (a no-deploy project)');
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'] }), true);
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: 'unknown' }), true, 'an unread coupling is never assumed none');
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'], deployment: { state: 'failed' } }), true);
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: ['production'], deployment: { state: 'verified' } }), false);
+  assert.equal(deploymentOwed({ ...m, deploy_obligations: 'unknown', observed: 'owner_merge' }), false, 'Manual: the owner merges and deploys');
+  assert.equal(deploymentOwed({ merge: 'awaiting_owner_merge', shipped: true }), false);
+});
+
+const deployOver = (dir) => ({ ...observeDeps(dir), observeDeployment: (input, env, key) => verifyDeployments({ ...input, gh: ghRunner({ ...env, FAKE_GH: join(dir, `gh-${key}.json`), FAKE_GH_DIR: undefined }) }) });
+const deployTick = (dir, over = {}) => deps(dir, { ...deployOver(dir), ...over });
+const deployTicks = async (dir, n, over = {}) => { let out; for (let i = 0; i < n; i++) out = (await tick(opts(dir), deployTick(dir, over))).out; return out; };
+
+test('ASTF-158 (V-07): an Automatic merge with a required deployment is SHIPPED and holds no slot; it is not closed or cleaned until the deployment is verified on the exact revision; failed stays failed; a restart adopts the same deployment and deploys nothing', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', world: { environments: ['production'] } }]);
+  await runWith(dir, 6);
+  let J = journal(dir);
+  assert.deepEqual([J.ship_ready.T1.merge, J.ship_ready.T1.shipped, J.ship_ready.T1.deploy_obligations], ['merged', true, ['production']], JSON.stringify(J.ship_ready.T1));
+  let out = await deployTicks(dir, 2);
+  J = journal(dir);
+  assert.equal(J.ship_ready.T1.deployment.state, 'pending', 'merged is not deployed (BRD 16.5)');
+  assert.deepEqual(out.deployment, { T1: { deployment: 'pending' } });
+  assert.equal(J.ship_ready.T1.cleanup?.reason, 'deployment_pending', 'the local work waits for a verified deployment');
+  assert.ok(!out.slots.held_by.includes('T1'), `deployment monitoring holds no execution slot: ${JSON.stringify(out.slots)}`);
+  assert.equal(Object.values(J.ops).filter((o) => o.ticket === 'T1' && /deploy/.test(o.op)).length, 0, 'no operation: nothing for a slot to count');
+  // the deployment of the merge commit starts and then fails: failed, never closed, kept for recovery
+  setWorld(dir, 'T1', { deployments: [{ id: 11, sha: MERGED, environment: 'production' }], deployment_statuses: { 11: [{ state: 'failure' }] } });
+  await deployTicks(dir, 2);
+  J = journal(dir);
+  assert.deepEqual([J.ship_ready.T1.deployment.state, J.ship_ready.T1.cleanup?.reason], ['failed', 'deployment_failed']);
+  assert.equal(deploymentOwed(J.ship_ready.T1), true);
+  // a repaired deployment of the same revision (a new run) verifies it; the restart (a fresh tick) adopts it and creates nothing
+  setWorld(dir, 'T1', { deployments: [{ id: 12, sha: MERGED, environment: 'production' }, { id: 11, sha: MERGED, environment: 'production' }], deployment_statuses: { 12: [{ state: 'success' }], 11: [{ state: 'inactive' }] } });
+  await deployTicks(dir, 1);
+  const first = journal(dir).ship_ready.T1.deployment;
+  assert.deepEqual([first.state, first.environments.production.deployment_id], ['verified', 12]);
+  await deployTicks(dir, 3);
+  J = journal(dir);
+  assert.deepEqual(J.ship_ready.T1.deployment, first, 'adopted: the same deployment after every later tick');
+  assert.doesNotMatch(J.ship_ready.T1.cleanup?.reason ?? '', /^deployment_/, 'cleanup is no longer held for a deployment once it is verified');
+  assert.equal(deploymentOwed(J.ship_ready.T1), false);
+  const w = calls(join(dir, 'gh-T1.json')).filter((a) => a[0] !== 'api' && !(a[0] === 'pr' && a[1] === 'view')); // the one merge, then reads only
+  assert.deepEqual(w.map((a) => a.slice(0, 2).join(' ')), ['pr merge'], `the Factory merged once and created no deployment: ${JSON.stringify(w)}`);
+});
+
+test('ASTF-158: Manual Delivery after the owner merged: not deployed or closed by the Factory, no deployment read, and cleanup is not held for a deployment', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1', world: { environments: ['production'] } }], { strategy: 'owner' });
+  await runWith(dir, 6);
+  setWorld(dir, 'T1', { pr: mergedPr(dir, 'T1') });
+  await ticks(dir, 3, deployOver(dir));
+  const J = journal(dir);
+  assert.deepEqual([J.ship_ready.T1.merge, J.ship_ready.T1.observed, J.ship_ready.T1.deploy_obligations], ['merged', 'owner_merge', ['production']]);
+  assert.equal(deploymentOwed(J.ship_ready.T1), false, 'the owner delivers: nothing the Factory verifies');
+  assert.equal(J.ship_ready.T1.deployment, undefined, 'a merge is never reported as deployed');
+  assert.ok(!calls(join(dir, 'gh-T1.json')).some((a) => /deployments/.test(a.join(' '))), 'no deployment is read for the owner\'s delivery');
+  assert.doesNotMatch(J.ship_ready.T1.cleanup?.reason ?? '', /^deployment_/, 'Manual delivery never waits for a deployment (BRD 15.7)');
 });

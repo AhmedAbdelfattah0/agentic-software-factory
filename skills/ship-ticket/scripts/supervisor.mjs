@@ -108,7 +108,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 // ---- PR-6b merge (begin) ----
-import { mergeStep, observeOwnerMerge, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+import { mergeStep, observeOwnerMerge, observeDeployment, verifyDeployments, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
 
@@ -237,15 +237,17 @@ export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
  * deployment is still to be verified, remove its local work tree and branch. Re-evaluated every tick until it is `cleaned`, so a
  * deferred cleanup (dirty tree, active ticket) completes by itself once its prerequisite holds, and an
  * interrupted one resumes (workspace-cleanup.mjs looks only at what exists). The outcome is recorded on the ticket's ship_ready
- * record; nothing here reaches the remote branch or the pull request. A required deployment keeps the local work until ASTF-158.
+ * record; nothing here reaches the remote branch or the pull request. A deployment still owed (merge-ops deploymentOwed) keeps the local work until it is verified (ASTF-158).
  */
 export async function cleanupPass(J, manifest, deps, out) {
   for (const t of manifest.tickets) {
     const rec = J.doc.ship_ready[t.key];
     if (rec?.shipped !== true || rec.cleanup?.outcome === 'cleaned' || J.doc.blocked[t.key]) continue;
-    const merged = rec.merge === 'merged', manual = rec.merge === 'awaiting_owner_merge';
-    if (!(manual || (merged && Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0))) {
-      if (merged && rec.cleanup?.reason !== 'deployment_pending') { rec.cleanup = { outcome: 'deferred', reason: 'deployment_pending' }; await J.commit(); }
+    // Manual Delivery never waits for a merge or a deployment (an owner merge, observed, is the owner's); an Automatic merge waits for its verified deployment
+    const merged = rec.merge === 'merged', manual = rec.merge === 'awaiting_owner_merge' || rec.observed === 'owner_merge';
+    if (!(manual || (merged && !deploymentOwed(rec)))) {
+      const why = rec.deployment?.state === 'failed' ? 'deployment_failed' : 'deployment_pending';
+      if (merged && rec.cleanup?.reason !== why) { rec.cleanup = { outcome: 'deferred', reason: why }; await J.commit(); }
       continue;
     }
     // a live op, or a recorded one whose process group is still alive (recorded with a leftover_process note): the work tree is in use
@@ -287,6 +289,7 @@ const defaultDeps = () => ({
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
+  observeDeployment: (input, env) => verifyDeployments({ ...input, gh: ghRunner(env) }), // ASTF-158: the deployment observation (read-only GitHub deployments)
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
@@ -1101,6 +1104,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       for (const t of w.manifest.tickets) {
         if (J.doc.ship_ready[t.key]?.merge !== 'awaiting_owner_merge' || J.doc.blocked[t.key] || stepped.has(t.key)) continue;
         try { out.tickets[t.key] = await observeOwnerMerge(J, ctx, t); } catch (e) { out.tickets[t.key] = { observe_failed: e.code ?? e.message }; }
+      }
+      // ASTF-158: an Automatic merge's deployment is observed after SHIPPED (no slot, op or work tree): one bounded read-only pass per tick
+      for (const t of w.manifest.tickets) {
+        if (!deploymentOwed(J.doc.ship_ready[t.key]) || J.doc.blocked[t.key] || stepped.has(t.key)) continue;
+        try { (out.deployment ??= {})[t.key] = await observeDeployment(J, ctx, t); } catch (e) { (out.deployment ??= {})[t.key] = { observe_failed: e.code ?? e.message }; }
       }
       reconcile();
       await cleanupPass(J, w.manifest, deps, out);

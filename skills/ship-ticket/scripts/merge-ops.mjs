@@ -370,8 +370,8 @@ export function workflowCoupling(text) {
  * those the base tip's or head's workflows name); GitHub enforces each environment's own protection rules, the Factory runs no
  * deployment. `determined` is false when any coupling is unknown: an undeterminable obligation is never assumed absent.
  * OVER-APPROXIMATION (accepted, ASTF-154 review): every repository environment and every named one counts, even one only a
- * manual `workflow_dispatch` deploys to; that only routes tracker closure to the owner, never closes early. Deriving the exact
- * merge-triggered deployment (trigger and target branch) is deployment discovery, ASTF-158 (B35).
+ * manual `workflow_dispatch` deploys to; that never closes early: an environment no merge-triggered deployment reaches stays `pending`
+ * (ASTF-158 observes the deployments that actually exist; it does not narrow this set, which would fail open).
  */
 export function deployCoupling({ environments, workflowTexts, rules }) {
   const coupled = new Set(environments);
@@ -477,6 +477,10 @@ export const PROVIDER_READS = Object.freeze({
   blob: { body: V.obj({ encoding: V.oneOf('base64'), content: V.str, size: V.int }) },
   // a token without push access reads these as null: repo_settings_unreadable, a visible wait (Opus round 4 MINOR-2)
   repo: { body: V.obj({ allow_merge_commit: V.bool, allow_squash_merge: V.bool }) },
+  // ASTF-158: the project's deployments (ONE page, newest first: never the whole history), a deployment's newest status, and the relation of a revision to the merge
+  deployments: { body: V.arr(V.obj({ id: V.int, sha: V.sha, environment: V.nstr, 'task?': V.str })) },
+  deployment_statuses: { body: V.arr(V.obj({ state: V.nstr, 'environment?': V.str })) },
+  deployment_compare: { body: V.obj({ status: V.oneOf('ahead', 'behind', 'identical', 'diverged') }) },
 });
 /** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
 function readValidated(gh, name, path) {
@@ -908,6 +912,88 @@ export async function observeOwnerMerge(J, ctx, t) {
   J.doc.ship_ready[key] = mergedRecord(rec, r.merge_commit_sha);
   await J.commit();
   return { ship_ready: J.doc.ship_ready[key] };
+}
+
+// ------------------------------------------------------------------------------------------------- deployment observation (ASTF-158)
+
+const DEPLOY_LIST_MAX = 20, DEPLOY_COMPARE_MAX = 10; // bounded reads per ticket per tick (they run under the journal lock)
+
+/**
+ * BRD 16.2, 16.4-16.6: is a deployment still to be verified before the delivery is complete? Only an Automatic merge owes one (Manual
+ * Delivery never merges or deploys: a merge the owner made, `observed: 'owner_merge'`, is the owner's). The coupling read recorded no
+ * obligation -> nothing owed (a no-deploy project); any obligation, or an unread coupling (`unknown`), is owed until `deployment`
+ * says `verified`. The one predicate of cleanup, the tick output and ship.md's tracker-closure rule.
+ */
+export const deploymentOwed = (rec) => rec?.merge === 'merged' && rec.observed !== 'owner_merge'
+  && !(Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0) && rec.deployment?.state !== 'verified';
+
+/**
+ * Verify, by the project's own GitHub deployments, that every obligation environment runs the merged revision: one list read
+ * per environment (its newest 20), a `compare` for a deployment of another revision (it counts only when that revision CONTAINS the merge commit:
+ * a batched release, never recency), and the newest status of the deployment that decides. Reads only; the Factory creates no
+ * deployment, so a restart or a repeated tick adopts the same deployment. Never conflates: `verified` (every environment
+ * succeeded on the revision), `failed` (a deployment of the revision failed or errored; re-read, a later one may contain it), and
+ * `pending` (nothing yet: a release still to come, in progress, or unreadable). -> { state, revision, environments } | { unreadable }.
+ */
+export function verifyDeployments({ gh, repo, sha, obligations }) {
+  const R = `repos/${repo}`;
+  const compared = new Map();
+  let compares = 0;
+  const contains = (d) => { // true | false | null (unreadable or over the bound: not decided)
+    if (d.sha === sha) return true;
+    if (!SHA40.test(d.sha ?? '')) return false;
+    if (compared.has(d.sha)) return compared.get(d.sha);
+    if (compares >= DEPLOY_COMPARE_MAX) return null;
+    compares++;
+    const c = readValidated(gh, 'deployment_compare', `${R}/compare/${sha}...${d.sha}`);
+    const v = c.ok ? ['ahead', 'identical'].includes(c.value?.status) : null;
+    compared.set(d.sha, v);
+    return v;
+  };
+  const environments = {};
+  for (const env of obligations) {
+    let found = { state: 'pending', reason: 'awaiting_deployment' };
+    // this environment's own newest deployments (never a window shared with other environments)
+    const list = readValidated(gh, 'deployments', `${R}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOY_LIST_MAX}`);
+    if (!list.ok) return { unreadable: list.reason };
+    for (const d of list.value) {
+      // only the project's own `deploy` task counts (not a migration or another task), on the environment asked for
+      if (d.environment !== env || (d.task !== undefined && d.task !== 'deploy')) continue;
+      const c = contains(d);
+      if (c === null) { found = { state: 'pending', reason: 'unreadable' }; break; }
+      if (!c) { // a newer deployment of another revision that is live means the merge is not what runs (a rollback that left the older one active)
+        const o = readValidated(gh, 'deployment_statuses', `${R}/deployments/${d.id}/statuses?per_page=1`);
+        if (o.ok && o.value[0]?.state === 'success' && !(typeof o.value[0].environment === 'string' && o.value[0].environment !== env)) { found = { state: 'pending', reason: 'other_revision_live', deployment_id: d.id, sha: d.sha }; break; }
+        continue;
+      }
+      const s = readValidated(gh, 'deployment_statuses', `${R}/deployments/${d.id}/statuses?per_page=1`);
+      if (!s.ok || !Array.isArray(s.value)) { found = { state: 'pending', reason: 'unreadable' }; break; }
+      if (typeof s.value[0]?.environment === 'string' && s.value[0].environment !== env) continue; // a status may target another environment
+      const st = s.value[0]?.state;
+      if (st === 'inactive') continue; // superseded by a later deployment (read above, newer) or retired
+      found = { state: st === 'success' ? 'verified' : st === 'failure' || st === 'error' ? 'failed' : 'pending', ...(st === 'success' ? {} : { reason: st ?? 'no_status' }), deployment_id: d.id, sha: d.sha };
+      break;
+    }
+    environments[env] = found;
+  }
+  const all = Object.values(environments);
+  return { state: all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending', revision: sha, environments };
+}
+
+/**
+ * ASTF-158 (BRD 16.2, 16.5, 16.7): observe the deployments an Automatic merge owes, after SHIPPED, holding no slot, op or work tree:
+ * one bounded read-only pass per tick through `verifyDeployments`, recorded on the ship-ready record as `deployment` (rewritten only
+ * on change). Unreadable or an unread coupling (`unknown`) leaves the record as it is: a deployment is never assumed.
+ */
+export async function observeDeployment(J, ctx, t) {
+  const key = t.key, rec = J.doc.ship_ready[key];
+  if (!deploymentOwed(rec) || !Array.isArray(rec.deploy_obligations) || !MERGE_SHA.test(rec.merge_commit_sha ?? '')) return { skipped: 'nothing_to_observe' };
+  const pub = publicationOf(rec.publication);
+  if (!pub.ok) return { skipped: pub.reason };
+  const r = await ctx.deps.observeDeployment({ repo: pub.repo, sha: rec.merge_commit_sha, obligations: rec.deploy_obligations }, ctx.deps.env, key);
+  if (!r || r.unreadable) return { observed: 'unreadable' };
+  if (JSON.stringify(r) !== JSON.stringify(rec.deployment ?? null)) { rec.deployment = r; await J.commit(); }
+  return { deployment: r.state };
 }
 
 /**

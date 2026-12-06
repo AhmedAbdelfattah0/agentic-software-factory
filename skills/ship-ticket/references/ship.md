@@ -276,17 +276,31 @@ applicable delivery obligation is met: the PR is merged and, where a deployment 
 required, the deployment is verified. A deployment is required when the approved
 plan or the ticket's acceptance criteria name one, or when the merge record lists
 a deployment obligation that native policy attaches to the merge
-(`deploy_obligations`; `unknown` counts as required). The Factory has no
-deployment verification step, so a required deployment is verified, and the item
-closed, by the owner.
+(`deploy_obligations`; `unknown` counts as required).
 
-**Temporary limitation, not the target design.** Owner-managed closure when a
-deployment is required exists only because the Factory cannot yet deploy and
-verify a deployment deterministically. The approved final Automatic Merge
-behaviour is fully autonomous: merge, the applicable deployment, deployment
-verification, tracker closure and cleanup. This limitation ends with ASTF-158 (B35,
-"Execute and verify native deployment obligations"); until then a required
-deployment keeps the item open for the owner.
+**Deployment observation (BRD 16.2, 16.4-16.6).** The project's own deployment
+process deploys; the Factory imposes no strategy and creates no deployment. After
+SHIPPED, holding no execution slot, operation or work tree, each supervisor tick makes
+one bounded read-only GitHub pass per merged ticket whose deployment is still owed
+and records it as `ship_ready[<ticket>].deployment`: `verified` only when every
+obligation environment's deployment succeeded on the merge commit itself or on a
+later revision GitHub reports as containing it (a batched release; never by
+recency), `failed` when a deployment of the revision failed (it is read again, a
+later deployment may contain the revision) and `pending` otherwise (a release still
+to come, in progress, or unreadable). A merge is never reported as deployed, and a
+restart adopts the same deployment. Only `verified` meets the obligation. Each
+environment is read from its own newest 20 deployments of the project's `deploy` task;
+the newest deployment containing the revision decides (a later release that failed is
+`failed` although an earlier one is live: conservative, never closes early). The
+Factory dispatches no workflow (BRD 16.4): a release that needs an explicit trigger,
+an environment no merge deploys to (every repository environment is an obligation,
+unnarrowed because narrowing would fail open), a coupling that is `unknown` (also a
+merge recovered after a crash) and a deployment the plan or ticket names but the
+coupling read cannot see stay `pending` or unobserved, and the owner closes the item and
+removes the kept work tree (`git worktree remove`); a newer live deployment of another
+revision keeps the environment `pending`.
+Manual Delivery never merges or deploys, so an owner merge the supervisor observes owes
+the Factory no deployment.
 
 **Local cleanup (BRD 15.7, 15.8).** When a ticket is SHIPPED (manual delivery: the pull
 request is published and its required CI passed; automatic: merged) and no deployment is
@@ -300,8 +314,8 @@ preserves and defers while the tree is dirty or untracked files exist (or edits 
 not hold the branch, or the ticket has a live operation or a live leftover process group; a
 deferred cleanup is retried every tick and an interrupted one resumes. The remote branch and
 the open pull request are never touched. Manual delivery never waits for the owner's merge or
-for a deployment; automatic delivery waits for the merge and a verified deployment (a required or
-unknown deployment keeps the local work until ASTF-158).
+for a deployment; automatic delivery waits for the merge and a verified deployment (a required deployment
+that is pending or failed, or an unknown one, keeps the local work, reason `deployment_pending` or `deployment_failed`).
 
 Git-ignored files are not lost: before removal each one that is not generated output
 (a top-level `node_modules`, `build`, `dist`, `target`, `.venv` and similar cache or build
@@ -316,15 +330,19 @@ work is merged. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor 
 Each ticket has exactly one closer. The PR links every ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
 a merge never closes an item by itself. Under Automatic Merge with no required
-deployment the closer is the Factory's one completion transition after the merge;
-in every other case the closer is the owner, after the merge and any required
-deployment are verified.
+deployment, or whose required deployment the supervisor records `verified`, the closer
+is the Factory's one completion transition (applied by the orchestrator that reads
+`verified` in the supervisor tick output or the journal, when the plan and the acceptance
+criteria name no other deployment); in every other case (Owner Merge, an
+`unknown` coupling) the closer is the owner, after the merge and any required
+deployment are verified. A `pending` or `failed` deployment is never closed.
 
 | Merge mode | PR | Required deployment | Tracker action | Report |
 |---|---|---|---|---|
 | Owner Merge | open, CI green | any | move to the workflow's review or awaiting-merge state when one exists, otherwise add a comment; never the completed state | `PR open, CI green, awaiting owner merge` (`awaiting_owner_merge`) |
 | Automatic Merge | merged | none | the one completion transition | `PR merged, tracker closed` |
-| Automatic Merge | merged | required | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |
+| Automatic Merge | merged | required, `verified` | the one completion transition | `PR merged, deployment verified, tracker closed` |
+| Automatic Merge | merged | required, `pending`, `failed` or `unknown` | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |
 | either | not merged (CI red, merge prevented or parked) | any | none | the reason |
 
 The report line states what the tracker shows when it is written: on a resume,
