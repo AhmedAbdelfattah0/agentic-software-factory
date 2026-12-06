@@ -1030,8 +1030,7 @@ test('mutation: every mutant is killed by a real assertion failure (never by a l
   try { writeFileSync(join(dir, 'e.mjs'), crlf); assert.equal(loadMutationSource(join(dir, 'e.mjs')), src['measure/events.mjs'], 'a CRLF checkout anchors the same'); }
   finally { rmSync(dir, { recursive: true, force: true }); }
   assert.equal(classify(runMutant({ root: SCRIPTS, testRel, env: CHILD_ENV })).verdict, 'survived', 'the unmutated tree passes in the harness');
-  // Directory fsync does not exist on win32 (the test above skips it there), so its two mutants cannot be killed there.
-  const bad = [], queue = MUTANTS.filter(([f, name]) => !(process.platform === 'win32' && f === 'run-log-io.mjs' && /directory fsync/.test(name)));
+  const bad = [], queue = [...MUTANTS];
   const worker = async () => {
     for (let m = queue.shift(); m; m = queue.shift()) {
       const [f, name, from, to] = m;
