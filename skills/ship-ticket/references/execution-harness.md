@@ -329,13 +329,17 @@ kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are r
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
 warns, asks for approval or interrupts on an overrun. **A confirmed stall is not an overrun** (ASTF-148, BRD 17.1, 17.3): a
 live worker attempt (engine recovery: `reconcile`, `resume`, `drive`) or a live supervisor agent or engine op is cancelled only when its
-group is positively identified as ours (`groupIdentity` verified; anything else is never signalled) AND every operation-specific
-progress signal, its group's CPU time, its output size, the owned paths (engine) or the engine's own records and live workers (supervisor op),
-has been unchanged for the quiet window (`STALL_QUIET_MS`, a window of observed silence: any change restarts it, an unreadable signal is
-never a stall, the observation persists on the attempt or op). A cancelled worker is `no_progress`, its locks released, and it takes the node's
-existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op is reconciled from the
-engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing exponential pacing; an agent leg: `failed`, retried on the
-provider pacing). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
+group is positively identified as ours (`groupIdentity` verified, checked again at the moment of the signal; anything else is never signalled) AND
+every operation-specific progress signal has been unchanged for the quiet window (`STALL_QUIET_MS`): the CPU time of the work in its process tree
+(the groups its members started, found by parentage; the durable launcher's own sampler is not work and is excluded), the owned paths (the engine's
+snapshot; the supervisor's modified and untracked files by size and mtime), and for an engine op the engine's records and its live workers. Any
+change restarts the window, an unreadable signal is never a stall, and a gap between observations of more than half the window (a sleeping host)
+restarts it too; the observation persists on the attempt or op. A cancelled worker is `no_progress`, its locks released, and it takes the node's
+existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op also cancels the groups its
+members started, then is reconciled from the engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing
+exponential pacing; an agent leg: `failed`, retried on the provider pacing). A second consecutive cancelled stall of the same engine command with an
+unchanged input state parks the ticket (`no_progress`) until that state changes, so an equivalent unsuccessful launch is never repeated and no count
+ceiling exists. Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends

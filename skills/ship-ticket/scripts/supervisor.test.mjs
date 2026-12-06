@@ -475,22 +475,24 @@ test('D10: a drive 100x past its recorded duration estimate is never killed by t
 // ------------------------------------------------------------------------------------------------- ASTF-148: progress, not time
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-const driveOp = (dir, key) => Object.values(journal(dir).ops).find((o) => o.ticket === key && o.op === 'drive');
+const driveOps = (dir, key) => Object.values(journal(dir).ops).filter((o) => o.ticket === key && o.op === 'drive');
 const driveCount = (dir, key) => count(dir, (e) => e.kind === 'drive' && e.ticket === key);
+const killAll = (dir) => { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } };
+/** Tick `n` times, `step` ms apart on the injected clock (an observation gap over half the window restarts it). */
+async function silentTicks(dir, clock, over, n, step) { for (let i = 0; i < n; i++) { clock.now += step; await tick(opts(dir), worldDeps(dir, over)); } }
 
-test('ASTF-148: a hung drive whose every signal stays silent is cancelled after the quiet window; the retry is paced (no immediate equivalent relaunch) and an independent ticket ships meanwhile', { skip: SKIP }, async (t) => {
+test('ASTF-148: a hung drive whose every signal stays silent is cancelled after the quiet window; the retry is paced, a second identical stall parks, and an independent ticket ships meanwhile', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }, { key: 'B' }], { slots: 2 });
-  let now = 5_000_000;
-  const over = { now: () => now, stallQuietMs: 60_000, groupCpu: () => '0:00.01', fingerprint: () => 'fp' };
+  t.after(() => killAll(dir));
+  const clock = { now: 5_000_000 };
+  const over = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp' };
   for (let i = 0; i < 20 && !journal(dir)?.ship_ready?.B; i++) { await tick(opts(dir), worldDeps(dir, over)); await sleepMs(150); }
   assert.ok(journal(dir).ship_ready.B, 'the independent ticket shipped while A hangs');
   await waitFor(() => driveCount(dir, 'A') === 1, 'A drive started');
-  const a1 = driveOp(dir, 'A');
-  t.after(() => { try { process.kill(-a1.pgid, 'SIGKILL'); } catch { /* gone */ } });
-  now += 59_000; await tick(opts(dir), worldDeps(dir, over));
+  const [a1] = driveOps(dir, 'A');
+  await silentTicks(dir, clock, over, 2, 25_000);
   assert.ok(alive(a1.pgid), 'silent but inside the quiet window: never cancelled');
-  now += 100_000_000; // however much time passes, the cancel needs the SILENCE to have been observed over the window
-  await tick(opts(dir), worldDeps(dir, over));
+  await silentTicks(dir, clock, over, 1, 25_000);
   assert.equal(alive(a1.pgid), false, 'a confirmed stall: its verified group is cancelled');
   const rec = journal(dir).ops[a1.op_id];
   assert.equal(rec.state, 'recorded');
@@ -500,41 +502,76 @@ test('ASTF-148: a hung drive whose every signal stays silent is cancelled after 
   assert.equal(paced.held, 'admission', JSON.stringify(paced));
   assert.equal(paced.cause, 'no_progress');
   assert.equal(driveCount(dir, 'A'), 1, 'paced: not relaunched inside the back-off');
-  now += 61_000; await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => driveCount(dir, 'A') === 2, 'the paced retry ran');
-  const a2 = Object.values(journal(dir).ops).filter((o) => o.ticket === 'A' && o.op === 'drive').find((o) => o.op_id !== a1.op_id);
-  t.after(() => { try { process.kill(-a2.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  clock.now += 61_000; await tick(opts(dir), worldDeps(dir, over));
+  await waitFor(() => driveCount(dir, 'A') === 2, 'the first paced retry ran');
+  await silentTicks(dir, clock, over, 4, 25_000); // observed, then cancelled again
+  const second = driveOps(dir, 'A').find((o) => o.op_id !== a1.op_id);
+  await waitFor(() => journal(dir).ops[second.op_id].state === 'recorded', 'the second stall cancelled');
+  clock.now += 3_600_000; // the back-off is long over: the evidence, not the clock, decides now
+  const parked = (await tick(opts(dir), worldDeps(dir, over))).out.tickets.A;
+  assert.equal(parked.parked, 'no_progress', JSON.stringify(parked));
+  assert.equal(driveCount(dir, 'A'), 2, 'an equivalent third launch is not made');
+  const changed = await tick(opts(dir), worldDeps(dir, { ...over, fingerprint: () => 'fp-after-owner-change' }));
+  assert.notEqual(changed.out.tickets.A?.parked, 'no_progress', 'a changed input state launches again');
 });
 
-test('ASTF-148: a slow drive that makes progress (CPU time, output or an owned path) is never cancelled, however long; an unidentifiable group is never signalled whatever its silence', { skip: SKIP }, async (t) => {
+test('ASTF-148: a drive that makes progress (CPU time, or an owned path) is never cancelled, however long; an unidentifiable group is never signalled whatever its silence', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }]);
-  let now = 5_000_000, cpu = 0, fp = 0;
-  const over = (x) => ({ now: () => now, stallQuietMs: 1000, fingerprint: () => `fp${fp}`, ...x });
-  await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => '0:00.01' })));
+  t.after(() => killAll(dir));
+  const clock = { now: 5_000_000 };
+  let cpu = 0, fp = 0;
+  const over = (x) => ({ now: () => clock.now, stallQuietMs: 60_000, fingerprint: () => `fp${fp}`, ...x });
+  await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => '1:0.01' })));
   await waitFor(() => driveCount(dir, 'A') === 1, 'drive started');
-  const a1 = driveOp(dir, 'A');
-  t.after(() => { try { process.kill(-a1.pgid, 'SIGKILL'); } catch { /* gone */ } });
-  for (let i = 0; i < 3; i++) { now += 1_000_000; await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => `0:00.${String(++cpu).padStart(2, '0')}` }))); }
-  for (let i = 0; i < 3; i++) { now += 1_000_000; fp++; await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => '0:00.99' }))); } // an owned path moves
-  for (let i = 0; i < 3; i++) { now += 1_000_000; await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => null }))); } // an unreadable signal
+  const [a1] = driveOps(dir, 'A');
+  await silentTicks(dir, clock, over({ groupCpu: () => `1:0.${String(++cpu).padStart(2, '0')}` }), 6, 25_000); // CPU moves, for 2.5x the window
+  const moving = [];
+  for (let i = 0; i < 6; i++) { clock.now += 25_000; fp++; await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => '1:0.99' }))); moving.push(alive(a1.pgid)); } // an owned path moves
+  await silentTicks(dir, clock, over({ groupCpu: () => null }), 6, 25_000); // an unreadable signal
   assert.ok(alive(a1.pgid), 'progress or an unreadable signal is never a stall');
   assert.equal(journal(dir).ops[a1.op_id].state, 'acted');
   const J = journal(dir); J.ops[a1.op_id].leader_start = 'not the recorded leader'; writeFileSync(journalFile(dir), JSON.stringify(J)); // no longer attributable
-  for (let i = 0; i < 3; i++) { now += 1_000_000; await tick(opts(dir), worldDeps(dir, over({ groupCpu: () => '0:00.99' }))); }
+  await silentTicks(dir, clock, over({ groupCpu: () => '1:0.99' }), 6, 25_000);
   assert.ok(alive(a1.pgid), 'a group whose identity cannot be verified is never signalled');
+});
+
+test('ASTF-148: the REAL CPU signal of a live durable launch is flat while its work is silent (the launcher\'s own sampler is not progress), so a hung drive is detectable', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }]);
+  t.after(() => killAll(dir));
+  await tick(opts(dir), worldDeps(dir));
+  await waitFor(() => driveCount(dir, 'A') === 1, 'drive started');
+  const [a1] = driveOps(dir, 'A');
+  const { groupCpu } = await import('./engine-quiesce.mjs');
+  const readings = new Set();
+  for (let i = 0; i < 4; i++) { readings.add(groupCpu(a1.pgid)); await sleepMs(1100); } // several launcher sampler periods
+  assert.equal(readings.size, 1, `flat while silent: ${[...readings].join(' | ')}`);
+  assert.notEqual([...readings][0], null);
+});
+
+test('ASTF-148: cancelling a stalled wrapped drive also cancels the detached group it started (nothing survives holding the run lock); the cancel is reconciled before any relaunch', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang_detached' } }]);
+  t.after(() => { killAll(dir); try { process.kill(Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  const clock = { now: 5_000_000 };
+  const over = { now: () => clock.now, stallQuietMs: 60_000, fingerprint: () => 'fp' };
+  await tick(opts(dir), worldDeps(dir, over));
+  await waitFor(() => existsSync(join(dir, 'detached-A.pid')), 'detached child started');
+  const child = Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8'));
+  const [a1] = driveOps(dir, 'A');
+  await silentTicks(dir, clock, over, 4, 25_000);
+  assert.equal(alive(a1.pgid), false);
+  await waitFor(() => { try { process.kill(child, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 'the detached group it started is gone');
+  assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
 });
 
 test('ASTF-148: a hung review leg is cancelled on its silence and retried on the provider pacing, never Blocked', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
-  let now = 5_000_000;
-  const over = { now: () => now, stallQuietMs: 60_000, groupCpu: () => '0:00.01', fingerprint: () => 'fp' };
+  t.after(() => killAll(dir));
+  const clock = { now: 5_000_000 };
+  const over = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp' };
   await tick(opts(dir), worldDeps(dir, over));
   await waitFor(() => count(dir, (e) => e.kind === 'agent' && e.leg === 'primary') >= 1, 'primary leg started');
-  const leg = () => Object.values(journal(dir).ops).find((o) => o.spec_kind === 'agent' && o.route?.role !== 'second_opinion' && /primary/.test(o.op_id));
-  const o1 = leg();
-  t.after(() => { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
-  await tick(opts(dir), worldDeps(dir, over)); // the first observation
-  now += 100_000; await tick(opts(dir), worldDeps(dir, over));
+  const o1 = Object.values(journal(dir).ops).find((o) => o.spec_kind === 'agent' && /primary/.test(o.op_id));
+  await silentTicks(dir, clock, over, 4, 25_000);
   assert.equal(alive(o1.pgid), false);
   const rec = journal(dir).ops[o1.op_id];
   assert.deepEqual([rec.result.outcome, rec.result.cause], ['failed', 'no_progress']);
@@ -545,7 +582,7 @@ test('ASTF-148: a ticket whose worktree is gone while its ops are unsettled park
   const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }, { key: 'B' }], { slots: 2 });
   await tick(opts(dir), worldDeps(dir));
   await waitFor(() => driveCount(dir, 'A') === 1, 'A drive started');
-  const a1 = driveOp(dir, 'A');
+  const [a1] = driveOps(dir, 'A');
   t.after(() => { try { process.kill(-a1.pgid, 'SIGKILL'); } catch { /* gone */ } });
   rmSync(join(dir, 'wt', 'A'), { recursive: true, force: true });
   let out;

@@ -108,16 +108,34 @@ function unverifiedLeader(a) {
 }
 
 /**
- * ASTF-148 (BRD 17.1, 17.3): PROGRESS evidence of a live group, never elapsed time alone. CPU seconds consumed by every member of
- * process group `pgid` (`ps cputime`, one string per sample; null when unreadable or on Windows). A group that burns CPU is working.
+ * ASTF-148 (BRD 17.1, 17.3): the process TREE of group `pgid`: the group itself plus every group started by one of its members (a
+ * wrapped command runs in its own detached group, as does a worker an engine launched), found by parentage. `cpu` is the CPU time
+ * of the work in it, one string per sample, EXCLUDING each group's durable-launcher leader (it runs a resource sampler of its own
+ * whose CPU moves every second whether or not the work does) and any `ps`; a lone leader is the work and is counted. null when
+ * unreadable (and on Windows). A tree that burns CPU is working; one whose CPU is flat is a candidate stall, never proof of one.
  */
-export function groupCpu(pgid, run = spawnSync) {
+export function groupTree(pgid, run = spawnSync) {
   if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return null;
-  const r = run('ps', ['-axo', 'pgid=,cputime='], { encoding: 'utf8', timeout: 5000 });
+  const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,cputime=,comm='], { encoding: 'utf8', timeout: 5000 });
   if (r.status !== 0 || typeof r.stdout !== 'string') return null;
-  const mine = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => Number(c[0]) === pgid);
-  return mine.length ? mine.map((c) => c[1]).join(',') : null;
+  const rows = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 5 && [0, 1, 2].every((k) => Number.isInteger(Number(c[k]))))
+    .map((c) => ({ pid: Number(c[0]), ppid: Number(c[1]), pgid: Number(c[2]), cpu: c[3], comm: c.slice(4).join(' ') }));
+  const groups = new Set([pgid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    const pids = new Set(rows.filter((x) => groups.has(x.pgid)).map((x) => x.pid));
+    for (const x of rows) if (pids.has(x.ppid) && !groups.has(x.pgid)) { groups.add(x.pgid); grew = true; }
+  }
+  const members = rows.filter((x) => groups.has(x.pgid));
+  if (!members.some((x) => x.pgid === pgid)) return null;
+  const isPs = (x) => /(^|\/)ps$/.test(x.comm);
+  const work = members.filter((x) => !isPs(x) && !(x.pid === x.pgid && members.some((y) => y.pgid === x.pgid && y.pid !== x.pid && !isPs(y))));
+  return { groups: [...groups].filter((g) => g !== pgid), cpu: work.map((x) => `${x.pid}:${x.cpu}`).sort().join(',') };
 }
+/** Progress evidence of a live group: the CPU time of its tree's work (see groupTree). */
+export const groupCpu = (pgid, run = spawnSync) => groupTree(pgid, run)?.cpu ?? null;
+/** The groups started by members of group `pgid` (children of a verified group, found by parentage), deepest first. */
+export const descendantGroups = (pgid, run = spawnSync) => (groupTree(pgid, run)?.groups ?? []).reverse();
 /**
  * The quiet window: a live attempt or op whose EVERY progress signal (group CPU, output growth, owned-path state, the engine's own
  * records) is unchanged for this long is a confirmed stall. Not a duration limit: any signal that moves restarts it, and an
@@ -129,8 +147,9 @@ export const STALL_QUIET_MS = 30 * 60 * 1000;
  * (null when any could not be read: unknown is never a stall). -> { rec, stalled }. Pure.
  */
 export function observeProgress(prev, sig, now, quietMs = STALL_QUIET_MS) {
-  if (sig == null || prev?.sig !== sig) return { rec: { sig: sig ?? null, since: now }, stalled: false };
-  return { rec: prev, stalled: now - prev.since >= quietMs };
+  // a gap since the last observation longer than half the window (a sleeping host, a long pause) says nothing about the silence in it
+  if (sig == null || prev?.sig !== sig || !Number.isFinite(prev.at) || now - prev.at > quietMs / 2) return { rec: { sig: sig ?? null, since: now, at: now }, stalled: false };
+  return { rec: { ...prev, at: now }, stalled: now - prev.since >= quietMs };
 }
 
 /** SIGTERM then SIGKILL the group, waiting for it to go; returns the final liveness (null when unknowable). */

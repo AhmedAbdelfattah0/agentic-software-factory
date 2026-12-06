@@ -582,9 +582,10 @@ test('ASTF-148 a worker whose every signal stays silent for the quiet window is 
   let now = 1_000_000;
   const over = { progressClock: () => now, stallQuietMs: 60_000, groupCpu: () => '0:00.10' };
   assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'first observation: live');
-  now += 59_000;
+  now += 25_000; await (await fx.engine()).resume(fx.ctx(over));
+  now += 25_000;
   assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'silent but inside the window: never cancelled');
-  now += 100_000; // far past it: still only the silence counts, and it has lasted
+  now += 25_000; // the silence has now been observed for longer than the window
   const r = await (await fx.engine()).resume(fx.ctx(over));
   assert.equal(r.nodes.a.state, 'pending', 'cancelled and re-queued');
   const [a1] = attemptsOf(fx);
@@ -608,7 +609,8 @@ test('ASTF-148 a cancelled stall that had written is a judgment point like any d
   let now = 1_000_000;
   const over = { progressClock: () => now, stallQuietMs: 1000, groupCpu: () => '0:00.10' };
   await (await fx.engine()).resume(fx.ctx(over));
-  now += 5000;
+  for (let i = 0; i < 2; i++) { now += 400; await (await fx.engine()).resume(fx.ctx(over)); }
+  now += 400;
   const r = await (await fx.engine()).resume(fx.ctx(over));
   assert.equal(r.nodes.a.state, 'failed');
   assert.equal(attemptsOf(fx)[0].status, 'no_progress');
@@ -626,12 +628,12 @@ test('ASTF-148 a slow worker that makes progress (CPU time, or an owned path) is
   t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
   let now = 1_000_000, cpu = 0;
   const over = (extra) => ({ progressClock: () => now, stallQuietMs: 60_000, ...extra });
-  for (let i = 0; i < 4; i++) { // the group's CPU time moves between observations
-    now += 1_000_000;
+  for (let i = 0; i < 6; i++) { // the group's CPU time moves between observations, for 3x the window
+    now += 25_000;
     assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => `0:00.${String(++cpu).padStart(2, '0')}` })))).nodes.a.state, 'running', `cpu step ${i}`);
   }
-  for (let i = 0; i < 4; i++) { // a constant CPU reading, but an owned path moves between observations
-    now += 1_000_000;
+  for (let i = 0; i < 6; i++) { // a constant CPU reading, but an owned path moves between observations
+    now += 25_000;
     writeFileSync(join(fx.repo, 'src', 'a.txt'), `partial ${i}`);
     assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.50' })))).nodes.a.state, 'running', `path step ${i}`);
   }
@@ -649,13 +651,13 @@ test('ASTF-148 an unreadable signal is never a stall, and a group that cannot be
   const pgid = attemptsOf(fx)[0].pgid;
   t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
   let now = 1_000_000;
-  const over = (extra) => ({ progressClock: () => now, stallQuietMs: 1000, ...extra });
-  for (let i = 0; i < 3; i++) { now += 1_000_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => null }))); }
+  const over = (extra) => ({ progressClock: () => now, stallQuietMs: 60_000, ...extra });
+  for (let i = 0; i < 6; i++) { now += 25_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => null }))); }
   assert.equal(groupGone(pgid), false, 'unreadable CPU time: no stall');
   const S = JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
   S.attempts[0].leader_start = 'a different start time'; // the leader no longer matches what was recorded: not attributable
   writeFileSync(fx.stateFile(), JSON.stringify(S));
-  for (let i = 0; i < 3; i++) { now += 1_000_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' }))); }
+  for (let i = 0; i < 6; i++) { now += 25_000; await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' }))); }
   assert.equal(groupGone(pgid), false, 'an unidentified group is protected whatever its silence');
   assert.equal(attemptsOf(fx)[0].status, 'launched', 'and its attempt is left exactly as it was: no judgment, no failed node');
   assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' })))).nodes.a.state, 'running');
