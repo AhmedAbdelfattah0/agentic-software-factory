@@ -384,7 +384,12 @@ Give every finding one disposition:
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
 | `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
-| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve |
+| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve; not a gate disposition (the gate refuses it) |
+
+The gate accepts only these actions (a `human waiver` is never taken from a reconciliation
+record), requires non-blank `evidence` on every row except `fix` (which needs the finding's
+path), and refuses `reject — out of scope` on a blocker or major (`invalid_disposition`); SHIP_READY
+also refuses such a finding in the accepted chain (`unresolved_blocker`).
 
 A disposition row carries `finding_id` and `source` (`primary` or the second opinion's
 route); `id`s are unique per reviewer.

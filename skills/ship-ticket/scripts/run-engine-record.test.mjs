@@ -233,7 +233,7 @@ const soConfirmation = (outcome) => ({ route: 'codex', reviewer_identity: 'codex
 const CASES = [
   ['pass', original(), {}],
   ['pass, second-opinion FAIL rejected', original({ second_opinion: second({ outcome: 'FAIL', findings: [{ id: 'S1' }] }),
-    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject' }] } }), {}],
+    reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } }), {}],
   ['fail with repair', original({ primary: primary({ outcome: 'FAIL', findings: [FINDING] }),
     reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } }), {}],
   ['overflow terminal', original({ primary: primary({ outcome: 'FAIL', overflow: true }) }), {}],
@@ -245,7 +245,7 @@ const CASES = [
 /** gateReview results on main@888df9e (before W3-record) for CASES, in order: exact bytes, key order included. */
 const BASE_RESULTS = [
   '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"original","outcome":"PASS","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":"codex","graded_artifacts":{},"fix_findings":[],"findings":[],"write_set":[],"overflow":false}}',
-  '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"original","outcome":"PASS","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":"codex","graded_artifacts":{},"fix_findings":[],"findings":[{"id":"S1","source":"codex","severity":"unknown","paths":[],"disposition":"reject"}],"write_set":[],"overflow":false}}',
+  '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"original","outcome":"PASS","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":"codex","graded_artifacts":{},"fix_findings":[],"findings":[{"id":"S1","source":"codex","severity":"unknown","paths":[],"disposition":"reject — factually wrong"}],"write_set":[],"overflow":false}}',
   '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"original","outcome":"FAIL","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":"codex","graded_artifacts":{},"fix_findings":["F1"],"findings":[{"id":"F1","source":"primary","severity":"major","paths":["src/a.mjs"],"disposition":"fix"}],"write_set":["src/a.mjs"],"overflow":false},"repair":{"review_execution":"rx-1","write_set":["src/a.mjs"]}}',
   '{"ok":true,"code":"review_terminal","judgment_point":true,"terminal":true,"record":{"review_execution":"rx-1","kind":"original","outcome":"FAIL","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":"codex","graded_artifacts":{},"fix_findings":[],"findings":[],"write_set":[],"overflow":true},"reasons":["overflow FAIL is terminal: no repair opens; continuing needs an explicitly authorized retry (RUN-STATE RETRY linked to this execution)"]}',
   '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"original","outcome":"PASS","candidate_id":"sha256:c1","reviewer_identity":"claude-opus:review-1","second_opinion_route":null,"graded_artifacts":{},"fix_findings":[],"findings":[],"write_set":[],"overflow":false}}',

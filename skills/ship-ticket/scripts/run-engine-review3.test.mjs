@@ -239,7 +239,7 @@ test('E a second-opinion overflow is terminal on FAIL and inconsistent with PASS
   ok(fx.cli('drive'));
   const cand = fx.candidate();
   const so = secondOpinion(cand, { outcome: 'FAIL', overflow: true, findings: [{ id: 'S1', severity: 'major', path: 'src/a.txt' }] });
-  const pass = passReview('rx-1', cand, { second_opinion: so, reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject' }] } });
+  const pass = passReview('rx-1', cand, { second_opinion: so, reconciliation: { dispositions: [{ finding_id: 'S1', source: 'codex', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } });
   refused(fx.gate('review', pass), 'outcome_inconsistent');
   const fail = failReview('rx-1', cand, 'src/a.txt', fx.prompt('fix'));
   fail.second_opinion = so;

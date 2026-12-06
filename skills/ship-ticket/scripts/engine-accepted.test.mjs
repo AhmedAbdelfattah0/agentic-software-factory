@@ -496,7 +496,7 @@ test('T6 an accepted FAIL original with no finding to fix opens no repair: an ow
   const d = drive(fx);
   const c = fx.candidate();
   const { repair_prompt_file: _drop, ...deferred } = failReview('rx-1', c, 'src/a.txt', '/x');
-  const r = fx.gate('review', { ...deferred, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'defer' }] } });
+  const r = fx.gate('review', { ...deferred, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'src/a.txt:1 shows the premise is false' }] } });
   assert.equal(r.out?.code, 'review_accepted', r.stdout);
   assert.deepEqual(fx.readState().repairs, [], 'no repair opened');
   const n = next(fx, { last: d.file });
