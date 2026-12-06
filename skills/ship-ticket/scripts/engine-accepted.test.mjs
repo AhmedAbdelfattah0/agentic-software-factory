@@ -650,6 +650,24 @@ test('ASTF-150 an addendum RED slot: absent -> next names gate red for it before
   assert.equal(n.out.command.input.addendum, 'add-1');
 });
 
+// Codex review of ASTF-150: while ordinary RED is also owed, can a drive build the implementation past an outstanding addendum RED?
+test('ASTF-150 the ordinary RED barrier holds the implementation while node RED and addendum RED are both outstanding', { skip: WIN_SKIP }, async (t) => {
+  const fx = secFx(t, { addSpec: true });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  drive(fx); // api and extra are built; impl waits on api's RED
+  fx.appendRunState(ADDENDUM); ok(fx.cli('resume'));
+  const d = drive(fx); // node RED of api still owed, addendum RED owed: a drive here must not build impl
+  assert.equal(fx.readState().nodes.impl.state, 'pending', 'impl is held by the RED barrier of api');
+  assert.equal(existsSync(join(fx.repo, 'src', 'impl.txt')), false, 'the implementation did not land');
+  let n = next(fx, { last: d.file });
+  assert.equal(n.out.command?.cmd, 'gate red', 'node RED is named first');
+  assert.equal(n.out.command.input.addendum, undefined);
+  ok(fx.gate('red', n.out.command.input));
+  n = next(fx, { last: d.file });
+  assert.deepEqual(n.out.command.input, { node: 'extra', command: 'unit', addendum: 'add-1' }, 'then the addendum RED, before any drive');
+  ok(fx.gate('red', n.out.command.input)); // the spec still fails: impl has not been built
+});
+
 test('ASTF-150 a slot that does not name every spec the addendum pins is stale, and a slot of no trusted addendum is never evidence', { skip: WIN_SKIP }, async (t) => {
   const { fx, d0 } = addendumRun(t);
   ok(fx.gate('red', { node: 'extra', command: 'unit', addendum: 'add-1' }));
