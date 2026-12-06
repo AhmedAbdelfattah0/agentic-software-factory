@@ -1840,6 +1840,14 @@ test('ASTF-152: `run` never ends `stalled` inside an admission back-off: a held 
   assert.deepEqual(journal(dir).blocked, {}, 'an admission hold is never a Block');
 });
 
+test('ASTF-147: `run` never ends `stalled` inside a failed-provider back-off: it keeps making ticks through the wait, and the ticket is never Blocked', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { fail_primary: true } }]);
+  let sleeps = 0;
+  const sleep = async () => { if (++sleeps > 12) throw new Error('STILL_WAITING'); await waitLive(dir); };
+  await assert.rejects(SUP.run(opts(dir), { ...worldDeps(dir, { now: () => 1e12 }), sleep, runPaceMs: 0 }), /STILL_WAITING/, 'run kept waiting (RUN_STALLED_TICKS is 3): it did not return a stall');
+  assert.equal(journal(dir).blocked.T1, undefined, 'a provider failure is never a Block');
+});
+
 test('ASTF-152: a wave without publication hands the ticket over at the Engine\'s SHIP_READY: the supervisor releases the run (its marker goes), and takes it again if the state regresses', { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]);
   const marker = join(dir, 'runs', 'T1.supervised.json');
