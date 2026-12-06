@@ -112,6 +112,23 @@ export function fakeGh(worldFile) {
     m = /\/deployments\/(\d+)\/statuses/.exec(path);
     if (m) return ok(W.deployment_statuses?.[m[1]] ?? []);
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
+    // ASTF-158: a workflow_dispatch (POST) starts a run of the world's `dispatch_runs`; the runs are listed, one read by id, a commit's tree is fixed
+    if (args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST') {
+      const wf = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path)?.[1];
+      if (!wf) return fail(2, 'fake gh: unsupported POST');
+      const mode = W.dispatch ?? 'ok', ref = args[args.indexOf('-f') + 1]?.replace(/^ref=/, '');
+      if (mode === 'reject') return fail(1, 'gh: Workflow does not have workflow_dispatch trigger (HTTP 422)');
+      if (mode === 'rate') return fail(1, 'gh: API rate limit exceeded (HTTP 429)');
+      if (mode === 'down') return fail(1, 'gh: Bad Gateway (HTTP 502)');
+      W.dispatches = [...(W.dispatches ?? []), { workflow: decodeURIComponent(wf), ref }];
+      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: W.dispatch_conclusion ?? 'success' }, ...(W.dispatch_runs ?? [])];
+      save();
+      return mode === 'applied_lost' ? fail(1, 'gh: Bad Gateway (HTTP 502)') : { status: 0, stdout: '', stderr: '' };
+    }
+    if (/\/actions\/workflows\/[^/]+\/runs\?/.test(path)) return ok({ workflow_runs: W.dispatch_runs ?? [] });
+    m = /\/actions\/runs\/(\d+)$/.exec(path);
+    if (m && (W.dispatch_runs ?? []).some((r) => r.id === Number(m[1]))) return ok(W.dispatch_runs.find((r) => r.id === Number(m[1])));
+    if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? 'e'.repeat(40) } } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)

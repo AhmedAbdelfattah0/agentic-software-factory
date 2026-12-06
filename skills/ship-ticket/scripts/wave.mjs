@@ -112,11 +112,16 @@ const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
   dep_mode: { enum: [...DEP_MODES, ...RETIRED_DEP_MODES] }, resources: { arrayOf: 'string' },
   priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string', dag: '?string' } };
+// ASTF-158: the owner-authorized, project-native way to run a deployment that needs an explicit trigger: per environment, one of the
+// project's own workflow files (dispatched on the base branch) or one argv command (run at the base tip). Part of the digest-bound
+// approved manifest, so it is exactly what the owner authorized; an environment without an entry is only adopted, never triggered.
+const DEPLOY_SCHEMA = { object: { environment: 'string', workflow: '?string', command: { arrayOf: 'string', optional: true } } };
+const DEPLOY_WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml$/;
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
   schema: { enum: [WAVE_SCHEMA_V1, WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
   heavy_slots: 'posint', merge_strategy: '?string', width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
-  publication: '?string', tickets: { arrayOf: TICKET_SCHEMA } } };
+  publication: '?string', deployment: { arrayOf: DEPLOY_SCHEMA, optional: true }, tickets: { arrayOf: TICKET_SCHEMA } } };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const hasDots = (p) => p.split('/').some((s) => s === '' || s === '.' || s === '..');
@@ -151,6 +156,23 @@ function routeProblems(routes) {
 /** The manifest's review routes of `role`, in their approved order (other roles ignored; absent = none). */
 export const reviewRoutesOf = (m, role) => (Array.isArray(m?.review_routes) ? m.review_routes : []).filter((r) => r?.role === role);
 /** The manifest's merge strategy (absent = owner). */
+/** The problems of a manifest's `deployment` entries: Automatic only, one trigger form per environment, a safe workflow file name or a plain argv. */
+function deploymentProblems(m) {
+  if (m.deployment === undefined) return [];
+  if (m.merge_strategy !== 'automatic') return ['deployment triggers need merge_strategy automatic: Manual Delivery never deploys'];
+  const out = [], seen = new Set();
+  for (const d of m.deployment) {
+    const e = typeof d.environment === 'string' ? d.environment : '';
+    if (!e || e.length > 100 || /[\0\r\n]/.test(e)) { out.push('a deployment entry needs a single-line environment'); continue; }
+    if (seen.has(e)) out.push(`environment ${JSON.stringify(e)} is listed twice`);
+    seen.add(e);
+    if ((d.workflow === undefined) === (d.command === undefined)) out.push(`environment ${JSON.stringify(e)} needs exactly one of workflow or command`);
+    else if (d.workflow !== undefined && !DEPLOY_WORKFLOW.test(d.workflow)) out.push(`environment ${JSON.stringify(e)}: workflow must be a file name under .github/workflows`);
+    else if (d.command !== undefined && !(d.command.length > 0 && d.command.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 500 && !a.includes('\0'))))
+      out.push(`environment ${JSON.stringify(e)}: command must be a non-empty argv of plain strings`);
+  }
+  return out;
+}
 export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEGY;
 /** The manifest's publication authorization (absent = none). */
 export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
@@ -192,6 +214,7 @@ export function validateManifest(m) {
   if (m.publication !== undefined && !PUBLICATIONS.includes(m.publication)) add('wave_publication_invalid', `publication must be one of ${PUBLICATIONS.join(', ')}`);
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
   for (const p of routeProblems(m.review_routes)) add('wave_review_routes_invalid', p);
+  for (const p of deploymentProblems(m)) add('wave_deployment_invalid', p);
   if (m.heavy_slots > HEAVY_SLOTS_MAX) add('wave_heavy_slots_invalid', `heavy_slots must be 1..${HEAVY_SLOTS_MAX}`);
   if (m.tickets.length === 0) add('wave_empty', 'a wave needs at least one ticket');
   const keys = new Set(), dupKeys = new Set();
@@ -229,7 +252,7 @@ export function validateManifest(m) {
 }
 export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
-  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_merge_class_invalid',
+  'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_deployment_invalid', 'wave_merge_class_invalid',
   'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid', 'wave_dep_mode_retired']);
 
 /** The first dependency cycle of `{id, deps}` nodes as an id path ending where it started, or null. Iterative; unknown deps are ignored. */

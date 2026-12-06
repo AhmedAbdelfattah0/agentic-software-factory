@@ -481,6 +481,10 @@ export const PROVIDER_READS = Object.freeze({
   deployments: { body: V.arr(V.obj({ id: V.int, sha: V.sha, environment: V.nstr, 'task?': V.str })) },
   deployment_statuses: { body: V.arr(V.obj({ state: V.nstr, 'environment?': V.str })) },
   deployment_compare: { body: V.obj({ status: V.oneOf('ahead', 'behind', 'identical', 'diverged') }) },
+  // ASTF-158: a triggered workflow's runs (the dispatch returns no run id), one run, and a merge commit's tree (the coupling read at the merge)
+  workflow_run_list: { body: V.obj({ workflow_runs: V.arr(V.obj({ id: V.int, head_sha: V.sha, head_branch: V.nullable(V.str), created_at: V.nstr, status: V.nstr, conclusion: V.nullable(V.str) })) }) },
+  workflow_run: { body: V.obj({ id: V.int, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str) }) },
+  commit: { body: V.obj({ commit: V.obj({ tree: V.obj({ sha: V.sha }) }) }) },
 });
 /** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
 function readValidated(gh, name, path) {
@@ -980,20 +984,41 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
   return { state: all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending', revision: sha, environments };
 }
 
+// ---- the deployment reads and the one deployment write (ASTF-158); the orchestration is deploy-ops.mjs, which makes no gh call of its own ----
+
+/** Does `descendant` contain `ancestor` (GitHub's own compare: ahead or identical)? true | false | null (unreadable). */
+export function compareContains(gh, repo, ancestor, descendant) {
+  if (ancestor === descendant) return true;
+  const c = readValidated(gh, 'deployment_compare', `repos/${repo}/compare/${ancestor}...${descendant}`);
+  return c.ok ? ['ahead', 'identical'].includes(c.value.status) : null;
+}
+/** The tree of a commit (the coupling read of a merge commit) -> sha | null. */
+export function readCommitTree(gh, repo, sha) {
+  const r = readValidated(gh, 'commit', `repos/${repo}/commits/${sha}`);
+  return r.ok ? r.value.commit.tree.sha : null;
+}
+/** Runs of one workflow dispatched on `branch` (newest first) -> { ok, runs } | { ok: false, reason }. */
+export function readDispatchedRuns(gh, repo, workflow, branch) {
+  const r = readValidated(gh, 'workflow_run_list', `repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/runs?event=workflow_dispatch&branch=${encodeURIComponent(branch)}&per_page=20`);
+  return r.ok ? { ok: true, runs: r.value.workflow_runs } : { ok: false, reason: r.reason };
+}
+export function readRun(gh, repo, id) {
+  const r = readValidated(gh, 'workflow_run', `repos/${repo}/actions/runs/${id}`);
+  return r.ok ? { ok: true, run: r.value } : { ok: false, reason: r.reason };
+}
 /**
- * ASTF-158 (BRD 16.2, 16.5, 16.7): observe the deployments an Automatic merge owes, after SHIPPED, holding no slot, op or work tree:
- * one bounded read-only pass per tick through `verifyDeployments`, recorded on the ship-ready record as `deployment` (rewritten only
- * on change). Unreadable or an unread coupling (`unknown`) leaves the record as it is: a deployment is never assumed.
+ * THE deployment write: dispatch the owner-authorized workflow on the base branch (workflow_dispatch). One POST, no body but `ref`.
+ * -> { outcome: 'dispatched' } | { outcome: 'refused', reason } (a definite 4xx: nothing started, the owner's to fix: permission, no
+ * dispatch trigger, no such workflow) | { outcome: 'not_sent', reason } (a rate limit: nothing started, safe to send again) |
+ * { outcome: 'unconfirmed', reason } (a timeout, transport or 5xx error: it may have started, never sent again blindly).
  */
-export async function observeDeployment(J, ctx, t) {
-  const key = t.key, rec = J.doc.ship_ready[key];
-  if (!deploymentOwed(rec) || !Array.isArray(rec.deploy_obligations) || !MERGE_SHA.test(rec.merge_commit_sha ?? '')) return { skipped: 'nothing_to_observe' };
-  const pub = publicationOf(rec.publication);
-  if (!pub.ok) return { skipped: pub.reason };
-  const r = await ctx.deps.observeDeployment({ repo: pub.repo, sha: rec.merge_commit_sha, obligations: rec.deploy_obligations }, ctx.deps.env, key);
-  if (!r || r.unreadable) return { observed: 'unreadable' };
-  if (JSON.stringify(r) !== JSON.stringify(rec.deployment ?? null)) { rec.deployment = r; await J.commit(); }
-  return { deployment: r.state };
+export function dispatchWorkflow(gh, repo, workflow, ref) {
+  const r = gh(['api', '-X', 'POST', '-f', `ref=${ref}`, `repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`]);
+  if (r.status === 0) return { outcome: 'dispatched' };
+  const err = String(r.stderr ?? ''), http = /\bHTTP (\d{3})\b/.exec(err)?.[1] ?? null, reason = err.trim().split('\n')[0].slice(0, 300) || `exit ${r.status ?? r.error}`;
+  if (!r.timedOut && /rate limit/i.test(err)) return { outcome: 'not_sent', reason };
+  if (!r.timedOut && http && /^4/.test(http) && http !== '408') return { outcome: 'refused', reason };
+  return { outcome: 'unconfirmed', reason };
 }
 
 /**

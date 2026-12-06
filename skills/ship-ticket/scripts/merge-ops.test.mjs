@@ -328,7 +328,7 @@ test('provider-read REGISTRY: every endpoint merge-ops reads is registered and r
   const { PROVIDER_READS } = await import('./merge-ops.mjs');
   const src = readFileSync(join(HERE, 'merge-ops.mjs'), 'utf8');
   // the ONE read path: `gh api` only in ghJson, ghJson only inside the registry readers, every reader call names a registered schema
-  assert.equal((src.match(/\bgh\(\['api'/g) ?? []).length, 1, 'gh api is called in one place (ghJson)');
+  assert.equal((src.match(/\bgh\(\['api'/g) ?? []).length, 2, 'gh api is called in two places: the registered reads (ghJson) and the one deployment write (dispatchWorkflow, ASTF-158)');
   assert.deepEqual((src.match(/(?<!function )\bghJson\(gh, /g) ?? []).length, 2, 'ghJson is called only by ghList and readValidated');
   assert.deepEqual((src.match(/(?<!function )\bghList\(gh, /g) ?? []).length, 1, 'ghList is called only by readValidated');
   const used = [...src.matchAll(/readValidated\(\w+, '([a-z_]+)'/g)].map((m) => m[1]);
@@ -625,9 +625,9 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 // ------------------------------------------------------------------------------------------------- the supervisor (real children)
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
-async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request' } = {}) {
+async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment } = {}) {
   const dir = tmp(t, 'mo-sup-');
-  makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined });
+  makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined, deployment });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
@@ -1464,9 +1464,10 @@ test('ASTF-158: what is owed after a merge: nothing for no obligation or an owne
   assert.equal(deploymentOwed({ merge: 'awaiting_owner_merge', shipped: true }), false);
 });
 
-const deployOver = (dir) => ({ ...observeDeps(dir), observeDeployment: (input, env, key) => verifyDeployments({ ...input, gh: ghRunner({ ...env, FAKE_GH: join(dir, `gh-${key}.json`), FAKE_GH_DIR: undefined }) }) });
-const deployTick = (dir, over = {}) => deps(dir, { ...deployOver(dir), ...over });
-const deployTicks = async (dir, n, over = {}) => { let out; for (let i = 0; i < n; i++) out = (await tick(opts(dir), deployTick(dir, over))).out; return out; };
+const deployOver = (dir) => ({ ...observeDeps(dir), gh: (env, key) => ghRunner({ ...env, FAKE_GH: join(dir, `gh-${key}.json`), FAKE_GH_DIR: undefined }) });
+const deployTick = (dir, over = {}) => deps(dir, { ...deployOver(dir), env: { ...deps(dir).env, FAKE_GH_DIR: dir }, ...over }); // the detached trigger child reads its ticket's world from FAKE_GH_DIR
+const quiet = async (dir) => { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`); };
+const deployTicks = async (dir, n, over = {}, wait = true) => { let out; for (let i = 0; i < n; i++) { if (wait) await quiet(dir); out = (await tick(opts(dir), deployTick(dir, over))).out; } return out; };
 
 test('ASTF-158 (V-07): an Automatic merge with a required deployment is SHIPPED and holds no slot; it is not closed or cleaned until the deployment is verified on the exact revision; failed stays failed; a restart adopts the same deployment and deploys nothing', { skip: SKIP, timeout: 300000 }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1', world: { environments: ['production'] } }]);
@@ -1511,4 +1512,153 @@ test('ASTF-158: Manual Delivery after the owner merged: not deployed or closed b
   assert.equal(J.ship_ready.T1.deployment, undefined, 'a merge is never reported as deployed');
   assert.ok(!calls(join(dir, 'gh-T1.json')).some((a) => /deployments/.test(a.join(' '))), 'no deployment is read for the owner\'s delivery');
   assert.doesNotMatch(J.ship_ready.T1.cleanup?.reason ?? '', /^deployment_/, 'Manual delivery never waits for a deployment (BRD 15.7)');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-158 (part 2): execute the authorized deployment
+
+const WF = [{ environment: 'production', workflow: 'deploy.yml' }];
+const posts = (dir, key = 'T1') => calls(join(dir, `gh-${key}.json`)).filter((a) => a.includes('POST'));
+const merged = async (t, tickets, opts = {}) => { const w = await wave(t, tickets, { ...opts, world: { environments: ['production'], ...opts.world } }); await runWith(w.dir, 6); return w; };
+
+test('ASTF-158: an authorized workflow trigger runs ONCE after the merge, its run is adopted, the exact revision verifies it, the tracker closure is due once and cleanup follows', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await merged(t, [{ key: 'T1' }], { deployment: WF });
+  assert.equal(journal(dir).ship_ready.T1.merge, 'merged');
+  const out = await deployTicks(dir, 1);
+  await quiet(dir);
+  assert.equal(posts(dir).length, 1, 'one dispatch of the declared workflow on the base branch');
+  assert.ok(posts(dir)[0].some((x) => /workflows\/deploy\.yml\/dispatches$/.test(x)) && posts(dir)[0].includes('ref=main'));
+  await deployTicks(dir, 4);
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deployment.state, rec.deployment.environments.production.via, rec.deployment.revision === MERGED], ['verified', 'workflow', true], JSON.stringify(rec.deployment));
+  assert.equal(posts(dir).length, 1, 'later ticks and a restart adopt the run: nothing is dispatched again');
+  assert.equal(rec.tracker, 'due', 'the delivery is complete: the tracker closure is due, once');
+  assert.deepEqual((await deployTicks(dir, 1)).tracker_due, ['T1']);
+  assert.doesNotMatch(rec.cleanup?.reason ?? '', /^deployment_/, 'cleanup is no longer held');
+  assert.equal(out.slots.held_by.includes('T1'), false, 'a deployment holds no slot');
+  const done = await (await import('./supervisor.mjs')).trackerDone({ ...opts(dir), ticket: 'T1' }, deployTick(dir));
+  assert.equal(done.code, 0, JSON.stringify(done.out));
+  assert.equal(journal(dir).ship_ready.T1.tracker, 'closed');
+  assert.equal((await deployTicks(dir, 1)).tracker_due, undefined, 'closed once: never due again');
+});
+
+test('ASTF-158: a refused, an unconfirmed-and-unseen and a failed trigger never close the item and are never sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const [label, world, want, reason] of [
+    ['refused (no dispatch trigger / permission)', { dispatch: 'reject' }, 'needs_owner', /422/],
+    ['unconfirmed dispatch whose run never appears', { dispatch: 'ghost' }, 'needs_owner', /never appeared/],
+    ['the run failed', { dispatch_conclusion: 'failure' }, 'failed', /run failure/]]) {
+    const { dir } = await merged(t, [{ key: 'T1' }], { deployment: WF, world });
+    await deployTicks(dir, 14);
+    const rec = journal(dir).ship_ready.T1;
+    assert.equal(rec.deployment.state, want, `${label}: ${JSON.stringify(rec.deployment)}`);
+    assert.match(JSON.stringify(rec.deployment.environments.production.reason), reason);
+    assert.equal(posts(dir).length, 1, `${label}: sent exactly once`);
+    assert.equal(rec.tracker, undefined, `${label}: the tracker is never due`);
+    assert.match(rec.cleanup?.reason ?? '', /^deployment_(needs_owner|failed)$/, label);
+  }
+});
+
+test('ASTF-158: an unconfirmed dispatch that DID start (a lost reply) is adopted by its run: no second deployment', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch: 'applied_lost' } });
+  await deployTicks(dir, 8);
+  assert.equal(posts(dir).length, 1);
+  assert.equal(journal(dir).ship_ready.T1.deployment.state, 'verified');
+});
+
+test('ASTF-158: one release unit: every merged ticket that owes the environment is covered by ONE dispatch; a rate-limited send is sent again, never duplicated', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await merged(t, [{ key: 'T1' }, { key: 'T2' }], { deployment: WF });
+  await deployTicks(dir, 8);
+  const J = journal(dir);
+  assert.deepEqual([J.ship_ready.T1.deployment?.state, J.ship_ready.T2.deployment?.state], ['verified', 'verified']);
+  const total = posts(dir, 'T1').length + posts(dir, 'T2').length;
+  assert.equal(total, 1, `one dispatch covered both tickets: ${total}`);
+  const r = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch: 'rate' } });
+  await deployTicks(r.dir, 3);
+  setWorld(r.dir, 'T1', { dispatch: 'ok' });
+  await deployTicks(r.dir, 6);
+  assert.equal(journal(r.dir).ship_ready.T1.deployment.state, 'verified');
+  assert.equal(JSON.parse(readFileSync(join(r.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'rate-limited sends started nothing: exactly one deployment was dispatched');
+  assert.ok(posts(r.dir).length >= 2, 'the rate-limited send was sent again');
+});
+
+test('ASTF-158: the deployment obligations a crash lost are recovered from the repository at the merge commit; no deployment required is its own recorded state, distinct from pending and unknown', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const lose = async (dir) => withJournal(journalPaths(join(dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => { J.doc.ship_ready.T1.deploy_obligations = 'unknown'; await J.commit(); });
+  // recovered: the environments are re-read at the merge commit and the deployment adopted
+  let { dir } = await merged(t, [{ key: 'T1' }], { world: { commit_tree: BASE, deployments: [{ id: 5, sha: MERGED, environment: 'production' }], deployment_statuses: { 5: [{ state: 'success' }] } } });
+  await lose(dir);
+  await deployTicks(dir, 2);
+  let rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deploy_obligations, rec.obligations_recovered, rec.deployment.state], [['production'], true, 'verified']);
+  // unreadable at the merge commit: stays unknown and open (never assumed none); the tick reports it distinctly
+  ({ dir } = await merged(t, [{ key: 'T1' }], { world: { fail: { [`repos/${REPO}/commits/${MERGED}`]: true } } }));
+  await lose(dir);
+  const open = await deployTicks(dir, 2);
+  rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deploy_obligations, rec.deployment, open.delivery.T1.delivery, rec.tracker], ['unknown', undefined, 'deployment_open', undefined]);
+  // no deployment required: its own state, closure due at once
+  ({ dir } = await merged(t, [{ key: 'T1' }], { world: { environments: [] } }));
+  const none = await deployTicks(dir, 2);
+  rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deployment, none.delivery?.T1?.delivery ?? (await deployTicks(dir, 1)).delivery.T1.delivery, journal(dir).ship_ready.T1.tracker], [{ state: 'not_required' }, 'complete_no_deployment', 'due']);
+});
+
+test('ASTF-158: an authorized COMMAND runs once at the base tip in a detached checkout (removed after), is verified by the revision it ran at, and holds no slot while it runs', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const base = tmp(t, 'mo-cmd-');
+  const remote = join(base, 'remote.git'), marker = join(base, 'ran.txt'), gate = join(base, 'go'), script = join(base, 'deploy.mjs');
+  writeFileSync(script, `import { writeFileSync, appendFileSync, existsSync } from 'node:fs'; appendFileSync(${JSON.stringify(marker)}, process.cwd() + '\\n'); while (!existsSync(${JSON.stringify(gate)})) await new Promise((r) => setTimeout(r, 50));`);
+  const { dir } = await wave(t, [{ key: 'T1' }], { world: { environments: ['production'] }, deployment: [{ environment: 'production', command: [process.execPath, script] }] });
+  const wt = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).tickets[0].worktree;
+  const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  spawnSync('git', ['init', '--bare', '-q', remote]);
+  g('remote', 'add', 'origin', remote); g('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  const tip = g('rev-parse', 'HEAD');
+  setWorld(dir, 'T1', { compare_status: { [`${MERGED}...${tip}`]: 'ahead' } });
+  await runWith(dir, 6);
+  const out = await deployTicks(dir, 1, {}, false);
+  await waitFor(() => existsSync(marker), 'the command started');
+  assert.equal(out.slots.held_by.includes('T1'), false, 'a running deployment command holds no slot');
+  assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1);
+  assert.equal(journal(dir).ship_ready.T1.deployment.state, 'pending');
+  await deployTicks(dir, 2, {}, false);
+  assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1, 'ticks while it runs never start it again');
+  writeFileSync(gate, '');
+  for (let i = 0; i < 40 && journal(dir).ship_ready.T1.deployment.state !== 'verified'; i++) { await new Promise((r) => setTimeout(r, 200)); await deployTicks(dir, 1, {}, false); }
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deployment.state, rec.deployment.environments.production.via, rec.deployment.environments.production.sha], ['verified', 'command', tip]);
+  assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1, 'the command ran exactly once');
+  assert.ok(!existsSync(readFileSync(marker, 'utf8').trim()), 'the detached checkout is removed');
+});
+
+test('ASTF-158: Manual Delivery never triggers a deployment: a manifest that declares one is refused, and an owner-merged ticket makes no write', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { validateManifest } = await import('./wave.mjs');
+  const m = JSON.parse(readFileSync(join((await wave(t, [{ key: 'T1' }], { strategy: 'owner' })).dir, 'manifest.json'), 'utf8'));
+  const r = validateManifest({ ...m, deployment: WF }, {});
+  assert.ok(JSON.stringify(r).includes('wave_deployment_invalid'), JSON.stringify(r).slice(0, 300));
+  const auto = { ...m, schema: 'ship-ticket-wave-v2', merge_strategy: 'automatic' };
+  for (const bad of [[{ environment: 'p', workflow: 'a.yml', command: ['x'] }], [{ environment: 'p' }], [{ environment: 'p', workflow: '../x.yml' }], [{ environment: 'p', command: [] }], [...WF, ...WF]])
+    assert.ok(JSON.stringify(validateManifest({ ...auto, deployment: bad }, {})).includes('wave_deployment_invalid'), JSON.stringify(bad));
+  assert.ok(!JSON.stringify(validateManifest({ ...auto, deployment: WF }, {})).includes('wave_deployment_invalid'), 'a declared trigger is valid under Automatic');
+  const { dir } = await wave(t, [{ key: 'T1', world: { environments: ['production'] } }], { strategy: 'owner' });
+  await runWith(dir, 6);
+  setWorld(dir, 'T1', { pr: mergedPr(dir, 'T1') });
+  await ticks(dir, 3, deployOver(dir));
+  assert.equal(posts(dir).length, 0, 'no dispatch, no command');
+  assert.equal(journal(dir).ship_ready.T1.tracker, undefined, 'the owner closes what the owner delivered');
+});
+
+test('ASTF-158: a deployment command interrupted mid-run (its runner killed) is never run again: the owner is asked, nothing is closed or cleaned', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const base = tmp(t, 'mo-int-');
+  const remote = join(base, 'remote.git'), marker = join(base, 'ran.txt'), script = join(base, 'deploy.mjs');
+  writeFileSync(script, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(marker)}, process.cwd() + '\\n'); process.kill(process.ppid, 'SIGKILL');`); // the runner dies while the command runs
+  const { dir } = await wave(t, [{ key: 'T1' }], { world: { environments: ['production'] }, deployment: [{ environment: 'production', command: [process.execPath, script] }] });
+  const wt = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).tickets[0].worktree;
+  const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  spawnSync('git', ['init', '--bare', '-q', remote]);
+  g('remote', 'add', 'origin', remote); g('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  await runWith(dir, 6);
+  await deployTicks(dir, 8);
+  const rec = journal(dir).ship_ready.T1;
+  assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1, 'ran once; never again');
+  assert.deepEqual([rec.deployment.state, rec.cleanup?.reason, rec.tracker], ['needs_owner', 'deployment_needs_owner', undefined], JSON.stringify(rec.deployment));
+  for (const cwd of readFileSync(marker, 'utf8').trim().split('\n')) rmSync(cwd, { recursive: true, force: true }); // the killed runner could not remove its detached checkout
+  spawnSync('git', ['-C', wt, 'worktree', 'prune']);
 });

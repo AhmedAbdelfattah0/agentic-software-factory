@@ -118,7 +118,8 @@ import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 // ---- PR-6b merge (begin) ----
-import { mergeStep, observeOwnerMerge, observeDeployment, verifyDeployments, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+import { observeDeployment, settleDelivery, settleDeploy, isDeployOp } from './deploy-ops.mjs';
+import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
 
@@ -302,7 +303,7 @@ export async function cleanupPass(J, manifest, deps, out) {
     // Manual Delivery never waits for a merge or a deployment (an owner merge, observed, is the owner's); an Automatic merge waits for its verified deployment
     const merged = rec.merge === 'merged', manual = rec.merge === 'awaiting_owner_merge' || rec.observed === 'owner_merge';
     if (!(manual || (merged && !deploymentOwed(rec)))) {
-      const why = rec.deployment?.state === 'failed' ? 'deployment_failed' : 'deployment_pending';
+      const why = rec.deployment?.state === 'failed' ? 'deployment_failed' : rec.deployment?.state === 'needs_owner' ? 'deployment_needs_owner' : 'deployment_pending';
       if (merged && rec.cleanup?.reason !== why) { rec.cleanup = { outcome: 'deferred', reason: why }; await J.commit(); }
       continue;
     }
@@ -346,9 +347,9 @@ const defaultDeps = () => ({
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
-  observeDeployment: (input, env) => verifyDeployments({ ...input, gh: ghRunner(env) }), // ASTF-158: the deployment observation (read-only GitHub deployments)
   publishIdentity, // ASTF-152: the work tree's remote names one github.com repository (a seam only: a test world has no real remote)
   verifyRemoteBase, // the recorded merge base is in the remote base branch (a seam only, as above)
+  gh: (env) => ghRunner(env), // ASTF-158: the deployment reads (deploy-ops observeDeployment); a seam only so a test can serve a fake GitHub per ticket
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
@@ -700,6 +701,7 @@ async function cancelStalled(J, ctx, o, reprobe) {
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
+  if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
@@ -1317,12 +1319,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const readySet = new Set(ready);
       const stepped = new Set();
       const ownsOf = (k) => byKey.get(k)?.owns ?? [];
-      const taskOp = () => true; // ASTF-143 (PO: slot until SHIPPED): publication, CI verification and merge run inside the task slot
+      const taskOp = (o) => !isDeployOp(o); // ASTF-143 (PO: slot until SHIPPED): publication, CI verification and merge run inside the task slot; ASTF-158: a deployment trigger runs after SHIPPED and is never task work
       const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;
       const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
       const reconcile = () => {
         J.doc.slots = reconcileSlots({ entries: Array.isArray(J.doc.slots) ? J.doc.slots : [], nodes: nodes.map((x) => ({ id: x.id, state: stateNow(x),
-          evidence: nodeStates[x.id].evidence, shipped: Boolean(J.doc.ship_ready[x.id]) })), opsOf: (k) => opsOf(J, k), ready: readySet, slots, groupAlive,
+          evidence: nodeStates[x.id].evidence, shipped: Boolean(J.doc.ship_ready[x.id]) })), opsOf: (k) => opsOf(J, k).filter(taskOp), ready: readySet, slots, groupAlive,
           publishing: ctx.publication === 'pull_request' });
         return J.doc.slots;
       };
@@ -1406,8 +1408,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       // ASTF-158: an Automatic merge's deployment is observed after SHIPPED (no slot, op or work tree): one bounded read-only pass per tick
       for (const t of w.manifest.tickets) {
-        if (!deploymentOwed(J.doc.ship_ready[t.key]) || J.doc.blocked[t.key] || stepped.has(t.key)) continue;
-        try { (out.deployment ??= {})[t.key] = await observeDeployment(J, ctx, t); } catch (e) { (out.deployment ??= {})[t.key] = { observe_failed: e.code ?? e.message }; }
+        if (J.doc.blocked[t.key] || stepped.has(t.key) || J.doc.ship_ready[t.key]?.merge !== 'merged') continue;
+        try {
+          if (deploymentOwed(J.doc.ship_ready[t.key])) (out.deployment ??= {})[t.key] = await observeDeployment(J, ctx, t);
+          const d = await settleDelivery(J, t.key); // the delivery the tracker follows: complete (no deployment, or verified) -> closure due
+          if (d) { (out.delivery ??= {})[t.key] = d; if (d.tracker === 'due') (out.tracker_due ??= []).push(t.key); }
+        } catch (e) { (out.deployment ??= {})[t.key] = { observe_failed: e.code ?? e.message }; }
       }
       reconcile();
       await cleanupPass(J, w.manifest, deps, out);
@@ -1749,16 +1755,34 @@ export function clearPredecessorBlock(J, key, S, runId) {
   return true;
 }
 
+/**
+ * ASTF-158: the orchestrator's acknowledgement that it closed the tracker item of a delivered ticket (`tracker: due` -> `closed`). The
+ * Factory has no tracker client; this makes the closure exactly-once across restarts. Idempotent: an item already `closed` stays so.
+ */
+export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket }, depsIn = {}) {
+  const deps = withDefaults(depsIn);
+  const w = loadWave(manifestPath, deps);
+  if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
+  const paths = journalPaths(stateDir, w.manifest.wave_id);
+  return withJournal(paths, w.manifest.wave_id, async (J) => {
+    const rec = J.doc.ship_ready[ticket];
+    if (!rec?.tracker) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', reason: 'no tracker closure is due for this ticket' } };
+    if (rec.tracker !== 'closed') { rec.tracker = 'closed'; await J.commit(); }
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_closed', ticket } };
+  }, { hooks: deps.hooks });
+}
+
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
+  if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
-    throw Object.assign(new Error('usage: supervisor.mjs run|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]'), { usage: true });
+    throw Object.assign(new Error('usage: supervisor.mjs run|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
