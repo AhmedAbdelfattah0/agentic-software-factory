@@ -272,7 +272,7 @@ REVIEW `start` and the authority copy itself:
 
 Exit 1 also when the existing log would refuse writes (for example a torn tail,
 `incomplete_tail`; the next write or `quarantine` moves it aside). An exit 1 is a
-declared degradation of the run's telemetry: record it (`harness degraded`) and
+declared degradation of the run's telemetry: record it (`telemetry_degraded`) and
 continue. It never blocks the ticket. `degraded` lists notes that do not stop
 writes: `legacy_present` (this worktree has a pre-S5 archive of the ticket; it is not read),
 `stale_lock_recoverable` (a dead writer's lock the next write recovers), `lock_held` (a

@@ -36,7 +36,7 @@ Finish these checks before announcing REVIEW or appending its start event:
 
 - the approved plan and Design Contract still match the intended change;
   run `node scripts/check-pr-scope.mjs check --repo <repo> --ticket <ticket> --run-id <id> --base <base> --plan <plan> [--dag <dag>]`
-  on the candidate before announcing REVIEW (manual flow too) and give the scope
+  on the candidate before announcing REVIEW and give the scope
   record to the primary reviewer. It reads only the plan's one fenced
   `scope-contract` block (see [plan.md](plan.md)), never the Files touched
   table, and classifies every candidate path as planned, supporting or material.
@@ -68,11 +68,7 @@ Finish these checks before announcing REVIEW or appending its start event:
   report says so;
   When an engine state file exists, the RED event is `gate.mjs` `gateRed`
   evidence (runner-produced by the DAG-bound `config.testCommands` runner, bound to
-  the spec digests and the baseline), not hand-written. On an engine run the RED record is the `gate red` evidence and no hand-written RUN-STATE RED line is required; on the manual flow the orchestrator appends the RED line. Unsupported runner output (a refused `gate red`) falls back to the manual event, marked degraded. The engine cannot release its RED
-  barrier on a manual event, so `drive` keeps every dependent of that node blocked:
-  either fix the runner format and re-run `gate red`, or continue the rest of the
-  ticket in the manual workflow (record `harness degraded`, stop calling `drive`
-  for it; on an ELEVATED or security-sensitive run that is **WAIT_FOR_USER** at fallback time, SKILL.md stop list) and never present the engine's blocked state as a pass;
+  the spec digests and the baseline), not hand-written. The RED record is the `gate red` evidence; no hand-written RUN-STATE RED line exists. A refused `gate red` (unsupported runner output) is resolved through the project's native runner and format and re-run; if no safe native verification exists, only that node and its dependents stay blocked with the named blocker. `drive` keeps every dependent of that node blocked until `gate red` is accepted, and the engine's blocked state is never presented as a pass;
 - test-quality, docs-accuracy, applicable static security rows and runtime attack
   work are complete or carry a named degradation;
 - UI metadata and the parity artifact are complete when UI is in scope;

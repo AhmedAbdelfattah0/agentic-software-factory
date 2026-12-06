@@ -29,7 +29,7 @@ Every event carries run_id, event and timestamp. Use only these event names:
 | Event | Required evidence |
 |---|---|
 | **START** | `approved_plan_digest` (`sha256:<64 hex>`), `approved_by` (OPTIONAL; descriptive metadata only, never checked; the approval authority is native Plan Mode approval (ExitPlanMode) plus the approved-plan digest binding), optionally `approval_surface` (`terminal|desktop|plannotator`; OPTIONAL audit field, never evidence of approval), target base and approval time (`approved_at`, ISO-8601, not in the future; `timestamp` is read when absent), which sets security-policy grandfathering. Compute the digest with `node scripts/brief.mjs plan-digest --plan <plan>`, never with `shasum`; write START only after the narrative is final; run `node scripts/brief.mjs start-check --plan <plan> --run-id <id>` before dispatching (`--run-id` is required; a START without a safe `run_id` is refused, as the engine ignores it; a `timestamp`-only START passes with a `start_timestamp_legacy` warning because the engine reads it, but new runs write `approved_at`; `ok` is necessary, not sufficient, because start-check cannot see the engine's trusted-START quiescence rule); never edit the narrative after START |
-| **RED** | test paths, exact command, failing test names with their assertion messages, any stub paths written first; appended before the first non-test Design Contract write. On an engine run the RED record is the `gate red` evidence and no hand-written RUN-STATE RED line is required; on the manual flow the orchestrator appends the RED line. Unsupported runner output (a refused `gate red`) falls back to the manual event, marked degraded. |
+| **RED** | test paths, exact command, failing test names with their assertion messages, any stub paths written first; appended before the first non-test Design Contract write. The RED record is the `gate red` evidence; no hand-written RUN-STATE RED line exists. A refused `gate red` (unsupported runner output) is resolved through the project's native runner and format and re-run; if no safe native verification exists, only that node and its dependents stay blocked with the named blocker. |
 | **PROVE** | command outcomes, rule/test/docs/parity/VAPT evidence and degradations |
 | **REVIEW** | profile, candidate ID, primary identity, optional identity/degradation, coverage, findings, dispositions and outcome; a `ui` run adds `parity_outcome` and `graded_artifacts.parity` (the sign-off check reads them, design-parity.md CI) |
 | **REPAIR** | finding IDs, changed paths, affected closure, rerun commands and new candidate ID |
@@ -125,11 +125,7 @@ concurrently, then join once:
 
 Re-run `base-drift.mjs check` (brief.md) before SHIP. With the engine, after
 SHIP_READY is appended and before the commit, run `ship-ready-check.mjs check
---run-state <plan> --engine-log <log> --run-id <ID> --require-event`; nonzero stops (`WAIT_FOR_USER`). A nonzero result is a gate failure, never relabelled as degradation. Not applicable after degradation: record `harness degraded` and the
-results of the read-only confirmations above in the SHIP_READY event and the PR body.
-On an ELEVATED or security-sensitive run this is an assurance exception: get explicit
-user approval (`WAIT_FOR_USER`) before the commit. A STANDARD run then commits without
-a second approval.
+--run-state <plan> --engine-log <log> --run-id <ID> --require-event`; nonzero stops (`WAIT_FOR_USER`). A nonzero result is a gate failure; SHIP has no degraded route.
 
 **Reuse valid evidence** (before REVIEW freezes the candidate). After a green run, a docs-only or otherwise unaffected delta
 re-runs only the gates whose inputs it changes; unchanged evidence is reused. A run
@@ -234,7 +230,7 @@ publication owner per ticket: a ticket in a supervised wave with
 Limits: the remote URL is checked by its configured value; a same-user Git URL
 rewrite (`url.<x>.insteadOf`) is trusted, as in every engine base read.
 
-A manual-flow run, a degraded run and a multi-ticket stack (one PR for several
+A multi-ticket stack (one PR for several
 tickets) keep the hand route below with their recorded confirmations: create the PR
 with the same sections from the plan and the run's records, and non-closing links only.
 

@@ -509,13 +509,13 @@ test('RED via vitest and jest adapters: assertion accepted, suite-failed-to-run 
   }
 });
 
-test('unsupported runner output cannot establish RED: degraded judgment point', async () => {
+test('unsupported runner output cannot establish RED: a judgment point, never a degraded route', async () => {
   for (const [format, stdout] of [['mocha-spec', '  1 failing'], ['tap', 'segfault before any TAP output']]) {
     const r = await gateRed(redInput({ format }), fakeDeps({ stdout }).deps);
     assert.equal(r.ok, false);
     assert.equal(r.code, 'unsupported_output');
     assert.equal(r.judgment_point, true);
-    assert.equal(r.degraded, true);
+    assert.equal(r.degraded, false);
   }
 });
 

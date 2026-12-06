@@ -16,13 +16,13 @@ shortens the debate or touches approval. Do not run
 them inside native Plan Mode. REVIEW keeps its own read-only relay
 ([review.md](review.md)); the carrier refuses REVIEW.
 
-**Unavailable is not refused.** If a helper is *unavailable* (no Node, missing
-file, a provider with no adapter), report `harness degraded: <reason>` and
-continue under the ordinary `SKILL.md` rules, which keep the same approval and
-ownership controls. On an ELEVATED or security-sensitive run, falling
-back to the manual flow after plan approval is **WAIT_FOR_USER** at fallback time
-(SKILL.md); a STANDARD run records `harness degraded` with a warning. A *safety refusal* blocks and is never bypassed by falling
-back:
+**The Engine is mandatory; there is no engine-less route.** If a helper is *unavailable*
+(no Node, missing file, a provider with no adapter), the failure goes to the existing
+autonomous recovery: recoverable prerequisites and provider failures are re-armed, confirmed
+stalls are recovered, and a provider fallback stays under Engine control (`carrier.degraded`).
+When recovery cannot continue safely, only the affected task is blocked: its state and evidence
+are kept, the actual blocker is reported, independent eligible tasks continue, and restoring
+the capability resumes it without redoing unrelated work. A *safety refusal* blocks and is never bypassed:
 
 | Refusal | Outcome |
 |---|---|
@@ -42,10 +42,6 @@ back:
 | PROVE | `run-engine.mjs drive` for writer repairs; `schedule` checks with exclusive `port:`/`db:`/`docker:` locks; `docker-lifecycle.mjs reuse` before starting a service |
 | REVIEW | `schedule` advice only; dispatch stays on the read-only relay (the engine never dispatches REVIEW); record its artifacts with `gate` |
 | SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers |
-
-The hand-run flow (`schedule` → `carrier.mjs run`, gates recorded in
-the plan's RUN-STATE) stays valid and is the documented fallback whenever the
-engine or gate module is unavailable. It is a declared degradation, not a bypass.
 
 Write every helper input and output outside the candidate (a scratch directory
 or the repository's Git metadata); never add them to the reviewed candidate.
@@ -1110,8 +1106,10 @@ provider facts, not token budgets.
   collection errors do not count. A runner that rewrites a named
   spec file (a snapshot update) is refused as `spec_rewritten`: the spec digests are taken before
   the runner starts. Unsupported output cannot establish RED: that
-  is a judgment point and the manual flow applies, marked degraded (on an ELEVATED or security-sensitive run
-  that is **WAIT_FOR_USER** at fallback time, SKILL.md stop list). Evidence is
+  is a judgment point. Resolve it through the project's native runner and a format the
+  adapters read (`config.testCommands`) and re-run `gate red`; when no safe native
+  verification exists, only that node and its dependents stay blocked with the named blocker
+  and independent nodes continue. Evidence is
   bound to the spec files' content digests, the baseline candidate and the resolved
   `config.base` commit, ordered by event sequence, and is refused if recorded after a
   dependent production dispatch. Before a drive dispatches a dependent (or repair) that
