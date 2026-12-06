@@ -383,28 +383,24 @@ export function planFormatProblems(text) {
   const limit = appendix ? appendix.i : lines.length;
   if (lines.slice(0, limit).some((l) => MACHINE_LINE.test(l.trim()))) add('plan_machine_content_outside_appendix', 'a block, a hash, a digest or a wave line stands before the Appendix; it belongs in the Appendix');
   const sec = (n) => present.find((f) => f.n === n);
-  // a labelled item the owner reads in plain words: `Label:` (bold, or after a list marker) with text on the line or in the
-  // lines after it; a comment, a table cell, a bare `none` (the reason is required), an unfilled placeholder or the next
-  // labelled item standing in for its value are all refused
+  // a labelled item the owner reads in plain words: `Label:` (bold, or after a list marker) followed by real prose, on the
+  // line or on the next one. One positive rule, not a list of bad shapes: comments and tags are removed, then the value
+  // must hold at least three words, and a leading none/n/a/nothing needs a reason of at least three words after it.
+  const NEIGHBOUR = /^(acceptance criteria|security considerations|decisions for the owner|not in this ticket|rejected alternative|risks)\b/i;
+  const wordsIn = (v) => v.replace(/<[^>]*>?/g, ' ').split(/[^\p{L}\p{N}'/-]+/u).filter((w) => /\p{L}/u.test(w)).length;
   const labelled = (n, label) => {
     const b = sec(n) ? bodyOf(sec(n)) : null;
     if (!b) return true;
-    const head = new RegExp(`^(?:[-*]\\s+)?(?:\\*\\*)?${label}(?:\\*\\*)?\\s*:(?:\\*\\*)?\\s*`, 'i');
-    const at = b.findIndex((l) => head.test(l.trim()));
+    const plain = (l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/[*_`]/g, '').trim();
+    const rows = b.join('\n').replace(/<!--[\s\S]*?(?:-->|$)/g, '').split('\n').map(plain);
+    const head = new RegExp(`^${label}\\s*:\\s*(.*)$`, 'i');
+    const at = rows.findIndex((l) => head.test(l));
     if (at < 0) return false;
-    // one normalised view of a value: comments dropped, list marker and bold removed
-    const plain = (t) => t.replace(/<!--.*?-->/g, '').trim().replace(/^[-*]\s+/, '').replace(/\*\*/g, '').trim();
-    const unfinished = (v) => v === '' || isPlaceholder(v) || /^<[^>]*>/.test(v) || /^[|>]/.test(v);
-    const filled = (t) => {
-      const v = plain(t);
-      if (unfinished(v)) return false;
-      const bare = /^(none|n\/a|nothing)\b\s*[:\u2014\u2013-]?\s*(.*)$/i.exec(v);
-      return !bare || !unfinished(bare[2].trim());
-    };
-    const inline = b[at].trim().replace(head, '');
-    if (plain(inline)) return filled(inline);
-    const after = b.slice(at + 1).find((l) => l.trim());
-    return Boolean(after) && !/^[A-Za-z][A-Za-z ]{2,40}:(\s|$)/.test(plain(after)) && filled(after);
+    let v = head.exec(rows[at])[1].trim();
+    if (!v) { v = rows.slice(at + 1).find((l) => l) ?? ''; if (NEIGHBOUR.test(v)) return false; }
+    if (/^[|>]/.test(v)) return false;
+    const bare = /^(?:none|n\/a|nothing)\b[\s:.,;\u2014\u2013-]*(.*)$/i.exec(v);
+    return wordsIn(bare ? bare[1] : v) >= 3;
   };
   if (!labelled('3', 'acceptance criteria')) add('plan_acceptance_missing', 'section 3 (How it will work) needs an `Acceptance criteria:` item with checkable statements');
   if (!labelled('5', 'security considerations')) add('plan_security_considerations_missing', 'section 5 needs a `Security considerations:` item in plain words (or `none: <why>`, the reason is required)');

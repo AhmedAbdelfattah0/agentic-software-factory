@@ -90,7 +90,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    staged draft file. Stage the drafts in the session scratchpad (outside the
    repository) if the host allows that inside Plan Mode; if the host refuses it,
    stage them in the one native plan file, one section per ticket, and extract each section
-   byte for byte, between a `<!-- ticket KEY -->` line and a `<!-- end KEY -->` line that the unified plan carries around each embedded plan (the same markers step 4 extracts by), into the relay's own out-dir, which the debate already
+   byte for byte, between a `<!-- ticket KEY -->` line and a `<!-- end KEY -->` line that the unified plan carries around each embedded plan, into the relay's own out-dir, which the debate already
    writes to, to run preflight and the debate on that file. There is never
    a Plan Mode cycle or an approval per ticket. Use one
    debate per ticket, as for a single ticket.
