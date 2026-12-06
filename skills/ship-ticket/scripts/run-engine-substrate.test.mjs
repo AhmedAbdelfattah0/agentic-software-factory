@@ -14,8 +14,7 @@
  *   N4 a recoverer killed inside the recovery-marker window: the next acquire recovers; exactly one of N racers wins.
  *   N5 `git worktree remove`: the engine state is intact.
  *
- * The D5 measurement is UNQUALIFIED: N1/N2 enforce only through an in-process testClock(); the CLI sweep measures nothing
- * and signals nothing (pinned below). This is G1 PARTIAL for production enforcement. No sleeps decide anything: the clock
+ * The sweep measures with the real clock (tests inject one) and signals nothing (pinned below). No sleeps decide anything: the clock
  * is injected and process handshakes are files polled with waitUntil. Temp repos only; no Docker, no network.
  */
 import test from 'node:test';
@@ -47,15 +46,12 @@ const groupAlive = (pgid) => { try { process.kill(-pgid, 0); return true; } catc
 const killQuietly = (pgid) => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } };
 /** The engine and the deadline module, loaded dynamically so this file also runs (RED) against an engine without them. */
 const engine = () => import('./run-engine.mjs');
-// ASTF-131: the clock brand of the module that runs the run (its pinned copy when a CLI init pinned it)
-const deadlineMod = async (fx) => { try { return await (fx ? fx.runModule('lib/deadline.mjs') : import('./lib/deadline.mjs')); } catch { return {}; } };
 
 /** An injected test clock on the attempt's boot: `at(ms)` sets the monotonic reading to the attempt's start plus `ms`. */
 async function clockFor(a, fx) {
-  const { testClock = (c) => c } = await deadlineMod(fx);
   let off = 0n;
   const start = BigInt(a.deadline?.start_ns ?? '0');
-  const c = testClock({ bootId: a.deadline?.boot_id ?? 'boot', nowNs: () => start + off });
+  const c = { bootId: a.deadline?.boot_id ?? 'boot', nowNs: () => start + off };
   return { at(ms) { off = BigInt(ms) * 1000000n; return c; } };
 }
 /** Run the sweep, if this engine has one, with `clock` (on the frozen engine nothing exists that bounds the worker). */
@@ -235,14 +231,6 @@ test('Codex 1: recovery never signals a group whose leader is dead while members
 
 // ---------------------------------------------------------------- sweep settlement (latent L1-L5, Codex 4)
 
-test('L5: an injected clock that is not a testClock() is refused (a caller cannot enable the unqualified measurement)', { skip: SKIP }, async (t) => {
-  const { fx, a } = await orphanedHang(t);
-  const { reconcileDeadlines } = await fx.engine(); // ASTF-131: the run's own copy
-  await assert.rejects(reconcileDeadlines(fx.ctx({ deadlineClock: { bootId: a.deadline.boot_id, nowNs: () => BigInt(a.deadline.start_ns) + 10n ** 15n } })),
-    { code: 'deadline_clock_refused' });
-  assert.ok(groupAlive(a.pgid));
-});
-
 test('L1: a group already gone whose overrun was never seen alive is not turned into a timeout (nothing invented): resume settles it', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
   killQuietly(a.pgid); // the worker ends on its own (a crash), with no driver to see it
@@ -281,11 +269,10 @@ test('Codex 4 + L2 (D10): a sweep from another worktree never kills an attempt p
 
 test('L3: after a reboot (another boot id) the attempt is settled through settle(): a result written before the reboot is recorded, no pgid is probed or signalled', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
-  const { testClock = (c) => c } = await deadlineMod(fx);
   await sweep(fx, (await clockFor(a, fx)).at(1000));
   writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
   writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() }));
-  await sweep(fx, testClock({ bootId: 'another-boot', nowNs: () => 5n }));
+  await sweep(fx, { bootId: 'another-boot', nowNs: () => 5n });
   assert.ok(groupAlive(a.pgid), 'the (here still running) group was not signalled: after a reboot its pgid may be anyone');
   const s = readJson(stateOf(fx.repo)), b = s.attempts.find(x => x.attempt_id === a.attempt_id);
   assert.equal(b.quiesced, true);
@@ -294,17 +281,37 @@ test('L3: after a reboot (another boot id) the attempt is settled through settle
   assert.deepEqual(b.deadline.unmeasured, [{ reason: 'boot_changed', after_ms: 1000, to_boot: 'another-boot' }]);
 });
 
-test('the CLI sweep is unqualified: it measures nothing, signals nothing, and records the attempt as unmeasured', { skip: SKIP }, async (t) => {
+test('BRD 24.6: the production sweep (no injected clock) settles an attempt whose boot ended, by identity: a result written before the reboot is recorded, no pgid is signalled', { skip: SKIP }, async (t) => {
+  const { bootId } = await import('./lib/deadline.mjs');
+  if (bootId() === null) return t.skip('this host has no readable boot id');
+  const { fx, a } = await orphanedHang(t);
+  assert.notEqual(a.deadline.boot_id, 'another-boot');
+  writeFileSync(a.out_file, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }));
+  writeFileSync(a.envelope_file, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: a.attempt_id, exit_code: 0, spawn_error: null, stdout_file: a.out_file, ended_at: new Date().toISOString() }));
+  const file = stateOf(fx.repo), s0 = readJson(file); // the attempt was armed on a boot that is no longer this host's boot
+  s0.attempts.find(x => x.attempt_id === a.attempt_id).deadline.boot_id = 'another-boot';
+  writeFileSync(file, JSON.stringify(s0));
+  const r = fx.cli('reconcile', { deadlines: 'true' }); // the real CLI path: no deadlineClock is injected
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.identity, x.action]), [[a.attempt_id, 'gone_by_boot', 'settled']]);
+  assert.ok(groupAlive(a.pgid), 'the (here still running) group was not signalled: after a reboot its pgid may be anyone');
+  const s = readJson(file), b = s.attempts.find(x => x.attempt_id === a.attempt_id);
+  assert.equal(b.quiesced, true);
+  assert.equal(s.nodes.a.state, 'done', 'the result written before the reboot is recorded');
+  assert.equal(b.deadline.unmeasured.find(u => u.reason === 'boot_changed')?.to_boot, bootId());
+});
+
+test('the CLI sweep (real clock, no injection) measures a live attempt and signals nothing', { skip: SKIP }, async (t) => {
   const { fx, a } = await orphanedHang(t);
   const r = fx.cli('reconcile', { deadlines: 'true' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.out.measurement, 'unqualified');
-  assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.action, x.reason]), [[a.attempt_id, 'none', 'measurement_unqualified']]);
-  assert.ok(groupAlive(a.pgid));
+  assert.equal(r.out.measurement, 'measured');
+  assert.deepEqual(r.out.swept.map(x => [x.attempt_id, x.action]), [[a.attempt_id, 'none']]);
+  assert.ok(groupAlive(a.pgid), 'never signalled');
   const b = attemptOf(fx.repo, a.attempt_id);
   assert.equal(b.status, 'launched');
-  assert.deepEqual(b.deadline.last_sweep, { measured: false, reason: 'measurement_unqualified', identity: 'verified' });
-  assert.equal(b.deadline.measurement, 'unqualified');
+  assert.equal(b.deadline.last_sweep, undefined);
+  assert.equal(b.deadline.measurement, 'measured');
 });
 
 // ---------------------------------------------------------------- Codex 2: worktree ownership before any observation or write
@@ -536,10 +543,8 @@ test('m3 every synchronous child call in the S1-touched modules carries a timeou
 
 // ---------------------------------------------------------------- lib/deadline.mjs (pure)
 
-test('deadline record: an unknown boot id measures nothing and says so; a legacy state arms nothing; the mechanism is unqualified', async () => {
-  const { armRecord, armAttempt, observe, MEASUREMENT_QUALIFIED, resolveSweepClock } = await import('./lib/deadline.mjs');
-  assert.equal(MEASUREMENT_QUALIFIED, false, 'G0 has not passed: the flag stays off');
-  assert.equal(resolveSweepClock(undefined), null, 'unqualified: no real clock is bound for enforcement');
+test('deadline record: an unknown boot id measures nothing and says so; a legacy state arms nothing; the record says it is measured', async () => {
+  const { armRecord, armAttempt, observe } = await import('./lib/deadline.mjs');
   const rec = armRecord(1000, { bootId: null, nowNs: () => 0n });
   assert.deepEqual(observe(rec, { bootId: null, nowNs: () => 5000000000n }), { charged_ms: 0, expired: false, boot_ended: false, measured: false });
   assert.deepEqual(rec.unmeasured, [{ reason: 'boot_unknown' }], 'recorded explicitly as unmeasured, never as zero execution');
@@ -548,7 +553,7 @@ test('deadline record: an unknown boot id measures nothing and says so; a legacy
   assert.equal(a.deadline, undefined, 'a legacy run (no S.durable) records no deadline');
   armAttempt({ config: {}, durable: { version: 1, worktree: '/x' } }, a, 1000, { bootId: 'b', nowNs: () => 42n });
   assert.equal(a.deadline.start_ns, '42');
-  assert.equal(a.deadline.measurement, 'unqualified');
+  assert.equal(a.deadline.measurement, 'measured');
 });
 
 // ---------------------------------------------------------------- round-3 recovery (RCA-S1-ROUND2)

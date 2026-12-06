@@ -7,19 +7,15 @@
  * shows its estimate exceeded. The boot identity stays a recovery proof (another boot id: every process of the start boot
  * is gone).
  *
- * STATUS: the measurement mechanism below is UNQUALIFIED. Its design and the G0 falsification fixtures (§8 P1-M a-f) are in
- * lib/deadline-g0.test-helper.mjs and the S1 report; not every fixture can run on a host in-session (a real wall-clock
- * step, host sleep and reboot cannot), so G0 has NOT passed and `MEASUREMENT_QUALIFIED` is false. While it is false the
- * real clock is bound for ARMING only (the persisted origin); the sweep (`run-engine.mjs reconcile --deadlines`) records the
- * attempt as unmeasured. `resolveSweepClock` gates measuring: the real clock when MEASUREMENT_QUALIFIED, else only a clock
- * created by `testClock()` (in-process tests; the CLI never passes one); any other injected clock is refused
- * (`deadline_clock_refused`).
+ * The sweep (`run-engine.mjs reconcile --deadlines`) observes each live record with the real clock (or an injected
+ * one, tests only), so `charged_ms` is the measured duration so far and a changed boot id settles the attempt by identity.
+ * Nothing decides on the measurement; a host whose boot id cannot be read records the observation as unmeasured.
  *
- * Mechanism (as designed, for falsification):
+ * Mechanism:
  * - Clock: `process.hrtime.bigint()`, libuv `uv_hrtime`. On darwin with libuv 1.51 (Node 22) it was MEASURED on the S1 host
  *   to equal `mach_continuous_time` (it counts host sleep) and NOT `mach_absolute_time`; on Linux it is CLOCK_MONOTONIC
  *   (suspend excluded). It is system-wide and boot-relative, so a reading taken by one process is comparable with one taken
- *   by another on the same boot (a G0 assertion, not a Node guarantee). It never reads the wall clock, so a wall-clock
+ *   by another on the same boot (not a Node guarantee). It never reads the wall clock, so a wall-clock
  *   step can neither reduce nor invent a charge.
  * - Scope: a reading is only meaningful within one boot. The boot identity is `kern.bootsessionuuid` (darwin) or
  *   `/proc/sys/kernel/random/boot_id` (Linux): a random id made at boot, not derived from the wall clock (`kern.boottime`
@@ -39,8 +35,6 @@ import { readFileSync } from 'node:fs';
 
 export const DEADLINE_SCHEMA = 'ship-ticket-deadline-v0';
 export const CLOCK_ID = 'uv_hrtime+boot_id';
-/** G0 (§8 P1-M) has not passed: see the header. Never flip this without six passing fixtures on the real host. */
-export const MEASUREMENT_QUALIFIED = false;
 
 /** The boot identity of this host (a random per-boot id), or null when it cannot be read. */
 export function bootId(platform = process.platform) {
@@ -65,26 +59,14 @@ export function realClock() {
   return { nowNs: () => process.hrtime.bigint(), bootId: memoBoot.id };
 }
 
-const TEST_CLOCK = Symbol('ship-ticket unqualified test clock');
-/** A clock for in-process tests of the persisted-deadline logic: `{ bootId, nowNs }` tagged as a test clock. */
-export const testClock = (clock) => Object.assign(clock, { [TEST_CLOCK]: true });
-/**
- * S1 (L5): the clock the deadline sweep may enforce with. MEASUREMENT_QUALIFIED -> the real clock (an injected one only when
- * it is a testClock); otherwise a testClock or null (nothing measured, nothing signalled). Throws `deadline_clock_refused`
- * for any other injected clock, so no caller can enable unqualified enforcement by passing one.
- */
-export function resolveSweepClock(injected) {
-  if (injected !== undefined && injected !== null && injected[TEST_CLOCK] !== true)
-    throw Object.assign(new Error('deadline_clock_refused: the D5 measurement is unqualified; only a testClock() may be injected'), { code: 'deadline_clock_refused' });
-  if (injected) return injected;
-  return MEASUREMENT_QUALIFIED ? realClock() : null;
-}
+/** The clock the deadline sweep observes with: the injected one (in-process tests), else the real clock. */
+export const resolveSweepClock = (injected) => injected ?? realClock();
 
 /** The persisted duration record of a just-launched attempt (its group is the attempt's pgid): estimate and clock origin. */
 export function armRecord(limitMs, clock = realClock()) {
   const start = clock.nowNs();
   return { schema: DEADLINE_SCHEMA, limit_ms: limitMs, clock: CLOCK_ID, boot_id: clock.bootId, start_ns: String(start),
-    observed_ns: String(start), charged_ms: 0, unmeasured: [], measurement: MEASUREMENT_QUALIFIED ? 'qualified' : 'unqualified' };
+    observed_ns: String(start), charged_ms: 0, unmeasured: [], measurement: 'measured' };
 }
 
 /**

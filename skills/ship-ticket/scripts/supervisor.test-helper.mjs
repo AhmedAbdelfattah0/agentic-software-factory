@@ -22,7 +22,6 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { testClock } from './lib/deadline.mjs';
 import { groupAlive } from './engine-io.mjs';
 import { tick, sweep } from './supervisor.mjs';
 import { manifestDigest } from './wave.mjs';
@@ -156,7 +155,7 @@ export const readState = (dir, key) => JSON.parse(readFileSync(join(dir, 'state'
 export const writeState = (dir, key, S) => writeFileSync(join(dir, 'state', `${key}.json`), JSON.stringify(S));
 export const effects = (dir) => readFileSync(join(dir, 'effects.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
 export const setClock = (dir, ns) => writeFileSync(join(dir, 'clock'), String(ns));
-export const worldClock = (dir) => testClock({ bootId: BOOT, nowNs: () => BigInt(readFileSync(join(dir, 'clock'), 'utf8').trim()) });
+export const worldClock = (dir) => ({ bootId: BOOT, nowNs: () => BigInt(readFileSync(join(dir, 'clock'), 'utf8').trim()) });
 
 /** The fake engine's `next`: a NextStep-shaped object from the fake phase. */
 function fakeNext(dir, t) {

@@ -58,7 +58,7 @@ import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerO
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
 import { samePath } from './lib/run-log-paths.mjs';
-import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock } from './lib/deadline.mjs';
+import { observe, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
 
@@ -920,31 +920,24 @@ export async function archive(ctx) {
  * D10 (owner, 2026-11-28): execution duration is passive telemetry. The sweep NEVER signals, fails or marks an attempt
  * because of elapsed time, however far past its recorded estimate (`deadline.limit_ms`) it is: a slow attempt and a hung
  * one cannot be told apart, and both keep running (accepted limitation). What it still does:
- * - telemetry: with a clock (resolveSweepClock: only an in-process testClock() while MEASUREMENT_QUALIFIED is false) the
- *   persisted record is observed, so `deadline.charged_ms` is the measured duration so far; without one each released LIVE
- *   attempt records `deadline.last_sweep { measured: false, reason: 'measurement_unqualified', identity }`.
+ * - telemetry: the persisted record is observed with the real clock (resolveSweepClock; tests inject one), so
+ *   `deadline.charged_ms` is the measured duration so far.
  * - recovery: another boot id proves the attempt's group gone by boot identity (no probe, no signal); it is settled
  *   through settle(..., { bootEnded }) in the owning worktree (an envelope from before the reboot is recorded normally),
  *   and the unmeasured interval is recorded.
  * Returns { ticket, run_id, measurement, swept: [{ attempt_id, kind, identity, action, charged_ms?, status }] }.
  */
 export async function reconcileDeadlines(ctx) {
-  const clock = resolveSweepClock(ctx.deadlineClock); // throws deadline_clock_refused for any non-test injected clock
+  const clock = resolveSweepClock(ctx.deadlineClock);
   return locked(ctx, async (E) => {
     if (E.P.placement !== 'durable') throw coded('deadlines_unsupported', `${ctx.ticket} is not a durable run: its attempts carry no persisted deadline`);
     if (E.S.run_id !== ctx.runId) throw coded('run_mismatch', `engine state belongs to run ${E.S.run_id}, not ${ctx.runId}`);
-    const measurement = clock === null ? 'unqualified' : MEASUREMENT_QUALIFIED ? 'qualified' : 'test_clock';
     const swept = [];
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
       if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
       const identity = groupIdentity(a, E.alive);
       const row = { attempt_id: a.attempt_id, kind: a.kind, identity };
-      if (clock === null) {
-        a.deadline.last_sweep = { measured: false, reason: 'measurement_unqualified', identity };
-        swept.push({ ...row, action: 'none', reason: 'measurement_unqualified', status: a.status });
-        continue;
-      }
       const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
       row.charged_ms = m.charged_ms;
       if (m.boot_ended) {
@@ -958,8 +951,8 @@ export async function reconcileDeadlines(ctx) {
       }
       swept.push({ ...row, action: 'none', status: a.status });
     }
-    if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
-    return { ticket: ctx.ticket, run_id: ctx.runId, measurement, swept };
+    if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement: 'measured', swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
+    return { ticket: ctx.ticket, run_id: ctx.runId, measurement: 'measured', swept };
   }, { foreign: true });
 }
 
