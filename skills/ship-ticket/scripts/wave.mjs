@@ -43,7 +43,7 @@
  * CLI (exit 0 ok, 2 refused/not ok, 1 usage): wave.mjs verify|status --wave <manifest> [--skills-dir <dir>]
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync, readdirSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, constants as FS } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +53,7 @@ import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
-import { resolvePinned, isSelf, waveRuntimeChoice } from './engine-runtime.mjs'; // ASTF-131
+import { resolvePinned, isSelf, waveRuntimeChoice, readRegular } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
 /** ASTF-154: v1 manifests were approved under the retired per-class scope; they stay valid for Manual only (see validateManifest). */
@@ -533,20 +533,6 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan, workAlive: attemptsAlive }), ...(attemptsAlive === true ? { attempts_live: true } : {}),
     plan_text: planText };
 }
-/**
- * ASTF-145: a plan, manifest or log read never blocks and never follows a link at the file itself. Opened O_NOFOLLOW|O_NONBLOCK, so a
- * FIFO or a device cannot hang the tick (BRD 17.9); only a regular file within the size cap is read (the manifest alone may be reached through a symlink). Anything else throws (a symlink: ELOOP).
- */
-const READ_CAP = 16 * 1024 * 1024;
-function readRegular(p, { follow = false } = {}) {
-  const fd = openSync(p, FS.O_RDONLY | (follow ? 0 : FS.O_NOFOLLOW) | FS.O_NONBLOCK);
-  try {
-    if (!fstatSync(fd).isFile()) throw Object.assign(new Error(`not a regular file: ${p}`), { code: 'ENOTREG' });
-    const buf = Buffer.alloc(READ_CAP + 1), n = readSync(fd, buf, 0, READ_CAP + 1, 0);
-    if (n > READ_CAP) throw Object.assign(new Error(`file over the read cap: ${p}`), { code: 'ENOTREG' });
-    return buf.toString('utf8', 0, n);
-  } finally { closeSync(fd); }
-}
 const readText = (p, o) => { try { return readRegular(p, o); } catch { return null; } };
 /** ASTF-189: whether engine state `S` records a gate that RAN (ok) for run `runId`: true | false, or null when `S` is not that run's. */
 export function gateRanOf(S, runId) {
@@ -772,7 +758,7 @@ export function waveStatus(manifestPath, opts = {}) {
   if (handed) return handed.verdict ? handed : { ...handed, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const manifest = JSON.parse(readRegular(manifestPath, { follow: true }));
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
   const nodes = waveNodes(manifest, states);

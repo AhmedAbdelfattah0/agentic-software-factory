@@ -1037,3 +1037,22 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.deepEqual(real.waveLines(`# plan\n${r.wave_line}\n`).lines, [{ wave_id: 'T-1-run-1', digest: parsed.digest }], 'the plan line is the one the binding check reads');
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
 });
+
+test('ASTF-147: a FIFO at the manifest path never blocks runtime selection, verify or status (BRD 17.9); the engine names its refusal code on stdout', { skip: process.platform === 'win32', timeout: 120000 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wave-fifo-'));
+  try {
+    const fifo = join(dir, 'W-F.wave.json');
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+    const here = dirname(fileURLToPath(import.meta.url));
+    const src = `const w = await import('${pathToFileURL(join(here, 'wave.mjs'))}'); const e = await import('${pathToFileURL(join(here, 'engine-runtime.mjs'))}');
+      process.stdout.write(JSON.stringify({ choice: e.waveRuntimeChoice(${JSON.stringify(fifo)}, import.meta.url, { rebuild: false }), verify: w.verifyWave(${JSON.stringify(fifo)}).code }));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', src], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    assert.notEqual(r.error?.code, 'ETIMEDOUT', 'a FIFO manifest hung the read');
+    assert.deepEqual(JSON.parse(r.stdout), { choice: null, verify: 'wave_manifest_unreadable' });
+    // the engine's own refusal is coded on stdout (the one stream the supervisor's launcher keeps), stderr unchanged
+    const e = spawnSync(process.execPath, [join(here, 'run-engine.mjs'), 'status', '--repo', dir, '--ticket', 'T-1', '--run-id', 'r'], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(e.status, 1);
+    assert.match(e.stderr, /^run-engine: /);
+    assert.deepEqual([JSON.parse(e.stdout).error, JSON.parse(e.stdout).code], [true, 'not_a_repo'], 'the code the supervisor classifies a no-effect refusal by');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
