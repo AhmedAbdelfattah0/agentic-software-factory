@@ -1,9 +1,10 @@
 /**
- * S-01b2 P2: the test-kind verdict core. PURE and synchronous: requirement x evidence x trusted waivers x reassessed
- * classes -> verdict. No I/O, no clock, no cache: every call recomputes from its inputs (design rev 5, section 1; held/gate: rev 6 s5.2).
+ * S-01b2 P2: the test-kind verdict core. PURE and synchronous: requirement x evidence x reassessed classes -> verdict.
+ * No I/O, no clock, no cache: every call recomputes from its inputs (design rev 5, section 1; held/gate: rev 6 s5.2).
+ * ASTF-133 (BRD 7.4): no waiver removes a requirement; there is no waiver input.
  *
  *   testKindsVerdict(input, deps) -> { status, code, codes, required_kinds, required_items, protected_kinds,
- *                                      missing_kinds, unmapped_items, waived, counts }
+ *                                      missing_kinds, unmapped_items, counts }
  *
  * input (every object closed, every array <= LIMITS.maxItems; anything else is `test_kinds_error`):
  *   bound        S.test_kinds.bound: { tags:[tag], items:[item], kinds:{ <kind>: [<source>...] }, protected:[kind] }
@@ -12,8 +13,6 @@
  *   reassessed   [class]: the classes of risk-floor `reassess` on this candidate.
  *   evidence     { kinds:[kind], items:[item], unknown_markers:uint }: ids counted by the scanner (P1/P4), never titles.
  *                A grammar-valid kind id naming no kind is counted into unknown_markers (row 29), never present.
- *   waivers      { trusted:[subject], untrusted:[subject] }: `kind:<id>` / `plan:<id>` of waivers ALREADY matched to this
- *                run, plan digest and candidate and classified by trust (P6 owns matching and trust).
  *   state        { point: POINTS, retry_authorised:bool, held:uint, open_repairs:uint } supplied by the caller (P5a/P5b).
  * deps (injected; P3 owns both in test-kinds.mjs, on main since #91, and the REAL functions are the contract):
  *   kindsForClasses({ classes, declaration }) -> { ok, tags:[tag], kinds:[kind], provenance:{ <kind>:[<source>...] }, errors:[code] }
@@ -29,14 +28,9 @@
  *
  * Rules:
  * - Required kinds = bound kinds UNION kindsForClasses kinds (add-only, INV-R). Required items = bound items.
- * - Protection is recomputed on every call BEFORE waivers: a kind is protected when it is in bound.protected, or any of
- *   its effective sources is `surface:*` or `tag:<protected tag>`. Items have no sources and are never protected.
- * - A trusted waiver is EFFECTIVE when its subject is required and not protected; it removes exactly that subject.
- *   A protected subject is counted `waiver_protected`, a subject not required (an unknown kind included) `waiver_not_required`.
- * - Untrusted waivers (interim rule, deferred to the precedence delta; rev 5 rows 20a/30): an untrusted subject refuses
- *   `waiver_unauthorized` unless an effective trusted waiver covers the same subject (the security waiverState precedent).
- * - A trusted waiver on a subject that already has counting evidence stays effective but removes nothing; it is counted
- *   `waiver_evidenced` (row 30), a protected one `waiver_protected`, a not-required one `waiver_not_required`.
+ * - Protection is recomputed on every call: a kind is protected when it is in bound.protected, or any of its effective
+ *   sources is `surface:*` or `tag:<protected tag>`. Items have no sources and are never protected.
+ * - Every required kind without evidence is missing, every required item without evidence is unmapped: nothing removes one.
  * - Held / open-repair gates (inert in V0, rev 6 s5.2: P4r passes held:0, open_repairs:0; kept, not deleted): a held repair
  *   refuses `test_kinds_held` at F1 (unless a RETRY is authorised), F4, S1 and V; an open test_kinds repair refuses
  *   `test_kinds_repair_open` at `gate` only.
@@ -56,13 +50,13 @@ import { KINDS, ITEM_ID, NAME } from './test-kinds.mjs';
 import { CLASS_NAME } from './risk-floor.mjs';
 
 /** Refusal codes in precedence order. */
-export const CODES = Object.freeze(['test_kinds_error', 'evidence_budget_exceeded', 'test_kinds_held', 'test_kinds_repair_open', 'risk_class_unmapped', 'waiver_unauthorized', 'missing_test_kinds', 'unmapped_lifecycle_item']);
+export const CODES = Object.freeze(['test_kinds_error', 'evidence_budget_exceeded', 'test_kinds_held', 'test_kinds_repair_open', 'risk_class_unmapped', 'missing_test_kinds', 'unmapped_lifecycle_item']);
 /** The verdict call sites (design section 1): freeze points F1-F4, ship-ready S1/S2, the advisory view V, and `gate test-kinds`. */
 export const POINTS = Object.freeze(['F1', 'F2', 'F3', 'F4', 'S1', 'S2', 'V', 'gate']);
 export const LIMITS = Object.freeze({ maxItems: 512, maxKeys: 64, maxIdLength: 80, maxWork: 4096 });
 // inert in V0 (rev 6 s5.2): P4r passes held:0, open_repairs:0, so the held / gate logic below never fires yet
 const HELD_POINTS = new Set(['F1', 'F4', 'S1', 'V']);
-const COUNT_KEYS = ['required_kinds', 'required_items', 'added_kinds', 'protected_kinds', 'present_kinds', 'present_items', 'missing_kinds', 'unmapped_items', 'waived', 'waiver_protected', 'waiver_not_required', 'waiver_evidenced', 'waiver_untrusted', 'unknown_markers', 'reassessed_classes'];
+const COUNT_KEYS = ['required_kinds', 'required_items', 'added_kinds', 'protected_kinds', 'present_kinds', 'present_items', 'missing_kinds', 'unmapped_items', 'unknown_markers', 'reassessed_classes'];
 
 const FAIL = Symbol('test_kinds_error'), BUDGET = Symbol('evidence_budget_exceeded');
 const fail = () => { throw FAIL; };
@@ -77,11 +71,6 @@ function isSource(v) {
   if (typeof v !== 'string' || v.length > LIMITS.maxIdLength) return false;
   const i = v.indexOf(':'), kind = v.slice(0, i), name = v.slice(i + 1);
   return i > 0 && (kind === 'class' ? isClass(name) : (kind === 'tag' || kind === 'surface') && isTag(name));
-}
-function isSubject(v) {
-  if (typeof v !== 'string' || v.length > LIMITS.maxIdLength) return false;
-  if (v.startsWith('kind:')) return isMarkerName(v.slice(5)); // an unknown kind is grammar-valid: it is not required (row 30)
-  return v.startsWith('plan:') && isItem(v.slice(5));
 }
 
 /** A non-proxy object whose prototype is Object.prototype or null (checked without running any trap). */
@@ -146,7 +135,7 @@ const sorted = (xs) => [...new Set(xs)].sort();
 
 function emptyCounts() { const c = {}; for (const k of COUNT_KEYS) c[k] = 0; return c; }
 function errorVerdict(code = 'test_kinds_error') {
-  return { status: 'refused', code, codes: [code], required_kinds: [], required_items: [], protected_kinds: [], missing_kinds: [], unmapped_items: [], waived: [], counts: emptyCounts() };
+  return { status: 'refused', code, codes: [code], required_kinds: [], required_items: [], protected_kinds: [], missing_kinds: [], unmapped_items: [], counts: emptyCounts() };
 }
 
 /** The class mapping through the injected function (P3's real shape); its result is read as hostile data. */
@@ -170,7 +159,7 @@ function classKinds(kfc, classes, declaration, ctx) {
 
 function compute(input, deps) {
   const ctx = { work: 0 };
-  const I = record(input, ['bound', 'declaration', 'reassessed', 'evidence', 'waivers', 'state'], ctx);
+  const I = record(input, ['bound', 'declaration', 'reassessed', 'evidence', 'state'], ctx);
   const D = record(deps, ['kindsForClasses', 'protectedTags'], ctx);
   if (typeof D.kindsForClasses !== 'function' || types.isProxy(D.kindsForClasses)) fail();
   const protectedTags = new Set(list(D.protectedTags, isTag, ctx));
@@ -188,8 +177,6 @@ function compute(input, deps) {
   const presentKinds = new Set([...evidenceKinds].filter(isKind));
   // row 29: a well-formed kind id naming no kind counts as nothing and is reported as a count
   const unknownMarkers = uint(uint(E.unknown_markers) + (evidenceKinds.size - presentKinds.size));
-  const W = record(I.waivers, ['trusted', 'untrusted'], ctx);
-  const trusted = sorted(list(W.trusted, isSubject, ctx)), untrusted = sorted(list(W.untrusted, isSubject, ctx));
   const S = record(I.state, ['point', 'retry_authorised', 'held', 'open_repairs'], ctx);
   if (!POINTS.includes(S.point) || typeof S.retry_authorised !== 'boolean') fail();
   const held = uint(S.held), open = uint(S.open_repairs);
@@ -201,35 +188,19 @@ function compute(input, deps) {
   const effective = new Map();
   for (const m of [boundKinds, mapped.kinds]) for (const [k, srcs] of m) effective.set(k, new Set([...(effective.get(k) ?? []), ...srcs]));
 
-  // protection, recomputed BEFORE waivers
+  // protection, recomputed on every call
   const prot = new Set(boundProtected);
   for (const [k, srcs] of effective) for (const s of srcs) if (s.startsWith('surface:') || (s.startsWith('tag:') && protectedTags.has(s.slice(4)))) prot.add(k);
 
   const required = sorted(effective.keys());
   const requiredItems = sorted(items);
-  const missing0 = required.filter((k) => !presentKinds.has(k)), unmapped0 = requiredItems.filter((i) => !presentItems.has(i));
-  const effectiveWaivers = new Set();
-  let waiverProtected = 0, waiverNotRequired = 0, waiverEvidenced = 0;
-  for (const w of trusted) {
-    const name = w.slice(5);
-    if (w.startsWith('kind:') ? !effective.has(name) : !items.has(name)) waiverNotRequired++;
-    else if (w.startsWith('kind:') && prot.has(name)) waiverProtected++;
-    else {
-      effectiveWaivers.add(w);
-      if (!(w.startsWith('kind:') ? missing0 : unmapped0).includes(name)) waiverEvidenced++; // row 30: already evidenced, removes nothing
-    }
-  }
-  const missing = missing0.filter((k) => !effectiveWaivers.has(`kind:${k}`));
-  const unmapped = unmapped0.filter((i) => !effectiveWaivers.has(`plan:${i}`));
-  const waived = sorted([...missing0.map((k) => `kind:${k}`), ...unmapped0.map((i) => `plan:${i}`)].filter((s) => effectiveWaivers.has(s)));
-  const unauthorized = untrusted.some((w) => !effectiveWaivers.has(w));
+  const missing = required.filter((k) => !presentKinds.has(k)), unmapped = requiredItems.filter((i) => !presentItems.has(i));
 
   const raised = new Set();
   // inert in V0 (rev 6 s5.2): P4r passes held:0, open_repairs:0
   if (held > 0 && HELD_POINTS.has(S.point) && !(S.point === 'F1' && S.retry_authorised)) raised.add('test_kinds_held');
   if (open > 0 && S.point === 'gate') raised.add('test_kinds_repair_open');
   if (mapped.unmapped) raised.add('risk_class_unmapped');
-  if (unauthorized) raised.add('waiver_unauthorized');
   if (missing.length) raised.add('missing_test_kinds');
   if (unmapped.length) raised.add('unmapped_lifecycle_item');
   const codes = CODES.filter((c) => raised.has(c));
@@ -237,12 +208,11 @@ function compute(input, deps) {
   const counts = emptyCounts();
   Object.assign(counts, {
     required_kinds: required.length, required_items: requiredItems.length, added_kinds: required.filter((k) => !boundKinds.has(k)).length,
-    protected_kinds: prot.size, present_kinds: required.length - missing0.length, present_items: requiredItems.length - unmapped0.length,
-    missing_kinds: missing.length, unmapped_items: unmapped.length, waived: waived.length, waiver_protected: waiverProtected,
-    waiver_not_required: waiverNotRequired, waiver_evidenced: waiverEvidenced, waiver_untrusted: untrusted.length, unknown_markers: unknownMarkers, reassessed_classes: reassessed.length,
+    protected_kinds: prot.size, present_kinds: required.length - missing.length, present_items: requiredItems.length - unmapped.length,
+    missing_kinds: missing.length, unmapped_items: unmapped.length, unknown_markers: unknownMarkers, reassessed_classes: reassessed.length,
   });
   return { status: codes.length ? 'refused' : 'pass', code: codes[0] ?? null, codes, required_kinds: required, required_items: requiredItems,
-    protected_kinds: sorted(prot), missing_kinds: missing, unmapped_items: unmapped, waived, counts };
+    protected_kinds: sorted(prot), missing_kinds: missing, unmapped_items: unmapped, counts };
 }
 
 /** Never throws; see the header. */

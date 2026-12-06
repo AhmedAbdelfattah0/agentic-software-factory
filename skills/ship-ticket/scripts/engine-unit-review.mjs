@@ -89,10 +89,10 @@ export const unitReviewJudgments = (S, states) => Object.entries(reviewStates(S,
   .map(([u, r]) => judgment('unit_review_terminal', u, `unit ${u} review ${r.review_execution} ended ${r.kind === 'confirmation' ? 'with a failed confirmation' : 'FAIL with no repair to run'}; `
     + `a new unit review needs a RUN-STATE RETRY { review_execution: <new id>, predecessor: ${r.review_execution}, authorized_by } (never automatic)`));
 
-/** Units without a current PASS review: `gate review` and `gate ship-ready` refuse `unit_reviews_missing` while any exist. */
-export function reviewsMissing(S, root) {
+/** Units without a current PASS review, except those in `except`: `gate review` and `gate ship-ready` refuse `unit_reviews_missing` while any exist. */
+export function reviewsMissing(S, root, except = new Set()) {
   if (!unitReviewOn(S)) return [];
-  return Object.entries(reviewStates(S, unitStates(S, root, {}))).filter(([, r]) => r.state !== 'pass')
+  return Object.entries(reviewStates(S, unitStates(S, root, {}))).filter(([u, r]) => r.state !== 'pass' && !except.has(u))
     .map(([u, r]) => `${u}: ${r.state}${r.awaiting ? ` (awaiting ${r.awaiting})` : ''}${r.terminal ? ' (terminal)' : ''}`);
 }
 

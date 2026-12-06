@@ -454,9 +454,10 @@ in the PROVE event, and is never reported as covered. A row whose "Runs when"
 comes after PROVE runs before SHIP when its tooling and permission allow. At
 release, an applicable security row whose status is anything other than
 `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is
-a security exception: it blocks SHIP (**WAIT_FOR_USER**) unless the owner
-explicitly accepts it for this candidate, recorded as the `SECURITY_WAIVER`
-record [ship.md](ship.md) defines for 3b rows (`boundary: "plan-3b"`). A row
+an unresolved blocker, not an exception anyone can accept: it blocks SHIP until it is verified or shown not applicable
+by evidence; no acceptance, the owner's included, waives it (BRD 7.4,
+ASTF-133), and one that cannot be verified safely blocks only this ticket
+([ship.md](ship.md)). A row
 deferred to a later stage in an approved `stage-policy-v1` line on a
 `config.stagePolicy` run is an open obligation instead ([ship.md](ship.md)); a
 current-stage row is never deferred. Record

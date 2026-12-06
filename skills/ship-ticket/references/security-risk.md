@@ -158,26 +158,26 @@ with the code; a missing catalog is never an empty selection.
 If Node is unavailable the helper is a declared degradation: the plan says so
 and treats every `[NN]` control as applying.
 
-## 5. Exclusions, dropped pairs, waivers, NOT_APPLICABLE
+## 5. Exclusions, dropped pairs, NOT_APPLICABLE
 
 Every surface x control cell of an approved plan has exactly one disposition
-(section 12). Four of them mean the cell needs no spec. Only one of those four is a
-risk acceptance:
+(section 12). Three of them mean the cell needs no spec, each decided by evidence;
+none is a risk acceptance (BRD 7.4: no waivers, ASTF-133):
 
 | Disposition | Decided by | Meaning |
 |---|---|---|
 | `excluded-by-change-fact` | the catalog predicate over the change facts | the control is not selected for the change (it is in `excluded[]`), or the kind's gate names only facts that are false for the change |
 | `dropped-by-kind` | the catalog's kind-level `not_applicable` reason | the control is selected for the change, but this kind of surface cannot exhibit the attack |
 | `dropped-by-fact` | a cited surface-level fact (section 3), approved in the plan | the control's gate for this kind names a fact that is false for this surface |
-| `waived` | a trusted `SECURITY_WAIVER` for exactly one candidate | an **effective** pair whose risk the owner accepts; the only risk acceptance |
 
-The fifth disposition, `proven`, is an effective pair: its own RED spec must prove it.
-A plan cannot accept risk. A `SECURITY_WAIVER` waives only an effective pair; one that
-names a dropped pair is ignored. `NOT_APPLICABLE` in a review row is **not** a waiver.
-For an effective pair it is accepted only with a trusted waiver. For a dropped pair it
-is the reviewer agreeing with the cited fact (section 9).
+The fourth disposition, `proven`, is an effective pair: its own RED spec must prove it.
+A plan cannot accept risk. Neither can the owner on an effective pair: there is no waiver,
+and a legacy waiver line in RUN-STATE authorizes nothing. `NOT_APPLICABLE` in a review row is
+never accepted for an effective pair (`security_row_escape`). For a dropped pair it is the
+reviewer agreeing with the cited fact (section 9). A control that cannot be proven safely
+blocks only its ticket.
 
-A stage deferral in an approved `stage-policy-v1` line is not a risk acceptance and not a waiver: it leaves the row's obligation open and visible, it is refused for a section 3a pair or a current-stage control (`stage_deferral_invalid`), and nothing in the Factory marks it verified. Waivers remain owner-authority events that the owner appends to RUN-STATE through the host session; the engine trusts them by its quiescence rule under the same-user trust bound, and they are not authenticated. The unattended supervisor never writes one.
+A stage deferral in an approved `stage-policy-v1` line is not a risk acceptance and not a waiver: it leaves the row's obligation open and visible, it is refused for a section 3a pair or a current-stage control (`stage_deferral_invalid`), and nothing in the Factory marks it verified.
 
 ## 6. Binding into the DAG
 
@@ -456,15 +456,15 @@ The end-to-end paths are covered by the ubuntu and macOS harness legs.
 The recorded reassessment must match the tuple **candidate_id + approved plan
 digest + catalog digest + effective addendum set**. When the check is reached and any
 part moved, review and ship-ready refuse `reassess_stale`; refusals checked earlier
-(an approval or DAG binding mismatch, `catalog_unavailable`, addendum and waiver
-problems) take precedence. Ship-ready separately refuses a review made under an older
+(an approval or DAG binding mismatch, `catalog_unavailable`, addendum problems)
+take precedence. Ship-ready separately refuses a review made under an older
 catalog or addendum set with `security_review_stale`. `gate ship-ready` runs its
 security checks before the local proof and, when that point is reached, again after
 it, before it records ship-ready: a proof command that replaces the catalog with
 another valid one is then refused `reassess_stale`, an unreadable or invalid one
 `catalog_unavailable`, and an earlier post-proof check (binding drift, stale unit
 evidence, a changed work tree) returns its own refusal first. A proof command that
-moves `config.base` invalidates the RED binding of the affected unwaived pairs; once
+moves `config.base` invalidates the RED binding of the affected pairs; once
 the local proof otherwise holds, those pairs give `control_unproven`.
 
 Recovery differs by code:
@@ -488,8 +488,8 @@ or an edit to a linked checkout during a run does.
 - The primary returns exactly one `rule_row` per effective pair
   (`subject_id: '<boundary>:<control>'`), with evidence from the pair's spec. A
   missing or duplicated pair row is refused with `incomplete_contract`.
-- `NOT_APPLICABLE` only for a waived pair (`security_row_escape` otherwise).
-- `security_outcome: NOT_TRIGGERED` is rejected while any unwaived pair is
+- Never `NOT_APPLICABLE` for an effective pair (`security_row_escape`).
+- `security_outcome: NOT_TRIGGERED` is rejected while any pair is
   effective (`security_outcome_escape`).
 - Every **dropped** pair (block format 3, not reopened) also needs exactly one row
   (`incomplete_contract`). The row can be:
@@ -499,7 +499,7 @@ or an edit to a linked checkout during a run does.
     `subject_id: '<boundary>:<control>'` of a dropped pair disputes it the same
     way: reconciliation cannot dismiss it.
   - Never `PASS`: no spec proves a dropped pair (`security_row_escape`).
-- With every effective pair waived, `NOT_TRIGGERED` is accepted, unless a current
+- With no effective pair, `NOT_TRIGGERED` is accepted, unless a current
   primary row of a dropped pair is `FAIL` (`security_outcome_escape`). A second-opinion
   dispute or an earlier recorded one is not part of this check; it blocks
   confirmation and ship-ready instead (next item).
@@ -512,13 +512,13 @@ or an edit to a linked checkout during a run does.
   pair's exact `subject_id`); a confirmation records none (section 13, L2 and L3).
   Only these make it
   effective:
-  - an owner `SECURITY_ADDENDUM`, after which the pair is proven or waived like any
+  - an owner `SECURITY_ADDENDUM`, after which the pair is proven like any
     pair;
   - re-approval of the plan, which starts a new run.
-- Both `[NN]` and `[D]` pairs need a passing spec or a waiver.
+- Both `[NN]` and `[D]` pairs need a passing spec.
 - A **skipped spec is not a pass**. Once the local proof otherwise holds, `gate
   ship-ready` adds one `control_unproven` reason, and lists in `missing` each
-  effective, unwaived pair lacking an accepted RED, an unrewritten spec and a named
+  effective pair lacking an accepted RED, an unrewritten spec and a named
   pass in the proof.
 - The effective set is a floor for the primary, not a ceiling for the counterpart:
   it receives the security plan and returns findings only.
@@ -541,17 +541,17 @@ is `approved_at`, or `timestamp` when absent; a missing or unparseable time fail
 closed. A later run without `securityPolicy: 2` is refused at `init` and
 `verifyBinding` with `security_policy_required`.
 
-Events: `SECURITY_ADDENDUM` and `SECURITY_WAIVER` are authority events (see
-[ship.md](ship.md)); one appended while dispatched work is live is untrusted and
-refused. `SECURITY_REASSESSED` is engine-recorded.
+Events: `SECURITY_ADDENDUM` is an authority event (see [ship.md](ship.md)); one
+appended while dispatched work is live is untrusted and refused. `SECURITY_REASSESSED`
+is engine-recorded.
 
 ## 12. The obligation matrix
 
-`node scripts/security-plan.mjs obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--waived <pair ids json>] [--catalog <path>]`
+`node scripts/security-plan.mjs obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--catalog <path>]`
 prints the full surface x control matrix of an approved block (format 2 or 3). It
 imports no engine module, so it also runs standalone. Each cell is derived
 from the block and the catalog independently and gets exactly one of `proven`,
-`waived`, `dropped-by-fact` (with the facts and citations), `dropped-by-kind` or
+`dropped-by-fact` (with the facts and citations), `dropped-by-kind` or
 `excluded-by-change-fact` (section 5). The matrix fails closed:
 
 - a cell the block both pairs and drops is refused; for a format-3 block this normally

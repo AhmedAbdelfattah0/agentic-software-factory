@@ -29,7 +29,7 @@
  *   candidate id is recorded. Any change makes it stale (UNIT_INVALIDATED with a cause) together
  *   with the units of its dependent closure only, and the checks are re-run (a fingerprint refresh
  *   is never renewed evidence). D11: invalidations are counted (telemetry) and never stop a re-check;
- *   no `unit_invalidation_storm` is raised (one an older engine persisted is still clearable).
+ *   no `unit_invalidation_storm` is raised (one an older engine persisted is dropped by drive and resume).
  * Projection: `status.units` (only when the DAG has units) lists per unit its nodes, dependencies,
  *   acceptance ids, checks, current fingerprints and the evidence state verified|stale|failed|pending
  *   with its candidate id and invalidation causes. `gate review` and `gate ship-ready` refuse
@@ -39,15 +39,17 @@
  *   generators included) or moves the config.base commit fails its unit with that cause.
  * Allowance: config.unitRecheckCeiling (0..100, needs a unit; default 4, never defaulted into the
  *   bound config) is the reported allowance of unit re-checks per run across all units: a check round
- *   of a unit that already completed one is recorded (UNIT_RECHECK kind rerun|invalidation|cleared).
+ *   of a unit that already completed one is recorded (UNIT_RECHECK kind rerun|invalidation).
  *   D11: telemetry only; a re-check past it runs and is recorded (no `parent_ceiling`).
  *   status.unit_ceiling = {limit, used}.
- * Clear: `run-engine.mjs clear-unit --unit <u>` clears a post-freeze unit_check_failed or a persisted
- *   (older engine) unit_invalidation_storm only with a trusted RUN-STATE UNIT_CLEAR {run_id, unit, predecessor:
- *   <current evidence id>, authorized_by, reason} (an authority event, the RETRY model); otherwise
- *   unit_clear_unauthorized / unit_clear_refused (exit 1). It resets that unit's evidence and
- *   invalidation counter, records UNIT_CLEARED (state, RUN-STATE, status.units.<u>.clears) and never
- *   resets the ceiling.
+ * ASTF-133 (BRD 7.4): there is no clearing path. A failed unit check is never re-run on unchanged bound
+ *   work; it is re-checked automatically once its bound work changes (a mark before the freeze, a repair). After the
+ *   freeze an original FAIL review is accepted past a failed unit (and the units behind it), so its finding-bound repair changes
+ *   the bound work, which the drive re-checks; PASS, confirmation and ship-ready still refuse units_unverified, and so does an
+ *   original FAIL while a unit the drive can check now is stale or pending. The failed check stays recorded. A retired clear line in RUN-STATE
+ *   authorizes nothing (run-state.mjs RETIRED_AUTHORITY_EVENTS), and the clear command is unknown (exit 1).
+ *   A unit_invalidation_storm an older engine persisted is dropped by drive and resume with no owner action
+ *   (UNIT_STORM_DROPPED); the unit's evidence and causes stay.
  * B12: launcher output past 32 MiB sets envelope { truncated: true, stdout_bytes }; the outcome is
  *   unchanged; status/eval list `truncated_outputs` only when any exists.
  * I7: usage.mjs import-* take an optional --phase; without it a record is phase unknown: ticket
@@ -61,6 +63,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents } from './engine-test-fixture.mjs';
 import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -328,7 +331,7 @@ test('evidence: a review repair is re-checked (a fingerprint refresh is never re
   assert.equal(checkRuns(fx, 'cli').length, 1, 'an untouched unit is not');
   assert.equal(r.out.units.api.state, 'failed');
   assert.ok(r.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'));
-  assert.equal(r.out.nodes.a.state, 'done', 'after the freeze the nodes stay done; the judgment goes to the owner');
+  assert.equal(r.out.nodes.a.state, 'done', 'after the freeze the nodes stay done; the next original FAIL review opens the repair (ASTF-133)');
   assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
 });
 
@@ -564,8 +567,7 @@ test('2b allowance (D11): one run-wide allowance across units; a second unit pas
 
 /**
  * A unit `u` whose contract docs/in.txt was edited three times (3 re-checks spent), carrying the durable
- * unit_invalidation_storm an OLDER engine persisted at that point (D11: this engine never raises it; the
- * clear path stays for such runs).
+ * unit_invalidation_storm an OLDER engine persisted at that point (D11: this engine never raises it).
  */
 function stormed(t, config = {}) {
   const fx = fixture(t, { commit: true, config: { testCommands: { ok: PASS }, ...config },
@@ -574,82 +576,96 @@ function stormed(t, config = {}) {
   for (const v of ['v2', 'v3', 'v4']) { writeFileSync(`${fx.repo}/docs/in.txt`, v); ok(fx.cli('drive'), v); }
   fx.editState((st) => st.judgments.push({ code: 'unit_invalidation_storm', node: 'u', reason: 'persisted by an older engine' }));
   const r = fx.cli('status');
-  assert.ok(r.out.judgments.some(j => j.code === 'unit_invalidation_storm'), J(r.out.judgments));
+  assert.ok(fx.readState().judgments.some(j => j.code === 'unit_invalidation_storm'), 'persisted');
+  assert.deepEqual(r.out.judgments, [], 'no reader sees it as a judgment (dropped at load)');
   return { fx, predecessor: r.out.units.u.evidence.id };
 }
-const unitClear = (unit, predecessor, extra = {}) => ({ run_id: 'run-1', event: 'UNIT_CLEAR', unit, predecessor, authorized_by: 'owner',
-  reason: 'contract churn understood; re-check once', ...extra });
+/** A retired clear line (run-state.mjs RETIRED_AUTHORITY_EVENTS[0]) exactly as an older engine honoured it: owner-signed, linked to the evidence. */
+const legacyClear = (unit, predecessor) => ({ run_id: 'run-1', event: RETIRED_AUTHORITY_EVENTS[0], unit, predecessor, authorized_by: 'owner',
+  reason: 'contract churn understood; re-check once' });
+const CLEAR_CMD = 'clear' + '-unit'; // the retired command, assembled so the source names no retired vocabulary
 
-test('2b clear: a persisted storm is cleared only by a trusted owner UNIT_CLEAR linked to its evidence; the next drive re-checks', { skip: WIN_SKIP }, (t) => {
+test('ASTF-133 (d): a persisted legacy storm is dropped by the next drive with no owner action; the stale unit is re-checked', { skip: WIN_SKIP }, (t) => {
   const { fx, predecessor } = stormed(t);
-  const none = fx.cli('clear-unit', { unit: 'u' });
-  assert.equal(none.status, 1);
-  assert.match(none.stderr, new RegExp(`unit_clear_unauthorized: .*predecessor: ${predecessor}`));
-  fx.appendRunState(unitClear('u', 'u@1'));
-  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'a UNIT_CLEAR linked to other evidence is refused');
-  fx.appendRunState(unitClear('u', predecessor, { authorized_by: '' }));
-  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'authorized_by is required');
-  fx.appendRunState(unitClear('u', predecessor, { authorized_by: 'factory:recovery' }));
-  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_unauthorized/, 'ASTF-133: a clear discards failed evidence: the owner\'s, never a factory line');
-  assert.match(fx.cli('clear-unit', { unit: 'nope' }).stderr, /unit_clear_refused: no unit nope/);
-  fx.appendRunState(unitClear('u', predecessor));
-  const c = fx.cli('clear-unit', { unit: 'u' });
-  ok(c, 'owner clear');
-  assert.equal(c.out.judgments.some(j => j.code === 'unit_invalidation_storm'), false);
-  assert.equal(c.out.units.u.state, 'pending');
-  assert.equal(c.out.units.u.invalidations, 0);
-  assert.deepEqual(c.out.units.u.clears.map(x => [x.predecessor, x.cleared, x.authorized_by, x.reason]),
-    [[predecessor, ['unit_invalidation_storm'], 'owner', 'contract churn understood; re-check once']]);
-  assert.ok(runStateEvents(fx.planFile).some(e => e.event === 'UNIT_CLEARED' && e.unit === 'u' && e.reason === 'contract churn understood; re-check once'));
-  assert.equal(c.out.units.u.causes.length, 3, 'the invalidation history is kept');
+  writeFileSync(`${fx.repo}/docs/in.txt`, 'v5'); // the bound work changed after the storm was persisted
   const d = fx.cli('drive');
-  ok(d);
+  ok(d, 'no owner action: the drive itself recovers');
   assert.equal(d.out.outcome, 'done');
+  assert.deepEqual(d.out.judgments, [], J(d.out.judgments));
   assert.equal(d.out.units.u.state, 'verified');
-  assert.equal(checkRuns(fx, 'u').length, 5, 'one re-check after the clear');
-  assert.deepEqual(unitEvents(fx, 'UNIT_RECHECK').map(e => e.kind), ['invalidation', 'invalidation', 'invalidation', 'cleared']);
-  assert.deepEqual(d.out.unit_ceiling, { limit: 4, used: 4 }, 'the re-check after a clear is recorded against the allowance');
-  assert.match(fx.cli('clear-unit', { unit: 'u' }).stderr, /unit_clear_refused: unit u is not at a dead end/, 'a verified unit has nothing to clear');
+  assert.notEqual(d.out.units.u.evidence.id, predecessor, 'the changed work was re-checked');
+  assert.equal(checkRuns(fx, 'u').length, 5);
+  assert.deepEqual(unitEvents(fx, 'UNIT_STORM_DROPPED').map(e => e.unit), ['u']);
+  assert.equal(d.out.units.u.causes.length, 4, 'the invalidation history is kept');
+  assert.equal(fx.readState().judgments.some(j => j.code === 'unit_invalidation_storm'), false);
 });
 
-test('2b clear: a post-freeze unit_check_failed is clearable; its re-check runs past the allowance (D11) and fails on its own result', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, config: { unitRecheckCeiling: 1, testCommands: { good: holds('a.txt', 'a1') } },
+test('ASTF-133 (d): resume drops a persisted legacy storm on a verified unit, which keeps its evidence (nothing re-runs)', { skip: WIN_SKIP }, (t) => {
+  const { fx, predecessor } = stormed(t);
+  const r = fx.cli('resume');
+  ok(r);
+  assert.deepEqual(r.out.judgments, [], J(r.out.judgments));
+  assert.equal(r.out.units.u.evidence.id, predecessor);
+  ok(fx.cli('drive'));
+  assert.equal(checkRuns(fx, 'u').length, 4, 'unchanged verified work is not re-checked');
+});
+
+test('ASTF-133 (b, c): a failed unit check on unchanged work is never re-run (a legacy clear line and the clear command change nothing); after the freeze an original FAIL review opens the repair that changes the bound work, which is re-checked automatically', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { good: holds('a.txt', 'a1') } },
     nodes: [node('a', { unit: 'api', checks: ['good'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const r = fx.cli('drive');
   assert.ok(r.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'), J(r.out.judgments));
-  assert.deepEqual(r.out.unit_ceiling, { limit: 1, used: 1 });
-  fx.appendRunState(unitClear('api', r.out.units.api.evidence.id, { reason: 'flaky runner fixed' }));
-  const c = fx.cli('clear-unit', { unit: 'api' });
-  ok(c);
-  assert.equal(c.out.judgments.some(j => j.code === 'unit_check_failed'), false, 'the failed evidence is gone');
-  assert.deepEqual(c.out.units.api.clears.map(x => x.cleared), [['unit_check_failed']]);
-  const d = fx.cli('drive');
-  assert.equal(d.status, 2, d.stdout + d.stderr);
-  assert.equal(d.out.judgments.some(j => j.code === 'parent_ceiling'), false, J(d.out.judgments));
-  assert.ok(d.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'), 'the repaired bytes still fail the check');
-  assert.equal(checkRuns(fx, 'api').length, 3, 'the re-check after the clear ran');
-  assert.deepEqual(d.out.unit_ceiling, { limit: 1, used: 2 });
+  assert.equal(checkRuns(fx, 'api').length, 2, 'the repair changed the bound work: re-checked automatically (before the freeze, `mark` is that change)');
+  fx.appendRunState(legacyClear('api', r.out.units.api.evidence.id));
+  const c = fx.cli(CLEAR_CMD, { unit: 'api' });
+  assert.equal(c.status, 1, c.stdout + c.stderr);
+  assert.match(c.stderr, new RegExp(`unknown command ${CLEAR_CMD}`));
+  const again = fx.cli('drive');
+  assert.equal(again.status, 2, again.stdout + again.stderr);
+  assert.ok(again.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'), 'the failure stands');
+  assert.equal(again.out.units.api.evidence.id, r.out.units.api.evidence.id, 'the failed evidence is never discarded');
+  assert.equal(checkRuns(fx, 'api').length, 2, 'unchanged failed work is not re-run');
+  const S = fx.readState();
+  assert.equal([...S.authority.trusted, ...S.authority.untrusted.map(u => u.line)].some(l => JSON.parse(l).event === RETIRED_AUTHORITY_EVENTS[0]), false, 'the legacy line is not even classified');
+  // after the freeze: what could ship still waits for the unit
   assert.equal(fx.gate('review', confirmReview('rx-1', fx.candidate())).out?.code, 'units_unverified');
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'factory:bounded-retry' });
+  assert.equal(fx.gate('review', passReview('rx-2', fx.candidate())).out?.code, 'units_unverified');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'units_unverified');
+  // an original FAIL review opens its repair (BRD 17.10: the work changes); the drive re-checks the changed work automatically
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'a1' } } });
+  ok(fx.gate('review', failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'))), 'an original FAIL is accepted past the failed unit');
+  const fixed = fx.cli('drive');
+  ok(fixed);
+  assert.equal(checkRuns(fx, 'api').length, 3, 'the repaired work was re-checked');
+  assert.equal(fixed.out.units.api.state, 'verified');
+  assert.deepEqual(unitEvents(fx, 'UNIT_CHECKED').map(e => e.state), ['verified', 'failed', 'verified'], 'the original failure stays recorded');
+  ok(fx.gate('review', confirmReview('rx-2', fx.candidate())), 'the targeted confirmation of the repaired work is accepted');
 });
 
-test('2b clear: before the freeze a failed unit is refused (mark is its path); a UNIT_CLEAR seen while a runner may run is untrusted', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { commit: true, config: { testCommands: { good: holds('a.txt', 'good') } },
-    nodes: [node('a', { unit: 'api', checks: ['good'] })], behaviour: { a: { write: { 'src/a.txt': 'bad' } } } });
-  ok(fx.cli('init', { dag: fx.dagFile }));
+test('ASTF-133: after the freeze an original FAIL waits for a unit the drive can check now, and passes a failed unit and the unit stale behind it', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: { good: holds('a.txt', 'a1'), ok: PASS } },
+    nodes: [node('a', { unit: 'api', checks: ['good'] }), node('b', { deps: ['a'], unit: 'web', checks: ['ok'] }), node('c', { unit: 'cli', reads: ['docs/in.txt'], checks: ['ok'] })],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'b' } }, c: { write: { 'src/c.txt': 'c' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const r = fx.cli('drive');
-  fx.appendRunState(unitClear('api', r.out.units.api.evidence.id));
-  assert.match(fx.cli('clear-unit', { unit: 'api' }).stderr, /unit_clear_refused: .*mark failed->pending/);
-  const s = stormed(t);
-  // A runner group whose quiescence cannot be proven ('unknown', the probe says alive): a line first
-  // observed now may come from dispatched code (engine-authority.mjs), so it is never authority.
-  s.fx.editState((st) => st.attempts.push({ attempt_id: 'att-unknown', kind: 'unit-check', node: 'u', status: 'unknown', pgid: 2 ** 22 + 7 }));
-  s.fx.appendRunState(unitClear('u', s.predecessor));
-  const { clearUnitCmd } = await fx.engine();
-  await assert.rejects(clearUnitCmd(s.fx.ctx({ unit: 'u', groupAlive: () => true })), /unit_clear_unauthorized: a UNIT_CLEAR for u appeared while dispatched work could run/);
-  assert.ok(s.fx.readState().authority.untrusted.some(u => JSON.parse(u.line).event === 'UNIT_CLEAR'));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.deepEqual(['api', 'web', 'cli'].map(u => r.out.units[u].state), ['failed', 'stale', 'verified'], J(r.out.units));
+  const input = readFileSync(`${fx.repo}/docs/in.txt`, 'utf8');
+  writeFileSync(`${fx.repo}/docs/in.txt`, 'v2'); // cli is stale and checkable now (a drive would re-check it)
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'factory:bounded-retry' });
+  const rx2 = () => failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'));
+  const refused = fx.gate('review', rx2());
+  assert.equal(refused.out?.code, 'units_unverified', refused.stdout);
+  assert.deepEqual(refused.out.reasons, ['unit check evidence is not verified: cli: stale (drive runs the checks)']);
+  writeFileSync(`${fx.repo}/docs/in.txt`, input); // restored bytes re-bind cli's evidence
+  assert.equal(fx.cli('status').out.units.cli.state, 'verified');
+  assert.deepEqual(['api', 'web', 'cli'].map(u => checkRuns(fx, u).length), [2, 1, 1], 'unchanged failed work and the unit behind it are not re-run');
+  ok(fx.gate('review', rx2()), 'failed api and the web stale behind it do not refuse an original FAIL');
 });
 
 test('2b B12: output past the 32 MiB cap is flagged truncated with its byte count; the outcome is unchanged', { skip: WIN_SKIP }, (t) => {

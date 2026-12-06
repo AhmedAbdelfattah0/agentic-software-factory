@@ -17,6 +17,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tick, publishTicket, verifyRemoteBase } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
 import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTitle, statusPaths, publishBody, bodyDigest, defuseClosingKeywords, planSection, publishStep, publishProofRefusal } from './publish-ops.mjs';
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
@@ -274,6 +275,13 @@ test('pure: no publication before exact-candidate review PASS and SHIP_READY on 
     [{ ...ok, prove_generation: { id: 'g', state: 'completed', candidate_id: X, ok: false, completed_seq: 9 } }, n, 'B59: a prove generation of X failed after SHIP_READY'],
     [{ ...ok, proof_failures: [{ id: 'f', candidate_id: X, merge_base: null, failed: [{ name: 'unit', class: 'verification' }] }] }, n, 'B59: an unresolved failure of X'], [{ ...ok, events: [{ type: 'GATE', gate: 'ship-ready', ok: false }] }, n, 'the last ship-ready refused']])
     assert.equal(publishPreconditions(S, nn).ok, false, why);
+  // ASTF-133 (BRD 7.4): a decision an older engine may have accepted under a (retired) waiver or unit clear is never published; an untrusted line changes nothing
+  const waiverOf = (c) => JSON.stringify({ run_id: 'run-T1', event: RETIRED_AUTHORITY_EVENTS[1], boundary: 'b', control: 'c', candidate: c, policy_version: 2, authorized_by: 'owner', reason: 'r' });
+  assert.match(publishPreconditions({ ...ok, authority: { trusted: [waiverOf(X)], untrusted: [] } }, n).reason ?? '', /retired waiver/);
+  // the candidate field differs by retired event (a test-kind waiver names an evidence id, a unit clear none): any trusted retired line refuses
+  assert.match(publishPreconditions({ ...ok, authority: { trusted: [waiverOf(Y)], untrusted: [] } }, n).reason ?? '', /retired waiver/);
+  assert.match(publishPreconditions({ ...ok, authority: { trusted: [JSON.stringify({ run_id: 'run-T1', event: RETIRED_AUTHORITY_EVENTS[0], unit: 'u1' })], untrusted: [] } }, n).reason ?? '', /retired waiver/);
+  assert.equal(publishPreconditions({ ...ok, authority: { trusted: [], untrusted: [{ line: waiverOf(X) }] } }, n).ok, true);
 });
 
 test('B59 (ASTF-183) pure: the push and PR children re-check the proof of the candidate in the state read at the act', () => {
@@ -994,23 +1002,15 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   const long = publishBody(t, pre, target, { ...S, nodes: { n: { writes: Array.from({ length: 100 }, (_, i) => `src/${'x'.repeat(640)}-${i}.ts`) } } }, PLAN_155);
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(long.includes(`\n${h}\n`), `long entries keep every section: ${h}`);
   assert.ok(long.includes('(this section is truncated') && long.length <= 60000 && long.includes('- `unit`: pass (exit 0)'), String(long.length));
-  // the PRODUCTION shapes: RUN-STATE objects carry `event` and `run_id` (ship.md "The execution record"); waivers are the engine's
-  // TRUSTED authority lines (S.authority.trusted, engine-authority.mjs), an untrusted one is never disclosed as a waiver
+  // the PRODUCTION shapes: RUN-STATE objects carry `event` and `run_id` (ship.md "The execution record"). ASTF-133 (BRD 7.4): a
+  // retired waiver line, even a trusted owner one of this candidate, is no accepted row and is never disclosed as one
   const ev = (o) => JSON.stringify({ run_id: 'run-T1', timestamp: '2026-12-03T00:00:00Z', ...o });
   const withEvents = PLAN_155.replace('<!-- RUN-STATE:END -->', `${ev({ event: 'PROVE', scope: { outcome: 'FLAGGED', material: ['src/helper.ts', { path: 'src/z.ts', flag: 'flagged' }] } })}\n`
     + `${ev({ event: 'PROVE', run_id: 'other-run', scope: { outcome: 'CLEAN', material: [] } })}\n<!-- RUN-STATE:END -->`);
-  const waiver = (o) => ev({ event: 'SECURITY_WAIVER', boundary: 'plan-3b', control: 'rate-limit', candidate: X, policy_version: 2, authorized_by: 'owner', reason: 'internal only', ...o });
+  const waiver = (o) => ev({ event: RETIRED_AUTHORITY_EVENTS[1], boundary: 'plan-3b', control: 'rate-limit', candidate: X, policy_version: 2, authorized_by: 'owner', reason: 'internal only', ...o });
   const d = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({}), waiver({ control: 'other', candidate: 'b'.repeat(64) })], untrusted: [{ line: waiver({ control: 'forged' }) }] },
     stage: { obligations: [{ row: 'R1', deferred_stage: 'deploy', status: 'open' }, { row: 'R0', deferred_stage: 'merge', status: 'met' }] } }, withEvents);
-  assert.ok(!d.includes('forged') && !d.includes('plan-3b:other'), 'only trusted waivers of this candidate');
-  const otherRun = publishBody(t, pre, target, { ...S, run_id: 'old-run', authority: { trusted: [waiver({ run_id: 'old-run', control: 'old-exception' })] } }, withEvents);
-  assert.ok(!otherRun.includes('old-exception'), 'a trusted waiver of ANOTHER run is not this run\'s');
-  // ASTF-133: in a classed run a waiver is the owner's; a factory-signed one waives nothing and is not disclosed as one
-  const classed = publishBody(t, pre, target, { ...S, authority_model: 2, authority: { trusted: [waiver({ control: 'owner-ok' }), waiver({ control: 'factory-signed', authorized_by: 'factory:x' })] } }, withEvents);
-  assert.ok(classed.includes('plan-3b:owner-ok by owner') && !classed.includes('factory-signed'), 'only the owner\'s waiver is disclosed in a classed run');
-  // a waiver the engine ignores (wrong policy_version, no reason) is never disclosed as one
-  const invalid = publishBody(t, pre, target, { ...S, authority: { trusted: [waiver({ control: 'v1', policy_version: 1 }), waiver({ control: 'no-reason', reason: '' })] } }, withEvents);
-  assert.ok(!invalid.includes('plan-3b:v1') && !invalid.includes('no-reason') && invalid.includes('Security rows not verified (waived): none recorded.'), 'an invalid waiver is not disclosed');
+  assert.ok(!d.includes('forged') && !d.includes('plan-3b') && !d.includes('waived'), 'no waiver line is disclosed as an accepted row');
   // the shared publication step parks any state that is not the published run's (absent, null, other, case-different)
   for (const run_id of [undefined, null, 7, 'RUN-T1', 'other']) {
     const st = { ...S, run_id, ship_ready: { candidate_id: X, seq: 1 } };
@@ -1022,9 +1022,8 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.ok(tokens.length <= 60000, `final length ${tokens.length}`);
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(tokens.includes(`\n${h}\n`), h);
   assert.ok(d.includes('Scope check: FLAGGED; supporting and flagged paths: `src/helper.ts`, `src/z.ts (flagged)`.'), 'ship.md: the supporting and flagged paths');
-  assert.ok(d.includes('Security rows not verified (waived): plan-3b:rate-limit by owner (internal only).'), 'ship.md: every applicable row not verified');
   assert.ok(d.includes('Open obligations deferred to a later stage: R1 -> deploy.'));
-  assert.ok(b.includes('Scope check (supporting and flagged paths): _not recorded_.') && b.includes('Security rows not verified (waived): none recorded.'));
+  assert.ok(b.includes('Scope check (supporting and flagged paths): _not recorded_.') && !b.includes('(waived)'));
   assert.equal(defuseClosingKeywords('resolves https://github.com/a/b/issues/4'), 'resolves (reference only) https://github.com/a/b/issues/4');
   assert.equal(publishTitle('# Fixes #12: widget\n', 'T1'), 'T1: Fixes (reference only) #12: widget', 'the title is defused too');
   assert.equal(planSection('## Limitations\nA\n## Next\nB', /^limitations?\b/i), 'A');

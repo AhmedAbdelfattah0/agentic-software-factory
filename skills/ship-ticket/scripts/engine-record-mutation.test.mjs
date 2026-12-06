@@ -82,7 +82,7 @@ export const RECORD_MUTANTS = [
     from: 'const keep = (m, k) => { if (!m.has(k)) m.set(k, at); return m.get(k); };', to: 'const keep = () => at;' },
   { id: 'R5c', tag: 'R5', name: 'timestamps: commit() stamps with the switch off', file: 'run-engine.mjs',
     from: '      if (auditOn(E.S)) stampAudit(E.S, auditNow(ctx), E.stamps);', to: '      stampAudit(E.S, auditNow(ctx), E.stamps);' },
-  { id: 'R5d', tag: 'R5', name: 'ctx.now is not a context key (mark, clear-unit, rebind and archive refuse it)', file: 'run-engine.mjs',
+  { id: 'R5d', tag: 'R5', name: 'ctx.now is not a context key (mark, rebind and archive refuse it)', file: 'run-engine.mjs',
     from: "'catalogFile', 'now']);", to: "'catalogFile']);" },
   { id: 'R5e', tag: 'R5', name: 'timestamps: the test clock is ignored (always the wall clock)', file: 'run-engine.mjs',
     from: '  if (ctx.now === undefined) return new Date().toISOString();', to: '  return new Date().toISOString();' },

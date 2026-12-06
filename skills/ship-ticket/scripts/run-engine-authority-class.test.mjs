@@ -2,17 +2,18 @@
  * ASTF-133 (B10; Claude backlog B-08): every authority line records a trusted actor class. `authorized_by` is a declaration
  * from a closed vocabulary (`owner` | `factory`, optional `:<detail>`); in a run initialized since ASTF-133 (authority_model 2)
  * a label outside it authorizes nothing. Routine technical authority is the Factory's (PO 2026-12-03): a RETRY (probe P4 drift,
- * security remediation, overflow recovery), an additive SECURITY_ADDENDUM, a unit RETRY and UNIT_CLEAR. Reserved for the owner:
- * a security exception (SECURITY_WAIVER, TEST_KIND_WAIVER). A factory RETRY never re-reviews work that already FAILed (BRD
- * 17.10). Scope stays with the existing downstream gates until ASTF-133's recorded deviations. Fails on 690fb03: any non-empty
- * label authorizes and a factory waiver waives.
+ * security remediation, overflow recovery), an additive SECURITY_ADDENDUM and a unit RETRY. Security and test-kind waivers
+ * and the unit clear are retired (ASTF-133, BRD 7.4: no class, the owner's included, waives a requirement). A factory RETRY
+ * never re-reviews work that already FAILed (BRD 17.10). Scope stays with the existing downstream gates until ASTF-133's
+ * recorded deviations. Fails on 690fb03: any non-empty label authorizes.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { POSIX, fixture, passReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
-import { actorClass, authorizes, retryEvent, securityEvents, waiverState, observeAuthority } from './engine-authority.mjs';
+import { actorClass, authorizes, retryEvent, securityEvents, observeAuthority } from './engine-authority.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const codes = (r) => (r.out?.judgments ?? []).map(j => j.code);
@@ -54,7 +55,7 @@ test('B-08 (PO 2026-12-03): security defect remediation is the Factory\'s: a fac
   assert.equal(fx.gate('review', passReview('rx-3', fx.candidate())).out?.code, 'review_accepted');
 });
 
-test('B-08: an older state keeps its rule; a classed run reserves waivers (security exceptions) for the owner; addenda and unit recovery are routine', () => {
+test('B-08: an older state keeps its rule; addenda are routine; a legacy waiver line, owner or factory, waives nothing (ASTF-133)', () => {
   const legacy = { run_id: 'run-1' }, classed = { run_id: 'run-1', authority_model: 2 };
   assert.equal(authorizes(legacy, 'bench-owner'), true);
   assert.equal(authorizes(legacy, ''), false);
@@ -71,15 +72,13 @@ test('B-08: an older state keeps its rule; a classed run reserves waivers (secur
   const covered = { ...classed, config: { controlCoverage: [{ boundary: 'b1', control: 'VAPT-API-01', node: 'a', specs: [] }] }, nodes: {} };
   const addendum = (by) => line({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'ad-1', authorized_by: by, reason: 'r',
     pairs: [{ boundary: 'b2', control: 'VAPT-API-02', node: 'a', specs: [] }] });
-  const waiver = (by) => line({ run_id: 'run-1', event: 'SECURITY_WAIVER', policy_version: 2, candidate: 'c1', boundary: 'b1', control: 'VAPT-API-01', authorized_by: by, reason: 'r' });
-  for (const [by, effective] of [['factory:security', false], ['owner', true]]) {
+  const waiver = (by) => line({ run_id: 'run-1', event: RETIRED_AUTHORITY_EVENTS[1], policy_version: 2, candidate: 'c1', boundary: 'b1', control: 'VAPT-API-01', authorized_by: by, reason: 'r' });
+  for (const by of ['factory:security', 'owner']) {
     const st = { ...covered, authority: { through: 0, trusted: [addendum(by), waiver(by)], untrusted: [] } };
     const sec = securityEvents(st);
     assert.equal(sec.unclassed.length, 0, `an additive addendum by ${by} is routine authority (PO 2026-12-03)`);
     assert.ok(!/authorized by|owner/.test(JSON.stringify(sec.conflicts)), `addendum by ${by}: no actor-class conflict`);
-    const w = waiverState(st, sec, 'c1');
-    assert.deepEqual(w.waived, effective ? ['b1:VAPT-API-01'] : [], `waiver by ${by}`);
-    assert.deepEqual(w.unclassed, effective ? [] : ['b1:VAPT-API-01'], `a factory waiver is reported as unclassed (${by})`);
+    assert.deepEqual(sec, securityEvents({ ...covered, authority: { through: 0, trusted: [addendum(by)], untrusted: [] } }), `a waiver line by ${by} derives nothing`);
   }
 });
 

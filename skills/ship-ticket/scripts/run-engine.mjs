@@ -11,7 +11,7 @@
  * is never dispatched. The API contract is the comment blocks at the top of run-engine.test.mjs
  * and run-engine-repair.test.mjs.
  *
- * CLI: run-engine.mjs init|status|drive|resume|mark|clear-unit|rebind|archive --repo <dir> --ticket <key> --run-id <id>
+ * CLI: run-engine.mjs init|status|drive|resume|mark|rebind|archive --repo <dir> --ticket <key> --run-id <id>
  *      run-engine.mjs reconcile --deadlines true ... (S1: the recovery sweep of a durable run; D10: never stops work by elapsed time; reconcileDeadlines)
  *        [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>] [--unit <unit>]
  *      run-engine.mjs archive ... [--retire true]; run-engine.mjs adopt ... --from <archive dir> (S-13a, engine-adopt.mjs)
@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
-import { eventLine } from './run-state.mjs';
+import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
@@ -39,7 +39,7 @@ import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearS
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState, classedAuthority } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
-import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling, clearUnit } from './engine-units.mjs';
+import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, unitJudgments, unitProjection, restoreCheckFailed, ceiling } from './engine-units.mjs';
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
 import { ENGINE_POLICY_VERSION, POLICY_SEMANTICS, TEST_KINDS_POLICY_VERSION, recordedVersion, runPolicy, skillCommit, pinnedVersion, durableVersion } from './engine-policy.mjs';
 import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from './engine-base-read.mjs';
@@ -170,6 +170,11 @@ function open(ctx, prefer) {
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
       // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
       if (E.S && typeof E.S === 'object') E.S.judgments = withoutObsoleteTokenJudgments(E.S.judgments);
+      // ASTF-133 (D11): a unit_invalidation_storm an older engine persisted is no judgment for any reader; drive and resume record its drop (unitDrift)
+      if (Array.isArray(E.S?.judgments)) {
+        E.legacyStorms = E.S.judgments.filter(j => j?.code === 'unit_invalidation_storm');
+        E.S.judgments = E.S.judgments.filter(j => j?.code !== 'unit_invalidation_storm');
+      }
       // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
       checkRuntime(E.S, import.meta.url);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
@@ -353,7 +358,8 @@ function view(E, transient = []) {
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
     budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
       ...(budget.phase_unknown.records ? { phase_unknown: budget.phase_unknown } : {}) },
-    authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)),
+    // ASTF-133: a retired line an older engine classified authorizes nothing, so it awaits no owner re-append
+    authority_untrusted: (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)).filter(e => !RETIRED_AUTHORITY_EVENTS.includes(e?.event)),
     telemetry_degraded: structuredClone(S.telemetry_degraded),
     ...(units ? { units: withReviews(S, unitProjection(S, E.ctx.repoRoot, cache), units), unit_ceiling: ceiling(S) } : {}),
     ...(unitReviewOn(S) ? { unit_reviews_pending: pendingReviews(S, units) } : {}),
@@ -773,27 +779,6 @@ export async function mark(ctx) {
 }
 
 /**
- * Owner clearing of a unit dead end (engine-units.mjs clearUnit): authorized only by a trusted
- * RUN-STATE UNIT_CLEAR linked to the unit's current evidence. The UNIT_CLEARED event (with the
- * owner's reason) reaches RUN-STATE like MARK. Refusals throw (CLI exit 1).
- */
-export async function clearUnitCmd(ctx) {
-  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && k !== 'unit');
-  if (extra.length || typeof ctx.unit !== 'string' || !ctx.unit) throw coded('unit_clear_refused', `clear-unit takes --unit and no other fields${extra.length ? ` (got ${extra})` : ''}`);
-  return locked(ctx, async (E) => {
-    const unbound = verifyBinding(E);
-    if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
-    let entry;
-    try { entry = clearUnit(E, ctx.unit); } catch (e) { await E.commit(); throw e; } // the authority observation stays recorded
-    E.S.outbox.push({ run_id: E.S.run_id, event: 'UNIT_CLEARED', event_id: 'unit-clear-' + randomUUID(), unit: ctx.unit, ...entry,
-      timestamp: new Date().toISOString() });
-    await E.commit();
-    await deliver(E);
-    return view(E);
-  });
-}
-
-/**
  * Owner acceptance of hand edits made to done nodes' files between the last drive and the review
  * freeze (TICKET-A). Re-binds the drifted done nodes' fingerprints to the work tree, and only when
  * that tree is exactly the frozen candidate: the review then saw these bytes, so the fingerprints
@@ -1100,7 +1085,7 @@ export async function main(argv) {
   }
   const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
-  if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|clear-unit|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>] [--unit <unit>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
+  if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}) };
   // PR-2: a heavy command of a run whose policy requires a host claim is refused, on the locked snapshot, without one.
@@ -1109,7 +1094,6 @@ export async function main(argv) {
     reconcile: () => { if (flags.deadlines !== 'true') throw new Error('Usage: run-engine.mjs reconcile --deadlines true --repo <dir> --ticket <key> --run-id <id>');
       return reconcileDeadlines(ctx); },
     mark: () => mark({ ...ctx, node: flags.node, transition: flags.transition, reason: flags.reason }),
-    'clear-unit': () => clearUnitCmd({ ...ctx, unit: flags.unit }),
     rebind: () => rebind({ ...ctx, reason: flags.reason }),
     archive: () => archive({ ...ctx, ...(flags.retire !== undefined ? { retire: flags.retire === 'true' ? true : flags.retire } : {}),
       ...(Object.keys(flags).some(k => !['repo', 'ticket', 'run-id', 'retire'].includes(k)) ? { extra: 1 } : {}) }),

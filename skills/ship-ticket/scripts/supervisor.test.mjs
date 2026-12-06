@@ -13,7 +13,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
-import { AUTHORITY_EVENTS } from './run-state.mjs';
+import { AUTHORITY_EVENTS, HONOURED_AUTHORITY_EVENTS, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
+/** A retired waiver (ASTF-133): honoured by nothing, still refused everywhere the supervisor could write it. */
+const WAIVER = RETIRED_AUTHORITY_EVENTS[1];
 import { makeWorld, worldDeps, opts, effects, journal, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
 import * as SUP_ATT from './engine-attempts.mjs';
@@ -106,18 +108,19 @@ test('journal: fixed op ids, intent before effect, ambiguous never replayed, bou
   assert.equal(readJournal(P, 'W-1').ops['r1:T1:drive:s3'].state, 'recorded', 'committed atomically, read lock-free');
 });
 
-test('journal: every authority event is refused anywhere in a record (§8 P3: SECURITY_WAIVER append refused)', async (t) => {
-  assert.deepEqual(AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER']);
+test('journal: every authority event, a retired one included, is refused anywhere in a record (§8 P3: a waiver append refused)', async (t) => {
+  assert.deepEqual(AUTHORITY_EVENTS, [...HONOURED_AUTHORITY_EVENTS, ...RETIRED_AUTHORITY_EVENTS]);
+  assert.deepEqual(HONOURED_AUTHORITY_EVENTS, ['START', 'DAG_BOUND', 'RETRY', 'SECURITY_ADDENDUM']);
   for (const ev of AUTHORITY_EVENTS) {
     assert.throws(() => assertNoAuthority({ a: [{ event: ev }] }), /authority_refused/, ev);
     assert.throws(() => assertNoAuthority({ kind: ev }), /authority_refused/, ev);
   }
-  assert.doesNotThrow(() => assertNoAuthority({ event: 'DISPATCH', kind: 'launch', needs: 'SECURITY_WAIVER' }));
+  assert.doesNotThrow(() => assertNoAuthority({ event: 'DISPATCH', kind: 'launch', needs: WAIVER }));
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'supj-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await withJournal(journalPaths(dir, 'W-1'), 'W-1', async (J) => {
-    await assert.rejects(J.intent({ op_id: 'r1:T1:waiver:s1', ticket: 'T1', kind: 'SECURITY_WAIVER' }), /authority_refused/);
-    await assert.rejects(J.intent({ op_id: 'r1:T1:x:s1', ticket: 'T1', kind: 'launch', append: { event: 'SECURITY_WAIVER', authorized_by: 'owner' } }), /authority_refused/);
+    await assert.rejects(J.intent({ op_id: 'r1:T1:waiver:s1', ticket: 'T1', kind: WAIVER }), /authority_refused/);
+    await assert.rejects(J.intent({ op_id: 'r1:T1:x:s1', ticket: 'T1', kind: 'launch', append: { event: WAIVER, authorized_by: 'owner' } }), /authority_refused/);
     assert.equal(J.op('r1:T1:waiver:s1'), null, 'nothing was recorded');
   });
 });
@@ -128,7 +131,7 @@ test('supervisor source: no RUN-STATE writer, and only the allowed engine comman
   assert.ok(!/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/.test(src), 'never runs launchctl');
   assert.deepEqual(ENGINE_COMMANDS, ['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
   const t = { key: 'T1', worktree: '/w', run_id: 'r' };
-  for (const bad of ['mark', 'archive', 'adopt', 'rebind', 'clear-unit', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
+  for (const bad of ['mark', 'archive', 'adopt', 'rebind', 'resume', 'gate unit-review', 'gate prove', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
   assert.deepEqual(engineArgv('drive', t).slice(2), ['drive', '--repo', '/w', '--ticket', 'T1', '--run-id', 'r']);
 });
 
@@ -347,18 +350,18 @@ test('ASTF-142: a first dispatch interrupted before its release is re-released o
   assert.equal(count(dir, (e) => e.ticket === 'B' && e.kind === 'drive'), 1, 'released once, under the same op id');
 });
 
-test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing SECURITY_WAIVER -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
+test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing a (retired) waiver -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'terminal' },
     { key: 'T2', phase: 'confirmation_fail', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL' }, { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL' }],
-      behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession', authority: ['SECURITY_WAIVER'] } } },
+      behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession', authority: [WAIVER] } } },
     { key: 'T3' }]);
   const J = await settleAll(dir);
   assert.equal(J.blocked.T1.code, 'authority_required');
   assert.equal(J.blocked.T1.needs, 'RETRY');
   assert.equal(J.blocked.T2.code, 'authority_required');
-  assert.equal(J.blocked.T2.needs, 'SECURITY_WAIVER');
+  assert.equal(J.blocked.T2.needs, WAIVER);
   assert.ok(J.ship_ready.T3);
-  assert.ok(!JSON.stringify(J).match(/"event":"(START|DAG_BOUND|RETRY|UNIT_CLEAR|SECURITY_ADDENDUM|SECURITY_WAIVER|TEST_KIND_WAIVER)"/), 'no authority event in the journal');
+  assert.ok(!JSON.stringify(J).match(new RegExp(`"event":"(${AUTHORITY_EVENTS.join('|')})"`)), 'no authority event in the journal');
 });
 
 test('two failed rounds -> RCA -> a different evidence-backed path (succession; an engine refusal -> Blocked); no third review (§14.4 #9)', { skip: SKIP }, async (t) => {
@@ -1056,9 +1059,9 @@ test('install --write says the written plists activate at the next login', { ski
 });
 
 // real engine: the run lock and the real review gate (the fake engine models neither)
-function realWave(t, config = {}, behaviour = undefined) {
+function realWave(t, config = {}, behaviour = undefined, nodes = undefined) {
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
-    ...(behaviour ? { behaviour } : {}) });
+    ...(behaviour ? { behaviour } : {}), ...(nodes ? { nodes } : {}) });
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
@@ -1095,6 +1098,26 @@ function realWave(t, config = {}, behaviour = undefined) {
   return { fx, deps, o, J, S, art, run };
 }
 const lockOf = (fx) => acquireLock({ lockFile: fx.lockFile(), runId: 'run-1', repoRoot: fx.repo, ticket: 'T-1' });
+
+test('ASTF-133 supervised: a legacy unit_invalidation_storm and a retired authority line an older engine persisted park nothing; the supervisor drives and the drive drops the storm', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const ok = { cmd: process.execPath, args: ['-e', ''] };
+  const w = realWave(t, { testCommands: { proof: ok, ok } }, { a: { write: { 'src/a.txt': 'a1' } } }, [{ id: 'a', writes: ['src/a.txt'], unit: 'u', checks: ['ok'] }]);
+  const d = w.fx.cli('drive');
+  assert.equal(d.status, 0, d.stdout + d.stderr);
+  // what an older engine (a run started before runtime pinning, served by this engine) may have persisted
+  const retired = { run_id: 'run-1', event: RETIRED_AUTHORITY_EVENTS[0], unit: 'u', predecessor: d.out.units.u.evidence.id, authorized_by: 'owner', reason: 'r' };
+  w.fx.editState((st) => {
+    st.judgments.push({ code: 'unit_invalidation_storm', node: 'u', reason: 'persisted by an older engine' });
+    st.authority.untrusted.push({ line: JSON.stringify(retired), seq: st.seq });
+  });
+  const first = await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  assert.ok(first.out.tickets?.["T-1"]?.launched, `not parked: ${JSON.stringify(first.out)}`);
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive' && x.state === 'recorded'));
+  assert.equal(w.S().judgments.some((j) => j.code === 'unit_invalidation_storm'), false, 'the supervised drive dropped the storm');
+  assert.deepEqual(w.S().events.filter((e) => e.type === 'UNIT_STORM_DROPPED').map((e) => e.unit), ['u']);
+  assert.deepEqual(w.fx.cli('status').out.authority_untrusted, [], 'a retired line awaits no owner re-append');
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
 
 test('real run lock held (as the sweep reconcile holds it): the drive records nothing_ran, is re-tried after release, and the loop reaches the review', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = realWave(t);

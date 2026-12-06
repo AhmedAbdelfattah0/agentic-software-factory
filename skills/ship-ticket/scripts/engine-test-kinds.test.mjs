@@ -1,12 +1,12 @@
 /**
  * S-01b2 P2: the test-kind verdict core (engine-test-kinds.mjs), a pure function of
- * requirement x evidence x trusted waivers x reassessed classes. Design: S-01b2-design.md rev 5, section 8 (P2) and the
- * section 6 outcome table rows 16 (a P2 work cap), 17 (an exception), 19 (an unmapped reassessed class), 20a-20c (waiver and
- * missing subjects), 29 (an unknown marker) and 30 (waiver outcomes).
+ * requirement x evidence x reassessed classes. Design: S-01b2-design.md rev 5, section 8 (P2) and the section 6 outcome
+ * table rows 16 (a P2 work cap), 17 (an exception), 19 (an unmapped reassessed class), 20b-20c (missing subjects) and 29
+ * (an unknown marker). ASTF-133 (BRD 7.4): there is no waiver input; no requirement is ever removed.
  *
  * Claim level: these tests prove properties of the PURE verdict over the inputs it is given (requirement records,
- * already-counted evidence ids, already-matched waivers). They do not prove that the scanner counts a marker (P1), that the
- * evidence is bound to a candidate (P4), that a waiver is trusted (P6) or that any freeze point calls the verdict (P5a/P5b).
+ * already-counted evidence ids). They do not prove that the scanner counts a marker (P1), that the evidence is bound
+ * to a candidate (P4) or that any freeze point calls the verdict (P5a/P5b).
  *
  * `kindsForClasses` and the protected tag set are INJECTED, and P3 owns both in test-kinds.mjs (on main since #91). Unit tests
  * inject a table-driven stub that returns P3's REAL result shape `{ ok, tags, kinds, provenance, errors }`. [R12] and [R14]
@@ -60,7 +60,7 @@ function input(o = {}) {
     declaration: o.declaration ?? null,
     reassessed: o.reassessed ?? [],
     evidence: { kinds: o.kinds ?? [], items: o.items ?? [], unknown_markers: o.unknown ?? 0 },
-    waivers: { trusted: o.trusted ?? [], untrusted: o.untrusted ?? [] },
+    ...(o.waivers ? { waivers: o.waivers } : {}), // ASTF-133: only to prove a legacy waiver input is refused whole
     state: { point: o.point ?? 'F1', retry_authorised: o.retry ?? false, held: o.held ?? 0, open_repairs: o.open ?? 0 },
   };
 }
@@ -116,18 +116,15 @@ test('[R2] AC2: every missing kind and every missing item refuses, generated ove
   assert.equal(added.counts.reassessed_classes, 1);
 });
 
-// Scope: TRUSTED waivers only. Untrusted waivers are excluded on purpose: under the interim precedence an added source can
-// make a trusted waiver effective, which suppresses an untrusted one, so a `waiver_unauthorized` refusal can become a pass.
-test('[R3] AC1 generated monotonicity: adding any source never removes a required kind or item, never unprotects, never turns a refusal into a pass (trusted waivers)', () => {
+test('[R3] AC1 generated monotonicity: adding any source never removes a required kind or item, never unprotects, never turns a refusal into a pass', () => {
   const U = ['tag:async-state', 'tag:money', 'tag:entrypoint', 'bclass:payments', 'bclass:ui', 'surface:auth-lifecycle', 'rclass:data', 'rclass:misc', 'rclass:payments', 'item:I1'];
   const evidence = ['negative', 'race', 'real-entrypoint'];
-  const trusted = [...Object.keys(KINDS).map((k) => `kind:${k}`), 'plan:I1'];
   const memo = new Map();
   const at = (mask) => {
     if (memo.has(mask)) return memo.get(mask);
     const pick = (p) => U.filter((u, i) => mask & (1 << i) && u.startsWith(p)).map((u) => u.slice(u.indexOf(':') + 1));
     const bound = boundFrom({ tags: pick('tag:'), classes: pick('bclass:'), surfaces: pick('surface:'), items: pick('item:') });
-    const v = testKindsVerdict(input({ bound, reassessed: pick('rclass:'), kinds: evidence, trusted }), DEPS);
+    const v = testKindsVerdict(input({ bound, reassessed: pick('rclass:'), kinds: evidence }), DEPS);
     assert.notEqual(v.code, 'test_kinds_error', `subset ${mask} is a valid input`);
     memo.set(mask, v);
     return v;
@@ -142,7 +139,7 @@ test('[R3] AC1 generated monotonicity: adding any source never removes a require
       sub(a.required_kinds, b.required_kinds, `${why}: required kinds`);
       sub(a.required_items, b.required_items, `${why}: required items`);
       sub(a.protected_kinds, b.protected_kinds, `${why}: protected kinds`);
-      sub(a.missing_kinds, b.missing_kinds, `${why}: missing kinds (fixed evidence, every subject trusted-waived)`);
+      sub(a.missing_kinds, b.missing_kinds, `${why}: missing kinds (fixed evidence)`);
       if (a.status === 'refused') assert.equal(b.status, 'refused', `${why}: a refusal stays a refusal`);
       pairs++;
     }
@@ -152,34 +149,33 @@ test('[R3] AC1 generated monotonicity: adding any source never removes a require
   assert.ok([...memo.values()].some((v) => v.status === 'pass') && [...memo.values()].some((v) => v.status === 'refused'));
 });
 
-test('[R4] AC3: protection is recomputed from ALL effective provenance, bound and reassessed, before waivers apply', () => {
-  // (a) the discriminating case: `race` is waivable while it comes from `concurrency` only; a reassessed class that reaches
-  // `money` makes it protected, so the same trusted waiver stops applying
+test('[R4] AC3: protection is recomputed from ALL effective provenance, bound and reassessed', () => {
+  // (a) the discriminating case: `race` is unprotected while it comes from `concurrency` only; a reassessed class that
+  // reaches `money` makes it protected
   const bound = boundFrom({ tags: ['concurrency'] });
-  const before = verdict({ bound, trusted: ['kind:race'] });
-  assert.equal(before.status, 'pass');
-  assert.deepEqual(before.waived, ['kind:race']);
-  const after = verdict({ bound, trusted: ['kind:race'], reassessed: ['payments'], kinds: ['negative'] });
+  const before = verdict({ bound });
+  assert.equal(before.code, 'missing_test_kinds');
+  assert.deepEqual(before.protected_kinds, []);
+  const after = verdict({ bound, reassessed: ['payments'], kinds: ['negative'] });
   assert.equal(after.status, 'refused');
   assert.equal(after.code, 'missing_test_kinds');
   assert.deepEqual(after.missing_kinds, ['race']);
   assert.ok(after.protected_kinds.includes('race'));
-  assert.deepEqual(after.waived, []);
-  assert.equal(after.counts.waiver_protected, 1);
   // (b) a bound class source with no tag path and a stale (empty) bound protection: the class is re-mapped every verdict
   const stale = { tags: ['money'], items: [], kinds: { negative: ['class:payments'], race: ['class:payments'] }, protected: [] };
-  const vb = verdict({ bound: stale, trusted: ['kind:race', 'kind:negative'] });
+  const vb = verdict({ bound: stale });
   assert.deepEqual(vb.protected_kinds, ['negative', 'race']);
   assert.deepEqual(vb.missing_kinds, ['negative', 'race']);
   // (c) bound protection is add-only: a kind protected at init stays protected even when no source shows why
   const pinned = { tags: [], items: [], kinds: { regression: ['tag:repair'] }, protected: ['regression'] };
-  assert.equal(verdict({ bound: pinned, trusted: ['kind:regression'] }).code, 'missing_test_kinds');
+  assert.deepEqual(verdict({ bound: pinned }).protected_kinds, ['regression']);
+  assert.equal(verdict({ bound: pinned }).code, 'missing_test_kinds');
   // (d) a security surface protects; a direct protected tag protects; each injected protected tag is honoured
   assert.deepEqual(verdict({ bound: { tags: [], items: [], kinds: { 'real-entrypoint': ['surface:security-config', 'tag:entrypoint'] }, protected: [] } }).protected_kinds, ['real-entrypoint']);
   for (const p of PROTECTED) {
     const b = { tags: [p], items: [], kinds: { negative: [`tag:${p}`] }, protected: [] };
-    assert.deepEqual(verdict({ bound: b, trusted: ['kind:negative'] }).missing_kinds, ['negative'], p);
-    assert.equal(verdict({ bound: b, trusted: ['kind:negative'] }, { ...DEPS, protectedTags: PROTECTED.filter((x) => x !== p) }).status, 'pass', `${p} not protected when not injected`);
+    assert.deepEqual(verdict({ bound: b }).protected_kinds, ['negative'], p);
+    assert.deepEqual(verdict({ bound: b }, { ...DEPS, protectedTags: PROTECTED.filter((x) => x !== p) }).protected_kinds, [], `${p} not protected when not injected`);
   }
   // (e) an unprotected source alone does not protect
   assert.deepEqual(verdict({ bound: boundFrom({ tags: ['concurrency', 'entrypoint'] }) }).protected_kinds, []);
@@ -188,50 +184,22 @@ test('[R4] AC3: protection is recomputed from ALL effective provenance, bound an
   ERROR_ONLY(verdict({}, { kindsForClasses: stubKfc }));
 });
 
-test('[R5] AC4: a trusted waiver removes exactly one non-protected required subject; nothing else has an effect', () => {
+test('[R5] AC4 (ASTF-133, BRD 7.4): every missing required subject stands, protected or not; nothing removes one', () => {
   const bound = boundFrom({ tags: ['concurrency', 'entrypoint', 'tenancy'], items: ['ItemA', 'ItemB'] });
   const present = ['negative', 'ownership']; // the protected (tenancy) kinds are present
   const all = ['race', 'real-entrypoint'];
-  // each non-protected missing subject is removed by its own waiver only
   for (const k of all) {
-    const v = verdict({ bound, kinds: present, items: bound.items, trusted: [`kind:${k}`] });
+    const v = verdict({ bound, kinds: [...present, k], items: bound.items });
     assert.deepEqual(v.missing_kinds, all.filter((x) => x !== k), k);
-    assert.deepEqual(v.waived, [`kind:${k}`]);
+    assert.equal(v.code, 'missing_test_kinds', k);
   }
-  const vi = verdict({ bound, kinds: [...present, ...all], items: ['ItemB'], trusted: ['plan:ItemA'] });
-  assert.equal(vi.status, 'pass');
-  assert.deepEqual(vi.waived, ['plan:ItemA']);
-  // protected subjects: no effect, counted
-  const vp = verdict({ bound, kinds: all, items: bound.items, trusted: ['kind:negative', 'kind:ownership'] });
+  const vi = verdict({ bound, kinds: [...present, ...all], items: ['ItemB'] });
+  assert.equal(vi.code, 'unmapped_lifecycle_item');
+  assert.deepEqual(vi.unmapped_items, ['ItemA']);
+  const vp = verdict({ bound, kinds: all, items: bound.items });
   assert.deepEqual(vp.missing_kinds, ['negative', 'ownership']);
-  assert.deepEqual(vp.waived, []);
-  assert.equal(vp.counts.waiver_protected, 2);
-  // subjects that are not required: no effect, counted; a waiver for a present kind changes nothing
-  const vn = verdict({ bound, kinds: present, items: bound.items, trusted: ['kind:regression', 'plan:Nope', 'kind:race', 'kind:no-such-kind'] });
-  assert.deepEqual(vn.missing_kinds, ['real-entrypoint']);
-  assert.equal(vn.counts.waiver_not_required, 3, 'row 30: a subject that is not required (an unknown kind too) has no effect and is counted');
-  // an untrusted matching waiver refuses (row 20a, the deferred interim behaviour), even when it names a present kind, and never removes anything
-  const vu = verdict({ bound, kinds: [...present, ...all], items: bound.items, untrusted: ['kind:race'] });
-  assert.equal(vu.code, 'waiver_unauthorized');
-  assert.equal(vu.counts.waiver_untrusted, 1);
-  const vu2 = verdict({ bound, kinds: present, items: bound.items, untrusted: ['kind:race', 'kind:real-entrypoint'] });
-  assert.deepEqual(vu2.missing_kinds, all);
-  assert.deepEqual(vu2.codes, ['waiver_unauthorized', 'missing_test_kinds']);
-  // interim precedence (kept; rev 5 row 30 'untrusted under trusted cover' is the same rule): an EFFECTIVE trusted waiver (required, not
-  // protected) for the same subject suppresses the untrusted one; an ineffective trusted waiver does not
-  const vs = verdict({ bound, kinds: present, items: bound.items, trusted: ['kind:race', 'kind:real-entrypoint'], untrusted: ['kind:race'] });
-  assert.equal(vs.status, 'pass');
-  assert.equal(vs.counts.waiver_untrusted, 1);
-  const vs2 = verdict({ bound, kinds: present, items: bound.items, trusted: ['kind:race'], untrusted: ['kind:real-entrypoint'] });
-  assert.deepEqual(vs2.codes, ['waiver_unauthorized', 'missing_test_kinds'], 'a trusted waiver suppresses only its own subject');
-  const vs3 = verdict({ bound, kinds: all, items: bound.items, trusted: ['kind:negative'], untrusted: ['kind:negative'] });
-  assert.deepEqual(vs3.codes, ['waiver_unauthorized', 'missing_test_kinds'], 'a trusted waiver of a protected subject is ineffective and suppresses nothing');
-  const vs4 = verdict({ bound, kinds: [...present, ...all], items: bound.items, trusted: ['kind:regression'], untrusted: ['kind:regression'] });
-  assert.equal(vs4.code, 'waiver_unauthorized', 'a trusted waiver of a subject that is not required is ineffective');
-  const vs5 = verdict({ bound, kinds: [...present, ...all], items: ['ItemB'], trusted: ['plan:ItemA'], untrusted: ['plan:ItemA'] });
-  assert.equal(vs5.status, 'pass', 'items follow the same rule');
-  // a malformed subject is not a waiver: the input is refused whole
-  for (const bad of ['race', 'kind:', 'kind:Race!', 'plan:9x', 'tag:money', 'kind:race ', ' kind:race']) ERROR_ONLY(verdict({ bound, trusted: [bad] }));
+  assert.equal(verdict({ bound, kinds: [...present, ...all], items: bound.items }).status, 'pass', 'only evidence satisfies a requirement');
+  assert.equal(CODES.some((c) => /waiver/.test(c)) || Object.keys(vp.counts).some((c) => /waive/.test(c)) || 'waived' in vp, false, 'no waiver code, count or field');
 });
 
 test('[R6] row 19 and row 17: an unmapped reassessed class refuses; a broken kindsForClasses is test_kinds_error, never a pass', () => {
@@ -285,16 +253,16 @@ test('[R7] held and open-repair gates (inert in V0, rev 6 s5.2: P4r passes held:
 });
 
 test('[R8] codes are reported in one fixed precedence; `code` is the first', () => {
-  assert.deepEqual([...CODES], ['test_kinds_error', 'evidence_budget_exceeded', 'test_kinds_held', 'test_kinds_repair_open', 'risk_class_unmapped', 'waiver_unauthorized', 'missing_test_kinds', 'unmapped_lifecycle_item']);
-  const v = verdict({ point: 'V', held: 1, bound: boundFrom({ tags: ['concurrency'], items: ['X1'] }), reassessed: ['mystery'], untrusted: ['kind:race'] });
-  assert.deepEqual(v.codes, ['test_kinds_held', 'risk_class_unmapped', 'waiver_unauthorized', 'missing_test_kinds', 'unmapped_lifecycle_item']);
+  assert.deepEqual([...CODES], ['test_kinds_error', 'evidence_budget_exceeded', 'test_kinds_held', 'test_kinds_repair_open', 'risk_class_unmapped', 'missing_test_kinds', 'unmapped_lifecycle_item']);
+  const v = verdict({ point: 'V', held: 1, bound: boundFrom({ tags: ['concurrency'], items: ['X1'] }), reassessed: ['mystery'] });
+  assert.deepEqual(v.codes, ['test_kinds_held', 'risk_class_unmapped', 'missing_test_kinds', 'unmapped_lifecycle_item']);
   assert.equal(v.code, 'test_kinds_held');
   const g = verdict({ point: 'gate', open: 2, bound: boundFrom({ tags: ['concurrency'] }) });
   assert.deepEqual(g.codes, ['test_kinds_repair_open', 'missing_test_kinds']);
 });
 
-const OUT_KEYS = ['status', 'code', 'codes', 'required_kinds', 'required_items', 'protected_kinds', 'missing_kinds', 'unmapped_items', 'waived', 'counts'];
-const COUNT_KEYS = ['required_kinds', 'required_items', 'added_kinds', 'protected_kinds', 'present_kinds', 'present_items', 'missing_kinds', 'unmapped_items', 'waived', 'waiver_protected', 'waiver_not_required', 'waiver_evidenced', 'waiver_untrusted', 'unknown_markers', 'reassessed_classes'];
+const OUT_KEYS = ['status', 'code', 'codes', 'required_kinds', 'required_items', 'protected_kinds', 'missing_kinds', 'unmapped_items', 'counts'];
+const COUNT_KEYS = ['required_kinds', 'required_items', 'added_kinds', 'protected_kinds', 'present_kinds', 'present_items', 'missing_kinds', 'unmapped_items', 'unknown_markers', 'reassessed_classes'];
 function assertIdsOnly(v, where) {
   assert.deepEqual(Object.keys(v).sort(), [...OUT_KEYS].sort(), where);
   assert.ok(['pass', 'refused'].includes(v.status), where);
@@ -302,7 +270,6 @@ function assertIdsOnly(v, where) {
   for (const c of v.codes) assert.ok(CODES.includes(c), where);
   for (const k of ['required_kinds', 'protected_kinds', 'missing_kinds']) for (const x of v[k]) assert.ok(Object.hasOwn(KINDS, x), `${where}: ${k}`);
   for (const k of ['required_items', 'unmapped_items']) for (const x of v[k]) assert.ok(ITEM_ID.test(x), `${where}: ${k}`);
-  for (const x of v.waived) assert.ok(/^kind:/.test(x) ? Object.hasOwn(KINDS, x.slice(5)) : /^plan:/.test(x) && ITEM_ID.test(x.slice(5)), `${where}: waived`);
   assert.deepEqual(Object.keys(v.counts).sort(), [...COUNT_KEYS].sort(), where);
   for (const n of Object.values(v.counts)) assert.ok(Number.isSafeInteger(n) && n >= 0, `${where}: counts`);
   assert.equal(JSON.stringify(JSON.parse(JSON.stringify(v))), JSON.stringify(v), `${where}: plain JSON data`);
@@ -311,9 +278,9 @@ function assertIdsOnly(v, where) {
 test('[R9] AC5: every output, valid or refused, is closed keys, enums, ids and counts; hostile strings and exception text never appear', () => {
   const SECRET = 'SECRET-/etc/passwd-<script>';
   const outs = [
-    verdict({}), verdict({ bound: boundFrom({ tags: ['money', 'async-state'], items: ['ItemA'] }), trusted: ['kind:race', 'plan:ItemA'], untrusted: ['kind:negative'], unknown: 9 }),
+    verdict({}), verdict({ bound: boundFrom({ tags: ['money', 'async-state'], items: ['ItemA'] }), unknown: 9 }),
     verdict({ reassessed: ['mystery'] }), verdict({ point: 'gate', open: 1 }), verdict({ point: 'S1', held: 1 }),
-    verdict({ kinds: [SECRET] }), verdict({ trusted: [SECRET] }), verdict({ reassessed: [SECRET] }), verdict({ items: [SECRET] }),
+    verdict({ kinds: [SECRET] }), verdict({ waivers: { trusted: [SECRET], untrusted: [] } }), verdict({ reassessed: [SECRET] }), verdict({ items: [SECRET] }),
     verdict({ bound: { tags: [], items: [SECRET], kinds: {}, protected: [] } }),
     verdict({}, { ...DEPS, kindsForClasses: () => { throw new Error(SECRET); } }),
     testKindsVerdict(SECRET, DEPS), testKindsVerdict(undefined, undefined),
@@ -359,7 +326,7 @@ test('[R10] hostile input: proxies, getters, huge, sparse, deep, non-plain and i
     'unknown key': { ...base, extra: true },
     'array with an extra key': { ...base, evidence: { ...base.evidence, kinds: Object.assign(['race'], { x: 1 }) } },
     'work budget': { ...base, bound: { ...base.bound, kinds: Object.fromEntries(Object.keys(KINDS).map((k) => [k, Array.from({ length: 450 }, () => 'tag:concurrency')])) } },
-    'missing key': { bound: base.bound, evidence: base.evidence, waivers: base.waivers, state: base.state, reassessed: [] },
+    'missing key': { bound: base.bound, evidence: base.evidence, state: base.state, reassessed: [] },
     'array as object': { ...base, evidence: [] },
     'string object': { ...base, evidence: { ...base.evidence, kinds: [Object('race')] } },
     'oversized id': { ...base, evidence: { ...base.evidence, kinds: ['r'.repeat(1 << 20)] } },
@@ -397,14 +364,14 @@ test('[R10] hostile input: proxies, getters, huge, sparse, deep, non-plain and i
 
 test('[R11] purity: no input is mutated, nothing is cached across calls, frozen inputs work', () => {
   const deepFreeze = (o) => { if (o && typeof o === 'object') { Object.values(o).forEach(deepFreeze); Object.freeze(o); } return o; };
-  const inp = deepFreeze(input({ bound: boundFrom({ tags: ['money'], items: ['ItemA'] }), kinds: ['negative'], trusted: ['plan:ItemA'], reassessed: ['misc'] }));
+  const inp = deepFreeze(input({ bound: boundFrom({ tags: ['money'], items: ['ItemA'] }), kinds: ['negative'], reassessed: ['misc'] }));
   const snap = JSON.stringify(inp);
   const a = testKindsVerdict(inp, DEPS), b = testKindsVerdict(inp, DEPS);
   assert.deepEqual(a, b);
   assert.notEqual(a, b);
   assert.equal(JSON.stringify(inp), snap);
   // recomputed on every call: the same bound record gives a different verdict when the evidence changes
-  assert.equal(testKindsVerdict({ ...inp, evidence: { kinds: ['negative', 'race'], items: [], unknown_markers: 0 } }, DEPS).status, 'pass');
+  assert.equal(testKindsVerdict({ ...inp, evidence: { kinds: ['negative', 'race'], items: ['ItemA'], unknown_markers: 0 } }, DEPS).status, 'pass');
 });
 
 // ---- [R12] integration with main's REAL requirement code (L8: fixtures from the real producer) ----
@@ -457,9 +424,8 @@ test('[R12] integration (REAL kindsForClasses and PROTECTED_TAGS from test-kinds
   assert.deepEqual(v.required_kinds, req(['entrypoint'], ['auth', 'concurrency', 'tenancy']).kinds);
   // protection through real mappings: `auth` (built-in class) and `payments` (declared class -> money) protect their kinds
   assert.deepEqual(v.protected_kinds, ['negative', 'ownership']);
-  const pd = testKindsVerdict(input({ bound: realBound([], [], declaration), declaration, reassessed: ['payments'], trusted: ['kind:race', 'kind:regression'] }), REAL);
+  const pd = testKindsVerdict(input({ bound: realBound([], [], declaration), declaration, reassessed: ['payments'] }), REAL);
   assert.deepEqual(pd.missing_kinds, ['negative', 'race', 'regression']);
-  assert.deepEqual(pd.waived, []);
   // an unmapped class refuses with requiredFor's own code
   const um = testKindsVerdict(input({ bound, reassessed: ['mystery'] }), REAL);
   assert.equal(um.code, req([], ['mystery']).errors[0]);
@@ -547,28 +513,11 @@ test('[R16] unknown_markers: the validated operand plus the unknown-kind count i
   assert.equal(verdict({ unknown: MAX }).counts.unknown_markers, MAX);
 });
 
-test('[R17] row 30: a trusted waiver on an evidenced subject is counted waiver_evidenced; an untrusted waiver is refused unless an effective trusted waiver covers THAT subject', () => {
-  const bound = boundFrom({ tags: ['concurrency', 'entrypoint'], items: ['ItemA'] });
-  const present = ['race', 'real-entrypoint'];
-  const ev = verdict({ bound, kinds: present, items: ['ItemA'], trusted: ['kind:race', 'plan:ItemA'] });
-  assert.equal(ev.status, 'pass');
-  assert.equal(ev.counts.waiver_evidenced, 2, 'both waived subjects already have counting evidence');
-  assert.deepEqual(ev.waived, [], 'an evidenced subject is not "waived": nothing was removed');
-  const miss = verdict({ bound, kinds: ['real-entrypoint'], items: [], trusted: ['kind:race', 'plan:ItemA'] });
-  assert.equal(miss.counts.waiver_evidenced, 0);
-  assert.deepEqual(miss.waived, ['kind:race', 'plan:ItemA']);
-  const mixed = verdict({ bound, kinds: ['race'], items: ['ItemA'], trusted: ['kind:race', 'kind:real-entrypoint'] });
-  assert.equal(mixed.counts.waiver_evidenced, 1);
-  assert.equal(mixed.counts.waived, 1);
-  const prot = verdict({ bound: boundFrom({ tags: ['money'] }), kinds: ['negative'], trusted: ['kind:negative'] });
-  assert.equal(prot.counts.waiver_evidenced, 0, 'a protected subject is waiver_protected, not waiver_evidenced');
-  assert.equal(prot.counts.waiver_protected, 1);
-  // `some`, not `every`: ONE uncovered untrusted waiver refuses even when another untrusted waiver is covered (both subjects evidenced)
-  const one = verdict({ bound, kinds: present, items: ['ItemA'], trusted: ['kind:race'], untrusted: ['kind:race', 'kind:real-entrypoint'] });
-  assert.equal(one.code, 'waiver_unauthorized');
-  assert.equal(one.counts.waiver_untrusted, 2);
-  const all = verdict({ bound, kinds: present, items: ['ItemA'], trusted: ['kind:race', 'kind:real-entrypoint'], untrusted: ['kind:race', 'kind:real-entrypoint'] });
-  assert.equal(all.status, 'pass', 'every untrusted waiver covered by an effective trusted waiver: no refusal');
+test('[R17] ASTF-133 (a): an input still carrying a legacy waiver field, trusted or untrusted, fails closed as a whole (never a pass)', () => {
+  const bound = boundFrom({ tags: ['concurrency'] });
+  for (const waivers of [{ trusted: ['kind:race'], untrusted: [] }, { trusted: [], untrusted: ['kind:race'] }, { trusted: [], untrusted: [] }])
+    ERROR_ONLY(verdict({ bound, waivers }), JSON.stringify(waivers));
+  assert.equal(verdict({ bound }).code, 'missing_test_kinds', 'the same input without it keeps its requirement');
 });
 
 test('[R18] the ids-only guards: a non-id string in bound.protected is refused whole; a function-Proxy kindsForClasses is refused before any trap runs', () => {
@@ -615,8 +564,8 @@ test('[R13] CRLF copy: every module of the closure with CRLF line endings gives 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   assert.ok(readFileSync(join(dir, 'engine-test-kinds.mjs'), 'utf8').includes('\r\n'), 'the copy really is CRLF');
   const crlf = await import(pathToFileURL(join(dir, 'engine-test-kinds.mjs')).href);
-  const inputs = [input({}), input({ bound: boundFrom({ tags: ['money', 'async-state'], classes: ['ui'], items: ['ItemA'] }), reassessed: ['misc', 'mystery'], kinds: ['race'], trusted: ['kind:stale-N2'], untrusted: ['plan:ItemA'], point: 'V', held: 1 }),
-    input({ bound: boundFrom({ tags: ['concurrency'] }), trusted: ['kind:race'] }), input({ kinds: ['x'.repeat(100)] })];
+  const inputs = [input({}), input({ bound: boundFrom({ tags: ['money', 'async-state'], classes: ['ui'], items: ['ItemA'] }), reassessed: ['misc', 'mystery'], kinds: ['race'], point: 'V', held: 1 }),
+    input({ bound: boundFrom({ tags: ['concurrency'] }) }), input({ kinds: ['x'.repeat(100)] })];
   for (const i of inputs) assert.equal(JSON.stringify(crlf.testKindsVerdict(i, DEPS)), JSON.stringify(testKindsVerdict(i, DEPS)));
 });
 
@@ -627,12 +576,12 @@ const MUTANTS = [
   { name: 'the bound protection is dropped (not add-only)', from: 'const prot = new Set(boundProtected);', to: 'const prot = new Set();' },
   { name: 'bound class sources are not re-mapped (protection not recomputed for them)', from: "for (const srcs of boundKinds.values()) for (const s of srcs) if (s.startsWith('class:')) classes.add(s.slice(6));", to: '' },
   { name: 'reassessed kinds are not required', from: 'for (const m of [boundKinds, mapped.kinds])', to: 'for (const m of [boundKinds])' },
-  { name: 'a protected subject is waivable', from: "else if (w.startsWith('kind:') && prot.has(name)) waiverProtected++;", to: '' },
-  { name: 'a waiver of a subject that is not required counts as effective', from: "if (w.startsWith('kind:') ? !effective.has(name) : !items.has(name)) waiverNotRequired++;", to: 'if (false) waiverNotRequired++;' },
-  { name: 'a trusted waiver removes nothing', from: 'const missing = missing0.filter((k) => !effectiveWaivers.has(`kind:${k}`));', to: 'const missing = missing0;' },
-  { name: 'an item waiver removes nothing', from: 'const unmapped = unmapped0.filter((i) => !effectiveWaivers.has(`plan:${i}`));', to: 'const unmapped = unmapped0;' },
-  { name: 'an untrusted waiver is ignored', from: "if (unauthorized) raised.add('waiver_unauthorized');", to: '' },
-  { name: 'any trusted waiver, even ineffective, suppresses an untrusted one', from: 'untrusted.some((w) => !effectiveWaivers.has(w))', to: 'untrusted.some((w) => !trusted.includes(w))' },
+  // ASTF-133 (BRD 7.4): the eight waiver mutants went with the waiver input (protected subject waivable, not-required counted as
+  // effective, trusted kind/item waiver removes nothing, untrusted ignored, ineffective trusted cover, some->every, evidenced
+  // count). The guards that survive, stricter: no unprotected missing subject is ever dropped, and a waiver input is refused whole.
+  { name: 'an unprotected missing kind is dropped (a waiver reintroduced)', from: 'const missing = required.filter((k) => !presentKinds.has(k))', to: 'const missing = required.filter((k) => !presentKinds.has(k) && prot.has(k))' },
+  { name: 'a missing item is dropped (a waiver reintroduced)', from: 'unmapped = requiredItems.filter((i) => !presentItems.has(i));', to: 'unmapped = [];' },
+  { name: 'a legacy waiver input is accepted', from: "record(input, ['bound', 'declaration', 'reassessed', 'evidence', 'state'], ctx)", to: "record(Object.fromEntries(Object.entries(input).filter(([k]) => k !== 'waivers')), ['bound', 'declaration', 'reassessed', 'evidence', 'state'], ctx)" },
   { name: 'an authorised RETRY does not lift the held check at F1', from: "!(S.point === 'F1' && S.retry_authorised)", to: 'true' },
   { name: 'the held check is not derived in the view', from: "new Set(['F1', 'F4', 'S1', 'V'])", to: "new Set(['F1', 'F4', 'S1'])" },
   { name: 'an open repair refuses at every point', from: "open > 0 && S.point === 'gate'", to: 'open > 0' },
@@ -656,9 +605,7 @@ const MUTANTS = [
   { name: 'an exception escapes', from: "try { return compute(input, deps); } catch (e) { return e === BUDGET ? errorVerdict('evidence_budget_exceeded') : errorVerdict(); }", to: 'return compute(input, deps);' },
   { name: 'a protected kind id may be any string', from: 'const boundProtected = list(B.protected, isKindId, ctx);', to: "const boundProtected = list(B.protected, (x) => typeof x === 'string', ctx);" },
   { name: 'a function Proxy kindsForClasses is called', from: "typeof D.kindsForClasses !== 'function' || types.isProxy(D.kindsForClasses)", to: "typeof D.kindsForClasses !== 'function'" },
-  { name: 'ONE covered untrusted waiver excuses them all (some -> every)', from: 'untrusted.some((w) => !effectiveWaivers.has(w))', to: 'untrusted.length > 0 && untrusted.every((w) => !effectiveWaivers.has(w))' },
   { name: 'the unknown_markers sum is not validated', from: 'uint(uint(E.unknown_markers) +', to: '(uint(E.unknown_markers) +' },
-  { name: 'a trusted waiver on an evidenced subject is not counted', from: 'waiverEvidenced++', to: '0' },
   { name: 'a cap breach is reported as test_kinds_error', from: "return e === BUDGET ? errorVerdict('evidence_budget_exceeded') : errorVerdict();", to: 'return errorVerdict();' },
   { name: 'an oversized record is not refused before its keys are read', from: 'if (own.length > LIMITS.maxKeys) over();\n  if (own.length !== keys.length) fail();', to: 'if (own.length !== keys.length) fail();' },
   { name: 'the real kindsForClasses `errors` is not required to be exactly the unmapped code', from: "errors.length === 1 && errors[0] === 'risk_class_unmapped'", to: "errors.includes('risk_class_unmapped')" },

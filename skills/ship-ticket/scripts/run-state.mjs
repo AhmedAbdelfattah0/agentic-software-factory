@@ -12,12 +12,20 @@ import { createHash } from 'node:crypto';
 export const BEGIN = '<!-- RUN-STATE:BEGIN -->';
 export const END = '<!-- RUN-STATE:END -->';
 /**
- * RUN-STATE events that carry owner authority (approval, DAG binding, review retry, unit clear, under
- * security policy 2 an add-only control addendum and a per-candidate waiver, and a per-candidate
- * test-kind waiver, S-01b2): never a worker's to append.
+ * ASTF-133 (BRD 7.4, no waivers): the retired authority events, the one place that names them. A legacy line already in a
+ * RUN-STATE or a state stays parseable and is IGNORED: the engine classifies and honours none (it authorizes nothing and
+ * the verdict is the one without it). They stay in AUTHORITY_EVENTS so every guard still refuses them: never a worker's to
+ * append, never the supervisor's to write.
+ */
+export const RETIRED_AUTHORITY_EVENTS = Object.freeze(['UNIT_CLEAR', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER']);
+/**
+ * RUN-STATE events that carry owner authority (approval, DAG binding, review retry and, under security
+ * policy 2, an add-only control addendum), plus the retired ones above: never a worker's to append.
  * SECURITY_REASSESSED is engine-recorded (its truth is engine state), not authority.
  */
-export const AUTHORITY_EVENTS = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR', 'SECURITY_ADDENDUM', 'SECURITY_WAIVER', 'TEST_KIND_WAIVER'];
+export const AUTHORITY_EVENTS = ['START', 'DAG_BOUND', 'RETRY', 'SECURITY_ADDENDUM', ...RETIRED_AUTHORITY_EVENTS];
+/** The authority events the engine honours (AUTHORITY_EVENTS without the retired ones). */
+export const HONOURED_AUTHORITY_EVENTS = AUTHORITY_EVENTS.filter(e => !RETIRED_AUTHORITY_EVENTS.includes(e));
 
 const BREAK = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
 const HIDDEN = /\r(?!\n)|[\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
@@ -59,7 +67,7 @@ export function parseRunState(text) {
   return { block, events, unparsed, markers, hidden: hasHiddenBreak(block), length: block.length, digest: sha(block) };
 }
 
-const AFTER = `in a separate edit, and any owner event (${AUTHORITY_EVENTS.join(', ')}) first seen in this block is untrusted: `
+const AFTER = `in a separate edit, and any owner event (${HONOURED_AUTHORITY_EVENTS.join(', ')}) first seen in this block is untrusted: `
   + 'once status shows nothing live, re-append it as a new, distinct line (e.g. with a timestamp)';
 
 /**

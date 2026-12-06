@@ -3,7 +3,7 @@
 //
 //   select   --facts <file|-> [--catalog <controls.json>]
 //   reassess --plan <plan.md> --inventory <json> --changed <json> [--classifications <json>] [--addenda <json>] [--catalog <controls.json>]
-//   obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--waived <pair ids json>] [--catalog <controls.json>]
+//   obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--catalog <controls.json>]
 //
 // stdout is always one JSON object with `code` and `reasons[]`. Exit 0: a result (selected; reassessed as
 // UNCHANGED or ADD_CONTROLS; obligations). Exit 2: a refusal or judgment point (every SECURITY_CODES code not
@@ -786,13 +786,13 @@ export function effectiveSet(approvedBlock, addenda = []) {
 // ---------------------------------------------------------------------------------------------------- accountability (F12a)
 /**
  * The dispositions of one surface x control cell. proven: an effective pair (approved or added by a trusted
- * addendum; its own RED spec must prove it); waived: an effective pair a trusted SECURITY_WAIVER of the candidate
- * accepts (the ONLY risk acceptance); dropped-by-fact: dropped by a cited surface-level fact (block format 3);
+ * addendum; its own RED spec must prove it; ASTF-133, BRD 7.4: no risk acceptance, every effective pair is proven);
+ * dropped-by-fact: dropped by a cited surface-level fact (block format 3);
  * dropped-by-kind: the control is selected for the change but the catalog's not_applicable reason excludes this
  * surface's kind; excluded-by-change-fact: the change-level facts select no pair here (the control is in
  * excluded[], or this kind's catalog gate names only facts that are false for the change).
  */
-export const DISPOSITIONS = ['proven', 'waived', 'dropped-by-fact', 'dropped-by-kind', 'excluded-by-change-fact'];
+export const DISPOSITIONS = ['proven', 'dropped-by-fact', 'dropped-by-kind', 'excluded-by-change-fact'];
 
 /**
  * Check a matrix: every cell has a disposition of DISPOSITIONS (a dropped-by-fact cell names its facts and their
@@ -818,13 +818,12 @@ export function verifyMatrix(matrix, { surfaces = [], controls = [] } = {}) {
 
 /**
  * The full surface x control obligation matrix of an approved block (format 2 or 3), standalone (no engine module,
- * runnable standalone): `addenda` are the pair ids trusted SECURITY_ADDENDUMs added, `waived` the pair ids
- * trusted SECURITY_WAIVERs accept for the candidate (each must be effective, else ignored as waiverState does).
+ * runnable standalone): `addenda` are the pair ids trusted SECURITY_ADDENDUMs added.
  * Each cell is derived independently from the block and the catalog: a cell the block both pairs and drops, a
  * dropped pair the catalog would not pair, or an obligated cell neither paired nor dropped fails closed.
  * -> { ok:true, code:'obligations', matrix, counts } | refusal (catalog_*, plan_block_invalid, disposition_*).
  */
-export function obligationMatrix(catalogArg, block, { addenda = [], waived = [] } = {}) {
+export function obligationMatrix(catalogArg, block, { addenda = [] } = {}) {
   const r = resolveCatalog(catalogArg);
   if (r.refusal) return r.refusal;
   const res = asResult(() => {
@@ -832,19 +831,18 @@ export function obligationMatrix(catalogArg, block, { addenda = [], waived = [] 
     if (!isObj(block) || ![2, 3].includes(block.policy)) refuse('plan_block_invalid', 'obligationMatrix needs a parsed security-plan block');
     if (block.catalog_digest !== digest) refuse('catalog_invalid', `the block was selected against ${block.catalog_digest}, the loaded catalog is ${digest}`);
     try { checkFacts(ev, block.facts, catalog.fact_vocabulary); } catch { refuse('plan_block_invalid', 'block facts are outside the vocabulary'); }
-    if (!Array.isArray(addenda) || !Array.isArray(waived) || ![...addenda, ...waived].every((p) => parsePairId(p))) refuse('bad_input', 'addenda and waived are pair id lists');
+    if (!Array.isArray(addenda) || !addenda.every((p) => parsePairId(p))) refuse('bad_input', 'addenda is a pair id list');
     if (block.policy === 3) replayFormat3(r, block);
     const legacy = new Set(compute(r, block.facts, block.surfaces).pairs.map((p) => p.pair_id));
     const change = new Set(ev.selected(catalog, block.facts));
     const effective = new Set([...block.pairs, ...addenda]);
-    const waivedSet = new Set(waived.filter((p) => effective.has(p)));
     const na = new Map((block.na_pairs ?? []).map((n) => [n.pair_id, n]));
     const matrix = [];
     const cellOf = (s, c) => {
       const id = `${s.boundary_id}:${c.id}`;
       if (effective.has(id)) {
         if (na.has(id) && block.pairs.includes(id)) refuse('disposition_duplicate', `${id}: the block both pairs and drops it`);
-        return { disposition: waivedSet.has(id) ? 'waived' : 'proven', ...(na.has(id) ? { reopened: true } : {}) };
+        return { disposition: 'proven', ...(na.has(id) ? { reopened: true } : {}) };
       }
       if (na.has(id)) {
         if (!legacy.has(id)) refuse('disposition_duplicate', `${id}: dropped-by-fact, but the catalog never pairs it here (it is also dropped-by-kind or excluded)`);
@@ -862,7 +860,7 @@ export function obligationMatrix(catalogArg, block, { addenda = [], waived = [] 
     const sids = new Set(block.surfaces.map((s) => s.boundary_id));
     for (const id of [...effective].sort()) {
       const q = parsePairId(id);
-      if (!sids.has(q.boundary_id)) matrix.push({ boundary_id: q.boundary_id, kind: null, control_id: q.control_id, disposition: waivedSet.has(id) ? 'waived' : 'proven', extra: true });
+      if (!sids.has(q.boundary_id)) matrix.push({ boundary_id: q.boundary_id, kind: null, control_id: q.control_id, disposition: 'proven', extra: true });
     }
     const check = verifyMatrix(matrix, { surfaces: [...sids], controls: catalog.controls.map((c) => c.id) });
     if (!check.ok) refuse(check.code, ...check.reasons);
@@ -1235,10 +1233,10 @@ async function readJsonArg(name, path) {
   try { return JSON.parse(text); } catch (e) { refuse('bad_input', `--${name} ${path}: ${e.message}`); }
 }
 
-const USAGE = 'usage: security-plan.mjs select --facts <file|-> [--catalog <path>] | reassess --plan <plan.md> --inventory <json> --changed <json> [--classifications <json>] [--addenda <json>] [--catalog <path>] | obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--waived <pair ids json>] [--catalog <path>]';
+const USAGE = 'usage: security-plan.mjs select --facts <file|-> [--catalog <path>] | reassess --plan <plan.md> --inventory <json> --changed <json> [--classifications <json>] [--addenda <json>] [--catalog <path>] | obligations --plan <plan.md> --repo <dir> [--addenda <pair ids json>] [--catalog <path>]';
 const FLAGS = { select: { required: ['facts'], optional: ['catalog'] },
   reassess: { required: ['plan', 'inventory', 'changed'], optional: ['classifications', 'addenda', 'catalog'] },
-  obligations: { required: ['plan', 'repo'], optional: ['addenda', 'waived', 'catalog'] } };
+  obligations: { required: ['plan', 'repo'], optional: ['addenda', 'catalog'] } };
 
 export async function main(argv) {
   try {
@@ -1261,8 +1259,7 @@ export async function main(argv) {
       if (!countBlocks(plan)) refuse('plan_block_missing', 'the plan has no <!-- security-plan: --> block in §3a');
       const block = parsePlanSecurityBlock(plan);
       if (!block) refuse('plan_block_invalid', 'the security-plan block is malformed or inconsistent');
-      const m = obligationMatrix(loaded, block, { addenda: flags.addenda ? await readJsonArg('addenda', flags.addenda) : [],
-        waived: flags.waived ? await readJsonArg('waived', flags.waived) : [] });
+      const m = obligationMatrix(loaded, block, { addenda: flags.addenda ? await readJsonArg('addenda', flags.addenda) : [] });
       if (!m.ok) return m;
       const cited = verifyCitations(block, { root: flags.repo }); // the working tree of --repo (no pending: what exists now)
       return cited.ok ? { ...m, citations_checked: cited.checked } : cited;

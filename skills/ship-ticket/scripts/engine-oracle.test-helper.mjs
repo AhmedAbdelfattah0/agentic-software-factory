@@ -28,9 +28,9 @@ const END = '<!-- RUN-STATE:END -->';
 const LIVE = ['intent', 'launched', 'running', 'unknown'];
 /** Coded refusals a CLI command may print as `run-engine: <code>: ...` with exit 1 (P11). */
 // D11: `retry_cap` is gone (a mark is never refused by a count), so an exit naming it is a P11 violation.
-const EXIT1_REFUSALS = ['mark_refused', 'unit_clear_refused', 'unit_clear_unauthorized', 'approval_mismatch', 'dag_mismatch',
+const EXIT1_REFUSALS = ['mark_refused', 'approval_mismatch', 'dag_mismatch',
   'run_mismatch', 'run_state_malformed', 'lock_held', 'lock_foreign_host', 'lock_malformed'];
-const AUTHORITY = ['START', 'DAG_BOUND', 'RETRY', 'UNIT_CLEAR'];
+const AUTHORITY = ['START', 'DAG_BOUND', 'RETRY'];
 const hex = (b) => createHash('sha256').update(b).digest('hex');
 const J = JSON.stringify;
 
@@ -270,9 +270,6 @@ export class Oracle {
     for (const [who, chain] of chains) for (const r of chain) if (r.kind === 'retry'
       && !owner.some(e => e.event === 'RETRY' && e.review_execution === r.review_execution && e.predecessor === r.predecessor && e.run_id === 'run-1')) {
       bad('P2', `${who} chain retry ${r.review_execution} has no owner RETRY`);
-    }
-    for (const [u, rec] of Object.entries(S.unit_checks ?? {})) for (const c of rec.clears ?? []) {
-      if (!owner.some(e => e.event === 'UNIT_CLEAR' && e.unit === u && e.predecessor === c.predecessor)) bad('P2', `unit ${u} cleared without an owner UNIT_CLEAR`);
     }
 
     // ---- P3 exclusive execution -----------------------------------------------------------

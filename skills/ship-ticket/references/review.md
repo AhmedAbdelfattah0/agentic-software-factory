@@ -364,10 +364,10 @@ single Fable fallback, then `WAIT_FOR_USER`.
 `PASS` requires complete path coverage, all applicable rows present, every
 acceptance criterion passing, no actionable findings, every triggered sub-outcome
 passing and `overflow: false`. Under security policy 2, for an original review,
-`NOT_TRIGGERED` for `security_outcome` is rejected while unwaived pairs are effective
+`NOT_TRIGGERED` for `security_outcome` is rejected while any pair is effective
 or a current primary row of a dropped pair is `FAIL` (other recorded disputes block
-confirmation and ship-ready instead), `NOT_APPLICABLE` is rejected for an effective pair without a trusted
-`SECURITY_WAIVER`, and `PASS` is rejected for a dropped pair. A disputed dropped pair
+confirmation and ship-ready instead), `NOT_APPLICABLE` is always rejected for an effective pair
+(no waiver exists, BRD 7.4), and `PASS` is rejected for a dropped pair. A disputed dropped pair
 is never cleared by repair and confirmation (`security_na_disputed`).
 
 ## Reconcile once

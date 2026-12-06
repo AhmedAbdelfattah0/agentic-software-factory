@@ -411,7 +411,7 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
-  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); a security waiver stays the owner's).
+  (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); no class waives a requirement, BRD 7.4).
   An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Any security review,
   a stale or disputed security review, any FAIL carrying a security finding on any ticket tier, and a `RETRY` for a moved
   base still stop for the owner in this workflow until ASTF-134 (security remediation) and ASTF-135 (base and drift
@@ -842,10 +842,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 
 - **plan approval and material scope change:** the one native plan approval, a
   Design Contract expansion, or changed scope;
-- **security or assurance exceptions:** an explicit [NN] waiver, an applicable
-  security check in plan section 3b whose status is anything other than
-  `verified` or `not applicable` at release (a future-stage row deferred as an
-  open obligation excepted, [references/ship.md](references/ship.md)), no safe local environment for
+- **security or assurance exceptions:** an explicit [NN] waiver, no safe local environment for
   required attacks, an
   `ADD_CONTROLS` reassessment awaiting the owner's `SECURITY_ADDENDUM`, or a
   security-plan refusal of `plan_block_missing` or `plan_block_invalid`
@@ -864,8 +861,12 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   transition that has no agent-callable control, no independent primary
   reviewer, no usable second opinion from Codex or Fable, a PLAN debate
   that neither Codex nor Fable could hold (unless the owner approved an exception), an
-  uncommitted or missing UI design reference, or a refusal of a missing or
-  invalid security catalog;
+  uncommitted or missing UI design reference, a refusal of a missing or
+  invalid security catalog, or an applicable security check in plan section 3b
+  whose status is still anything other than `verified` or `not applicable` at
+  release (nobody can accept it: this ticket is Blocked and independent tickets
+  continue; a future-stage row deferred as an open obligation is not one,
+  [references/ship.md](references/ship.md));
 - **explicit owner authority:** missing acceptance criteria or unresolved
   product behavior, a live blocker or ownership conflict (including another
   actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, or that introduces a material scope, security or contract conflict), an

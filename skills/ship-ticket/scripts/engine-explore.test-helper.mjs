@@ -168,7 +168,6 @@ export class Driver {
       if (reviewsOn && reviewable) out.push(...(st.units[u].state === 'verified' ? [{ kind: 'ufail', unit: u }] : []), { kind: 'upass', unit: u });
       if (reviewsOn && r.awaiting === 'confirmation') out.push({ kind: 'uconf', unit: u }, { kind: 'uconfFail', unit: u });
       if (this.mem.forged[u] && r.terminal) out.push({ kind: 'useForged', unit: u });
-      if ((st.judgments ?? []).some(j => j.code === 'unit_invalidation_storm' && j.node === u) || (S.freeze && ev?.state === 'failed')) out.push({ kind: 'clear', unit: u });
     }
     const prev = this.mem.trace.at(-1);
     if (prev !== J({ kind: 'drive' })) out.push({ kind: 'drive' }); // a second drive in a row changes nothing (dedup would drop it)
@@ -286,11 +285,6 @@ export class Driver {
       }
       case 'ship': return this.gate(a, 'ship-ready', {});
       case 'mark': return this.run({ ...a, transition: 'failed->pending' }, 'mark', { node: a.node, transition: 'failed->pending', reason: 'explore' });
-      case 'clear': {
-        const S = this.raw();
-        this.oracle.ownerAppend({ run_id: 'run-1', event: 'UNIT_CLEAR', unit: u, predecessor: S.unit_checks[u].evidence.id, authorized_by: 'owner', reason: `explore ${this.mem.trace.length}` });
-        return this.run(a, 'clear-unit', { unit: u });
-      }
       case 'setFail': this.setBehaviour(a.node, { write: { [this.oracle.model.byId[a.node].writes[0]]: `broken ${this.mem.trace.length}` }, exit: 1 }); return this.run(a, null);
       case 'setPass': this.setBehaviour(a.node, { write: { [this.oracle.model.byId[a.node].writes[0]]: `ok ${this.mem.trace.length}` } }); return this.run(a, null);
       default: throw new Error(`unknown action ${label}`);

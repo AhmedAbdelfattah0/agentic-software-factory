@@ -47,11 +47,10 @@ remove one: a declared class mapping is united with the built-in reading of that
 the file exists, every plan needs the `test-triggers:` line.
 
 Two more plan lines: `lifecycle-item: <id> <text>` makes the item a required entry of its own, covered by a test whose
-title carries `[plan:<id>]`; `test-waiver: <kind or item id> <reason>` requests the owner's disposition of one requirement.
-**In this slice a waiver never removes a requirement**: it is listed in `waiver_requested` (not applied, needs
-trusted approval) and the kind or item stays missing. Anyone who can write the plan file can write a waiver line and a
-matching RUN-STATE `START`, so the plan cannot carry that authority; applying a waiver needs the engine's pinned
-approval record for the selected run (S-01b2). A waiver line inside RUN-STATE is not even a request. A plan that uses
+title carries `[plan:<id>]`; `test-waiver: <kind or item id> <reason>` is only reported.
+**A waiver never removes a requirement** (BRD 7.4, ASTF-133): the line is listed in `waiver_requested` and changes
+nothing; nobody disposes of it, and the kind or item stays missing until a test proves it. A waiver line inside RUN-STATE
+is not even a request. A plan that uses
 items or waivers without the `test-triggers:` line is `plan_tags_missing`, never `not_declared`.
 
 **Fail-closed recognition.** One recogniser (`MARKERS` in `scripts/test-kinds.mjs`) covers every marker the script reads:

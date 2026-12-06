@@ -423,7 +423,7 @@ export async function proveGate(E, input, candidate, hooks) {
   for (const c of commands.filter(x => x.result !== 'pass' && x.timed_out !== true)) reasons.push(`proof entry ${c.name} failed (exit ${c.exit_code})`);
   if (!commands.length) reasons.push('the DAG declares no testCommands entry: nothing proves the candidate');
   for (const n of before.unresolved) reasons.push(`proof entry ${n}: its executable did not resolve (missing, not executable, or Windows), so this proof cannot bind a REVIEW`);
-  // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective, unwaived pair spec must be
+  // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective pair spec must be
   // 'pass' in this proof with its RED still binding; a skipped, missing or truncated spec result is not a pass.
   const unproven = securityOn(S) ? await hooks.unprovenControls(E, candidate) : [];
   for (const p of unproven) reasons.push(`control ${p} is not proven by this proof (its spec is not 'pass', or its RED no longer binds)`);

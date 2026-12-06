@@ -7,7 +7,7 @@
  * recorded it as passed. They do NOT prove the test is meaningful, that the report is genuine (FX seals it; P5r wires it), or
  * anything about a real vitest: the reports follow vitest 4's JSON reporter shape (no vitest is a dependency).
  *
- * Fixtures: real git repositories in a temp dir, a real P2 verdict with the REAL `kindsForClasses`, the REAL P6 `testKindWaivers`.
+ * Fixtures: real git repositories in a temp dir, a real P2 verdict with the REAL `kindsForClasses` (ASTF-133: no waiver step).
  * Tests tagged [P4r-n] are the ones the mutation check (the last test) runs against each mutant (L1: killed only by an assertion).
  * Owner decision 2026-11-19 (SIMP): the "test is NEW" rule (R-3) and every historical Git comparison are removed; P4r-5, P4r-19,
  * P4r-32 and P4r-36 pin the credit rule that remains (a PASSED marked leaf title in a counted file of P, whatever the test's age).
@@ -22,6 +22,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildRecord, readEntry, commandFor, evidenceIdentity, commandDigest, configDigest, toRepoRel, LIMITS, REFUSALS, FILE_VOIDS, CLAIM, RUNNER } from './engine-test-kinds-io.mjs';
 import { tkVerdict, recordUsable } from './engine-test-kinds-reuse.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { globMatches } from './risk-floor.mjs';
 import { matcher, matches } from './engine-test-kinds-base.mjs';
 
@@ -71,7 +72,7 @@ function build(r, text, o = {}) {
 const code = (res) => { assert.equal(res.ok, false, `a refusal is expected: ${JSON.stringify(res).slice(0, 300)}`); return res.code; };
 const credits = (res) => { assert.equal(res.ok, true, JSON.stringify(res).slice(0, 400)); return res.record.files.flatMap((f) => f.credited); };
 
-// ---- the verdict side: a real P3 bound record, the real P6 waivers ----
+// ---- the verdict side: a real P3 bound record (ASTF-133: a legacy waiver line in S changes nothing) ----
 const bound = (tags, kinds, prot = [], items = []) => ({ tags, items, kinds: Object.fromEntries(kinds.map(([k, ...s]) => [k, s])), protected: prot });
 const NEG = bound(['input-path'], [['negative', 'tag:input-path']]);
 const RACE = bound(['concurrency'], [['race', 'tag:concurrency']]);
@@ -1034,9 +1035,10 @@ test('[P4r-12] AC3 (L6): a fifo in the candidate is refused, not read (a read wo
   assert.equal(id.code, 'evidence_unavailable');
 });
 
-test('[P4r-13] AC4: P2 input and P6 waivers give a verdict through the REAL kindsForClasses: added classes, protection, trusted and untrusted waivers', (t) => {
+test('[P4r-13] AC4: P2 input gives a verdict through the REAL kindsForClasses: added classes, protection; ASTF-133 (a): a legacy waiver line, trusted or not, removes no requirement', (t) => {
   const r = repo(t), rec = good(r), id = rec.evidence_id;
-  const waiver = (requirement, over = {}) => JSON.stringify({ event: 'TEST_KIND_WAIVER', run_id: S0.run_id, requirement, candidate: id, plan_digest: S0.plan_digest, authorized_by: 'owner', reason: 'r', ...over });
+  // a retired test-kind waiver line exactly as an older engine honoured it: owner-signed, this run, plan digest and evidence identity
+  const waiver = (requirement, over = {}) => JSON.stringify({ event: RETIRED_AUTHORITY_EVENTS[2], run_id: S0.run_id, requirement, candidate: id, plan_digest: S0.plan_digest, authorized_by: 'owner', reason: 'r', ...over });
   const withAuth = (trusted = [], untrusted = []) => ({ ...S0, authority: { through: 0, trusted, untrusted: untrusted.map((line) => ({ line, seq: 1 })) } });
   // required kind `race` is not in the evidence (only negative): refused, and the reassessed class `async-state` ADDS kinds through P3's real mapping
   const refused = verdict(r, rec, { bound: RACE });
@@ -1045,20 +1047,15 @@ test('[P4r-13] AC4: P2 input and P6 waivers give a verdict through the REAL kind
   assert.deepEqual(added.missing_kinds, ['error-twin', 'stale-N2']);
   assert.equal(added.counts.added_kinds, 2);
   assert.equal(verdict(r, rec, { bound: NEG, reassessed: ['no-such-class'] }).code, 'risk_class_unmapped');
-  // a trusted waiver for the exact identity removes the non-protected kind and nothing else
-  const waived = verdict(r, rec, { bound: RACE, S: withAuth([waiver('kind:race')]) });
-  assert.equal(waived.status, 'pass', JSON.stringify(waived)); assert.deepEqual(waived.waived, ['kind:race']);
-  // wrong identity, wrong run: ignored
-  assert.equal(verdict(r, rec, { bound: RACE, S: withAuth([waiver('kind:race', { candidate: 'e1:other' })]) }).code, 'missing_test_kinds');
-  assert.equal(verdict(r, rec, { bound: RACE, S: withAuth([waiver('kind:race', { run_id: 'run-9' })]) }).code, 'missing_test_kinds');
-  // a protected kind is never waived, by a trusted line
+  // ASTF-133 (BRD 7.4): a legacy waiver line, trusted for the exact identity, untrusted, or in a broken state, changes nothing:
+  // the verdict is the one without it (the requirement stands)
+  for (const S of [withAuth([waiver('kind:race')]), withAuth([], [waiver('kind:race')]), { run_id: 'run-1' }]) {
+    const v = verdict(r, rec, { bound: RACE, S });
+    assert.deepEqual({ ...v, evidence_id: null }, { ...refused, evidence_id: null }, JSON.stringify(S));
+    assert.equal('waived' in v, false, 'no waived field');
+  }
   const money = verdict(r, rec, { bound: MONEY, S: withAuth([waiver('kind:race')]) });
-  assert.equal(money.code, 'missing_test_kinds'); assert.deepEqual(money.missing_kinds, ['race']); assert.equal(money.counts.waiver_protected, 0, 'protected subjects are dropped by P6 before P2');
-  // an untrusted (worker-written) waiver refuses
-  assert.equal(verdict(r, rec, { bound: RACE, S: withAuth([], [waiver('kind:race')]) }).code, 'waiver_unauthorized');
-  // a malformed state is P6's typed refusal, never a pass; a P2 input error is P2's own code and P6 is not consulted
-  const broken = verdict(r, rec, { bound: RACE, S: { run_id: 'run-1' } });
-  assert.equal(broken.status, 'refused'); assert.equal(broken.code, 'test_kinds_waiver_state_invalid');
+  assert.equal(money.code, 'missing_test_kinds'); assert.deepEqual(money.missing_kinds, ['race']);
   assert.equal(verdict(r, rec, { bound: { tags: 5 }, S: { run_id: 'run-1' } }).code, 'test_kinds_error');
   assert.equal(verdict(r, rec, { point: 'nowhere' }).code, 'test_kinds_error', 'the decision point is passed through, never fixed');
   // items: a credited `[plan:X]` satisfies a bound lifecycle item (and is not a kind)
@@ -1397,12 +1394,11 @@ const MUTANTS = [
   { file: RE, tag: 'P4r-2', name: 'verdict: a stale record is used as evidence', from: 'if (!u.ok) continue;', to: '' },
   { file: RE, tag: 'P4r-13', name: 'verdict: kind and plan routing swapped', from: 'for (const m of f.credited) (m.startsWith(\'kind:\') ? kinds : items)', to: 'for (const m of f.credited) (m.startsWith(\'plan:\') ? kinds : items)' },
   { file: RE, tag: 'P4r-15', name: 'verdict: unknown markers are not summed', from: 'unknown += u.evidence.unknown_markers;', to: '' },
-  { file: RE, tag: 'P4r-13', name: 'verdict: waivers are matched to a fixed candidate instead of the evidence identity', from: 'testKindWaivers(S, c.evidence_id,', to: "testKindWaivers(S, 'fixed'," },
-  { file: RE, tag: 'P4r-13', name: 'verdict: protected kinds are not handed to P6', from: 'protected: v0.protected_kinds.map((k) => `kind:${k}`)', to: 'protected: []' },
-  { file: RE, tag: 'P4r-13', name: 'verdict: untrusted waivers are dropped', from: 'run({ trusted: w.waived, untrusted: w.unauthorized })', to: 'run({ trusted: w.waived, untrusted: [] })' },
+  // ASTF-133 (BRD 7.4): the waiver step is gone, so its five mutants went with it (fixed candidate, protection not handed on,
+  // untrusted dropped, a waiver-state failure ignored, a P2 error falling through to it); the guard that survives is that no
+  // authority line in the run state changes the verdict:
+  { file: RE, tag: 'P4r-13', name: 'verdict: a trusted authority line in the run state removes the missing kinds (a waiver reintroduced)', from: '  return { ...v, evidence_id: c.evidence_id,', to: "  return { ...v, ...(ownOr(E, 'S', null)?.authority?.trusted?.length ? { status: 'pass', code: null, codes: [], missing_kinds: [] } : {}), evidence_id: c.evidence_id," },
   { file: RE, tag: 'P4r-13', name: 'verdict: reassessed classes are not passed on', from: "reassessed: own(E, 'reassessed')", to: 'reassessed: []' },
-  { file: RE, tag: 'P4r-13', name: 'verdict: a P6 failure is ignored', from: 'if (!w.ok) return done(', to: 'if (false) return done(' },
-  { file: RE, tag: 'P4r-13', name: 'verdict: a P2 input error falls through to P6', from: "if (['test_kinds_error', 'evidence_budget_exceeded'].includes(v0.code)) return done(v0);", to: '' },
   { file: RE, tag: 'P4r-13', name: 'verdict: the decision point is fixed to F1', from: 'state: { point,', to: "state: { point: 'F1'," },
   { file: RE, tag: 'P4r-7', name: 'verdict: uncovered counts covered files too', from: '&& !coverSets.some((cv) => matches(cv, p, ctx))) uncovered++;', to: ') uncovered++;' },
   // record: counting

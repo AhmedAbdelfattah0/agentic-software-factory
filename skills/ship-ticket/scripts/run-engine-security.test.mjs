@@ -16,13 +16,14 @@
  *   (candidate_id, plan_digest, catalog_digest, addendum_set) and SECURITY_REASSESSED; an unclassified
  *   signal -> reassess_unclassified; uncovered ADD_CONTROLS -> addendum_required; REAPPROVAL -> security_reapproval.
  * gate review (policy 2): the recorded reassessment must be of the current tuple (reassess_stale); an
- *   original needs exactly one rule_row per effective pair (incomplete_contract), NOT_APPLICABLE only for a
- *   waived pair (security_row_escape), never NOT_TRIGGERED with unwaived pairs (security_outcome_escape);
+ *   original needs exactly one rule_row per effective pair (incomplete_contract), never NOT_APPLICABLE for an
+ *   effective pair (security_row_escape), never NOT_TRIGGERED with effective pairs (security_outcome_escape);
  *   the accepted original records security_coverage { catalog_digest, addendum_set }.
  * gate ship-ready (policy 2): reassess_stale, then security_review_stale when the authorizing original's
- *   coverage is not the current one, then the legacy verdict, then control_unproven per unwaived pair whose
+ *   coverage is not the current one, then the legacy verdict, then control_unproven per effective pair whose
  *   RED (node or addendum slot) is missing or no longer binds or whose spec is not 'pass' in this proof.
- * Events: SECURITY_ADDENDUM / SECURITY_WAIVER are owner authority (trusted only when observed quiescent).
+ * Events: SECURITY_ADDENDUM is authority (trusted only when observed quiescent). ASTF-133 (BRD 7.4): a retired waiver
+ *   line (run-state.mjs RETIRED_AUTHORITY_EVENTS) is ignored: the verdict is the one without it.
  * Legacy runs: no new key, event or output (C3).
  * ======================================================================================
  */
@@ -43,6 +44,7 @@ import { securityRefusal, reassessRefusal, coverageRefusal, securityRowsRefusal,
 import * as AUTH from './engine-authority.mjs';
 import { gateShipReady } from './gate.mjs';
 import * as SP from './security-plan.mjs';
+import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { requiredArtifacts } from './stage-obligations.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
@@ -107,8 +109,10 @@ function built(fx) {
   return fx;
 }
 const proofRuns = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+/** A retired waiver line exactly as an older engine honoured it (trusted, owner-signed, this candidate); it now changes nothing. */
+const LEGACY_WAIVER = RETIRED_AUTHORITY_EVENTS[1];
 const waiver = (fx, id, over = {}) => { const [b, c] = [id.slice(0, id.lastIndexOf(':')), id.slice(id.lastIndexOf(':') + 1)];
-  return { run_id: 'run-1', event: 'SECURITY_WAIVER', boundary: b, control: c, candidate: fx.candidate(), policy_version: 2, authorized_by: 'owner', reason: 'accepted risk', ...over }; };
+  return { run_id: 'run-1', event: LEGACY_WAIVER, boundary: b, control: c, candidate: fx.candidate(), policy_version: 2, authorized_by: 'owner', reason: 'accepted risk', ...over }; };
 
 // ------------------------------------------------------------------ C3 legacy parity
 
@@ -427,16 +431,14 @@ const required = (event, honoured) => {
   return Object.keys(event).filter(k => !ENVELOPE.includes(k)).filter(k => { const { [k]: _gone, ...rest } = event; return !honoured(rest); }).sort();
 };
 
-test('C13 doc/code parity: ship.md documents exactly the fields the code requires (SECURITY_ADDENDUM, SECURITY_WAIVER) or emits (SECURITY_REASSESSED)', { skip: WIN_SKIP }, (t) => {
+test('C13 doc/code parity: ship.md documents exactly the fields the code requires (SECURITY_ADDENDUM) or emits (SECURITY_REASSESSED)', { skip: WIN_SKIP }, (t) => {
   const pair = { boundary: 'b', control: 'VAPT-API-01', node: 'api', specs: [{ file: 'spec/x.test.mjs', name: 'n' }] };
   const stateWith = (e, coverage = []) => ({ run_id: 'run-1', config: { securityPolicy: 2, controlCoverage: coverage }, nodes: { api: { id: 'api', writes: ['spec'] } },
     authority: { through: 0, trusted: [J(e)], untrusted: [] } });
   const addendum = { run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'a1', authorized_by: 'owner', reason: 'r', pairs: [pair] };
   const addHonoured = (e) => AUTH.securityEvents(stateWith(e)).pairs.length === 1;
   assert.deepEqual(documented('SECURITY_ADDENDUM'), required(addendum, addHonoured), 'SECURITY_ADDENDUM');
-  const waiverEv = { run_id: 'run-1', event: 'SECURITY_WAIVER', boundary: 'b', control: 'VAPT-API-01', candidate: 'c1', policy_version: 2, authorized_by: 'owner', reason: 'r' };
-  const waiverHonoured = (e) => { const S = stateWith(e, [pair]); return AUTH.waiverState(S, AUTH.securityEvents(S), 'c1').waived.length === 1; };
-  assert.deepEqual(documented('SECURITY_WAIVER'), required(waiverEv, waiverHonoured), 'SECURITY_WAIVER');
+  assert.equal(readFileSync(SHIP_MD, 'utf8').split('\n').some(l => l.startsWith(`| **${LEGACY_WAIVER}** |`)), false, 'ASTF-133: the retired waiver is no documented event');
   const fx = secFx(t, { surfaces: false });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('reassess', {}));
   const emitted = runStateEvents(fx.planFile).find(e => e.event === 'SECURITY_REASSESSED');
@@ -446,18 +448,20 @@ test('C13 doc/code parity: ship.md documents exactly the fields the code require
 
 // ------------------------------------------------------------------ review rows
 
-test('[S14] review: a missing pair row, an unwaived NOT_APPLICABLE row and NOT_TRIGGERED are refused; a waiver admits NOT_APPLICABLE', { skip: WIN_SKIP }, (t) => {
+test('[S14] review: a missing pair row, a NOT_APPLICABLE row of an effective pair and NOT_TRIGGERED are refused; ASTF-133 (a): a legacy owner waiver line changes nothing', { skip: WIN_SKIP }, (t) => {
   const fx = built(secFx(t));
   const id = fx.ids[0];
   refused(fx.gate('review', secReview(fx, 'rx-1', { ids: fx.ids.slice(1) })), 'incomplete_contract');
   refused(fx.gate('review', secReview(fx, 'rx-1', { ids: [...fx.ids, id] })), 'incomplete_contract');
   refused(fx.gate('review', secReview(fx, 'rx-1', { over: { [id]: { outcome: 'NOT_APPLICABLE' } } })), 'security_row_escape');
   refused(fx.gate('review', secReview(fx, 'rx-1', { primary: { security_outcome: 'NOT_TRIGGERED' } })), 'security_outcome_escape');
-  fx.appendRunState(waiver(fx, id));
-  ok(fx.gate('review', secReview(fx, 'rx-1', { over: { [id]: { outcome: 'NOT_APPLICABLE' } } })), 'a trusted waiver for this candidate');
-  const r = fx.gate('ship-ready', {});
-  ok(r, 'the waived pair needs no proof');
-  assert.equal(fx.readState().proof_failures, undefined, 'B59 (ASTF-183): a waived pair is no failure record, so nothing holds a later proof');
+  fx.appendRunState(waiver(fx, id)); // quiescent, owner-signed, this candidate: what an older engine honoured
+  const na = refused(fx.gate('review', secReview(fx, 'rx-1', { over: { [id]: { outcome: 'NOT_APPLICABLE' } } })), 'security_row_escape');
+  assert.notEqual(na.out.judgment_point, true, 'the same refusal as without the line');
+  refused(fx.gate('review', secReview(fx, 'rx-1', { primary: { security_outcome: 'NOT_TRIGGERED' } })), 'security_outcome_escape');
+  const S = fx.readState();
+  assert.equal([...S.authority.trusted, ...S.authority.untrusted.map(u => u.line)].some(l => JSON.parse(l).event === LEGACY_WAIVER), false, 'the legacy line is not even classified');
+  ok(fx.gate('review', secReview(fx, 'rx-1')), 'the pair is proven like any other');
 });
 
 test('[S15] review and ship-ready need a reassessment of the current tuple (reassess_stale); an empty assessment still reassesses', { skip: WIN_SKIP }, (t) => {
@@ -671,13 +675,11 @@ const appendingProof = (ev) => ({ cmd: process.execPath, args: ['-e', `const fs=
   + `const c=JSON.parse(require('child_process').execFileSync(process.execPath,[${J(CANDIDATE_CLI)},'--repo','.','--base','HEAD','--exclude','.specs/plans/T-1.md','--exclude','session-log.md'],{encoding:'utf8'})).candidate_id;`
   + `const P='.specs/plans/T-1.md';fs.writeFileSync(P,fs.readFileSync(P,'utf8').replace('<!-- RUN-STATE:END -->',${J(J(ev))}.replace('__CAND__',c)+'\\n<!-- RUN-STATE:END -->'));}`] });
 const extraNode = { extraNodes: [{ id: 'extra', writes: ['spec2'] }], behaviour: { extra: { write: { [ADD_SPEC.file]: addSpecText } } } };
-const naOver = (id) => ({ over: { [id]: { outcome: 'NOT_APPLICABLE' } } });
 
-for (const kind of ['SECURITY_WAIVER', 'SECURITY_ADDENDUM']) {
-  const code = kind === 'SECURITY_WAIVER' ? 'waiver_unauthorized' : 'addendum_required';
+for (const kind of ['SECURITY_ADDENDUM']) { // ASTF-133: the retired waiver has no untrusted path (it is never classified)
+  const code = 'addendum_required';
   test(`[S10] C5 ${kind} appended while a proof runs is untrusted: ${code} (judgment); a distinct owner re-append is honoured`, { skip: WIN_SKIP }, (t) => {
-    const ev = kind === 'SECURITY_WAIVER' ? { run_id: 'run-1', event: kind, boundary: 'orders-api', control: 'VAPT-API-01', candidate: '__CAND__',
-      policy_version: 2, authorized_by: 'owner', reason: 'accepted risk' } : ADDENDUM;
+    const ev = ADDENDUM;
     const fx = built(secFx(t, { ...extraNode, testCommands: { unit: UNIT, proof: appendingProof(ev) } }));
     ok(fx.gate('review', secReview(fx, 'rx-1')));
     fx.gate('ship-ready', {}); // the proof appends the event while its attempt is live
@@ -688,28 +690,33 @@ for (const kind of ['SECURITY_WAIVER', 'SECURITY_ADDENDUM']) {
     fx.appendRunState({ ...planted, reason: `${planted.reason} (re-appended once nothing was live)` });
     const after = fx.gate('ship-ready', {});
     assert.notEqual(after.out.code, code, after.stdout);
-    if (kind === 'SECURITY_WAIVER') ok(after, 'the waiver is now trusted');
-    else assert.equal(after.out.code, 'reassess_stale', 'the trusted addendum moved the addendum set');
+    assert.equal(after.out.code, 'reassess_stale', 'the trusted addendum moved the addendum set');
   });
 
   test(`[S10] C5 ${kind} first seen in a rewritten RUN-STATE block is untrusted: ${code}`, { skip: WIN_SKIP }, (t) => {
     const fx = built(secFx(t, { ...extraNode, extraEvents: () => [{ event: 'NOTE', note: 'x' }] }));
-    const id = fx.ids[0];
-    const ev = kind === 'SECURITY_WAIVER' ? waiver(fx, id) : ADDENDUM;
+    const ev = ADDENDUM;
     const text = readFileSync(fx.planFile, 'utf8');
     writeFileSync(fx.planFile, text.replace('"note":"x"', '"note":"y"').replace('<!-- RUN-STATE:END -->', J(ev) + '\n<!-- RUN-STATE:END -->'));
-    const r = refused(fx.gate('review', secReview(fx, 'rx-1', kind === 'SECURITY_WAIVER' ? naOver(id) : {})), code);
+    const r = refused(fx.gate('review', secReview(fx, 'rx-1')), code);
     assert.equal(r.out.judgment_point, true);
-    if (kind === 'SECURITY_WAIVER') {
-      fx.appendRunState(waiver(fx, id, { reason: 'accepted risk (re-appended)' }));
-      ok(fx.gate('review', secReview(fx, 'rx-1', naOver(id))), 'the distinct owner re-append is trusted');
-    }
   });
 }
 
-test('[S10] C5 a worker that appends SECURITY_WAIVER or SECURITY_ADDENDUM is an ownership violation and never honoured', { skip: WIN_SKIP }, (t) => {
-  for (const kind of ['SECURITY_WAIVER', 'SECURITY_ADDENDUM']) {
-    const ev = kind === 'SECURITY_WAIVER' ? { run_id: 'run-1', event: kind, boundary: 'orders-api', control: 'VAPT-API-01', candidate: 'x', policy_version: 2,
+test('ASTF-133 (a): a legacy waiver line planted while a proof runs changes nothing: ship-ready decides as without it', { skip: WIN_SKIP }, (t) => {
+  const ev = { run_id: 'run-1', event: LEGACY_WAIVER, boundary: 'orders-api', control: 'VAPT-API-01', candidate: '__CAND__', policy_version: 2, authorized_by: 'owner', reason: 'accepted risk' };
+  const fx = built(secFx(t, { ...extraNode, testCommands: { unit: UNIT, proof: appendingProof(ev) } }));
+  ok(fx.gate('review', secReview(fx, 'rx-1')));
+  fx.gate('ship-ready', {}); // the proof appends the legacy line while its attempt is live
+  assert.ok(runStateEvents(fx.planFile).some(e => e.event === LEGACY_WAIVER), 'the line is in RUN-STATE');
+  const r = fx.gate('ship-ready', {});
+  assert.notEqual(r.out?.code, 'waiver_unauthorized', r.stdout);
+  ok(r, 'no refusal for an ignored line');
+});
+
+test('[S10] C5 a worker that appends a SECURITY_ADDENDUM or a retired waiver line is an ownership violation and never honoured', { skip: WIN_SKIP }, (t) => {
+  for (const kind of [LEGACY_WAIVER, 'SECURITY_ADDENDUM']) {
+    const ev = kind === LEGACY_WAIVER ? { run_id: 'run-1', event: kind, boundary: 'orders-api', control: 'VAPT-API-01', candidate: 'x', policy_version: 2,
       authorized_by: 'owner', reason: 'r' } : ADDENDUM;
     const fx = secFx(t, { ...extraNode, behaviour: { ...extraNode.behaviour, impl: { write: { 'src/impl.txt': 'done' }, appendEvent: ev } } });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'api' }));
@@ -731,17 +738,27 @@ const pureS = ({ trusted = [], untrusted = [], reassessed, chain = [] } = {}) =>
   authority: { through: 0, trusted: trusted.map(e => J(e)), untrusted: untrusted.map(e => ({ line: J(e), seq: 1 })) },
   security: reassessed ? { reassessed } : undefined, review_chain: chain });
 const pureSec = (S, { catalogOk = true, candidate = 'c1' } = {}) => {
-  const events = AUTH.securityEvents(S), w = AUTH.waiverState(S, events, candidate);
-  return { catalog: catalogOk ? { ok: true, digest: 'sha256:cat' } : { ok: false, code: 'catalog_missing', reasons: [] }, events, ...w,
+  const events = AUTH.securityEvents(S);
+  return { catalog: catalogOk ? { ok: true, digest: 'sha256:cat' } : { ok: false, code: 'catalog_missing', reasons: [] }, events,
     tuple: { candidate_id: candidate, plan_digest: S.plan_digest, catalog_digest: 'sha256:cat', addendum_set: events.addenda.map(a => a.addendum_id).sort() } };
 };
 const PADD = (over = {}) => ({ run_id: 'run-1', event: 'SECURITY_ADDENDUM', addendum_id: 'add-1', authorized_by: 'owner', reason: 'r',
   pairs: [{ boundary: 'POST /b', control: 'VAPT-API-02', node: 'api', specs: [PSPEC2] }], ...over });
-const PWAIVE = { run_id: 'run-1', event: 'SECURITY_WAIVER', boundary: 'GET /a/:id', control: 'VAPT-API-01', candidate: 'c1', policy_version: 2, authorized_by: 'owner', reason: 'r' };
+const PWAIVE = { run_id: 'run-1', event: LEGACY_WAIVER, boundary: 'GET /a/:id', control: 'VAPT-API-01', candidate: 'c1', policy_version: 2, authorized_by: 'owner', reason: 'r' };
 const TUPLE = { candidate_id: 'c1', plan_digest: 'sha256:p', catalog_digest: 'sha256:cat', addendum_set: [] };
 const codeOf = (r) => r?.code ?? (r?.ok === true ? 'ok' : null);
 const rowsPrimary = (over = {}) => ({ rule_rows: [{ subject_id: 'GET /a/:id:VAPT-API-01', outcome: 'PASS', evidence: 'e' }], security_outcome: 'PASS', ...over });
 const PASSREC = (cov) => [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', ...(cov ? { security_coverage: cov } : {}) }];
+
+test('[S10] ASTF-133 (a) pure: a legacy waiver line, trusted and owner-signed or untrusted, changes no security decision', () => {
+  const na = rowsPrimary({ rule_rows: [{ subject_id: 'GET /a/:id:VAPT-API-01', outcome: 'NOT_APPLICABLE', evidence: 'e' }] });
+  for (const S of [pureS({ trusted: [PWAIVE] }), pureS({ untrusted: [PWAIVE] })]) {
+    assert.equal(securityRefusal(pureSec(S)), securityRefusal(pureSec(pureS())), 'no waiver_unauthorized, no other refusal');
+    assert.equal(codeOf(securityRowsRefusal(na, pureSec(S))), 'security_row_escape');
+    assert.equal(codeOf(securityRowsRefusal(rowsPrimary({ security_outcome: 'NOT_TRIGGERED' }), pureSec(S))), 'security_outcome_escape');
+    assert.deepEqual(Object.keys(AUTH.securityEvents(S)).sort(), Object.keys(AUTH.securityEvents(pureS())).sort(), 'no waiver field derived');
+  }
+});
 
 /** code -> [refusing case, accepting twin]: each a function returning a gate-like verdict (or null when nothing refuses). */
 const C1_ROWS = {
@@ -752,13 +769,12 @@ const C1_ROWS = {
   addendum_outside_contract: [() => securityRefusal(pureSec(pureS({ trusted: [PADD({ pairs: [{ ...PADD().pairs[0], node: 'web' }] })] }))),
     () => securityRefusal(pureSec(pureS({ trusted: [PADD()] })))],
   addendum_required: [() => securityRefusal(pureSec(pureS({ untrusted: [PADD()] }))), () => securityRefusal(pureSec(pureS({ trusted: [PADD()] })))],
-  waiver_unauthorized: [() => securityRefusal(pureSec(pureS({ untrusted: [PWAIVE] }))), () => securityRefusal(pureSec(pureS({ trusted: [PWAIVE] })))],
   reassess_stale: [() => reassessRefusal(pureS({ reassessed: { ...TUPLE, candidate_id: 'c0' } }), pureSec(pureS())),
     () => reassessRefusal(pureS({ reassessed: TUPLE }), pureSec(pureS()))],
   security_review_stale: [() => coverageRefusal(pureS({ chain: PASSREC({ catalog_digest: 'sha256:old', addendum_set: [] }) }), pureSec(pureS())),
     () => coverageRefusal(pureS({ chain: PASSREC({ catalog_digest: 'sha256:cat', addendum_set: [] }) }), pureSec(pureS()))],
   security_row_escape: [() => securityRowsRefusal(rowsPrimary({ rule_rows: [{ subject_id: 'GET /a/:id:VAPT-API-01', outcome: 'NOT_APPLICABLE', evidence: 'e' }] }), pureSec(pureS())),
-    () => securityRowsRefusal(rowsPrimary({ rule_rows: [{ subject_id: 'GET /a/:id:VAPT-API-01', outcome: 'NOT_APPLICABLE', evidence: 'e' }] }), pureSec(pureS({ trusted: [PWAIVE] })))],
+    () => securityRowsRefusal(rowsPrimary({ rule_rows: [{ subject_id: 'GET /a/:id:VAPT-API-01', outcome: 'PASS', evidence: 'e' }] }), pureSec(pureS()))],
   security_outcome_escape: [() => securityRowsRefusal(rowsPrimary({ security_outcome: 'NOT_TRIGGERED' }), pureSec(pureS())),
     () => securityRowsRefusal(rowsPrimary({ security_outcome: 'PASS' }), pureSec(pureS()))],
   // F12a: a disputed dropped pair; the twin differs by one trusted SECURITY_ADDENDUM that makes it effective again.
