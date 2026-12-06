@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { supervisedRefusal, writeMarker, markerPath, SUPERVISOR_ENV, STATE_CHANGING } from './engine-supervised.mjs';
+import { legacyPaths } from './lib/run-placement.mjs';
+import { childEnv } from './provider-env.mjs';
 import { POSIX, fixture } from './engine-test-fixture.mjs';
 
 const ENGINE = fileURLToPath(new URL('./run-engine.mjs', import.meta.url));
@@ -44,6 +46,8 @@ test('pure: the refusal names the holder and releases with the wave (journal gon
   assert.equal(supervisedRefusal({ ...base, cmd: 'gate' }), null, 'a Blocked ticket is released to the owner');
   writeFileSync(journal, JSON.stringify({ wave_id: WAVE, blocked: {}, ship_ready: { 'T-1': { shipped: true } } }));
   assert.equal(supervisedRefusal({ ...base, cmd: 'gate' }), null, 'a SHIPPED ticket is released');
+  writeFileSync(journal, JSON.stringify({ wave_id: WAVE, blocked: {}, ship_ready: { 'T-1': { merge: 'needs-owner-authority' } } }));
+  assert.equal(supervisedRefusal({ ...base, cmd: 'gate' }), null, 'any recorded delivery (here an automatic merge the owner must authorize) ends the supervisor\'s management, as it ends `run`');
   writeFileSync(journal, JSON.stringify({ wave_id: 'other', blocked: {}, ship_ready: {} }));
   assert.equal(supervisedRefusal({ ...base, cmd: 'gate' }), null, 'a journal of another wave does not manage this run');
   rmSync(journal);
@@ -78,4 +82,34 @@ test('real engine: a hand-run gate, drive or mark of a supervised run is refused
   const own = spawnSync(process.execPath, [ENGINE, 'drive', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1'], { encoding: 'utf8', env: { ...fx.env, [SUPERVISOR_ENV]: WAVE } });
   assert.doesNotMatch(own.stderr + own.stdout, /supervised_run/, 'the supervisor\'s own command (its wave id in the environment) runs');
   assert.equal(own.status, 0, own.stdout + own.stderr);
+});
+
+test('no model inherits the supervisor\'s authority: the variable is stripped from every provider environment', () => {
+  for (const billing of ['subscription', 'api']) for (const provider of ['claude', 'codex']) {
+    const env = childEnv(provider, billing, { PATH: '/bin', [SUPERVISOR_ENV]: WAVE });
+    assert.equal(env[SUPERVISOR_ENV], undefined, `${provider}/${billing}`);
+    assert.equal(env.PATH, '/bin');
+  }
+});
+
+test('one journal manages a run (a second journal conflicts), and a marker is found before the run has any state', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sup-mark-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(repo);
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const run = join(repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-9');
+  const j1 = join(dir, 'j1.json'), j2 = join(dir, 'j2.json');
+  writeFileSync(j1, JSON.stringify({ wave_id: WAVE, blocked: {}, ship_ready: {} }));
+  assert.equal(writeMarker(run, { ticket: 'T-9', runId: 'run-9', waveId: WAVE, journal: j1 }), null);
+  assert.equal(writeMarker(run, { ticket: 'T-9', runId: 'run-9', waveId: WAVE, journal: j1 }), null, 'idempotent');
+  assert.deepEqual(writeMarker(run, { ticket: 'T-9', runId: 'run-9', waveId: WAVE, journal: j2 }), { conflict: { wave_id: WAVE, journal: j1 } }, 'a second journal over the same run');
+  assert.equal(writeMarker(run, { ticket: 'T-9', runId: 'run-10', waveId: WAVE, journal: j2 }), null, 'another run of the ticket is another marker');
+  // no engine state exists yet (a hand `init` before the first tick finished): the durable placement's marker still refuses it
+  const run2 = join(repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-8');
+  writeMarker(run2, { ticket: 'T-8', runId: 'run-8', waveId: WAVE, journal: j1 });
+  assert.equal(supervisedRefusal({ repoRoot: repo, ticket: 'T-8', runId: 'run-8', cmd: 'init', env: {} })?.code, 'supervised_run');
+  // a legacy-placed run: the marker beside its state is found even when the durable placement holds nothing
+  writeMarker(legacyPaths(repo, 'T-7').dir, { ticket: 'T-7', runId: 'run-7', waveId: WAVE, journal: j1 });
+  assert.equal(supervisedRefusal({ repoRoot: repo, ticket: 'T-7', runId: 'run-7', cmd: 'gate', env: {} })?.code, 'supervised_run');
 });

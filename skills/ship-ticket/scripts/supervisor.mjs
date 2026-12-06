@@ -985,6 +985,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
         catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
       }
+      let cleared = false;
+      for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
+      if (cleared) await J.commit('after-predecessor-block-cleared');
       const nodeStates = {};
       for (const t of w.manifest.tickets) {
         let state, reason = null;
@@ -1054,8 +1057,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       ctx.taskGate = launchGate; // every task launch path in stepTicket (engineRun, review, recover) and every deferred release
       const step = async (key) => {
         stepped.add(key);
-        try { writeMarker(dirname(deps.runDir(byKey.get(key))), { ticket: key, runId: byKey.get(key).run_id, waveId: w.manifest.wave_id, journal: paths.file }); }
-        catch (e) { out.tickets[key] = { parked: 'supervision_marker_unwritable', reason: e.message }; return; } // never act on a ticket whose commands are not yet the supervisor's
+        try {
+          const claim = writeMarker(dirname(deps.runDir(byKey.get(key))), { ticket: key, runId: byKey.get(key).run_id, waveId: w.manifest.wave_id, journal: paths.file });
+          // ONE journal manages a run (two state directories would be two locks over one run): the second never acts
+          if (claim?.conflict) { out.tickets[key] = { parked: 'run_supervised_elsewhere', reason: `wave ${claim.conflict.wave_id} (journal ${claim.conflict.journal}) manages this run` }; return; }
+        } catch (e) { out.tickets[key] = { parked: 'supervision_marker_unwritable', reason: e.message }; return; } // never act on a ticket whose commands are not yet the supervisor's
         // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
         // (publication and merge ops are not: a waiting one is re-armed at intent and decided by publishStep/mergeStep alone)
         const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && (o.spec_kind === 'engine' || o.spec_kind === 'agent'));
@@ -1173,39 +1179,54 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
 export const RUN_PACE_MS = 5000;
 export const RUN_STALLED_TICKS = 3;
 export const RUN_SWEEP_EVERY = 5;
+/** Consecutive ticks another process held the journal before `run` reports it (it never signals the holder: D10). */
+export const RUN_BUSY_TICKS = 60;
 
 /**
  * ASTF-152 (BRD 9.1, 9.8, 21.1, 21.4): THE entry for every approved task, a batch of one or of N alike. It is the existing
  * `tick` repeated (no scheduler install, no second driver) with the existing `sweep` (the engine's recovery pass) now and then,
- * until each ticket is SHIPPED (journal `shipped`), Blocked, or the batch stops moving: nothing of it live and its tickets'
- * results unchanged for RUN_STALLED_TICKS ticks, which is reported with each parked cause (the actual blocker). It is
- * restartable at any point: every effect is a journal op with a fixed id, so a killed or repeated `run` (or a concurrent
- * launchd tick: one journal lock) never repeats a stage.
- * -> { code: 0 every ticket SHIPPED | 2 any other end, out: { outcome: 'settled' | 'stalled' | 'refused', tickets } }
+ * until each ticket is SHIPPED (journal `shipped`), handed to the owner, Blocked, or the batch stops moving: no work of it
+ * running (an op waiting at intent, e.g. publication waiting for the SHIP commit, is not running) and its tickets' results
+ * unchanged for RUN_STALLED_TICKS ticks, which is reported with each ticket's actual blocker. Restartable at any point: every
+ * effect is a journal op with a fixed id, so a killed or repeated `run` (or a concurrent tick: one journal lock) never repeats a stage.
+ * -> { code: 0 every ticket SHIPPED | 2 any other end, out: { outcome: 'settled' | 'stalled' | 'busy' | 'refused', tickets, reasons } }
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs;
-  let last = null, same = 0, ticks = 0;
+  let last = null, same = 0, ticks = 0, busy = 0;
   for (;;) {
     const r = await tick({ manifestPath, stateDir }, callDeps);
     ticks += 1;
     if (r.out.outcome === 'refused') return r;
+    if (r.out.outcome === 'busy') {
+      if (++busy >= RUN_BUSY_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'busy', ticks, reason: `another process has held the wave journal for ${busy} ticks: ${r.out.reason}; nothing was signalled, run again once it ends` } };
+      await sleep(pace);
+      continue;
+    }
+    busy = 0;
     if (ticks % RUN_SWEEP_EVERY === 0) await sweep({ manifestPath, stateDir }, callDeps);
     let doc = null;
     if (typeof r.out.wave_id === 'string') { try { doc = readJournal(journalPaths(stateDir, r.out.wave_id), r.out.wave_id); } catch { doc = null; } }
     const keys = Object.keys(r.out.decisions ?? {});
+    // a recorded delivery ends the ticket for this entry: SHIPPED, or the owner's hand-off with the recorded reason (merge, validation)
     // without publication the Engine's SHIP_READY is the hand-over (the tick records nothing more: BRD 9.10 Delivery is not authorized)
-    const end = (k) => (doc?.blocked?.[k] ? 'blocked' : doc?.ship_ready?.[k]?.shipped === true ? 'shipped' : doc?.ship_ready?.[k]?.shipped === false ? 'owner'
+    const rec = (k) => doc?.ship_ready?.[k];
+    const end = (k) => (doc?.blocked?.[k] ? 'blocked' : rec(k) ? (rec(k).shipped === true ? 'shipped' : 'owner')
       : r.out.publication !== 'pull_request' && r.out.decisions?.[k] === 'ship_ready' ? 'ship_ready' : null);
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (r.out.tickets?.[k]?.parked ? `parked:${r.out.tickets[k].parked}` : 'running')]));
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => o.state !== 'recorded') : true;
+    const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
+      : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
+        : r.out.tickets?.[k]?.parked ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null,
+          waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) } : null]).filter(([, v]) => v));
+    const running = (o) => o.state !== 'recorded' && !(o.state === 'intent' && !o.pid); // an op at intent with no process is waiting, not running
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some(running) : true;
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, ticks } };
+    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks } };
     const sig = JSON.stringify([r.out.outcome, per, r.out.tickets]);
     same = !liveOps && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= RUN_STALLED_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause and run again (state and evidence are kept)' } };
+    if (same >= RUN_STALLED_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause (e.g. create the one SHIP commit) and run again (state and evidence are kept)' } };
     await sleep(pace);
   }
 }
@@ -1342,7 +1363,9 @@ const runtimeIsOwn = (S) => { try { checkRuntime(S, import.meta.url); return tru
 
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+/** The bound of one remote read made under the journal lock (a slow remote parks the ticket; it never holds the batch for long). */
+export const VERIFY_TIMEOUT_MS = 15000;
+const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 
 /** The remote's ONE github.com repository (strict parse of its one URL) -> { ok, identity } | { ok: false, code, reason }. */
 export function publishIdentity(worktree, remote) {
@@ -1380,11 +1403,18 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
  * -> { t } the ticket to publish with | { parked, reason } | { blocked }
  */
 async function bindPublishTarget(J, t, S) {
-  if (isObj(S?.base) && typeof S.base.identity === 'string') return { t };
-  const named = isObj(S?.config?.pinnedBase) || (typeof S?.config?.base === 'string' && S.config.base !== 'HEAD');
-  if (!named) return { blocked: await J.block(t.key, 'publish_base_unnamed', 'the run measures its candidate against HEAD (no config.base, no config.pinnedBase): the SHIP commit moves it, so the Engine cannot publish it; name the base in the run config') };
+  // the run the ticket is bound to first: another run's state never Blocks this ticket (publishStep parks it)
+  if (typeof t.run_id === 'string' && S?.run_id !== t.run_id) return { parked: 'publish_run_mismatch', reason: `the engine state is run ${JSON.stringify(S?.run_id ?? null)}, the publication is run ${t.run_id}` };
+  // the ticket branch names the ticket, whether or not the run is pinned (the manifest branch is what is pushed)
   const keyed = new RegExp(`(^|[^A-Za-z0-9])${t.key.replace(/[.]/g, '\\.')}($|[^A-Za-z0-9])`).test(String(t.branch));
   if (!BRANCH_RE.test(String(t.branch)) || !keyed) return { blocked: await J.block(t.key, 'publish_branch_unapproved', `the manifest branch ${JSON.stringify(t.branch)} does not carry the ticket key ${t.key}: publication pushes only the ticket's own branch`) };
+  if (isObj(S?.base) && typeof S.base.identity === 'string') { // a pinned run: its S.base is the target; a re-pointed remote parks (repairable), the push child re-checks it
+    const pi = publishIdentity(t.worktree, S.base.remote);
+    if (!pi.ok || pi.identity.toLowerCase() !== S.base.identity.toLowerCase()) return { parked: 'publish_identity_mismatch', reason: pi.ok ? `remote ${S.base.remote} names ${pi.identity}, the run is bound to ${S.base.identity}` : pi.reason };
+    return { t };
+  }
+  if (!(typeof S?.config?.base === 'string' && S.config.base !== 'HEAD'))
+    return { blocked: await J.block(t.key, 'publish_base_unnamed', 'the run measures its candidate against HEAD (no config.base): the SHIP commit moves it, so the Engine cannot publish it; name the base (config.base) in the DAG before approval') };
   const bound = J.doc.publish_targets?.[t.key] ?? null;
   const remote = bound?.remote ?? S.config?.pinnedBase?.remote ?? 'origin';
   if (!REMOTE_RE.test(remote)) return { parked: 'publish_target_unbound', reason: `${JSON.stringify(remote)} is not a remote name` };
@@ -1392,18 +1422,32 @@ async function bindPublishTarget(J, t, S) {
   if (!idr.ok) return { parked: idr.code, reason: idr.reason };
   if (bound && (bound.remote !== remote || bound.identity !== idr.identity))
     return { parked: 'publish_target_changed', reason: `bound to ${bound.identity} through ${bound.remote}; the work tree now names ${idr.identity}: the remote was re-pointed` };
-  const target = { remote, identity: idr.identity, base: bound?.base ?? S.config.base ?? S.config.pinnedBase?.base ?? null, ...(bound?.verified ? { verified: true } : {}) };
+  const target = { remote, identity: idr.identity, base: bound?.base ?? S.config.base };
   const tt = { ...t, publish_target: target };
-  if (!bound?.verified) {
-    const where = publishTarget(S, tt); // the one target rule (merge base recorded, branch publishable); a refusal is publishStep's to Block
-    if (where.ok) {
-      const vb = verifyRemoteBase(t.worktree, where.remote, where.base, where.merge_base);
-      if (!vb.ok) return { parked: vb.code, reason: vb.reason };
-      target.verified = true;
-    }
+  // the recorded merge base is in the remote base branch, read again on every step until something of this ticket was pushed (a
+  // rewritten base is never published over): bounded (VERIFY_TIMEOUT_MS) and ticket-local, as the old single entry did before its lock
+  const pushed = Object.values(J.doc.ops).some((o) => o.ticket === t.key && ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op));
+  const where = publishTarget(S, tt); // the one target rule (merge base recorded, branch publishable); a refusal is publishStep's to Block
+  if (!pushed && where.ok) {
+    const vb = verifyRemoteBase(t.worktree, where.remote, where.base, where.merge_base);
+    if (!vb.ok) return { parked: vb.code, reason: vb.reason };
+    target.verified = true;
   }
   if (!bound || (target.verified && !bound.verified)) { (J.doc.publish_targets ??= {})[t.key] = { ...target }; await J.commit('after-publish-bind'); }
   return { t: tt };
+}
+
+/**
+ * ASTF-155 (carried over): a Block raised by the PREDECESSOR candidate's commit check (an earlier generation of the run) is that
+ * candidate's, not the successor's: with nothing pushed it is cleared once the engine accepts a different SHIP_READY candidate.
+ */
+export function clearPredecessorBlock(J, key, S, runId) {
+  if (typeof runId === 'string' && S?.run_id !== runId) return false; // another run's accepted candidate is never this ticket's successor
+  const bl = J.doc.blocked[key], bop = bl?.op_id ? J.doc.ops[bl.op_id] : null, X = S?.ship_ready?.candidate_id;
+  if (!bl || bop?.op !== 'commit' || typeof X !== 'string' || bop.gen === `c${X}` || String(bop.gen).startsWith(`c${X}.`)) return false;
+  if (Object.values(J.doc.ops).some((o) => o.ticket === key && ['push', 'pr', 'push.probe', 'pr.probe'].includes(o.op))) return false;
+  delete J.doc.blocked[key];
+  return true;
 }
 
 export async function main(argv, deps = {}) {

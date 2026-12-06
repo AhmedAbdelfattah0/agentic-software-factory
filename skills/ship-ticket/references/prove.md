@@ -250,7 +250,7 @@ separate slices (S-01b2, S-01c); the risk-triggered test kinds are below.
 
 A DAG with `config.earlyChecks: { version: 1 }` (bound by the DAG digest, never defaulted) moves the working-tree checks
 and the bounded proof before REVIEW. Without it nothing on this page changes: ship-ready runs the proof after review, as
-before. With it, after the builders finish and after every repair:
+before. With it, after the builders finish and after every repair, the Engine runs (the supervisor issues it when `next` names it; never by hand on a supervised run):
 
 ```text
 node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id> --input <file holding {}>

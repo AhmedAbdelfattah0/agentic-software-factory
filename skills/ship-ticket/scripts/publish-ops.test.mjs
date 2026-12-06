@@ -15,7 +15,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { tick, run as runSupervisor, verifyRemoteBase } from './supervisor.mjs';
+import { tick, run as runSupervisor, verifyRemoteBase, clearPredecessorBlock } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
@@ -795,9 +795,10 @@ test('identity: a fetch or push URL naming another repository is publish_identit
     const w = pubWorld(t);
     cfg(w.wt);
     const J = await settleAll(w.dir);
-    assert.equal(J.blocked.T1.code, 'publish_identity_mismatch', why);
-    const push = Object.values(J.ops).find((o) => o.op === 'push');
-    assert.equal(existsSync(push.files.act), false, `${why}: no act marker`);
+    // ASTF-152: refused BEFORE any push op exists, and repairable: a park (recomputed every tick), never a journal Block
+    assert.equal((await tick(opts(w.dir), worldDeps(w.dir))).out.tickets.T1.parked, 'publish_identity_mismatch', why);
+    assert.equal(J.blocked.T1, undefined, `${why}: not a Block`);
+    assert.equal(Object.values(J.ops).some((o) => o.op === 'push'), false, `${why}: no push op, so no act marker`);
     assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 0, why);
   }
 });
@@ -1152,9 +1153,12 @@ test('ASTF-155 refusals: an unapproved branch, a HEAD-measured run and a candida
   const i = pubWorld(t);
   sh(i.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
   const ri = await publishOnce(i);
-  assert.notEqual(ri.out.outcome, 'published', JSON.stringify(ri.out));
+  assert.deepEqual([ri.out.outcome, ri.out.parked], ['parked', 'publish_identity_mismatch'], JSON.stringify(ri.out)); // repairable, never a Block
   assert.deepEqual([pushes(i.dir).length, count(i.dir, 'gh:create'), remoteRef(i.bare, 'refs/heads/feat/T1')], [0, 0, null], 'zero pushed');
   assert.equal(prsOf(i).length, 0);
+  assert.equal(journal(i.dir).blocked.T1, undefined, 'a re-pointed remote is not a Block');
+  sh(i.wt, 'remote', 'set-url', 'origin', URL); // restoring the remote is the whole repair
+  assert.equal((await publishOnce(i)).out.outcome, 'published');
   // a run measured against HEAD (no config.base, no config.pinnedBase) names no base: Blocked, nothing pushed
   const h = pubWorld(t);
   const SH = readState(h.dir, 'T1');
@@ -1385,6 +1389,46 @@ test('ASTF-152: one task and the same task inside a batch of three leave identic
   assert.ok(solo.sections.length >= 6 && solo.ops.length > 0, JSON.stringify(solo));
   for (const k of ['T1', 'T2', 'T3']) assert.deepEqual(taskShape(three, k), solo, `${k} in a batch of three has the records of the task alone`);
   assert.equal(ghState(three.dir).prs.length, 3, 'one PR per task');
+});
+
+test('ASTF-152: `run` never hangs waiting for the SHIP commit: it ends `stalled` with the ticket parked and its cause named, then publishes once the commit exists', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const r = await runUnified(w);
+  assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
+  assert.match(r.out.tickets.T1, /^parked:/, JSON.stringify(r.out));
+  assert.ok(r.out.reasons.T1, 'the actual blocker is reported');
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [0, 0], 'nothing was published without the commit');
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: the SHIP commit'); // the one commit, the model\'s only step
+  const again = await runUnified(w);
+  assert.equal(again.out.outcome, 'settled', JSON.stringify(again.out));
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
+});
+
+test('ASTF-152: one journal manages a run: a second journal (another state directory) over the same run parks and acts on nothing', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = pubWorld(t);
+  assert.equal((await runUnified(w)).out.outcome, 'settled');
+  const before = [pushes(w.dir).length, count(w.dir, 'gh:create')];
+  const other = await tick({ manifestPath: join(w.dir, 'manifest.json'), stateDir: join(w.dir, 'other-journal') }, worldDeps(w.dir));
+  assert.ok(other.out.outcome === 'ticked', JSON.stringify(other.out));
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], before, 'the second journal publishes nothing');
+  // while the first journal still manages the run (a fresh world: the first has not recorded the ticket yet)
+  const v = pubWorld(t);
+  await tick(opts(v.dir), worldDeps(v.dir)); // journal A takes the run and launches
+  const second = await tick({ manifestPath: join(v.dir, 'manifest.json'), stateDir: join(v.dir, 'other-journal') }, worldDeps(v.dir));
+  assert.equal(second.out.tickets.T1?.parked, 'run_supervised_elsewhere', JSON.stringify(second.out));
+  assert.equal(Object.keys(JSON.parse(readFileSync(join(v.dir, 'other-journal', WAVE_ID, 'journal.json'), 'utf8')).ops).length, 0, 'the second journal launched nothing');
+});
+
+test('ASTF-152: a Block raised by a predecessor candidate\'s commit check is that candidate\'s: cleared for a successor once nothing was pushed, kept after a push', () => {
+  const J = (ops) => ({ doc: { blocked: { T1: { code: 'publish_candidate_mismatch', op_id: 'op1' } }, ops } });
+  const commit = (gen) => ({ op1: { op: 'commit', gen, ticket: 'T1' } });
+  assert.equal(clearPredecessorBlock(J(commit('c' + 'a'.repeat(64))), 'T1', { ship_ready: { candidate_id: 'b'.repeat(64) } }), true, 'a different candidate: the predecessor\'s Block');
+  assert.equal(clearPredecessorBlock(J(commit('c' + 'a'.repeat(64))), 'T1', { ship_ready: { candidate_id: 'a'.repeat(64) } }), false, 'the same candidate keeps its Block');
+  assert.equal(clearPredecessorBlock(J({ ...commit('c' + 'a'.repeat(64)), op2: { op: 'push', ticket: 'T1' } }), 'T1', { ship_ready: { candidate_id: 'b'.repeat(64) } }), false, 'after a push the successor is the recovery route\'s');
+  assert.equal(clearPredecessorBlock(J(commit('c' + 'a'.repeat(64))), 'T1', { run_id: 'run-other', ship_ready: { candidate_id: 'b'.repeat(64) } }, 'run-T1'), false, 'another run\'s accepted candidate is not this ticket\'s successor');
+  assert.equal(clearPredecessorBlock(J(commit('c' + 'a'.repeat(64))), 'T1', { run_id: 'run-T1', ship_ready: { candidate_id: 'b'.repeat(64) } }, 'run-T1'), true, 'this run\'s successor candidate');
+  const other = J({ op1: { op: 'review', gen: 'x', ticket: 'T1' } });
+  assert.equal(clearPredecessorBlock(other, 'T1', { ship_ready: { candidate_id: 'b'.repeat(64) } }), false, 'only a commit-check Block');
 });
 
 // The retired paths: a single task is published and recorded by no code outside the supervisor's journal

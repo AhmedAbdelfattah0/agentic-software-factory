@@ -34,6 +34,8 @@ the capability resumes it without redoing unrelated work. A *safety refusal* blo
 
 ## Lifecycle integration
 
+The commands below are what the ENGINE runs for each phase under `supervisor.mjs run` (`SKILL.md` "BUILD"); the orchestrator never runs the `drive` and `gate` entries by hand, and the Engine refuses them on a supervised run (`supervised_run`).
+
 | Phase | Helper use |
 |---|---|
 | UNDERSTAND | `harness.mjs resources` once, to record host capacity |
@@ -279,6 +281,8 @@ is `processed_tokens = input + output + cache_read + cache_write` (or
 that file for its token telemetry.
 
 ## Run engine
+
+These are the Engine's own commands, issued by the supervisor (`supervisor.mjs run --wave <manifest>`) for every task, one or N. On a run a supervisor manages the Engine refuses every state-changing one issued by hand (`supervised_run`, naming the holder; `engine-supervised.mjs`); `status`, `runtime`, `preflight` and `reconcile` stay available. A hand-run form below is for diagnosis of a run no supervisor manages, never a route around the supervisor.
 
 ```bash
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs init   --repo <R> --ticket <T> --run-id <ID> --dag /abs/dag.json
@@ -1049,8 +1053,7 @@ agent reads `status` (judgments, node `reason`, counters), decides, and continue
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
 journal Block is the owner's (a new wave journal).
 
-**Judgment points** (`status.judgments[].code`) stop the engine and go back to
-the orchestrator or user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
+**Judgment points** (`status.judgments[].code`) stop the engine; the supervisor reports each as that task's actual blocker (`supervisor.mjs run` names it) and it goes to the user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 `crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,

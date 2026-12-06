@@ -589,15 +589,15 @@ Read the plan and Design Contract from disk before writing.
   report the actual blocker and continue the independent eligible tasks; restoring the
   capability resumes the blocked task without redoing unrelated work. A REPAIR the ledger does
   not authorize is **WAIT_FOR_USER**, never a hand-edit of the state file.
-- Schedule the execution DAG continuously: whenever a node finishes, dispatch
+- The Engine schedules the execution DAG continuously (never you): whenever a node finishes it dispatches
   every newly ready conflict-free node without waiting for unrelated siblings.
-  Derive waves with the harness `schedule` (run ID as
-  `groupPrefix`), `admit` each wave before dispatch, and dispatch external-CLI
-  writers through `carrier.mjs run` so approval, billing and ownership are
-  enforced (it records the duration estimate and never stops a worker for it); import its usage on the activity's end event with `--metrics-from`.
-  Copy each scheduled node's `risk` and `complexity` into its dispatch JSON, and
+  It derives waves with the harness `schedule` (run ID as
+  `groupPrefix`), admits each wave before dispatch, and dispatches external-CLI
+  writers through `carrier.mjs` so approval, billing and ownership are
+  enforced (it records the duration estimate and never stops a worker for it; usage is imported from the activity's end event).
+  Each scheduled node's `risk` and `complexity` go into its dispatch JSON, and
   its `model` (if any) as `modelTier`, the carrier's model-tier input: the
-  carrier routes the tier only from those fields, so omitting them turns a
+  carrier routes the tier only from those fields, so a node that omits them turns a
   high-risk node's required `strong` tier into `inherit` and drops a requested tier.
 - On full-stack work, after the Integration Contract is materialized and frozen,
   dispatch frontend and backend implementation workers concurrently. Neither
@@ -959,9 +959,9 @@ message look like completion.
 
 - Sprint or extended run: read the queue file under `<git-common-dir>/ai-skills/ship-ticket/sprints/` and the existing artifacts, then name the next permitted action ([references/sprint.md](references/sprint.md)).
 - Approved plan, no review result: recheck ticket ownership and resume the phase
-  that stopped. Do not repeat the planning debate. When an engine state file
-  exists, run `run-engine.mjs resume`: it reconciles attempts, staleness and
-  pending events, and never starts a second writer. Then take `skill_dir` from
+  that stopped. Do not repeat the planning debate. Run `supervisor.mjs run --wave <manifest>`
+  again: the Engine reconciles attempts, staleness and pending events, never starts a second
+  writer and repeats no stage. Then take `skill_dir` from
   `run-engine.mjs runtime` again (the run's pinned version).
   `runtime_unavailable` or `runtime_mismatch` is a stop for the owner. Never
   work around it with the installed scripts.

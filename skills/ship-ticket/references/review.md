@@ -600,7 +600,7 @@ the `CONFIRM` event after a repair) also carries the parity machine fields `run_
 
 Also evaluate each review artifact through `gate.mjs`
 (`gateReview` for the original and the confirmation, `gateShipReady` before
-SHIP), recorded with `run-engine.mjs gate review|ship-ready` (unit reviews: `gate unit-review`, [units.md](units.md)). They bind the artifact
+SHIP), recorded by the supervisor with `run-engine.mjs gate review|ship-ready`, the review input stamped from the launch (unit reviews: `gate unit-review`, [units.md](units.md)). They bind the artifact
 chain, reviewer identity, candidate ID and second opinion, and refuse an incomplete or
 stale record; a refusal is a failed review step, not something to patch by hand.
 Write `reviewer_identity` as `<provider>:<model>` (a suffix may follow): the gate

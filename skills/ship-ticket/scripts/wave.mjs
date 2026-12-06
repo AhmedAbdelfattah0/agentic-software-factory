@@ -804,6 +804,8 @@ export function singleManifest({ ticket, runId, worktree, branch, dag, routes, m
   return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}` } : { ok: false, problems: parsed.problems };
 }
 
+const isObjLike = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
 export function main(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
@@ -817,7 +819,18 @@ export function main(argv) {
     const need = ['ticket', 'run-id', 'repo', 'branch', 'second-opinion'];
     const extra = Object.keys(flags).filter((k) => ![...need, 'dag', 'merge', 'publication'].includes(k));
     if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --second-opinion <provider:model>[,<provider:model>...] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
-    const routes = flags['second-opinion'].split(',').map((x) => { const i = x.indexOf(':'); return { provider: x.slice(0, i), model: x.slice(i + 1) }; });
+    const parts = flags['second-opinion'].split(',');
+    const problem = (code, detail) => { process.stdout.write(JSON.stringify({ ok: false, problems: [{ code, detail }] }, null, 2) + '\n'); return 2; };
+    if (!parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', '--second-opinion is provider:model[,provider:model...]');
+    const routes = parts.map((x) => { const i = x.indexOf(':'); return { provider: x.slice(0, i), model: x.slice(i + 1) }; });
+    // publication needs a base to publish against (BRD 21.6): refused now, while the plan can still name one, not after BUILD
+    if ((flags.publication ?? 'pull_request') === 'pull_request') {
+      let dag = null;
+      try { dag = JSON.parse(readFileSync(join(resolve(flags.repo), flags.dag ?? ''), 'utf8')); } catch { /* reported below */ }
+      const c = dag?.config;
+      if (!(isObjLike(c) && ((typeof c.base === 'string' && c.base !== 'HEAD') || (isObjLike(c.pinnedBase) && c.repoIdentity))))
+        return problem('publish_base_unnamed', 'publication needs a named base: pass --dag <the run\'s DAG, readable in --repo> whose config names `base` (not HEAD), or `pinnedBase` with `repoIdentity`, or --publication none');
+    }
     const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;
