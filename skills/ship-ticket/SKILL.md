@@ -341,7 +341,7 @@ severity. Both come back as `classification: {complexity, severity}`. Record
 `classification: complexity=<level>` as one extra plan line next to the `risk_floor:` line;
 `reassess` reads it (paste it with the `risk_floor:` line into `--recorded-line`; the Engine passes it itself and persists the raised values), never lowers either dimension, and reports `reclassified` when a
 dimension rose. A raise is automatic: it needs no approval, it changes routing (a node's
-`severity` ELEVATED, or the Engine's persisted task severity, routes to the strong tier, see `harness.mjs routeModel`) and the
+`severity` ELEVATED routes to the strong tier, see `harness.mjs routeModel`; on a run bound with the opt-in test-kinds policy the Engine persists the classification and routes every dispatch on it, elsewhere the risk floor stays advisory and so does this routing) and the
 verification the new classes require, and it never widens the approved scope (the scope and
 Design Contract gates still refuse that). No mandatory gate changes at any level.
 
