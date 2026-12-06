@@ -109,6 +109,7 @@ import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 // ---- PR-6b merge (begin) ----
 import { mergeStep, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -206,6 +207,52 @@ export async function succeedViaEngine(t, rca, { run = spawnSync, timeout = SUCC
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+/** The bound of the `run-engine archive` call made before a delivered work tree is removed (it copies a few small files). */
+export const ARCHIVE_BOUND_MS = 120 * 1000;
+/** ASTF-160: copy the run's durable records out of the work tree (the engine's own `archive`, never retiring) -> the archive path. */
+export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
+  const r = spawn(process.execPath, [RUN_ENGINE, 'archive', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id],
+    { encoding: 'utf8', timeout: ARCHIVE_BOUND_MS, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if (r.status === 0 && typeof json?.archive === 'string') return json.archive;
+  const why = String(r.stderr ?? '').trim();
+  if (/no engine state/.test(why)) return null; // a run without engine state: nothing to preserve
+  throw coded(r.error?.code === 'ETIMEDOUT' ? 'archive_timeout' : 'archive_failed', why || `run-engine archive exited ${r.status}`);
+}
+
+/**
+ * ASTF-160 (BRD 15.7, 15.8): once a ticket's delivery is SHIPPED (manual: the PR's required CI passed; automatic: merged) and no
+ * deployment is still to be verified, remove its local work tree and branch. Re-evaluated every tick until it is `cleaned`, so a
+ * deferred cleanup (dirty tree, active or depended-on ticket) completes by itself once its prerequisite holds, and an
+ * interrupted one resumes (workspace-cleanup.mjs looks only at what exists). The outcome is recorded on the ticket's ship_ready
+ * record; nothing here reaches the remote branch or the pull request. A required deployment keeps the local work until ASTF-158.
+ */
+export async function cleanupPass(J, manifest, deps, out) {
+  for (const t of manifest.tickets) {
+    const rec = J.doc.ship_ready[t.key];
+    if (rec?.shipped !== true || rec.cleanup?.outcome === 'cleaned' || J.doc.blocked[t.key]) continue;
+    const merged = rec.merge === 'merged', manual = rec.merge === 'awaiting_owner_merge';
+    if (!(manual || (merged && Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0))) {
+      if (merged && rec.cleanup?.reason !== 'deployment_pending') { rec.cleanup = { outcome: 'deferred', reason: 'deployment_pending' }; await J.commit(); }
+      continue;
+    }
+    const open = opsOf(J, t.key).some(live), dependent = manifest.tickets.find((x) => x.key !== t.key && (x.deps ?? []).includes(t.key) && !J.doc.ship_ready[x.key]);
+    let common = rec.cleanup?.common ?? null;
+    try { common ??= realpathSync(commonGitDir(t.worktree)); } catch { /* the work tree is gone and no record of its git dir: deferred by the cleanup */ }
+    // recorded BEFORE any removal: a crash after the work tree is gone must still find the repository to finish the branch
+    if (common && rec.cleanup?.common !== common) { rec.cleanup = { ...(rec.cleanup ?? {}), outcome: 'deferred', reason: 'in_progress', common }; await J.commit(); }
+    let r;
+    try {
+      r = await deps.cleanup({ common, worktree: t.worktree, branch: t.branch, remote: rec.pushed?.remote, oid: rec.pushed?.oid ?? rec.commit,
+        active: open, inUse: dependent?.key ?? null, archived: rec.cleanup?.archived ?? null, archive: async () => deps.archiveRun(t) });
+    } catch (e) { r = { outcome: 'deferred', reason: `cleanup_error:${e?.code ?? e?.message ?? 'error'}` }; }
+    const next = { outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(common ? { common } : {}), ...(r.archived ? { archived: r.archived } : {}) };
+    if (JSON.stringify(next) !== JSON.stringify(rec.cleanup ?? null)) { rec.cleanup = next; await J.commit(); }
+    (out.cleanup ??= {})[t.key] = r.outcome === 'cleaned' ? 'cleaned' : r.reason;
+  }
+}
+
 const defaultDeps = () => ({
   verifyWave, readTicket, stackedDeps,
   readManifest: (file) => parseManifest(readFileSync(file, 'utf8')),
@@ -224,6 +271,8 @@ const defaultDeps = () => ({
   sweepClock: undefined, // resolveSweepClock: no clock while MEASUREMENT_QUALIFIED is false
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
   succeed: (t, rca) => succeedViaEngine(t, rca),
+  cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
+  archiveRun: (t) => archiveViaEngine(t),
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
@@ -982,6 +1031,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       out.held = held.length ? Object.fromEntries(held.map((h) => [h.id, h.reason])) : undefined;
       ctx.taskGate = null;
       reconcile();
+      await cleanupPass(J, w.manifest, deps, out);
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
       const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id), ...(unread.length ? { unknown: unread } : {}) };

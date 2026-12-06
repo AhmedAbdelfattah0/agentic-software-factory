@@ -1,0 +1,74 @@
+// ASTF-160: the supervisor's cleanup pass decides WHEN a delivered ticket is cleaned and records the outcome on its ship_ready
+// record; workspace-cleanup.test.mjs covers WHAT is removed against real repositories.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { cleanupPass } from './supervisor.mjs';
+
+const OID = 'a'.repeat(40);
+const ticket = (key, deps = []) => ({ key, worktree: `/nonexistent/${key}`, branch: `feat/${key}`, run_id: 'run-1', deps });
+const rec = (over = {}) => ({ merge: 'awaiting_owner_merge', shipped: true, commit: OID, pushed: { remote: 'origin', ref: 'refs/heads/x', oid: OID }, ...over });
+function setup(ship, tickets, cleanup) {
+  const calls = [];
+  const J = { doc: { ship_ready: ship, blocked: {}, ops: {} }, commits: 0, async commit() { this.commits++; } };
+  const deps = { cleanup: async (i) => { calls.push(i); return cleanup(i); }, archiveRun: async () => null };
+  return { J, deps, calls, manifest: { tickets }, out: {} };
+}
+const run = (s) => cleanupPass(s.J, s.manifest, s.deps, s.out);
+
+test('a SHIPPED manual ticket is cleaned once and recorded; a cleaned ticket is not visited again', async () => {
+  const s = setup({ T1: rec() }, [ticket('T1')], () => ({ outcome: 'cleaned', archived: '/a' }));
+  await run(s); await run(s);
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.J.doc.ship_ready.T1.cleanup, { outcome: 'cleaned', archived: '/a' });
+  assert.equal(s.calls[0].oid, OID); assert.equal(s.calls[0].remote, 'origin'); assert.equal(s.calls[0].branch, 'feat/T1');
+});
+
+test('the git dir is recorded before any removal, so an interrupted cleanup can resume after the work tree is gone', async () => {
+  const s = setup({ T1: rec() }, [{ ...ticket('T1'), worktree: process.cwd() }], () => { throw new Error('crash mid-cleanup'); });
+  await run(s);
+  assert.ok(s.J.doc.ship_ready.T1.cleanup.common, 'common recorded');
+  const common = s.J.doc.ship_ready.T1.cleanup.common;
+  s.manifest.tickets[0].worktree = '/gone'; s.deps.cleanup = async (i) => { s.calls.push(i); return { outcome: 'cleaned' }; };
+  await run(s);
+  assert.equal(s.calls.at(-1).common, common);
+  assert.equal(s.J.doc.ship_ready.T1.cleanup.outcome, 'cleaned');
+});
+
+test('not SHIPPED (CI not passed, awaiting the owner, blocked) is never cleaned', async () => {
+  const s = setup({ T1: rec({ shipped: false }), T2: rec(), T3: rec() }, [ticket('T1'), ticket('T2'), ticket('T3')], () => ({ outcome: 'cleaned' }));
+  s.J.doc.blocked.T2 = { code: 'x' };
+  await run(s);
+  assert.deepEqual(s.calls.map((c) => c.branch), ['feat/T3']);
+});
+
+test('a deferred cleanup is retried on the next tick and completes when its prerequisite holds', async () => {
+  let dirty = true;
+  const s = setup({ T1: rec() }, [ticket('T1')], () => (dirty ? { outcome: 'deferred', reason: 'dirty' } : { outcome: 'cleaned' }));
+  await run(s);
+  assert.deepEqual(s.J.doc.ship_ready.T1.cleanup, { outcome: 'deferred', reason: 'dirty' });
+  assert.equal(s.out.cleanup.T1, 'dirty');
+  dirty = false; await run(s);
+  assert.equal(s.J.doc.ship_ready.T1.cleanup.outcome, 'cleaned');
+  assert.equal(s.calls.length, 2);
+});
+
+test('a ticket another ticket depends on, or one with a live op, is reported to the cleanup as in use / active', async () => {
+  const s = setup({ T1: rec() }, [ticket('T1'), ticket('T2', ['T1'])], () => ({ outcome: 'deferred', reason: 'x' }));
+  s.J.doc.ops = { o1: { ticket: 'T1', state: 'intent' } };
+  await run(s);
+  assert.equal(s.calls[0].inUse, 'T2'); assert.equal(s.calls[0].active, true);
+});
+
+test('automatic delivery: merged without a deployment obligation is cleaned; a required or unknown deployment keeps the local work', async () => {
+  const ship = { A: rec({ merge: 'merged', deploy_obligations: [] }), B: rec({ merge: 'merged', deploy_obligations: [{ x: 1 }] }), C: rec({ merge: 'merged', deploy_obligations: 'unknown' }) };
+  const s = setup(ship, [ticket('A'), ticket('B'), ticket('C')], () => ({ outcome: 'cleaned' }));
+  await run(s);
+  assert.deepEqual(s.calls.map((c) => c.branch), ['feat/A']);
+  assert.equal(ship.B.cleanup.reason, 'deployment_pending'); assert.equal(ship.C.cleanup.reason, 'deployment_pending');
+});
+
+test('a cleanup that throws is recorded as deferred and never fails the tick', async () => {
+  const s = setup({ T1: rec() }, [ticket('T1')], () => { throw Object.assign(new Error('boom'), { code: 'io' }); });
+  await run(s);
+  assert.equal(s.J.doc.ship_ready.T1.cleanup.reason, 'cleanup_error:io');
+});

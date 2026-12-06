@@ -1,0 +1,101 @@
+/**
+ * ASTF-160 (B37, BRD 15.7, 15.8, 8.6): remove ONE delivered ticket's local work tree and local branch, and nothing else.
+ *
+ * Called by the supervisor tick for a ticket whose delivery record says SHIPPED (manual: required PR CI passed; automatic: merged
+ * with no deployment obligation). Plain git, no state of its own: every step looks at what exists NOW, so a second call is a
+ * no-op and a call after an interruption completes only what is left (BRD 15.8: interrupted cleanup resumes safely).
+ *
+ * Preserved, never removed: a work tree with uncommitted or untracked files, a HEAD that is not the recorded pushed commit, a
+ * branch whose recorded commit the remote does not hold, an active ticket, a work tree another ticket still depends on, the
+ * remote branch and the open pull request (nothing here touches the remote). `git worktree remove` runs WITHOUT --force.
+ *
+ * input:  { common, worktree, branch, remote, oid, archive?, archived?, active?, inUse? }
+ *   common    absolute git common dir (recorded before the first removal, so a resume works after the work tree is gone)
+ *   archive   async () => path: copies the run's durable records out of the work tree (run-engine archive). Called once;
+ *             `archived` carries the path of an earlier call.
+ * output: { outcome: 'cleaned' | 'deferred', reason?, noop?, archived?, steps }
+ */
+import { existsSync, realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
+
+const GIT_MS = 60 * 1000;
+const git = (common, args, cwd) => {
+  const r = spawnSync('git', ['--git-dir', common, ...args], { cwd: cwd ?? undefined, encoding: 'utf8', timeout: GIT_MS });
+  return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
+};
+const inTree = (worktree, args) => {
+  const r = spawnSync('git', args, { cwd: worktree, encoding: 'utf8', timeout: GIT_MS });
+  return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };
+};
+const canon = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+
+/** Work trees registered with the repository: [{ path, branch }] (the main one first). */
+function listWorktrees(common) {
+  const r = git(common, ['worktree', 'list', '--porcelain']);
+  if (r.status !== 0) return null;
+  const rows = []; let cur = null;
+  for (const line of r.out.split('\n')) {
+    if (line.startsWith('worktree ')) { cur = { path: canon(line.slice(9)), branch: null }; rows.push(cur); }
+    else if (cur && line.startsWith('branch refs/heads/')) cur.branch = line.slice('branch refs/heads/'.length);
+  }
+  return rows;
+}
+
+export async function cleanupWorkspace(input) {
+  const { common, worktree, branch, remote, oid, active = false, inUse = null } = input;
+  const steps = []; let archived = input.archived ?? null;
+  const defer = (reason) => ({ outcome: 'deferred', reason, ...(archived ? { archived } : {}), steps });
+  if (!common || !existsSync(common)) return defer('common_git_dir_missing');
+  if (typeof branch !== 'string' || !branch || typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid) || typeof worktree !== 'string' || !worktree) return defer('record_incomplete');
+  if (active) return defer('ticket_active');
+  if (inUse) return defer(`in_use_by:${inUse}`);
+
+  const trees = listWorktrees(common);
+  if (trees === null) return defer('worktrees_unreadable');
+  const main = trees[0]?.path;
+  const wt = canon(worktree);
+  const registered = trees.find((x) => x.path === wt) ?? null;
+  const onDisk = existsSync(worktree);
+  if (wt === main) return defer('is_main_worktree');
+
+  const localTip = git(common, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+  const haveBranch = localTip.status === 0;
+
+  if (registered && onDisk) {
+    const head = inTree(worktree, ['rev-parse', 'HEAD']);
+    if (head.status !== 0 || head.out !== oid) return defer('head_not_recorded_commit');
+    const on = inTree(worktree, ['symbolic-ref', '-q', 'HEAD']);
+    if (on.out !== `refs/heads/${branch}`) return defer('not_on_ticket_branch');
+    const st = inTree(worktree, ['status', '--porcelain', '--untracked-files=all']);
+    if (st.status !== 0) return defer('status_unreadable');
+    if (st.out) return defer('dirty');
+  }
+  // the work must exist on the remote before anything local goes (unpushed work is never removed)
+  if (registered || haveBranch) {
+    const ls = git(common, ['ls-remote', remote, `refs/heads/${branch}`]);
+    if (ls.status !== 0) return defer('remote_unreadable');
+    if (ls.out.split(/\s+/)[0] !== oid) return defer('not_pushed');
+    if (haveBranch && localTip.out !== oid) return defer('branch_moved');
+  }
+  if (registered && onDisk) {
+    if (!archived && typeof input.archive === 'function') {
+      try { archived = await input.archive(); steps.push('archived'); } catch (e) { return defer(`archive_failed:${e?.code ?? e?.message ?? 'error'}`); }
+    }
+    const rm = git(common, ['worktree', 'remove', worktree]); // never --force: a locked, dirty or modified tree is refused
+    if (rm.status !== 0) return defer(`worktree_remove_refused:${rm.err.split('\n')[0]}`);
+    steps.push('worktree_removed');
+  } else if (registered && !onDisk) {
+    git(common, ['worktree', 'prune']); // its directory is already gone: only the stale registration is left
+    steps.push('worktree_pruned');
+  }
+  if (haveBranch) {
+    let del = git(common, ['branch', '-d', branch]);
+    // `git branch -d` only trusts a configured upstream or a merge into HEAD; the engine pushes by refspec, so neither exists.
+    // The remote tip was just verified equal to this branch's tip, which is the same guarantee -d gives.
+    if (del.status !== 0) del = git(common, ['branch', '-D', branch]);
+    if (del.status !== 0) return defer(`branch_delete_refused:${del.err.split('\n')[0]}`);
+    steps.push('branch_deleted');
+  }
+  return { outcome: 'cleaned', ...(steps.length ? {} : { noop: true }), ...(archived ? { archived } : {}), steps };
+}

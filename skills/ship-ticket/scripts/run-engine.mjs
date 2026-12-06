@@ -57,7 +57,7 @@ import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerO
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
-import { samePath, assertDestOutsideSource } from './lib/run-log-paths.mjs';
+import { samePath } from './lib/run-log-paths.mjs';
 import { observe, MEASUREMENT_QUALIFIED, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
@@ -875,8 +875,6 @@ export async function archive(ctx) {
     const authorityPresent = ctx.retire ? retireObserve(raw, io.readIfExists(E.P.plan), E.alive) : null;
     if (ctx.retire) await io.writeStateAtomic(E.P.state, raw, { hooks: ctx.hooks, fs: ctx.fs, platform: ctx.platform });
     const base = join(io.commonGitDir(ctx.repoRoot), 'ai-skills', 'ship-ticket', 'archive', ctx.ticket);
-    // ASTF-160: the archive destination must not be, or lie inside, a directory it copies (checked before anything is created)
-    if (E.P.placement === 'durable') assertDestOutsideSource(E.P.attempts, base);
     mkdirSync(base, { recursive: true });
     let n = readdirSync(base).filter(d => d.startsWith(ctx.runId + '-') && /^\d+$/.test(d.slice(ctx.runId.length + 1))).length + 1, dir;
     while (existsSync(dir = join(base, `${ctx.runId}-${n}`))) n++;

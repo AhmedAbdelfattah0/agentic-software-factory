@@ -1,0 +1,150 @@
+// ASTF-160 (B37, BRD 15.7/15.8): delivery-time cleanup against real repositories: a main checkout, a local bare remote and a
+// linked work tree whose branch was pushed by refspec (as the publish step does), so no upstream is configured.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { legacyPaths } from './lib/run-placement.mjs';
+import { archiveViaEngine } from './supervisor.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
+import { cleanupWorkspace } from './workspace-cleanup.mjs';
+
+const G = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+
+function world(t) {
+  const root = tmpDir('wscl-', t);
+  const remote = join(root, 'remote.git'), main = join(root, 'main'), wt = join(root, 'wt-T1');
+  G(root, 'init', '-q', '--bare', remote);
+  mkdirSync(main); G(main, 'init', '-q', '-b', 'main'); writeFileSync(join(main, 'a.txt'), 'a'); G(main, 'add', '-A'); G(main, 'commit', '-q', '-m', 'base');
+  G(main, 'remote', 'add', 'origin', remote); G(main, 'push', '-q', 'origin', 'main');
+  G(main, 'worktree', 'add', '-q', '-b', 'feat/T1', wt);
+  writeFileSync(join(wt, 'b.txt'), 'b'); G(wt, 'add', '-A'); G(wt, 'commit', '-q', '-m', 'work');
+  const oid = G(wt, 'rev-parse', 'HEAD');
+  G(wt, 'push', '-q', 'origin', `${oid}:refs/heads/feat/T1`); // by refspec: no upstream, like publish-ops
+  const common = join(main, '.git');
+  const calls = [];
+  const input = (over = {}) => ({ common, worktree: wt, branch: 'feat/T1', remote: 'origin', oid, archive: async () => { calls.push('archive'); return join(root, 'archived'); }, ...over });
+  return { root, remote, main, wt, oid, common, calls, input,
+    branches: () => G(main, 'branch', '--format=%(refname:short)').split('\n'),
+    remoteHas: () => G(main, 'ls-remote', 'origin', 'refs/heads/feat/T1').startsWith(oid) };
+}
+
+test('a delivered, clean, pushed work tree and its branch are removed; the remote branch stays; archive ran once', async (t) => {
+  const w = world(t);
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.deepEqual(r.steps, ['archived', 'worktree_removed', 'branch_deleted']);
+  assert.equal(existsSync(w.wt), false);
+  assert.ok(!w.branches().includes('feat/T1'));
+  assert.ok(w.remoteHas(), 'the remote branch (the open PR head) is untouched');
+  assert.deepEqual(w.calls, ['archive']);
+});
+
+test('a second cleanup is a no-op and does not archive again', async (t) => {
+  const w = world(t);
+  await cleanupWorkspace(w.input());
+  const again = await cleanupWorkspace(w.input());
+  assert.deepEqual([again.outcome, again.noop, again.steps], ['cleaned', true, []]);
+  assert.deepEqual(w.calls, ['archive']);
+});
+
+test('dirty (modified or untracked) work is preserved and the ticket is deferred', async (t) => {
+  for (const make of [(w) => writeFileSync(join(w.wt, 'b.txt'), 'edited'), (w) => writeFileSync(join(w.wt, 'new.txt'), 'u')]) {
+    const w = world(t); make(w);
+    const r = await cleanupWorkspace(w.input());
+    assert.deepEqual([r.outcome, r.reason], ['deferred', 'dirty']);
+    assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1'));
+    assert.deepEqual(w.calls, []);
+    writeFileSync(join(w.wt, 'b.txt'), 'b'); rmSync(join(w.wt, 'new.txt'), { force: true }); // prerequisite satisfied: the same call now completes
+    assert.equal((await cleanupWorkspace(w.input())).outcome, 'cleaned');
+  }
+});
+
+test('unpushed work is preserved: a newer local commit, and a branch the remote does not hold', async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.wt, 'c.txt'), 'c'); G(w.wt, 'add', '-A'); G(w.wt, 'commit', '-q', '-m', 'unpushed');
+  assert.equal((await cleanupWorkspace(w.input())).reason, 'head_not_recorded_commit');
+  assert.ok(existsSync(w.wt));
+  const v = world(t);
+  G(v.main, 'push', '-q', 'origin', ':refs/heads/feat/T1'); // remote lost the branch
+  assert.equal((await cleanupWorkspace(v.input())).reason, 'not_pushed');
+  assert.ok(existsSync(v.wt) && v.branches().includes('feat/T1'));
+});
+
+test('an active ticket and a work tree another ticket still depends on are untouched', async (t) => {
+  const w = world(t);
+  assert.equal((await cleanupWorkspace(w.input({ active: true }))).reason, 'ticket_active');
+  assert.equal((await cleanupWorkspace(w.input({ inUse: 'T2' }))).reason, 'in_use_by:T2');
+  assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1') && w.calls.length === 0);
+});
+
+test('the main work tree is never removed', async (t) => {
+  const w = world(t);
+  assert.equal((await cleanupWorkspace(w.input({ worktree: w.main, branch: 'main' }))).reason, 'is_main_worktree');
+  assert.ok(existsSync(w.main));
+});
+
+test('interrupted cleanup resumes: work tree already removed, branch and registration left over', async (t) => {
+  const w = world(t);
+  G(w.main, 'worktree', 'remove', w.wt); // the interrupted run got this far
+  const r = await cleanupWorkspace(w.input({ archived: join(w.root, 'archived') }));
+  assert.equal(r.outcome, 'cleaned');
+  assert.deepEqual(r.steps, ['branch_deleted']);
+  assert.ok(!w.branches().includes('feat/T1'));
+  assert.deepEqual(w.calls, [], 'a recorded archive is not repeated');
+});
+
+test('a work tree directory deleted by hand leaves a stale registration that is pruned, then the branch is removed', async (t) => {
+  const w = world(t);
+  rmSync(w.wt, { recursive: true, force: true });
+  const r = await cleanupWorkspace(w.input());
+  assert.deepEqual([r.outcome, r.steps], ['cleaned', ['worktree_pruned', 'branch_deleted']]);
+});
+
+test('a failed archive keeps everything and defers', async (t) => {
+  const w = world(t);
+  const r = await cleanupWorkspace(w.input({ archive: async () => { throw Object.assign(new Error('x'), { code: 'run_mismatch' }); } }));
+  assert.equal(r.reason, 'archive_failed:run_mismatch');
+  assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1'));
+});
+
+test('cleanup leaves no files of its own behind in the repository', async (t) => {
+  const w = world(t);
+  await cleanupWorkspace(w.input());
+  assert.deepEqual(readdirSync(w.root).sort(), ['main', 'remote.git']);
+});
+
+// ---- end to end: the REAL `run-engine archive` before the real removal (the loss ASTF-160 closes: a removed work tree took its
+// private run directory, with the run's state, engine log and usage ledger, along) ----
+test('the run records archived by run-engine survive the removal of the work tree that held them', async (t) => {
+  const w = world(t);
+  const P = legacyPaths(w.wt, 'T1'); // the work tree's own git dir: git worktree remove deletes it
+  mkdirSync(dirname(P.state), { recursive: true });
+  writeFileSync(P.state, JSON.stringify({ run_id: 'run-1', seq: 0 })); writeFileSync(P.log, '{"seq":0}\n');
+  const r = await cleanupWorkspace(w.input({ archive: async () => archiveViaEngine({ worktree: w.wt, key: 'T1', run_id: 'run-1' }) }));
+  assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
+  assert.equal(existsSync(w.wt), false);
+  assert.match(r.archived, /archive[\\/]T1[\\/]run-1-1$/);
+  assert.equal(readFileSync(join(r.archived, 'state.json'), 'utf8'), JSON.stringify({ run_id: 'run-1', seq: 0 }), 'the state outlives the work tree');
+  assert.equal(readFileSync(join(r.archived, 'engine.jsonl'), 'utf8'), '{"seq":0}\n');
+  assert.ok(existsSync(join(r.archived, 'manifest.json')));
+});
+
+test('a locked work tree is refused by git (no --force) and everything stays; a recorded archive is not repeated', async (t) => {
+  const w = world(t);
+  G(w.main, 'worktree', 'lock', w.wt);
+  const r = await cleanupWorkspace(w.input({ archived: join(w.root, 'archived') }));
+  assert.match(r.reason, /^worktree_remove_refused/);
+  assert.ok(existsSync(w.wt) && w.branches().includes('feat/T1'));
+  assert.deepEqual(w.calls, [], 'archived is recorded: archive() is not called again');
+});
+
+test('a local branch that is not the recorded commit is not deleted', async (t) => {
+  const w = world(t);
+  G(w.main, 'worktree', 'remove', w.wt);
+  G(w.main, 'branch', '-f', 'feat/T1', 'main'); // moved off the pushed commit
+  const r = await cleanupWorkspace(w.input());
+  assert.equal(r.reason, 'branch_moved');
+  assert.ok(w.branches().includes('feat/T1'));
+});
