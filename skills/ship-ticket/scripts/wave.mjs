@@ -161,7 +161,7 @@ export const reviewRoutesOf = (m, role) => (Array.isArray(m?.review_routes) ? m.
 function deploymentProblems(m) {
   if (m.deployment === undefined) return [];
   if (m.merge_strategy !== 'automatic') return ['deployment triggers need merge_strategy automatic: Manual Delivery never deploys'];
-  const out = [], seen = new Set(), flows = new Set();
+  const out = [], seen = new Set(), flows = [];
   for (const d of m.deployment) {
     const e = typeof d.environment === 'string' ? d.environment : '';
     if (!e || e.length > 100 || /[\0\r\n]/.test(e)) { out.push('a deployment entry needs a single-line environment'); continue; }
@@ -169,7 +169,11 @@ function deploymentProblems(m) {
     if (seen.has(key)) out.push(`environment ${JSON.stringify(e)} is listed twice`);
     seen.add(key);
     if (d.repo !== undefined && !DEPLOY_REPO.test(d.repo)) out.push(`environment ${JSON.stringify(e)}: repo must be owner/name`);
-    if (d.workflow !== undefined) { const fk = `${(d.repo ?? '').toLowerCase()}|${d.workflow}`; if (flows.has(fk)) out.push(`workflow ${JSON.stringify(d.workflow)} serves two environments of one repository: its runs could not be told apart`); flows.add(fk); }
+    if (d.workflow !== undefined) { // pairwise: one workflow file never serves two environments where both apply (an entry without a repository applies to every repository)
+      const clash = flows.find((x) => x.workflow === d.workflow && x.environment !== e && (x.repo === undefined || d.repo === undefined || x.repo.toLowerCase() === d.repo.toLowerCase()));
+      if (clash) out.push(`workflow ${JSON.stringify(d.workflow)} serves environments ${JSON.stringify(clash.environment)} and ${JSON.stringify(e)} of one repository: its runs could not be told apart`);
+      flows.push({ workflow: d.workflow, environment: e, repo: d.repo });
+    }
     if ((d.workflow === undefined) === (d.command === undefined)) out.push(`environment ${JSON.stringify(e)} needs exactly one of workflow or command`);
     else if (d.workflow !== undefined && !DEPLOY_WORKFLOW.test(d.workflow)) out.push(`environment ${JSON.stringify(e)}: workflow must be a file name under .github/workflows`);
     else if (d.command !== undefined && !(d.command.length > 0 && d.command.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 500 && !a.includes('\0'))))

@@ -24,6 +24,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync, openSync, closeSync } 
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -124,8 +125,8 @@ async function sendTrigger(J, ctx, t, tr, n) {
   await J.commit(); // intent: this trigger, this generation, this op id
   const rec = J.doc.ship_ready[t.key];
   const checkout = join(ctx.deps.runDir(t), `deploy-checkout-${tr.id.replace(/[^A-Za-z0-9]/g, '_')}-${n}`);
-  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = `${ctx.manifest.wave_id}.${tr.id}`.replace(/[^A-Za-z0-9._-]/g, '_');
-  const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: `${ctx.manifest.wave_id}.${tr.id}`.replace(/[^A-Za-z0-9._-]/g, '_'),
+  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = createHash('sha256').update(`${ctx.manifest.wave_id}\0${tr.id}`).digest('hex').slice(0, 24); // collision-free across waves
+  const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: tr.trigger_ref,
     ...(tr.kind === 'workflow' ? { workflow: decl.workflow } : { command: decl.command, common: tr.common, remote: rec.publication?.pushed?.remote ?? 'origin', checkout, contains: Object.values(tr.covers) }) };
   await ctx.launch(J, ctx, t, { op: DEPLOY_OP, gen, argv: [process.execPath, DEPLOY_OPS_SCRIPT, 'run'], direct: true, input });
 }
@@ -156,7 +157,7 @@ async function startTrigger(J, ctx, gh, t, { pub, env, decl }) {
 /** Remove what a finished or killed command runner left behind (its detached checkout and private ref), once its process group is gone. */
 function reap(J, tr) {
   const o = tr.op_id ? J.op(tr.op_id) : null;
-  if (tr.kind !== 'command' || tr.reaped || !tr.checkout || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
+  if (tr.kind !== 'command' || tr.reaped || !tr.checkout || !tr.trigger_ref || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
   try {
     rmSync(tr.checkout, { recursive: true, force: true });
     const prune = spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 });
@@ -235,6 +236,7 @@ export async function observeDeployment(J, ctx, t) {
   const v = verifyDeployments({ gh, repo: pub.repo, sha, obligations });
   if (v.unreadable) return { observed: 'unreadable' };
   const triggers = triggersOf(J);
+  for (const x of Object.values(triggers)) reap(J, x); // a cleanup that failed is retried every tick until it succeeds
   for (const env of obligations) {
     const e = v.environments[env];
     if (e.state === 'verified') continue;
@@ -291,6 +293,7 @@ export async function settleDelivery(J, ctx, key) {
   if (Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0 && rec.deployment?.state !== 'not_required') rec.deployment = { state: 'not_required' };
   const complete = !deploymentOwed(rec);
   if (complete && !rec.tracker) rec.tracker = 'due';
+  else if (!complete && rec.tracker === 'due') delete rec.tracker; // an obligation arrived after the closure was announced: it is not due until the delivery is complete again
   if (JSON.stringify([rec.deploy_obligations, rec.deployment, rec.tracker]) !== before) await J.commit();
   return { delivery: complete ? (rec.deployment?.state === 'not_required' ? 'complete_no_deployment' : 'complete_verified') : 'deployment_open', tracker: rec.tracker ?? null };
 }

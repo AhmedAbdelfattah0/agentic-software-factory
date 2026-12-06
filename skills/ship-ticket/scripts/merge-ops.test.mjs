@@ -1755,10 +1755,12 @@ test('ASTF-158: a verified deployment that does not cover EVERY obligation keeps
   await deployTicks(a.dir, 3);
   for (const k of ['T1', 'T2']) setWorld(a.dir, k, { fail: { [`repos/${REPO}/compare/`]: true } });
   await deployTicks(a.dir, 6);
-  assert.equal(JSON.parse(readFileSync(join(a.dir, 'gh-T1.json'), 'utf8')).dispatches.length, 1, 'no second deployment while the comparison cannot be read');
+  assert.equal(['T1', 'T2'].reduce((n, k) => n + (JSON.parse(readFileSync(join(a.dir, `gh-${k}.json`), 'utf8')).dispatches?.length ?? 0), 0), 1, 'no second deployment (by either ticket) while the comparison cannot be read');
   const { validateManifest } = await import('./wave.mjs');
   const man = JSON.parse(readFileSync(join(a.dir, 'manifest.json'), 'utf8'));
   const bad = (d) => JSON.stringify(validateManifest({ ...man, deployment: d })).includes('wave_deployment_invalid');
   assert.ok(!bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/one' }, { environment: 'a', workflow: 'd.yml', repo: 'o/two' }]), 'the same workflow file in two repositories');
   assert.ok(bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/one' }, { environment: 'b', workflow: 'd.yml', repo: 'o/one' }]), 'one repository, one workflow, two environments');
+  assert.ok(bad([{ environment: 'a', workflow: 'd.yml' }, { environment: 'b', workflow: 'd.yml', repo: 'o/one' }]), 'a repository-less entry applies to every repository');
+  assert.ok(!bad([{ environment: 'a', workflow: 'd.yml' }, { environment: 'a', workflow: 'd.yml', repo: 'o/one' }]), 'the same environment and workflow, specific and general');
 });
