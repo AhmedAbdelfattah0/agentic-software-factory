@@ -1617,13 +1617,18 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
   const S2 = readState(dir2, 'T1'); S2.builders = ['codex:provider-default']; writeState(dir2, 'T1', S2);
   assert.ok((await settleAll(dir2)).ship_ready.T1, 'review proceeds');
   assert.equal(count(dir2, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
-  // the same roster when the Codex fallback is about to launch: the routes are spent -> second_opinion_unavailable naming it
+  // the same roster when the first route fails and the Codex fallback is ineligible: ASTF-147 retries the one eligible route (paced), never a Block;
+  // the ineligible fallback never launches, and the restored route finishes the review
   const dir3 = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { claude: 'fail' } } }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
   const S3 = readState(dir3, 'T1'); S3.builders = ['codex:provider-default']; writeState(dir3, 'T1', S3);
-  const J3 = await settleAll(dir3);
-  assert.equal(J3.blocked.T1?.code, 'second_opinion_unavailable');
-  assert.match(J3.blocked.T1.reason, /reviewer_independence_unmapped_builder/);
+  let now = 1e12; const over = { now: () => now };
+  const J3 = await settleAll(dir3, over);
+  assert.equal(J3.blocked.T1, undefined, 'the one eligible route failing is paced, not a Block');
   assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0, 'the ineligible fallback never launched');
+  const wj = JSON.parse(readFileSync(join(dir3, 'world.json'), 'utf8')); wj.behaviour.T1.second_provider = {}; writeFileSync(join(dir3, 'world.json'), JSON.stringify(wj));
+  now += 61 * 1000;
+  assert.ok((await settleAll(dir3, over)).ship_ready.T1, 'the restored route resumed the ticket');
+  assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
 });
 
 test('a fallback second opinion the gate refuses Blocks the ticket second_opinion_unavailable (never a permanent gate_refused park)', { skip: SKIP }, async (t) => {
