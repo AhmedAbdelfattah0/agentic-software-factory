@@ -63,7 +63,7 @@ export async function importMutant(srcPath, find, replace, label) {
  */
 export function assertionFailures(tap) {
   return tap.split(/^\s*not ok /m).slice(1)
-    .filter((b) => /code: 'ERR_ASSERTION'/.test(b))
+    .filter((b) => /code: 'ERR_ASSERTION'/.test(b.split(/^\s*\.\.\.\s*$/m)[0])) // only the failing test's own diagnostic block
     .map((b) => b.split('\n')[0].replace(/^\d+ - /, ''));
 }
 
