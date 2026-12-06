@@ -114,6 +114,46 @@ A task is complete only when its implementation, verification, independent revie
 merge, Jira updates and cleanup are done. Say plainly which of these is partial,
 pending, merged or fully closed, and name the exact remaining scope.
 
+#### Requirements traceability and Definition of Done
+
+Before implementation, identify the assigned Jira acceptance criteria and the
+applicable approved BRD requirements.
+
+Before merge, include a concise acceptance evidence table in the existing PR
+description:
+
+| Requirement / Acceptance Criterion | Implementation and Verification Evidence | Status |
+|---|---|---|
+
+Status is PASS, FAIL, NOT VERIFIED, or NOT APPLICABLE, each with a justification.
+
+In addition to the completion conditions above (implementation, verification,
+independent reviews, merge, Jira updates and cleanup), a task is complete only when:
+
+- Every applicable assigned acceptance criterion is implemented and verified.
+- Verification demonstrates the required observable behavior, not merely internal
+  implementation details.
+- New required regression tests are included in the applicable CI verification
+  commands.
+- Independent reviewers assess requirement completeness, implementation
+  correctness, architectural simplicity and verification effectiveness
+  (see "Review convergence").
+- Confirmed findings are resolved and affected changes receive targeted
+  independent confirmation.
+- Verification evidence remains valid for the final merged candidate.
+
+An unmet acceptance criterion is not a follow-up merely because the defect
+existed previously or requires another component to change. Genuine external dependencies or separately
+owned requirements must be explicitly identified with their existing Jira ownership (see "Findings and
+reporting"). Do not report partial
+implementation as complete.
+
+Keep traceability proportional to the task. Reuse existing PR descriptions, Jira
+tickets, test results and review artifacts. Do not introduce a requirements
+registry, additional approval stage, custom enforcement framework, duplicate
+documentation or recurring audit process. The objective is demonstrable
+completeness, not procedural compliance.
+
 ## Commands
 
 `scripts/cli.mjs` (the `ai-skills` bin, dependency-free Node) is the **canonical, cross-platform** tool —
