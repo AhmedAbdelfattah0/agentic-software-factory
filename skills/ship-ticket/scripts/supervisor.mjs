@@ -118,7 +118,7 @@ import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 // ---- PR-6b merge (begin) ----
-import { observeDeployment, settleDelivery, settleDeploy, isDeployOp } from './deploy-ops.mjs';
+import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
@@ -1415,6 +1415,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           if (d) { (out.delivery ??= {})[t.key] = d; if (d.tracker === 'due') (out.tracker_due ??= []).push(t.key); }
         } catch (e) { (out.deployment ??= {})[t.key] = { observe_failed: e.code ?? e.message }; }
       }
+      reapAll(J); // a failed cleanup of a finished deployment command's checkout is retried every tick
       reconcile();
       await cleanupPass(J, w.manifest, deps, out);
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)

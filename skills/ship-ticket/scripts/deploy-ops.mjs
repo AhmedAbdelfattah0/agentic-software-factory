@@ -121,11 +121,11 @@ async function sendTrigger(J, ctx, t, tr, n) {
     if (!l.ok) return;
     tr.known = l.runs.map((x) => x.id);
   }
-  tr.sends = n; tr.state = 'launching'; tr.key = t.key; tr.op_id = opId(ctx.repo(t), t.key, DEPLOY_OP, gen);
+  tr.sends = n; tr.reaped = false; tr.state = 'launching'; tr.key = t.key; tr.op_id = opId(ctx.repo(t), t.key, DEPLOY_OP, gen);
   await J.commit(); // intent: this trigger, this generation, this op id
   const rec = J.doc.ship_ready[t.key];
   const checkout = join(ctx.deps.runDir(t), `deploy-checkout-${tr.id.replace(/[^A-Za-z0-9]/g, '_')}-${n}`);
-  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = createHash('sha256').update(`${ctx.manifest.wave_id}\0${tr.id}`).digest('hex').slice(0, 24); // collision-free across waves
+  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = createHash('sha256').update(`${ctx.publicationOwner?.id ?? ''}\0${ctx.manifest.wave_id}\0${tr.id}`).digest('hex').slice(0, 24); // unique per journal directory, wave and trigger
   const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: tr.trigger_ref,
     ...(tr.kind === 'workflow' ? { workflow: decl.workflow } : { command: decl.command, common: tr.common, remote: rec.publication?.pushed?.remote ?? 'origin', checkout, contains: Object.values(tr.covers) }) };
   await ctx.launch(J, ctx, t, { op: DEPLOY_OP, gen, argv: [process.execPath, DEPLOY_OPS_SCRIPT, 'run'], direct: true, input });
@@ -159,8 +159,10 @@ function reap(J, tr) {
   const o = tr.op_id ? J.op(tr.op_id) : null;
   if (tr.kind !== 'command' || tr.reaped || !tr.checkout || !tr.trigger_ref || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
   try {
+    const own = spawnSync('git', ['-C', tr.common, 'worktree', 'remove', '--force', tr.checkout], { timeout: 60000 }); // only this run's checkout
     rmSync(tr.checkout, { recursive: true, force: true });
-    const prune = spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 });
+    const stale = spawnSync('git', ['-C', tr.common, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', timeout: 60000 }).stdout?.includes(`worktree ${tr.checkout}`);
+    const prune = stale ? spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 }) : { status: 0 }; // prune only when this checkout is a stale registration
     const ref = spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.trigger_ref}`], { timeout: 60000 });
     if (prune.status === 0 && ref.status === 0) tr.reaped = true; // otherwise retried next tick
   } catch { /* retried next tick */ }
@@ -280,6 +282,9 @@ export async function observeDeployment(J, ctx, t) {
  * complete and the tracker closure `due`. The Factory has no tracker client: the orchestrator closes the item and acknowledges it with
  * `supervisor.mjs tracker-done`, a durable idempotent acknowledgement (the item's own status is read first, so a repeat never transitions it twice).
  */
+/** Retry the cleanup of every finished trigger (a failed one is retried each tick, whether or not a ticket still owes a deployment). */
+export function reapAll(J) { for (const x of Object.values(J.doc.deploy_triggers ?? {})) reap(J, x); }
+
 export async function settleDelivery(J, ctx, key) {
   const rec = J.doc.ship_ready[key];
   if (rec?.merge !== 'merged' || rec.observed === 'owner_merge' || rec.shipped !== true) return null;

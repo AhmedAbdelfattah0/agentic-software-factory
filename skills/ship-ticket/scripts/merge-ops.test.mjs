@@ -626,7 +626,11 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
 async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment } = {}) {
-  const dir = tmp(t, 'mo-sup-');
+  let dir;
+  // registered BEFORE the directory's removal (hooks run in order): a failing test must never leave a detached op group (a trigger runner,
+  // a gated deployment command) running; they own files in `dir`, and removing it under them is the ENOTEMPTY teardown failure
+  t.after(() => { try { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid && o.state !== 'recorded') process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  dir = tmp(t, 'mo-sup-');
   makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined, deployment });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
