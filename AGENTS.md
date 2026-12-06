@@ -299,7 +299,7 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   it is skipped in `verify:behaviour` and its title must match the mutation pattern, so it can never be skipped in both.
   Exhaustive recovery sweeps (every hit of every crash boundary, the engine state search) are separate tests titled
   `exhaustive: …` (`exhaustiveTest()` in `lib/exhaustive.test-helper.mjs`): `verify:behaviour` skips them and runs a
-  representative of each on every OS; `verify:exhaustive` runs them on Linux on the same trigger as mutation. They are not
+  representative of each wherever the sweep ran before (Linux and macOS; the POSIX-only suites skip themselves on Windows); `verify:exhaustive` runs them on Linux on the same trigger as mutation. They are not
   mutation tests and must not be gated with `mutationTest()`.
   `npm run verify:scope` (POSIX shell) says whether the change touches what mutation protects; CI requires the mutation
   job before merge when it does, and runs it on every push to main as additional assurance. Behaviour runs on Linux, macOS

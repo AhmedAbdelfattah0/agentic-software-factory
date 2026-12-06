@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One definition for local and GitHub verification: the npm scripts in package.json (npm run verify = all three).
+  # One definition for local and GitHub verification: the npm scripts in package.json (npm run verify = validate, behaviour, exhaustive, mutation).
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 10

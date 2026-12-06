@@ -518,6 +518,7 @@ test('m2: launch failures count only CONSECUTIVELY in the ONE record: 45 waits w
     return scattered.has(pushRuns) ? null : { outcome: 'waiting', code: 'remote_unavailable', reason: 'outage' };
   });
   for (let i = 0; i < 45; i++) await tick(opts(w.dir), worldDeps(w.dir, over));
+  assert.ok(pushRuns > 35, `all four scattered failures fired: ${pushRuns} push launches`);
   const J = journal(w.dir);
   assert.deepEqual(J.blocked, {}, 'scattered failures between waits are not consecutive');
   assert.equal(Object.values(J.ops).filter((o) => o.op === 'push').length, 1, 'every retry re-ran the same op');

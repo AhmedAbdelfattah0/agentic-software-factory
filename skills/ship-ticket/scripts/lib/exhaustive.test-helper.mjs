@@ -1,7 +1,8 @@
 // An exhaustive recovery sweep (every hit of every crash boundary, an exhaustive state search) runs as its own test, selected by
 // the "exhaustive: " title prefix in `npm run verify:exhaustive` (ASTF-194), and is skipped in `npm run verify:behaviour`. A
-// small representative test of the same behaviour stays in verify:behaviour on every OS, so what is OS-specific (SIGKILL, process
-// groups, journal and fs semantics) is still checked on macOS and Windows; the exhaustive form is checked on Linux when the
+// small representative test of the same behaviour stays in verify:behaviour (it runs wherever the sweep ran before: Linux and
+// macOS; Windows skips these POSIX-only suites as it always did), so what is OS-specific (SIGKILL, process groups, journal and
+// fs semantics) is still checked on macOS; the exhaustive form is checked on Linux when the
 // code it protects changes. The prefix check at load keeps a gated test from being selected by neither run.
 import nodeTest from 'node:test';
 
