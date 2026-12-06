@@ -36,7 +36,8 @@ export function classify(r) {
 /**
  * Import `srcPath` with the single text `find` replaced by `replace`, loaded from a private temp directory, never from the
  * skill's own `scripts/` folder (a killed run used to leave `*.mutant-*.mjs` files in an installed skill; ASTF-186).
- * Relative imports and `import.meta.url` are rewritten to the original file's location, so the module behaves exactly as it
+ * Only `./x` specifiers (static `from` and `import()`) and `import.meta.url` are rewritten; `../x`, a bare `import './x'`, and
+ * `import.meta.dirname/filename` are not supported and fail loudly (module not found), never as a false kill. Relative imports and `import.meta.url` are rewritten to the original file's location, so the module behaves exactly as it
  * would beside its siblings. Returns `{ mod, cleanup }`; the caller removes the temp directory with `cleanup()`.
  */
 export async function importMutant(srcPath, find, replace, label) {

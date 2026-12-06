@@ -177,9 +177,9 @@ else if (mode === 'fifo-forge') {
 } else if (mode === 'report-path-forge') {
   // S2a: a survivor rewrites the argv report path after the runner exits (barrier: its stdin hits EOF when we exit).
   const [reportSrc, reportPath, dir] = rest;
-  const src = 'const fs=require("fs");const [p,d]=process.argv.slice(1);fs.writeFileSync(d+"/pathforger.pid",String(process.pid));process.stdout.write("R");process.stdout.destroy();'
+  const src = 'const publish=' + publish + ';const fs=require("fs");const [p,d]=process.argv.slice(1);fs.writeFileSync(d+"/pathforger.pid",String(process.pid));process.stdout.write("R");process.stdout.destroy();'
     + 'process.stdin.resume();process.stdin.on("end",()=>{const errs={};let ok=0;for(let i=0;i<300;i++){try{fs.writeFileSync(p,"FORGED-REPORT");ok++;}catch(x){errs[x.code]=(errs[x.code]||0)+1;}}'
-    + 'fs.writeFileSync(d+"/pathforger.done",JSON.stringify({ok,errs}));process.exit(0);});';
+    + 'publish(fs,d+"/pathforger.done",JSON.stringify({ok,errs}));process.exit(0);});';
   const f = spawn(process.execPath, ['-e', src, reportPath, dir], { detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
   whenReady(f, () => { fs.writeFileSync(reportPath, fs.readFileSync(reportSrc)); exitWith('ok 1 - real\n', 0); });
 } else if (mode === 'report-holder') {
@@ -495,7 +495,8 @@ async function resumeWhenWrote(w) {
   if (await waitFor(() => existsSync(join(w.dir, 'late.wrote')), 9000)) writeFileSync(join(w.dir, 'resume'), '');
 }
 // ASTF-186: the survivor fixture's late.json is read by a parent that waits only for the file to exist. publish() is the
-// single atomic writer; this test holds a writer between "temp file complete" and "rename" and shows the reader's
+// single atomic writer (the fixtures' call sites are not separately pinned: a call site that goes back to a plain write is not caught
+// here); this test holds a writer between "temp file complete" and "rename" and shows the reader's
 // existence check cannot yet succeed, and that the published file is complete the moment it exists.
 test('publish: a reader waiting for a fixture result file never sees it created but empty or partial', () => {
   const dir = mkdtempSync(join(tmpdir(), 'publish-'));

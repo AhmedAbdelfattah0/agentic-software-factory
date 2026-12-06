@@ -537,7 +537,9 @@ const LEGACY = JSON.parse(readFileSync(new URL('./security-plan-legacy.golden.js
 
 test('[S59] B1(a) legacy (format 2) select AND reassess are byte-identical to the committed origin/main golden (C5 never touches a format-2 run)', async () => {
   const { captureLegacy } = await import('./security-plan-legacy.capture.test-helper.mjs');
-  const got = await captureLegacy(fileURLToPath(new URL('./security-plan.mjs', import.meta.url)));
+  // a legacy (format 2) run must never reach C5: if it does, the capture throws; report that as an assertion failure, not an error (ASTF-186)
+  const got = await captureLegacy(fileURLToPath(new URL('./security-plan.mjs', import.meta.url)))
+    .catch((e) => assert.fail(`the format-2 capture threw (C5 reached a legacy run): ${e.message}`));
   assert.equal(LEGACY.select.length, got.select.length);
   assert.deepEqual(got.select, LEGACY.select);
   assert.deepEqual(got.reassess, LEGACY.reassess);
