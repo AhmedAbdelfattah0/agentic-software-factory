@@ -411,8 +411,30 @@ test('Automatic Merge + publication: published, then the PR-6b merge step is arm
 
 // ------------------------------------------------------------------------------------------------- refusals
 
-test('no commit yet: ONE waiting op (never a blind commit, never Blocked); the same cause twice with nothing changed parks no_progress; then adopted', { skip: SKIP }, async (t) => {
+test('ASTF-153: no commit yet: the Engine CREATES the one SHIP commit from the reviewed work tree (one parent, plan title, plan and session log ride in it) and publishes it once', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, 'session-log.md'), 'the one entry\n'); // an excluded path (not in X) rides in the commit, as ship.md lists
+  const J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  const head = sh(w.wt, 'rev-parse', 'HEAD');
+  assert.notEqual(head, w.base, 'the Engine made the commit');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD^'), w.base, 'one commit on the recorded merge base');
+  assert.equal(sh(w.wt, 'log', '-1', '--format=%s'), 'T1: Widget: add a', 'the title is the approved plan\'s');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '', 'nothing is left uncommitted');
+  assert.match(sh(w.wt, 'show', '--name-only', '--format=', 'HEAD'), /session-log\.md[\s\S]*|\.specs\/plans\/T1\.md/, 'the excluded paths ride in the commit');
+  assert.ok(sh(w.wt, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').includes('session-log.md'));
+  assert.equal(J.ship_ready.T1.publication.commit, head);
+  assert.equal(J.ship_ready.T1.publication.candidate, w.X);
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
+  const n = Object.keys(J.ops).length;
+  const J2 = await settleAll(w.dir);
+  assert.equal(Object.keys(J2.ops).length, n, 'a later tick creates nothing');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), head);
+});
+
+test('ASTF-153: a work tree that is NOT the reviewed candidate is never committed: parked awaiting_commit, HEAD untouched, no_progress; fixed -> committed and published', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, 'src', 'stray.txt'), 'unreviewed\n');
   const J = await runTicks(w.dir, 6);
   assert.deepEqual(J.blocked, {});
   assert.equal(J.ship_ready.T1, undefined);
@@ -425,12 +447,53 @@ test('no commit yet: ONE waiting op (never a blind commit, never Blocked); the s
   const r = await tick(opts(w.dir), worldDeps(w.dir));
   assert.equal(r.out.tickets.T1.parked, 'no_progress', 'the existing no_progress park, not a Block');
   assert.equal(r.out.tickets.T1.waits.count, c.wait.count, 'no new check while nothing changed');
-  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base, 'HEAD untouched: the supervisor never creates the commit');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base, 'HEAD untouched: unreviewed content is never committed');
   assert.equal(pushes(w.dir).length, 0);
-  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: the SHIP commit');
+  rmSync(join(w.wt, 'src', 'stray.txt'));
   const J2 = await settleAll(w.dir);
-  assert.equal(J2.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'), 'the commit (a work-tree change) ends the park');
+  assert.equal(J2.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'), 'the work tree became X: the Engine committed it');
   assert.equal(pushes(w.dir).length, 1);
+});
+
+test('ASTF-153: the Engine commits with plumbing: a repository hook never runs and cannot change what is committed; the real index follows HEAD; a moved branch is never overwritten', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const hook = join(w.wt, '.git', 'hooks', 'pre-commit');
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(hook, '#!/bin/sh\necho hacked > src/T1.txt\ngit add -A\nexit 1\n', { mode: 0o755 });
+  const J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  assert.ok(J.ship_ready.T1.publication, 'published although the hook would refuse and rewrite');
+  assert.equal(J.ship_ready.T1.publication.candidate, w.X);
+  assert.equal(readFileSync(join(w.wt, 'src', 'T1.txt'), 'utf8'), 'the candidate of T1\n', 'the hook did not run');
+  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..HEAD`), '1', 'exactly one commit');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '', 'the real index and the work tree match the new HEAD');
+});
+
+test('ASTF-153: a crash after the branch moved but before the index followed is healed: the lagging index is reset (work tree == HEAD), the commit adopted and published once', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  // the Engine's commit child died after its ref update: HEAD is the one commit, the real index still holds the merge base
+  sh(w.wt, 'add', '-A');
+  const newTree = sh(w.wt, 'write-tree');
+  const oid = sh(w.wt, 'commit-tree', newTree, '-p', w.base, '-m', 'T1: Widget: add a');
+  sh(w.wt, 'reset', '-q'); // back to an index at the merge base, work tree untouched
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
+  assert.notEqual(sh(w.wt, 'status', '--porcelain'), '', 'the index lags HEAD');
+  const J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  assert.ok(J.ship_ready.T1, JSON.stringify(Object.values(J.ops).map((o) => [o.op, o.state, o.wait, o.result])).slice(0, 900));
+  assert.equal(J.ship_ready.T1.publication.commit, oid, 'the existing commit was adopted, none made');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
+});
+
+test('ASTF-153: a ticket branch that is no longer at the merge base is never written over: nothing is committed or pushed', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const other = sh(w.wt, 'commit-tree', `${w.base}^{tree}`, '-p', w.base, '-m', 'someone else');
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', other); // the ticket branch is no longer at the merge base
+  const J = await runTicks(w.dir, 3);
+  assert.equal(sh(w.wt, 'rev-parse', 'refs/heads/feat/T1'), other, 'nothing was written over the moved branch');
+  assert.equal(J.ship_ready.T1, undefined);
+  assert.equal(pushes(w.dir).length, 0);
 });
 
 test('m3: a no_progress park on a DIRTY tree ends when the stray file is removed (the wake key covers the cause)', { skip: SKIP }, async (t) => {
@@ -1400,14 +1463,15 @@ test('ASTF-152: one task and the same task inside a batch of three leave identic
   assert.equal(ghState(three.dir).prs.length, 3, 'one PR per task');
 });
 
-test('ASTF-152: `run` never hangs waiting for the SHIP commit: it ends `stalled` with the ticket parked and its cause named, then publishes once the commit exists', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-152/153: `run` never hangs on a work tree that is not the reviewed candidate: it ends `stalled` with the cause named, then publishes once the tree is X (the Engine makes the commit)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, 'src', 'stray.txt'), 'unreviewed\n');
   const r = await runUnified(w);
   assert.equal(r.out.outcome, 'stalled', JSON.stringify(r.out));
   assert.match(r.out.tickets.T1, /^parked:/, JSON.stringify(r.out));
   assert.ok(r.out.reasons.T1, 'the actual blocker is reported');
   assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [0, 0], 'nothing was published without the commit');
-  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: the SHIP commit'); // the one commit, the model\'s only step
+  rmSync(join(w.wt, 'src', 'stray.txt'));
   const again = await runUnified(w);
   assert.equal(again.out.outcome, 'settled', JSON.stringify(again.out));
   assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);

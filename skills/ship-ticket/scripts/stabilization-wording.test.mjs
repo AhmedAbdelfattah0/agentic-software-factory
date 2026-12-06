@@ -169,7 +169,7 @@ test('ASTF-132: the tracker closes only after merge and any required deployment;
   assert.ok(ship.includes('| Automatic Merge | merged | required, `verified` | the one completion transition | `PR merged, deployment verified, tracker closed` |'));
   assert.ok(ship.includes('| either | not merged (CI red, merge prevented or parked) | any | none | the reason |'));
   assert.ok(ship.includes('Before any transition, read the item\'s current status: an item already in its completed-category state is never transitioned again.'));
-  assert.ok(ship.includes('list every ticket key with a non-closing link ("Complete the tracker item"); the PR never closes a ticket.'));
+  assert.ok(ship.replace(/\s+/g, ' ').includes('Its own PR links the ticket with a non-closing reference only'));
   assert.ok(ship.includes('Each ticket has exactly one closer.'));
   // ASTF-158 ended the temporary owner-managed closure: the supervisor observes the deployment and records it
   assert.ok(!ship.includes('Temporary limitation'), 'the temporary limitation is gone');

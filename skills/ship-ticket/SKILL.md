@@ -266,10 +266,8 @@ table, and an in-flight worker is not one of them.
   database-slot, test and teardown scripts), not a replacement script of your
   own. When a temporary directory is needed, create it with `mktemp -d` and
   remove only what you created; never `rm -rf` a path built from variables.
-- One ticket produces one branch, one final commit and one PR. The only
-  exception is the waiting-sibling stack in REVIEW ("Batch siblings that are
-  still waiting"), which follows the multi-ticket contract in
-  [references/ship.md](references/ship.md).
+- One ticket produces one branch, one final commit and one PR, with no
+  exception: a batch of N tickets is N branches, N commits and N PRs.
 - Preserve user work. Never reset, stash, overwrite or delete unrelated changes.
 - After REVIEW passes, candidate bytes do not change. The execution record and
   predeclared session-log entry may be appended before the commit because they are
@@ -551,7 +549,7 @@ After approval:
 - create or reuse the ticket branch from an up-to-date base;
 - save the approved plan under .specs/plans/<TICKET>.md;
 - copy the debate bundle to the retained locator with `brief.mjs debate-retain --plan <plan> --bundle <bundle root> --repo <repo>` before START (a failed copy is **WAIT_FOR_USER**, never a START without the retained evidence);
-- append a **START** event with the workflow run ID and approved-plan digest (compute it with `brief.mjs plan-digest`, never `shasum`), plus `debate_attestation_sha256` (the hash the final successful pre-approval `brief.mjs debate-check` printed, carried forward unchanged; never recomputed after approval and never restated to the owner) on a `debate_policy: 2` plan; then run `brief.mjs start-check --plan <plan> --run-id <id> --repo <repo>`; `approval_surface` (terminal, desktop or plannotator) is an OPTIONAL audit field, never evidence of approval. Stamp `approved_at` from `date -u`; `approved_by` is optional metadata. For a batch, do this for every ticket right after the one approval, without asking the owner again ([references/plan.md](references/plan.md) "One unified plan, one approval"). For a dependent ticket write the START with the others but DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized: `merged` (the only mode), the dependency has MERGED into the required base and the branch is rebased onto the new base (wave readiness reports `dep_not_stacked` until then; SHIP_READY, or a SHIPPED dependency still awaiting the owner's merge, never satisfies a code dependency, references/sprint.md); an `init` before a rebase triggers `base_moved_local` (an owner `RETRY`, known friction);
+- append a **START** event with the workflow run ID and approved-plan digest (compute it with `brief.mjs plan-digest`, never `shasum`), plus `debate_attestation_sha256` (the hash the final successful pre-approval `brief.mjs debate-check` printed, carried forward unchanged; never recomputed after approval and never restated to the owner) on a `debate_policy: 2` plan; then run `brief.mjs start-check --plan <plan> --run-id <id> --repo <repo>`; `approval_surface` (terminal, desktop or plannotator) is an OPTIONAL audit field, never evidence of approval. Stamp `approved_at` from `date -u`; `approved_by` is optional metadata. For a batch, do this for every ticket right after the one approval, without asking the owner again ([references/plan.md](references/plan.md) "One unified plan, one approval"). For a dependent ticket write the START with the others but DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized: `merged` (the only mode), the dependency has MERGED into the required base and the supervisor has fast-forwarded the branch onto the new base (`syncBase`; wave readiness reports `dep_not_stacked` until then; SHIP_READY, or a SHIPPED dependency still awaiting the owner's merge, never satisfies a code dependency, references/sprint.md); an `init` before the sync pins the old base and triggers `base_moved_local` (an owner `RETRY`);
 - invoke the routed quality skill and write one Design Contract derived from the
   approved execution DAG;
 - for full-stack work, materialize or generate the approved Integration Contract,
@@ -798,14 +796,9 @@ waves especially:
   final; a sibling's merge is not a reason to wait. A ticket built against
   stand-ins for unmerged sibling code gets its stand-in swap re-checked, not a
   second full review.
-- **Batch siblings that are still waiting.** When two or more wave tickets
-  are all unmerged, are waiting on the same base, and touch shared files
-  (registration files, migrations, grants lists), stack them on one branch.
-  Rebase once, run the gates once, do one review, and open one PR that
-  lists every ticket in the stack with non-closing links (closers per
-  [references/ship.md](references/ship.md) "Complete the tracker item"). Each ticket keeps its own plan and, when
-  UI is in scope for it, its own UI parity artifact. SHIP follows the
-  multi-ticket contract in [references/ship.md](references/ship.md).
+- **Sibling tickets that touch shared files** are ordered by a declared dependency and each ships its own PR; the later one
+  is brought onto the earlier one's merged body ([references/sprint.md](references/sprint.md) "Execution rules"). Nothing is stacked on
+  one branch.
 - **Evidence.** Screenshots cover owned screens at two widths in the primary
   language, plus one shot in a second language when the project ships one. Add
   the full theme and language matrix only when the ticket changes theme or
@@ -818,11 +811,12 @@ waves especially:
 Load [references/ship.md](references/ship.md).
 
 The Engine verifies the approved-plan digest and the candidate ID (it must equal the reviewed final candidate) and records the
-**SHIP_READY** decision itself; you append only the predeclared session-log entry, then create the ONE SHIP commit. The supervisor
-parks publication until that commit exists (a stalled entry names it); run the entry again after you create it.
+**SHIP_READY** decision itself. The predeclared session-log entry is written before SHIP_READY (it is outside the candidate identity),
+and the supervisor then creates the ONE SHIP commit itself, only when the work tree IS the reviewed candidate (otherwise the ticket
+parks with that cause and nothing is committed); you never run `git commit` for a supervised task.
 
 Publication is the supervisor's, for one task and for N alike ([references/ship.md](references/ship.md)
-"Open and link the PR"): the same entry that ran the ticket adopts the one SHIP commit, pushes that exact commit and opens one PR
+"Open and link the PR"): the same entry that ran the ticket creates the one SHIP commit, pushes that exact commit and opens one PR
 with the evidence body, then applies the chosen delivery; you never push or open a PR by hand. Link the PR in the tracker. Wait for the enumerated CI
 gate, not optional PR review bots. When CI is green, apply the tracker action the
 delivery obligations permit ([references/ship.md](references/ship.md) "Complete the
@@ -957,7 +951,7 @@ message look like completion.
 
 ## Resume
 
-- Sprint or extended run: read the queue file under `<git-common-dir>/ai-skills/ship-ticket/sprints/` and the existing artifacts, then name the next permitted action ([references/sprint.md](references/sprint.md)).
+- Sprint or extended run: run `supervisor.mjs run --wave <manifest>` again. It reads the wave journal and the engine state, reuses the approvals and the completed work, and reports every ticket's state ([references/sprint.md](references/sprint.md) "Operator view").
 - Approved plan, no review result: recheck ticket ownership and resume the phase
   that stopped. Do not repeat the planning debate. Run `supervisor.mjs run --wave <manifest>`
   again: the Engine reconciles attempts, staleness and pending events, never starts a second
@@ -1030,12 +1024,12 @@ the first:
      under the same rule (Resume) or as a queued ticket.
 
    Folding a gap in never opens an extra repair batch.
-2. **Queue it as its own ticket in this run.** Open the tracker item now and add
-   it to an explicit run queue. Each queued ticket is a separate, complete
+2. **Add it as its own ticket of this run.** Open the tracker item now and add
+   it to the run's batch (the wave manifest). Each ticket is a separate, complete
    workflow: its own UNDERSTAND, plan approval, branch, candidate, review
-   execution and repair limits. When the current ticket ships, report its own
-   COMPLETE, then start the next queued ticket. The run is finished only when
-   every queued ticket has shipped or the user explicitly defers it.
+   execution and repair limits, driven by the same supervisor as every other
+   ticket. The run is finished only when every ticket has shipped or the user
+   explicitly defers it.
 3. **Defer.** Open a tracker item outside this run.
 
 Never file a follow-up silently. Do not expand the Design Contract without that

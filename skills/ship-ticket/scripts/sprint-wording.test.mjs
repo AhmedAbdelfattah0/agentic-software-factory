@@ -20,7 +20,7 @@ const has = (doc, sentence) => assert.ok(doc.includes(flat(sentence)), `missing:
 test('sprint.md has the section headings in order', () => {
   const raw = read('../references/sprint.md');
   const heads = ['## Sprint intake and extended run are separate', '## Intake', '## Code reality check', '## Dependency and parallelism analysis',
-    '## Wave split rules', '## One consolidated question list', '## Queue file', '## Unified plan and one approval', '## Merge mode',
+    '## Wave split rules', '## One consolidated question list', '## Run record and operator view', '## Unified plan and one approval', '## Merge mode',
     '## Execution rules', '## Extended-run preflight', '## Cold resume', '## Final report'];
   let at = -1;
   for (const h of heads) {
@@ -75,13 +75,11 @@ test('code reality check classifies tickets before the split', () => {
 
 test('M1: a dependent ticket is planned up front and approved once; waiting is an execution state, not an approval state', () => {
   has(sprint, 'A dependent ticket is planned up front in the same unified plan and approved in the same single approval, with its START written like the others.');
-  has(sprint, 'Its queue state is `waiting` until its dependency holds (`dep_mode`); it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
+  has(sprint, 'Its state is `waiting` until its dependency holds (`dep_mode`); it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
   has(sprint, 'the ticket returns to the owner for reapproval.');
   has(sprint, 'A ticket whose plan cannot be written before its dependency exists is not plannable in the batch and needs its own plan approval later.');
   has(plan, 'A dependent ticket is planned UP FRONT, in the same unified plan and the same single approval, with its START written like the others.');
   has(plan, '`waiting` is an execution state, not an approval state.');
-  const row = read('../references/sprint.md').split('\n').find((l) => l.includes('| waiting ') );
-  assert.ok(row && /sha256/.test(row), 'the waiting example row carries its approved plan digest');
 });
 
 test('M2: only genuine owner stops and capability blockers park; routine failures are the Factory\'s; state mapping', () => {
@@ -91,7 +89,7 @@ test('M2: only genuine owner stops and capability blockers park; routine failure
   has(sprint, 'Any spine WAIT_FOR_USER (destructive or shared-state actions, missing acceptance criteria or unresolved product behaviour, an unproven billing route');
   has(sprint, 'and the Factory never answers it with a default.');
   has(sprint, 'A routine gate or test failure is never parked: the Factory corrects it under the corrective-iteration rule');
-  has(sprint, 'A dependency, merge or external prerequisite maps to `waiting`.');
+  has(sprint, 'A dependency, merge or external prerequisite is `waiting`.');
 });
 
 test('drift, CI, budget and second-reviewer details', () => {
@@ -107,7 +105,7 @@ test('drift, CI, budget and second-reviewer details', () => {
 test('one native approval for the whole batch, no per-wave approval; no ship_ready or merged without evidence', () => {
   has(sprint, 'obtain ONE native approval');
   has(sprint, 'there is no per-wave approval');
-  has(sprint, 'never mark a ticket `merged` or `ship_ready` without the evidence the normal phases require');
+  has(sprint, 'nothing is `merged` or `shipped` without the evidence the normal phases require');
 });
 
 test('negative pins: no primary-review-alone path, no Factory merge of migrations', () => {
@@ -122,22 +120,19 @@ test('final micro-commit rules', () => {
   has(sprint, 'After the owner answers, re-run the wave split rules: an answer can change a ticket\'s tier or dependencies (an ELEVATED upgrade may add a dependency).');
   has(sprint, 'A ticket that might add a migration reserves an identifier too, released if unused. If the ticket it must follow is parked, it may run alone; the later ticket rebases on whatever merges first and the reserved identifiers are re-assigned.');
   has(sprint, 'one independent second opinion per ticket plus one targeted confirmation per ticket that needs a repair; repairs beyond that, and every Factory `RETRY` (each spends one second-reviewer run), are counted when they happen.');
-  const row = read('../references/sprint.md').split('\n').find((l) => l.includes('| parked '));
-  assert.ok(row && /proposed/.test(row), 'the parked example row shows a proposed wave label');
 });
 
 test('more than one open sprint: ask which one', () => {
   has(sprint, 'If more than one sprint is open, list them and ask the owner which one; never read all of them.');
 });
 
-test('queue states, header reconciliation, cap units, verification evidence', () => {
-  has(sprint, 'States: `pending`, `planned`, `approved`, `running`, `ship_ready`, `merged`, `waiting`, `excluded`, `parked`.');
-  has(sprint, '`excluded` means not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`.');
+test('run record, parking, cap units, verification evidence (ASTF-153: no queue file)', () => {
+  has(sprint, 'There is no queue file and no second record of the run.');
+  has(sprint, 'An excluded ticket is not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
-  has(sprint, 'Header: sprint or run id and name, source ids, mode (`attended|extended`), the delivery choice (Manual or Automatic), ticket counts (read, in the queue, excluded by kind) that reconcile, the queue file path, the cap, the second-reviewer check, the permissions state (yes or no, plus the list), owner answers.');
   has(sprint, 'Two units, counted separately: tickets and second-reviewer runs (the Fable exception budget is counted in runs). Wall-clock duration is not a cap unit (owner decision D10)');
   assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
-    has(sprint, 'A `merged` or `ship_ready` entry records the PR number, the merge commit and the date it was verified.');
+  has(sprint, 'A `merged` or `shipped` ticket\'s PR number, merge commit and verification time are in the journal\'s ship-ready record; the operator view prints them.');
 });
 
 test('one consolidated question list before any plan approval', () => {
@@ -145,13 +140,14 @@ test('one consolidated question list before any plan approval', () => {
   has(sprint, 'the delivery-choice question (Manual or Automatic), the cap, and the second-reviewer check');
 });
 
-test('queue file: location, never committed, header, columns, states', () => {
-  has(sprint, '`<git-common-dir>/ai-skills/ship-ticket/sprints/<sprint-or-run-id>.md`. It is never committed.');
-  has(sprint, 'Table columns: wave, tickets, state, PR, reason, plan digests.');
+test('operator view (ASTF-153): derived from the manifest and the journal, read-only; no queue file', () => {
+  has(sprint, '`supervisor.mjs status --wave <manifest>` prints the **operator view**, derived only from the manifest and the wave journal (read-only; it starts, signals and records nothing)');
+  has(sprint, 'A batch of one has the same shape.');
+  assert.ok(!flat(sprint).includes('ai-skills/ship-ticket/sprints'), 'no queue file path');
 });
 
-test('queue authority: a progress record, never an execution authority', () => {
-  has(sprint, 'The queue is a progress and resume record, never an execution authority: plan approvals, digests, START records, engine state and engineering gates stay authoritative, and a queue entry never substitutes for acceptance evidence.');
+test('journal authority: a record of what the supervisor did, never an approval', () => {
+  has(sprint, 'The journal is a record of what the supervisor did, never an approval: plan approvals, digests, START records, engine state and engineering gates stay authoritative, and a view never substitutes for acceptance evidence.');
 });
 
 test('unified plan: ONE approval; ticket plan files, digests and STARTs are internal Factory artifacts', () => {
@@ -177,8 +173,9 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
   has(sprint, 'A code dependency requires its prerequisite to be actually MERGED into the required base (`dep_mode: merged`, the only mode): SHIP_READY, or a SHIPPED dependency still awaiting the owner\'s merge, never satisfies it, and deployment is not a dependency unless the plan explicitly requires it.');
   has(sprint, 'A manifest declaring the retired `dep_mode: ship_ready` is refused at validation (`wave_dep_mode_retired`).');
   has(sprint, 'until the merge result is in its branch, readiness reports `dep_not_stacked`.');
-  has(sprint, 'first rebases its branch onto the merged base: Factory-owned base synchronization, listed under `stack_needed` in the supervisor tick.');
-  has(sprint, 'Under Owner Merge the supervisor does not yet observe the owner\'s merge (ASTF-157), so its dependents wait until a merge is recorded.');
+  has(sprint, 'The supervisor itself synchronizes the not-started dependent (`syncBase`: a fast-forward of its own branch to the dependency\'s recorded merge commit');
+  has(sprint, 'parks only that ticket `base_sync_failed`');
+  has(sprint, 'Under Owner Merge the supervisor observes the owner\'s merge (one read-only GitHub read of the PR per tick) and records it, and only then do its dependents start, once, from that merged base.');
   // ASTF-143: the slot is released at SHIPPED, not SHIP_READY; publication runs inside it; post-SHIPPED work holds none
   has(sprint, 'keeps it between its steps until it is SHIPPED, not merely SHIP_READY: in a wave with `publication: pull_request` its publication, CI validation and (under Automatic Merge) merge run inside its slot');
   has(sprint, 'without publication the engine\'s SHIP_READY hands the ticket to the owner and frees the slot.');
@@ -190,7 +187,7 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
   assert.ok(skillFlat.includes(flat('DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized')));
   assert.ok(skillFlat.includes(flat('`merged` (the only mode), the dependency has MERGED into the required base')));
   assert.ok(!skillFlat.includes('stacked on its committed SHIP head'));
-  has(plan, 'Its queue state is `waiting` until the dependency holds for its `dep_mode` (merged into the required base, with its branch rebased onto it; SHIP_READY or an unmerged SHIPPED never satisfies it)');
+  has(plan, 'Its state is `waiting` until the dependency holds for its `dep_mode` (merged into the required base, with its branch brought onto it by the supervisor; SHIP_READY or an unmerged SHIPPED never satisfies it)');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
   has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work within the limits.');
@@ -199,8 +196,8 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
 test('extended-run preflight and cold resume', () => {
   has(sprint, 'Before the first ticket starts, verify that a second reviewer can run (Codex; else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted.');
   has(sprint, 'If either check fails, do not start.');
-  has(sprint, 'Before acting it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win over the queue when they disagree.');
-  has(sprint, 'A fresh session with no conversation context reads the queue file and the existing artifacts (plan files, run logs, engine state, PR state), reconstructs progress, and names the next permitted action.');
+  has(sprint, 'Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.');
+  has(sprint, 'A fresh session with no conversation context runs `supervisor.mjs run --wave <manifest>` again.');
 });
 
 test('SKILL.md additions', () => {
@@ -208,7 +205,7 @@ test('SKILL.md additions', () => {
   has(skill, 'ask ONCE for the delivery choice');
   has(skill, 'on resume read the recorded choice and never ask again');
   has(skill, 'Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.');
-  has(skill, 'Sprint or extended run: read the queue file under `<git-common-dir>/ai-skills/ship-ticket/sprints/` and the existing artifacts, then name the next permitted action');
+  has(skill, 'Sprint or extended run: run `supervisor.mjs run --wave <manifest>` again. It reads the wave journal and the engine state, reuses the approvals and the completed work, and reports every ticket\'s state');
 });
 
 test('plan.md, understand.md and cross-model.md additions', () => {
