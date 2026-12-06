@@ -24,7 +24,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync, openSync, closeSync } 
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -69,7 +69,7 @@ export async function runDeploy(input, inputFile, io = {}) {
   try {
     // the base tip must contain every merge this run covers, checked locally BEFORE anything runs
     for (const sha of input.contains ?? []) if (git(input.common, ['merge-base', '--is-ancestor', sha, tip], env).status !== 0) return out({ acted: false, outcome: 'not_sent', reason: `the base tip does not contain ${sha}` });
-    rmSync(input.checkout, { recursive: true, force: true }); git(input.common, ['worktree', 'prune'], env); // a killed earlier attempt's leftover at this path
+    rmSync(input.checkout, { recursive: true, force: true }); // a killed earlier attempt's leftover at this (per-send, unique) path
     if (git(input.common, ['worktree', 'add', '--detach', input.checkout, tip], env).status !== 0) return out({ acted: false, outcome: 'not_sent', reason: 'could not check out the base tip' });
     writeFileSync(markerOf(inputFile), String(Date.now()), { mode: 0o600 });
     // the command's own output goes to a private log, never to the result file the launcher keeps (it would corrupt the result and could hold secrets)
@@ -125,7 +125,7 @@ async function sendTrigger(J, ctx, t, tr, n) {
   await J.commit(); // intent: this trigger, this generation, this op id
   const rec = J.doc.ship_ready[t.key];
   const checkout = join(ctx.deps.runDir(t), `deploy-checkout-${tr.id.replace(/[^A-Za-z0-9]/g, '_')}-${n}`);
-  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = createHash('sha256').update(`${ctx.publicationOwner?.id ?? ''}\0${ctx.manifest.wave_id}\0${tr.id}`).digest('hex').slice(0, 24); // unique per journal directory, wave and trigger
+  tr.checkout = checkout; tr.common = commonGitDir(t.worktree); tr.trigger_ref = tr.trigger_ref ?? randomUUID(); // random, created once and kept in the record: unique by construction, never derived from journal fields
   const input = { schema: DEPLOY_INPUT, mode: tr.kind, repo: tr.repo, base: tr.base, trigger: tr.trigger_ref,
     ...(tr.kind === 'workflow' ? { workflow: decl.workflow } : { command: decl.command, common: tr.common, remote: rec.publication?.pushed?.remote ?? 'origin', checkout, contains: Object.values(tr.covers) }) };
   await ctx.launch(J, ctx, t, { op: DEPLOY_OP, gen, argv: [process.execPath, DEPLOY_OPS_SCRIPT, 'run'], direct: true, input });
@@ -159,12 +159,11 @@ function reap(J, tr) {
   const o = tr.op_id ? J.op(tr.op_id) : null;
   if (tr.kind !== 'command' || tr.reaped || !tr.checkout || !tr.trigger_ref || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
   try {
-    const own = spawnSync('git', ['-C', tr.common, 'worktree', 'remove', '--force', tr.checkout], { timeout: 60000 }); // only this run's checkout
+    // only this run's own checkout and ref: never a repository-wide prune (a stale registration of an already removed directory is harmless: git expires it)
+    spawnSync('git', ['-C', tr.common, 'worktree', 'remove', '--force', tr.checkout], { timeout: 60000 });
     rmSync(tr.checkout, { recursive: true, force: true });
-    const stale = spawnSync('git', ['-C', tr.common, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', timeout: 60000 }).stdout?.includes(`worktree ${tr.checkout}`);
-    const prune = stale ? spawnSync('git', ['-C', tr.common, 'worktree', 'prune'], { timeout: 60000 }) : { status: 0 }; // prune only when this checkout is a stale registration
     const ref = spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.trigger_ref}`], { timeout: 60000 });
-    if (prune.status === 0 && ref.status === 0) tr.reaped = true; // otherwise retried next tick
+    if (!existsSync(tr.checkout) && ref.status === 0) tr.reaped = true; // otherwise retried next tick
   } catch { /* retried next tick */ }
 }
 

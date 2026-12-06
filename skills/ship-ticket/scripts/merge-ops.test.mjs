@@ -629,7 +629,12 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
   let dir;
   // registered BEFORE the directory's removal (hooks run in order): a failing test must never leave a detached op group (a trigger runner,
   // a gated deployment command) running; they own files in `dir`, and removing it under them is the ENOTEMPTY teardown failure
-  t.after(() => { try { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid && o.state !== 'recorded') process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  t.after(() => {
+    const live = Object.values(journal(dir)?.ops ?? {}).filter((o) => o.pgid && o.state !== 'recorded');
+    for (const o of live) { try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } // every group, even when one is already gone
+    const end = Date.now() + 5000; // and wait until they are gone: nothing may still own files when the directory is removed
+    while (live.some((o) => groupAlive(o.pgid) !== false) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  });
   dir = tmp(t, 'mo-sup-');
   makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined, deployment });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
