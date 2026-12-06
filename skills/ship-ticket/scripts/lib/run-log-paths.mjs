@@ -14,7 +14,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const LOG_SUBDIR = join('ai-skills', 'ship-ticket');
 /** Per-worktree subdirectory of REVIEW authority records (`<git-path>/ai-skills/ship-ticket/review-auth/<ticket>.jsonl`). No
@@ -55,6 +55,28 @@ function gitDirPath(repo, args) {
 export function samePath(a, b) {
   const canon = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
   return canon(a) === canon(b);
+}
+
+/**
+ * ASTF-160: refuse a copy or archive whose destination is the source or lies inside it, BEFORE anything is written.
+ * Real paths decide, so a symlinked alias of the source or of one of its descendants is caught too. The destination
+ * need not exist: its deepest existing ancestor is resolved and the missing tail appended. Throws `copy_into_source`.
+ */
+export function assertDestOutsideSource(src, dest) {
+  const real = (p) => {
+    const tail = [];
+    let cur = resolve(p);
+    for (;;) {
+      try { return join(realpathSync.native(cur), ...tail.reverse()); } catch { /* not there yet: resolve the parent */ }
+      const up = dirname(cur);
+      if (up === cur) return resolve(p);
+      tail.push(basename(cur));
+      cur = up;
+    }
+  };
+  const s = real(src), d = real(dest);
+  const rel = relative(s, d);
+  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) throw coded('copy_into_source', `refusing to copy ${src} into ${dest}: the destination is the source or inside it`);
 }
 
 /** The shared run-log directory of the repository containing `repo` (absolute; it may not exist yet). */

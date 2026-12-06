@@ -14,12 +14,13 @@ import * as RF from './risk-floor.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs'; // only to forge an approval in the waiver test
 import { buildBrief, lintBrief } from './brief.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./test-kinds.mjs', import.meta.url));
 const BRIEF = fileURLToPath(new URL('./brief.mjs', import.meta.url));
 const VAPT = JSON.parse(readFileSync(new URL('../../vapt/controls.json', import.meta.url), 'utf8'));
 const G = (dir, ...a) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
-const tmp = (p) => realpathSync.native(mkdtempSync(join(tmpdir(), p)));
+const tmp = (p) => tmpDir(p);
 const cli = (args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
 const RS = '\n<!-- RUN-STATE:BEGIN -->\n{"event":"START"}\n<!-- RUN-STATE:END -->\n';
 const FB = '0123456789ab';
