@@ -224,7 +224,7 @@ test('T3 an ok:true review_terminal is not REVIEW acceptance: next stops for the
   const terminal = fx.gate('review', { review_execution: 'rx-1', kind: 'original',
     primary: primaryReview(c, { outcome: 'FAIL', overflow: true, findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }],
       acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] }),
-    second_opinion: secondOpinion(c), reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } });
+    second_opinion: secondOpinion(c), reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'fix it' }] } });
   assert.equal(terminal.out?.ok, true, terminal.stdout);
   assert.equal(terminal.out?.code, 'review_terminal');
   const v = view(fx, { last: d.file });

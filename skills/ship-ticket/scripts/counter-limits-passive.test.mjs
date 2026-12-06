@@ -177,15 +177,16 @@ test('C5: a persistent nothing-ran is re-launched past the former limit, one per
   assert.ok(out.tickets.T2.nothing_ran?.count >= 4, `the count is reported: ${J(out.tickets.T2)}`);
 });
 
-test('C5b: two failed review rounds on one finding run no RCA and no third review, beside a growing nothing-ran count (positive anchor)', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('C5b: two failed review rounds on one finding take the RCA path (no third review), beside a growing nothing-ran count (positive anchor)', { skip: SKIP, timeout: 300000 }, async (t) => {
   const rca = { hypothesis: 'the fixture seeds stale data', evidence: ['log line 12'], differs: 'reseed the fixture', path: 'succession' };
   const dir = world(t, [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca } }, { key: 'T2', behaviour: { drive: 'lock' } }]);
   const { J: jr } = await ticks(dir, 14); // asserts only T1, whose path does not depend on T2: the same on ba182b3
   const kinds = effects(dir).filter(e => e.ticket === 'T1' && e.kind === 'agent');
   assert.equal(failedRounds(readState(dir, 'T1')), 2);
   assert.equal(kinds.filter(e => e.leg === 'primary').length, 2, 'original + confirmation: no third review');
-  assert.equal(kinds.filter(e => e.leg === 'rca').length, 0, 'the finding has failed twice, not three times: no RCA yet (BRD 12.8)');
-  assert.equal(jr.blocked.T1?.rca, undefined, J(jr.blocked.T1));
+  // ASTF-137: twice failed (the confirmation), the engine would wait for a RETRY: the supervisor takes the RCA path instead (this world has no engine run, so recording the RCA is refused: the ticket alone is Blocked with that reason)
+  assert.equal(kinds.filter(e => e.leg === 'rca').length, 1, 'one RCA for the stalled finding');
+  assert.ok(['rca_failed', 'not_a_repo'].includes(jr.blocked.T1?.code), J(jr.blocked.T1)); // the engine call is refused (no engine run in this world)
 });
 
 test('C6: a drive whose process group never quiesces is re-probed past MAX_PROBES, counted, never Blocked, and nothing is launched beside it', { skip: SKIP, timeout: 300000 }, async (t) => {

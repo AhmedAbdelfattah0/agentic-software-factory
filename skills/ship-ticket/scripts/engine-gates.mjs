@@ -10,7 +10,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -21,6 +21,7 @@ import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
+import { rcaGate } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
@@ -241,7 +242,7 @@ async function reviewGate(E, input, candidate) {
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
       + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
     // ASTF-136 (BRD 12.8, 12.9): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
-    const recurring = retry ? findingRecurrence(reviewRecordsOf(S), S.succession?.generations).needs_rca : [];
+    const recurring = retry ? findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca : [];
     if (recurring.length) return gateNo('rca_required', [`finding ${recurring.map(k => k.key).join(', ')} failed review ${recurring[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
     // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
     // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
@@ -265,7 +266,7 @@ async function reviewGate(E, input, candidate) {
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
-    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, rcaFirst: { records: reviewRecordsOf(S), generations: S.succession?.generations ?? [] } });
+    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) } });
   if (!v.ok) return { judgment_point: false, ...v };
   if (unitReviewOn(S)) {
     const stale = finalReviewRefusal(S, input);
@@ -1036,4 +1037,4 @@ async function failedControls(E, candidate, commands, spec_results, never = new 
   return controlPairs(E, sec, candidate, spec_results).filter(p => p.red && !p.pass).map(p => ({ name: `control ${p.boundary}:${p.control}`, exit_code: null, class: 'verification' }));
 }
 
-export const GATES = { red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: (E, input, candidate) => proveGate(E, input, candidate, proveHooks) };
+export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: (E, input, candidate) => proveGate(E, input, candidate, proveHooks) };

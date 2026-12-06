@@ -603,6 +603,7 @@ export const GATE_FIELDS = {
   review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
     'units_consumed'],
   'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id', 'proof_diagnosis'],
+  rca: ['cause', 'evidence', 'remedy', 'verification', 'paths', 'finding_keys', 'ref'], // ASTF-137: the root-cause analysis and its remedy (engine-rca.mjs)
   prove: ['proof_diagnosis'], // S5: everything prove runs comes from the bound DAG and the base's early-check declaration; B59: a failure's diagnosis
   'unit-review': ['unit', 'review_execution', 'kind', 'approved_plan_digest', 'dag_digest', 'base_commit', 'primary', 'second_opinion',
     'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file'],
@@ -615,7 +616,7 @@ export const GATE_FIELDS = {
  */
 export function gateInput(kind, doc) {
   const bad = (m) => { throw coded('bad_input', `gate ${kind}: ${m}`); };
-  if (!Object.hasOwn(GATE_FIELDS, kind ?? '')) bad('kind must be red, review, ship-ready, unit-review, reassess or prove');
+  if (!Object.hasOwn(GATE_FIELDS, kind ?? '')) bad('kind must be red, review, ship-ready, unit-review, reassess, rca or prove');
   if (!isObj(doc)) bad('input must be a JSON object');
   const extra = Object.keys(doc).filter(k => !GATE_FIELDS[kind].includes(k));
   if (extra.length) bad(`unknown input field(s): ${extra.join(', ')} (commands, formats, resources and local proof come from the bound DAG)`);
@@ -633,6 +634,10 @@ export function gateInput(kind, doc) {
     bad('surfaces must be [{ boundary_id, kind, path, principals: [string] }] with a printable boundary id that round-trips as a pair id (security-plan.mjs select surfaces)');
   if (['review', 'unit-review'].includes(kind) && doc.repair_prompt_file !== undefined && typeof doc.repair_prompt_file !== 'string') bad('repair_prompt_file must be a path');
   if (['review', 'unit-review'].includes(kind) && doc.repair_ownership !== undefined && !strings(doc.repair_ownership)) bad('repair_ownership must be paths');
+  if (kind === 'rca') {
+    for (const k of ['cause', 'remedy', 'verification', 'ref']) if (doc[k] !== undefined && typeof doc[k] !== 'string') bad(`${k} must be a string`);
+    for (const k of ['evidence', 'paths', 'finding_keys']) if (doc[k] !== undefined && !(Array.isArray(doc[k]) && doc[k].every(x => typeof x === 'string'))) bad(`${k} must be a list of strings`);
+  }
   if (kind === 'unit-review') {
     for (const k of ['unit', 'approved_plan_digest', 'dag_digest', 'base_commit']) if (typeof doc[k] !== 'string' || !doc[k]) bad(`${k} is a required string`);
   }

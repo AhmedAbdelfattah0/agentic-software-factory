@@ -30,7 +30,7 @@ const input = (over = {}) => ({
 test('gate refuses primary PASS with a second-opinion finding disposed fix', () => {
   const r = gateReview(input({
     second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }),
-    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix' }] },
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix', approach: 'fix it' }] },
   }));
   assert.equal(r.ok, false);
   assert.equal(r.code, 'outcome_inconsistent');
@@ -41,7 +41,7 @@ test('the same finding with a primary FAIL is accepted and opens a repair', () =
   const r = gateReview(input({
     primary: primary({ outcome: 'FAIL' }),
     second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }),
-    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix' }] },
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix', approach: 'fix it' }] },
   }));
   assert.equal(r.code, 'review_accepted');
   assert.deepEqual(r.record.fix_findings, ['F1']);
@@ -460,7 +460,7 @@ test('challenge exchange: its outcomes fit the existing review gate and record (
   // A finding the exchange confirmed and the host disposes fix still cannot sit under a primary PASS.
   const bad = gateReview(input({
     second_opinion: second({ findings: [FINDING], outcome: 'FAIL' }),
-    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix', evidence: 'exchange: confirmed' }] },
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'codex', disposition: 'fix', approach: 'fix it', evidence: 'exchange: confirmed' }] },
   }));
   assert.equal(bad.code, 'outcome_inconsistent');
   // A finding with no disposition is still refused: an exchange verdict never stands in for the host's ruling.

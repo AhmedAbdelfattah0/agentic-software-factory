@@ -994,7 +994,7 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
     proof_failures: [{ id: 'pf-1', phase: 'ship-ready', candidate_id: X, failed: [{ name: 'unit', class: 'infrastructure' }], diagnoses: [{ classification: 'transient_infrastructure' }], rerun: { seq: 9 } },
       { id: 'pf-0', candidate_id: 'b'.repeat(64), failed: [{ name: 'old' }] }],
     review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', candidate_id: 'c'.repeat(64), second_opinion_route: 'codex',
-      findings: [{ id: 'F1', source: 'primary', severity: 'major', paths: ['src/a.ts'], disposition: 'fix' }] },
+      findings: [{ id: 'F1', source: 'primary', severity: 'major', paths: ['src/a.ts'], disposition: 'fix', approach: 'fix it' }] },
     { review_execution: 'rx-1', kind: 'repair' }, { review_execution: 'rx-1', kind: 'confirmation', outcome: 'PASS', candidate_id: X, second_opinion_route: 'codex', findings: [] }],
     security: { reassessed: { candidate_id: X, outcome: 'UNCHANGED', seq: 7 } } };
   const t = { key: 'T1', run_id: 'run-T1', plan: '.specs/plans/T1.md' }, pre = { candidate: X, ship_ready_seq: 12 }, target = { branch: 'feat/T1', base: 'main', identity: IDENTITY };

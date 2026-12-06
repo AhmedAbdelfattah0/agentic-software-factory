@@ -78,9 +78,9 @@ if (sub === 'gate review') {
     if (!(typeof b === 'string' && path.isAbsolute(b) && fs.existsSync(b) && fs.statSync(b).isFile())) refuse('repair_prompt_missing');
   }
   // ASTF-136: the real gate records each fix finding with its paths (the recurrence key is derived from them), and a FAIL confirmation the keys it did not confirm
-  const fixed = (input.primary.findings || []).filter((f) => fixes.includes(f.id)).map((f) => ({ id: f.id, paths: [f.path], disposition: 'fix' }));
+  const fixed = (input.primary.findings || []).filter((f) => fixes.includes(f.id)).map((f) => ({ id: f.id, paths: [f.path], disposition: 'fix', approach: 'fix it' }));
   S.review_chain.push({ review_execution: input.review_execution, kind: input.kind, outcome, ...(outcome === 'FAIL' ? { fix_findings: fixes } : {}),
-    ...(input.kind === 'original' ? { findings: fixed } : outcome === 'FAIL' ? { finding_keys: (S.review_chain.find((r) => r.review_execution === input.review_execution && r.kind === 'original')?.findings || []).map((f) => 'unclassified@' + f.paths.join(',')) } : {}) });
+    ...(input.kind === 'original' ? { findings: fixed } : outcome === 'FAIL' ? { finding_keys: (S.review_chain.find((r) => r.review_execution === input.review_execution && r.kind === 'original')?.findings || []).map((f) => input.review_execution + ':' + f.id) } : {}) });
   S.phase = outcome === 'PASS' ? 'ship_owed' : input.kind === 'original' ? 'repair_owed' : 'confirmation_fail';
   note({ type: 'GATE', gate: 'review', ok: true, code: 'review_accepted' });
   save();
@@ -117,7 +117,7 @@ process.stdin.on('end', () => {
     else if (leg === 'reconcile') {
       const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
       const rx = /review_execution (\S+?)[,)]/.exec(prompt)[1];
-      const dispositions = (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix' }));
+      const dispositions = (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix', approach: 'fix it' }));
       out = beh.tamper ? { kind, review_execution: rx, primary: { ...arts.primary, outcome: 'PASS' }, second_opinion: arts.second_opinion, reconciliation: { dispositions } }
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };

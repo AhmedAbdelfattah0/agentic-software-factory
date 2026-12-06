@@ -416,11 +416,12 @@ export const passReview = (rx, candidate, over = {}) => ({ review_execution: rx,
   primary: primaryReview(candidate), second_opinion: secondOpinion(candidate), reconciliation: { dispositions: [] }, ...over });
 
 /** An original FAIL review whose one primary finding on `path` is to be fixed by the repair brief `promptFile`. */
-export const failReview = (rx, candidate, path, promptFile) => ({ review_execution: rx, kind: 'original',
+/** `row`: the reconciler's identity judgment on the fix row (ASTF-137): distinct by default (a defect of its own); `{}` gives none, `{ repeats: '<rx>:<id>' }` an earlier finding's identity. */
+export const failReview = (rx, candidate, path, promptFile, row = { distinct: true }) => ({ review_execution: rx, kind: 'original',
   primary: primaryReview(candidate, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path }],
     acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: path }] }),
   second_opinion: secondOpinion(candidate),
-  reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] },
+  reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', ...row }] },
   repair_prompt_file: promptFile });
 
 /** A targeted confirmation of `rx` on the repaired candidate. */

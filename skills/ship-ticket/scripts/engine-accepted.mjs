@@ -58,6 +58,7 @@ import { baseCandidate } from './engine-base-read.mjs';
 import { redChanges } from './engine-attempts.mjs';
 import { securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor, redRunner, runnerNames } from './engine-dag.mjs';
 import { successionOn } from './engine-succession.mjs';
+import { openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
@@ -254,6 +255,13 @@ function reassess({ S, X, at, sec }) {
 /** REVIEW from the review chain only (never by joining GATE notes to chain records). */
 function review({ S, X, at }) {
   const chain = S.review_chain ?? [], i = chain.length - 1, last = chain[i];
+  // ASTF-137 (BRD 12.9, 12.12): a recorded RCA's remedy is carried out first (drive), then recorded by a generation; the generation then owes
+  // its ONE fresh review, whatever the failed chain before it says (that chain is history, never deleted)
+  const remedy = openRemedy(S);
+  if (remedy && ['pending', 'running'].includes(remedy.state)) return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is owed: drive carries it out`, [], { code: 'repair_owed', owed: 'rca_remedy' });
+  if (remedy?.state === 'done') return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is done: record it as a succession generation (succeed)`, [], { code: 'rca_generation_owed', repair: remedy.id });
+  const gen = (S.succession?.generations ?? []).at(-1);
+  if (gen?.review_required && !gen.renewed?.review) return P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
   if (!last) return P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
@@ -264,7 +272,7 @@ function review({ S, X, at }) {
   if (last.kind === 'original' && last.outcome === 'FAIL') {
     if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only an owner RETRY continues', ev, { code: 'review_terminal' });
     if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: only an owner RETRY continues', ev, { code: 'review_fail_no_repair' });
-    if (Array.isArray(last.write_set) && !last.write_set.length) return P('REVIEW', 'not_accepted', 'a finding failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first', ev, { code: 'rca_required' });
+    if (Array.isArray(last.rca_required) && last.rca_required.length) return P('REVIEW', 'not_accepted', 'a finding failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first', ev, { code: 'rca_required' });
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
@@ -414,7 +422,7 @@ export function nextStep(v) {
         return gated('REASSESS', 'reassess', go('REASSESS', 'run', cmd('gate reassess', {}), null,
           `${p.reason}: run gate reassess on the current candidate (add classifications/surfaces if it asks for them)`, p.evidence, { want: p.want }));
       case 'REVIEW':
-        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review'), 'reviewer',
+        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', p.generation ? { generation: p.generation, review_execution: `rx-g${p.generation}` } : undefined), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
           { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the
