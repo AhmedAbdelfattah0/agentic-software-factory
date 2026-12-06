@@ -2110,3 +2110,23 @@ test('[F-7/F-8] cross-model.md documents the rejected status and the section-7 r
   assert.ok(!doc.includes('or the round fails and the host re-asks'));
   assert.ok(doc.includes('live only in the plan-resident attestation, outside the digest'), 'F-8 rule: bookkeeping outside the digest');
 });
+
+// ================================================================== ASTF-163: wave binding shares the repository-aware START check
+test('ASTF-163: wave binding of a debate_policy 2 plan runs the same repository-aware START check as start-check; an appendix edit still refuses it', async (t) => {
+  const W = await import('./wave.mjs');
+  const waveDigest = `sha256:${'a'.repeat(64)}`;
+  const x = converged(t, { narr: narrative({ body: `Do the thing.\nwave: W-A ${waveDigest}\n\n## Appendix — technical details\n\nscope: src/a` }) });
+  const common = resolve(REPO, spawnSync('git', ['-C', REPO, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).stdout.trim());
+  const dir = B.debateLocator(common, x.att.ticket, x.att.debate_id);
+  assert.equal(B.retainBundle(x.text, { from: x.bundle, to: dir, root: common, repo: REPO }).ok, true);
+  const text = planText(x.narr, [x.line, startLine(x)]);
+  const opts = { waveId: 'W-A', digest: waveDigest, runId: 'r1', now: NOW };
+  assert.deepEqual(codes(B.startCheckInRepo(text, { runId: 'r1', now: NOW, repo: REPO })), [], 'the shared check passes with the retained evidence');
+  assert.deepEqual(W.checkPlanBinding(text, { ...opts, repo: REPO }), { ok: true, reason: null, plan_digest: x.D });
+  const mf = { wave_id: 'W-A', tickets: [{ key: 'T-1', run_id: 'r1', worktree: REPO, plan: 'p.md' }] };
+  assert.equal(W.checkBinding(mf, waveDigest, { 'T-1': text }, { now: NOW }).tickets['T-1'].ok, true, 'checkBinding passes each ticket its own worktree');
+  const tampered = text.replace('scope: src/a', 'scope: src/b');
+  const r = W.checkPlanBinding(tampered, { ...opts, repo: REPO });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /^start_check_failed:.*start_digest_stale/, 'an appendix edit changes the narrative digest');
+});

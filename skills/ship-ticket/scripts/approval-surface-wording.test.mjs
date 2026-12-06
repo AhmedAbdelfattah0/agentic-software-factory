@@ -26,7 +26,7 @@ test('the old terminal-only approval phrases appear nowhere in the skill tree or
 
 test('the printed constants state the qualified-surface rule and name exactly the three surfaces', () => {
   for (const c of [S.APPROVAL_CAVEAT, S.NOT_VERIFIED_REPORT]) assert.match(c, /qualified approval surface/);
-  assert.equal(S.APPROVAL_CAVEAT, 'Byte verification only: this does not prove what the owner saw and does not authorize execution. Native ExitPlanMode approval remains mandatory, and it is valid only when given on a qualified approval surface: one that shows the complete, untruncated plan and does not let raw HTML hide or run content (Claude Code terminal, Claude Desktop, Plannotator\'s Approve action). Browser, GitHub and editor previews are never valid approval surfaces.');
+  assert.equal(S.APPROVAL_CAVEAT, 'The scope record classifies paths against the approved plan only: it does not prove what the owner saw and does not authorize execution. Native ExitPlanMode approval remains mandatory, and it is valid only when given on a qualified approval surface: one that shows the complete, untruncated plan and does not let raw HTML hide or run content (Claude Code terminal, Claude Desktop, Plannotator\'s Approve action). Browser, GitHub and editor previews are never valid approval surfaces.');
   assert.equal(S.NOT_VERIFIED_REPORT, 'scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build');
 });
 
@@ -46,11 +46,19 @@ test('plan.md, review.md and ship.md carry the qualified-surface rule, the repor
   for (const [n, t] of [['plan', plan], ['review', review], ['ship', ship]]) assert.ok(t.includes(S.NOT_VERIFIED_REPORT), `${n} carries the fail-closed report`);
 });
 
-test('the approved plan text itself carries the scope-contract block and the debate-dispositions line', () => {
+test('placement: the machine content is part of the approved plan text, in its technical Appendix, never restated or quoted a second time', () => {
   const plan = flat('references/plan.md'), skill = flat('SKILL.md');
-  assert.ok(plan.includes('The bytes the owner approves are the plan text: the `scope-contract` block and the `debate-dispositions-v1:` line must be in the plan itself, not only in chat, so a surface that shows only the plan shows them.'));
-  assert.ok(plan.includes('The four-backtick quote in the ExitPlanMode text is the input `--verify-quote` byte-compares with the plan block (a FAIL blocks SHIP); what the owner approves is the plan text.'));
+  assert.ok(plan.includes('The bytes the owner approves are the plan text: the technical Appendix, with the `scope-contract` block and the `debate-dispositions-v1:` line, is part of the plan itself, not only of chat, so a surface that shows only the plan shows them, and the START digest binds all of it.'));
   assert.ok(skill.includes('The `debate-dispositions-v1:` line must also be in the plan text itself, so a surface that shows only the plan shows it.'));
+  const raw = read('references/plan.md');
+  const template = raw.slice(raw.indexOf('# Plan — <TICKET>'), raw.indexOf('<!-- RUN-STATE:BEGIN -->'));
+  const appendixAt = template.indexOf('\n## Appendix');
+  assert.ok(appendixAt > 0, 'the template has the Appendix heading');
+  for (const needle of ['```scope-contract', 'debate-dispositions-v1:', 'security-pairs sha256:', '<!-- security-plan:']) {
+    const at = template.indexOf(needle);
+    assert.ok(at > appendixAt, `${needle} is placed after the Appendix heading (index ${at} vs ${appendixAt})`);
+  }
+  assert.ok(!/sha256:|scope-contract/.test(template.slice(template.indexOf('## 1. What'), appendixAt)), 'sections 1 to 6 hold no hash and no machine block');
 });
 
 test('approval_surface is documented as optional, recorded only, never evidence, with its exact values and compatibility rule', () => {

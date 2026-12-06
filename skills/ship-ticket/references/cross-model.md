@@ -371,7 +371,7 @@ digest, state `attestation_sha256` in the text accompanying `ExitPlanMode`; STAR
 records it as `debate_attestation_sha256` and `start-check` re-verifies it. The ExitPlanMode text also quotes the `debate-dispositions-v1:` line verbatim beside that hash, so the owner approves exactly the bytes the checker reads. A debate_policy 2 narrative may hold only single-line HTML comments: every `<!--` outside the RUN-STATE body must close with `-->` on the same line (`debate_narrative_hidden_markup`), so no comment can hide another line; the mandated `<!-- security-plan: ... -->` line is single-line. Residual: other ways to hide text in a rendered Markdown view (collapsed HTML, styling) are not scanned; the debate-dispositions line and the scope block carried in the plan text itself, and the host's native presentation, are the control. Named vectors include collapsed HTML (`<details>`), `<div hidden>`, `<style>`, and a pure-Markdown multi-line link-reference title (`[x]: /u '` … `'`) that can hide a column-1 line in a rendered view. Present
 outstanding choices through the normal native approval; unresolved product,
 security or scope decisions must be explicit in that request. Never invent
-consensus or promise an objectively best plan.
+consensus or promise an objectively best plan. Planning runs without owner steps: the Factory never asks the owner for permission to enter Plan Mode, start a review or a debate, revise the plan or move between planning stages; only the final, internally validated plan is presented, once, through ExitPlanMode.
 
 After approval and before START, copy the bundle byte-for-byte to the retained
 locator `<git-common-dir>/ai-skills/ship-ticket/debate/<TICKET>/<debate-id>/` (every

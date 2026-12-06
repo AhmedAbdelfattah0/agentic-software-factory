@@ -518,7 +518,7 @@ refuses a node that reads what a transitive dependent writes (`dag_read_write_de
 refusal it prints before presenting the plan
 ([references/security-risk.md](references/security-risk.md) section 6).
 
-There is exactly one plan approval. Once it is approved and the host permits
+There is exactly one plan approval. Planning runs without owner steps: the Factory never asks the owner for permission to enter Plan Mode, start a review or a debate, revise the plan or move between planning stages; only the final, internally validated plan is presented, once, through ExitPlanMode. Once it is approved and the host permits
 implementation, transition to **CONTINUE** and execute after-approval actions immediately.
 Never ask the user to also say “go”, “continue”, or “confirm”. In the headless
 fallback, the first explicit approval of the presented reconciled plan has the
@@ -898,9 +898,9 @@ then needs its own plan approval, as stated below:
   set, proof, `debate_policy: 2` and its Planning Debate) and the branch. **Status: the owner
   approved this authority in principle, but it is NOT operational: a recorded autonomy
 limitation (one owner approval per corrective plan), not completed autonomous recovery.** It cannot be carried by
-  documentation alone: the qualified-surface rule and SHIP's `contract --verify-quote` need the
-  saved quote of an approved `ExitPlanMode` request ([references/plan.md](references/plan.md),
-  [references/review.md](references/review.md), [references/ship.md](references/ship.md)), and a
+  documentation alone: the qualified-surface rule needs an approved `ExitPlanMode` request
+  ([references/plan.md](references/plan.md), [references/review.md](references/review.md),
+  [references/ship.md](references/ship.md)), and a
   corrective plan discovered after the batch is not covered by the unified plan
   ([references/sprint.md](references/sprint.md)). Until the approval-surface verification is
   changed by an explicit owner decision, a corrective plan is presented through `ExitPlanMode`

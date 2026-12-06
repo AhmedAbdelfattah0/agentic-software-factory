@@ -170,7 +170,7 @@ test('RC-1 headline rules are pinned: native Plan Mode approval, section 3b, the
   }
   assert.ok(plan.includes('**Only `ExitPlanMode` approves.** Chat text, an `AskUserQuestion` answer and a typed "approve" are not plan approval'));
   assert.ok(skill.includes('A chat reply, an `AskUserQuestion` answer or the gap question\'s answer is never that approval.'));
-  assert.ok(plan.includes('### 3b. Impact and check applicability'));
+  assert.ok(plan.includes('### Appendix 3b. Impact and check applicability'));
   assert.ok(plan.includes('| Component / flow / dependency touched | Risk (technical · security · business · data-integrity · regression) | Check that covers it (test type, security control id, review skill or gate) | Runs when | Re-runs when | Status |'));
   assert.ok(plan.includes('**Status vocabulary:** `verified`, `partially verified`, `unverified`, `failed` (it ran and did not pass), `not applicable`'));
   assert.ok(plan.includes('anything other than `verified` or `not applicable` (`planned`, `partially verified`, `unverified`, `failed`) is a security exception: it blocks SHIP'));

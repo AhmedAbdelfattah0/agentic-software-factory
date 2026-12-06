@@ -1604,6 +1604,9 @@ function cmdValidate() {
 // `scope` limits each term to the skills that can legitimately be talking about
 // it, plus the repo guidance files. A term with no scope applies everywhere.
 const RETIRED_VOCABULARY = [
+  // ASTF-163 (B40): the START digest binds the whole narrative; the scope block is not restated as a second hash or a saved quote.
+  [/--verify-quote\b|\bcontract body: sha256\b|\bsaved quote block\b/g,
+    'ASTF-163: SHIP no longer verifies a quoted scope block or a restated contract hash; the approved plan digest binds the block', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
   // D10 (owner, 2026-11-28): execution duration is passive telemetry; no deadline, watchdog or time ceiling stops work.
   [/\benforce(?:s)? its deadline and cancel\b|\bSet the watchdog to the remaining ceiling\b|\benforceable primary-review deadlines? missing\b|\bverified\s+deadline\/cancellation route\b|\bdeadline\/cancellation capability\b/gi,
     'D10: execution duration is passive telemetry; no review deadline, watchdog or cancellation route is required', ['ship-ticket', 'AGENTS.md', 'CLAUDE.md']],
