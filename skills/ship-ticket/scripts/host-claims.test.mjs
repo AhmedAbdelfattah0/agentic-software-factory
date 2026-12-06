@@ -186,7 +186,7 @@ test('guard: no age-based deletion, release only when the group is gone, persist
   const { claim, bindClaim, releaseClaim } = await store();
   const r = await claim({ dir, opId: 'suite', cls: 'heavy', resources: SLOT(dir) });
   assert.equal(r.admit, true);
-  const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(p.pid));
   const { leaderStart } = await import('./engine-quiesce.mjs');
   await bindClaim({ dir, opId: 'suite', pgid: p.pid, leaderStart: leaderStart(p.pid) });
@@ -302,7 +302,7 @@ test('m2 a labelled claim whose group dies between the outside probe and the loc
   const dir = tmp(t);
   const label = { owner: 'ownr', run: 'run-m2' };
   // The record's group looks ALIVE to the outside probe (so no Docker verdict is taken) and GONE under the lock.
-  const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(p.pid));
   const { leaderStart } = await import('./engine-quiesce.mjs');
   mkdirSync(join(dir, 'claims'), { recursive: true });
@@ -341,7 +341,7 @@ test('R3-e a record rewritten between the reclaim verdict and the unlink is NOT 
   assert.ok(await waitUntil(() => !groupAlive(r.pgid)));
   const file = join(dir, 'claims', 'moving.json');
   // An out-of-protocol writer (same-user, not holding the lock) rebinds the record to a live group while the reconciler judges it.
-  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  const live = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(live.pid));
   let rewrote = false;
   const isAlive = (pgid) => {

@@ -43,7 +43,7 @@ const world = JSON.parse(fs.readFileSync(path.join(W, 'world.json'), 'utf8'));
 const beh = (world.behaviour[key] || {})[sub];
 fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringify({ kind: sub, ticket: key, pid: process.pid, argv: a,
   ...(sub === 'gate review' ? (() => { const i = JSON.parse(fs.readFileSync(flag('input'), 'utf8')); return { review_kind: i.kind, rx: i.review_execution }; })() : {}) }) + '\n');
-if (beh === 'hang') { setInterval(() => {}, 1e6); return; }
+if (beh === 'hang') { setTimeout(() => {}, 9e5); return; }
 if (beh === 'held') process.exit(75);
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
@@ -54,9 +54,9 @@ if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.e
 if (sub === 'drive' && beh && Array.isArray(beh.judgments_once)) { const f = path.join(W, 'judged_once-' + key); if (!fs.existsSync(f)) {
   fs.writeFileSync(f, '1'); const S0 = JSON.parse(fs.readFileSync(path.join(W, 'state', key + '.json'), 'utf8'));
   process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: beh.judgments_once, seq: S0.seq })); process.exit(2); } }
-if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref();
+if (beh === 'linger') require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { stdio: 'ignore' }).unref();
 // D10: a lingering descendant AND no valid result (the engine refused before doing anything): the strict path stays.
-if (beh === 'linger_lock') { require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' }).unref(); process.stderr.write('run-engine: lock_held'); process.exit(1); }
+if (beh === 'linger_lock') { require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { stdio: 'ignore' }).unref(); process.stderr.write('run-engine: lock_held'); process.exit(1); }
 const sf = path.join(W, 'state', key + '.json');
 const S = JSON.parse(fs.readFileSync(sf, 'utf8'));
 const save = () => { fs.writeFileSync(sf + '.tmp', JSON.stringify(S)); fs.renameSync(sf + '.tmp', sf); };
@@ -126,7 +126,7 @@ process.stdin.on('end', () => {
       : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out), ...((beh.report_model || {})[leg] ? { usage: { input_tokens: 1 }, modelUsage: Object.fromEntries([].concat(beh.report_model[leg]).map((m) => [m, { inputTokens: 1 }])) } : {}) }));
   };
   const slow = leg === 'second' && (beh.second_provider || {})[provider] === 'hang' ? 'hang' : (beh.slow || {})[leg];
-  if (slow === 'hang') setInterval(() => {}, 1e6); else setTimeout(finish, slow || 0);
+  if (slow === 'hang') setTimeout(() => {}, 9e5); else setTimeout(finish, slow || 0);
 });
 `;
 
@@ -241,7 +241,7 @@ export function crashHooks(spec) {
     writeFileSync(file, String(hits));
     if (hits !== Number(n)) return;
     writeFileSync(join(process.env.SUP_WORLD, 'killed'), `${name}:${n}`);
-    if (mode === 'hang') { writeFileSync(join(process.env.SUP_WORLD, 'hung'), String(process.pid)); setInterval(() => {}, 1e6); await new Promise(() => {}); }
+    if (mode === 'hang') { writeFileSync(join(process.env.SUP_WORLD, 'hung'), String(process.pid)); setTimeout(() => {}, 9e5); await new Promise(() => {}); }
     process.kill(process.pid, 'SIGKILL');
   } };
 }

@@ -7,6 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as SP from './security-plan.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
 const leaf = (fact, value, op = 'is') => ({ fact, op, value });
 const B = (v) => leaf('boundaries', v, 'includes');
@@ -36,7 +37,7 @@ export const GATED = {
     ctl('VAPT-WEB-01', '[NN]', { any: [B('rendering-sink')] }, { 'request-handler': `request-handler ${R}`, 'outbound-data': `outbound-data ${R}` }),
   ],
 };
-export const writeCatalog = (obj) => { const p = join(mkdtempSync(join(tmpdir(), 'secobl-')), 'controls.json'); writeFileSync(p, JSON.stringify(obj, null, 2)); return p; };
+export const writeCatalog = (obj) => { const p = join(tmpDir('secobl-'), 'controls.json'); writeFileSync(p, JSON.stringify(obj, null, 2)); return p; };
 export const GATED_PATH = writeCatalog(GATED);
 export const gated = () => SP.loadCatalog({ catalogPath: GATED_PATH });
 export const TRUE3 = { persistent_write: true, session_context: true, outbound_message: true };

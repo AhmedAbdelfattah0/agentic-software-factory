@@ -91,6 +91,10 @@ jobs:
           skills/ship-ticket/scripts/docker-lifecycle.test.mjs
           skills/ship-ticket/scripts/carrier-usage.test.mjs
           skills/ship-ticket/scripts/candidate-id.test.mjs
+          skills/ship-ticket/scripts/workspace-cleanup.test.mjs
+          skills/ship-ticket/scripts/supervisor-cleanup.test.mjs
+          skills/ship-ticket/scripts/lib/test-tmp.test.mjs
+          skills/ship-ticket/scripts/lib/copy-guard.test.mjs
           skills/ship-ticket/scripts/usage.test.mjs
           skills/ship-ticket/scripts/token-budget-passive.test.mjs
           skills/ship-ticket/scripts/counter-limits-passive.test.mjs

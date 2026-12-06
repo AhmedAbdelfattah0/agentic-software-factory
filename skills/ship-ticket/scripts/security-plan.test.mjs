@@ -14,6 +14,7 @@ import * as EVAL from '../../vapt/controls.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs'; // test-only parity check; the module itself imports no engine file
 import { scoreSelector } from '../../vapt/fixtures/selector.mjs';
 import * as OB from './security-obligations.test-helper.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 const GC = OB.gated();
 
 const SCRIPT = fileURLToPath(new URL('./security-plan.mjs', import.meta.url));
@@ -24,7 +25,7 @@ const scenarios = readJson('fixtures/scenarios.json');
 const labels = readJson('fixtures/labels.json');
 const ledger = readJson('fixtures/disagreements.json');
 const manifest = readJson('fixtures/manifest.json');
-const tmp = () => mkdtempSync(join(tmpdir(), 'secplan-'));
+const tmp = () => tmpDir('secplan-');
 const unknownish = (v) => v === undefined || v === null || v === 'unknown';
 
 // ---- synthetic catalog ----
@@ -861,7 +862,7 @@ test('AC2 a keyword match alone creates a signal and never selects a control', (
 });
 
 test('AC3 a re-check that finds no change writes nothing to disk', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'secplan-ac3-'));
+  const dir = tmpDir('secplan-ac3-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const snapshot = (root) => {
     const out = {};
@@ -960,8 +961,8 @@ test('meta: SECURITY_CODES equals the codes with a refusing case, each with an a
       () => SP.verifyMatrix([{ boundary_id: 'A', control_id: 'VAPT-API-01', disposition: 'proven' }], { surfaces: ['A'], controls: ['VAPT-API-01'] })],
     surface_inventory_incomplete: [() => SP.reassess(OB.reIn3(GC, { files: [{ path: 'src/routes/new.ts' }] })),
       () => SP.reassess(OB.reIn3(GC, { files: [{ path: 'src/routes/new.ts' }], inventory: [OB.surf('N', 'request-handler', 'src/routes/new.ts')] }))],
-    citation_missing: [() => SP.verifyCitations(SP.parsePlanSecurityBlock(OB.planOf(OB.approved3(GC))), { root: mkdtempSync(join(tmpdir(), 'cite-')) }),
-      () => SP.verifyCitations(SP.parsePlanSecurityBlock(OB.planOf(OB.approved3(GC))), { root: mkdtempSync(join(tmpdir(), 'cite-')), pending: ['src'] })],
+    citation_missing: [() => SP.verifyCitations(SP.parsePlanSecurityBlock(OB.planOf(OB.approved3(GC))), { root: tmpDir('cite-') }),
+      () => SP.verifyCitations(SP.parsePlanSecurityBlock(OB.planOf(OB.approved3(GC))), { root: tmpDir('cite-'), pending: ['src'] })],
   };
   assert.deepEqual([...SP.SECURITY_CODES].sort(), Object.keys(rows).sort());
   for (const [code, [refuse, accept]] of Object.entries(rows)) {

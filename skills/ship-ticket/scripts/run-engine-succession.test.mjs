@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { POSIX, fixture, withOrigin, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups (Windows quiescence is unknown)';
 /** win32: symlinks need privileges, there is no exec bit, and file systems are case-insensitive by default (D-RED export semantics are POSIX-only). */
@@ -652,13 +653,16 @@ test('R1-2 (MAJOR-2) gate red killed during a setup step: re-entry refuses runne
       { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }] });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   const inp = join(fx.root, 'red-in.json'); writeFileSync(inp, JSON.stringify({ node: 'r', command: 'unit' }));
+  // the killed runner's export root is the engine's own recorded leftover (S.succession.red_trees); this test never re-enters to let the engine remove it
+  let leftovers = []; // read while the state still exists: the fixture's own teardown removes it first
+  t.after(() => { for (const p of leftovers) rmSync(p, { recursive: true, force: true }); rmSync(marks, { recursive: true, force: true }); });
   const c = fx.spawnCli('gate red', { input: inp });
   const started = () => readdirSync(marks).filter(f => f.startsWith('m-'));
   for (let i = 0; i < 300 && !started().length; i++) await new Promise(r => setTimeout(r, 100));
   assert.equal(started().length, 1, 'the setup step started');
   for (let i = 0; i < 100 && !stateOf(fx).attempts.some(a => a.setup === 0 && a.status === 'running'); i++) await new Promise(r => setTimeout(r, 100));
   c.kill('SIGKILL'); await new Promise(r => c.on('exit', r));
-  const before = stateOf(fx);
+  const before = stateOf(fx); leftovers = before.succession?.red_trees ?? [];
   const holder = before.locks['db:main'];
   assert.ok(holder && before.attempts.find(a => a.attempt_id === holder)?.setup === 0, 'the killed setup holds db:main');
   refused(fx.gate('red', { node: 'r', command: 'unit' }), 'runner_alive');
@@ -780,7 +784,7 @@ test('R2-3 (m10, PROBE-B) RED left without base_commit (a kill between gateRed\'
 
 test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used by a bare setup command; HOME and TMPDIR are pinned inside the export root', { skip: SKIP }, (t) => {
   const out = join(realpathSync(tmpdir()), `pr4b-r24-${process.pid}-${Date.now()}.json`);
-  t.after(() => { try { spawnSync('rm', ['-f', out]); } catch { /* none */ } });
+  t.after(() => { try { rmSync(out, { force: true }); } catch { /* none */ } });
   const { fx } = run(t, { config: { ...PIN, succession: { version: 1 }, redEnvironment: { setup: [{ cmd: 'pr4b-tool', args: [] }] } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   const bin = join(fx.repo, 'node_modules', '.bin'), sys = join(fx.root, 'sysbin'), mark = join(fx.root, 'candidate-tool-ran');
@@ -801,7 +805,7 @@ test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used b
 
 test('R2-5 (m11, m14) the raw-blob export fails closed on case-fold collisions, a symlink ancestor and .GIT; it verifies the exec bit', { skip: FS_SKIP }, async (t) => {
   const { exportBaseTree } = await import('./engine-succession.mjs');
-  const T = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-exp-')));
+  const T = tmpDir('pr4b-exp-');
   t.after(() => spawnSync('rm', ['-rf', T]));
   let n = 0;
   const tree = (ents) => {
@@ -1009,7 +1013,7 @@ for (const sp of ['README.md', './README.md', './/README.md'])
 
 test('RC-TABLE the same file in four spellings reaches every overlay consumer with one canonical path and identical outcomes', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-canon-')));
+  const repo = tmpDir('pr4b-canon-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1087,7 +1091,7 @@ test('RD-M2 a tracked directory replaced by a symlink to an ignored directory: R
 
 test('RD-NFD an NFD spelling of a base-tracked non-ASCII file is the same path as its NFC spelling for every consumer; NUL is refused by code', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-nfd-')));
+  const repo = tmpDir('pr4b-nfd-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', '-c', 'core.precomposeunicode=true', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1117,7 +1121,7 @@ test('RE-EXCL a pinned-excluded file (untracked session-log.md) never supplies R
 
 test('RE-NFD-OWN an NFD spelling in a dependent\'s writes cannot bypass the implementation exclusion', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-nfdown-')));
+  const repo = tmpDir('pr4b-nfdown-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1132,7 +1136,7 @@ test('RE-NFD-OWN an NFD spelling in a dependent\'s writes cannot bypass the impl
 
 test('RE-TOCTOU bytes that change between the candidate listing and the read are refused (red_input_changed)', { skip: FS_SKIP }, async (t) => {
   const { candidateReader } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-toctou-')));
+  const repo = tmpDir('pr4b-toctou-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q'); writeFileSync(join(repo, 'base.txt'), 'b\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');
@@ -1180,7 +1184,7 @@ test('RF-CRLF a Git-clean base spec checked out with CRLF (core.autocrlf) is not
 
 test('RF-ANCESTOR freshness uses the same reader: a listed helper whose ancestor directory became a symlink is no longer the recorded digest', { skip: FS_SKIP }, async (t) => {
   const { candidateReader } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-anc-')));
+  const repo = tmpDir('pr4b-anc-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q'); mkdirSync(join(repo, 'spec', 'lib'), { recursive: true }); writeFileSync(join(repo, 'spec', 'lib', 'h.mjs'), 'v1\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');

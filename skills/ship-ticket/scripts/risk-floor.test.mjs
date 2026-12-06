@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as RF from './risk-floor.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./risk-floor.mjs', import.meta.url));
 const NIX = { skip: process.platform === 'win32' && 'windows: no control characters in file names, no exec bit, no unprivileged symlinks' };
@@ -20,7 +21,7 @@ const DECL = { version: 1, classes: [
   { name: 'schema', floor: 'ELEVATED', globs: ['db/migrations/**', '*.sql'] }] };
 const DECL_PATH = '.ship-ticket/risk-paths.json';
 function repo(files = { 'README.md': 'x\n' }, decl = DECL) {
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'rfrepo-')));
+  const dir = tmpDir('rfrepo-');
   G(dir, 'init', '-q', '-b', 'main');
   const all = decl ? { ...files, [DECL_PATH]: JSON.stringify(decl) } : files;
   for (const [p, c] of Object.entries(all)) { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), c); }
@@ -32,7 +33,7 @@ const chk = (r, paths, claimed = 'STANDARD', ai = 'STANDARD') => RF.check({ repo
 const line = (r) => `risk_floor: risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${r.base.slice(0, 12)}; head=planned; declaration=none`;
 const re = (r, head, claimed = 'STANDARD', ai = 'STANDARD', recordedLine = line(r)) => RF.reassess({ repo: r.dir, base: r.base, head, recordedLine, claimed, ai });
 const cli = (args, input) => run(args, input);
-const tmpFile = (bytes) => { const f = join(realpathSync.native(mkdtempSync(join(tmpdir(), 'rfp-'))), 'p.json'); writeFileSync(f, bytes); return f; };
+const tmpFile = (bytes) => { const f = join(tmpDir('rfp-'), 'p.json'); writeFileSync(f, bytes); return f; };
 
 // ---- globs ----
 test('glob semantics: ** spans segments, * stays in a segment, no-slash patterns match at any depth', () => {
