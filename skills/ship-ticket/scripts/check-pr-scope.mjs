@@ -385,7 +385,7 @@ export function planFormatProblems(text) {
   // a labelled item the owner reads in plain words: `Label:` (bold, or after a list marker) followed by real prose, on the
   // line or on the next one. One positive rule, not a list of bad shapes: comments and tags are removed, then the value
   // must hold at least two words, no TBD-style filler, and a leading none/n/a/nothing needs a reason of its own.
-  const NEIGHBOUR = /^(?:acceptance|security|decisions?|not in|rejected|risks?|open questions?)[\w &/-]{0,40}:/i;
+  const NEIGHBOUR = /^(?:acceptance criteria|security considerations|decisions? for (?:the )?owner|not in (?:this )?ticket|rejected alternatives?|risks(?: & unknowns)?|open questions?)\s*:/i;
   const wordsIn = (v) => v.replace(/<[^>]*>?/g, ' ').split(/[^\p{L}\p{N}'/-]+/u).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
   const labelled = (n, label) => {
     const b = sec(n) ? bodyOf(sec(n)) : null;
@@ -396,7 +396,7 @@ export function planFormatProblems(text) {
     const at = rows.findIndex((l) => head.test(l));
     if (at < 0) return false;
     let v = head.exec(rows[at])[1].trim();
-    if (!v) { v = rows.slice(at + 1).find((l) => l) ?? ''; if (NEIGHBOUR.test(v)) return false; }
+    if (!v) { v = rows.slice(at + 1).find((l) => l) ?? ''; if (NEIGHBOUR.test(v.replace(/-/g, ' '))) return false; }
     v = plain(v);
     if (/^[|>#]/.test(v)) return false;
     const bare = /^(?:none|n\/a|nothing)\b[\s:.,;\u2014\u2013-]*(.*)$/i.exec(v);
