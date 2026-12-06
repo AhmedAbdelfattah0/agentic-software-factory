@@ -297,6 +297,19 @@ verification, tracker closure and cleanup. This limitation ends with ASTF-158 (B
 "Execute and verify native deployment obligations"); until then a required
 deployment keeps the item open for the owner.
 
+**Local cleanup (BRD 15.7, 15.8).** When a ticket is SHIPPED (manual delivery: the pull
+request is published and its required CI passed; automatic: merged) and no deployment is
+left to verify, the supervisor tick removes its local work tree and branch, once, through
+`scripts/workspace-cleanup.mjs`: it archives the run's records (`run-engine archive`, so the
+state, engine log and usage ledger outlive the work tree), runs `git worktree remove`
+without `--force`, then `git branch -d` (`-D` only when the remote branch was just verified
+to hold the same commit). It preserves and defers while the tree is dirty or untracked
+files exist, HEAD is not the recorded pushed commit, the remote does not hold the branch,
+the ticket has a live operation, or another unshipped ticket depends on it; a deferred
+cleanup is retried every tick and an interrupted one resumes. The remote branch and the open
+pull request are never touched. A required (or unknown) deployment keeps the local work
+until ASTF-158. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
+
 Each ticket has exactly one closer. The PR links every ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
 a merge never closes an item by itself. Under Automatic Merge with no required

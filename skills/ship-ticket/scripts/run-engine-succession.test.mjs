@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { POSIX, fixture, withOrigin, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups (Windows quiescence is unknown)';
 /** win32: symlinks need privileges, there is no exec bit, and file systems are case-insensitive by default (D-RED export semantics are POSIX-only). */
@@ -801,7 +802,7 @@ test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used b
 
 test('R2-5 (m11, m14) the raw-blob export fails closed on case-fold collisions, a symlink ancestor and .GIT; it verifies the exec bit', { skip: FS_SKIP }, async (t) => {
   const { exportBaseTree } = await import('./engine-succession.mjs');
-  const T = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-exp-')));
+  const T = tmpDir('pr4b-exp-');
   t.after(() => spawnSync('rm', ['-rf', T]));
   let n = 0;
   const tree = (ents) => {
@@ -1009,7 +1010,7 @@ for (const sp of ['README.md', './README.md', './/README.md'])
 
 test('RC-TABLE the same file in four spellings reaches every overlay consumer with one canonical path and identical outcomes', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-canon-')));
+  const repo = tmpDir('pr4b-canon-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1087,7 +1088,7 @@ test('RD-M2 a tracked directory replaced by a symlink to an ignored directory: R
 
 test('RD-NFD an NFD spelling of a base-tracked non-ASCII file is the same path as its NFC spelling for every consumer; NUL is refused by code', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-nfd-')));
+  const repo = tmpDir('pr4b-nfd-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', '-c', 'core.precomposeunicode=true', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1117,7 +1118,7 @@ test('RE-EXCL a pinned-excluded file (untracked session-log.md) never supplies R
 
 test('RE-NFD-OWN an NFD spelling in a dependent\'s writes cannot bypass the implementation exclusion', { skip: FS_SKIP }, async (t) => {
   const { redOverlay } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-nfdown-')));
+  const repo = tmpDir('pr4b-nfdown-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q');
@@ -1132,7 +1133,7 @@ test('RE-NFD-OWN an NFD spelling in a dependent\'s writes cannot bypass the impl
 
 test('RE-TOCTOU bytes that change between the candidate listing and the read are refused (red_input_changed)', { skip: FS_SKIP }, async (t) => {
   const { candidateReader } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-toctou-')));
+  const repo = tmpDir('pr4b-toctou-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q'); writeFileSync(join(repo, 'base.txt'), 'b\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');
@@ -1180,7 +1181,7 @@ test('RF-CRLF a Git-clean base spec checked out with CRLF (core.autocrlf) is not
 
 test('RF-ANCESTOR freshness uses the same reader: a listed helper whose ancestor directory became a symlink is no longer the recorded digest', { skip: FS_SKIP }, async (t) => {
   const { candidateReader } = await import('./engine-succession.mjs');
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'pr4b-anc-')));
+  const repo = tmpDir('pr4b-anc-');
   t.after(() => spawnSync('rm', ['-rf', repo]));
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q'); mkdirSync(join(repo, 'spec', 'lib'), { recursive: true }); writeFileSync(join(repo, 'spec', 'lib', 'h.mjs'), 'v1\n'); git('add', '-A'); git('commit', '-q', '-m', 'base');

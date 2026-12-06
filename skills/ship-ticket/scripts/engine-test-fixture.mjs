@@ -89,7 +89,7 @@ function finish() {
   if (b.report !== undefined) out.result = 'done\\n\\n\\u0060\\u0060\\u0060ship-ticket-report\\n' + JSON.stringify({ tests: [], red_seen: [], blockers: [], needs_outside_ownership: [], ...b.report }) + '\\n\\u0060\\u0060\\u0060';
   process.stdout.write(JSON.stringify(b.apiMs === undefined ? out : { ...out, duration_api_ms: b.apiMs, num_turns: 3 }));
 }
-if (b.hang) setInterval(() => {}, 1000);
+if (b.hang) setTimeout(() => {}, 9e5);
 else if (b.delayMs) setTimeout(finish, b.delayMs);
 else if (b.waitFor) { const t = setInterval(() => { if (existsSync(b.waitFor)) { clearInterval(t); finish(); } }, 50); }
 else finish();

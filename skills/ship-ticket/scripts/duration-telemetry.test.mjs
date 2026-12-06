@@ -100,7 +100,7 @@ test('D10 compat: a state written before D10 with timed_out attempts, late_envel
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test('D10 R1-A the leftover exception needs an ATTRIBUTABLE group: a recovery settle of a valid result whose group identity is unknown stays strict (no signal, locks kept)', { skip: WIN_SKIP }, async (t) => {
-  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  const live = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => { try { process.kill(-live.pid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(await waitUntil(() => pidAlive(live.pid), 5000));
   // a reused-looking leader (another start time recorded): groupIdentity 'unknown', never signalled

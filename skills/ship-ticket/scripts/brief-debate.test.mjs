@@ -614,7 +614,7 @@ if (mode === 'helper') spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 
 const rid = (/^request_id: (\\S+)$/m.exec(brief) || [])[1] || '';
 if (/sleep/.test(brief)) {
   if (mode === 'fail-before-spawn') { write({ status: 'failed', exitCode: 1, error: 'spawn codex ENOENT' }); process.exit(1); }
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   child.unref();
   writeFileSync(join(out, 'pids'), process.pid + ' ' + child.pid);
   const ms = Number(String(timeout).replace(/s$/, '')) * 1000;

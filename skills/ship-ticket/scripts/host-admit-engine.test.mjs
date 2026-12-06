@@ -222,7 +222,7 @@ test('A1 unknown identity: an unsettled attempt whose group cannot be attributed
   const { leaderStart } = await import('./engine-quiesce.mjs');
   const { hostname } = await import('node:os');
   // An attempt in the run's EXISTING S1 records: launched, its leader start recorded wrong (a reused or unreadable identity).
-  const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(p.pid));
   const stateFile = join(runDir, 'state.json');
   const RUN = { run_id: 'run-1', created_at: '2026-11-28T00:00:00.000Z' };
@@ -368,7 +368,7 @@ test('R4 (round 2, Codex MAJOR) proofFor keys on the run identity: A retired, B 
   const L = await proofLayout(t);
   const { spawn } = await import('node:child_process');
   const { leaderStart } = await import('./engine-quiesce.mjs');
-  const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9e5)'], { detached: true, stdio: 'ignore' });
   t.after(() => killGroup(p.pid));
   const liveB = { attempt_id: 'att-b', status: 'launched', pgid: p.pid, leader_start: leaderStart(p.pid) };
   // (1) A still running: the matching LIVE state with a live attempt keeps A charged

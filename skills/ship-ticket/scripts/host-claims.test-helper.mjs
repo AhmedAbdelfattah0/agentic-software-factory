@@ -24,7 +24,7 @@ import { isEntrypoint } from './harness.mjs';
 /** The shared resource every default claimer and the tests' `heavy()` probe contend for. */
 export const SLOT = (dir) => [{ resource: join(dir, 'slot'), mode: 'W' }];
 
-const hang = () => setInterval(() => {}, 1 << 30);
+const hang = () => setTimeout(() => {}, 9e5);
 /** The result file appears complete or not at all (the parent polls for it): temp write, then rename. */
 const put = (file, text) => { writeFileSync(file + '.tmp', text); renameSync(file + '.tmp', file); };
 
@@ -55,7 +55,7 @@ async function main() {
   }
   if (o.mode === 'bind-then-exit') {
     const { leaderStart } = await import('./engine-quiesce.mjs');
-    const child = spawn(process.execPath, ['-e', o.hold ? 'setInterval(() => {}, 1 << 30)' : ''], { detached: true, stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', o.hold ? 'setTimeout(() => {}, 9e5)' : ''], { detached: true, stdio: 'ignore' });
     child.unref();
     const start = o.leaderStart ?? leaderStart(child.pid);
     await bindClaim({ dir: o.dir, opId: o.opId, pgid: child.pid, leaderStart: start });

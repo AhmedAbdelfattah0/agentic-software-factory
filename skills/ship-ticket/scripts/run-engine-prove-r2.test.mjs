@@ -32,7 +32,7 @@ function declareHold(fx) {
   const started = join(fx.root, 'held'), hold = join(fx.root, 'hold');
   mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true });
   writeFileSync(join(fx.repo, '.ship-ticket', 't0.json'), J({ checks: [{ name: 'hold', kind: 'other', timeout_ms: 600000,
-    cmd: [NODE, '-e', `const fs=require('fs');fs.writeFileSync(${J(started)}, '');fs.existsSync(${J(hold)}) && setInterval(() => {}, 1000)`] }] }));
+    cmd: [NODE, '-e', `const fs=require('fs');fs.writeFileSync(${J(started)}, '');fs.existsSync(${J(hold)}) && setTimeout(() => {}, 9e5)`] }] }));
   git(fx.repo, 'add', '-A'); git(fx.repo, 'commit', '-q', '-m', 'declare early checks');
   return { started, hold };
 }
