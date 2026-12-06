@@ -126,15 +126,19 @@ export function routeModel(phase, node) {
   const risk = node.risk ?? [];
   assert(Array.isArray(risk) && risk.every(r => HIGH_RISK.has(r)), 'unknown risk label (allowed: ' + [...HIGH_RISK].join(', ') + ')');
   if (risk.length) return 'strong';
-  // ASTF-138 (BRD 4.1-4.3): the task's recorded severity (risk-floor `classification.severity`) routes independently of complexity; a reclassified-up task is routed up.
+  // ASTF-138/139 (BRD 4.1-4.3): the recorded severity routes by ROLE, never one tier for every operation. ELEVATED puts the
+  // assurance roles (PROVE adversarial work, REPAIR of reviewed defects) on the strong tier; implementation and the other
+  // phases follow complexity, but a sensitive task is never routed to the economy tier. REVIEW is strong above.
   assert(node.severity === undefined || ['STANDARD', 'ELEVATED'].includes(node.severity), 'severity must be STANDARD or ELEVATED');
-  if (node.severity === 'ELEVATED') return 'strong';
+  const elevated = node.severity === 'ELEVATED';
+  if (elevated && (phase === 'PROVE' || phase === 'REPAIR')) return 'strong';
   if (node.complexity === 'high') return 'strong';
+  let tier;
   if (node.model) {
     assert(VALID_MODELS.has(node.model), 'invalid model tier');
-    return node.model;
-  }
-  return node.complexity === 'low' ? 'economy' : 'inherit';
+    tier = node.model;
+  } else tier = node.complexity === 'low' ? 'economy' : 'inherit';
+  return elevated && tier === 'economy' ? 'inherit' : tier;
 }
 
 /**
