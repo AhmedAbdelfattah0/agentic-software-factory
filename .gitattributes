@@ -7,3 +7,6 @@ skills/ship-ticket/vendor/** -text
 # a core.autocrlf checkout (Windows) has the same bytes, hence the same digest, as every other OS (the file's bytes are unchanged).
 skills/vapt/controls.json text eol=lf
 skills/ship-ticket/scripts/security-plan-legacy.golden.json text eol=lf
+# The vapt selection fixtures are verified against manifest.json sha256 of their raw bytes: pin LF so a core.autocrlf checkout (Windows) hashes the same.
+skills/vapt/fixtures/*.json text eol=lf
+skills/vapt/fixtures/provenance/*.json text eol=lf

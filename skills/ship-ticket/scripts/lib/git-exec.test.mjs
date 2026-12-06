@@ -2336,6 +2336,8 @@ test('T4a grammar (round 7): every member name is audited: none is a decoder on 
 });
 
 // [form, the refusal reason it must raise in place, top level only]: grammar counterexamples injected into the real sources.
+const PARSE = { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true };
+const prng = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const GRAMMAR_INJECT = [
   ['Object.freeze = (x) => x;', /assignment target/], ['Function ||= 0;', /operator \|\|=/], ["{ const r__ = new Request('x'); }", /free identifier Request/],
   ["fetch('x');", /free identifier fetch/], ["{ const o__ = {}; const k__ = 'toString'; o__[k__] = 1; }", /assignment target/],
@@ -2564,8 +2566,6 @@ test('T4a: the test-only check flags each leg: relative, folded, template, file:
 });
 
 /** Deterministic PRNG (mulberry32) for the seeded property test. */
-const prng = (seed) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-const PARSE = { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true };
 // [form, the rule it must raise in place, top level only (an import)]: the listed forms and the reviewer escapes.
 const INJECT = [
   ['b.toString()', 'decoder-api'], ["b['toLocaleString']()", 'decoder-api'], ['new TextDecoder()', 'decoder-lossy'], ['b\n  .toString()', 'decoder-api'],

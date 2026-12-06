@@ -357,7 +357,7 @@ function importCarrier(options, started, root, timestamp) {
   if (result.schema !== 'delegate-relay.result.v1' || !tool
     || !['completed', 'failed', 'timeout', 'aborted', 'claude_unavailable', 'codex_unavailable'].includes(result.status)
     || typeof result.workdir !== 'string' || !existsSync(result.workdir)
-    || realpathSync(result.workdir) !== realpathSync(root) || !readOnly) {
+    || realpathSync.native(result.workdir) !== realpathSync.native(root) || !readOnly) {
     fail('unsupported carrier result or mismatched repository/read-only binding');
   }
   const start = Date.parse(result.startedAt), end = Date.parse(result.finishedAt);

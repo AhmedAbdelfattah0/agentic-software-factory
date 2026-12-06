@@ -208,7 +208,7 @@ test('BRD 6.2 and 5.8-5.9: no per-ticket Plan Mode cycle, and no hash restated t
   for (const f of ['scripts/brief.mjs']) assert.ok(!readFileSync(join(SKILL, f), 'utf8').includes('stated at ExitPlanMode'), `${f} still names the retired approval-text hash`);
   assert.ok(!cross.includes('state `attestation_sha256` in the text accompanying `ExitPlanMode`') && !skill.includes('in the text accompanying `ExitPlanMode`'));
   assert.ok(cross.includes('the attestation hash is not restated to the owner') && skill.includes('No hash is restated in the approval text'));
-  const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8');
+  const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(raw.includes('Acceptance criteria:\n- <a checkable statement of what must be true when this is done>'), 'the template asks for acceptance criteria in section 3');
   assert.ok(raw.includes('Security considerations: <who or what could abuse or break this'), 'the template asks for security considerations in section 5');
 });
