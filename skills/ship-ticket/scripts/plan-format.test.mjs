@@ -138,3 +138,35 @@ test('the hash restatement and --verify-quote are gone from the whole skill and 
     for (const n of gone) assert.ok(!text.includes(n), `${f} still names ${n}`);
   }
 });
+
+test('lint refuses what the review found: unfilled cells, duplicate or hidden headings, pipe rows without a table rule, unplanned test types, machine content before section 1', () => {
+  const tbl = (rows) => ['## 4. Scenarios', '| Scenario | Expected outcome | Covered by |', '|---|---|---|', ...rows];
+  assert.ok(codes(narrative('T1', { replace: { 4: tbl(['| <an empty search result> | <shown> | unit |']) } })).includes('plan_placeholder_left'));
+  assert.ok(codes(narrative('T1', { replace: { 2: ['## 2. How it works today', 'TBD'] } })).includes('plan_section_empty'));
+  assert.ok(codes(narrative('T1').replace('## 3. How it will work', '## 3. How it will work\nx\n\n## 3. How it will work')).includes('plan_section_duplicate'));
+  assert.ok(codes(narrative('T1').replace('## Appendix', '<!--\n## Appendix\n-->\n## Notes')).includes('plan_appendix_missing'));
+  assert.ok(codes(narrative('T1', { replace: { 4: ['## 4. Scenarios', '| empty input | refused | unit |'] } })).includes('plan_scenarios_missing'));
+  assert.ok(codes(narrative('T1', { replace: { 4: tbl(['| empty input | refused | performance |']) } })).includes('plan_scenario_unplanned_test'));
+  assert.deepEqual(codes(narrative('T1', { replace: { 6: ['## 6. Test plan', '| Type | What it shows | Scenarios covered |', '|---|---|---|', '| `unit` | message | empty input |', '| security | caller | unauthenticated caller |'] } })), []);
+  assert.ok(codes(`security-pairs sha256:${'b'.repeat(64)}\n\n${narrative('T1')}`).includes('plan_machine_content_outside_appendix'));
+  const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8');
+  const template = raw.slice(raw.indexOf('# Plan — <TICKET>'), raw.indexOf('<!-- RUN-STATE:BEGIN -->'));
+  assert.ok(codes(template).includes('plan_placeholder_left'), 'the unfilled template itself never passes the lint');
+});
+
+test('one consolidated batch file: each ticket plan extracted byte for byte from it keeps its digest and binds to the wave', () => {
+  const tickets = ['T1', 'T2'].map((key) => ({ key, plan: `.specs/plans/${key}.md`, run_id: `run-${key}`, worktree: `/work/${key}`, branch: `feat/${key}`, deps: [], dep_mode: 'merged', resources: [] }));
+  const parsed = W.parseManifest(`${JSON.stringify({ schema: 'ship-ticket-wave-v2', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, tickets }, null, 2)}\n`);
+  const wave = { id: 'W-A', digest: parsed.digest };
+  const staged = Object.fromEntries(tickets.map(({ key }) => [key, narrative(key, { wave })]));
+  const table = tickets.map(({ key }) => `| ${key} | ${B.planDigest(`${staged[key]}${[BEGIN, END, ''].join('\n')}`)} |`).join('\n');
+  const unified = `# Batch plan\n\n| Ticket | Narrative digest |\n|---|---|\n${table}\n\n${tickets.map(({ key }) => `<!-- ticket ${key} -->\n${staged[key]}<!-- end ${key} -->\n`).join('\n')}`;
+  const plans = {};
+  for (const { key } of tickets) {
+    const extracted = unified.slice(unified.indexOf(`<!-- ticket ${key} -->\n`) + `<!-- ticket ${key} -->\n`.length, unified.indexOf(`<!-- end ${key} -->`));
+    assert.equal(extracted, staged[key], 'byte for byte');
+    assert.ok(unified.includes(`| ${key} | ${B.planDigest(`${extracted}${[BEGIN, END, ''].join('\n')}`)} |`), 'the digest table matches the extract');
+    plans[key] = withState(extracted, key);
+  }
+  assert.equal(W.checkBinding(parsed.manifest, parsed.digest, plans, { now: Date.parse('2026-11-02T00:00:00Z') }).ok, true);
+});

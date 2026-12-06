@@ -237,7 +237,7 @@ const capList = (items) => (items.length > LIST_MAX ? [...items.slice(0, LIST_MA
 const overflowLine = (x) => `… and ${x[OVERFLOW]} more (the full list is in the run's records)`;
 const isOverflow = (x) => isObj(x) && OVERFLOW in x;
 const joinCapped = (items, sep) => items.map((x) => (isOverflow(x) ? overflowLine(x) : x)).join(sep);
-// the plan template's own headings (plan.md: "## 1. What & why", "## 3. Risks & unknowns") first, then common synonyms
+// the plan template's own headings (plan.md: "## 1. What & why", "## 5. Risks & unknowns") first, then common synonyms
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
 const firstSection = (planText, res) => { for (const re of res) { const x = planSection(planText, re); if (x) return x; } return ''; };

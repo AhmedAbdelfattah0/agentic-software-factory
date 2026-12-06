@@ -237,7 +237,6 @@ export function validateContract(c) {
 
 export const OPENER = '```scope-contract';
 export const CLOSER = '```';
-/** The ExitPlanMode quote wraps the block in a FOUR-backtick fence (three would be closed by the block's own closer). */
 /** Every C0 and C1 control except TAB and LF (CR only before LF), DEL, U+2028/2029 and BOM: refused anywhere in the file. */
 const FORBIDDEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029\ufeff]|\r(?!\n)/;
 const BLANK = /^[ \t]*$/;
@@ -342,8 +341,18 @@ const OWNER_SECTIONS = [
 const APPENDIX = /^appendix\b/i;
 /** BRD 5.6 test types (`e2e` is the short form of end-to-end). */
 export const TEST_TYPES = Object.freeze(['unit', 'integration', 'end-to-end', 'e2e', 'regression', 'security', 'adversarial', 'database', 'performance', 'acceptance']);
-const MACHINE_LINE = /^(scope-contract|debate-dispositions-v1:|security-pairs\s|<!-- security-plan:|<!-- debate-attestation)|sha256:[0-9a-f]{64}/i;
-const tableRows = (body) => body.filter((l) => /^\s*\|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim())).filter((r) => !r.every((c) => /^:?-{2,}:?$/.test(c))).slice(1);
+const MACHINE_LINE = /^(```|scope-contract|debate-dispositions-v1:|security-pairs\s|<!-- security-plan:|<!-- debate-attestation|wave:)|sha256:[0-9a-f]{64}/i;
+/** The first Markdown table of a section: `{ header, rows, ruled }` (`ruled`: the header is followed by a `---` separator row). */
+function firstTable(body) {
+  const at = body.findIndex((l) => /^\s*\|/.test(l));
+  if (at < 0) return { header: null, rows: [], ruled: false };
+  const block = [];
+  for (let i = at; i < body.length && /^\s*\|/.test(body[i]); i++) block.push(body[i].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()));
+  const ruled = block.length > 1 && block[1].every((c) => /^:?-{2,}:?$/.test(c));
+  return { header: block[0], rows: ruled ? block.slice(2) : [], ruled };
+}
+/** A placeholder is an unfilled template slot: an angle-bracket text, or a bare TBD/TODO. */
+const isPlaceholder = (t) => /^<[^>]*>$/.test(t.trim()) || /^(tbd|todo|to be decided)\.?$/i.test(t.trim());
 
 /**
  * The plan-format check of `lint` (not of START or SHIP: an older plan keeps its approved shape). Returns [{ code, message }].
@@ -354,32 +363,43 @@ const tableRows = (body) => body.filter((l) => /^\s*\|/.test(l)).map((l) => l.tr
 export function planFormatProblems(text) {
   const problems = [], add = (code, message) => problems.push({ code, message });
   const end = text.indexOf(BEGIN), lines = (end < 0 ? text : text.slice(0, end)).split(/\r?\n/);
-  const heads = lines.flatMap((l, i) => (/^## /.test(l) ? [{ i, t: l.slice(3).trim() }] : []));
+  let inComment = false;
+  const heads = lines.flatMap((l, i) => { const was = inComment; if (/<!--/.test(l) && !/-->/.test(l)) inComment = true; if (/-->/.test(l)) inComment = false; return !was && /^## /.test(l) ? [{ i, t: l.slice(3).trim() }] : []; });
   const found = OWNER_SECTIONS.map(([n, re, name]) => ({ n, name, at: heads.find((h) => re.test(h.t)) }));
   const appendix = heads.find((h) => APPENDIX.test(h.t));
+  for (const [n, re] of [...OWNER_SECTIONS.map(([k, r]) => [k, r]), ['Appendix', APPENDIX]]) if (heads.filter((h) => re.test(h.t)).length > 1) add('plan_section_duplicate', `the plan has more than one ${n === 'Appendix' ? 'Appendix' : `section ${n}`} heading`);
   for (const f of found) if (!f.at) add('plan_section_missing', `the plan has no \`## ${f.n}. ${f.name}\` section`);
   if (!appendix) add('plan_appendix_missing', 'the plan has no `## Appendix` section holding the machine content (scope contract, security pairs, debate dispositions)');
   const present = found.filter((f) => f.at);
   if (present.some((f, k) => k > 0 && f.at.i < present[k - 1].at.i) || (appendix && present.some((f) => f.at.i > appendix.i))) add('plan_section_order', 'sections 1 to 6 come in order, then the Appendix');
   const bodyOf = (f) => { const next = heads.find((h) => h.i > f.at.i); return lines.slice(f.at.i + 1, next ? next.i : lines.length); };
-  const real = (b) => b.filter((l) => l.trim() && !/^<[^>]*>$/.test(l.trim()));
+  const real = (b) => b.filter((l) => l.trim() && !isPlaceholder(l) && !/^<!--.*-->$/.test(l.trim()));
   for (const f of present) {
     const b = bodyOf(f);
     if (!real(b).length) add('plan_section_empty', `section ${f.n} (${f.name}) is empty or only a placeholder`);
-    if (b.some((l) => MACHINE_LINE.test(l.trim()))) add('plan_machine_content_outside_appendix', `section ${f.n} (${f.name}) holds machine content (a block, a hash or a digest); it belongs in the Appendix`);
+    if (b.some((l) => l.includes('<') && l.trim().split('|').some((c) => isPlaceholder(c) && c.trim().length > 0) && /^\s*\|/.test(l))) add('plan_placeholder_left', `section ${f.n} (${f.name}) still holds an unfilled template cell`);
   }
+  // machine content anywhere before the Appendix (the preamble and sections 1 to 6 alike)
+  const limit = appendix ? appendix.i : lines.length;
+  if (lines.slice(0, limit).some((l) => MACHINE_LINE.test(l.trim()))) add('plan_machine_content_outside_appendix', 'a block, a hash, a digest or a wave line stands before the Appendix; it belongs in the Appendix');
   const sec = (n) => present.find((f) => f.n === n);
   if (sec('4')) {
-    const rows = tableRows(bodyOf(sec('4')));
-    if (!rows.length) add('plan_scenarios_missing', 'section 4 (Scenarios) needs a table: scenario, expected outcome, covered by');
-    else if (rows.some((r) => r.length < 3 || r.some((c) => !c))) add('plan_scenario_unproven', 'every scenario row needs a scenario, an expected outcome and what covers it');
+    const { rows } = firstTable(bodyOf(sec('4')));
+    if (!rows.length) add('plan_scenarios_missing', 'section 4 (Scenarios) needs a Markdown table (with its --- row): scenario, expected outcome, covered by');
+    else if (rows.some((r) => r.length < 3 || r.some((c) => !c || isPlaceholder(c)))) add('plan_scenario_unproven', 'every scenario row needs a scenario, an expected outcome and what covers it');
   }
   if (sec('6')) {
-    const rows = tableRows(bodyOf(sec('6')));
-    if (!rows.length) add('plan_test_plan_missing', 'section 6 (Test plan) needs a table: type, what it shows, scenarios covered');
+    const { rows } = firstTable(bodyOf(sec('6')));
+    if (!rows.length) add('plan_test_plan_missing', 'section 6 (Test plan) needs a Markdown table (with its --- row): type, what it shows, scenarios covered');
     else {
-      const bad = rows.filter((r) => !TEST_TYPES.includes(String(r[0]).toLowerCase()) || r.length < 3 || r.some((c) => !c));
+      const typeOf = (r) => String(r[0]).replace(/[`*_]/g, '').trim().toLowerCase();
+      const bad = rows.filter((r) => !TEST_TYPES.includes(typeOf(r)) || r.length < 3 || r.some((c) => !c || isPlaceholder(c)));
       if (bad.length) add('plan_test_plan_untyped', `every test row needs one of the types ${TEST_TYPES.join(', ')}, what it shows and the scenarios it covers`);
+      else if (sec('4')) {
+        const planned = new Set(rows.map(typeOf));
+        const unplanned = firstTable(bodyOf(sec('4'))).rows.flatMap((r) => String(r[2]).toLowerCase().match(/\b(?:unit|integration|end-to-end|e2e|regression|security|adversarial|database|performance|acceptance)\b/g) ?? []).filter((x) => !planned.has(x));
+        if (unplanned.length) add('plan_scenario_unplanned_test', `a scenario names a test type the test plan does not list: ${[...new Set(unplanned)].join(', ')}`);
+      }
     }
   }
   const opener = lines.indexOf(OPENER);

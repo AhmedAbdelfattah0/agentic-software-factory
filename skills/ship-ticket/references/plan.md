@@ -257,7 +257,7 @@ apply is left out, not padded. Every row names what proves it.>
 Not applicable: <type>: <one-line reason>, ...
 
 ## Appendix — technical details (for builders and reviewers; approved with this plan)
-<Everything below is part of the one approved plan: the START digest binds the whole narrative, so editing any line here voids the approval. Machine content (the scope contract, security pairs, debate dispositions, digests, the batch's `wave:` line) lives only here, never in sections 1 to 6. Other documents refer to these sections as section 2, 3a, 3b, 7 and 8 of the plan; they mean Appendix 2, 3a, 3b, 7 and 8.>
+<Everything below is part of the one approved plan: the START digest binds the whole narrative, so editing any line here voids the approval. Machine content (the scope contract, security pairs, debate dispositions, digests, the batch's `wave:` line) lives only here, never in sections 1 to 6. Other documents refer to these sections as section 3a, 3b, 7 and 8 of the plan; they mean Appendix 3a, 3b, 7 and 8. The lint (`check-pr-scope.mjs lint`) checks the shape: the six sections in order, a scenario table and a typed test plan with no unfilled cell, and no machine content before the Appendix. It does not read prose, so plain words and no file paths in sections 1 to 6 stay the writer's and the reviewers' duty.>
 
 ### Appendix 1. Shape and review profile
 **Shape:** <FE / BE / full-stack> · security-sensitive: <yes/no> · review:
@@ -584,7 +584,7 @@ guesses is worse than serialising.
 ## Formatting rules that keep it readable
 
 - **Section 1 is the approval surface.** A reader should be able to approve from
-  sections 1–3, plus any *rejected blocker* row in section 7, in under a minute.
+  sections 1–6 (what changes, scenarios and the test plan), plus any *rejected blocker* row in Appendix 7, in under a minute.
 - **Plain words in the Step column** — "Build the login form", not "Instantiate
   the auth presentational component per NG-ARCH-03". Rule IDs belong in the
   contract, not here.
