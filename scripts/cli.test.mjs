@@ -942,6 +942,14 @@ test('validate rejects retired vocabulary in a repo guidance file', (t) => {
   assert.match(r.out, /❌ AGENTS\.md:1 uses retired 'GATE 1'/);
 });
 
+test('validate rejects a reference to the retired review-rounds ledger script in a repo guidance file', (t) => {
+  const w = validWorld(t);
+  put(join(w.lib, 'AGENTS.md'), 'Run node scripts/review-rounds.mjs check before merging.\n');
+  const r = w.validate();
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /❌ AGENTS\.md:1 uses retired 'review-rounds\.mjs'/);
+});
+
 test('a guidance line that says the term is retired is not flagged, the same term elsewhere is', (t) => {
   const w = validWorld(t);
   put(join(w.lib, 'AGENTS.md'), 'GATE 1 was removed long ago.\nPass the GATE 1 first.\n');

@@ -13,7 +13,6 @@ asserts the behaviour and `validate.yml` runs it. The CI workflow is
 | Engine harness suites (gates, run engine, carrier, brief, candidate id, host claims, wording tests) | Job `harness`, ubuntu, macOS and Windows on Node 22; some engine tests are skipped on Windows |
 | Engine property, seeded and mutation suites | Job `engine-properties`, ubuntu only |
 | `vapt` control catalog consistency | `skills/vapt/controls.test.mjs` |
-| Review-rounds ledger for this repository's pull requests | `scripts/review-rounds.test.mjs` |
 
 ## Covered by tests, not yet exercised on a real ticket
 
