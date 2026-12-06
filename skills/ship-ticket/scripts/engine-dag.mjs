@@ -363,6 +363,10 @@ export function validateEngineDag(doc, { ticket } = {}) {
     if (!NODE_PHASES.includes(n.phase ?? 'BUILD')) bad(`node ${n.id}: phase must be ${NODE_PHASES.join('|')} (REVIEW is never dispatched; REPAIR only from a review record)`);
     if (typeof n.promptFile !== 'string') bad(`node ${n.id}: promptFile required`);
     for (const k of ['othersOwned', 'evidence', 'redSpecs']) if (n[k] !== undefined && !Array.isArray(n[k])) bad(`node ${n.id}: ${k} must be an array`);
+    // ASTF-152 (BRD 9.8, 21.6): the Engine records RED by itself (`next` names `gate red` with no input specs), so every pin names its spec.
+    // A plain path (`"spec/a.test.mjs"`) only bounded which files a model-supplied spec list could name: with no model input it can never reach RED.
+    for (const r of n.redSpecs ?? []) if (!isObj(r) || typeof r.file !== 'string' || typeof r.name !== 'string' || !r.file || !r.name)
+      bad(`node ${n.id}: every redSpecs entry must be a named spec { file, name } (a plain path cannot reach RED: the Engine supplies the specs, never a model)`);
     for (const r of (n.redSpecs ?? []).filter(isObj)) if (r.kind !== undefined && !SPEC_KINDS.has(r.kind)) bad(`node ${n.id}: redSpecs kind must be one of ${[...SPEC_KINDS].join(', ')}`);
     return { deps: [], reads: [], writes: [], othersOwned: [], resources: [], risk: [], complexity: 'medium', modelTier: 'inherit',
       estimatedMemoryMb: 0, phase: 'BUILD', evidence: [], redSpecs: [], ...n };
@@ -651,8 +655,8 @@ export function gateInput(kind, doc) {
 }
 
 /**
- * RED specs pinned by the DAG node: `{file,name}` entries are used as-is (input specs, if any,
- * must equal them); plain path entries only bound which files input specs may name.
+ * RED specs pinned by the DAG node: its `{file,name}` entries, used as-is (input specs, if any, must equal them).
+ * ASTF-152: a plain path entry no longer exists (validateEngineDag refuses it): the Engine supplies the specs, never a model.
  */
 export function pinnedSpecs(node, specs, addendumSpecs) {
   // A trusted SECURITY_ADDENDUM's named specs for this node are the pin source when given (gate red --addendum).
@@ -667,9 +671,7 @@ export function pinnedSpecs(node, specs, addendumSpecs) {
     if (specs && JSON.stringify(specs) !== JSON.stringify(named)) return { code: 'spec_unpinned', reason: 'input specs differ from the DAG redSpecs' };
     return { specs: named };
   }
-  const files = pinned.filter(p => typeof p === 'string');
-  if (specs && specs.every(s => files.includes(s.file))) return { specs };
-  return { code: 'spec_unpinned', reason: `RED specs must name files declared in node ${node.id} redSpecs` };
+  return { code: 'spec_unpinned', reason: `node ${node.id} declares no named redSpecs entry { file, name }` };
 }
 
 /** The RED runner the input selects among the DAG's formatted testCommands (the only one when unnamed). */
@@ -698,7 +700,7 @@ export function redRunnersFor(config, node) {
  */
 export const boundRiskEvidence = (S, list, exists, stale = () => true) => list.map(e => ({ ...e,
   // ASTF-184 (BRD 9.7, 14.4): a *-spec kind is satisfied only by an accepted RED of a named spec that declares that same kind and file
-  // the kind comes from the bound DAG's named pin, never from the evidence (a plain-path pin lets gate input carry any extra key)
+  // the kind comes from the bound DAG's named pin, never from the evidence (gate input cannot carry a kind)
   red_accepted: Object.values(S.gates?.red ?? {}).some(ev => !stale(ev) && (S.nodes?.[ev.node]?.redSpecs ?? []).some(p => isObj(p) && p.file === e.path && p.kind === e.kind
     && (ev.specs ?? []).some(s => s.file === p.file && s.name === p.name))),
   exists: typeof e.path === 'string' && e.path.length > 0 && exists(e.path) }));

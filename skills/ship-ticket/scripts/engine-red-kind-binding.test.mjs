@@ -66,15 +66,21 @@ test('K4 an unknown kind on a redSpecs entry is refused at init', { skip: WIN_SK
   assert.match(r.stdout + r.stderr, /redSpecs kind must be one of/);
 });
 
-test('K5 a plain-path pin plus input specs that claim kinds earns no kind credit', { skip: WIN_SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, config: { width: 1, riskLabels: ['payments'], testCommands: { unit: TAP } },
+test('K5 a named pin without kinds plus input specs that claim kinds earns no kind credit; a plain-path pin is refused at init (ASTF-152)', { skip: WIN_SKIP }, (t) => {
+  const plain = fixture(t, { commit: true, config: { width: 1, riskLabels: ['payments'], testCommands: { unit: TAP } },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: [SPEC] }], behaviour: { api: { write: { [SPEC]: two('false') } } } });
+  const refused = plain.cli('init', { dag: plain.dagFile });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /dag_invalid.*named spec \{ file, name \}/, 'the plain path is named as the cause');
+  const fx = fixture(t, { commit: true, config: { width: 1, riskLabels: ['payments'], testCommands: { unit: TAP } },
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: [{ file: SPEC, name: 'failure' }, { file: SPEC, name: 'replay' }] }], behaviour: { api: { write: { [SPEC]: two('false') } } } });
   spawnSync('git', ['add', '-A'], { cwd: fx.repo });
   spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'fixture base'], { cwd: fx.repo });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
   assert.equal(fx.cli('drive').status, 0, 'drive');
   const specs = [{ file: SPEC, name: 'failure', kind: 'failure-path-spec' }, { file: SPEC, name: 'replay', kind: 'idempotency-spec' }];
-  assert.equal(fx.gate('red', { node: 'api', command: 'unit', specs }).out?.code, 'red_accepted');
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit', specs }).out?.code, 'spec_unpinned', 'input specs that differ from the named pins (here: they claim kinds) are refused');
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted', 'the pinned named specs, as `next` names the command');
   assert.deepEqual(missing(fx), KINDS);
 });
 

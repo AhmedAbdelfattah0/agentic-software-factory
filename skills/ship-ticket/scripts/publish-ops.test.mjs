@@ -15,7 +15,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { tick, publishTicket, verifyRemoteBase } from './supervisor.mjs';
+import { tick, run as runSupervisor, verifyRemoteBase } from './supervisor.mjs';
 import { fixture, withOrigin, passReview } from './engine-test-fixture.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
@@ -25,7 +25,7 @@ const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
 import { durablePaths } from './lib/run-placement.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
+import { CODEX_ROUTE, makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -556,7 +556,10 @@ test('publication before exact-candidate review PASS + SHIP_READY is refused: ne
   assert.equal(effects(w.dir).filter((e) => /^(git|gh):/.test(e.kind)).length, 0);
   assert.equal(Object.keys(J.ops).length, 0);
   const u = pubWorld(t, { state: { base: undefined } });
-  assert.equal((await settleAll(u.dir)).blocked.T1.code, 'publish_target_unbound', 'an identity-unbound run is never published');
+  // ASTF-152: a run with no pinned base identity is no longer refused; its target is resolved ONCE from the work tree and bound in the wave journal
+  const Ju = await settleAll(u.dir);
+  assert.equal(Ju.blocked.T1, undefined, 'an identity-less run with a named base is bound, not Blocked');
+  assert.deepEqual(Ju.publish_targets?.T1, { remote: 'origin', identity: IDENTITY, base: 'main', verified: true }, 'bound once from the work tree');
 });
 
 test('a diverged remote branch is Blocked push_requires_force: no push attempt at all, the remote ref untouched', { skip: SKIP }, async (t) => {
@@ -953,13 +956,34 @@ test('rearm clears the probe budget: three scattered non-quiescent settles durin
 // the plan template's real headings (plan.md "## 1. What & why", "## 3. Risks & unknowns") and its RUN-STATE block
 const PLAN_155 = '# Widget: add a\n\n## 1. What & why (read this first)\n\nAdd the widget a. Fixes:#12; closes acme/other#3.\n\n```sh\n# a shell comment, not a heading\n```\n\n'
   + '## 2. Design\n\nx\n\n## 3. Risks & unknowns\n\nNo Windows run. ASTF-1 #in-review #time 1h\n\n<!-- RUN-STATE:BEGIN -->\n{"type":"START","note":"## 1. What & why leaked"}\n<!-- RUN-STATE:END -->\n';
-/** The single-ticket publish entry on a pubWorld ticket (no wave tick): the real supervisor launch protocol, journal and children. */
-const publishOnce = (w, key = 'T1', over = {}, deps = {}) => publishTicket({ repo: w.tickets[key].wt, ticket: key, runId: `run-${key}`, last: join(w.dir, 'drive.json'),
-  stateDir: join(w.dir, 'pubstate'), ...over }, { ...worldDeps(w.dir), ...deps });
+/**
+ * ASTF-152 (BRD 9.1, a single task is a batch of one): the publication of ONE ticket is the wave tick of a one-ticket manifest
+ * (`publication: pull_request`) over the pubWorld. Ticks until the world settles, then reports the ticket's state as
+ * { code, out }: `published` (the journal's ship-ready record carries the publication), `blocked` (the ticket's journal Block;
+ * out.code), `parked` (the last tick's park of the ticket; out.parked and out.code are its code) or `publishing` (still going).
+ */
+async function publishOnce(w, key = 'T1', over = {}, max = 40) {
+  let last = '', out = null;
+  for (let i = 0; i < max; i++) {
+    await waitLive(w.dir);
+    out = (await tick(opts(w.dir), worldDeps(w.dir, over))).out;
+    await waitLive(w.dir);
+    const J = journal(w.dir);
+    const sig = JSON.stringify([Object.values(J?.ops ?? {}).map((o) => [o.op_id, o.state, o.probes]), J?.blocked, J?.ship_ready, effects(w.dir).filter((e) => e.kind !== 'gh:call').length]);
+    if (sig === last) break;
+    last = sig;
+  }
+  const J = journal(w.dir);
+  const rec = J?.ship_ready?.[key]?.publication;
+  if (rec) return { code: 0, out: { outcome: 'published', publication: rec } };
+  const b = J?.blocked?.[key];
+  if (b) return { code: 2, out: { outcome: 'blocked', code: b.code, reason: b.reason } };
+  const ticket = out?.tickets?.[key] ?? null;
+  if (ticket?.parked) return { code: 2, out: { outcome: 'parked', parked: ticket.parked, code: ticket.parked, ticket } };
+  return { code: 0, out: { outcome: 'publishing', ticket } };
+}
 const remoteHead = (w, key = 'T1') => sh(w.dir, '--git-dir', w.bare, 'rev-parse', `refs/heads/feat/${key}`);
 const prsOf = (w) => JSON.parse(readFileSync(join(w.dir, 'gh.json'), 'utf8')).prs;
-const pubDir = (w, key = 'T1') => { const d = join(w.dir, 'pubstate'); const n = existsSync(d) ? readdirSync(d).find((x) => x.startsWith(`publish.${key}.`)) : null; return n ? join(d, n) : null; };
-const pubJournal = (w, key = 'T1') => JSON.parse(readFileSync(join(pubDir(w, key), 'journal.json'), 'utf8'));
 
 test('ASTF-155 pure: the PR body carries objective, changes, verification, review, security and limitations from the plan and the engine records; deterministic; defused', async () => {
   // the review record as gate.mjs builds it (second_opinion_route, findings; no security field), the reassessment as engine-gates records it
@@ -1035,7 +1059,7 @@ test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the p
   const first = await publishOnce(w);
   assert.ok(existsSync(join(w.dir, 'killed')), 'the publication child was SIGKILLed after an effect (a real crash)');
   let r = first;
-  for (let i = 0; i < 4 && r.out.outcome !== 'published'; i++) r = await publishOnce(w); // resume: the orchestrator runs publish again
+  for (let i = 0; i < 4 && r.out.outcome !== 'published'; i++) r = await publishOnce(w); // resume: the next ticks
   assert.equal(r.code, 0, JSON.stringify(r.out));
   assert.equal(r.out.outcome, 'published');
   assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 1, 'exactly one push ATTEMPT (failed attempts counted too)');
@@ -1047,7 +1071,7 @@ test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the p
   assert.equal(pr.headRefOid, w.commit, 'head-bound');
   for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(pr.body.includes(h), h);
   assert.ok(!/\bFixes #12/.test(pr.body), 'defused');
-  const J = pubJournal(w);
+  const J = journal(w.dir);
   assert.equal(J.ship_ready.T1.publication.pr.number, pr.number, 'the delivery state is persisted in the journal');
   assert.equal(J.ship_ready.T1.publication.commit, w.commit);
   const prOp = Object.values(J.ops).find((o) => o.op === 'pr');
@@ -1061,31 +1085,46 @@ test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the p
   assert.deepEqual([again.code, again.out.outcome, count(w.dir, 'gh:create'), effects(w.dir).filter((e) => e.kind === 'git:push').length], [0, 'published', 1, 1]);
 });
 
-test('ASTF-155: a default run (no pinned base or identity) is published to the target bound once in its journal; a re-pointed remote is refused', { skip: SKIP }, async (t) => {
-  const w = pubWorld(t);
-  const S = readState(w.dir, 'T1');
+/** A run with no pinned base or repository identity (the default config): its target is resolved from its work tree (bindPublishTarget). */
+function unpin(w, key = 'T1') {
+  const S = readState(w.dir, key);
   delete S.base; delete S.ship_ready.base; delete S.freeze.base; delete S.config.pinnedBase;
   S.local_proof = { ...S.local_proof, inputs: { merge_base: w.base, base_commit: w.base } }; // ASTF-125 records the proof's merge base
-  writeState(w.dir, 'T1', S);
+  writeState(w.dir, key, S);
+  return S;
+}
+const BOUND = { remote: 'origin', identity: IDENTITY, base: 'main', verified: true };
+
+test('ASTF-155: a default run (no pinned base or identity) is published to the target bound once in the wave journal; a re-pointed remote parks the ticket and no second PR is made', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { kill_after: { push: 1 } } });
+  const S = unpin(w);
   assert.equal(publishTarget(S, { branch: 'feat/T1' }).ok, false, 'without a bound target the pure target is unbound');
-  const r = await publishOnce(w);
-  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out) + JSON.stringify(Object.values(pubJournal(w).ops).map((o) => [o.op, o.state, o.result?.outcome, o.wait?.cause, o.wait?.reason, o.failures])));
-  assert.deepEqual(pubJournal(w).binding.publish_target, { remote: 'origin', identity: IDENTITY, base: 'main' });
-  assert.equal(remoteHead(w), w.commit);
-  assert.equal(count(w.dir, 'gh:create'), 1);
+  await runTicks(w.dir, 1); // the first tick binds the target and launches the first publication op
+  assert.deepEqual(journal(w.dir).publish_targets?.T1, BOUND, 'bound once, from the work tree');
   sh(w.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
   const moved = await publishOnce(w);
-  assert.deepEqual([moved.code, moved.out.code], [2, 'publish_target_changed']);
+  assert.deepEqual([moved.out.outcome, moved.out.parked], ['parked', 'publish_target_changed'], JSON.stringify(moved.out));
+  assert.equal(count(w.dir, 'gh:create'), 0, 'no PR while the remote is re-pointed');
+  assert.equal(prsOf(w).length, 0);
+  assert.deepEqual(journal(w.dir).publish_targets.T1, BOUND, 'the bound target never changes');
+  sh(w.wt, 'remote', 'set-url', 'origin', URL); // restored: the next ticks resume
+  const r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.deepEqual(journal(w.dir).publish_targets.T1, BOUND);
+  assert.equal(remoteHead(w), w.commit);
   assert.equal(count(w.dir, 'gh:create'), 1);
+  assert.equal(prsOf(w).length, 1);
 });
 
-test('ASTF-155: a premature call writes nothing; dirty user work parks the commit check, is retained, and nothing is pushed', { skip: SKIP }, async (t) => {
+test('ASTF-155: a premature handoff writes nothing; dirty user work parks the commit check, is retained, and nothing is pushed', { skip: SKIP }, async (t) => {
   const p = pubWorld(t);
   const S = readState(p.dir, 'T1');
   writeState(p.dir, 'T1', { ...S, ship_ready: null });
   const r = await publishOnce(p);
-  assert.deepEqual([r.code, r.out.code], [2, 'publish_preconditions_unmet']);
-  assert.equal(pubDir(p), null, 'no journal, no Block before SHIP_READY');
+  assert.deepEqual([r.out.outcome, r.out.parked], ['parked', 'snapshot_moved'], JSON.stringify(r.out));
+  const Jp = journal(p.dir);
+  assert.deepEqual([Jp.blocked, Jp.publish_targets ?? null, Object.values(Jp.ops).filter((o) => o.ticket === 'T1').length], [{}, null, 0], 'no Block, no bound target, no op before SHIP_READY');
+  assert.deepEqual([pushes(p.dir).length, count(p.dir, 'gh:create')], [0, 0]);
   const d = pubWorld(t);
   writeFileSync(join(d.wt, 'src', 'scratch.txt'), 'the owner\'s unsaved work\n');
   const rd = await publishOnce(d);
@@ -1097,63 +1136,89 @@ test('ASTF-155: a premature call writes nothing; dirty user work parks the commi
 
 test('ASTF-155 refusals: an unapproved branch, a HEAD-measured run and a candidate change write nothing; a closing SHIP message parks before the push; a merge base outside the remote base is refused', { skip: SKIP }, async (t) => {
   const zero = (w) => effects(w.dir).filter((e) => /^(git:push|gh:create)$/.test(e.kind)).length;
-  const b = pubWorld(t);
-  for (const other of ['release', 'feat/T10']) { // a branch without the key, and a SIBLING key (T10 is not T1)
-    sh(b.wt, 'checkout', '-q', '-b', other, b.commit);
+  for (const other of ['release', 'feat/T10']) { // a manifest branch without the key, and a SIBLING key (T10 is not T1)
+    const b = pubWorld(t);
+    unpin(b);
+    const mf = JSON.parse(readFileSync(join(b.dir, 'manifest.json'), 'utf8'));
+    mf.tickets[0].branch = other;
+    writeFileSync(join(b.dir, 'manifest.json'), JSON.stringify(mf));
     const rb = await publishOnce(b);
-    assert.deepEqual([rb.code, rb.out.code, zero(b)], [2, 'publish_branch_unapproved', 0], other);
+    assert.deepEqual([rb.out.outcome, rb.out.code, zero(b)], ['blocked', 'publish_branch_unapproved', 0], other);
+    assert.equal(journal(b.dir).publish_targets?.T1, undefined, 'no target bound for an unapproved branch');
     assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, `refs/heads/${other}`), '', `${other} never reaches the remote`);
+    assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, 'refs/heads/feat/T1'), '', 'nor does the ticket branch');
   }
-  assert.equal(sh(b.wt, 'ls-remote', '--', b.bare, 'refs/heads/feat/T1'), '', 'nor does the ticket branch');
-  // a pinned run whose remote names another repository: refused BEFORE any journal (repairable), nothing pushed
+  // a pinned run whose work-tree remote names another repository: the push child refuses the identity; nothing reaches the remote
   const i = pubWorld(t);
   sh(i.wt, 'remote', 'set-url', 'origin', 'https://github.com/evil/widget.git');
   const ri = await publishOnce(i);
-  assert.deepEqual([ri.code, ri.out.code, zero(i)], [2, 'publish_identity_mismatch', 0]);
-  assert.equal(pubDir(i), null, 'no journal: restoring the remote is enough');
+  assert.notEqual(ri.out.outcome, 'published', JSON.stringify(ri.out));
+  assert.deepEqual([pushes(i.dir).length, count(i.dir, 'gh:create'), remoteRef(i.bare, 'refs/heads/feat/T1')], [0, 0, null], 'zero pushed');
+  assert.equal(prsOf(i).length, 0);
+  // a run measured against HEAD (no config.base, no config.pinnedBase) names no base: Blocked, nothing pushed
   const h = pubWorld(t);
-  const S = readState(h.dir, 'T1');
-  delete S.base; delete S.config.pinnedBase; delete S.config.base;
-  writeState(h.dir, 'T1', S);
+  const SH = readState(h.dir, 'T1');
+  delete SH.base; delete SH.config.pinnedBase; delete SH.config.base;
+  writeState(h.dir, 'T1', SH);
   const rh = await publishOnce(h);
-  assert.deepEqual([rh.code, rh.out.code, zero(h)], [2, 'publish_base_unnamed', 0]);
-  assert.equal(pubDir(h), null, 'no journal');
+  assert.deepEqual([rh.out.outcome, rh.out.code, zero(h)], ['blocked', 'publish_base_unnamed', 0]);
   const m = pubWorld(t);
   sh(m.wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--amend', '-m', 'T1: widget\n\nFixes #12');
   const rm = await publishOnce(m);
-  assert.deepEqual([rm.out.outcome, rm.out.cause ?? rm.out.code ?? null, zero(m)], ['parked', 'commit_message_closes', 0], JSON.stringify(rm.out));
-  // a successor candidate is not this journal's publication: refused, the recorded PR untouched
+  assert.deepEqual([rm.out.outcome, rm.out.ticket?.cause ?? rm.out.parked, zero(m)], ['parked', 'commit_message_closes', 0], JSON.stringify(rm.out));
+  // a successor candidate is not this publication: the recorded PR is left alone
   const c = pubWorld(t);
   assert.equal((await publishOnce(c)).out.outcome, 'published');
+  const recorded = journal(c.dir).ship_ready.T1.publication;
   const Y = 'd'.repeat(64), SC = readState(c.dir, 'T1');
   writeState(c.dir, 'T1', { ...SC, ship_ready: { ...SC.ship_ready, candidate_id: Y }, freeze: { ...SC.freeze, candidate: Y }, local_proof: { candidate_id: Y, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, // B59: a passing proof of Y
     review_chain: [{ review_execution: 'rx-2', kind: 'original', outcome: 'PASS', candidate_id: Y }] });
-  const rc = await publishOnce(c);
-  assert.deepEqual([rc.code, rc.out.code, count(c.dir, 'gh:create')], [2, 'publish_candidate_changed', 1]);
+  await runTicks(c.dir, 3);
+  assert.deepEqual(journal(c.dir).ship_ready.T1.publication, recorded, 'the recorded publication is untouched');
+  assert.deepEqual([count(c.dir, 'gh:create'), pushes(c.dir).length, prsOf(c).length], [1, 1, 1], 'no second push or PR for the successor');
   // the remote-base check of an unpinned run: a merge base the remote base branch does not contain is refused
   const v = pubWorld(t);
   sh(v.wt, 'checkout', '-q', '-b', 'local-only', v.base);
   writeFileSync(join(v.wt, 'local.txt'), 'never pushed\n');
   sh(v.wt, 'add', 'local.txt'); sh(v.wt, 'commit', '-q', '-m', 'local only');
   const local = sh(v.wt, 'rev-parse', 'HEAD');
+  sh(v.wt, 'checkout', '-q', 'feat/T1');
   assert.equal(verifyRemoteBase(v.wt, 'origin', 'main', local).code, 'publish_base_unverified');
   assert.equal(verifyRemoteBase(v.wt, 'origin', 'main', v.base).ok, true);
+  // ... and the tick parks such a run before any push
+  const SV = unpin(v);
+  SV.local_proof = { ...SV.local_proof, inputs: { merge_base: local, base_commit: local } };
+  writeState(v.dir, 'T1', SV);
+  const rv = await publishOnce(v);
+  assert.deepEqual([rv.out.outcome, rv.out.parked, zero(v)], ['parked', 'publish_base_unverified', 0], JSON.stringify(rv.out));
 });
 
-test('ASTF-155: the publish entry never waits unbounded: a group that is never proven gone returns `publishing` and releases the lock', { skip: SKIP }, async (t) => {
+test('ASTF-155: concurrent ticks on one journal never publish twice; a recorded publication survives a remote base that can no longer be read', { skip: SKIP }, async (t) => {
   const w = pubWorld(t);
-  const r = await publishOnce(w, 'T1', {}, { isAlive: () => true, publishWaitMs: 1500 });
-  assert.ok(['publishing', 'published'].includes(r.out.outcome), JSON.stringify(r.out));
-  const again = await publishOnce(w); // the lock was released: a second call runs (and settles what the first left)
-  assert.ok(['publishing', 'published', 'parked'].includes(again.out.outcome), JSON.stringify(again.out));
+  await Promise.all([tick(opts(w.dir), worldDeps(w.dir)), tick(opts(w.dir), worldDeps(w.dir))]); // one journal lock: one of them acts
+  const J = await settleAll(w.dir);
+  assert.equal(J.ship_ready.T1.publication.pr.number, 100, 'published');
+  assert.deepEqual([count(w.dir, 'gh:create'), pushes(w.dir).length, prsOf(w).length], [1, 1, 1], 'one push, one PR despite the concurrent ticks');
+  // an unpinned run's recorded publication stays recorded when the remote base can no longer be read
+  const u = pubWorld(t);
+  unpin(u);
+  assert.equal((await publishOnce(u)).out.outcome, 'published');
+  const recorded = journal(u.dir).ship_ready.T1.publication;
+  sh(u.bare, 'branch', '-m', 'main', 'trunk'); // the remote base renamed: unreadable as `main` now
+  await runTicks(u.dir, 3);
+  const again = await publishOnce(u);
+  assert.deepEqual([again.code, again.out.outcome], [0, 'published'], JSON.stringify(again.out));
+  assert.deepEqual(journal(u.dir).ship_ready.T1.publication, recorded);
+  assert.deepEqual([count(u.dir, 'gh:create'), pushes(u.dir).length, prsOf(u).length], [1, 1, 1], 'no new push or PR');
 });
+
 
 // ------------------------------------------------------------------------------------------------- ASTF-155 end to end on a REAL engine run
 
 const SPEC_155 = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('fails on assertion', () => { assert.equal(existsSync('src/p.txt'), true); });\n`;
 const TAP_155 = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
 for (const [label, config, github] of [['named base (unpinned)', { base: 'main' }, 'acme/widget'], ['pinned base + repository identity', { pinnedBase: { remote: 'origin' }, repoIdentity: true }, 'acme/widget']]) {
-  test(`ASTF-155 end to end, ${label}: a real run to SHIP_READY, the one commit, a fresh drive; the real accepted view and the CLI publish once through a CLI crash and a lost PR response`, { skip: SKIP, timeout: 300000 }, async (t) => {
+  test(`ASTF-155 end to end, ${label}: a real run to SHIP_READY, the one commit, a fresh drive; the real tick of a one-ticket wave publishes once through a tick crash and a lost PR response`, { skip: SKIP, timeout: 300000 }, async (t) => {
     const fx = fixture(t, { commit: true, config: { testCommands: { unit: TAP_155 }, ...config },
       nodes: [{ id: 'r', writes: ['src/r.txt'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'p', deps: ['r'], writes: ['src/p.txt'] }],
       behaviour: { r: { write: { 'src/r.txt': 'r1' } }, p: { write: { 'src/p.txt': 'p1' } } } });
@@ -1183,35 +1248,48 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     writeFileSync(join(W, 'effects.jsonl'), '');
     spawnSync(REAL_GIT, ['--git-dir', o.origin, 'config', 'core.logAllRefUpdates', 'always']);
     const env = { ...fx.env, SUP_WORLD: W, PATH: `${bin}:${fx.env.PATH}` };
-    const stateDir = join(W, 'pubstate');
-    // teardown on success, failure or interruption: every publication child group any journal launched is killed (its pgid is
+    // the wave: ONE ticket (a batch of one), published as a pull request, supervised by the real tick on the real engine run
+    const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-P', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE], publication: 'pull_request',
+      tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'feat/T-1-widget', deps: [], dep_mode: 'merged', resources: [] }] };
+    const D = 'sha256:' + '3'.repeat(64);
+    const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+      admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env, verifySubscription: () => true,
+      agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+    const so = { manifestPath: join(W, 'W-P.wave.json'), stateDir: join(W, 'journal') };
+    const jfile = join(so.stateDir, 'W-P', 'journal.json');
+    const J = () => JSON.parse(readFileSync(jfile, 'utf8'));
+    const groups = () => { try { return Object.values(J().ops ?? {}).filter((x) => x.pgid); } catch { return []; } };
+    // teardown on success, failure or interruption: every publication child group the wave journal launched is killed (its pgid is
     // recorded at launch), so no detached git/gh child outlives the test (registered before the fixture's directory removal)
-    t.after(() => {
-      let dirs = [];
-      try { dirs = readdirSync(stateDir).map((d) => join(stateDir, d, 'journal.json')); } catch { /* nothing launched */ }
-      for (const f of dirs) { try { for (const o of Object.values(JSON.parse(readFileSync(f, 'utf8')).ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* unreadable */ } }
-    });
-    const argv = ['publish', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--last', last, '--state-dir', stateDir];
-    // 1. the CLI itself is SIGKILLed as soon as the push reached the remote (its detached child finishes alone)
-    // the run is pinned to a Factory copy at init (ASTF-131): the checkout's supervisor only hands over to that copy, so the
-    // process that holds the journal lock is the PINNED supervisor: launch it directly and kill THAT process
-    const pinnedSup = fileURLToPath(fx.moduleUrl('supervisor.mjs'));
-    const cli = spawn(process.execPath, [pinnedSup, ...argv], { env, stdio: 'ignore' });
-    t.after(() => { try { cli.kill('SIGKILL'); } catch { /* exited */ } });
+    t.after(() => { for (const x of groups()) try { process.kill(-x.pgid, 'SIGKILL'); } catch { /* gone */ } });
+    const waitOps = async () => { for (const x of groups()) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id); };
+    // 1. a REAL tick process (the run is pinned to a Factory copy at init, ASTF-131: that copy supervises) ticks until it is SIGKILLed
+    // as soon as the push reached the remote (its detached publication child finishes alone)
+    const src = `const sup = await import(${JSON.stringify(fx.moduleUrl('supervisor.mjs'))}); const m = ${JSON.stringify(manifest)};
+      const deps = { verifyWave: () => ({ ok: true, digest: ${JSON.stringify(D)} }), readManifest: () => ({ ok: true, manifest: m, digest: ${JSON.stringify(D)}, problems: [] }),
+        admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: process.env, verifySubscription: () => true,
+        agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+      for (;;) { await sup.tick(${JSON.stringify(so)}, deps); await new Promise((r) => setTimeout(r, 100)); }`;
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', src], { env, stdio: 'ignore' });
+    t.after(() => { try { proc.kill('SIGKILL'); } catch { /* exited */ } });
     const pushed = () => spawnSync(REAL_GIT, ['--git-dir', o.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).status === 0;
     await waitFor(pushed, 'the push reached the remote');
-    cli.kill('SIGKILL');
-    await new Promise((r) => cli.on('exit', r));
-    const jdir = join(stateDir, readdirSync(stateDir).find((d) => d.startsWith('publish.T-1.')));
-    assert.ok(existsSync(join(jdir, 'journal.lock')), 'the journal owner died holding its lock (a real crash at a journal boundary)');
-    const jBefore = JSON.parse(readFileSync(join(jdir, 'journal.json'), 'utf8'));
-    assert.equal(jBefore.ship_ready?.['T-1'], undefined, 'the crash left the publication unrecorded: the resume must finish it');
-    // 2. resume: the same command until it reports published (the PR create's response is lost once: lost_create)
-    let r, runs = 0;
-    do { r = spawnSync(process.execPath, [join(HERE, 'supervisor.mjs'), ...argv], { env, encoding: 'utf8' }); runs += 1; } while (r.status !== 0 && runs < 6);
-    assert.ok(runs >= 1);
-    const out = JSON.parse(r.stdout);
-    assert.equal(out.outcome, 'published', r.stdout + r.stderr);
+    const died = new Promise((r) => proc.on('exit', (code, signal) => r(signal)));
+    proc.kill('SIGKILL');
+    assert.equal(await died, 'SIGKILL', 'the tick process was killed (a real crash after the push)');
+    // 2. resume: the pinned supervisor ticks until the publication is recorded (the PR create's response is lost once: lost_create)
+    const sup = await fx.runModule('supervisor.mjs');
+    let rec = null;
+    for (let i = 0; i < 40 && !rec; i++) {
+      await waitOps();
+      await sup.tick(so, deps);
+      await waitOps();
+      rec = J().ship_ready?.['T-1']?.publication ?? null;
+    }
+    assert.ok(rec, `the publication was recorded: ${JSON.stringify(J().blocked)} ${JSON.stringify(Object.values(J().ops).map((x) => [x.op, x.state, x.result?.outcome]))}`);
+    assert.deepEqual(J().blocked, {});
+    if (config.pinnedBase) assert.equal(J().publish_targets?.['T-1'], undefined, 'a pinned run binds nothing: its base identity is the target');
+    else assert.deepEqual(J().publish_targets?.['T-1'], { remote: 'origin', identity: 'github.com/acme/widget', base: 'main', verified: true }, 'an unpinned run: the target bound once in the wave journal');
     const head = o.sha('HEAD');
     assert.equal(spawnSync(REAL_GIT, ['--git-dir', o.origin, 'rev-parse', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).stdout.trim(), head, 'the remote branch is the local SHIP commit');
     assert.equal(o.git('rev-list', '--count', `origin/main..${head}`), '1', 'exactly one commit above the base (live refs)');
@@ -1220,49 +1298,18 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     const prs = JSON.parse(readFileSync(join(W, 'gh.json'), 'utf8')).prs;
     assert.equal(prs.length, 1, 'exactly one PR');
     assert.equal(prs[0].headRefOid, head);
-    assert.equal(out.publication.pr.number, prs[0].number);
+    assert.equal(rec.pr.number, prs[0].number);
     for (const h of ['## Objective', '## Changes', '## Verification', '## Review', '## Security', '## Limitations']) assert.ok(prs[0].body.includes(h), h);
     assert.ok(prs[0].body.includes('route codex'), 'the real review record\'s second-opinion route');
     assert.ok(/- `unit`: pass/.test(prs[0].body), 'the real local proof');
-    const calls = effects(W).filter((e) => e.kind === 'gh:call').map((e) => `${e.argv[0]} ${e.argv[1]}`);
-    assert.ok(calls.length > 0 && calls.every((c) => c === 'pr list' || c === 'pr create'), `only pr list and pr create: ${calls.join(', ')}`);
+    // publication: only pr list / pr create; the wave's Owner Merge hand-off (mergeStep) adds READ-ONLY `gh api` GETs (validation)
+    const ghCalls = effects(W).filter((e) => e.kind === 'gh:call');
+    const calls = ghCalls.map((e) => `${e.argv[0]} ${e.argv[1]}`);
+    const readOnlyApi = (e) => e.argv[0] === 'api' && !e.argv.some((a) => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a));
+    assert.ok(calls.length > 0 && ghCalls.every((e) => `${e.argv[0]} ${e.argv[1]}` === 'pr list' || `${e.argv[0]} ${e.argv[1]}` === 'pr create' || readOnlyApi(e)), `only pr list, pr create and read-only api calls: ${JSON.stringify(ghCalls.map((e) => e.argv))}`);
     assert.equal(calls.filter((c) => c === 'pr create').length, 1, 'one create attempt');
   });
 }
-
-test('ASTF-155: one publication owner per run: after a wave published the ticket, the single-ticket entry parks and acts on nothing; a completed publication survives a base it can no longer read', { skip: SKIP }, async (t) => {
-  const w = pubWorld(t);
-  const J = await settleAll(w.dir);
-  assert.equal(J.ship_ready.T1.publication.pr.number, 100, 'the wave published');
-  const r = await publishOnce(w);
-  assert.deepEqual([r.out.outcome, r.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(r.out));
-  assert.equal(count(w.dir, 'gh:create'), 1, 'no second create');
-  assert.equal(effects(w.dir).filter((e) => e.kind === 'git:push').length, 1, 'no second push');
-  // two single entries with DIFFERENT state directories (two journals, two locks) for the same run: the second never acts
-  const two = pubWorld(t);
-  assert.equal((await publishOnce(two)).out.outcome, 'published');
-  const other = await publishOnce(two, 'T1', { stateDir: join(two.dir, 'other-state') });
-  assert.deepEqual([other.out.outcome, other.out.parked], ['parked', 'publication_owned_elsewhere'], JSON.stringify(other.out));
-  assert.deepEqual([count(two.dir, 'gh:create'), effects(two.dir).filter((e) => e.kind === 'git:push').length], [1, 1]);
-  // a later run of the same ticket: the earlier run's journal and claim are that run's; state of another run is refused
-  const later = pubWorld(t);
-  assert.equal((await publishOnce(later)).out.outcome, 'published');
-  const rm = await publishOnce(later, 'T1', { runId: 'run-T1-b' });
-  assert.deepEqual([rm.code, rm.out.code], [2, 'run_mismatch'], 'the engine state belongs to run-T1');
-  writeState(later.dir, 'T1', { ...readState(later.dir, 'T1'), run_id: 'run-T1-b' });
-  const nb = await publishOnce(later, 'T1', { runId: 'run-T1-b' });
-  assert.notEqual(nb.out.parked, 'publication_owned_elsewhere', 'the retired run\'s claim is scoped to that run');
-  // an unpinned run's recorded publication is returned before any live base read
-  const u = pubWorld(t);
-  const S = readState(u.dir, 'T1');
-  delete S.base; delete S.ship_ready.base; delete S.freeze.base; delete S.config.pinnedBase;
-  S.local_proof = { ...S.local_proof, inputs: { merge_base: u.base, base_commit: u.base } };
-  writeState(u.dir, 'T1', S);
-  assert.equal((await publishOnce(u)).out.outcome, 'published');
-  sh(u.bare, 'branch', '-m', 'main', 'trunk'); // the remote base renamed: unreadable as `main` now
-  const again = await publishOnce(u);
-  assert.deepEqual([again.code, again.out.outcome], [0, 'published'], JSON.stringify(again.out));
-});
 
 // ------------------------------------------------------------------------------------------------- ASTF-143: the slot until SHIPPED
 
@@ -1299,6 +1346,58 @@ async function slotUntilShipped(t, tk) {
   assert.deepEqual(journal(w.dir).slots.map((e) => e.id), ['T2'], 'post-SHIPPED work (the owner\'s merge) holds no slot');
 }
 test('ASTF-143: a publishing wave keeps the slot from SHIP_READY through publication until the Owner Merge record (SHIPPED), then releases it', { skip: SKIP, timeout: 300000 }, (t) => slotUntilShipped(t, tick));
+
+// ------------------------------------------------------------------------------------------------- ASTF-152: a single task is a batch of one
+
+const runUnified = (w, over = {}) => runSupervisor(opts(w.dir), { ...worldDeps(w.dir), runPaceMs: 150, ...over });
+/** The per-task record shape, key-independent: the ops the journal holds for the ticket, its recorded delivery and its PR body's sections. */
+const taskShape = (w, key) => {
+  const J = journal(w.dir), rec = J.ship_ready[key];
+  const pr = ghState(w.dir).prs.find((p) => p.headRefName === `feat/${key}`);
+  return { ops: Object.values(J.ops).filter((o) => o.ticket === key).map((o) => `${o.op}:${o.state}:${o.result?.outcome ?? '-'}`).sort(),
+    blocked: J.blocked[key] ?? null, merge: [rec?.merge, rec?.shipped], publication: Object.keys(rec?.publication ?? {}).sort(), pr: Object.keys(rec?.publication?.pr ?? {}).sort(),
+    sections: (pr?.body.match(/^## .+$/gm) ?? []), one_pr: ghState(w.dir).prs.filter((p) => p.headRefName === `feat/${key}`).length };
+};
+
+test('ASTF-152: `run` is the one entry: a batch of one reaches its hand-off with one push and one PR, a repeated run (a restart) adds no stage, and the run is marked as supervised', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = pubWorld(t);
+  const r = await runUnified(w);
+  assert.equal(r.out.outcome, 'settled', JSON.stringify(r.out));
+  assert.ok(['shipped', 'owner'].includes(r.out.tickets.T1), JSON.stringify(r.out));
+  const J1 = journal(w.dir);
+  assert.ok(J1.ship_ready.T1.publication.pr, 'the publication is recorded in the wave journal');
+  const before = [Object.keys(J1.ops).length, pushes(w.dir).length, count(w.dir, 'gh:create')];
+  assert.deepEqual(before.slice(1), [1, 1], 'one push, one PR');
+  const again = await runUnified(w); // a restart of the same entry
+  assert.equal(again.out.outcome, 'settled');
+  assert.deepEqual([Object.keys(journal(w.dir).ops).length, pushes(w.dir).length, count(w.dir, 'gh:create')], before, 'no stage, push or PR is repeated');
+  const marker = JSON.parse(readFileSync(join(w.dir, 'runs', 'T1.supervised.json'), 'utf8'));
+  assert.deepEqual([marker.wave_id, marker.ticket, marker.run_id, marker.journal], [WAVE_ID, 'T1', 'run-T1', journalFile(w.dir)], 'the engine refuses hand-run commands of this run, naming this wave');
+});
+
+test('ASTF-152: one task and the same task inside a batch of three leave identical per-task records, and each task has its own PR', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const one = pubWorld(t, { keys: ['T1'] });
+  const three = pubWorld(t, { keys: ['T1', 'T2', 'T3'] });
+  assert.equal((await runUnified(one)).out.outcome, 'settled');
+  assert.equal((await runUnified(three)).out.outcome, 'settled');
+  const solo = taskShape(one, 'T1');
+  assert.equal(solo.one_pr, 1);
+  assert.ok(solo.sections.length >= 6 && solo.ops.length > 0, JSON.stringify(solo));
+  for (const k of ['T1', 'T2', 'T3']) assert.deepEqual(taskShape(three, k), solo, `${k} in a batch of three has the records of the task alone`);
+  assert.equal(ghState(three.dir).prs.length, 3, 'one PR per task');
+});
+
+// The retired paths: a single task is published and recorded by no code outside the supervisor's journal
+test('ASTF-152: nothing publishes, merges or records SHIPPED outside the supervisor journal (static pin)', () => {
+  const sources = readdirSync(HERE).filter((f) => f.endsWith('.mjs') && !/\.(test|test-helper)\.mjs$/.test(f) && !f.includes('.mutant-'));
+  const hits = [];
+  for (const f of sources) {
+    const src = readFileSync(join(HERE, f), 'utf8');
+    if (/publishTicket|claimPublication|publicationOwner|publication\.[A-Za-z$\{\}]*\.owner/.test(src)) hits.push(`${f}: a parallel single-ticket publication path`);
+    if (f !== 'publish-ops.mjs' && /\['push',\s*['"]--porcelain['"]|pr',\s*'create'/.test(src)) hits.push(`${f}: runs git push / gh pr create`);
+  }
+  assert.deepEqual(hits, []);
+});
 
 // Source mutants of the supervisor's SHIPPED wiring: each must die on an assertion of the scenario above.
 const PUB_MUTANTS = [

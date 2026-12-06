@@ -151,10 +151,8 @@ export function requiredArtifacts(labels, ticket) {
  * - red_runner_missing: a RED-bearing node for which no legal `gate red` invocation exists, judged by the engine's own
  *   contract (review R2: derived, not re-implemented): `redRunner` picks the runner (formatted only; an evidence entry is
  *   refused by gate red), and `pinnedSpecs` decides which spec set an invocation must carry. Named `{file,name}` pins: ONE
- *   invocation carries exactly the named set, so one eligible runner must name all of them (plain pins beside named ones
- *   are ignored, as pinnedSpecs ignores them). Plain-path pins only bound which files an invocation may name, so each
- *   plain file needs SOME eligible runner whose single-file invocation pinnedSpecs accepts. Control-pair specs are named
- *   pins of their node (validateEngineDag enforces it). Eligible = what redRunner returns, non-evidence, executable.
+ *   invocation carries exactly the named set, so one eligible runner must name all of them (validateEngineDag refuses a
+ *   plain-path pin, ASTF-152). Control-pair specs are named pins of their node (validateEngineDag enforces it). Eligible = what redRunner returns, non-evidence, executable.
  *   "Names" is verbatim argument equality: a NECESSARY condition only, with no selector parser (a directory, glob or
  *   option reach is refused as UNPROVEN). Naming is not execution: an entry that names the specs but runs something else
  *   (`node x.mjs --test spec`) passes here and fails closed at gate red;
@@ -176,9 +174,8 @@ export function feasibility({ policy, config, nodes, ticket, repoRoot, riskLabel
   const names = runnerNames;
   const unreachable = [];
   for (const n of nodes.filter(x => (x.redSpecs ?? []).length)) {
-    const named = pinnedSpecs(n); // no input specs: the named set when the node has one, else a refusal (plain pins only)
-    const need = named.specs ? [named.specs] // one invocation, exactly this set
-      : (n.redSpecs ?? []).filter(x => typeof x === 'string').map(file => [{ file, name: file }]).filter(sp => pinnedSpecs(n, sp).specs); // one legal invocation per plain file
+    const named = pinnedSpecs(n); // no input specs: the named set (the Engine's own `gate red` invocation)
+    const need = named.specs ? [named.specs] : []; // one invocation, exactly this set
     const missing = need.filter(sp => !eligible.some(e => names(e, sp)));
     if (missing.length || !need.length) unreachable.push(`${n.id} (${(missing.length ? missing : [[]]).map(sp => sp.map(x => x.file).join(' + ') || 'no legal invocation').join('; ')})`);
   }

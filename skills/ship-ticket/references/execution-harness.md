@@ -353,7 +353,8 @@ stage, of the merge stage, of another stage than its row's, of a section 3a pair
 (`required_artifact_outside_contract`); a run with no test command at all (`proof_runner_missing`: the local proof at
 SHIP_READY needs at least one, with or without RED specs); a RED-bearing node with no legal `gate red` invocation under
 the engine's own RED contract (`redRunner` + `pinnedSpecs`): named pins need ONE formatted, non-evidence, executable test
-command naming all of them verbatim as arguments, while each plain-path pin needs some such command naming it
+command naming all of them verbatim as arguments (a plain-path pin is refused at preflight and init, `dag_invalid`: the Engine
+supplies the specs, never a model, so every `redSpecs` entry is `{ file, name }`; ASTF-152)
 (`red_runner_missing`: a necessary condition only, with no selector parser, so a directory, glob or option reach is
 refused as unproven; naming is not execution, and an entry that names the spec but runs something else fails closed at
 `gate red`); a test command that is not executable (`runner_not_executable`); and a file-shaped planned write that raises a

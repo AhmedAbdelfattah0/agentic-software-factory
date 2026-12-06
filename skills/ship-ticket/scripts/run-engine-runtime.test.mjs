@@ -476,6 +476,7 @@ const STATE_RESOLVERS = Object.freeze({
   'run-engine.mjs': 'the engine: every state load is checkRuntime-guarded (E.load); a plain archive copies bytes; --retire is guarded',
   'engine-accepted.mjs': 'readRun picks the pinned copy first; its reads follow the guarded engine status',
   'engine-host-claim.mjs': 'the engine CLI entry check, executed by the pinned engine',
+  'engine-supervised.mjs': 'the engine CLI entry check, executed by the pinned engine; it locates the run directory and reads only the supervision marker, never the state',
   'carrier.mjs': 'dispatch and REPAIR authorization are guarded (readRunState / checkRuntime)',
   'check-pr-scope.mjs': 'tests only whether engine state exists (manual-mode evidence); it never reads it',
   'eval.mjs': 'read-only measurement report across runs of any version; it acts on no run',

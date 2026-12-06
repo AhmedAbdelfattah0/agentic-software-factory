@@ -2,7 +2,7 @@
 /**
  * Wave model for ship-ticket (W-1; PLAN-WAVE-FR4-approval-package Part A + addenda 2026-11-23d/e). READ-ONLY.
  *
- * A wave is N independent single-ticket engine runs. This module is the PURE model of one wave: the manifest shape and
+ * A wave is N independent single-ticket engine runs (N may be 1: `singleManifest`). This module is the PURE model of one wave: the manifest shape and
  * validator, the approval binding check, the per-ticket state derivation from the engine's `status`, and ONE generic
  * readiness/admission core over a node DAG `{ id, deps[], state, owner_required, class, priority, owns[] }` (the wave's ticket
  * DAG is its first instance; a later roadmap graph reuses it). It writes nothing, takes no lock, launches nothing (W-2/W-3/W-4
@@ -788,6 +788,22 @@ export function waveLabels(manifest) {
   return out;
 }
 
+/**
+ * ASTF-152 (BRD 9.1: a single task is a group of one): the manifest of a ONE-ticket batch, the same shape and the same binding as a
+ * batch of N. PURE: it returns the bytes and the line; the planner writes the file (`<wave_id>.wave.json` beside the plan) and puts
+ * the `wave:` line in the plan narrative BEFORE the one plan approval, so the approval binds it exactly as for any wave.
+ * `routes` = the owner's ordered second-opinion routes [{ provider, model }]. -> { ok, wave_id, file, text, digest, wave_line } | { ok: false, problems }
+ */
+export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request' }) {
+  const wave_id = `${ticket}-${runId}`.slice(0, 64);
+  const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
+    review_routes: (routes ?? []).map((r) => ({ role: 'second_opinion', provider: r.provider, model: r.model })), publication,
+    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources: [], ...(dag ? { dag } : {}) }] };
+  const text = JSON.stringify(manifest, null, 2) + '\n';
+  const parsed = parseManifest(text);
+  return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}` } : { ok: false, problems: parsed.problems };
+}
+
 export function main(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
@@ -796,6 +812,15 @@ export function main(argv) {
     if (['repo', 'ticket', 'run-id', 'plan'].some((k) => typeof flags[k] !== 'string') || Object.keys(flags).length !== 4) throw Object.assign(new Error('Usage: wave.mjs ticket --repo <worktree> --ticket <key> --run-id <id> --plan <path>'), { usage: true });
     process.stdout.write(JSON.stringify(readTicket({ worktree: resolve(flags.repo), key: flags.ticket, run_id: flags['run-id'], plan: flags.plan })) + '\n');
     return 0;
+  }
+  if (cmd === 'one') { // ASTF-152: prints the one-ticket manifest and its plan line (writes nothing; the planner saves them before approval)
+    const need = ['ticket', 'run-id', 'repo', 'branch', 'second-opinion'];
+    const extra = Object.keys(flags).filter((k) => ![...need, 'dag', 'merge', 'publication'].includes(k));
+    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --second-opinion <provider:model>[,<provider:model>...] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
+    const routes = flags['second-opinion'].split(',').map((x) => { const i = x.indexOf(':'); return { provider: x.slice(0, i), model: x.slice(i + 1) }; });
+    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication });
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return out.ok ? 0 : 2;
   }
   if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave')) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest>'), { usage: true });
   const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave));

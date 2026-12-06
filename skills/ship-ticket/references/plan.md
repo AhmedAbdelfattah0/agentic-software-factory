@@ -134,9 +134,14 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    artifacts, never owner approval surfaces.
 
 The single approval never waives a security check or a per-ticket review; each
-ticket keeps its own tests, independent review and gates. No wave driver exists:
-`scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are
-optional helpers only. See [sprint.md](sprint.md) for the sprint queue.
+ticket keeps its own tests, independent review and gates. Every approved task, one or N, executes through the same
+supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one);
+`scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are helpers. For ONE task, before the plan is
+presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --dag <repo-relative DAG>
+--second-opinion <provider:model>[,...] [--merge owner|automatic]`: it prints the one-ticket manifest, its file name and the
+`wave: <id> sha256:<digest>` line. Save the manifest beside the plan as `.specs/plans/<wave id>.wave.json` and put that line in
+the plan narrative, so the one approval binds the manifest exactly as for a batch; the run id is chosen now and START uses it.
+See [sprint.md](sprint.md) for the sprint queue.
 
 Remain in Plan Mode while drafting and throughout the host/counterpart debate.
 Reconcile its result there. For a policy-2 plan with an execution DAG, run
