@@ -356,3 +356,25 @@ test('deleteBranchAt refuses a branch that is not at the named commit, and delet
   assert.equal(deleteBranchAt(w.common, 'feat/moved', tip).ok, true);
   assert.ok(!w.branches().includes('feat/moved'));
 });
+
+test('deleteBranchAt refuses a branch moved to a different commit that is already merged (git branch -d alone would delete it)', (t) => {
+  const w = world(t);
+  writeFileSync(join(w.main, 'm.txt'), 'm'); G(w.main, 'add', '-A'); G(w.main, 'commit', '-q', '-m', 'merged elsewhere');
+  const merged = G(w.main, 'rev-parse', 'HEAD'); // reachable from the checked-out main, so `branch -d` considers it merged
+  G(w.main, 'branch', 'feat/moved2', merged);
+  const r = deleteBranchAt(w.common, 'feat/moved2', w.oid); // caller verified w.oid; the branch now names `merged`
+  assert.equal(r.ok, false);
+  assert.ok(w.branches().includes('feat/moved2'), 'a branch that moved after the check is never deleted');
+  assert.equal(deleteBranchAt(w.common, 'feat/moved2', merged).ok, true);
+});
+
+test('deleteBranchAt does not delete through a symbolic branch ref, and drops the branch config section it deletes', (t) => {
+  const w = world(t);
+  G(w.main, 'branch', 'other', w.oid);
+  G(w.main, 'symbolic-ref', 'refs/heads/feat/alias', 'refs/heads/other'); // the alias resolves to w.oid, so a following delete would pass the compare
+  deleteBranchAt(w.common, 'feat/alias', w.oid); // removes at most the alias itself
+  assert.ok(w.branches().includes('other'), 'the branch the alias points at is never deleted');
+  G(w.main, 'branch', 'feat/cfg', w.oid); G(w.main, 'config', 'branch.feat/cfg.rebase', 'true');
+  assert.equal(deleteBranchAt(w.common, 'feat/cfg', w.oid).ok, true);
+  assert.throws(() => G(w.main, 'config', '--get', 'branch.feat/cfg.rebase'), 'stale branch settings are gone');
+});
