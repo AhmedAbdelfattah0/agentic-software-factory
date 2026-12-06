@@ -383,6 +383,18 @@ export function planFormatProblems(text) {
   const limit = appendix ? appendix.i : lines.length;
   if (lines.slice(0, limit).some((l) => MACHINE_LINE.test(l.trim()))) add('plan_machine_content_outside_appendix', 'a block, a hash, a digest or a wave line stands before the Appendix; it belongs in the Appendix');
   const sec = (n) => present.find((f) => f.n === n);
+  // a labelled item the owner reads in plain words: `Label:` with text on the line or in the lines after it
+  const labelled = (n, label) => {
+    const b = sec(n) ? bodyOf(sec(n)) : null;
+    if (!b) return true;
+    const at = b.findIndex((l) => new RegExp(`^\\W*${label}\\W*:`, 'i').test(l.trim()));
+    if (at < 0) return false;
+    const inline = b[at].replace(new RegExp(`^\\W*${label}\\W*:\\s*`, 'i'), '').trim();
+    const after = b.slice(at + 1).find((l) => l.trim());
+    return (inline && !isPlaceholder(inline)) || (!inline && after && !isPlaceholder(after.trim().replace(/^[-*]\s*/, '')));
+  };
+  if (!labelled('3', 'acceptance criteria')) add('plan_acceptance_missing', 'section 3 (How it will work) needs an `Acceptance criteria:` item with checkable statements');
+  if (!labelled('5', 'security considerations')) add('plan_security_considerations_missing', 'section 5 needs a `Security considerations:` item, in plain words (or `none: <why>`)');
   if (sec('4')) {
     const { rows } = firstTable(bodyOf(sec('4')));
     if (!rows.length) add('plan_scenarios_missing', 'section 4 (Scenarios) needs a Markdown table (with its --- row): scenario, expected outcome, covered by');

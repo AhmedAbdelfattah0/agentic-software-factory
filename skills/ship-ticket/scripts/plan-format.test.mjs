@@ -23,9 +23,9 @@ function narrative(key, { wave = null, drop = [], replace = {}, appendixExtra = 
   const sections = {
     1: ['## 1. What & why (read this first)', 'The owner gets a clear refusal message when the input is empty.'],
     2: ['## 2. How it works today', 'An empty input is accepted and fails later with an unclear error.'],
-    3: ['## 3. How it will work', 'An empty input is refused at once with a plain message. Nothing else changes.'],
+    3: ['## 3. How it will work', 'An empty input is refused at once with a plain message. Nothing else changes.', '', 'Acceptance criteria:', '- an empty input is refused with a message', '- every other input behaves as before'],
     4: ['## 4. Scenarios', '', '| Scenario | Expected outcome | Covered by |', '|---|---|---|', '| empty input | refused with a message | unit |', '| unauthenticated caller | refused | security |'],
-    5: ['## 5. Risks & unknowns', 'None found — checked the callers of the validator.', '**Decisions for the owner:** none.'],
+    5: ['## 5. Risks & unknowns', 'None found — checked the callers of the validator.', 'Security considerations: none: the change only rejects input earlier and exposes nothing new.', '**Decisions for the owner:** none.'],
     6: ['## 6. Test plan', '', '| Type | What it shows | Scenarios covered |', '|---|---|---|', '| unit | the refusal message | empty input |', '| security | the caller check | unauthenticated caller |', '', 'Not applicable: database: no schema change.'],
   };
   const body = Object.keys(sections).filter((n) => !drop.includes(n)).flatMap((n) => [...(replace[n] ?? sections[n]), '']);
@@ -39,6 +39,7 @@ const withState = (narr, key, over = {}) => {
 };
 const tmp = (t) => { const d = mkdtempSync(join(tmpdir(), 'plan-format-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 const lint = (t, text) => { const f = join(tmp(t), 'p.md'); writeFileSync(f, text); return spawnSync(process.execPath, [SCRIPT, 'lint', '--plan', f], { encoding: 'utf8' }); };
+const ACC = ['', 'Acceptance criteria:', '- a checkable statement'];
 const codes = (text) => S.planFormatProblems(text).map((p) => p.code);
 
 test('a plan in the approved shape passes the plan-format lint, and the lint prints only the scope block', (t) => {
@@ -56,7 +57,7 @@ test('a plan missing a required section, a scenario table or a typed test plan i
   assert.deepEqual(codes(narrative('T1', { replace: { 4: ['## 4. Scenarios', '| Scenario | Expected outcome | Covered by |', '|---|---|---|', '| empty input | refused | |'] } })), ['plan_scenario_unproven']);
   assert.deepEqual(codes(narrative('T1', { replace: { 6: ['## 6. Test plan', 'We will test it.'] } })), ['plan_test_plan_missing']);
   assert.deepEqual(codes(narrative('T1', { replace: { 6: ['## 6. Test plan', '| Type | What it shows | Scenarios covered |', '|---|---|---|', '| vibes | it feels right | empty input |'] } })), ['plan_test_plan_untyped']);
-  assert.deepEqual(codes(narrative('T1', { replace: { 3: ['## 3. How it will work', '<TBD>'] } })), ['plan_section_empty']);
+  assert.deepEqual(codes(narrative('T1', { replace: { 2: ['## 2. How it works today', '<TBD>'] } })), ['plan_section_empty']);
   const r = lint(t, narrative('T1', { drop: ['4'] }));
   assert.equal(r.status, 2);
   assert.match(r.stderr, /plan_section_missing/);
@@ -64,7 +65,7 @@ test('a plan missing a required section, a scenario table or a typed test plan i
 
 test('machine content (a hash, the scope block) belongs in the Appendix, never in sections 1 to 6', () => {
   const hash = `sha256:${'a'.repeat(64)}`;
-  assert.deepEqual(codes(narrative('T1', { replace: { 3: ['## 3. How it will work', `Refused at once. ${hash}`] } })), ['plan_machine_content_outside_appendix']);
+  assert.deepEqual(codes(narrative('T1', { replace: { 3: ['## 3. How it will work', `Refused at once. ${hash}`, ...ACC] } })), ['plan_machine_content_outside_appendix']);
   const early = narrative('T1').replace('## 1. What & why (read this first)', `${BLOCK}\n\n## 1. What & why (read this first)`);
   assert.ok(codes(early).includes('plan_machine_content_outside_appendix'));
   assert.ok(codes(narrative('T1').replace('## Appendix — technical details', '## Notes')).includes('plan_appendix_missing'));
@@ -151,6 +152,9 @@ test('lint refuses what the review found: unfilled cells, duplicate or hidden he
   assert.ok(codes(`security-pairs sha256:${'b'.repeat(64)}\n\n${narrative('T1')}`).includes('plan_machine_content_outside_appendix'));
   const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8');
   const template = raw.slice(raw.indexOf('# Plan — <TICKET>'), raw.indexOf('<!-- RUN-STATE:BEGIN -->'));
+  assert.deepEqual(codes(narrative('T1', { replace: { 3: ['## 3. How it will work', 'Refused at once.'] } })), ['plan_acceptance_missing']);
+  assert.deepEqual(codes(narrative('T1', { replace: { 3: ['## 3. How it will work', 'Refused at once.', 'Acceptance criteria: <what must be true>'] } })), ['plan_acceptance_missing']);
+  assert.deepEqual(codes(narrative('T1', { replace: { 5: ['## 5. Risks & unknowns', 'None found.'] } })), ['plan_security_considerations_missing']);
   assert.ok(codes(template).includes('plan_placeholder_left'), 'the unfilled template itself never passes the lint');
 });
 
@@ -169,4 +173,16 @@ test('one consolidated batch file: each ticket plan extracted byte for byte from
     plans[key] = withState(extracted, key);
   }
   assert.equal(W.checkBinding(parsed.manifest, parsed.digest, plans, { now: Date.parse('2026-11-02T00:00:00Z') }).ok, true);
+});
+
+test('BRD 6.2 and 5.8-5.9: no per-ticket Plan Mode cycle, and no hash restated to the owner', () => {
+  const plan = flat('references/plan.md'), cross = flat('references/cross-model.md'), skill = flat('SKILL.md');
+  assert.ok(!plan.includes('one Plan Mode cycle per ticket'), 'the per-ticket fallback is gone');
+  assert.ok(plan.includes('stage them in the one native plan file, one section per ticket. There is never a Plan Mode cycle or an approval per ticket.'));
+  assert.ok(plan.includes('then a technical Appendix of the unified plan holding the table of each ticket\'s narrative digest, attestation hash and DAG digest (the owner-facing batch summary above it carries no hash)'));
+  assert.ok(!cross.includes('state `attestation_sha256` in the text accompanying `ExitPlanMode`') && !skill.includes('in the text accompanying `ExitPlanMode`'));
+  assert.ok(cross.includes('the attestation hash is not restated to the owner') && skill.includes('No hash is restated in the approval text'));
+  const raw = readFileSync(join(SKILL, 'references/plan.md'), 'utf8');
+  assert.ok(raw.includes('Acceptance criteria:\n- <a checkable statement of what must be true when this is done>'), 'the template asks for acceptance criteria in section 3');
+  assert.ok(raw.includes('Security considerations: <who or what could abuse or break this'), 'the template asks for security considerations in section 5');
 });

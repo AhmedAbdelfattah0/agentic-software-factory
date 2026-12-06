@@ -2121,8 +2121,8 @@ test('ASTF-163: wave binding of a debate_policy 2 plan runs the same repository-
   assert.equal(B.retainBundle(x.text, { from: x.bundle, to: dir, root: common, repo: REPO }).ok, true);
   const text = planText(x.narr, [x.line, startLine(x)]);
   const opts = { waveId: 'W-A', digest: waveDigest, runId: 'r1', now: NOW };
+  assert.deepEqual(W.checkPlanBinding(text, { ...opts, repo: REPO }), { ok: true, reason: null, plan_digest: x.D }, 'wave binding finds the retained debate evidence (on the baseline: start_check_failed:debate_evidence_missing)');
   assert.deepEqual(codes(B.startCheckInRepo(text, { runId: 'r1', now: NOW, repo: REPO })), [], 'the shared check passes with the retained evidence');
-  assert.deepEqual(W.checkPlanBinding(text, { ...opts, repo: REPO }), { ok: true, reason: null, plan_digest: x.D });
   const mf = { wave_id: 'W-A', tickets: [{ key: 'T-1', run_id: 'r1', worktree: REPO, plan: 'p.md' }] };
   assert.equal(W.checkBinding(mf, waveDigest, { 'T-1': text }, { now: NOW }).tickets['T-1'].ok, true, 'checkBinding passes each ticket its own worktree');
   const tampered = text.replace('scope: src/a', 'scope: src/b');

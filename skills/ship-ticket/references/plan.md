@@ -89,7 +89,8 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    `run-engine.mjs preflight` on it and hold its Planning Debate against its own
    staged draft file. Stage the drafts in the session scratchpad (outside the
    repository) if the host allows that inside Plan Mode; if the host refuses it,
-   fall back to one Plan Mode cycle per ticket and say so in the plan. Use one
+   stage them in the one native plan file, one section per ticket. There is never
+   a Plan Mode cycle or an approval per ticket. Use one
    debate per ticket, as for a single ticket.
 2. A dependent ticket is planned UP FRONT, in the same unified plan and the same
    single approval, with its START written like the others. Write its plan at the
@@ -110,9 +111,10 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    the delivery choice (`owner` for Manual or `automatic` for Automatic, asked
    once, with no per-class scope), the cap, and the model
    routing for builders, primary reviewer,
-   second opinion and orchestrator); a table of each ticket's narrative digest,
-   attestation hash and DAG digest; each ticket's staged plan embedded verbatim,
-   byte for byte; and the "After approval" statement: "For each ticket below,
+   second opinion and orchestrator); each ticket's staged plan embedded verbatim,
+   byte for byte, then a technical Appendix of the unified plan holding the table of
+   each ticket's narrative digest, attestation hash and DAG digest (the owner-facing
+   batch summary above it carries no hash); and the "After approval" statement: "For each ticket below,
    the Factory will copy its plan file, retain its debate bundle and record its
    START with these digests and run ids." Each embedded plan is in the
    same shape (sections 1 to 6, then the Appendix), so every ticket's approval
@@ -227,6 +229,9 @@ hashes: those go in the Appendix.>
 the same, what the change affects (features, APIs, data, security boundaries,
 deployment, performance) and how the approach follows from section 2.>
 
+Acceptance criteria:
+- <a checkable statement of what must be true when this is done>
+
 ## 4. Scenarios
 <Happy path, alternative flows, invalid input, authorization and authentication
 failures, concurrency and duplicates, partial and external failures, recovery,
@@ -242,6 +247,8 @@ apply is left out, not padded. Every row names what proves it.>
 |---|---|---|
 | <spec doesn't say what happens on empty results> | blocks the empty state | ask user / assume Y and flag it |
 <or: "None found — checked <what you checked>.">
+
+Security considerations: <who or what could abuse or break this, in plain words, and what protects against it; or "none: <why this change has no security surface>">.
 
 **Decisions for the owner:** <each decision that genuinely needs the owner, with the recommendation; or "none">.
 **Not in this ticket:** <explicitly out of scope>.
@@ -349,7 +356,7 @@ Not applicable: <check>: <one-line reason>, ...
 |---|---|---|---|
 | <P1 / major> | <changed design or evidence-backed challenge> | <conceded / confirmed / maintained, with the note> | <resolved / unresolved> |
 
-<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED only with the owner exception); carrier_degraded and, when true, degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null or {kind: SKIPPED with ack "The owner approves skipping the Planning Debate for this ticket only." | WAIVED with ack "The owner waives the listed debate findings for this ticket only.", reason, scope "this ticket"}; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided | waived, resolution (the accepted-risk text, the actual decision, or the waiver), design_change true | false}]. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the ExitPlanMode text quotes this line verbatim beside the attestation hash. Only single-line HTML comments may appear in the narrative.>
+<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED only with the owner exception); carrier_degraded and, when true, degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null or {kind: SKIPPED with ack "The owner approves skipping the Planning Debate for this ticket only." | WAIVED with ack "The owner waives the listed debate findings for this ticket only.", reason, scope "this ticket"}; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided | waived, resolution (the accepted-risk text, the actual decision, or the waiver), design_change true | false}]. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.>
 debate-dispositions-v1: <canonical JSON printed by debate-serialize --dispositions>
 
 **Outstanding decisions:** <remaining positions, recommendation and human choice
@@ -389,7 +396,7 @@ with `shasum` and never over the whole file. A START carries `approved_plan_dige
 before dispatching any worker (`--run-id` is required); it refuses a malformed
 RUN-STATE block, a stale or malformed digest, a missing approval time or an invalid `approval_surface` (`start_approval_surface_invalid`).
 On a `debate_policy: 2` plan the START also carries `debate_attestation_sha256` (the
-attestation line's hash stated at `ExitPlanMode`); pass `--repo <repo>` so start-check
+attestation line's hash as `brief.mjs debate-check` prints it; never restated to the owner); pass `--repo <repo>` so start-check
 verifies the retained debate bundle (`debate_attestation_missing`,
 `debate_attestation_changed`, `debate_evidence_missing`, `debate_disposition_pending`,
 `debate_reconfirm_required`); a new plan without `debate_policy` is `debate_policy_missing`.
