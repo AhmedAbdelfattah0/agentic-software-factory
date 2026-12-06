@@ -107,7 +107,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 // ---- PR-6b merge (begin) ----
-import { mergeStep, observeOwnerMerge, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
+import { mergeStep, observeOwnerMerge, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
 // ---- PR-6b merge (end) ----
 
@@ -250,7 +250,7 @@ export async function cleanupPass(J, manifest, deps, out) {
       continue;
     }
     // a live op, or a recorded one whose process group is still alive (recorded with a leftover_process note): the work tree is in use
-    const open = opsOf(J, t.key).some((o) => (live(o) && !o.observation) || (o.result?.leftover_process?.pgid && deps.isAlive(o.result.leftover_process.pgid) !== false)), pub = rec.publication ?? {};
+    const open = opsOf(J, t.key).some((o) => live(o) || (o.result?.leftover_process?.pgid && deps.isAlive(o.result.leftover_process.pgid) !== false)), pub = rec.publication ?? {};
     let common = rec.cleanup?.common ?? null;
     try { common ??= realpathSync(commonGitDir(t.worktree)); } catch { /* the work tree is gone and no record of its git dir: deferred by the cleanup */ }
     // recorded BEFORE any removal: a crash after the work tree is gone must still find the repository to finish the branch
@@ -288,6 +288,7 @@ const defaultDeps = () => ({
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
+  observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
@@ -475,7 +476,7 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
     mkdirSync(dirname(files.prompt), { recursive: true });
     if (prompt !== undefined) writeFileSync(files.prompt, prompt, { mode: 0o600 });
     if (input !== undefined) writeFileSync(files.input, JSON.stringify(input), { mode: 0o600 });
-    o = await J.intent({ op_id: id, ticket: t.key, kind: 'launch', op, gen, cwd: direct && !existsSync(t.worktree) ? dirname(files.prompt) : t.worktree, bound_ms: bound, files,
+    o = await J.intent({ op_id: id, ticket: t.key, kind: 'launch', op, gen, cwd: t.worktree, bound_ms: bound, files,
       seq_at: seqOf(ctx.deps.readState(t)), ...(collect ? { collect } : {}), ...(record ?? {}),
       ...(publish ? publishIntent(files, publish)
         : route ? { spec_kind: 'agent', route, node_id: nodeId, ...(requested ? { requested } : {}) } : { spec_kind: direct ? 'direct' : 'engine', argv: input !== undefined ? [...argv, '--input', files.input] : argv }) });
@@ -1092,8 +1093,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       await admitRounds();
       out.held = held.length ? Object.fromEntries(held.map((h) => [h.id, h.reason])) : undefined;
       ctx.taskGate = null;
-      // ASTF-157: an Owner Merge hand-off stays awaiting until the owner's merge is OBSERVED (one read-only probe child per tick, the
-      // existing merge-ops reconciliation); the recorded merge commit is what releases a dependent. Advisory: a failure never Blocks
+      // ASTF-157: an Owner Merge hand-off stays awaiting until the owner's merge is OBSERVED (one bounded read-only GitHub read per tick through
+      // merge-ops' existing probe); the recorded merge commit is what releases a dependent. Advisory: a failure never Blocks
       for (const t of w.manifest.tickets) {
         if (J.doc.ship_ready[t.key]?.merge !== 'awaiting_owner_merge' || J.doc.blocked[t.key] || stepped.has(t.key)) continue;
         try { out.tickets[t.key] = await observeOwnerMerge(J, ctx, t); } catch (e) { out.tickets[t.key] = { observe_failed: e.code ?? e.message }; }
@@ -1259,7 +1260,7 @@ function unsettledWithoutWorktree(manifestPath, stateDir) {
   const out = new Set();
   for (const o of Object.values(doc?.ops ?? {})) {
     const t = tickets.get(o?.ticket);
-    if (!t || o.state === 'recorded' || o.observation) continue; // ASTF-157: an owner-merge observation reads GitHub only: it needs no run version
+    if (!t || o.state === 'recorded') continue;
     try { if (existsSync(t.worktree) && enginePaths(t.worktree, t.key)) continue; } catch (e) { if (e.code !== 'not_a_repo') { out.add(t.key); continue; } }
     const file = Object.values(o.files ?? {}).find((f) => typeof f === 'string');
     const dir = file ? dirname(file) : null;

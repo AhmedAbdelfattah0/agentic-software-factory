@@ -532,10 +532,10 @@ export const ghClient = (gh) => ({ rest: { pulls: { get: async ({ owner, repo, p
  * Only a merged PR on the evaluated head with a valid merge revision confirms it.
  * @returns {Promise<string|null>} the merge commit sha, or null (indeterminate)
  */
-export async function reconcileMerge(client, owner, repo, pullNumber, headSha, logger = { warning: () => {} }) {
+export async function reconcileMerge(client, owner, repo, pullNumber, headSha, logger = { warning: () => {} }, baseRef = undefined) {
   try {
     const { data } = await client.rest.pulls.get({ owner, repo, pull_number: pullNumber });
-    if (data?.merged === true && data.head?.sha === headSha && typeof data.merge_commit_sha === 'string' && MERGE_SHA.test(data.merge_commit_sha)) {
+    if (data?.merged === true && data.head?.sha === headSha && (baseRef === undefined || data.base?.ref === baseRef) && typeof data.merge_commit_sha === 'string' && MERGE_SHA.test(data.merge_commit_sha)) {
       return data.merge_commit_sha;
     }
     logger.warning('Merge outcome remains indeterminate after read-only reconciliation; do not retry the merge automatically');
@@ -868,16 +868,9 @@ export async function runProbe(input, io = {}) {
   }
   const gh = io.gh ?? ghRunner();
   const [owner, name] = String(input.repo).split('/');
-  const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger);
-  if (sha) {
-    // ASTF-157: an observed owner merge counts only onto the PR's recorded base branch (the same rule as `merged_externally` in runMerge)
-    if (typeof input.base === 'string') {
-      const b = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
-      if (!b.ok) return out({ outcome: 'unreadable', reason: b.reason });
-      if (b.value.base?.ref !== input.base) return out({ outcome: 'merged_other_base', base: b.value.base?.ref ?? null });
-    }
-    return out({ outcome: 'merged', merge_commit_sha: sha });
-  }
+  // ASTF-157: an observed owner merge counts only onto the PR's recorded base branch, read from the SAME response as the head and merge commit
+  const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, io.logger, typeof input.base === 'string' ? input.base : undefined);
+  if (sha) return out({ outcome: 'merged', merge_commit_sha: sha });
   const pr = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   if (!pr.ok) return out({ outcome: 'unreadable', reason: pr.reason }); // a provider read error: a wait, never an indeterminate probe
   if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
@@ -893,34 +886,28 @@ export const nodeStateOf = (rec) => (rec?.merge === 'merged' ? 'merged' : rec?.m
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : 0);
 const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
 
-/** The ship-ready record of an owner merge the Factory observed (ASTF-157): merged, with the merge commit readiness binds a dependent to. */
-const mergedRecord = (prev, o, sha) => ({ ...(prev ?? {}), merge: 'merged', shipped: true, op_id: o.op_id, merge_commit_sha: sha,
+/** The ship-ready record of an owner merge the Factory observed (ASTF-157): merged, with the merge commit readiness binds a dependent to.
+ *  `shipped` keeps what the hand-off recorded (SHIPPED needs the PR's required CI green; a merge never makes it so). */
+const mergedRecord = (prev, sha, opId = null) => ({ ...(prev ?? {}), merge: 'merged', shipped: prev?.shipped === true, ...(opId ? { op_id: opId } : {}), merge_commit_sha: sha,
   deploy_obligations: Array.isArray(prev?.deploy_obligations) ? prev.deploy_obligations : 'unknown', observed: 'owner_merge' }); // no coupling was read by the Factory: unknown unless validation read it
 
 /**
- * ASTF-157 (BRD 15.4, 16.2, 16.7): observe the owner's merge of a published PR recorded `awaiting_owner_merge`. The existing read-only
- * probe child (reconcileMerge: a merged PR on the exact head with a valid merge revision, onto the recorded base) runs once per tick
- * while the record is awaiting; no new op kind, store or timer. It needs no work tree (a cleaned one is gone), only the recorded
- * publication. Confirmed: the record becomes merged with `merge_commit_sha`, the input readiness (stackedDeps) binds a dependent to.
- * Anything else (not merged yet, unreadable, another head or base) leaves the record as it is; the owner merges at their own time.
+ * ASTF-157 (BRD 15.4, 16.2, 16.7): observe the owner's merge of a published PR recorded `awaiting_owner_merge`. Once per tick, one bounded
+ * read-only GitHub read through the existing merge-ops probe (reconcileMerge: a merged PR on the exact head with a valid merge revision,
+ * onto the recorded base, all from one response); no op, new store, timer or work tree (cleanup removes it after SHIPPED). Confirmed: the
+ * record becomes merged with `merge_commit_sha`, the input readiness (stackedDeps) binds a dependent to. Anything else (not merged yet,
+ * unreadable, another head or base) leaves the record as it is; the owner merges at their own time.
  */
 export async function observeOwnerMerge(J, ctx, t) {
   const key = t.key, rec = J.doc.ship_ready[key];
   if (rec?.merge !== 'awaiting_owner_merge') return { skipped: 'not_awaiting' };
   const pub = publicationOf(rec.publication);
   if (!pub.ok) return { skipped: pub.reason };
-  const probes = Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === PROBE_OP && o.gen.startsWith(`h${pub.head_sha}.o`));
-  const last = probes.at(-1) ?? null;
-  if (last && last.state !== 'recorded') return { observing: last.op_id };
-  if (last?.result?.outcome === 'merged' && MERGE_SHA.test(last.result.merge_commit_sha ?? '')) {
-    J.doc.ship_ready[key] = mergedRecord(rec, last, last.result.merge_commit_sha);
-    await J.commit();
-    return { ship_ready: J.doc.ship_ready[key] };
-  }
-  // a version-pinned run is reconciled only by its pinned copy: pass the run while its work tree exists (runProbe checks it)
-  const ticket = existsSync(t.worktree) ? { key, worktree: t.worktree, run_id: t.run_id } : undefined;
-  return { observing: await ctx.launch(J, ctx, t, { op: PROBE_OP, gen: `h${pub.head_sha}.o${probes.length + 1}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'probe'], direct: true,
-    input: { schema: INPUT_SCHEMA, mode: 'probe', repo: pub.repo, number: pub.number, head_sha: pub.head_sha, base: pub.base, ...(ticket ? { ticket } : {}) }, record: { observation: true } }) }; // a read-only GitHub read: never holds the work tree
+  const r = await ctx.deps.observeMerge({ schema: INPUT_SCHEMA, mode: 'probe', repo: pub.repo, number: pub.number, head_sha: pub.head_sha, base: pub.base }, ctx.deps.env, key);
+  if (r?.outcome !== 'merged' || !MERGE_SHA.test(r.merge_commit_sha ?? '')) return { observed: r?.outcome ?? 'unreadable' };
+  J.doc.ship_ready[key] = mergedRecord(rec, r.merge_commit_sha);
+  await J.commit();
+  return { ship_ready: J.doc.ship_ready[key] };
 }
 
 /**
@@ -954,7 +941,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
       return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
     if (v.state !== 'recorded') return { validating: v.op_id };
     // ASTF-157: the owner already merged this exact head: record the merge (and its commit), never a hand-off awaiting it
-    if (v.result?.outcome === 'merged_externally') return write(mergedRecord(J.doc.ship_ready[key], v, v.result.merge_commit_sha));
+    if (v.result?.outcome === 'merged_externally') return write(mergedRecord(J.doc.ship_ready[key], v.result.merge_commit_sha, v.op_id));
     // ASTF-157: a validation held because the engine state moved between the tick's read and the child's (a gate ran) is not final:
     // it runs again as a new generation of the same head
     if (v.result?.outcome === 'held' && v.result.failures?.some((f) => f?.code === 'engine_state_moved'))
