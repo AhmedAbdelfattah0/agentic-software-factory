@@ -650,27 +650,31 @@ async function cancelStalled(J, ctx, o, reprobe) {
   // identity again, at the moment of the signal (the probes above take time): never a group that is no longer positively ours
   if (!ours()) return reprobe('the group is no longer positively identified');
   // everything below this verified group is attributable by parentage (the wrapped engine runs in its own detached group, as do workers it
-  // launched). FREEZE the whole tree first, parents before children, so a live parent cannot settle a dead child and start another (nothing
-  // can run between the scan and the kill); re-scan, then SIGKILL the frozen tree. A table that cannot be read is never assumed empty.
+  // launched). FREEZE before killing, the standard way to take a tree down: stop the root, then scan and stop every group found, and scan again
+  // until a scan adds none (a stopped process cannot fork, so the set only shrinks to what is stopped); only then SIGKILL the stopped tree.
+  // A table that cannot be read is never assumed empty: whatever this cancel stopped is resumed and the op stays as it was.
   const scan = deps.descendantGroups ?? descendantGroups, sig = (g, s2) => { try { process.kill(-g, s2); } catch { /* gone */ } };
-  let below = scan(o.pgid);
-  if (below === null) return reprobe('the process table cannot be read: what the group started is unknown');
+  const stopped = [o.pgid];
+  const resume = () => { for (const g of stopped) sig(g, 'SIGCONT'); };
   sig(o.pgid, 'SIGSTOP');
-  for (const g of below) sig(g, 'SIGSTOP');
-  const again = scan(o.pgid);
-  if (again === null) { for (const g of [o.pgid, ...below]) sig(g, 'SIGCONT'); return reprobe('the process table cannot be read: what the group started is unknown'); }
-  const tree = [...new Set([o.pgid, ...below.slice().reverse(), ...again])];
-  for (const g of again) sig(g, 'SIGSTOP');
-  for (const g of tree) sig(g, 'SIGKILL');
+  if (!ours()) { resume(); return reprobe('the group is no longer positively identified'); } // a stopped leader cannot exit: its identity is stable from here
+  for (let grew = true; grew;) {
+    const found = scan(o.pgid);
+    if (found === null) { resume(); return reprobe('the process table cannot be read: what the group started is unknown'); }
+    const fresh = found.filter((g) => !stopped.includes(g));
+    for (const g of fresh) { sig(g, 'SIGSTOP'); stopped.push(g); }
+    grew = fresh.length > 0;
+  }
+  for (const g of stopped) sig(g, 'SIGKILL');
   const until = Date.now() + 3000;
-  while (Date.now() < until && tree.some((g) => deps.isAlive(g) === true)) await delay(50);
-  if (tree.some((g) => deps.isAlive(g) !== false)) return reprobe('a stalled group survived the signal');
+  while (Date.now() < until && stopped.some((g) => deps.isAlive(g) === true)) await delay(50);
+  if (stopped.some((g) => deps.isAlive(g) !== false)) { resume(); return reprobe('a stalled group survived the signal'); }
   const { env } = deps.opResult(o);
   const result = classify(ctx, o, env ?? { exit_code: null, signal: 'no_progress' });
   const t = ctx.ticket(o.ticket);
   const evidence = { no_progress: { since: o.progress?.since ?? null, quiet_ms: deps.stallQuietMs ?? STALL_QUIET_MS, ...(o.spec_kind === 'engine' && t ? { fp: stallFp(ctx, t, deps.readState(t)) } : {}) } };
   // a result the op itself completed with before the cancel is kept; whatever the cancel provoked (the wrapper exiting on its killed child) is the stall
-  if (env && VALID_OUTCOMES.has(result.outcome) && env.exit_code === 0) return J.move(o.op_id, 'recorded', { result });
+  if (env && VALID_OUTCOMES.has(result.outcome)) return J.move(o.op_id, 'recorded', { result }); // a completed result is never restamped as a stall
   if (result.outcome === 'nothing_ran' || result.outcome === 'held') return J.move(o.op_id, 'recorded', { result: { outcome: 'held', at: deps.now(), cause: 'no_progress', ...evidence } });
   return J.move(o.op_id, 'recorded', { result: { ...result, cause: 'no_progress', ...evidence } });
 }
