@@ -273,7 +273,7 @@ node <SHIP_TICKET_SKILL>/scripts/usage.mjs import-codex <relay-result.json> --ru
 
 The token metric
 is `processed_tokens = input + output + cache_read + cache_write` (or
-`output_tokens`); see Token telemetry below. With the run engine, import into
+`output_tokens`); see Token telemetry below. Import into
 `git rev-parse --git-path ai-skills/ship-ticket/<TICKET>.usage.jsonl` (a legacy run; a durable run, the default:
 `<git-common-dir>/ai-skills/ship-ticket/runs/<TICKET>/usage.jsonl`): `status` reads
 that file for its token telemetry.
