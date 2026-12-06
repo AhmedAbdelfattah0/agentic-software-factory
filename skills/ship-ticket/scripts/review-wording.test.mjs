@@ -324,11 +324,11 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   assert.ok(plan.includes('debate-dispositions-v1: <canonical JSON printed by debate-serialize --dispositions>'));
   assert.ok(plan.includes('The Markdown below is the human-readable ledger only and is never authoritative.'));
   // D-A9: the approval text quotes the line verbatim; only single-line comments; the rendered-view residual is stated
-  assert.ok(x.includes('The ExitPlanMode text also quotes the `debate-dispositions-v1:` line verbatim beside that hash, so the owner approves exactly the bytes the checker reads.'));
+  assert.ok(x.includes('The `debate-dispositions-v1:` line is part of the approved plan text (Appendix 7), so the owner approves exactly the bytes the checker reads.'));
   assert.ok(x.includes('every `<!--` outside the RUN-STATE body must close with `-->` on the same line (`debate_narrative_hidden_markup`)'));
   assert.ok(x.includes('Residual: other ways to hide text in a rendered Markdown view (collapsed HTML, styling) are not scanned; the debate-dispositions line and the scope block carried in the plan text itself, and the host\'s native presentation, are the control.'));
-  assert.ok(skill.includes('Quote the `debate-dispositions-v1:` line verbatim beside that hash in the ExitPlanMode text.'));
-  assert.ok(plan.includes('the ExitPlanMode text quotes this line verbatim beside the attestation hash. Only single-line HTML comments may appear in the narrative.'));
+  assert.ok(skill.includes('No hash is restated in the approval text: the Factory reads the attestation hash from `debate-check` and records it at START.'));
+  assert.ok(plan.includes('the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.'));
   assert.ok(x.includes('A blocker/major is closed only when a verified counterpart response object lists its canonical id with status `conceded` or `confirmed`, or by an owner disposition in the frozen dispositions line; never silently, never from free text.'));
   assert.ok(x.includes('instructs the counterpart to reply with exactly one counterpart-response-v1 JSON object and nothing else. The entire final relay message must be that object; otherwise record the round `rejected` with its evidence kept (see the rounds below) and re-ask with a new `request_id`.'));
   assert.ok(x.includes('Free text is never approval evidence.'));
