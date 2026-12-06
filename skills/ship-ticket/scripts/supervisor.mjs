@@ -645,18 +645,28 @@ const servedAs = (served, requested) => served === requested || (SERVED_EQUIVALE
  * PR-5b: one recorded second-opinion attempt. `usable` with the launch-stamped artifact; `mismatch` when what launched (or what
  * the provider reports it served) is not the requested route; otherwise unusable with the reason (the next route is tried).
  */
-function secondVerdict(o) {
-  const r = o.result ?? {};
-  if (r.code === PROVENANCE_MISMATCH) return { mismatch: r.reason ?? r.code };
-  if (r.outcome !== 'ran') return { why: r.code ?? r.outcome ?? 'unknown' };
+/**
+ * ASTF-128 (BRD 12.3): the launch stamp of a ran review leg: what launched is the requested route, and what the provider reports
+ * it served (when it reports one) is that model. Returns `{ identity }` ('<provider>:<model>', from the launch, never from the
+ * reviewer's own text) or `{ mismatch }`. The ONE check of both legs.
+ */
+function launchStamp(o) {
   const L = o.launched;
   if (!isObj(L) || L.provider !== o.requested?.provider || L.model !== o.requested?.model) return { mismatch: `launched ${JSON.stringify(L ?? null)} is not the requested route ${JSON.stringify(o.requested ?? null)}` };
   const served = reportedModels(o);
   if (served && !served.every((m) => servedAs(m, L.model))) return { mismatch: `route ${L.provider}:${L.model} requested, the provider reports it served ${served.join(', ')}` };
+  return { identity: `${L.provider}:${L.model}` };
+}
+
+function secondVerdict(o) {
+  const r = o.result ?? {};
+  if (r.code === PROVENANCE_MISMATCH) return { mismatch: r.reason ?? r.code };
+  if (r.outcome !== 'ran') return { why: r.code ?? r.outcome ?? 'unknown' };
+  const st = launchStamp(o);
+  if (st.mismatch) return st;
   const art = agentJson(o);
   if (!isObj(art)) return { why: 'no JSON artifact (unavailable, usage limit or unreadable)' };
-  const id = `${L.provider}:${L.model}`;
-  return { usable: true, artifact: { ...art, route: id, reviewer_identity: id } };
+  return { usable: true, artifact: { ...art, route: st.identity, reviewer_identity: st.identity } };
 }
 
 /**
@@ -666,13 +676,14 @@ function secondVerdict(o) {
 async function review(J, ctx, t, S, { kind, rx, facts }) {
   const repo = ctx.repo(t), prefix = kind === 'original' ? 'review' : 'confirmation';
   const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
+  const primaryRequested = { provider: primaryRoute.provider, model: primaryRoute.modelMap.strong }; // REVIEW is always the strong tier
   const soRoutes = ctx.secondRoutes ?? [];
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => ({ provider: r.provider, modelMap: { strong: r.model }, billing: S?.config?.billing });
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
   const leg = (name) => J.op(opId(repo, t.key, `${prefix}.${name}`, rx));
   // every leg's route is resolved (tier -> modelMap, the carrier's own refusals, second-opinion provenance) before any leg is launched
-  const checks = [['primary', primaryRoute, null], ...(kind === 'original' ? [['reconcile', primaryRoute, null]] : []),
+  const checks = [['primary', primaryRoute, primaryRequested], ...(kind === 'original' ? [['reconcile', primaryRoute, null]] : []),
     ...soRoutes.map((r, i) => [soName(i), soRoute(r), requestedOf(r)])];
   let primaryPlan = null;
   for (const [name, route, requested] of checks) {
@@ -692,7 +703,7 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
   if (!leg('primary') && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
   if (!leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
   const started = [];
-  if (!leg('primary')) started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-primary`,
+  if (!leg('primary')) started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: rx, bound: AGENT_BOUND_MS, route: primaryRoute, requested: primaryRequested, nodeId: `${prefix}-primary`,
     prompt: reviewPrompt(t, 'primary', kind, rx, facts) }));
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable
   let so = null;
@@ -720,8 +731,11 @@ async function review(J, ctx, t, S, { kind, rx, facts }) {
   const p = leg('primary');
   if (live(p) || so === 'live') return { waiting: 'review legs live' };
   if (p.result?.outcome !== 'ran') return { blocked: await J.block(t.key, 'review_leg_failed', `${p.op_id} ended ${p.result?.outcome}`, { op_id: p.op_id }) };
-  const artifacts = { primary: agentJson(p), second_opinion: so.artifact };
-  if (!isObj(artifacts.primary)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
+  const pst = launchStamp(p);
+  if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
+  const pArt = agentJson(p);
+  if (!isObj(pArt)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
+  const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, second_opinion: so.artifact }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const provenance = { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation

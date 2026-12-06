@@ -18,7 +18,7 @@
  */
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { gateReview } from './gate.mjs';
+import { gateReview, canonicalProvider } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
@@ -111,7 +111,7 @@ export function withReviews(S, projection, states) {
 export const pendingReviews = (S, states) => Object.entries(reviewStates(S, states)).filter(([, r]) => r.state !== 'pass').map(([u]) => u);
 
 /** '<provider>:<model>' split (identity independence stays gate.mjs's; this is the cross-model rule). */
-const providerOf = (id) => String(id).split(':')[0];
+const providerOf = canonicalProvider;
 const modelOf = (id) => String(id).split(':').slice(1).join(':') || null;
 
 /**
