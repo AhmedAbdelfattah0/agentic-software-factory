@@ -156,9 +156,9 @@ test('owner items: one positive rule refuses every empty shape and accepts prose
     assert.ok(codes(sec3('Acceptance criteria: ' + bad)).includes('plan_acceptance_missing'), 'acceptance: ' + bad);
     assert.ok(codes(sec5('Security considerations: ' + bad)).includes('plan_security_considerations_missing'), 'security: ' + bad);
   }
-  for (const bad of ['<!--\nAcceptance criteria: an empty input is refused\n-->', 'Acceptance criteria: <!-- todo\n-->', 'Acceptance criteria:\n1. Security considerations: none, ever.', 'Acceptance criteria:\n### Notes']) assert.ok(codes(sec3(bad)).includes('plan_acceptance_missing'), bad);
-  for (const good of ['Acceptance criteria:\n- Empty input: refused with a clear message', 'Acceptance criteria:\n1. Out-of-scope paths are never touched', 'Acceptance criteria:\n- When input is empty: show a clear error.', 'Acceptance criteria: Reject duplicates.', 'Acceptance criteria:\n- Risks are shown.']) assert.deepEqual(codes(sec3(good)), [], good);
-  for (const good of ['Security considerations:\n- Authentication: a caller without a session is refused', 'Security considerations: none: the change only rejects input earlier.']) assert.deepEqual(codes(sec5(good)), [], good);
+  for (const bad of ['<!--\nAcceptance criteria: an empty input is refused\n-->', 'Acceptance criteria: <!-- todo\n-->', 'Acceptance criteria:\n1. Security considerations: none, ever.', 'Acceptance criteria:\n### Notes about this', 'Acceptance criteria:\n- Security-considerations: none', 'Acceptance criteria:\nRejected alternatives: none']) assert.ok(codes(sec3(bad)).includes('plan_acceptance_missing'), bad);
+  for (const good of ['Acceptance criteria:\n- Empty input: refused with a clear message', 'Acceptance criteria:\n1. Out-of-scope paths are never touched', 'Acceptance criteria:\n- When input is empty: show a clear error.', 'Acceptance criteria: Reject duplicates.', 'Acceptance criteria: a TODO comment is rejected by lint', 'Acceptance criteria: Returns 400.', 'Acceptance criteria:\n- Risks are shown.']) assert.deepEqual(codes(sec3(good)), [], good);
+  for (const good of ['Security considerations:\n- Authentication: a caller without a session is refused', 'Security considerations: none: the change only rejects input earlier.', 'Security considerations: none: docs only']) assert.deepEqual(codes(sec5(good)), [], good);
 });
 
 test('lint refuses what the review found: unfilled cells, duplicate or hidden headings, pipe rows without a table rule, unplanned test types, machine content before section 1', () => {
