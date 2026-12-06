@@ -2,6 +2,8 @@
 // record; workspace-cleanup.test.mjs covers WHAT is removed against real repositories.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 import { cleanupPass, prMergedViaGh } from './supervisor.mjs';
 
 const OID = 'a'.repeat(40);
@@ -26,7 +28,8 @@ test('a SHIPPED manual ticket is cleaned once and recorded; a cleaned ticket is 
 });
 
 test('the git dir is recorded before any removal, so an interrupted cleanup can resume after the work tree is gone', async () => {
-  const s = setup({ T1: rec() }, [{ ...ticket('T1'), worktree: process.cwd() }], () => { throw new Error('crash mid-cleanup'); });
+  const repo = tmpDir('supcl-'); spawnSync('git', ['init', '-q'], { cwd: repo });
+  const s = setup({ T1: rec() }, [{ ...ticket('T1'), worktree: repo }], () => { throw new Error('crash mid-cleanup'); });
   await run(s);
   assert.ok(s.J.doc.ship_ready.T1.cleanup.common, 'common recorded');
   const common = s.J.doc.ship_ready.T1.cleanup.common;
