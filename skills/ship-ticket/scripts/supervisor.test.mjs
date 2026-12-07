@@ -858,19 +858,16 @@ test('ASTF-141 e2e (real engine): a HIGH-RISK node is built on one strong route 
   await w.run(() => Boolean(w.evidence()), 12);
   assert.deepEqual(w.S().builders.map((b) => b.identity), ['claude:claude-strong-x'], 'the risky builder keeps the strong tier');
   const second = (id) => ({ ...secondOpinion(id), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' });
-  const stamp = (a) => ({ ...a, reviewer_identity: 'claude:claude-strong-y' });
   const id = w.evidence();
   w.art('primary-original', unitPrimary(id)); w.art('second-original', secondOpinion(id));
-  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: stamp(unitPrimary(id)), second_opinion: second(id), reconciliation: { dispositions: [] } });
   await w.run(() => w.chain().some((r) => r.kind === 'original'), 24);
   const cand = w.fx.candidate();
   w.art('primary-original', primaryReview(cand)); w.art('second-original', secondOpinion(cand));
-  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: stamp(primaryReview(cand)), second_opinion: second(cand), reconciliation: { dispositions: [] } });
   await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 24);
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
   assert.deepEqual(w.chain().map((r) => [r.outcome, r.reviewer_identity, r.second_opinion_identity]), [['PASS', 'claude:claude-strong-y', 'codex:codex-strong-5']]);
   assert.deepEqual(w.S().review_chain.map((r) => [r.outcome, r.reviewer_identity]), [['PASS', 'claude:claude-strong-y']]);
-  assert.deepEqual(w.launches().sort(), ['primary original claude:claude-strong-y', 'primary original claude:claude-strong-y', 'reconcile original claude:claude-strong-y', 'reconcile original claude:claude-strong-y', 'second original codex:codex-strong-5', 'second original codex:codex-strong-5'], 'no builder reviewed, and nothing launched twice');
+  assert.deepEqual(w.launches().sort(), ['primary original claude:claude-strong-y', 'primary original claude:claude-strong-y', 'second original codex:codex-strong-5', 'second original codex:codex-strong-5'], 'no builder reviewed, and nothing launched twice');
   await w.run(() => true, 1);
 });
 
