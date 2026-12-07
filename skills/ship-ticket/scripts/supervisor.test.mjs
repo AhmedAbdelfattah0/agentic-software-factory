@@ -271,10 +271,13 @@ test('ASTF-156 (BRD 11.7): unpinned run: a merge base that moved while the revie
   writeState(dir, 'T1', { ...S, config: { ...S.config, base: 'main' } });
   assert.equal(child(dir, 'tick').status, 0); // the legs are launched on merge base A
   git('commit', '-q', '--allow-empty', '-m', 'B'); git('branch', '-f', 'main', 'HEAD'); // rebased onto another base before collection
-  await settleAll(dir);
+  const J = await settleAll(dir);
   assert.equal(count(dir, (e) => e.kind === 'agent' && e.leg === 'primary'), 2);
   assert.equal(count(dir, (e) => e.kind === 'agent' && e.leg === 'second'), 2);
   assert.equal(count(dir, (e) => e.kind === 'gate review'), 1);
+  // the collection TELLS the gate the merge base its reviewers saw: a move after this point is not what the freeze records
+  const collect = Object.values(J.ops).find((o) => o.op === 'review' && o.files?.input);
+  assert.equal(JSON.parse(readFileSync(collect.files.input, 'utf8')).reviewed_merge_base, git('merge-base', 'HEAD', 'main'));
 });
 
 test('a review in flight at session loss is collected exactly once from its receipt (§14.4 #4)', { skip: SKIP }, async (t) => {

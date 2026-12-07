@@ -601,7 +601,7 @@ export const GATE_FIELDS = {
   red: ['node', 'command', 'specs', 'addendum'],
   reassess: ['classifications', 'surfaces'],
   review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
-    'units_consumed'],
+    'units_consumed', 'reviewed_merge_base'],
   'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id', 'proof_diagnosis'],
   rca: ['cause', 'evidence', 'remedy', 'verification', 'paths', 'finding_keys', 'ref'], // ASTF-137: the root-cause analysis and its remedy (engine-rca.mjs)
   prove: ['proof_diagnosis'], // S5: everything prove runs comes from the bound DAG and the base's early-check declaration; B59: a failure's diagnosis

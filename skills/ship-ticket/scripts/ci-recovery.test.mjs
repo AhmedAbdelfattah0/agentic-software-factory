@@ -93,6 +93,9 @@ test('headPaths: existence is read from the head COMMIT\'s tree (an ignored or u
   assert.deepEqual([...headPaths(dir, H, ['SRC/A.js', 'src/A.JS'])], ['SRC/A.js', 'src/A.JS'], 'a path differing only in letter case from a file of the head is that file, never new (read from the object store, whatever the file system)');
   writeFileSync(join(dir, 'src', 'Σ.js'), 's'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'y');
   assert.deepEqual([...headPaths(dir, g('rev-parse', 'HEAD'), ['src/ς.js'])], ['src/ς.js'], 'letters one case-folding checkout treats as the same');
+  assert.deepEqual([...headPaths(dir, g('rev-parse', 'HEAD'), ['SRC/Σ.JS'])], ['SRC/Σ.JS']);
+  writeFileSync(join(dir, 'src', 'pass.js'), 'p'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'z');
+  assert.deepEqual([...headPaths(dir, g('rev-parse', 'HEAD'), ['src/paẞ.js'])], ['src/paẞ.js']);
   assert.equal(headPaths(dir, 'f'.repeat(40), ['src/a.js']), null);
   assert.equal(headPaths(join(dir, 'nope'), H, ['src/a.js']), null);
 });
@@ -381,4 +384,15 @@ test('the REAL engine, default config: the review freeze records the merge base 
   // an older record without the reviewed merge base fails closed too
   const { merge_base: _m, ...old } = S.freeze;
   assert.deepEqual(engineFailures({ ...S, freeze: old, local_proof: { ...S.local_proof, inputs: { ...S.local_proof.inputs, merge_base: M1 } } }, X, 'main').map((f) => f.code), ['range_unbound']);
+});
+
+test('the REAL engine: the freeze records the merge base the dispatcher says the reviewers saw, not the one on disk at collection', { skip: process.platform === 'win32' ? 'POSIX process groups (the engine fixture)' : false }, async (t) => {
+  const { fixture, passReview } = await import('./engine-test-fixture.mjs');
+  const fx = fixture(t, { commit: true, config: { base: 'main' } });
+  assert.equal(spawnSync('git', ['branch', '-M', 'main'], { cwd: fx.repo }).status, 0);
+  for (const r of [fx.cli('init', { dag: fx.dagFile }), fx.cli('drive')]) assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  const seen = 'a'.repeat(40);
+  const r = fx.gate('review', { ...passReview('rx-1', fx.candidate()), reviewed_merge_base: seen });
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.equal(fx.readState().freeze.merge_base, seen);
 });

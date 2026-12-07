@@ -1301,7 +1301,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
   const asm = assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
   // the gate-level fields only the primary reviewer can know ride on its own artifact; the reconciler can no longer supply (or invent) them
-  const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
+  const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}), ...(mb ? { reviewed_merge_base: mb } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
   if (!asm.disputed.length) {
     const summary = asm.dispositions.length ? `deterministic: ${asm.dispositions.length} finding(s) agreed by both reviewers` : 'deterministic: no findings';
     return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, reconciliation: { dispositions: asm.dispositions, summary }, ...gen, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's deviation rows, as on the exchange path
