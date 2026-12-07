@@ -532,8 +532,7 @@ test('ASTF-159: a Git clean filter that stores other bytes than the work tree he
   assert.equal(waitCause(lossy.dir), 'commit_tree_mismatch', 'an uppercasing clean filter would commit text nobody reviewed');
   assert.equal(sh(lossy.wt, 'rev-parse', 'HEAD'), lossy.base);
   assert.equal(pushes(lossy.dir).length, 0);
-  const sound = pubWorld(t, { commit: false });
-  writeFileSync(join(sound.wt, '.git', 'info', 'attributes'), '*.txt filter=b64\n');
+  const sound = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt filter=b64\n' } });
   sh(sound.wt, 'config', 'filter.b64.clean', 'base64'); sh(sound.wt, 'config', 'filter.b64.smudge', 'base64 -d'); sh(sound.wt, 'config', 'filter.b64.required', 'true');
   const J = await settleAll(sound.dir);
   assert.deepEqual(J.blocked, {});
@@ -588,6 +587,10 @@ test('ASTF-159: the real index is written only by Git, under its own index lock:
   assert.match(op.wait.reason, /uncommitted candidate paths: zz-/, 'the other writer\'s entry is named');
   assert.equal(pushes(c.dir).length, 0, 'nothing is published');
   assert.match(sh(c.wt, 'ls-files', '--stage'), /zz-\d+\.txt/, 'the other writer\'s staged entry is still in the real index');
+  rmSync(hookFile(c, 'pre-commit'));
+  sh(c.wt, 'reset', '-q');
+  const later2 = new Date(Date.now() + 10000); utimesSync(join(c.wt, 'src', 'T1.txt'), later2, later2);
+  assert.ok((await settleAll(c.dir)).ship_ready.T1.publication, 'once unstaged, the commit already made is adopted and published');
 });
 
 
@@ -598,7 +601,7 @@ test('ASTF-153: a crash after the branch moved but before the index followed is 
   const newTree = sh(w.wt, 'write-tree');
   const oid = sh(w.wt, 'commit-tree', newTree, '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); // back to an index at the merge base, work tree untouched
-  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
+  sh(w.wt, 'update-ref', '-m', 'ship commit', 'refs/heads/feat/T1', oid, w.base);
   assert.notEqual(sh(w.wt, 'status', '--porcelain'), '', 'the index lags HEAD');
   const J = await settleAll(w.dir);
   assert.deepEqual(J.blocked, {});
@@ -613,10 +616,20 @@ test('ASTF-159: a crash after the branch moved with part of the work already sta
   sh(w.wt, 'add', '-A');
   const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); sh(w.wt, 'add', 'src/T1.txt');
-  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
+  sh(w.wt, 'update-ref', '-m', 'ship commit', 'refs/heads/feat/T1', oid, w.base);
   const J = await settleAll(w.dir);
   assert.equal(J.ship_ready.T1.publication.commit, oid);
   assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+});
+
+test('ASTF-159: on a commit the Engine did not make, a staged revert is left as the user staged it', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: Widget: add a');
+  sh(w.wt, 'rm', '-q', '--cached', 'src/T1.txt');
+  const staged = sh(w.wt, 'ls-files', '--stage');
+  await runTicks(w.dir, 3);
+  assert.equal(sh(w.wt, 'ls-files', '--stage'), staged);
+  assert.equal(pushes(w.dir).length, 0);
 });
 
 test('ASTF-159: staged content that differs from the reviewed work tree is never overwritten: nothing is committed', { skip: SKIP }, async (t) => {
@@ -630,7 +643,7 @@ test('ASTF-159: staged content that differs from the reviewed work tree is never
   assert.equal(sh(w.wt, 'ls-files', '--stage'), staged);
 });
 
-test('ASTF-159: an IGNORED .gitattributes cannot hide what the commit stores', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+test('ASTF-159: a rule the commit does not carry (ignored .gitattributes, info/attributes) cannot convert what is stored', { skip: SKIP || process.platform === 'win32' }, async (t) => {
   const w = pubWorld(t, { commit: false });
   writeFileSync(join(w.wt, '.git', 'info', 'exclude'), '.gitattributes\n');
   writeFileSync(join(w.wt, '.gitattributes'), '*.txt filter=b64\n');
@@ -638,6 +651,12 @@ test('ASTF-159: an IGNORED .gitattributes cannot hide what the commit stores', {
   await runTicks(w.dir, 3);
   assert.equal(waitCause(w.dir), 'commit_tree_mismatch');
   assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
+  const i = pubWorld(t, { commit: false });
+  writeFileSync(join(i.wt, '.git', 'info', 'attributes'), '*.txt filter=b64\n');
+  sh(i.wt, 'config', 'filter.b64.clean', 'base64'); sh(i.wt, 'config', 'filter.b64.smudge', 'base64 --decode');
+  await runTicks(i.dir, 3);
+  assert.equal(waitCause(i.dir), 'commit_tree_mismatch');
+  assert.equal(sh(i.wt, 'rev-parse', 'HEAD'), i.base);
 });
 
 test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {

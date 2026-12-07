@@ -786,10 +786,16 @@ function approvedPlan(t, S) {
  */
 const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
 
-/** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way, losing nothing. */
+/**
+ * A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. Only for the
+ * Engine's OWN ref move, which Git's reflog records: on a commit made by anyone else, an index at the merge base is their staging.
+ */
 function healIndex(s, h) {
-  if (h.head !== s.merge_base && h.parents.length === 1 && h.parents[0] === s.merge_base) syncIndex(s, h.head);
+  if (h.head === s.merge_base || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
+  const last = git(s.worktree, ['log', '-g', '-1', '--format=%gs', `refs/heads/${s.branch}`], 30000);
+  if (last.status === 0 && last.stdout.trim() === SHIP_REFLOG) syncIndex(s, h.head);
 }
+const SHIP_REFLOG = 'ship commit';
 
 /**
  * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
@@ -829,6 +835,44 @@ function runHook(cwd, env, name, args = []) {
   return { ok: false, output: tail(r.stderr) || tail(r.stdout) || `${name} exited ${r.status ?? r.signal ?? r.error?.code}` };
 }
 
+const CONVERTING = ['filter', 'ident', 'eol', 'text', 'crlf', 'working-tree-encoding'];
+
+/**
+ * The tree is written and measured under every attribute file of this checkout, but a fresh checkout has only the committed ones. A
+ * changed file STORED differently from its work-tree bytes must owe that conversion to rules the commit carries: its attributes here
+ * (ignored, `info/attributes`, global and system files included) must equal what the tree alone resolves, asked of Git in an empty
+ * repository over the same objects. -> a reason, or null.
+ */
+function outsideConversion(s, tree, changed) {
+  const dir = mkdtempSync(join(tmpdir(), 'ship-attr-'));
+  try {
+    const run = (args, env = CHILD_ENV(), input) => spawnSync('git', ['-C', s.worktree, ...args], { env, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+    const unreadable = 'the attribute rules behind the stored files could not be read: nothing is committed';
+    const wanted = new Set(changed);
+    const listed = run(['ls-tree', '-r', '-z', tree]);
+    if (listed.status !== 0) return unreadable;
+    const converted = [];
+    for (const line of listed.stdout.split('\0')) {
+      const tab = line.indexOf('\t'), path = line.slice(tab + 1), [mode, , oid] = line.slice(0, tab).split(' ');
+      if (tab < 0 || !wanted.has(path) || !mode.startsWith('100')) continue;
+      const raw = run(['hash-object', '--no-filters', '--', path]);
+      if (raw.status !== 0 || raw.stdout.trim() !== oid) converted.push(path);
+    }
+    if (!converted.length) return null;
+    const objects = run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']);
+    const bare = join(dir, 'bare');
+    const index = join(dir, 'index');
+    if (objects.status !== 0 || run(['init', '-q', '--bare', '--template=', bare]).status !== 0 || run(['read-tree', tree], { ...CHILD_ENV(), GIT_INDEX_FILE: index }).status !== 0) return unreadable;
+    const input = converted.map((p) => `${p}\0`).join('');
+    const here = run(['check-attr', '-z', '--stdin', ...CONVERTING], CHILD_ENV(), input);
+    const alone = spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${dir}`, 'check-attr', '--cached', '-z', '--stdin', ...CONVERTING],
+      { cwd: dir, env: { ...CHILD_ENV(), GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+    if (here.status !== 0 || alone.status !== 0) return unreadable;
+    if (here.stdout === alone.stdout) return null;
+    return `${converted.slice(0, 5).join(', ')} is stored converted by an attribute rule the commit does not carry (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed`;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 /**
  * A changed `.gitattributes` can change how UNCHANGED files check out (a smudge filter, eol, text, ident), which the candidate (the changed
  * paths only) does not cover. Compared from the trees themselves (`git check-attr --source`): -> a reason when any path outside the
@@ -839,20 +883,14 @@ function attributeDrift(s, tree) {
   const diff = g(['diff-tree', '-r', '--name-only', '-z', '--no-renames', s.merge_base, tree]);
   if (diff.status !== 0) return 'the changed paths of the tree could not be read: nothing is committed';
   const changed = diff.stdout.split('\0').filter(Boolean), isChanged = new Set(changed);
-  // the tree was measured with the live checkout's attribute files: one that is not part of the tree (ignored) would hide stored bytes
-  const dirs = new Set(['']);
-  for (const p of changed) for (let at = p.indexOf('/'); at !== -1; at = p.indexOf('/', at + 1)) dirs.add(p.slice(0, at + 1));
-  for (const file of [...dirs].map((d) => `${d}.gitattributes`)) {
-    if (!existsSync(join(s.worktree, file))) continue;
-    const known = g(['--literal-pathspecs', 'ls-tree', '--name-only', tree, '--', file]);
-    if (known.status !== 0 || !known.stdout.trim()) return `${file} is in the work tree but not in the commit (ignored): a fresh checkout would not apply it, remove it or commit it; nothing is committed`;
-  }
+  const hidden = outsideConversion(s, tree, changed);
+  if (hidden) return hidden;
   if (!changed.some((p) => p === '.gitattributes' || p.endsWith('/.gitattributes'))) return null;
   const all = g(['ls-tree', '-r', '-z', '--name-only', tree]);
   if (all.status !== 0) return 'the tree could not be listed: nothing is committed';
   const input = all.stdout;
   const attrs = (src) => {
-    const r = g(['check-attr', `--source=${src}`, '-z', '--stdin', 'filter', 'ident', 'eol', 'text', 'crlf', 'working-tree-encoding'], input);
+    const r = g(['check-attr', `--source=${src}`, '-z', '--stdin', ...CONVERTING], input);
     if (r.status !== 0) return null;
     const m = new Map(), f = r.stdout.split('\0');
     for (let i = 0; i + 2 < f.length; i += 3) m.set(f[i], `${m.get(f[i]) ?? ''}${f[i + 1]}=${f[i + 2]};`);
@@ -923,7 +961,7 @@ function createCommit(s) {
     if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
-    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
+    const moved = git(s.worktree, ['update-ref', '--create-reflog', '-m', SHIP_REFLOG, `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const synced = syncIndex(s, oid);
     if (synced.status !== 0) return park('commit_failed', `the commit was made but the index could not follow (the next run retries it): ${String(synced.stderr).trim().slice(0, 200)}`);
