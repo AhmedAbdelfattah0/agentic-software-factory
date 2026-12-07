@@ -241,7 +241,10 @@ check is a previously declared degradation, not a check to poll forever.
   approved write set, a RED spec on a run that cannot re-establish RED, a correction spanning
   nodes or new and existing files, and no progress (the same head red again, or a diagnosis
   repeating an earlier attempt on the same failing checks). Status: seeded fake-provider tests
-  only, not live-qualified; the follow-up commit itself waits on ASTF-135's parent rule. On a
+  only, not live-qualified; the follow-up commit itself waits on ASTF-135's parent rule. Known
+  gap: on a run without a pinned base the merge step's validation still records `range_unbound`
+  (and `second_opinion_pass_unproven` unless the second opinion's verdict is recorded), so a
+  green corrected head is handed to the owner without SHIPPED there, as any green head is. On a
   run with `config.succession` the `correction` generation (execution-harness.md "Base and
   candidate succession", seeded test P4-15) remains an alternative route. A cause already on the
   base branch is diagnosed external here; its repair is a separate corrective run

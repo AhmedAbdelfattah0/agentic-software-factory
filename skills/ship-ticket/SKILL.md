@@ -837,7 +837,8 @@ documented recovery of a red required CI ([references/ship.md](references/ship.m
 external failures"): under the supervisor, on any run (ASTF-156), the red head is diagnosed and
 corrected by a recorded factory deviation with a fresh independent review, then republished to the
 same PR; it is FAIL only when that recovery cannot resolve it. Seeded fake-provider tests only; not
-live-qualified, and the follow-up commit itself waits on ASTF-135.
+live-qualified; the follow-up commit itself waits on ASTF-135, and delivery after green has the
+known default-config gap ship.md names.
 
 ## When execution may yield
 
