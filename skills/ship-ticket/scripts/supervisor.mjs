@@ -1041,7 +1041,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation
   // one reviewer: nothing to reconcile between reviewers. A clean PASS carries an empty reconciliation; findings keep the existing
   // disposition leg (the same reconcile op, over the one artifact), never a debate (BRD 12.4-12.7)
-  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, primary: artifacts.primary, reconciliation: { dispositions: [] } }, provenance });
+  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, primary: artifacts.primary, reconciliation: { dispositions: [] }, ...rows }, provenance }); // ASTF-133: the primary's rows, as on the reconciled path
   const R = legAt('reconcile'), r = R.o;
   if (!r) {
     const w = R.last ? providerWait(ctx, R.k, R.last.result.at, 'reconcile') : null;
@@ -1104,7 +1104,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
-  if (kind === 'original' && input.primary?.outcome === 'FAIL' && !(input.deviation_rows ?? []).some((r) => r?.outcome === 'FAIL')) { // ASTF-133: a FAIL row opens no repair
+  if (kind === 'original' && input.primary?.outcome === 'FAIL' && !(Array.isArray(input.deviation_rows) && input.deviation_rows.some((r) => r?.outcome === 'FAIL'))) { // ASTF-133: a FAIL row opens no repair (the gate validates the shape)
     const findings = fixFindings(input);
     if (findings.length) {
       const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, rx)).brief;

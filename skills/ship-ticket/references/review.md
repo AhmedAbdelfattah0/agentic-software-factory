@@ -397,6 +397,10 @@ primary reviewer's own: the supervisor takes it from the primary's artifact, nev
 and the engine keeps it with the review execution; a FAIL row records that original as FAILed, with no
 repair (decided inside the review gate). That judgment stands until an original opened by the owner's
 `RETRY` passes on changed work: neither a factory `RETRY` nor a later deviation opens one (BRD 7.3).
+Accepted boundary: a review the gate refuses for a later prerequisite (a stale `units_consumed`, missing
+security rows, a citation) records nothing, the FAIL row included; nothing is lost, because the same
+execution's artifacts are what is resubmitted (the supervisor never re-runs its reviewers), so they record
+the FAIL once the prerequisite holds, never a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
 not reopen the repository or restart review. A still-unusable primary result is
