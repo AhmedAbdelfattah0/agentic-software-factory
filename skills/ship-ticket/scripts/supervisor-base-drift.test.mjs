@@ -689,3 +689,20 @@ test('ASTF-135 round 5 (3): a literal `=======` the file had once does not hide 
   await w.run((J) => Boolean(J.blocked['T-1']) || synced(J));
   assert.equal(w.J().blocked['T-1']?.code, 'base_conflict_unresolved', JSON.stringify(w.J().blocked));
 });
+
+test('ASTF-135 round 6: an interrupted move is not resumed once the ticket\'s plan binding fails; its remote wait is reported at ticket level', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { publication: 'pull_request', base: { 'src/a.txt': 'one\ntwo\nthree\n' }, behaviour: { a: { write: { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' } } } });
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  w.land({ 'src/a.txt': 'one\ntwo\nTHREE (main)\n' });
+  assert.equal(await w.killTick('base-sync-applied'), true);
+  const before = syncs(w.J())[0].phase;
+  const sup = await w.fx.runModule('supervisor.mjs');
+  const late = async () => { throw Object.assign(new Error('late'), { code: 'base_remote_unavailable' }); };
+  const unbound = () => ({ ok: false, code: 'wave_unapproved', digest: 'sha256:' + '2'.repeat(64), tickets: { 'T-1': { ok: false, reason: 'the approved plan changed' } } });
+  const r1 = await sup.tick(w.opts, { ...w.deps, verifyWave: unbound, syncSuccession: late });
+  assert.equal(r1.code, 0, JSON.stringify(r1.out));
+  assert.deepEqual([syncs(w.J())[0].phase, r1.out.tickets['T-1']?.waiting], [before, undefined], 'no authority: the move is left where it was');
+  const r2 = await sup.tick(w.opts, { ...w.deps, syncSuccession: late });
+  assert.equal(r2.out.tickets['T-1']?.waiting, 'base_sync_generation', JSON.stringify(r2.out.tickets));
+});

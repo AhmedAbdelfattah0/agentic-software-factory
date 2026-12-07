@@ -1915,11 +1915,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // ASTF-135: a base move journaled by an interrupted tick is resumed FIRST, through the claimed, fault-handled path: a move killed after
       // the work tree moved can leave the engine reporting post-freeze drift, which readiness would read as the owner's and never step
       for (const t of w.manifest.tickets) {
-        if (!syncOpen(J, t.key) || J.doc.blocked[t.key] || orphans.has(t.key) || opsOf(J, t.key).some((o) => live(o) && o.op !== SYNC_OP && o.pid)) continue;
+        if (!syncOpen(J, t.key) || J.doc.blocked[t.key] || orphans.has(t.key) || w.unbound[t.key] /* no authority, no move */ || opsOf(J, t.key).some((o) => live(o) && o.op !== SYNC_OP && o.pid)) continue;
         let Sr = null;
         try { Sr = deps.readState(t); } catch { Sr = null; }
         const r = await claimedMove(J, ctx, t, Sr, null, paths, w.manifest.wave_id);
-        if (r) out.tickets[t.key] = { resumed: r };
+        if (r) out.tickets[t.key] = r; // its typed wait stays at ticket level: run() reads it there, never a stall
         try { const read = deps.readTicket(t); if (read) nodeStates[t.key] = { ...nodeStates[t.key], state: read.state, reason: read.reason }; } catch { /* read again next tick */ }
       }
       if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !J.doc.handed_off?.[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded' && o.op !== SYNC_OP)) {
