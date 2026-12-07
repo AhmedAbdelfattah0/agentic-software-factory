@@ -89,12 +89,31 @@ function mergeTrees(g, base, ours, theirs) {
   return { tree, conflicts: [...new Set(conflicts)].sort() };
 }
 
-/** Paths `b` adds over `a` that already exist on disk (untracked or ignored files the move would overwrite). */
+/**
+ * Paths `b` adds over `a` that already exist on disk (untracked or ignored files the move would overwrite). A path the same move
+ * deletes under another case (a case-only rename on a case-insensitive file system) is the file being renamed, not someone's file.
+ */
 function wouldOverwrite(worktree, entries) {
-  return entries.filter((e) => e.status === 'A').map((e) => e.path).filter((p) => {
+  const gone = new Set(entries.filter((e) => e.status === 'D').map((e) => e.path.toLowerCase()));
+  return entries.filter((e) => e.status === 'A' && !gone.has(e.path.toLowerCase())).map((e) => e.path).filter((p) => {
     try { lstatSync(join(worktree, p)); return true; } catch (e) { return e.code !== 'ENOENT'; } // ENOTDIR: an untracked file where a directory goes
   });
 }
+
+/**
+ * Staged content the move would lose: a path whose index entry differs from HEAD AND from the work tree (`git add`, then an edit),
+ * or an unmerged entry. The move resets the index, so such staging is refused, never overwritten. -> [paths]
+ */
+function stagedOnly(g) {
+  const cached = g(['diff', '--cached', '--name-only', '-z', '--no-renames']), wt = g(['diff', '--name-only', '-z', '--no-renames']), u = g(['ls-files', '-u', '-z']);
+  if (cached.status !== 0 || wt.status !== 0 || u.status !== 0) return ['(the index could not be read)'];
+  const dirty = new Set(zlist(wt.stdout));
+  return [...new Set([...zlist(cached.stdout).filter((p) => dirty.has(p)), ...zlist(u.stdout).map((l) => l.slice(l.indexOf('\t') + 1))])].sort();
+}
+
+/** A git conflict marker line (`<<<<<<< ` or `>>>>>>> `) in `text`. */
+export const hasMarkers = (text) => /^(<{7}|>{7})( |$)/m.test(String(text ?? ''));
+const blobText = (g, oid) => { const r = g(['cat-file', 'blob', oid]); return r.status === 0 ? r.stdout : null; };
 
 /** The identity of a commit the step makes: the repository's own, else a neutral one (never a person's). */
 function identity(g) {
@@ -118,6 +137,8 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   // a base that was rewound or force-pushed below what the run was built on is not routine drift: the owner's
   if (g(['merge-base', '--is-ancestor', oldBase, newBase]).status !== 0) return no('base_rewound', `the remote base ${newBase} does not descend from the run's base ${oldBase} (a force-push or rewind): not routine drift, the owner decides`);
   if (g(['merge-base', '--is-ancestor', oldBase, head]).status !== 0) return no('base_sync_failed', `HEAD ${head} does not descend from the run's base ${oldBase}`);
+  const staged = stagedOnly(g);
+  if (staged.length) return no('base_sync_staged_change', `staged content that differs from both HEAD and the work tree (${staged.join(', ')}): the move resets the index and would lose it; nothing was moved`, { paths: staged });
   const T = snapshot(worktree);
   if (!T) return no('base_sync_failed', 'the work tree could not be read as a tree');
   const incoming = treeDiff(g, oldBase, newBase), mine = treeDiff(g, oldBase, T);
@@ -130,6 +151,10 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   if (!m) return no('base_sync_failed', 'git merge-tree failed');
   const outside = m.conflicts.filter((p) => !covered(p, writes));
   if (outside.length) return no('base_conflict_outside_scope', `the incoming base change conflicts outside the approved writes: ${outside.join(', ')}: not recoverable by the task's writers`, { paths: outside });
+  // only a CONTENT conflict that git wrote with its markers is routine corrective work; a binary, modify/delete, rename or type conflict
+  // leaves no marker (git keeps one side silently), so it is the owner's, refused before anything moves
+  const unsupported = m.conflicts.filter((p) => { const b = blobAt(worktree, m.tree, p); return b === null || !hasMarkers(blobText(g, b)); });
+  if (unsupported.length) return no('base_conflict_unsupported', `the incoming base change conflicts with the task in ${unsupported.join(', ')} without conflict markers (a binary, delete/modify, rename or type conflict): not routine, nothing was moved; the owner decides`, { paths: unsupported });
   const moves = treeDiff(g, T, m.tree);
   if (!moves) return no('base_sync_failed', 'the move could not be listed');
   const over = wouldOverwrite(worktree, moves);
@@ -152,6 +177,11 @@ export function applySync(worktree, { branch, head, T, R, N }, { onStep } = {}) 
   if (![head, T, R, N].every((x) => OID.test(x ?? ''))) return no('base_sync_failed', 'the planned move is incomplete');
   const on = g(['symbolic-ref', '-q', 'HEAD']);
   if (on.status !== 0 || on.stdout.trim() !== `refs/heads/${branch}`) return no('base_sync_not_on_branch', `the work tree is not on ${branch}: nothing more is moved`);
+  // the branch and the staging are checked BEFORE anything moves (a resume re-checks them): never a half move
+  const cur = g(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]).stdout.trim();
+  if (cur !== N && cur !== head) return no('base_sync_branch_moved', `${branch} is at ${cur || '(none)'}, neither the planned ${head} nor ${N}: never forced, nothing moved`);
+  const staged = stagedOnly(g);
+  if (staged.length) return no('base_sync_staged_change', `staged content that differs from both HEAD and the work tree (${staged.join(', ')}): the move resets the index and would lose it; nothing more is moved`, { paths: staged });
   const W = snapshot(worktree);
   if (!W) return no('base_sync_failed', 'the work tree could not be read as a tree');
   let target = R;
@@ -174,9 +204,7 @@ export function applySync(worktree, { branch, head, T, R, N }, { onStep } = {}) 
     if (rt.status !== 0) return no('base_sync_failed', `git read-tree -m -u: ${first(rt)}`);
   }
   onStep?.('tree'); // crash tests: the work tree moved, the branch not yet
-  const cur = g(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]).stdout.trim();
-  if (cur !== N) {
-    if (cur !== head) return no('base_sync_branch_moved', `${branch} is at ${cur || '(none)'}, neither the planned ${head} nor ${N}: never forced`);
+  if (cur !== N) { // compare-and-swap: a branch moved since the check above refuses here, the tree already at the target
     const u = g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${branch}`, N, head]);
     if (u.status !== 0) return no('base_sync_branch_moved', `${branch} could not be moved from ${head} to ${N}: ${first(u)}`);
   }
@@ -215,9 +243,10 @@ export function fileBlob(worktree, path) {
  * Bring a local `<base>` branch that lags behind `merge` forward to it (fast-forward only), as `git pull --ff-only` would: the
  * engine compares the run's pin with the LOCAL base branch too (base_moved_local). One checked out in another work tree is advanced
  * there only when it is clean, on that branch, with no merge/rebase/cherry-pick/bisect in progress, never overwriting an ignored
- * file. A local base that already holds `merge`, or that does not exist, needs nothing. -> null | the reason it was left alone.
+ * file. A local base that already holds `merge`, or that does not exist, needs nothing. `dry`: decide only, write nothing.
+ * -> null | the reason it was (or would be) left alone.
  */
-export function advanceLocalBase(worktree, base, merge) {
+export function advanceLocalBase(worktree, base, merge, { dry = false } = {}) {
   const g = runner(worktree);
   const local = g(['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]);
   if (local.status !== 0 || g(['merge-base', '--is-ancestor', merge, local.stdout.trim()]).status === 0) return null;
@@ -225,7 +254,7 @@ export function advanceLocalBase(worktree, base, merge) {
   if (g(['merge-base', '--is-ancestor', old, merge]).status !== 0) return `the local ${base} (${old}) has diverged from ${merge}: it carries local-only commits, the owner decides`;
   const holder = g(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b2) => ({ path: /^worktree (.+)$/m.exec(b2)?.[1], branch: /^branch (.+)$/m.exec(b2)?.[1] }))
     .find((w) => w.branch === `refs/heads/${base}`);
-  if (!holder) return g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status === 0 ? null : `the local ${base} could not be advanced to ${merge}`;
+  if (!holder) return dry || g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status === 0 ? null : `the local ${base} could not be advanced to ${merge}`;
   const h = runner(holder.path);
   const busy = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_LOG', 'sequencer', 'rebase-merge', 'rebase-apply'].find((n) => {
     const p = h(['rev-parse', '--git-path', n]); return p.status !== 0 || existsSync(resolve(holder.path, p.stdout.trim())); // an unreadable state counts as busy: fail closed
@@ -236,6 +265,7 @@ export function advanceLocalBase(worktree, base, merge) {
   if (st.stdout.trim() !== '') return `the local ${base} is checked out in ${holder.path} with uncommitted changes and is behind ${merge}: update it there (git -C ${holder.path} merge --ff-only ${merge})`;
   const onBase = h(['symbolic-ref', '-q', 'HEAD']); // the checkout may have been switched since the listing: the write names its branch again
   if (onBase.status !== 0 || onBase.stdout.trim() !== `refs/heads/${base}`) return `the checkout ${holder.path} is no longer on ${base}: nothing was written to it`;
+  if (dry) return null; // `dry`: only whether it can follow (base drift checks it before anything moves)
   const ffh = h(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
   return ffh.status === 0 ? null : `the local ${base} checked out in ${holder.path} could not be fast-forwarded to ${merge}: ${first(ffh)}`;
 }

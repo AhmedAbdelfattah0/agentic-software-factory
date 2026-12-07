@@ -528,7 +528,8 @@ RED; `[]` when none are needed). With them the supervisor recovers routine base 
 ticket branch follows its moved base, a successor generation renews RED, the proof and, after a
 review, the one fresh review, with no owner RETRY and no new approval
 ([execution-harness.md](execution-harness.md), Routine base drift). A DAG without them keeps the
-older route: a moved merge base is the owner's (archive and start a new run, or a RETRY).
+older route: a moved merge base is the owner's (archive and start a new run, or a RETRY), and a base
+that moved before publication parks the ticket `base_drift_needs_succession` (never published stale).
 
 **Risk-evidence specs name their kind.** When a risk label requires a `*-spec` evidence kind
 (`RISK_EVIDENCE` in `harness.mjs`; e.g. payments → `failure-path-spec`, `idempotency-spec`), the DAG node that

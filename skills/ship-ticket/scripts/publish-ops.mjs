@@ -491,6 +491,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const genHead = (S.succession?.generations ?? []).at(-1)?.git?.new_head;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     ...(typeof genHead === 'string' && OID.test(genHead) && genHead !== target.merge_base ? { parent: genHead } : {}),
+    ...(S.config?.succession !== undefined ? { base_ref: target.base } : {}), // ASTF-135: the children re-read the base before each remote write
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
@@ -533,7 +534,8 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     const reuse = Object.values(J.doc.ops).filter((o) => o.ticket === t.key && o.op === 'pr' && o.op_id !== opId(repo, t.key, 'pr', g.gen) && o.result?.outcome === 'published'
       && Number.isSafeInteger(o.result.number)).at(-1)?.result.number;
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
-      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body), ...(reuse !== undefined ? { reuse } : {}) }, body);
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body), ...(reuse !== undefined ? { reuse } : {}),
+      ...(S.config?.succession !== undefined ? { base_ref: target.base, merge_base: target.merge_base } : {}) }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -684,6 +686,19 @@ function remoteRef(s, url) {
   return parseLsRemote(r.stdout, ref);
 }
 
+/**
+ * ASTF-135: on a succession run the remote base is read again right before each remote write (push, PR create or edit). Moved from the
+ * run's merge base, or unreadable -> a no-effect WAIT (no act marker): the supervisor's base re-validation recovers the drift first.
+ */
+function baseWait(s, url) {
+  if (typeof s.base_ref !== 'string') return null;
+  const ref = `refs/heads/${s.base_ref}`;
+  const r = git(s.worktree, ['ls-remote', '--', url, ref]);
+  const p = r.status === 0 ? parseLsRemote(r.stdout, ref) : { state: 'unavailable' };
+  if (p.state !== 'present') return { outcome: 'waiting', code: 'base_unreadable', reason: `the base ${s.base_ref} could not be read before the write (${p.state})` };
+  return p.oid === s.merge_base ? null : { outcome: 'waiting', code: 'base_moved', reason: `the base ${s.base_ref} is at ${p.oid}, the run is on ${s.merge_base}: the run follows it before anything is written` };
+}
+
 function pushChild(mode, s) {
   const rc = checkRemote(s);
   if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
@@ -706,7 +721,7 @@ function pushChild(mode, s) {
     if (anc.status === 1 || !known) return { outcome: 'refused', code: 'push_requires_force', reason: `refs/heads/${s.branch} on ${s.identity} is ${before.oid}, not an ancestor of ${s.oid}: a non-force push cannot publish it, and force needs explicit owner authority` };
     if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
   } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
-  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long)
+  const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long); ASTF-135: and the base
   if (late) return late;
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
   // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
@@ -759,7 +774,7 @@ function prChild(mode, s) {
   // ASTF-135: the PR an earlier generation of THIS ticket published (s.reuse), now on the pushed head (the fast-forward moved it), keeps
   // its number: its body becomes this generation's evidence body, then it is verified like a created one. No other PR is ever edited.
   if (v?.code === 'pr_body_mismatch' && m0.kind === 'one' && Number.isSafeInteger(s.reuse) && m0.pr.number === s.reuse) {
-    const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the edit
+    const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the edit; ASTF-135: and the base
     if (late) return late;
     writeDurable(s.act_file, { op: 'pr', edit: s.reuse, repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
     const e = gh(['pr', 'edit', String(s.reuse), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', s.body_file], s.worktree);
@@ -774,7 +789,7 @@ function prChild(mode, s) {
   const p2 = remoteRef(s, rc.url);
   if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
   if (p2.state !== 'present') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p2.state}` };
-  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the create
+  const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the create; ASTF-135: and the base
   if (late) return late;
   writeDurable(s.act_file, { op: 'pr', repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
   const c = gh(['pr', 'create', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--base', s.base, `--title=${s.title}`, '--body-file', s.body_file], s.worktree);

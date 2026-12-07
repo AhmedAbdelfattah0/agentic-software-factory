@@ -435,6 +435,22 @@ test('ASTF-135: after a routine base move of a PUBLISHED branch, the next genera
   assert.equal(J.ship_ready.T1.publication.commit, S2);
 });
 
+test('ASTF-135 review #4: on a succession run the push child reads the base again right before the push: a moved base is a no-effect WAIT (no marker, nothing pushed), never a stale publication', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  const S0 = readState(w.dir, 'T1');
+  writeState(w.dir, 'T1', { ...S0, config: { ...S0.config, succession: { version: 1 } } });
+  const seed = join(w.dir, 'seed');
+  writeFileSync(join(seed, 'NEWS.md'), 'moved\n');
+  sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'the base moves'); sh(seed, 'push', '-q', w.bare, 'main');
+  const unread = { baseTip: () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: only the child reads the base here' }) };
+  const J = await runTicks(w.dir, 6, unread);
+  const push = Object.values(J.ops).find((o) => o.op === 'push');
+  assert.ok(push, JSON.stringify(Object.values(J.ops).map((o) => [o.op, o.state])));
+  assert.equal(push.wait?.cause, 'base_moved', JSON.stringify(push));
+  assert.equal(existsSync(push.files.act), false, 'no act marker: provably nothing written');
+  assert.deepEqual([pushes(w.dir).filter((e) => !e.argv.includes('ls-remote')).length, remoteRef(w.bare, 'refs/heads/feat/T1'), J.blocked], [0, null, {}]);
+});
+
 test('ASTF-135: a SHIP commit parent with content of its own is never accepted (only the merge base, or a descendant with exactly its tree)', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   writeFileSync(join(w.wt, 'EXTRA.md'), 'unreviewed\n');

@@ -454,16 +454,20 @@ unit re-review that are not counted against the `unitRecheckCeiling` allowance n
 
 **Routine base drift** (ASTF-135, BRD 6.6, 9.9, 15.4, 15.5, 18.7; `scripts/base-recovery.mjs`, the supervisor's `basesync` op). On a
 succession run the supervisor recovers a moved base itself, with no owner RETRY and no new approval. It checks the remote base tip
-(`ls-remote`, fetched when absent) only at three points: before the first leg of a final review is launched (a review whose legs
-already ran finishes on the base they saw), at `owner_publish` before anything is handed over or published (so SHIP_READY is
+(`ls-remote`, fetched when absent) only at check points: the first BUILD dispatch and each base-dependent gate (`gate red`, `gate
+reassess`, `gate prove`, `gate ship-ready`) while nothing of the run is owed or live, before the first leg of a final review is
+launched (a review whose legs already ran finishes on the base they saw), at `owner_publish` before anything is handed over or published (so SHIP_READY is
 re-validated against the current base every tick until the hand-off, which also catches an Automatic merge `prevented: base_moved`
-before the merge is armed again), and for a dependent initialized on the old base whose dependency has merged (formerly
+before the merge is armed again; a merge `prevented` only by `base_moved` on a succession run writes no terminal record), and for a dependent initialized on the old base whose dependency has merged (formerly
 `base_sync_failed`). A tip that is the pinned one is no drift; an unreadable remote leaves the engine's own base checks in charge.
 Every check runs before anything is written (planSync writes git objects only): the work tree is read as tree T (a temporary index,
 `add -A`) and merged with `git merge-tree --write-tree --merge-base=<old base> <new tip> T` into tree R, and the ticket alone is
 Blocked, nothing moved, on `base_rewound` (the old base is not an ancestor of the tip: a force-push or rewind is not routine),
 `base_drift_protected_change` (an uncommitted change outside the approved writes that the incoming change touches),
-`base_conflict_outside_scope` (a conflict outside the approved writes) and `base_sync_would_overwrite` (the move would add a path
+`base_conflict_outside_scope` (a conflict outside the approved writes), `base_conflict_unsupported` (a conflict git leaves without
+markers: binary, modify/delete, rename or type), `base_sync_staged_change` (staging that differs from both HEAD and the work tree,
+which the index reset would lose; re-checked on resume), `base_sync_local_base` (a local base branch that cannot fast-forward,
+checked before anything moves and advanced before the work tree) and `base_sync_would_overwrite` (the move would add a path
 over an untracked or ignored file: `read-tree -m -u` overwrites an ignored file silently, so this is checked explicitly). Then
 `succeed --prepare true` retains the current head, T, R and the new head N are journaled and pinned under run-private refs, and the
 Git step applies the move: native two-tree `read-tree -m -u` from what the work tree holds to R, the branch moved by
@@ -474,16 +478,18 @@ renewed by the normal gates, and a review already on the chain is renewed by the
 retained. A conflict inside the approved writes is applied with its markers and recorded as corrective work through the existing
 deviation route (`run-engine deviate`, one per owning node, brief under the run's supervisor directory); the supervisor drives it,
 refuses review dispatch and publication while it is open (from the journaled conflict list, after a restart too), Blocks
-`base_conflict_unresolved` when the work ends with a file still exactly as git merged it, and, after a review, records the
+`base_conflict_unresolved` when the work ends with a file still exactly as git merged it or with a conflict marker line left, and, after a review, records the
 resolution with `succeed` again so the fresh review sees the resolved candidate. Each phase of the op is recorded (checked,
 prepared, staged, applied, generation, deviated, done); a kill at any point resumes from the journal and the actual Git and engine
 state (the Git step merges what the work tree holds with R over T, so a half-applied tree, a moved branch or a reset index all
 complete; anything else in the way refuses). Publication after a base generation is keyed by the generation (`c<X>.g<g>`: an
 unrelated move keeps the candidate id), the SHIP commit may sit on the generation's merge commit (a descendant of the merge base
 with exactly its tree, `publish_parent_unrecognized` otherwise), the push is a plain fast-forward and the PR an earlier generation of
-the ticket opened is reused, its body renewed (`gh pr edit`, never another PR). A run without `config.succession` keeps today's
-behaviour (an advanced remote is accepted, a moved merge base is the owner's), and so does a ticket already handed over under Owner
-Merge (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).
+the ticket opened is reused, its body renewed (`gh pr edit`, never another PR); on a succession run each publication child reads
+the base again right before its remote write and waits (`base_moved`, no effect) when it moved. A run without `config.succession`
+cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at `owner_publish` a moved
+base parks it `base_drift_needs_succession` (never handed over, published or merged stale; the owner rebases and RETRYs). A ticket
+already handed over under Owner Merge is the owner's (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).
 
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.

@@ -131,7 +131,7 @@ import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
-import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob } from './base-recovery.mjs'; // ASTF-135
+import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, hasMarkers } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1309,12 +1309,30 @@ async function succeedStep(J, ctx, t, S, remedy) {
  * reach review or publication, after a restart too.
  */
 const SYNC_OP = 'basesync';
+/** The engine gates that read the pinned base (RED on the base, the reassess diff, the proof, ship-ready): drift is recovered before them. */
+const BASE_GATES = Object.freeze(['gate red', 'gate reassess', 'gate prove', 'gate ship-ready']);
 const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout']);
 /** The base move of `key` in flight (not yet recorded), or null. */
 const syncOpen = (J, key) => opsOf(J, key).find((o) => o.op === SYNC_OP && o.state !== 'recorded') ?? null;
 /** The approved write paths of the run (node writes, deviation paths, RED specs): where a base conflict may be resolved. */
 const approvedWrites = (S) => [...new Set(Object.values(S?.nodes ?? {}).flatMap((n) => [...(n.writes ?? []), ...(n.redSpecs ?? []).map((s) => (isObj(s) ? s.file : s)).filter((x) => typeof x === 'string')]))];
 const syncable = (S) => S?.config?.succession !== undefined && isObj(S?.base) && OID_RE.test(String(S.base.merge_base)) && typeof S.base.remote === 'string' && typeof S.base.ref === 'string';
+
+/**
+ * ASTF-135: a run WITHOUT succession (the default config) cannot follow a moved base in-run: its RED would have to be re-proved on the new
+ * base without D-RED's base export, and its review re-opened without a generation (both are the owner's today). So it is never handed over,
+ * published or merged on a stale base: parked `base_drift_needs_succession` (recomputed every tick, nothing written) until the owner moves
+ * it (rebase and an owner RETRY, or a new run). An unreadable remote or base leaves the existing publication checks in charge.
+ */
+function staleBase(J, ctx, t, S) {
+  const ref = S?.base?.ref ?? (typeof S?.config?.base === 'string' && S.config.base !== 'HEAD' ? S.config.base : null);
+  const remote = S?.base?.remote ?? J.doc.publish_targets?.[t.key]?.remote ?? S?.config?.pinnedBase?.remote ?? 'origin';
+  const mb = S?.ship_ready?.base?.merge_base ?? S?.freeze?.base?.merge_base ?? S?.local_proof?.inputs?.merge_base ?? S?.base?.merge_base;
+  if (!ref || !OID_RE.test(String(mb))) return null;
+  const tip = ctx.deps.baseTip(t.worktree, remote, ref);
+  if (!tip.ok || tip.tip === mb) return null;
+  return { parked: 'base_drift_needs_succession', reason: `${remote}/${ref} moved to ${tip.tip}; this run was reviewed and proved on ${mb} and has no config.succession, so it cannot follow the base in-run: never published or merged stale (rebase, then an owner RETRY, or a succession run)` };
+}
 
 /** The brief of a base conflict's corrective work (durable: the engine verifies its digest at dispatch). */
 function conflictBrief(t, id, node, from, to, paths) {
@@ -1348,12 +1366,16 @@ async function baseSyncStep(J, ctx, t, S, why) {
     const writes = approvedWrites(S);
     const p = deps.planSync(t.worktree, { branch: t.branch, oldBase: S.base.merge_base, newBase: tip.tip, writes });
     if (!p.ok) return { blocked: await J.block(t.key, p.code, p.reason, { base: { from: S.base.merge_base, to: tip.tip }, ...(p.paths ? { paths: p.paths } : {}) }) };
+    const lagCheck = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, tip.tip, { dry: true }) : null;
+    if (lagCheck) return { blocked: await J.block(t.key, 'base_sync_local_base', lagCheck, { base: { from: S.base.merge_base, to: tip.tip } }) };
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'call', op: SYNC_OP, gen, why, phase: 'checked', branch: t.branch, old_base: S.base.merge_base, new_base: tip.tip, conflicts: p.conflicts });
   }
   const id = o.op_id, at = (phase, fields = {}) => J.update(id, { phase, ...fields }, `base-sync-${phase}`); // crash tests: each recorded phase is a boundary
   const point = (name) => deps.hooks?.syncPoint?.(`base-sync-${name}`); // crash tests: an effect done, its phase not yet recorded
-  const blockSync = async (code, reason, extra = {}) => { await J.move(id, 'recorded', { result: { outcome: 'blocked', code } }); return { blocked: await J.block(t.key, code, reason, { op_id: id, ...extra }) }; };
+  const blockSync = async (code, reason, extra = {}) => { unpin(t.worktree, syncRefs(t.key, t.run_id, o.gen)); await J.move(id, 'recorded', { result: { outcome: 'blocked', code } }); return { blocked: await J.block(t.key, code, reason, { op_id: id, ...extra }) }; };
   const engine = async (step) => {
+    // the engine re-reads the remote tip: a further advance since the move was planned is fetched first, never an unreadable base
+    if (step !== 'resolved' && S?.base) deps.baseTip(t.worktree, S.base.remote, S.base.ref);
     try { const v = await deps.syncSuccession(t, step); point(`engine-${step}`); return { ok: true, v }; } catch (e) {
       if (SYNC_WAIT.has(e.code)) return { wait: e.code };
       return { ok: false, code: e.code ?? 'succession_failed', reason: e.message };
@@ -1380,10 +1402,11 @@ async function baseSyncStep(J, ctx, t, S, why) {
     o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts });
   }
   if (o.phase === 'staged') {
-    const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N }, { onStep: point });
-    if (!a.ok) return blockSync(a.code, a.reason, a.paths ? { paths: a.paths } : {});
+    // the local base branch first (a fast-forward, checked before the op was recorded): its failure leaves the work tree and the branch unmoved
     const lag = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, o.new_base) : null;
     if (lag) return blockSync('base_sync_local_base', lag);
+    const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N }, { onStep: point });
+    if (!a.ok) return blockSync(a.code, a.reason, a.paths ? { paths: a.paths } : {});
     o = await at('applied');
   }
   if (o.phase === 'applied') {
@@ -1430,6 +1453,8 @@ async function baseSyncStep(J, ctx, t, S, why) {
     // the work ran: a conflicted file that still holds exactly the merged-with-markers content was not resolved
     const left = o.conflicts.filter((p) => { const m = blobAt(t.worktree, o.R, p); return m !== null && fileBlob(t.worktree, p) === m; });
     if (left.length) return blockSync('base_conflict_unresolved', `the corrective work left ${left.join(', ')} exactly as git merged it, conflict markers included: never reviewed or published`);
+    const marked = o.conflicts.filter((p) => { try { return hasMarkers(readFileSync(join(t.worktree, p), 'utf8')); } catch { return false; } });
+    if (marked.length) return blockSync('base_conflict_unresolved', `the corrective work left conflict marker lines in ${marked.join(', ')}: never reviewed or published`);
     // a review already on the chain: the resolution is recorded by succeed again, which authorizes the ONE fresh review of what is now there
     const gen = (now?.succession?.generations ?? []).at(-1);
     if (gen && gen.review_required && gen.g === o.generation) {
@@ -1476,6 +1501,15 @@ async function stepTicket(J, ctx, t) {
     if (!LAUNCHED.includes(cmd)) return { parked: `${cmd}_not_supervised` };
     const gated = ctx.taskGate?.(t.key); // ASTF-143: every task launch holds a slot entry and passes the launch rule
     if (gated) return gated;
+    // ASTF-135 (BRD 6.6): a base-dependent gate, and the first BUILD dispatch of a run, start from the CURRENT base: drift is recovered
+    // first (a remote advanced to a commit not yet fetched would otherwise stop the gate before any recovery check). Only while
+    // nothing of the run is owed or live (a succession transition needs that; otherwise the next check point recovers it)
+    const quiet = !(S?.repairs ?? []).some((r) => ['pending', 'running'].includes(r.state)) && !(S?.attempts ?? []).some((a) => LIVE.includes(a.status));
+    const firstBuild = cmd === 'drive' && !(S?.attempts ?? []).length;
+    if (quiet && (BASE_GATES.includes(cmd) || firstBuild)) {
+      const drift = await baseSyncStep(J, ctx, t, S, cmd);
+      if (drift) return drift;
+    }
     const base = cmd === 'init' ? `s${seqOf(S)}-${initDigest(t)}` : `s${seqOf(S)}`;
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
@@ -1531,6 +1565,8 @@ async function stepTicket(J, ctx, t) {
     // drift is recovered (the generation invalidates SHIP_READY, the gates renew what it invalidated, publication then follows the new one)
     const drift = await baseSyncStep(J, ctx, t, S, 'publication');
     if (drift) return drift;
+    const stale = syncable(S) ? null : staleBase(J, ctx, t, S);
+    if (stale) return stale;
     // nextStep is fresh this tick; publishStep reads only the journal until its ops are recorded, then hands over its record
     if (ctx.publication !== 'pull_request') return mergeStep(J, ctx, t, S, null);
     const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
