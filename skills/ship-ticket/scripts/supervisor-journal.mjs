@@ -193,11 +193,12 @@ function journalApi(paths, doc, hooks) {
      * same inputs counts up; anything else starts again. `clear` is recorded once the step runs. Commits.
      */
     async environment(ticket, cause, stage, fp, now, opId = null) {
+      const key = opId ?? ticket; // one record per failing command, so two of one ticket never reset each other
       const all = (doc.environment ??= {});
-      const same = all[ticket]?.cause === cause && all[ticket].stage === stage && all[ticket].fp === fp && all[ticket].op_id === opId;
-      all[ticket] = { cause, stage, fp, op_id: opId, first_at: same ? all[ticket].first_at : now, count: same ? all[ticket].count + 1 : 1, last_at: now };
+      const same = all[key]?.cause === cause && all[key].stage === stage && all[key].fp === fp;
+      all[key] = { ticket, cause, stage, fp, first_at: same ? all[key].first_at : now, count: same ? all[key].count + 1 : 1, last_at: now };
       await J.commit();
-      return all[ticket];
+      return all[key];
     },
     /** ASTF-171: forget the intent of an engine CALL (no launch) that crashed, so it is made again. Written by the fault's own commit. */
     drop(id) {

@@ -1854,7 +1854,12 @@ function runCommand(fn) {
 const [cmd, ...rest] = process.argv.slice(2);
 switch (cmd) {
   case 'list': cmdList(); break;
-  case 'install': case 'add': runCommand(() => { cmdInstall(rest.filter((a) => !/^--(no-)?report-defects$/.test(a))); defectReporting(rest); }); break;
+  case 'install': case 'add': runCommand(() => {
+    const others = rest.filter((a) => !/^--(no-)?report-defects$/.test(a));
+    // a reporting flag on its own changes only that choice: it never reinstalls, or widens what `update` tracks
+    if (others.length || others.length === rest.length) cmdInstall(others);
+    defectReporting(rest);
+  }); break;
   case 'update': case 'upgrade': cmdUpdate(rest); break;
   case 'autoupdate': case 'auto': cmdAutoupdate(rest); break;
   case 'validate': case 'lint': cmdValidate(); break;

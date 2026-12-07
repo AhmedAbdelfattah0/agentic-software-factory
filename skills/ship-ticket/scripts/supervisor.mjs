@@ -760,12 +760,12 @@ function environmentPark(ctx, r) {
   const wait = providerWait(ctx, r.count, r.last_at, 'environment');
   return wait && r.count > 1 ? { parked: 'environment_fault', cause: r.cause, attempts: r.count, retry_after_ms: wait.retry_after_ms } : null;
 }
-/** The standing environmental hold of `ticket`, or null. New evidence, or a `run` the operator starts, drops the record. */
-async function environmentHold(J, ctx, ticket) {
-  const r = J.doc.environment?.[ticket], t = ctx.ticket(ticket);
+/** The standing environmental hold of record `key` (a ticket's step, or one command's settle), or null. New evidence, or a `run` the operator starts, drops it. */
+async function environmentHold(J, ctx, key) {
+  const r = J.doc.environment?.[key], t = r && ctx.ticket(r.ticket);
   if (!r || !t) return null;
   if (!ctx.deps.newRun && environmentEvidence(J, ctx, t) === r.fp) return environmentPark(ctx, r);
-  delete J.doc.environment[ticket];
+  delete J.doc.environment[key];
   await J.commit();
   return null;
 }
@@ -1618,12 +1618,12 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
-        const held = await environmentHold(J, ctx, o.ticket); // ASTF-172: a settle that failed on the environment is held the same way
+        const held = await environmentHold(J, ctx, o.op_id); // ASTF-172: a settle that failed on the environment is held the same way
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
         try {
           const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null });
           // only the command that failed settling shows it recovered
-          if (J.doc.environment?.[o.ticket]?.op_id === o.op_id) { delete J.doc.environment[o.ticket]; await J.commit(); }
+          if (J.doc.environment?.[o.op_id]) { delete J.doc.environment[o.op_id]; await J.commit(); }
         }
         catch (e) { const r = await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); if (r?.parked?.startsWith('environment_')) out.tickets[o.ticket] = r; }
       }
@@ -1744,7 +1744,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           if (claim?.conflict) { out.tickets[key] = { parked: 'run_supervised_elsewhere', reason: `wave ${claim.conflict.wave_id} (journal ${claim.conflict.journal}) manages this run` }; return; }
         } catch (e) { out.tickets[key] = { parked: 'supervision_marker_unwritable', reason: e.message }; return; } // never act on a ticket whose commands are not yet the supervisor's
         // ASTF-172: an environmental failure is retried on evidence, never every tick forever (before anything of it is released)
-        const held = await environmentHold(J, ctx, key);
+        let held = null;
+        for (const [k, r] of Object.entries(J.doc.environment ?? {})) if (r.ticket === key) held = (await environmentHold(J, ctx, k)) ?? held;
         if (held) { out.tickets[key] = held; release(key); return; }
         // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
         // (publication and merge ops are not: a waiting one is re-armed at intent and decided by publishStep/mergeStep alone)
@@ -1768,7 +1769,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = await caught(J, key, e, 'step', 'supervisor_error', {}, ctx); }
         // a step that only skipped a live op did not run what failed: its record stays
-        if (J.doc.environment?.[key] && !J.doc.environment[key].op_id && !out.tickets[key]?.skipped && !String(out.tickets[key]?.parked).startsWith('environment_')) { delete J.doc.environment[key]; await J.commit(); }
+        if (J.doc.environment?.[key] && !out.tickets[key]?.skipped && !String(out.tickets[key]?.parked).startsWith('environment_')) { delete J.doc.environment[key]; await J.commit(); }
         await deadEnd(J, key, out.tickets[key]);
         // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
         // (a re-armed op waiting at intent, a merge waiting on another ticket's merge, is no running work: the slot is released and the
@@ -1984,8 +1985,8 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
     const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
     // a Blocked ticket's, or an environmentally held one's, finished and unsettled op moves nothing
-    const stopped = (k) => doc.blocked?.[k] || doc.environment?.[k]?.count >= ENVIRONMENT_RETRIES;
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(stopped(o.ticket) && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
+    const stopped = (o) => doc.blocked?.[o.ticket] || [o.op_id, o.ticket].some((k) => doc.environment?.[k]?.count >= ENVIRONMENT_RETRIES);
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(stopped(o) && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];

@@ -32,6 +32,8 @@ export function reportingAuthorized(home) {
 export const REPORT_RETRY_BASE_MS = 60 * 1000;
 export const REPORT_RETRY_MAX_MS = 30 * 60 * 1000;
 const CALL_MS = 15 * 1000;
+/** All the GitHub time one tick may spend: a lookup that does not finish within it sends nothing and stays pending. */
+export const DELIVERY_MS = 45 * 1000;
 
 const owed = (r) => r?.tracking !== null && r?.tracking !== undefined && r.occurrences > (r.reported ?? 0);
 const waiting = (r, now) => r.report?.failures && now < r.report.last_at + Math.min(REPORT_RETRY_MAX_MS, REPORT_RETRY_BASE_MS * 2 ** Math.min(r.report.failures - 1, 20));
@@ -70,14 +72,24 @@ function issueOf(d, key) {
 function api(gh, args) {
   const r = gh(['api', '--hostname', FACTORY_HOST, ...args], CALL_MS); // never the host GH_HOST names
   if (r.status === 0) { try { return JSON.parse(r.stdout); } catch { /* not JSON */ } }
-  throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
+  throw unavailable();
 }
+const unavailable = () => Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
+/** `gh` held to this tick's time budget, and to the authorization as it stands right before each write (it can be revoked). */
+const guarded = (gh, home) => {
+  const end = Date.now() + DELIVERY_MS;
+  return (args, timeout) => {
+    const left = end - Date.now();
+    if (left <= 0 || (args.includes('POST') && !reportingAuthorized(home))) return { status: 1, stdout: '' };
+    return gh(args, Math.min(timeout, left));
+  };
+};
 /** Every item of a list, one bounded call per page: a growing repository never outruns a single call's time limit. */
 function pages(gh, path) {
   const all = [];
   for (let page = 1; ; page += 1) {
     const items = api(gh, [`${path}&page=${page}`]);
-    if (!Array.isArray(items)) throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
+    if (!Array.isArray(items)) throw unavailable();
     all.push(...items);
     if (items.length < 100) return all;
   }
@@ -91,7 +103,7 @@ async function file(gh, d, key, hooks) {
   if (!found) {
     const { title, body } = issueOf(d, key);
     const made = api(gh, ['--method', 'POST', `repos/${FACTORY_REPO}/issues`, '-f', `title=${title}`, '-f', `body=${body}`]);
-    if (!Number.isSafeInteger(made?.number)) throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
+    if (!Number.isSafeInteger(made?.number)) throw unavailable();
     await boundary(hooks, 'after-issue-created', {});
     return made.number;
   }
@@ -140,9 +152,10 @@ export async function deliverReports(stateDir, { gh, home, now = () => Date.now(
   if (!reportingAuthorized(home) || !existsSync(stateDir)) return;
   let lock;
   try { lock = await acquireLock({ lockFile: join(stateDir, 'factory-report.lock'), runId: 'factory-report' }); } catch { return; }
+  const within = guarded(gh, home);
   try {
     for (const waveId of readdirSync(stateDir).sort()) {
-      try { if (existsSync(journalPaths(stateDir, waveId).file) && (await deliverWave(stateDir, waveId, { gh, now, hooks }))) return; }
+      try { if (existsSync(journalPaths(stateDir, waveId).file) && (await deliverWave(stateDir, waveId, { gh: within, now, hooks }))) return; }
       catch (e) { if (e.simulatedCrash) throw e; /* an unreadable journal never stops the others */ }
     }
   } finally { await lock.release(); }

@@ -26,6 +26,7 @@ const G = JSON.parse(fs.readFileSync(db));
 const a = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify(a) + '\\n');
 const url = a.find((x) => x.startsWith('repos/'));
+if (G.revoke && !a.includes('POST')) fs.rmSync(path.join(dir, '..', '.ai-skills-state', 'defect-reporting.json'), { force: true });
 if (G.offline || a[0] !== 'api' || a[a.indexOf('--hostname') + 1] !== 'github.com' || !url || !url.startsWith('repos/AhmedAbdelfattah0/agentic-software-factory/issues')) process.exit(1);
 const field = (n) => { const f = a.find((x) => x.startsWith(n + '=')); return f && f.slice(n.length + 1); };
 const m = /issues\\/(\\d+)\\/comments/.exec(url);
@@ -215,4 +216,25 @@ test('through `run`, a finished command that keeps failing to settle ends the ru
   const r = await run(opts(w.dir), w.deps({ opResult: () => { throw Object.assign(new Error('x'), { code: 'EIO', syscall: 'read' }); }, now: () => { w.later(); return w.deps().now(); }, runPaceMs: 1, sleep: () => new Promise((r) => setTimeout(r, 100)) })); // the clock jumps hours: commands need real time to end
   assert.equal(r.out.reasons.T1.parked, 'environment_unresolved');
   assert.equal(journal(w.dir).defects, undefined);
+});
+
+test('authorization revoked while the lookup runs: nothing is written and the report stays pending', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }]);
+  w.github({ offline: false, revoke: true });
+  await until(w, crashing(w), (j) => j.blocked.T1);
+  assert.equal(w.github().issues.length, 0);
+  assert.equal(only(w).tracking, 'pending');
+  assert.ok(!w.calls().includes('POST'));
+});
+
+test('two commands of one ticket that both fail to settle each reach the hold; neither resets the other', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }]);
+  const J = () => journal(w.dir);
+  const over = { opResult: () => { throw Object.assign(new Error('x'), { code: 'EIO', syscall: 'read' }); } };
+  await ticks(w, 1);
+  const doc = J(), [first] = Object.values(doc.ops);
+  doc.ops['rtest:T1:drive:s1-b'] = { ...first, op_id: 'rtest:T1:drive:s1-b' };
+  writeFileSync(join(w.dir, 'journal', 'W-S', 'journal.json'), JSON.stringify(doc));
+  for (let i = 0; i < 4; i++) { await ticks(w, 2, over); w.later(); }
+  assert.deepEqual(Object.values(J().environment).map((r) => r.count), [3, 3]);
 });

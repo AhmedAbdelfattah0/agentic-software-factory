@@ -1835,7 +1835,9 @@ test('ASTF-172: only `install --report-defects` authorizes public defect reporti
   const w = world(t);
   assert.match(w.run(['install']).stdout, /stay on this machine/);
   assert.equal(reportingAuthorized(w.home), false);
-  assert.equal(w.run(['install', '--report-defects']).status, 0);
+  const alone = w.run(['install', '--report-defects']);
+  assert.equal(alone.status, 0);
+  assert.doesNotMatch(alone.out, /alpha/, 'the flag on its own installs nothing');
   assert.equal(reportingAuthorized(w.home), true);
   w.run(['install', '--no-report-defects']);
   assert.equal(reportingAuthorized(w.home), false);
