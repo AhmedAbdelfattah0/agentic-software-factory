@@ -841,7 +841,7 @@ test('[S79] R3 fixed examples: the six workspace route forms and server/middlewa
     assert.equal(final.ok, false, `${files[0].path}: ${final.code}`);
     assert.ok(['surface_inventory_incomplete', 'classification_missing'].includes(first.code), first.code);
     if (files[0].path.startsWith('server/')) continue; // auth signals are not mechanical in this test catalog (no ABUSE-08)
-    // a surface at the path closes it the way format 2 does: ADD_CONTROLS, then an owner addendum
+    // a surface at the path closes it the way format 2 does: ADD_CONTROLS, then an additive addendum (owner or factory class)
     const listed = ok(SP.reassess({ plan: p3, catalog: GC, inventory: { surfaces: [OB.surf('N', 'request-handler', files[0].path)] }, changed: { contract_paths: ['**'], files }, classifications: [] }));
     assert.equal(listed.outcome, 'ADD_CONTROLS', files[0].path);
   }

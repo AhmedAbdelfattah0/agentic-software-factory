@@ -16,6 +16,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail } from './engine-deviation.mjs'; // ASTF-133
+import { declaredInputs, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, openOmissions } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -297,7 +298,8 @@ async function reviewGate(E, input, candidate) {
   let disputes = [];
   if (securityOn(S)) {
     const sec = await securityContext(E, candidate);
-    const refusal = securityRefusal(sec) ?? reassessRefusal(S, sec) ?? (input.kind === 'original' ? securityRowsRefusal(input.primary, sec) : null);
+    const refusal = securityRefusal(sec) ?? reassessRefusal(S, sec) ?? (input.kind === 'original' ? securityRowsRefusal(input.primary, sec) : null)
+      ?? declRowsRefusal(S, input, E.securityRows); // ASTF-134: the reviewer's own judgment of the declarations and of omitted boundaries
     if (refusal) return refusal;
     const disputed = input.kind === 'confirmation' ? disputedRefusal(S, sec) : null; // F12a: a repair never clears a disputed drop
     if (disputed) return disputed;
@@ -318,6 +320,7 @@ async function reviewGate(E, input, candidate) {
   }
   if (successionOn(S)) recordReviewed(E, v.record, candidate, baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []); // PR-4b
   if (byGeneration?.g !== undefined) recordRenewal(S, 'review', null, input.review_execution);
+  if (securityOn(S)) applySecurityRows(S, input, E.securityRows, v.record); // ASTF-134 (add-only: rejections and omissions)
   S.review_chain.push(v.record);
   recordDisputes(S, disputes, input.review_execution); // F12a: run-wide and add-only; disputedRefusal reads it
   if (input.kind === 'original') { S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
@@ -411,7 +414,12 @@ function unitShipRefusal(E) {
 }
 
 /** Ship-ready's security conjuncts on one security context (checked before the proof and again after it). */
-const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
+const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
+/** ASTF-134: a boundary the reviewer found omitted is open until a later declaration covers it (then reassess adds its controls). */
+function omissionRefusal(S) {
+  const open = openOmissions(S);
+  return open.length ? gateNo('security_omission_open', open.map(o => `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: a builder declares the surface, then its controls are added, implemented and proven`)) : null;
+}
 
 /**
  * B3/R2: a format-3 block's citations must exist (with their :symbol) in the candidate work tree (`sec.root`). Run at the
@@ -747,6 +755,9 @@ async function runEvidence(E, M, d, point) {
 
 // ---- security policy 2 (AIS-HARNESS-4 Wave B) ----------------------------------------------------
 
+/** ASTF-134: a classed policy-2 run takes builder declarations (engine-security-decl.mjs). */
+const declarationsOnRun = (S) => classedAuthority(S) && securityOn(S);
+
 let securityPlanModule = null;
 /** security-plan.mjs for the policy-2 security-gate paths (a legacy init can still load the module through test-kinds.mjs). */
 export const securityPlan = async () => (securityPlanModule ??= await import('./security-plan.mjs'));
@@ -788,14 +799,14 @@ export function securityRefusal(sec) {
   if (sec.formatMismatch) return gateNo('security_pairs_mismatch', ['the approved §3a block format and the run\'s recorded policy version disagree (a format-3 block needs policy_version 3 or 4, and only it)'], jp);
   const { conflicts, outside, forged, addenda } = sec.events;
   if (conflicts.length) return gateNo('addendum_conflict', conflicts.map(c => `${c.addendum_id}: ${c.reason}`), jp);
-  if (outside.length) return gateNo('addendum_outside_contract', outside.map(c => `${c.addendum_id}: ${c.reason} (WAIT_FOR_USER: re-approve the plan)`), jp);
+  if (outside.length) return gateNo('addendum_outside_contract', outside.map(c => `${c.addendum_id}: ${c.reason} (a necessary spec path outside the node's writes is a recorded deviation first; otherwise the plan is re-approved)`), jp);
   const trustedIds = new Set(addenda.map(a => a.addendum_id));
   const open = forged.addenda.filter(e => !trustedIds.has(e.addendum_id));
-  if (open.length) return gateNo('addendum_required', open.map(e => `SECURITY_ADDENDUM ${e.addendum_id} appeared while dispatched work could run, so it is not owner `
-    + 'authority and adds nothing; once status shows nothing live (and no leftover process group of a finished attempt is alive), the owner re-appends it as a distinct line'), jp);
+  if (open.length) return gateNo('addendum_required', open.map(e => `SECURITY_ADDENDUM ${e.addendum_id} appeared while dispatched work could run, so it is not `
+    + 'authority and adds nothing; once status shows nothing live (and no leftover process group of a finished attempt is alive), it is re-appended (owner or factory class) as a distinct line'), jp);
   // an id-less non-owner line adds nothing and blocks nothing (no owner line could ever share its id)
   const pendingClass = (sec.events.unclassed ?? []).filter(u => typeof u.addendum_id === 'string' && !trustedIds.has(u.addendum_id));
-  if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; the owner appends it (the same addendum_id applies)`), jp);
+  if (pendingClass.length) return gateNo('addendum_required', pendingClass.map(u => `${u.reason}; append it again with an actor class (the same addendum_id applies)`), jp);
   return null;
 }
 
@@ -883,14 +894,14 @@ export function recordDisputes(S, disputes, reviewExecution) {
 /**
  * F12a disputed-N/A hard stop: a dropped pair any accepted original review disputed (S.security.disputed_na, kept
  * run-wide so a RETRY review cannot launder it) blocks confirmation and ship-ready until it is EFFECTIVE again: only
- * a trusted SECURITY_ADDENDUM reopens it (then it is proven like any pair) or a re-approved plan (a new run).
+ * a trusted SECURITY_ADDENDUM (owner or factory class, ASTF-134) reopens it (then it is proven like any pair) or a re-approved plan (a new run).
  * Repair and confirmation never clear it. A confirmation adds no dispute (known limitation L2, security-risk.md section 13).
  */
 export function disputedRefusal(S, sec) {
   const effective = new Set(sec.events.pairs.map(pairKey));
   const open = (S.security?.disputed_na ?? []).filter(k => !effective.has(k));
   return open.length ? gateNo('security_na_disputed', open.map(k => `${k}: a reviewer disputed this dropped (not applicable) pair; repair and confirmation `
-    + 'cannot clear it: the owner reopens it with a SECURITY_ADDENDUM (then it is proven like any pair) or re-approves the plan'), { judgment_point: true }) : null;
+    + 'cannot clear it: an additive SECURITY_ADDENDUM (owner or factory class) reopens it (then it is proven like any pair), or the plan is re-approved'), { judgment_point: true }) : null;
 }
 
 /** F12a: the obligation matrix of a format-3 run on this security context (null for a format-2 run: unchanged). */
@@ -998,26 +1009,39 @@ async function reassessGate(E, input, candidate) {
   // The input surfaces pass straight through: reassess unites them with the approved ones (an identical one is
   // that surface; one that redefines an approved boundary id is refused bad_input; one outside the Design
   // Contract is a REAPPROVAL basis).
-  const res = sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: input.surfaces ?? [] },
+  // ASTF-134: a builder's recorded declarations join the input (add-only: an approved or input boundary is never redefined, an input
+  // classification wins, a rejected one never closes anything); a declaration reassess cannot read is dropped, never a stop of its own
+  const decl = declaredInputs(S, { approved: sec.block?.surfaces ?? [], input });
+  const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
     // PR-3: a stage run's declared artifacts (exact .specs/ paths of the RETAINED approved line) are inside the Design Contract
     changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
-    classifications: input.classifications ?? [], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })) });
+    classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })) });
+  let used = decl, res = run(decl);
+  if (!res.ok && res.code === 'bad_input' && (decl.surfaces.length || decl.classifications.length)) { used = { surfaces: [], classifications: [] }; res = run(used); }
+  const declaredUsed = { surfaces: used.surfaces.map(x => x.boundary_id), classifications: used.classifications.map(c => c.signal_id).filter(id => (res.classifications_used ?? []).includes(id)) };
   if (!res.ok) {
-    if (res.code === 'classification_missing') return gateNo('reassess_unclassified', res.reasons, { unclassified: res.unclassified ?? [], signals: res.signals ?? [] });
+    if (res.code === 'classification_missing') {
+      if (declarationsOnRun(S)) recordPending(S, candidate, { kind: 'unclassified', signals: res.unclassified ?? [], paths: (res.signals ?? []).filter(x => (res.unclassified ?? []).includes(x.id)).map(x => x.path) }); // ASTF-134
+      return gateNo('reassess_unclassified', res.reasons, { unclassified: res.unclassified ?? [], signals: res.signals ?? [] });
+    }
     if (['plan_block_missing', 'plan_block_invalid'].includes(res.code)) return gateNo('security_pairs_mismatch', res.reasons, { judgment_point: true });
     if (['catalog_missing', 'catalog_invalid'].includes(res.code)) return gateNo('catalog_unavailable', res.reasons, { judgment_point: true });
     return gateNo(res.code, res.reasons ?? []);
   }
   S.security ??= {};
   if (res.outcome === 'REAPPROVAL') {
+    if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add
     S.security.reapproval = { candidate_id: candidate, basis: res.reapproval_basis, seq: S.seq ?? 0 };
     note(S, 'SECURITY_REAPPROVAL', { candidate_id: candidate });
     return gateNo('security_reapproval', res.reasons, { judgment_point: true, outcome: res.outcome, reapproval_basis: res.reapproval_basis });
   }
+  if (res.outcome === 'ADD_CONTROLS' && declarationsOnRun(S)) recordPending(S, candidate, { kind: 'add_controls', delta_pairs: res.delta_pairs }); // ASTF-134
   if (res.outcome === 'ADD_CONTROLS') return gateNo('addendum_required', res.delta_pairs.map(p => `${p}: not in an effective pair or a trusted SECURITY_ADDENDUM`),
     { judgment_point: true, outcome: res.outcome, delta_pairs: res.delta_pairs, addendum: res.addendum });
   note(S, 'SECURITY_REASSESSED', { candidate_id: candidate, outcome: res.outcome });
-  S.security.reassessed = { ...sec.tuple, outcome: res.outcome, seq: S.seq };
+  S.security.reassessed = { ...sec.tuple, outcome: res.outcome, seq: S.seq,
+    ...(declarationsOnRun(S) ? { signals: (res.signals ?? []).map(x => x.id), declared: declaredUsed } : {}) }; // ASTF-134: what the review must judge
+  if (declarationsOnRun(S)) recordPending(S, candidate, null);
   S.outbox.push({ run_id: S.run_id, event: 'SECURITY_REASSESSED', event_id: `security-reassessed-${S.run_id}-${S.seq}`, candidate_id: candidate,
     outcome: res.outcome, plan_digest: sec.tuple.plan_digest, catalog_digest: sec.tuple.catalog_digest, addendum_set: sec.tuple.addendum_set,
     timestamp: new Date().toISOString() });

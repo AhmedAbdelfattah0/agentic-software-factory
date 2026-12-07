@@ -319,7 +319,10 @@ function refusalOf(S, gate, ix, X = null) {
   // ASTF-133 (Codex-3/4, D1): a refusal whose cause is gone is filtered BEFORE the latch is selected, so it never masks a newer one: a deviation
   // refusal whose prerequisite no longer holds (deviationLatchHolds), and a prove refusal of another candidate than X (scoped to the proof it rejected)
   const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
-    || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X));
+    || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
+    // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
+    || (gate === 'reassess' && ['reassess_unclassified', 'addendum_required'].includes(e.code)
+      && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type))));
   const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);

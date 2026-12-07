@@ -882,7 +882,7 @@ const DEP_FILES = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.
  * C5 (F12a; S1 review repair, owner Option 2: NO filename-based exemption). A format-2 run keeps origin/main's
  * detector byte for byte (pinned by security-plan-legacy.golden.json). A format-3 run uses the SAME detector, the same
  * signal kinds and the same closure rule (a new-route, auth or migration signal off every approved surface closes only
- * through surface coverage at its path; its pairs not yet effective give ADD_CONTROLS and need an owner addendum, already
+ * through surface coverage at its path; its pairs not yet effective give ADD_CONTROLS and need an additive addendum (owner or factory class, ASTF-134), already
  * effective ones permit UNCHANGED), plus one ADDITIVE difference: ROUTE_LINE_V3 (fastify /
  * hono / elysia verbs, one-line tRPC procedures) raises new-route on more lines. Nothing is narrowed anywhere: no test
  * name, workspace folder or other path rule removes a signal, in any consumer (reassess signals, the plan-time inventory

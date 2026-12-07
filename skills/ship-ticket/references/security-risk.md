@@ -222,8 +222,8 @@ on the draft plan and DAG before `ExitPlanMode`. A refusal prints
 kind, path, principals[] }] }`. `surfaces` are new or changed boundaries the candidate
 introduces inside the Design Contract; `reassess` unites them with the approved block's
 surfaces itself, in the gate and in the standalone helper alike, so a new route or auth
-surface produces new pairs (`ADD_CONTROLS`, then `addendum_required` until an owner
-`SECURITY_ADDENDUM`). An input surface that reuses an approved boundary id with a
+surface produces new pairs (`ADD_CONTROLS`, then `addendum_required` until
+an additive `SECURITY_ADDENDUM`, owner or factory class, adds them: ASTF-134). An input surface that reuses an approved boundary id with a
 different kind, path or principals is refused `bad_input`. No classification, by reason,
 by cited facts or both, closes a `new-route`, `auth-or-middleware-change` or
 `migration-or-rls-change` signal on a path that is not an approved surface (facts never
@@ -311,7 +311,7 @@ A classification can only raise facts; it can never remove an approved pair.
 
 **Dropped pairs reopen (block format 3).** A dropped pair stays out of the approved
 pairs, so reopening it makes it a delta pair (`ADD_CONTROLS`, then
-`addendum_required` until an owner `SECURITY_ADDENDUM` adds it with its spec). Two
+`addendum_required` until an additive `SECURITY_ADDENDUM`, owner or factory class, adds it with its spec). Two
 things reopen it:
 
 - A signal at that surface's path whose class (table above) names the pair's
@@ -337,7 +337,7 @@ rule, for every path and line signal. A `new-route`, `auth-or-middleware-change`
 `migration-or-rls-change` signal on a path that is not an approved surface closes only
 through a surface at that path whose pairs cover its control class; pairs of it not
 already effective (approved or added by a trusted addendum) give `ADD_CONTROLS` and
-need an owner `SECURITY_ADDENDUM`, and if none remain the outcome is `UNCHANGED`. A reason never closes it, in either format. There is exactly one
+need an additive `SECURITY_ADDENDUM`, owner or factory class (ASTF-134), and if none remain the outcome is `UNCHANGED`. A reason never closes it, in either format. There is exactly one
 difference, and it only adds signals:
 
 - **Additive route lines.** Format 3 also raises `new-route` on the `ROUTE_LINE_V3`
@@ -463,6 +463,25 @@ The end-to-end paths are covered by the ubuntu and macOS harness legs.
 - An open dispute is not a status judgment: `drive` still runs an enqueued repair,
   and the stop shows at the confirmation gate.
 
+### 7a. Builder declarations and the supervised route (ASTF-134)
+
+A builder's done attempt (a node, a repair or deviation work) may add `security` to its ship-ticket-report:
+`{ surfaces?: [{ boundary_id, kind, path, principals }], classifications?: [{ signal_id, reason?, facts?, evidence? }],
+controls?: [{ boundary, control, specs: [{ file, name }] }] }` (strictly validated; anything else makes the report
+unstructured). The engine records it once per attempt (`S.security.declarations`) and `gate reassess` unites it with its
+input. It only adds: a declared surface never redefines an approved or input boundary, no classification closes a
+surface signal off every approved surface (unchanged), a classification the review rejected never closes anything again,
+and the detectors' own signals stay mandatory. The builder is never the sole source of applicability: the independent
+reviewer's `security_rows` judge each declaration and the implementation itself ([review.md](review.md)).
+
+What reassess still owes is recorded (`S.security.pending`), and the supervisor routes it through recorded factory
+deviations, idempotent by id, with briefs it writes itself: an unclassified signal gets corrective work that lists the
+signals; `ADD_CONTROLS` gets spec-writing work (one failing test per new pair, declared under `controls`), then a
+deviation carrying `controls` (an addendum applied by the same add-only rules as `SECURITY_ADDENDUM`) with the
+implementation brief. The addendum's RED runs before the implementation, then reassess, proof and review. The same
+request after a reassessment that saw its work is no progress: the ticket is Blocked with the evidence
+(`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
+
 ## 8. Freshness
 
 The recorded reassessment must match the tuple **candidate_id + approved plan
@@ -526,8 +545,8 @@ or an edit to a linked checkout during a run does.
   pair's exact `subject_id`); a confirmation records none (section 13, L2 and L3).
   Only these make it
   effective:
-  - an owner `SECURITY_ADDENDUM`, after which the pair is proven like any
-    pair;
+  - an additive `SECURITY_ADDENDUM`, owner or factory class (reopening a pair only adds a control, ASTF-134),
+    after which the pair is proven like any pair;
   - re-approval of the plan, which starts a new run.
 - Both `[NN]` and `[D]` pairs need a passing spec.
 - A **skipped spec is not a pass**. Once the local proof otherwise holds, `gate

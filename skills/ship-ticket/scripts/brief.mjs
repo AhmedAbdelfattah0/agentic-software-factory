@@ -1406,6 +1406,7 @@ const WORKER_RULES = [
   'Write the failing test first when a RED spec is listed, and run it to see it fail before you write the code.',
   'Run only the test files listed under Required tests, never the whole suite, unless the brief says so.',
   'Never print or store a home directory path, user name or email address in any repository file.',
+  'If your change introduces or changes a trust boundary (a route, an input, an auth path, a data store), declare it in your report under "security": { "surfaces": [{ "boundary_id", "kind", "path", "principals" }], "classifications": [...], "controls": [...] }. A declaration only adds; an independent reviewer judges it against the code.',
 ];
 
 const REPORT_EXAMPLE = [

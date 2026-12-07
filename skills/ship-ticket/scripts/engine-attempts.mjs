@@ -23,6 +23,7 @@ import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 import { neededPaths, openDeviations, exactPaths } from './engine-deviation.mjs'; // ASTF-133
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
+import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
@@ -228,6 +229,7 @@ function recordOutcome(E, a, item, env) {
       return;
     }
     item.state = 'done'; item.reason = null;
+    recordDeclaration(S, a, item, out); // ASTF-134: a done builder's security declaration (add-only; nothing without one)
     if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
     else completeRepair(E, item, a, changed.length ? changed : item.writes);
     return;
