@@ -531,7 +531,8 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     const body = publishBody(t, pre, target, S, planText);
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
       branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body),
-      ...(Number.isSafeInteger(priorPr?.number) && typeof priorPr.body_sha256 === 'string' ? { prior_number: priorPr.number, prior_body_sha256: priorPr.body_sha256 } : {}) }, body);
+      // the recorded PR number alone makes this a follow-up (never a create); without its recorded body digest the body is never edited
+      ...(Number.isSafeInteger(priorPr?.number) ? { prior_number: priorPr.number, prior_body_sha256: typeof priorPr.body_sha256 === 'string' ? priorPr.body_sha256 : null } : {}) }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -740,7 +741,7 @@ function successorPr(mode, s, prs) {
   const live = bodyDigest(p.body ?? '');
   if (live === s.body_sha256) return { outcome: mode === 'probe' ? 'match' : 'adopted', facts: facts(p) };
   if (mode === 'probe') return { outcome: 'inconclusive' };
-  if (live !== s.prior_body_sha256) return { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${n}'s body is neither the recorded evidence body (sha256 ${s.prior_body_sha256}) nor this candidate's: it was edited since, and is never overwritten` };
+  if (typeof s.prior_body_sha256 !== 'string' || live !== s.prior_body_sha256) return { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${n}'s body is neither the recorded evidence body (sha256 ${s.prior_body_sha256 ?? 'not recorded'}) nor this candidate's: it is never overwritten` };
   const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the edit
   if (late) return late;
   writeDurable(s.act_file, { op: 'pr', edit: n, repo: `${s.owner}/${s.repo}`, oid: s.oid, body_sha256: s.body_sha256 });
@@ -754,7 +755,7 @@ function successorPr(mode, s, prs) {
 function prChild(mode, s) {
   const rc = checkRemote(s);
   if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
-  const successor = Number.isSafeInteger(s.prior_number) && typeof s.prior_body_sha256 === 'string';
+  const successor = Number.isSafeInteger(s.prior_number);
   const created = readJson(s.created_file);
   const target = { owner: s.owner, repo: s.repo, head: s.branch, base: s.base, oid: s.oid, number: Number.isSafeInteger(created?.number) ? created.number : null };
   // the PR of the recorded number on ANOTHER head OID exists for a moved head: reported, never recorded as published, never replayed

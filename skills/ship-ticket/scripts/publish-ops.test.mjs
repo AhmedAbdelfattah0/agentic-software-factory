@@ -1864,6 +1864,11 @@ test('ASTF-156: the PR of a follow-up candidate is the ticket\'s recorded PR: ad
   editPr(w, { state: 'CLOSED', headRefOid: c2 });
   const closed = followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: bodyDigest(B2) }, 5);
   assert.deepEqual([closed.outcome, closed.code, count(w.dir, 'gh:create')], ['refused', 'pr_prior_not_open', 1]);
+  // a recorded PR whose body digest was not recorded (an older record): never edited, and never a create either
+  assert.deepEqual(['refused', 'pr_prior_not_open'], (({ outcome, code }) => [outcome, code])(followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: null }, 6)));
+  editPr(w, { state: 'OPEN' });
+  const blind = followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: null }, 7);
+  assert.deepEqual([blind.outcome, blind.code, count(w.dir, 'gh:edit'), count(w.dir, 'gh:create')], ['refused', 'pr_body_mismatch', 1, 1]);
 });
 
 test('ASTF-156: the supervisor republishes a corrected candidate as ONE follow-up commit on the published head, pushed fast-forward to the SAME PR (waiting on ASTF-135: the commit and push children\'s parent rule)', { skip: SKIP || 'waiting on ASTF-135: createCommit/bindContent accept only one commit on the merge base; the parent = last recorded pushed OID case is added after it merges' }, async (t) => {
