@@ -689,6 +689,14 @@ test('ASTF-159: a rule the commit does not carry (ignored .gitattributes, info/a
   await runTicks(e.dir, 3);
   assert.equal(waitCause(e.dir), 'commit_tree_mismatch');
   assert.equal(sh(e.wt, 'rev-parse', 'HEAD'), e.base);
+  // and a local filter rule over a Git config that would convert a fresh checkout
+  const f = pubWorld(t, { commit: false });
+  writeFileSync(join(f.wt, '.git', 'info', 'attributes'), '*.txt -text filter=pass\n');
+  const was = process.env.GIT_CONFIG_GLOBAL, global = join(f.dir, 'gitconfig'); // the user's own config: a fresh clone inherits it
+  writeFileSync(global, '[core]\n\tautocrlf = true\n');
+  process.env.GIT_CONFIG_GLOBAL = global;
+  try { await runTicks(f.dir, 3); } finally { if (was === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = was; }
+  assert.equal(sh(f.wt, 'rev-parse', 'HEAD'), f.base);
   // a local rule that differs but changes no byte either way (a binary mark under committed `text=auto`) publishes
   const n = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt text=auto\n' } });
   writeFileSync(join(n.wt, '.git', 'info', 'attributes'), '*.txt binary\n');

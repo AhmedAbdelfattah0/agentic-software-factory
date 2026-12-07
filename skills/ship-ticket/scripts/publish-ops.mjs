@@ -897,13 +897,13 @@ function outsideConversion(s, tree, changed) {
     for (const [path, oid] of stored) {
       const a = live.get(path), b = committed.get(path);
       if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
-      // Filters agree: harmless exactly when, under the committed rules alone, the blob checks out as these bytes and they store it again.
-      // A differing filter is never judged so (its driver may be configured only here): the file must be stored raw, and unconverted.
+      // Harmless only when, under the committed rules alone, the blob checks out as these bytes and they store it again. A differing filter
+      // may be configured only here, which that check cannot see: then the file must also be stored raw, with nothing committed converting it.
       const same = () => empty(['checkout-index', '-f', '--', path], {}).status === 0 && readFileSync(join(co, path)).equals(readFileSync(join(s.worktree, path)))
         && empty(['add', '--renormalize', '-f', '--', path], {}).status === 0 && empty(['ls-files', '-s', '-z', '--', path], { encoding: 'utf8' }).stdout.split(' ')[1] === oid;
       const raw = () => run(['hash-object', '--no-filters', '--', path]).stdout.trim() === oid
         && CONVERTING.every((k) => b?.[k] === 'unspecified' || b?.[k] === 'unset'); // `-attr` converts nothing
-      if (!(a?.filter === b?.filter ? same() : raw())) hidden.push(path);
+      if (!((a?.filter === b?.filter || raw()) && same())) hidden.push(path);
     }
     return hidden.length ? `${hidden.slice(0, 5).join(', ')} is converted differently here than by the attribute rules the commit carries (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed` : null;
   } finally { rmSync(dir, { recursive: true, force: true }); }
