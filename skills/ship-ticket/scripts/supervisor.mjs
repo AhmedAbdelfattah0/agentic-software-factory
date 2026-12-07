@@ -480,7 +480,8 @@ const defaultDeps = () => ({
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
-  reportGh: ghRunner(), // ASTF-172: Factory defect reports (a seam: no test may reach GitHub)
+  // ASTF-172: Factory defect reports. Under `node --test` (inherited by spawned commands) the default never reaches GitHub
+  reportGh: process.env.NODE_TEST_CONTEXT ? () => ({ status: 1, stdout: '' }) : ghRunner(),
   planAdmissions, // a seam only so a test can break scheduling
   // ---- PR-6b merge (begin): the engine state file the merge child re-hashes (the tick read owner_publish from these bytes) ----
   stateFile: (t) => enginePaths(t.worktree, t.key)?.state ?? null,
@@ -758,6 +759,15 @@ function environmentPark(ctx, r) {
   const wait = providerWait(ctx, r.count, r.last_at, 'environment');
   return wait && r.count > 1 ? { parked: 'environment_fault', cause: r.cause, attempts: r.count, retry_after_ms: wait.retry_after_ms } : null;
 }
+/** The standing environmental hold of `ticket`, or null. New evidence, or a `run` the operator starts, drops the record. */
+async function environmentHold(J, ctx, ticket) {
+  const r = J.doc.environment?.[ticket], t = ctx.ticket(ticket);
+  if (!r || !t) return null;
+  if (!ctx.deps.newRun && environmentEvidence(J, ctx, t) === r.fp) return environmentPark(ctx, r);
+  delete J.doc.environment[ticket];
+  await J.commit();
+  return null;
+}
 /** ASTF-171: what a thrown error does to one ticket: a Factory fault is recorded and retried, an environmental one is retried, anything else Blocks. */
 async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
   const fault = faultOf(e) ?? diagnostic(e?.fault);
@@ -800,7 +810,8 @@ function classifyOutcome(ctx, o, env) {
   const ran = gate === null ? moved || (isObj(out) && out.schema === STATUS_SCHEMA && typeof out.outcome === 'string')
     : Array.isArray(S?.events) ? S.events.some((e) => e.type === 'GATE' && e.gate === gate && e.seq > (o.seq_at ?? 0)) : moved;
   if (ran) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
-  return { outcome: 'nothing_ran', cause };
+  // ASTF-172: a gate that answered success and recorded no decision is a missed transition, not a refusal to try again
+  return { outcome: 'nothing_ran', cause, ...(gate !== null && env.exit_code === 0 && out?.ok === true ? { unrecorded: true } : {}) };
 }
 
 /**
@@ -1485,6 +1496,7 @@ async function stepTicket(J, ctx, t) {
     // already ran at this engine state: no blind re-run. Parked (recomputed every tick) until the engine state moves.
     // ASTF-172 (BRD 21.6): the engine still names a command that ran to success here and changed nothing: no path is left
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null, ...(prior.result?.outcome === 'ran' && prior.result.exit_code === 0 && n.action === 'run' ? { dead_end: true } : {}) };
+    if (!prior && g.last?.result?.unrecorded && g.prev?.result?.unrecorded) return { parked: 'no_progress', op_id: g.last.op_id, dead_end: true };
     if (!prior && unchangedRefusal(ctx, t, S, g)) return { parked: cmd === 'init' ? 'init_refused' : 'no_effect_unchanged', cause: g.last.result.cause, op_id: g.last.op_id }; // ASTF-147: not an equivalent relaunch
     const again = !prior && stalledAgain(J, ctx, t, S, op);
     if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id }; // ASTF-148: nor a repeated cancelled stall
@@ -1604,7 +1616,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
-        try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
+        if (await environmentHold(J, ctx, o.ticket)) continue; // ASTF-172: a settle that failed on the environment is held the same way
+        try {
+          const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null });
+          if (J.doc.environment?.[o.ticket]?.stage === 'settle') { delete J.doc.environment[o.ticket]; await J.commit(); }
+        }
         catch (e) { await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); }
       }
       let cleared = false;
@@ -1723,6 +1739,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           // ONE journal manages a run (two state directories would be two locks over one run): the second never acts
           if (claim?.conflict) { out.tickets[key] = { parked: 'run_supervised_elsewhere', reason: `wave ${claim.conflict.wave_id} (journal ${claim.conflict.journal}) manages this run` }; return; }
         } catch (e) { out.tickets[key] = { parked: 'supervision_marker_unwritable', reason: e.message }; return; } // never act on a ticket whose commands are not yet the supervisor's
+        // ASTF-172: an environmental failure is retried on evidence, never every tick forever (before anything of it is released)
+        const held = await environmentHold(J, ctx, key);
+        if (held) { out.tickets[key] = held; release(key); return; }
         // ASTF-142/143: task intents left unreleased by an interrupted tick are released now, after readiness and admission
         // (publication and merge ops are not: a waiting one is re-armed at intent and decided by publishStep/mergeStep alone)
         const deferred = opsOf(J, key).filter((o) => o.state === 'intent' && !o.pid && o.kind === 'launch' && (o.spec_kind === 'engine' || o.spec_kind === 'agent'));
@@ -1737,12 +1756,6 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
-        const env = J.doc.environment?.[key];
-        if (env) { // ASTF-172: an environmental failure is retried on evidence, never every tick forever
-          // (a `run` the operator starts is their statement that the cause is gone: one fresh round of attempts)
-          if (deps.newRun || environmentEvidence(J, ctx, byKey.get(key)) !== env.fp) { delete J.doc.environment[key]; await J.commit(); }
-          else { const held = environmentPark(ctx, env); if (held) { out.tickets[key] = held; release(key); return; } }
-        }
         // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
         for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
           const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
@@ -1750,7 +1763,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
         catch (e) { out.tickets[key] = await caught(J, key, e, 'step', 'supervisor_error', {}, ctx); }
-        if (J.doc.environment?.[key] && !String(out.tickets[key]?.parked).startsWith('environment_')) { delete J.doc.environment[key]; await J.commit(); }
+        // a step that only skipped a live op did not run what failed: its record stays
+        if (J.doc.environment?.[key] && !out.tickets[key]?.skipped && !String(out.tickets[key]?.parked).startsWith('environment_')) { delete J.doc.environment[key]; await J.commit(); }
         await deadEnd(J, key, out.tickets[key]);
         // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
         // (a re-armed op waiting at intent, a merge waiting on another ticket's merge, is no running work: the slot is released and the

@@ -181,7 +181,7 @@ function journalApi(paths, doc, hooks) {
       // ASTF-172: an observed condition (a dead end, a missed schedule) is confirmed by its own evidence, not by a repeat
       if (r.occurrences > 1 || observed) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
       if (observed) r.recovery = 'task_parked';
-      if (again) {
+      if (again && !observed) {
         r.recovery = 'task_blocked';
         if (block) doc.blocked[ticket] ??= block; // in the same commit: an interruption never leaves the repeat counted and the task free
       }

@@ -20,7 +20,7 @@ const G = JSON.parse(fs.readFileSync(db));
 const a = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify(a) + '\\n');
 const url = a.find((x) => x.startsWith('repos/'));
-if (G.offline || a[0] !== 'api' || !url || !url.startsWith('repos/AhmedAbdelfattah0/agentic-software-factory/issues')) process.exit(1);
+if (G.offline || a[0] !== 'api' || a[a.indexOf('--hostname') + 1] !== 'github.com' || !url || !url.startsWith('repos/AhmedAbdelfattah0/agentic-software-factory/issues')) process.exit(1);
 const field = (n) => { const f = a.find((x) => x.startsWith(n + '=')); return f && f.slice(n.length + 1); };
 const m = /issues\\/(\\d+)\\/comments/.exec(url);
 let out;
@@ -158,4 +158,29 @@ test('`run` ends with the unresolved cause instead of retrying forever', { skip:
   const r = await run(opts(w.dir), w.deps({ next: async () => { throw Object.assign(new Error('x'), { code: 'ECONNRESET' }); }, now: () => { w.later(); return w.deps().now(); }, runPaceMs: 1, sleep: async () => {} }));
   assert.equal(r.out.outcome, 'stalled');
   assert.equal(r.out.reasons.T1.parked, 'environment_unresolved');
+});
+
+test('an environmental failure while settling a finished command is held too, not repeated every tick', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }]);
+  await ticks(w, 1);
+  let reads = 0;
+  const base = w.deps();
+  const over = { readState: (x) => base.readState(x), opResult: () => { reads += 1; throw Object.assign(new Error('x'), { code: 'EIO', syscall: 'read' }); } };
+  await ticks(w, 3, over);
+  w.later();
+  await ticks(w, 1, over);
+  w.later();
+  const out = await ticks(w, 4, over);
+  assert.equal(reads, 3);
+  assert.equal(out.tickets.T1.parked, 'environment_unresolved');
+});
+
+test('a gate that answers success and records no decision is a dead end, not an endless relaunch', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }]);
+  const silent = join(w.dir, 'silent.cjs');
+  writeFileSync(silent, 'process.stdout.write(JSON.stringify({ ok: true }));');
+  const over = { next: async () => ({ action: 'run', command: { cmd: 'gate red' } }), admitted: () => ({ file: process.execPath, args: [silent], shell: false }) };
+  await until(w, over, (j) => Object.keys(j.defects ?? {}).length);
+  assert.equal(only(w).code, 'dead_end');
+  assert.equal(Object.values(journal(w.dir).ops).length, 2);
 });

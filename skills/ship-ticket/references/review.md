@@ -492,9 +492,10 @@ path that can be repaired without changing behavior (a false or stale comment, a
 formatting or escaping slip, a wrong count) goes into the one repair batch.
 "Follow-up" is reserved for residuals within the plan's recorded ship threshold
 (a confirmation finding, or one outside the Design Contract): they ship with a
-recorded follow-up tracker item, without a question. Any other gap outside the
-Design Contract gets the spine's same-run question: fold it into this ticket, queue it as
-its own ticket in this run, or defer it. A gap the user folds in is re-dispositioned
+recorded follow-up tracker item, without a question. A gap outside the Design Contract
+that the approved objective needs is `fix` through a recorded deviation (`run-engine.mjs deviate`),
+without re-approval. Only a gap that changes the approved business objective is the user's
+question: fold it in, queue it as its own ticket in this run, or defer it. A gap the user folds in is re-dispositioned
 `fix` after the scope re-approval through `ExitPlanMode` and joins the one repair batch if it is still
 unspent. It never opens another batch. Once the batch is spent, or if the
 confirmation finds the gap, the execution stays FAIL and the gap needs an

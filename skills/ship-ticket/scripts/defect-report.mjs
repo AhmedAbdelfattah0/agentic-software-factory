@@ -20,7 +20,7 @@ import { publishable } from './factory-defect.mjs';
 export const FACTORY_REPO = 'AhmedAbdelfattah0/agentic-software-factory';
 export const REPORT_RETRY_BASE_MS = 60 * 1000;
 export const REPORT_RETRY_MAX_MS = 30 * 60 * 1000;
-const CALL_MS = 30 * 1000;
+const CALL_MS = 15 * 1000;
 
 const owed = (r) => r?.tracking !== null && r?.tracking !== undefined && r.occurrences > (r.reported ?? 0);
 const waiting = (r, now) => r.report?.failures && now < r.report.last_at + Math.min(REPORT_RETRY_MAX_MS, REPORT_RETRY_BASE_MS * 2 ** Math.min(r.report.failures - 1, 20));
@@ -34,6 +34,7 @@ const WHAT = Object.freeze({
   op_move_refused: ['The supervisor journal only makes allowed operation moves.', 'A forbidden operation move was attempted.'],
   op_unknown: ['Every operation the supervisor settles is in its journal.', 'An operation missing from the journal was addressed.'],
 });
+const DETECTED = new Set(['dead_end', 'missed_schedule']);
 const THROWN = ['The Factory completes the step without raising a programming error.', 'The Factory raised a programming error in its own code.'];
 
 function evidence(d) {
@@ -45,8 +46,9 @@ function issueOf(d, key) {
   const [expected, actual] = WHAT[d.code] ?? THROWN;
   const title = `Factory defect ${d.id}: ${d.code ?? d.error} at ${d.frames[0]}`;
   const body = [issueMark(d.id), evidenceMark(d.id, key, d.occurrences), 'Filed automatically by the Factory. It holds no target-project data.', '',
-    '## Expected behavior', expected, '', '## Actual behavior', actual, '', '## Impact', 'The affected task is retried, then stopped alone; independent tasks continue.', '',
-    '## Reproduction', `Run the Factory at the version below until the \`${d.stage}\` stage reaches the source location listed first.`, '',
+    '## Expected behavior', expected, '', '## Actual behavior', actual, '', '## Impact', DETECTED.has(d.code) ? 'The affected task is parked; independent tasks continue.' : 'The affected task is retried, then stopped alone; independent tasks continue.', '',
+    '## Reproduction', DETECTED.has(d.code) ? `Detected from the supervisor journal at the \`${d.stage}\` stage, not thrown: the location below is the detector, not the fault. Run the Factory at the version below and tick until the same condition is recorded.`
+      : `Run the Factory at the version below until the \`${d.stage}\` stage reaches the source location listed first.`, '',
     '## Evidence', evidence(d), '', '## Root cause', 'Not confirmed. The source locations show where it was detected, not why it happens.', '',
     '## Permanent remediation', 'Still required, in the Factory\'s own development lifecycle. The Factory never edits itself while it runs a project.', '',
     '## Suggested acceptance criteria', `- A test reproduces the failure at this location and passes after the fix.`, '- Defect handling and independent-task continuation are unchanged.'].join('\n');
@@ -55,7 +57,7 @@ function issueOf(d, key) {
 
 /** One bounded `gh api` call; a failure of any kind throws `report_unavailable` (its output is never kept). */
 function api(gh, args) {
-  const r = gh(['api', ...args], CALL_MS);
+  const r = gh(['api', '--hostname', 'github.com', ...args], CALL_MS); // never the host GH_HOST names
   if (r.status === 0) { try { return JSON.parse(r.stdout); } catch { /* not JSON */ } }
   throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
 }
@@ -79,35 +81,40 @@ async function file(gh, d, key, hooks) {
   return found.number;
 }
 
-async function deliverWave(stateDir, waveId, { gh, now, hooks }) {
-  const paths = journalPaths(stateDir, waveId);
-  if (!Object.values(readJournal(paths, waveId).defects ?? {}).some((r) => owed(r) && !waiting(r, now()))) return true;
-  return withJournal(paths, waveId, async (J) => {
-    for (const r of Object.values(J.doc.defects ?? {})) {
-      if (!owed(r) || waiting(r, now())) continue;
-      const d = publishable(r);
-      if (!d) continue; // not an allowlisted record: kept locally, never sent
-      r.report_key ??= randomBytes(6).toString('hex');
-      await J.commit(); // before the effect: a repeat finds its own marker
-      try {
-        const number = await file(gh, d, r.report_key, hooks);
-        Object.assign(r, { tracking: 'filed', issue_url: `https://github.com/${FACTORY_REPO}/issues/${number}`, reported: d.occurrences });
-        delete r.report;
-        await J.commit();
-      } catch (e) {
-        if (e.code !== 'report_unavailable') throw e;
-        r.report = { failures: (r.report?.failures ?? 0) + 1, last_at: now() };
-        await J.commit();
-        return false; // GitHub is not answering: one failed call per tick is enough
-      }
-    }
-    return true;
-  });
+/** Apply `change` to the record `id` under its journal lock; false when the journal is busy (the next tick repeats: markers dedupe). */
+async function record(paths, waveId, id, change) {
+  try { await withJournal(paths, waveId, async (J) => { const r = J.doc.defects?.[id]; if (r) { change(r); await J.commit(); } }); return true; }
+  catch (e) { if (e.code === 'journal_busy') return false; throw e; }
 }
 
 /**
- * Deliver what every wave journal under `stateDir` still owes (a finished or offline wave's report is picked up by the next tick of
- * any wave). Never throws and never blocks work (22.6): a busy journal or another delivery in progress is left for the next tick.
+ * Send the first record wave `waveId` owes; true once one was attempted. The journal lock is never held across a GitHub call, so
+ * reporting cannot make another supervisor command wait; a failed record is paced and does not block the others.
+ */
+async function deliverWave(stateDir, waveId, { gh, now, hooks }) {
+  const paths = journalPaths(stateDir, waveId);
+  for (const r of Object.values(readJournal(paths, waveId).defects ?? {})) {
+    if (!owed(r) || waiting(r, now())) continue;
+    const d = publishable(r);
+    if (!d) continue; // not an allowlisted record: kept locally, never sent
+    const key = r.report_key ?? randomBytes(6).toString('hex');
+    if (!(await record(paths, waveId, r.id, (x) => { x.report_key = key; }))) return false; // before the effect: a repeat finds its own marker
+    let number;
+    try { number = await file(gh, d, key, hooks); }
+    catch (e) {
+      if (e.code !== 'report_unavailable') throw e;
+      await record(paths, waveId, r.id, (x) => { x.report = { failures: (x.report?.failures ?? 0) + 1, last_at: now() }; });
+      return true;
+    }
+    await record(paths, waveId, r.id, (x) => { Object.assign(x, { tracking: 'filed', issue_url: `https://github.com/${FACTORY_REPO}/issues/${number}`, reported: d.occurrences }); delete x.report; });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deliver ONE report any wave journal under `stateDir` still owes (a finished or offline wave's report is picked up by a later tick
+ * of any wave). Never throws and never changes a ticket (22.6): one record per tick bounds the time it adds.
  */
 export async function deliverReports(stateDir, { gh, now = () => Date.now(), hooks } = {}) {
   if (!existsSync(stateDir)) return;
@@ -115,8 +122,8 @@ export async function deliverReports(stateDir, { gh, now = () => Date.now(), hoo
   try { lock = await acquireLock({ lockFile: join(stateDir, 'factory-report.lock'), runId: 'factory-report' }); } catch { return; }
   try {
     for (const waveId of readdirSync(stateDir).sort()) {
-      try { if (existsSync(journalPaths(stateDir, waveId).file) && !(await deliverWave(stateDir, waveId, { gh, now, hooks }))) return; }
-      catch (e) { if (e.simulatedCrash) throw e; /* an unreadable or busy journal never stops the others */ }
+      try { if (existsSync(journalPaths(stateDir, waveId).file) && (await deliverWave(stateDir, waveId, { gh, now, hooks }))) return; }
+      catch (e) { if (e.simulatedCrash) throw e; /* an unreadable journal never stops the others */ }
     }
   } finally { await lock.release(); }
 }
