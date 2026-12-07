@@ -158,6 +158,18 @@ async function lane(t, lanes, index, family) {
   return { keys, out, violations: d.violations };
 }
 
+/**
+ * Which crash points may end in a disclosed limit, by family and boundary hit (engine-units.mjs runUnitChecks/runCheck).
+ * D6: from the commit that makes the re-check's spend durable (the attempt's intent commit, dir-fsync[5]) until its result
+ * commit is renamed into place (commit [7]). absorbed: only inside runCheck's launch try (the 'running' commit [6] and the
+ * unit-check-running hook), where the retry spends nothing. The gate family runs no re-check.
+ */
+const LIMITS = {
+  drive: { d6: ['dir-fsync[5]', 'temp-write[7]', 'temp-fsync[7]', 'rename[7]'],
+    absorbed: ['temp-write[6]', 'temp-fsync[6]', 'rename[6]', 'dir-fsync[6]', 'unit-check-running:uA[1]'] },
+  gate: { d6: [], absorbed: [] },
+};
+
 for (const family of ['drive', 'gate']) {
   test(`exceptions: a crash at every boundary of the unit ${family === 'drive' ? 'repair drive (repair, re-check, binding)' : 'review FAIL gate'} recovers to the reference accounting or a disclosed limit`, { skip: WIN_SKIP, concurrency: LANES }, async (t) => {
     const results = await Promise.all(Array.from({ length: LANES }, (_, i) => lane(t, LANES, i, family)));
@@ -172,6 +184,8 @@ for (const family of ['drive', 'gate']) {
     for (const r of results) assert.deepEqual(r.violations, [], shown(r.violations));
     const different = cases.filter(c => !['equivalent', 'D6'].includes(c.outcome));
     assert.deepEqual(different, []);
+    assert.deepEqual({ d6: cases.filter(c => c.outcome === 'D6').map(c => c.at), absorbed: cases.filter(c => c.absorbed).map(c => c.at) }, LIMITS[family],
+      'each disclosed limit appears at exactly its own crash points');
   });
 }
 
@@ -198,7 +212,7 @@ async function killBase(t, family) {
   return d;
 }
 
-test('SIGKILL at after-release of a unit repair, resume while the worker runs: never duplicated; the run ends in the disclosed safe refusal D5', { skip: WIN_SKIP }, async (t) => {
+test('SIGKILL at after-release of a unit repair, resume while the worker runs: never duplicated; the run ends equivalent to the uninterrupted one or in the disclosed safe refusal D5', { skip: WIN_SKIP }, async (t) => {
   const d = await killBase(t, 'drive');
   const go = join(d.fx.root, 'go-fix'), ready = join(d.fx.root, 'ready-fix');
   // The worker writes its fix and then this readiness marker (outside the repo) before it waits for
@@ -220,10 +234,16 @@ test('SIGKILL at after-release of a unit repair, resume while the worker runs: n
   // hold was released; the repair is recorded unbound and the review is stale. Safe: nothing binds,
   // a fresh unit review is due and the allowance stays conserved.
   const S = d.raw(), rec = S.unit_reviews.uA.chain.find(r => r.kind === 'repair');
-  assert.deepEqual([got.reviews.uA, rec.unbound?.reason, got.runs.a, got.held], ['verified/stale', 'node re-run: a', 2, []], J(got));
-  assert.ok(S.events.some(e => e.type === 'UNIT_CEILING_RELEASED' && e.why === 'stale'));
-  const fresh = await d.apply({ kind: 'upass', unit: 'uA' });
-  assert.equal(fresh.out.code, 'unit_review_accepted', 'the fresh original review the refusal asks for is accepted');
+  if (got.reviews.uA === 'verified/stale') { // D5, with its exact signature
+    assert.deepEqual([got.reviews.uA, rec.unbound?.reason, got.runs.a, got.held], ['verified/stale', 'node re-run: a', 2, []], J(got));
+    assert.ok(S.events.some(e => e.type === 'UNIT_CEILING_RELEASED' && e.why === 'stale'));
+    const fresh = await d.apply({ kind: 'upass', unit: 'uA' });
+    assert.equal(fresh.out.code, 'unit_review_accepted', 'the fresh original review the refusal asks for is accepted');
+  } else { // the only other allowed end: equivalent to the same cycle never interrupted (D5 fixed)
+    assert.equal(got.reviews.uA, 'verified/pass', `an equivalent end is a completed review: ${J(got)}`);
+    const clean = await killBase(t, 'drive');
+    assert.deepEqual(got, await recoverAndFinish(clean, null), 'neither D5 nor equivalent to the uninterrupted run');
+  }
   assert.deepEqual(d.violations, [], shown(d.violations));
 });
 

@@ -890,7 +890,18 @@ test('act claim publication, behaviourally: between the temp write and the link 
 });
 
 test('act claim: the holder crashes between its claim and its marker -> nothing was sent, the claim is released at the next settle, one merge in total (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const { dir } = await sharedWave(t, [{ key: 'T1', shared: true, world: { kill_at_branch_read: 2 } }, { key: 'T2', shared: true }]);
+  // T2 cannot read its PR until the kill landed, so it never takes the claim first: T1's 2nd branch read is the one under its claim
+  const { dir } = await sharedWave(t, [{ key: 'T1', shared: true, world: { kill_at_branch_read: 2 } }, { key: 'T2', shared: true, world: { fail: { [`repos/${REPO}/pulls/`]: true } } }]);
+  const worldOf = (k) => JSON.parse(readFileSync(join(dir, `gh-${k}.json`), 'utf8'));
+  const editWorld = (k, over) => writeFileSync(join(dir, `gh-${k}.json`), JSON.stringify({ ...worldOf(k), ...over }));
+  editWorld('T1', { claims_dir: join(journalPaths(join(dir, 'journal'), WAVE_ID).dir, 'merge-claims') });
+  const idle = async () => { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid && o.state !== 'recorded') await waitFor(() => groupAlive(o.pgid) === false, `op ${o.op_id} group gone`); };
+  for (let i = 0; i < 10 && !worldOf('T1').killed_at_branch_read; i++) { await runWith(dir, 1); await idle(); }
+  const killed = worldOf('T1');
+  assert.equal(killed.killed_at_branch_read, 2, 'the kill landed: T1\'s merge child was SIGKILLed at its re-read under the claim');
+  assert.deepEqual(killed.claims_at_kill.map((c) => c.ticket), ['T1'], 'T1 held the act claim when it was killed');
+  assert.deepEqual(perTicketMerges(dir), {}, 'nothing was sent before the kill');
+  editWorld('T2', { fail: {} });
   const J = await runWith(dir, 10);
   assert.ok(!existsSync(`${opOf(J, 'T1').files.input}.acting`) || J.ship_ready.T1, 'T1 crashed before its marker');
   assert.deepEqual(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1, JSON.stringify(perTicketMerges(dir)));
@@ -1080,13 +1091,16 @@ test('ASTF-154 review: a migration hold on an UNREADABLE earlier ticket is re-de
 test('ASTF-154 review: an earlier ticket unreadable for the held children but readable by settle never parks the later migration', { skip: SKIP, timeout: 120000 }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T0', published: false }, { key: 'T1' }]);
   let runs = 0;
+  const listed = [];
   const MIG = { acted: false, outcome: 'held', failures: [{ code: 'migration_order_pending', kind: 'pending', detail: 'T0' }] };
   const base = deps(dir);
   // T0 reads as unreadable ONLY while a child input is built, for the first two runs; settle and the park decision read it as
   // no migration. The recorded keys must come from the inputs (T0 listed), so the fresh key (none) differs and T1 re-runs.
-  const over = { ...fakeDeps((input) => { if (input.ticket.key === 'T1') runs += 1; return MIG; }),
+  const over = { ...fakeDeps((input) => { if (input.ticket.key === 'T1') { runs += 1; listed.push(input.earlier_migrations); } return MIG; }),
     readState: (tk) => (tk.key === 'T0' && runs < 2 && /childInput/.test(new Error().stack) ? null : base.readState(tk)) };
   for (let i = 0; i < 10; i++) await tick(opts(dir), deps(dir, over));
+  // the hiding really fired (it finds the input build by its function name: a rename must fail here, never pass vacuously)
+  assert.deepEqual(listed.slice(0, 3), [['T0'], ['T0'], []], 'T0 was unreadable for the first two child inputs only');
   assert.ok(runs >= 3, `the third run happens: a park keyed on a settle-time read would hold T1 at 2 runs forever (${runs} runs)`);
 });
 
