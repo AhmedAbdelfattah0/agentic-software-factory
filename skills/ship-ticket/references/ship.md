@@ -225,18 +225,29 @@ check is a previously declared degradation, not a check to poll forever.
   (locally or on any hosted provider; the project defines its CI, the Factory consumes its
   result). Read the failure, find the root cause and correct it under the corrective-iteration
   rule ([SKILL.md](../SKILL.md)). Never mutate the reviewed commit in place, amend or force-push.
-  On a run with `config.succession` (execution-harness.md "Base and candidate succession"), a
-  cause inside the ticket's approved write set is a `correction` generation: a renewed
-  task-specific proof, one fresh independent review of the corrected candidate, `ship-ready`,
-  then a follow-up commit pushed fast-forward, in the same run and with no owner RETRY.
-  Status: seeded test P4-15 only; a live run is still required before this is operational.
-  Limits: without `config.succession` the candidate is not repaired in place (it is opt-in and
-  not yet live-qualified: use it on approved qualification runs). A cause outside every node's writes (`succession_out_of_scope`),
-  such as a failure already on the base branch, is a separate corrective run
+  **Supervised recovery (ASTF-156, any run, Manual and Automatic delivery; `scripts/ci-recovery.mjs`).**
+  A hard red of the published head's required CI is evidence, not a terminal record (the red
+  capture stays beside the validation or merge op). A red whose jobs ran no step on no runner is
+  re-requested ONCE per head (`ci.rerun`), never a re-run of a job that executed. Otherwise one
+  read-only diagnosis per head (`ci.diagnose`, the RCA's strong route) classifies it
+  implementation, test, transient or external from the failing checks, annotations and failed
+  log tails. External (or transient) parks that ticket and re-reads the SAME head on the
+  existing back-off: a later green continues, nothing is Blocked. Implementation or test is one
+  recorded factory deviation (`ci-<head>`, `authorized_by: factory:supervisor`, idempotent by
+  id): drive, the deviation's fresh original review, the proof and SHIP_READY of the new
+  candidate, then a follow-up commit on the published head pushed fast-forward to the SAME PR,
+  whose body is updated to the new evidence (never a second PR), and its CI is validated again.
+  Refused (that ticket alone is Blocked): a correction naming a CI definition outside the
+  approved write set, a RED spec on a run that cannot re-establish RED, a correction spanning
+  nodes or new and existing files, and no progress (the same head red again, or a diagnosis
+  repeating an earlier attempt on the same failing checks). Status: seeded fake-provider tests
+  only, not live-qualified; the follow-up commit itself waits on ASTF-135's parent rule. On a
+  run with `config.succession` the `correction` generation (execution-harness.md "Base and
+  candidate succession", seeded test P4-15) remains an alternative route. A cause already on the
+  base branch is diagnosed external here; its repair is a separate corrective run
   ([SKILL.md](../SKILL.md) "Standing corrective authority", not yet operational: its plan still
-  needs `ExitPlanMode` approval), never part of this generation. Without `config.succession`
-  a red CI stays FAIL. A security finding or any other owner-reserved class stays with the owner.
-  The separate-run route has no seeded or live qualification.
+  needs `ExitPlanMode` approval). A security finding or any other owner-reserved class stays
+  with the owner.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
   rerunnable CI infrastructure failure pauses only that external operation.
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
