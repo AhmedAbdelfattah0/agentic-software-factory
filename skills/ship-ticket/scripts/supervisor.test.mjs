@@ -47,7 +47,7 @@ async function killWorld(dir) {
   // the killed launchers' groups must be gone before their directory is removed. A killed leader stays a zombie until
   // this process's event loop reaps it, so the wait must yield (a synchronous sleep loop always ran out its 5 s).
   const ops = (() => { try { return Object.values(journal(dir)?.ops ?? {}); } catch { return []; } })();
-  for (const o of ops) if (o.pgid) await waitFor(() => !alive(o.pgid), `group ${o.pgid} gone`).catch(() => {});
+  for (const o of ops) if (o.pgid) await waitFor(() => !alive(o.pgid), `group ${o.pgid} gone`, { ms: 5000 }).catch(() => {});
 }
 const count = (dir, pred) => effects(dir).filter(pred).length;
 const ticks = async (dir, n, over = {}) => { let r; for (let i = 0; i < n; i++) r = await tick(opts(dir), worldDeps(dir, over)); return r; };
