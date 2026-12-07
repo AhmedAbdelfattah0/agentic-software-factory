@@ -1336,7 +1336,8 @@ async function baseSyncStep(J, ctx, t, S, why) {
   if (!o) {
     if (!why || !syncable(S)) return null;
     const tip = deps.baseTip(t.worktree, S.base.remote, S.base.ref);
-    if (!tip.ok || tip.tip === S.base.sha || tip.tip === S.base.merge_base) return null;
+    // drift = the remote tip is not the pinned merge base (an advance the engine would accept as-is still moves the run onto it)
+    if (!tip.ok || tip.tip === S.base.merge_base) return null;
     // one op per (old base, new tip); a move put off (deferred: nothing was written) is tried again under `.r<k>` at a later check point
     const base = `${S.base.merge_base.slice(0, 12)}-${tip.tip.slice(0, 12)}`;
     let k = 0;
