@@ -1018,15 +1018,17 @@ async function reassessGate(E, input, candidate) {
   let res = run(decl);
   const unreadable = (r) => !r.ok && INPUT_REFUSALS.includes(r.code);
   if (unreadable(res) && (decl.surfaces.length || decl.classifications.length) && !unreadable(run({ surfaces: [], classifications: [] }))) {
-    const items = [...decl.surfaces.map(x => ['surface', x]), ...decl.classifications.map(x => ['classification', x])];
-    const alone = items.map(([type, x]) => [type, x, run(type === 'surface' ? { surfaces: [x], classifications: [] } : { surfaces: [], classifications: [x] })]);
-    const bad = alone.filter(([, , r]) => unreadable(r));
-    for (const [type, x, r] of bad.length ? bad : alone) { // none unreadable alone: they fail together, so none of them is used
-      const key = droppedKey(type, x);
-      if (dropped().has(key)) continue;
+    // add the declared items one at a time (surfaces first) and drop exactly the ones that make the input unreadable
+    const kept = { surfaces: [], classifications: [] };
+    for (const [type, x] of [...decl.surfaces.map(x => ['surface', x]), ...decl.classifications.map(x => ['classification', x])]) {
+      const list = type === 'surface' ? kept.surfaces : kept.classifications;
+      list.push(x);
+      const r = run(kept);
+      if (!unreadable(r)) continue;
+      list.pop();
       S.security ??= {};
-      (S.security.dropped ??= []).push({ key, type, id: type === 'surface' ? x.boundary_id : x.signal_id, code: r.code ?? res.code, reasons: (r.ok ? res : r).reasons ?? [], seq: S.seq ?? 0 });
-      note(S, 'SECURITY_DECLARATION_DROPPED', { key, code: r.code ?? res.code });
+      (S.security.dropped ??= []).push({ key: droppedKey(type, x), type, id: type === 'surface' ? x.boundary_id : x.signal_id, code: r.code, reasons: r.reasons ?? [], seq: S.seq ?? 0 });
+      note(S, 'SECURITY_DECLARATION_DROPPED', { key: droppedKey(type, x), code: r.code });
     }
     decl = declaredInputs(S, { approved, input, dropped: dropped() });
     res = run(decl);

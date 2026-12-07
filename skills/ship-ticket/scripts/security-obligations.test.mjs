@@ -1403,3 +1403,20 @@ test('ASTF-134 (F5) a format-3 inventory gap after BUILD records the correction 
   const { securityRequest } = await import('./engine-security-decl.mjs');
   assert.match(securityRequest(S)?.id ?? '', /^sec-classify-impl-/);
 });
+
+test('ASTF-134 (F8, format 3) an unreadable declared classification is dropped alone: the valid declared surface in the same report is still used', { skip: WIN_SKIP }, (t) => {
+  const ROUTE = 'src/routes/admin.ts';
+  const fx = obFx(t, { implFiles: { 'src/orders.ts': 'export const bearerOnly = true;\n', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\n" } });
+  const b = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
+  b.impl.report = { security: { surfaces: [{ boundary_id: 'admin', kind: 'server-input', path: ROUTE, principals: ['staff'] }],
+    classifications: [{ signal_id: `new-route@${ROUTE}`, reason: 'internal', facts: { boundaries: ['server-input'] } }] } };
+  fx.behave(b);
+  assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'ok');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const r = fx.gate('reassess', {});
+  assert.equal(fx.readState().security.declarations.length, 1, r.stdout);
+  assert.deepEqual(fx.readState().security.dropped?.map((d) => d.type), ['classification'], r.stdout);
+  assert.equal(r.out?.code, 'addendum_required', 'the declared surface closes the inventory gap and adds its controls');
+});

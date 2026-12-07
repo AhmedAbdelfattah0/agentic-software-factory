@@ -213,12 +213,13 @@ test('R1 (F1) an omission is not closed by a declared surface that reuses an APP
   ok(fx.gate('review', failWith(fx, 'rx-1', fx.ids, { security_rows: rows }, 'F-omit', 'src/impl.txt', 'declare')));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}), 'the redefinition is ignored: nothing to add');
-  ok(fx.gate('review', confirmWith(fx, 'rx-1', 'F-omit')));
+  // the reviewer's PASS of the open omission is not enough: no later declared surface at its path has a control
+  ok(fx.gate('review', confirmWith(fx, 'rx-1', 'F-omit', [omissionsPass, { subject: 'omission:om-1', outcome: 'PASS', evidence: 'looks declared' }])));
   refused(fx.gate('ship-ready', {}), 'security_omission_open');
   assert.ok(!securityEvents(fx.readState()).pairs.some(p => p.boundary === 'orders-api' && p.specs.some(s => s.file !== SEC_SPEC)), 'no control was added');
 });
 
-test('R2 (F2) a rejected signal stays rejected however its classification is reworded, and a classification only a confirmation would see closes nothing', { skip: WIN_SKIP }, (t) => {
+test('R2 (F2) a rejected signal stays rejected however its classification is reworded', { skip: WIN_SKIP }, (t) => {
   const SIG = 'new-dependency@package.json';
   const fx = secRun(t, { impl: { write: { 'src/impl.txt': 'done', 'package.json': J({ name: 'x', dependencies: { leftpad: '1.0.0' } }) },
     ...report({ classifications: [{ signal_id: SIG, reason: 'a pinned parser, no new boundary' }] }) },
@@ -233,18 +234,6 @@ test('R2 (F2) a rejected signal stays rejected however its classification is rew
   ok(fx.cli('drive'));
   const again = refused(fx.gate('reassess', {}), 'reassess_unclassified');
   assert.deepEqual(again.out.unclassified, [SIG], 'the reworded classification of a rejected signal closes nothing');
-
-  // a review repair declares the classification of a signal it introduced: only its confirmation would see it, so it is not used
-  const fx2 = secRun(t, { impl: { write: { 'src/impl.txt': 'done' } },
-    fix: { write: { 'package.json': J({ name: 'x', dependencies: { leftpad: '1.0.0' } }) }, ...report({ classifications: [{ signal_id: SIG, reason: 'a pinned parser, no new boundary' }] }) } }, { runners: [] });
-  ok(fx2.cli('init', { dag: fx2.dagFile }));
-  ok(deviate(fx2, { id: 'dev-pkg', node: 'impl', paths: ['package.json'] }));
-  ok(fx2.cli('drive')); ok(fx2.gate('red', { node: 'api', command: 'unit' })); ok(fx2.cli('drive'));
-  ok(fx2.gate('reassess', {}));
-  ok(fx2.gate('review', failWith(fx2, 'rx-1', fx2.ids, { ...devRows, security_rows: [omissionsPass] }, 'F1', 'package.json', 'fix')));
-  ok(fx2.cli('drive'));
-  const unjudged = refused(fx2.gate('reassess', {}), 'reassess_unclassified');
-  assert.deepEqual(unjudged.out.unclassified, [SIG], 'no original review will judge that classification');
 });
 
 test('R3 (F3) a reassessment that owes work after an earlier clean one leaves ship-ready refused', { skip: WIN_SKIP }, (t) => {
@@ -317,6 +306,88 @@ test('R8 (F8) a declaration reassess cannot read is dropped alone and recorded; 
   assert.deepEqual(S.security.dropped.map(d => d.id), ['export-api'], 'only the unreadable one is dropped, and recorded');
 });
 
+
+// ------------------------------------------------------------------ second review repair: every review judges the current subjects
+
+/** D5's route to an effective admin-api control set, reassessed clean; -> the added pair ids. */
+function toAdminControls(fx) {
+  toBuilt(fx);
+  refused(fx.gate('reassess', {}), 'addendum_required');
+  const delta = fx.delta('admin-api');
+  const controls = delta.map(id => ({ ...split(id), node: 'api', specs: [{ file: 'spec/added.test.mjs', name: id }] }));
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), spec: { write: { 'spec/added.test.mjs': specFor(delta, 'src/admin-check.txt') } }, check: { write: { 'src/admin-check.txt': 'checked' } } });
+  ok(deviate(fx, { id: 'sec-spec', node: 'api', brief: fx.prompt('spec') }));
+  ok(fx.cli('drive'));
+  refused(fx.gate('reassess', {}), 'addendum_required');
+  ok(deviate(fx, { id: 'sec-add', node: 'impl', controls, brief: fx.prompt('check') }));
+  ok(fx.gate('red', { node: 'api', command: 'added', addendum: 'sec-add' }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  return delta;
+}
+const SIG = 'new-dependency@package.json';
+const pkg = (dep) => J({ name: 'x', dependencies: { [dep]: '1.0.0' } });
+const pkgRun = (t, impl, fix) => {
+  const fx = secRun(t, { impl, fix }, { runners: [] });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(deviate(fx, { id: 'dev-pkg', node: 'impl', paths: ['package.json'] }));
+  ok(fx.cli('drive')); ok(fx.gate('red', { node: 'api', command: 'unit' })); ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  return fx;
+};
+const pkgDev = { deviation_rows: [{ id: 'dev-pkg', outcome: 'PASS', evidence: 'the dependency serves the objective' }] };
+const pass = (subject) => ({ subject, outcome: 'PASS', evidence: `examined the current candidate for ${subject}` });
+
+test('V1 (Codex a) a second boundary in a file that already has a declared surface: the confirmation must judge the open omission, and the earlier surface never closes it', { skip: WIN_SKIP }, (t) => {
+  const fx = secRun(t, { impl: { write: { 'src/impl.txt': 'done', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\napp.post('/admin/export', (req, res) => res.send('all'));\n" }, ...report({ surfaces: [ADMIN] }) },
+    declare: { write: { 'src/impl.txt': 'done, looked again' } } });
+  const delta = toAdminControls(fx);
+  const devRows = { deviation_rows: ['sec-spec', 'sec-add'].map(id => ({ id, outcome: 'PASS', evidence: 'adds the admin route controls' })) };
+  const rows = [pass('surface:admin-api'), { subject: 'omissions', outcome: 'FAIL', evidence: 'the export route in the same file is a second boundary', paths: [ROUTE] }];
+  ok(fx.gate('review', failWith(fx, 'rx-1', [...fx.ids, ...delta], { ...devRows, security_rows: rows }, 'F-omit', 'src/impl.txt', 'declare')));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  refused(fx.gate('review', confirmWith(fx, 'rx-1', 'F-omit', [pass('surface:admin-api'), omissionsPass])), 'security_rows_missing');
+  const om = fx.readState().security.omissions[0].id;
+  ok(fx.gate('review', confirmWith(fx, 'rx-1', 'F-omit', [pass('surface:admin-api'), omissionsPass, pass(`omission:${om}`)])));
+  refused(fx.gate('ship-ready', {}), 'security_omission_open');
+});
+
+test('V2 (Codex b) a classification PASSed by the original, then a repair changes the dependency: the confirmation must judge it again on the current candidate', { skip: WIN_SKIP }, (t) => {
+  const fx = pkgRun(t, { write: { 'src/impl.txt': 'done', 'package.json': pkg('leftpad') }, ...report({ classifications: [{ signal_id: SIG, reason: 'a pinned parser, no new boundary' }] }) },
+    { write: { 'package.json': pkg('shell-exec') } });
+  ok(fx.gate('review', failWith(fx, 'rx-1', fx.ids, { ...pkgDev, security_rows: [pass(`classification:${SIG}`), omissionsPass] }, 'F1', 'package.json', 'fix')));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  refused(fx.gate('review', confirmWith(fx, 'rx-1', 'F1', [omissionsPass])), 'security_rows_missing');
+  ok(fx.gate('review', confirmWith(fx, 'rx-1', 'F1', [omissionsPass, pass(`classification:${SIG}`)])));
+  ok(fx.gate('ship-ready', {}));
+});
+
+test('V3 (Codex c) a repair introduces the signal an earlier declaration classified: the confirmation judges it (never a park at ship-ready)', { skip: WIN_SKIP }, (t) => {
+  const fx = pkgRun(t, { write: { 'src/impl.txt': 'done' }, ...report({ classifications: [{ signal_id: SIG, reason: 'a pinned parser, no new boundary' }] }) },
+    { write: { 'package.json': pkg('leftpad') } });
+  ok(fx.gate('review', failWith(fx, 'rx-1', fx.ids, { ...pkgDev, security_rows: [omissionsPass] }, 'F1', 'package.json', 'fix')));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  refused(fx.gate('review', confirmWith(fx, 'rx-1', 'F1', [omissionsPass])), 'security_rows_missing');
+  ok(fx.gate('review', confirmWith(fx, 'rx-1', 'F1', [omissionsPass, pass(`classification:${SIG}`)])));
+  ok(fx.gate('ship-ready', {}));
+});
+
+test('V4 a node-less declaration (review repair or RCA remedy) never shadows a later spec declaration with a node', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const pair = 'admin-api:VAPT-API-01';
+  const S = { authority_model: 2, config: { securityPolicy: 2, controlCoverage: [{ node: 'api' }] }, nodes: { api: { writes: ['spec'] }, impl: { writes: ['src'] } },
+    repairs: [{ id: 'w1', state: 'done' }], deviations: [{ id: 'sec-spec-x', seq: 11, work: 'w1', node: 'api' }],
+    security: { pending: { kind: 'add_controls', delta_pairs: [pair], boundary_paths: { 'admin-api': 'src/routes/admin.ts' }, candidate_id: 'c1', seq: 13 },
+      declarations: [{ id: 'decl-rep', kind: 'repair', node: null, seq: 5, surfaces: [], classifications: [], controls: [{ boundary: 'admin-api', control: 'VAPT-API-01', specs: [{ file: 'spec/r.test.mjs', name: pair }] }] },
+        { id: 'decl-spec', kind: 'repair', node: 'api', seq: 12, surfaces: [], classifications: [], controls: [{ boundary: 'admin-api', control: 'VAPT-API-01', specs: [{ file: 'spec/added.test.mjs', name: pair }] }] }] } };
+  const req = securityRequest(S);
+  assert.match(req?.id ?? '', /^sec-add-/, J(req));
+  assert.deepEqual(req.controls, [{ boundary: 'admin-api', control: 'VAPT-API-01', node: 'api', specs: [{ file: 'spec/added.test.mjs', name: pair }] }]);
+});
+
 // ------------------------------------------------------------------ supervised end to end
 
 const SUP_WAVE = 'W-S';
@@ -347,8 +418,9 @@ process.stdin.on('end', () => {
   if (kind === 'confirmation') {
     const ids = (S.review_chain.filter((r) => r.kind === 'original' && r.review_execution === rx).at(-1) || {}).fix_findings || [];
     out = { reviewer_identity: leg, candidate_id: cand, checked_findings: ids, outcome: 'PASS', evidence: 'fixed', ...(leg === 'second' ? { route: provider } : {}),
-      ...(leg === 'primary' && subjects.length ? { security_rows: [omitConf ? { subject: 'omissions', outcome: 'FAIL', evidence: 'the repair added an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
-        : { subject: 'omissions', outcome: 'PASS', evidence: 'examined the repair diff' }] } : {}) };
+      ...(leg === 'primary' && subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omitConf
+        ? { subject: s, outcome: 'FAIL', evidence: 'the repair added an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
+        : { subject: s, outcome: 'PASS', evidence: 'examined the current candidate for ' + s })) } : {}) };
   } else if (leg === 'primary') out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/impl.txt'], reasoned_exclusions: [],
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...pairs.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: 'spec' }))],

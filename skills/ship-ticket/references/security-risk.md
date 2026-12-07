@@ -471,8 +471,8 @@ controls?: [{ boundary, control, specs: [{ file, name }] }] }` (strictly validat
 unstructured). The engine records it once per attempt (`S.security.declarations`) and `gate reassess` unites it with its
 input. It only adds: a declared surface never redefines an approved or input boundary, no classification closes a
 surface signal off every approved surface (unchanged), a signal whose classification the review rejected is never
-closed by a declaration again, a review repair's classification (seen only by a confirmation) closes nothing, a
-declaration reassess cannot read is dropped alone and recorded (`S.security.dropped`), and the detectors' own signals
+closed by a declaration again, every review (original or confirmation) judges each declared surface and classification
+the current reassessment uses on its own candidate, a declaration reassess cannot read is dropped alone and recorded (`S.security.dropped`), and the detectors' own signals
 stay mandatory. The builder is never the sole source of applicability: the independent
 reviewer's `security_rows` judge each declaration and the implementation itself ([review.md](review.md)).
 
@@ -482,8 +482,7 @@ it writes itself: an unclassified signal or a format-3 inventory gap gets correc
 `ADD_CONTROLS` gets, one owning node's boundaries per round, spec-writing work (one failing test per new pair, declared
 under `controls`), then a deviation carrying `controls` (an addendum applied by the same add-only rules as
 `SECURITY_ADDENDUM`, accepted only for pairs the reassessment of the current candidate owes: `addendum_not_owed`) with the
-implementation brief; an omission a reassessment of the reviewed tree left open gets corrective work that declares
-the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
+implementation brief; an open omission no declared surface covers gets corrective work that declares the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
 request after a reassessment that saw its work is no progress: the ticket is Blocked with the evidence
 (`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
 
