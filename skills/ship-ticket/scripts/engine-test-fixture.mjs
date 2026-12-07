@@ -63,6 +63,12 @@ const node = /NODE=(\\S+)/.exec(prompt)?.[1] ?? 'unknown';
 appendFileSync(join(ROOT, 'runs.log'), node + '\\n');
 let b = {};
 try { b = JSON.parse(readFileSync(join(ROOT, 'behaviour.json'), 'utf8'))[node] ?? {}; } catch {}
+// ASTF-141: which model actually launched, and a model the provider says it cannot serve now (down.json lists them)
+const model = process.argv[process.argv.indexOf('--model') + 1];
+appendFileSync(join(ROOT, 'launches.log'), node + ' ' + (process.argv.includes('--model') ? model : 'default') + '\\n');
+let down = [];
+try { down = JSON.parse(readFileSync(join(ROOT, 'down.json'), 'utf8')); } catch {}
+if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 429 usage limit reached' })); process.exit(1); }
 if (b.startDelayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, b.startDelayMs);
 for (const p of b.remove ?? []) rmSync(p, { recursive: true, force: true });
 for (const [p, c] of Object.entries(b.write ?? {})) { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, c); }

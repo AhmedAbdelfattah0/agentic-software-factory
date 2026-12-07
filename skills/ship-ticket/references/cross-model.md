@@ -43,6 +43,23 @@ reviewers: the primary workflow plus the mandatory second opinion; ELEVATED
 changes partitioning and the required security outcome, not the reviewer count.
 Human approval remains the PLAN gate.
 
+## Configured planning routes
+
+A delegated planner or planning challenger comes from the wave manifest's `review_routes` entries of role `planner` or
+`plan_challenger` (`{ role, provider, model }`, preferred first, approved with the plan). When they are configured, they
+replace the table's defaults:
+
+```bash
+node <skill>/scripts/brief.mjs plan-route --manifest <wave.json> --role plan_challenger --host <provider:model> \
+  --repo <dir> --out-dir <scratch> --codex-relay <relay.mjs> --claude-relay <relay.mjs>
+```
+
+It probes each eligible route through its relay and prints the first that dispatches, whether it is `degraded`, and why the
+others were passed over. A route that fails mid-debate is named in `--exclude <provider:model>` and the command run again.
+The host's own model is never its challenger. `no_eligible_route` leaves the debate requirement as it is
+(`WAIT_FOR_USER` or an owner exception). With no configured route, the table above applies. This covers **delegated**
+participants only: if the host model itself is unavailable the session cannot run, and nothing here replaces it.
+
 ## Read-only carriers
 
 Discover delegate skills by name, not sibling-relative paths. Read the installed

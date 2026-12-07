@@ -822,7 +822,7 @@ export function waveLabels(manifest) {
 export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request' }) {
   const wave_id = `${ticket}-${runId}`.slice(0, 64);
   const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
-    review_routes: (routes ?? []).map((r) => ({ role: 'second_opinion', provider: r.provider, model: r.model })), publication,
+    review_routes: (routes ?? []).map((r) => ({ role: r.role ?? 'second_opinion', provider: r.provider, model: r.model })), publication,
     tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources: [], ...(dag ? { dag } : {}) }] };
   const text = JSON.stringify(manifest, null, 2) + '\n';
   const parsed = parseManifest(text);

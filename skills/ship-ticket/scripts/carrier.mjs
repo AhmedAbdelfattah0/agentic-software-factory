@@ -211,13 +211,51 @@ export function verifyReviewExecution(repoRoot, approval, reviewExecution, write
 }
 
 /**
+ * ASTF-141 (BRD 4.3, 17.6-17.8): the CONFIGURED routes of a tier, preferred first. `modelMap.<tier>` is one model id of the run's provider, or an
+ * ordered list whose entries are a model id or `{ provider, model }` (another VERIFIED adapter). An unmapped tier is the run provider's default model
+ * (`model: null`), except strong, which has none. Which alternatives exist is the owner's configuration, never this file's.
+ */
+export function routeCandidates(tier, config) {
+  const v = config.modelMap?.[tier];
+  const list = (v === undefined ? [] : [v].flat()).map((e) => (typeof e === 'string' ? { provider: config.provider, model: e } : { provider: e?.provider, model: e?.model }));
+  for (const c of list) {
+    if (typeof c.model !== 'string' || !MODEL_ID.test(c.model)) fail('invalid model ID in modelMap');
+    if (c.provider !== config.provider && !VERIFIED.has(c.provider)) fail('an alternate route in modelMap needs a verified adapter');
+  }
+  if (!list.length) return tier === 'strong' ? [] : [{ provider: config.provider, model: null, tier }];
+  return list.map((c) => ({ ...c, tier }));
+}
+
+export const routeId = (c) => `${c.provider}:${c.model ?? 'provider-default'}`;
+
+/** A provider's own words for "not now": quota, rate or usage limit, overload, outage, a model it does not serve. Read only from a FAILED call. */
+export const unavailableSignal = (text) => /\b(429|503|529|quota|insufficient_quota|rate.?limit\w*|usage limit|overloaded|service unavailable|capacity|model_not_found|model[^.\n]{0,60}(not available|unavailable|not found|does not exist))\b/i.test(String(text ?? ''));
+
+/**
+ * The first candidate that is not cooling after a recorded failure. `failures(id)` -> { n, at } (derived by the caller from its own records, never a
+ * stored availability table): the n-th failure cools a route for min(max, base * 2^(n-1)), after which the preferred route is tried again (BRD 17.8).
+ * All cooling -> { route: null, retry_after_ms }.
+ */
+export function chooseRoute(candidates, failures, now, { base = 60_000, max = 30 * 60_000 } = {}) {
+  let soonest = null;
+  for (const c of candidates) {
+    const f = failures(routeId(c));
+    const left = f?.n && Number.isFinite(f.at) ? f.at + Math.min(max, base * 2 ** Math.min(f.n - 1, 20)) - now : 0;
+    if (left <= 0) return { route: c, retry_after_ms: 0 };
+    soonest = soonest === null ? left : Math.min(soonest, left);
+  }
+  return { route: null, retry_after_ms: soonest };
+}
+
+/**
  * The ONE model routing of every dispatched task (PR-5 extracted it, unchanged, from prepareDispatch so the supervisor's
  * read-only agent tasks are routed by the same code): the approved tier (routeModel) resolved through modelMap. An
  * unresolved strong tier is refused.
  */
 function resolveRoute(phase, config) {
   const tier = routeModel(phase, { risk: config.risk ?? [], complexity: config.complexity ?? 'medium', model: config.modelTier, severity: config.severity });
-  const mapped = config.modelMap?.[tier];
+  const preferred = [config.modelMap?.[tier] ?? []].flat()[0]; // ASTF-141: a caller that passes a list gets its preferred entry of its own provider
+  const mapped = preferred === undefined ? undefined : typeof preferred === 'string' ? preferred : preferred?.provider === config.provider ? preferred.model : null;
   if (mapped !== undefined && (typeof mapped !== 'string' || !MODEL_ID.test(mapped))) fail('invalid model ID in modelMap');
   const verified = VERIFIED.has(config.provider);
   // A strong requirement is never satisfied by an unknown provider default.
