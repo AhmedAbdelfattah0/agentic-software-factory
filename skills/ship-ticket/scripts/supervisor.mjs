@@ -1660,7 +1660,19 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const syncFailed = {};
       for (const [k, ids] of stackOf(decisions)) {
         const dep = byKey.get(k);
-        if (nodeStates[k].reason !== 'not_started') { // an Engine run initialized on the old base pinned it: only the owner's RETRY can move that pin
+        if (nodeStates[k].reason !== 'not_started') { // an Engine run initialized on the old base pinned it
+          // ASTF-135: a succession run is moved onto the base that now holds its merged dependency by the routine base move (a
+          // generation records the new pin; nothing of it was dispatched yet); the readiness below is then decided again
+          let Sd = null;
+          try { Sd = deps.readState(dep); } catch { Sd = null; }
+          const moved = syncable(Sd) && !opsOf(J, k).some((o) => live(o) && o.op !== SYNC_OP) ? await baseSyncStep(J, ctx, dep, Sd, 'dependency') : undefined;
+          if (moved?.base_sync === 'synced') continue;
+          if (moved !== undefined) {
+            syncFailed[k] = moved?.blocked ? { code: moved.blocked.code, reason: moved.blocked.reason }
+              : { code: 'base_sync_pending', reason: moved === null ? 'the remote base does not hold the merged dependency yet (or cannot be read): checked again next tick' : `the move onto the merged dependency is in progress: ${JSON.stringify(moved)}` };
+            continue;
+          }
+          // without succession only the owner's RETRY can move that pin
           syncFailed[k] = { code: 'base_sync_failed', reason: `the Engine run of ${k} was initialized on the old base: it cannot be moved onto the merged dependency by the supervisor (an owner RETRY re-pins it)` };
           continue;
         }

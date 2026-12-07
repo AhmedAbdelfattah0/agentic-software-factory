@@ -23,7 +23,7 @@ const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch 
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 /** A succession run on a real origin, supervised by a one-ticket wave on its own ticket branch. */
-export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication } = {}) {
+export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false } = {}) {
   const fx = fixture(t, { commit: true, nodes, behaviour, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
     pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
   for (const [p, c] of Object.entries(base)) { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); }
@@ -32,7 +32,8 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-D', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE], ...(publication ? { publication } : {}),
-    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: BRANCH, deps: [], dep_mode: 'merged', resources: [] }] };
+    tickets: [...(dependency ? [{ key: 'T-0', plan: '.specs/plans/T-0.md', run_id: 'run-0', worktree: join(fx.root, 'gone-T-0'), branch: 'feature/T-0', deps: [], dep_mode: 'merged', resources: [] }] : []),
+      { key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: BRANCH, deps: dependency ? ['T-0'] : [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '2'.repeat(64);
   const arts = join(fx.root, 'arts');
   mkdirSync(arts, { recursive: true });
@@ -262,6 +263,24 @@ test('ASTF-135 scenario 3b: a conflict AFTER review: the resolution is recorded 
   assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.outcome, r.generation ?? 0]), [['rx-1', 'PASS', 0], ['rx-g2', 'PASS', 2]], 'one fresh review, of the resolved candidate');
   assert.deepEqual([done.ship_ready.candidate_id, done.local_proof.base_commit], [cand, tip]);
   assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+test('ASTF-135 (the former base_sync_failed path): a dependent whose succession run was initialized on the old base is moved onto the base holding its merged dependency, then launched; no owner RETRY', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { dependency: true });
+  const pinned = w.S().base.merge_base;
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.opts, w.deps); // binds the wave; T-1 waits for T-0
+  assert.equal(Object.values(w.J().ops).some((x) => x.ticket === 'T-1'), false, 'the dependent waits');
+  // the dependency was merged by its owner: its merge commit is on main and recorded in the journal (ASTF-157 observes it so)
+  const tip = w.land({ 'docs/from-T-0.md': 'the merged dependency\n' }, 'T-0 merged');
+  const file = join(w.opts.stateDir, 'W-D', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
+  doc.ship_ready['T-0'] = { at_seq: 1, merge: 'merged', shipped: true, merge_commit_sha: tip, observed: 'owner_merge' };
+  writeFileSync(file, JSON.stringify(doc));
+  await w.run((J) => Object.values(J.ops).some((x) => x.ticket === 'T-1' && x.op === 'drive'));
+  const S = w.S();
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.old.base, g.new.base]), [['base', pinned, tip]], 'the pin moved by a recorded generation');
+  assert.equal(w.o.sha('HEAD'), tip, 'the dependent branch holds the merged dependency');
+  assert.equal(syncs(w.J())[0].why, 'dependency');
+  assert.deepEqual([w.J().blocked['T-1'], w.J().base_sync?.['T-1']], [undefined, undefined], 'neither Blocked nor named base_sync_failed');
 });
 
 // scenario 6: interruption and restart during the recovery. A tick is SIGKILLed at a crash point of the move (each recorded phase, each
