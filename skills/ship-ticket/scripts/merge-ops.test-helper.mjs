@@ -108,7 +108,7 @@ export function fakeGh(worldFile) {
       return ok(W.pr);
     }
     // ASTF-158: the project's GitHub deployments (newest first), each one's statuses (newest first) and `compare` between revisions
-    if (path.startsWith(`${R}/deployments?`)) { const e = /[?&]environment=([^&]+)/.exec(path)?.[1]; return ok((W.deployments ?? []).filter((d) => !e || d.environment === decodeURIComponent(e))); }
+    if (path.startsWith(`${R}/deployments?`)) { const e = /[?&]environment=([^&]+)/.exec(path)?.[1], rf = /[?&]ref=([^&]+)/.exec(path)?.[1]; return ok((W.deployments ?? []).filter((d) => (!e || d.environment === decodeURIComponent(e)) && (!rf || d.ref === undefined || d.ref === decodeURIComponent(rf)))); }
     m = /\/deployments\/(\d+)\/statuses/.exec(path);
     if (m) return ok(W.deployment_statuses?.[m[1]] ?? []);
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
@@ -121,7 +121,13 @@ export function fakeGh(worldFile) {
       if (mode === 'rate') return fail(1, 'gh: API rate limit exceeded (HTTP 429)');
       if (mode === 'down') return fail(1, 'gh: Bad Gateway (HTTP 502)');
       W.dispatches = [...(W.dispatches ?? []), { workflow: decodeURIComponent(wf), ref }];
-      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: W.dispatch_conclusion ?? 'success' }, ...(W.dispatch_runs ?? [])];
+      const concl = W.dispatch_conclusions?.length ? W.dispatch_conclusions.shift() : (W.dispatch_conclusion ?? 'success'); // a queue lets a first run end cancelled and the next succeed
+      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: concl }, ...(W.dispatch_runs ?? [])];
+      if (mode !== 'ghost' && W.dispatch_deployment) { // a workflow whose job uses a GitHub environment leaves a deployment record behind
+        const id = 700 + W.dispatches.length;
+        W.deployments = [{ id, sha: W.dispatch_head ?? MERGED, environment: W.dispatch_deployment.environment, ref }, ...(W.deployments ?? [])];
+        W.deployment_statuses = { ...(W.deployment_statuses ?? {}), [id]: [{ state: W.dispatch_deployment.state ?? 'success' }] };
+      }
       save();
       return mode === 'applied_lost' ? fail(1, 'gh: Bad Gateway (HTTP 502)') : { status: 0, stdout: '', stderr: '' };
     }

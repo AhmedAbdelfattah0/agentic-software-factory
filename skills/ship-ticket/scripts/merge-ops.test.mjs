@@ -14,8 +14,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
-  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES } from './merge-ops.mjs';
-import { tick, sweep } from './supervisor.mjs';
+  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowTriggers, reachedByMerge, requiredEnvironments } from './merge-ops.mjs';
+import { tick, sweep, run, main as supervisorMain, deliveryOf } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -631,7 +631,7 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 // ------------------------------------------------------------------------------------------------- the supervisor (real children)
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
-async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment } = {}) {
+async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment, linked = false } = {}) {
   let dir;
   // registered BEFORE the directory's removal (hooks run in order): a failing test must never leave a detached op group (a trigger runner,
   // a gated deployment command) running; they own files in `dir`, and removing it under them is the ENOTEMPTY teardown failure
@@ -652,7 +652,14 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
   for (const [i, x] of tickets.entries()) {
     const wt = manifest.tickets[i].worktree;
     const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-    g('init', '-q'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c');
+    if (linked) { // a real linked work tree of a separate main checkout: the shape the Factory's own cleanup is for
+      const main = `${wt}-main`, m = (...a) => { const r = spawnSync('git', ['-C', main, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+      mkdirSync(main); m('init', '-q', '-b', 'main'); writeFileSync(join(main, 'a.txt'), x.key); m('add', 'a.txt'); m('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c');
+      const remote = `${wt}-remote.git`; // the branch is gone from the remote (the merge deleted it): cleanup then relies on the recorded merge
+      spawnSync('git', ['init', '-q', '--bare', remote]); m('remote', 'add', 'origin', remote);
+      rmSync(wt, { recursive: true, force: true }); m('worktree', 'add', '-q', '-b', manifest.tickets[i].branch, wt);
+      t.after(() => { rmSync(main, { recursive: true, force: true }); rmSync(remote, { recursive: true, force: true }); });
+    } else { g('init', '-q'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c'); }
     heads[x.key] = g('rev-parse', 'HEAD');
     // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
     const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
@@ -1779,4 +1786,167 @@ test('ASTF-158: a verified deployment that does not cover EVERY obligation keeps
   assert.ok(bad([{ environment: 'a', workflow: 'd.yml', repo: 'o/one' }, { environment: 'b', workflow: 'd.yml', repo: 'o/one' }]), 'one repository, one workflow, two environments');
   assert.ok(bad([{ environment: 'a', workflow: 'd.yml' }, { environment: 'b', workflow: 'd.yml', repo: 'o/one' }]), 'a repository-less entry applies to every repository');
   assert.ok(!bad([{ environment: 'a', workflow: 'd.yml' }, { environment: 'a', workflow: 'd.yml', repo: 'o/one' }]), 'the same environment and workflow, specific and general');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-158 (part 4): the normal entry follows the delivery; required environments; records over exit status; recovery
+
+const NOSLEEP = (dir) => ({ sleep: async () => quiet(dir), runPaceMs: 0 }); // the run's pacing seam: let the detached trigger child finish, no wall-clock wait
+const CLI = (dir) => ['--wave', join(dir, 'manifest.json'), '--state-dir', join(dir, 'journal')];
+const DEPLOY_WORLD = { environments: ['production'], dispatch_deployment: { environment: 'production' } }; // the workflow's job uses a GitHub environment: a record is left behind
+
+test('ASTF-158 (end to end): ONE `run` carries an approved Automatic task from the merge through the authorized deployment, record-verified, to a due tracker closure, then cleanup; no slot, no scheduler, one dispatch', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { deployment: WF, world: DEPLOY_WORLD, linked: true });
+  const first = await supervisorMain(['run', ...CLI(dir)], deployTick(dir, NOSLEEP(dir)));
+  let J = journal(dir);
+  assert.deepEqual([first.code, first.out.outcome, first.out.tracker_due], [3, 'tracker_due', ['T1']], JSON.stringify(first.out));
+  assert.deepEqual([J.ship_ready.T1.merge, J.ship_ready.T1.deployment.state], ['merged', 'verified'], JSON.stringify(J.ship_ready.T1));
+  assert.equal(J.ship_ready.T1.deployment.environments.production.deployment_id !== undefined, true, 'verified by the project\'s own deployment record, not by the run\'s exit');
+  assert.equal(posts(dir).length, 1, 'one dispatch of the declared workflow');
+  assert.equal(J.ship_ready.T1.tracker, 'due');
+  assert.equal(J.slots.some((e) => e.id === 'T1'), false, 'monitoring held no execution slot');
+  assert.equal(Object.values(J.ops).some((o) => /install|launchd|schedul/i.test(o.op ?? '')), false, 'no scheduler, no second lifecycle');
+  // the orchestrator (the tracker integration) closes the item and acknowledges it; the same entry then finishes
+  assert.equal((await supervisorMain(['tracker-done', ...CLI(dir), '--ticket', 'T1'], deployTick(dir))).code, 0);
+  const second = await supervisorMain(['run', ...CLI(dir)], deployTick(dir, NOSLEEP(dir)));
+  J = journal(dir);
+  assert.deepEqual([second.code, second.out.outcome, second.out.tickets], [0, 'settled', { T1: 'shipped' }], JSON.stringify(second.out));
+  assert.deepEqual([J.ship_ready.T1.tracker, J.ship_ready.T1.cleanup?.outcome], ['closed', 'cleaned'], JSON.stringify(J.ship_ready.T1.cleanup));
+  assert.equal(posts(dir).length, 1, 'finishing and re-running deploys nothing again');
+});
+
+test('ASTF-158 (end to end): with the orchestrator\'s tracker integration given, one `run` call completes everything, and a deployment still in flight is waited for, not reported as a stall', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { deployment: WF, linked: true, world: { ...DEPLOY_WORLD, dispatch_deployment: { environment: 'production', state: 'in_progress' } } });
+  const closed = [];
+  let sleeps = 0;
+  const r = await run({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') }, deployTick(dir, {
+    runPaceMs: 0, closeTracker: async (k) => { closed.push(k); return true; },
+    sleep: async () => { await quiet(dir); if (++sleeps === 12) setWorld(dir, 'T1', { deployment_statuses: { 701: [{ state: 'success' }] } }); }, // 12 > RUN_STALLED_TICKS unchanged reads
+  }));
+  assert.deepEqual([r.code, r.out.outcome, r.out.tickets], [0, 'settled', { T1: 'shipped' }], JSON.stringify(r.out));
+  assert.deepEqual(closed, ['T1']);
+  assert.ok(sleeps >= 12, 'the run waited for the in-flight deployment');
+  assert.deepEqual([journal(dir).ship_ready.T1.tracker, journal(dir).ship_ready.T1.cleanup?.outcome, posts(dir).length], ['closed', 'cleaned', 1]);
+});
+
+test('ASTF-158 (end to end): a green workflow exit never substitutes for the project\'s deployment record: a failed record stays failed, never closed or cleaned, and the run ends for the owner', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { deployment: WF, world: { ...DEPLOY_WORLD, dispatch_deployment: { environment: 'production', state: 'failure' } } });
+  const r = await run({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') }, deployTick(dir, { ...NOSLEEP(dir), closeTracker: async () => assert.fail('never closed') }));
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([r.code, r.out.tickets, rec.deployment.state, rec.tracker, rec.cleanup?.reason], [2, { T1: 'owner' }, 'failed', undefined, 'deployment_failed'], JSON.stringify([r.out, rec.deployment]));
+  assert.equal(posts(dir).length, 1, 'the workflow exited 0 and was not run again');
+});
+
+test('ASTF-158 (end to end): a project that keeps no deployment record is verified by the revision the trigger ran at; an ambiguous dispatch ends the run for the owner and is never repeated', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const a = await wave(t, [{ key: 'T1' }], { deployment: WF, linked: true, world: { environments: ['production'] } });
+  const ok = await run({ manifestPath: join(a.dir, 'manifest.json'), stateDir: join(a.dir, 'journal') }, deployTick(a.dir, { ...NOSLEEP(a.dir), closeTracker: async () => true }));
+  assert.deepEqual([ok.code, journal(a.dir).ship_ready.T1.deployment.environments.production.via], [0, 'workflow']);
+  const b = await wave(t, [{ key: 'T1' }], { deployment: WF, world: { environments: ['production'], dispatch: 'ghost' } });
+  const amb = await run({ manifestPath: join(b.dir, 'manifest.json'), stateDir: join(b.dir, 'journal') }, deployTick(b.dir, NOSLEEP(b.dir)));
+  assert.deepEqual([amb.code, amb.out.tickets, journal(b.dir).ship_ready.T1.deployment.state, posts(b.dir).length], [2, { T1: 'owner' }, 'needs_owner', 1]);
+});
+
+test('ASTF-158 (end to end): an adopted deployment that never appears is reported as a stall after a bounded number of reads; nothing is closed, cleaned or triggered', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { world: { environments: ['production'], deployments: [{ id: 1, sha: OLD, environment: 'production', ref: 'main' }], deployment_statuses: { 1: [{ state: 'inactive' }] } } });
+  const r = await run({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') }, deployTick(dir, { ...NOSLEEP(dir), closeTracker: async () => assert.fail('never closed') }));
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([r.code, r.out.outcome, r.out.tickets.T1, rec.tracker, rec.deployment.state], [2, 'stalled', 'delivering:deployment', undefined, 'pending'], JSON.stringify(r.out));
+  assert.equal(posts(dir).length, 0, 'no trigger was authorized: nothing was dispatched');
+});
+
+test('ASTF-158: the environments a merge owes come from the approved plan and the project\'s delivery strategy, not from every repository environment', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const TREE = 'f'.repeat(40);
+  const world = { environments: ['production', 'staging', 'legacy', 'preview'], commit_tree: TREE,
+    trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }],
+      [TREE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }, { path: '.github/workflows/stage.yml', type: 'blob', sha: 'ws' }, { path: '.github/workflows/manual.yml', type: 'blob', sha: 'wm' }] },
+    blobs: { w1: 'on:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs-on: x\n',
+      ws: 'on:\n  push:\n    branches: [main]\njobs:\n  ship:\n    runs-on: x\n    environment: staging\n',
+      wm: 'on:\n  workflow_dispatch:\njobs:\n  ship:\n    runs-on: x\n    environment: legacy\n' },
+    deployments: [{ id: 1, sha: OLD, environment: 'production', ref: 'main' }, { id: 2, sha: OLD, environment: 'preview', ref: 'feature-x' }] };
+  const { dir } = await merged(t, [{ key: 'T1' }], { world });
+  const all = journal(dir).ship_ready.T1.deploy_obligations;
+  assert.deepEqual(all, ['legacy', 'preview', 'production', 'staging'], 'the merge recorded the over-approximating candidates');
+  await deployTicks(dir, 2);
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual(rec.deploy_obligations, ['production', 'staging'], 'merge-triggered workflow and an environment deployed from main before stay; a manual-only and a never-from-main environment go');
+  assert.deepEqual(rec.deploy_dropped, { legacy: 'only_non_merge_workflows', preview: 'never_deployed_from_base' });
+  assert.deepEqual(rec.deploy_candidates, all, 'the original candidates are kept as evidence');
+  // an undeterminable configuration at the merge commit narrows nothing (unknown is never "not required")
+  const u = await merged(t, [{ key: 'T1' }], { world: { ...world, blobs: { ...world.blobs, wm: 'on:\n  workflow_dispatch:\njobs:\n  deploy:\n    runs-on: x\n    environment: legacy\n' } } });
+  await deployTicks(u.dir, 2);
+  const ur = journal(u.dir).ship_ready.T1;
+  assert.deepEqual([ur.deploy_obligations, ur.obligations_narrowed], [all, 'undetermined']);
+  // a history read that fails keeps everything required and is retried
+  const f = await merged(t, [{ key: 'T1' }], { world: { ...world, fail: { [`repos/${REPO}/deployments?environment=legacy`]: true, [`repos/${REPO}/deployments?environment=preview`]: true } } });
+  await deployTicks(f.dir, 2);
+  assert.deepEqual([journal(f.dir).ship_ready.T1.deploy_obligations, journal(f.dir).ship_ready.T1.obligations_narrowed], [all, undefined]);
+  // an environment that nothing deploys and nothing declared leaves nothing owed: its own recorded state, the tracker due
+  const n = await merged(t, [{ key: 'T1' }], { world: { ...world, environments: ['preview'], trees: world.trees, deployments: [] } });
+  await deployTicks(n.dir, 3);
+  assert.deepEqual([journal(n.dir).ship_ready.T1.deployment, journal(n.dir).ship_ready.T1.tracker], [{ state: 'not_required' }, 'due']);
+});
+
+test('ASTF-158: requiredEnvironments, workflowTriggers and reachedByMerge: only a positive non-merge reading drops an environment', () => {
+  const wf = (on, env = 'x') => `${on}\njobs:\n  j:\n    runs-on: y\n    environment: ${env}\n`;
+  const req = (texts, over = {}) => requiredEnvironments({ candidates: ['x'], workflowTexts: texts, base: 'main', ...over });
+  assert.deepEqual(req({ a: wf('on: workflow_dispatch') }).required, [], 'manual only');
+  assert.deepEqual(req({ a: wf('on: [workflow_dispatch, schedule]') }).required, [], 'manual or scheduled');
+  assert.deepEqual(req({ a: wf('on:\n  release:\n    types: [published]') }).required, [], 'a release unit (BRD 16.4)');
+  assert.deepEqual(req({ a: wf('on:\n  push:\n    tags:\n      - v*') }).required, [], 'tags only');
+  assert.deepEqual(req({ a: wf('on:\n  push:\n    branches: [develop]') }).required, [], 'another branch');
+  assert.deepEqual(req({ a: wf('on:\n  push:\n    branches: [main]') }).required, ['x'], 'a merge to the base');
+  assert.deepEqual(req({ a: wf('on:\n  push:\n    branches: [release/**]\n  workflow_run:\n    workflows: [ci]') }).required, ['x'], 'chained from another workflow');
+  assert.deepEqual(req({ a: wf('on: push') }).required, ['x'], 'every push');
+  assert.deepEqual(req({ a: wf('on: [pull_request, push]') }).required, ['x']);
+  assert.deepEqual(req({ a: wf('on:\n  workflow_call:') }).required, ['x'], 'a reusable workflow is reached through its callers');
+  assert.deepEqual(req({ a: wf('name: no triggers read') }).required, ['x'], 'unreadable triggers: required');
+  assert.deepEqual(req({ a: wf('on: {push: {branches: [main]}}') }).required, ['x'], 'a flow mapping cannot be read with confidence: required');
+  assert.deepEqual(req({ a: wf('on: workflow_dispatch'), b: wf('on:\n  push:\n    branches: [main]') }).required, ['x'], 'any merge-reached workflow suffices');
+  assert.deepEqual(req({ a: wf('on: workflow_dispatch') }, { declared: ['x'] }).required, ['x'], 'the approved plan declares it');
+  assert.deepEqual(req({}, { history: { x: false } }), { required: [], dropped: { x: 'never_deployed_from_base' } });
+  assert.deepEqual(req({}, { history: { x: true } }).required, ['x'], 'an integration deployed it from the base before');
+  assert.deepEqual(req({}, { history: {} }).required, ['x'], 'no reading: required');
+  assert.deepEqual(req({}, { history: () => null }).required, ['x'], 'unreadable history: required');
+  assert.equal(workflowTriggers('jobs: {}'), null);
+  assert.equal(reachedByMerge(null, 'main'), true);
+});
+
+test('ASTF-158 (recovery): an infrastructure-cancelled trigger is re-sent once more, bounded; a deployment that itself failed is not repeated; a later release that succeeded recovers an earlier failure', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const a = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch_conclusions: ['cancelled', 'success'] } });
+  await deployTicks(a.dir, 10);
+  assert.deepEqual([journal(a.dir).ship_ready.T1.deployment.state, posts(a.dir).length], ['verified', 2], 'cancelled, then re-sent once, then verified');
+  const b = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch_conclusions: ['cancelled', 'cancelled', 'cancelled', 'success'] } });
+  await deployTicks(b.dir, 14);
+  assert.deepEqual([journal(b.dir).ship_ready.T1.deployment.state, posts(b.dir).length], ['failed', 2], 'bounded: two sends, then the owner');
+  const c = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch_conclusion: 'failure' } });
+  await deployTicks(c.dir, 10);
+  assert.deepEqual([journal(c.dir).ship_ready.T1.deployment.state, posts(c.dir).length], ['failed', 1], 'not repeated without new evidence (BRD 17.4)');
+  // a later release of the same unit succeeded at a revision that contains the merge: the earlier failure is recovered, nothing is sent
+  await withJournal(journalPaths(join(c.dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
+    J.doc.deploy_triggers['production.t9'] = { id: 'production.t9', repo: REPO, env: 'production', base: 'main', kind: 'workflow', covers: {}, known: [], state: 'succeeded', revision: OTHER, absent: 0 };
+    await J.commit();
+  });
+  setWorld(c.dir, 'T1', { compare_status: { [`${MERGED}...${OTHER}`]: 'ahead' } });
+  await deployTicks(c.dir, 2);
+  assert.deepEqual([journal(c.dir).ship_ready.T1.deployment.state, posts(c.dir).length], ['verified', 1]);
+});
+
+test('ASTF-158: deliveryOf names where an Automatic merge stands after SHIPPED, from the recorded state alone', () => {
+  const m = { merge: 'merged', shipped: true };
+  assert.equal(deliveryOf({ merge: 'awaiting_owner_merge', shipped: true }), null, 'Manual Delivery is not followed');
+  assert.equal(deliveryOf({ ...m, observed: 'owner_merge', deploy_obligations: 'unknown' }), null);
+  assert.deepEqual(deliveryOf({ ...m, deploy_obligations: 'unknown' }), { wait: 'obligations' });
+  assert.equal(deliveryOf({ ...m, deploy_obligations: 'unknown', recover_tries: 3 }).end, 'owner');
+  assert.deepEqual([deliveryOf({ ...m, deploy_obligations: ['p'] }).wait, deliveryOf({ ...m, deploy_obligations: ['p'] }).moving], ['deployment', true], 'not yet read: the next tick reads it');
+  const open = (reason, extra = {}) => deliveryOf({ ...m, deploy_obligations: ['p'], deployment: { state: 'pending', environments: { p: { state: 'pending', reason, ...extra } } } });
+  assert.equal(open('awaiting_deployment').moving, false, 'nothing seen: bounded patience');
+  assert.equal(open('trigger_in_progress').moving, true);
+  assert.equal(open('in_progress', { deployment_id: 3 }).moving, true, 'a record that is rolling out');
+  assert.equal(open('other_revision_live', { deployment_id: 3 }).moving, false);
+  assert.equal(deliveryOf({ ...m, deploy_obligations: ['p'], deployment: { state: 'failed', environments: { p: { state: 'failed', reason: 'x' } } } }).end, 'owner');
+  assert.equal(deliveryOf({ ...m, deploy_obligations: ['p'], deployment: { state: 'needs_owner', environments: { p: { state: 'needs_owner' } } } }).end, 'owner');
+  const done = { ...m, deploy_obligations: [], deployment: { state: 'not_required' } };
+  assert.deepEqual(deliveryOf(done), { wait: 'tracker' });
+  assert.equal(deliveryOf({ ...done, tracker: 'due' }).end, 'tracker_due');
+  assert.equal(deliveryOf({ ...done, tracker: 'closed' }).wait, 'cleanup');
+  assert.deepEqual(deliveryOf({ ...done, tracker: 'closed', cleanup: { outcome: 'cleaned' } }), { end: 'shipped' });
 });

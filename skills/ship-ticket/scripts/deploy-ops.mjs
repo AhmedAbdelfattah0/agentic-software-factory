@@ -30,7 +30,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { commonGitDir, groupAlive } from './engine-io.mjs';
 import { opId } from './supervisor-journal.mjs';
-import { publicationOf, verifyDeployments, deploymentOwed, compareContains, readCommitTree, readCoupling, readDispatchedRuns, readRun, dispatchWorkflow, ghRunner } from './merge-ops.mjs';
+import { publicationOf, verifyDeployments, deploymentOwed, compareContains, readCommitTree, readCoupling, readCouplingInputs, deployCoupling, requiredEnvironments, readBaseDeployments, readDispatchedRuns, readRun, dispatchWorkflow, ghRunner } from './merge-ops.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const DEPLOY_OPS_SCRIPT = join(HERE, 'deploy-ops.mjs');
@@ -40,6 +40,8 @@ export const DEPLOY_RESULT = 'ship-ticket-deploy-result-v1';
 const MERGE_SHA = /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/;
 const ABSENT_MAX = { intent: 3, dispatched: 10 }; // reads without the dispatched run before the owner is asked (an unsent or unseen dispatch is never repeated)
 const ACTIVE = new Set(['launching', 'dispatched', 'running']);
+const TRANSIENT_RUN = new Set(['cancelled', 'timed_out', 'startup_failure']); // a run the infrastructure ended, not one the deployment itself failed
+const RETRY_MAX = 2; // automatic re-sends of a trigger that failed transiently, per merge and environment (17.4: a repeat without new evidence is the owner's)
 const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
 const nowIso = () => new Date().toISOString();
 
@@ -181,7 +183,7 @@ async function advance(J, ctx, gh, tr) {
     else if (tr.kind === 'workflow' && r.outcome === 'unconfirmed') { tr.state = 'dispatched'; tr.unconfirmed = true; }
     else if (r.outcome === 'not_sent') { if ((tr.sends ?? 1) >= 5 || !t) { tr.state = 'refused'; tr.reason = r.reason ?? 'not sent'; } else { await sendTrigger(J, ctx, t, tr, (tr.sends ?? 1) + 1); return; } }
     else if (r.outcome === 'refused') { tr.state = 'refused'; tr.reason = r.reason ?? 'refused'; }
-    else if (r.outcome === 'ran') { tr.state = r.exit_code === 0 ? 'succeeded' : 'failed'; tr.revision = r.revision; tr.reason = r.exit_code === 0 ? undefined : `exit ${r.exit_code ?? r.signal ?? r.spawn_error}`; }
+    else if (r.outcome === 'ran') { tr.state = r.exit_code === 0 ? 'succeeded' : 'failed'; tr.revision = r.revision; tr.reason = r.exit_code === 0 ? undefined : `exit ${r.exit_code ?? r.signal ?? r.spawn_error}`; if (tr.state === 'failed' && (r.signal || r.spawn_error)) tr.transient = true; }
     else { tr.state = 'ambiguous'; tr.reason = r.outcome ?? 'no outcome'; }
     await J.commit();
   }
@@ -195,7 +197,7 @@ async function advance(J, ctx, gh, tr) {
   }
   if (tr.state === 'running') {
     const r = readRun(gh, tr.repo, tr.run_id);
-    if (r.ok && r.run.status === 'completed') { tr.state = r.run.conclusion === 'success' ? 'succeeded' : 'failed'; tr.revision = r.run.head_sha; if (tr.state === 'failed') tr.reason = `run ${r.run.conclusion}`; await J.commit(); }
+    if (r.ok && r.run.status === 'completed') { tr.state = r.run.conclusion === 'success' ? 'succeeded' : 'failed'; tr.revision = r.run.head_sha; if (tr.state === 'failed') { tr.reason = `run ${r.run.conclusion}`; if (TRANSIENT_RUN.has(r.run.conclusion)) tr.transient = true; } await J.commit(); }
     else if (!r.ok) { tr.read_fail = (tr.read_fail ?? 0) + 1; if (tr.read_fail >= 10) { tr.state = 'ambiguous'; tr.reason = 'the run could not be read'; } await J.commit(); }
   }
   reap(J, tr);
@@ -219,6 +221,31 @@ async function recoverObligations(J, gh, key, rec, pub) {
 }
 
 /**
+ * BRD 16.4: the environments this merge OWES are those the approved plan declares and those the project's own delivery strategy reaches
+ * from the base branch (merge-ops requiredEnvironments), not every repository environment. The coupling candidates recorded at the
+ * merge stay the starting point; only an environment positively shown not to be reached is dropped (recorded with its reason). An
+ * undeterminable coupling or an unreadable read narrows nothing (retried next tick): unknown is never "not required".
+ */
+async function narrowObligations(J, gh, ctx, rec, pub) {
+  if (rec.obligations_narrowed || !Array.isArray(rec.deploy_obligations) || !rec.deploy_obligations.length) return;
+  const tree = readCommitTree(gh, pub.repo, rec.merge_commit_sha);
+  if (!tree) return;
+  const inp = readCouplingInputs(gh, pub.repo, [tree]);
+  if (inp.unreadable) return;
+  if (!deployCoupling({ environments: inp.environments, workflowTexts: inp.workflowTexts, rules: [] }).determined) { rec.obligations_narrowed = 'undetermined'; await J.commit(); return; }
+  let unread = false;
+  const declaredEnvs = (ctx.manifest?.deployment ?? []).filter((d) => d.repo === undefined || d.repo.toLowerCase() === pub.repo.toLowerCase()).map((d) => d.environment);
+  const r = requiredEnvironments({ candidates: rec.deploy_obligations, workflowTexts: inp.workflowTexts, base: pub.base, declared: declaredEnvs,
+    history: (env) => { const h = readBaseDeployments(gh, pub.repo, env, pub.base); if (h === null) unread = true; return h; } });
+  if (unread) return;
+  rec.deploy_candidates = rec.deploy_obligations;
+  rec.deploy_obligations = r.required;
+  if (Object.keys(r.dropped).length) rec.deploy_dropped = r.dropped;
+  rec.obligations_narrowed = true;
+  await J.commit();
+}
+
+/**
  * ASTF-158: observe, and where authorized execute, the deployments one merged ticket owes. Records `deployment` on its ship-ready record:
  * { state: verified | failed | pending | needs_owner, revision, environments: { <env>: { state, reason?, deployment_id?, sha?, via?, trigger? } } }.
  */
@@ -233,7 +260,9 @@ export async function observeDeployment(J, ctx, t) {
     if (rec.observed === 'owner_merge' || !(await recoverObligations(J, gh, key, rec, pub))) return { skipped: 'obligations_unknown' };
     rec = J.doc.ship_ready[key];
   }
+  await narrowObligations(J, gh, ctx, rec, pub);
   const sha = rec.merge_commit_sha, obligations = rec.deploy_obligations;
+  if (!obligations.length) return { skipped: 'no_obligation' };
   const v = verifyDeployments({ gh, repo: pub.repo, sha, obligations });
   if (v.unreadable) return { observed: 'unreadable' };
   const triggers = triggersOf(J);
@@ -244,14 +273,19 @@ export async function observeDeployment(J, ctx, t) {
     const decl = declared(ctx, env, pub.repo);
     if (!decl) continue; // adopt only
     const unit = Object.values(triggers).filter((x) => sameUnit(x, pub.repo, env, pub.base));
-    let tr = unit.find((x) => x.covers[key] === sha), unreadable = false;
-    if (!tr) { // a trigger that already ran at a revision containing this merge covers it (a later merge of the same release unit): no second deployment
+    let tr = unit.findLast((x) => x.covers[key] === sha), unreadable = false; // the latest trigger that covers this merge
+    if (!tr || tr.state === 'failed') { // a trigger that already ran at a revision containing this merge covers it (a later merge of the same release unit): no second deployment
       for (const x of unit.filter((y) => y.state === 'succeeded')) {
         const c = compareContains(gh, pub.repo, sha, x.revision);
-        if (c === true) { x.covers[key] = sha; tr = x; reap(J, x); await J.commit(); break; }
+        if (c === true) { x.covers[key] = sha; tr = x; reap(J, x); await J.commit(); break; } // a later release that succeeded also recovers a failed one
         if (c === null) { unreadable = true; break; } // whether a release already holds this merge is unknown: never send another
       }
       if (unreadable) { Object.assign(e, { state: 'pending', reason: 'unreadable' }); continue; }
+    }
+    if (tr?.state === 'failed' && tr.transient && unit.filter((x) => x.covers[key] === sha && x.state === 'failed' && x.transient).length < RETRY_MAX && !unit.some((x) => BLOCKING.has(x.state))) {
+      // 17.3: a run the infrastructure ended (cancelled, timed out, the runner killed) is retried once more, bounded; a deployment that itself failed is not repeated without new evidence
+      const again = await startTrigger(J, ctx, gh, t, { pub, env, decl });
+      if (again) tr = again;
     }
     if (!tr) {
       const blocker = unit.find((x) => BLOCKING.has(x.state));
@@ -262,8 +296,12 @@ export async function observeDeployment(J, ctx, t) {
     } else await advance(J, ctx, gh, tr);
     e.trigger = tr.id;
     if (tr.state === 'succeeded') {
-      const c = compareContains(gh, pub.repo, sha, tr.revision);
-      Object.assign(e, c === true ? { state: 'verified', via: tr.kind, sha: tr.revision } : { state: 'pending', reason: c === false ? 'trigger_revision_not_containing' : 'unreadable' });
+      if (e.records) { // BRD 16.5: where the project keeps deployment records, THEY verify; a run that exited 0 never overrides a failed, in-progress or other-revision record
+        if (e.reason === 'awaiting_deployment') e.reason = 'awaiting_deployment_record';
+      } else { // the project keeps no record of this environment: the revision the trigger ran at is the only evidence there is
+        const c = compareContains(gh, pub.repo, sha, tr.revision);
+        Object.assign(e, c === true ? { state: 'verified', via: tr.kind, sha: tr.revision } : { state: 'pending', reason: c === false ? 'trigger_revision_not_containing' : 'unreadable' });
+      }
     } else if (tr.state === 'failed') Object.assign(e, { state: 'failed', reason: tr.reason ?? 'trigger failed' });
     else if (tr.state === 'refused' || tr.state === 'ambiguous') Object.assign(e, { state: 'needs_owner', reason: tr.reason ?? tr.state });
     else Object.assign(e, { state: 'pending', reason: 'trigger_in_progress' });

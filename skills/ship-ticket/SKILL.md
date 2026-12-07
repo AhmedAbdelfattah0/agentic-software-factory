@@ -578,7 +578,7 @@ Read the plan and Design Contract from disk before writing.
   and before the one plan approval put the line `wave.mjs one` prints (its one-ticket manifest) in the plan, as
   [plan.md](references/plan.md) says. After approval the ONLY execution command is
   `node <skill-dir>/scripts/supervisor.mjs run --wave <manifest>`: it initializes the run, drives BUILD and PROVE, records RED,
-  dispatches the reviews and their repairs, records ship-ready, publishes the PR and delivers it, and ends at SHIPPED, a named
+  dispatches the reviews and their repairs, records ship-ready, publishes the PR and delivers it, and, for an Automatic merge, follows the delivery (deployment, tracker closure handed to you as `tracker_due`, cleanup) until it ends at SHIPPED, a named
   blocker or a stall. Run it again after any interruption: it resumes, and no stage is repeated. You never run `init`, `drive`
   or `gate ...`, never decide a transition and never read `status` to choose the next step; the Engine refuses a hand-run
   state-changing command of a supervised run (`supervised_run`, naming the supervisor that holds it). Your work is the worker

@@ -255,7 +255,7 @@ a deployment obligation that native policy attaches to the merge
 
 **Deployment (BRD 15.7, 16.2, 16.4-16.6).** The project's own deployment process deploys, and the
 Factory adopts or runs it; it imposes no strategy and holds no execution slot for it. After SHIPPED
-each supervisor tick (`run` ends at SHIPPED; the installed tick keeps going, with no slot held) handles every merged ticket whose deployment is still owed
+each supervisor tick, and so the one `run` command, which keeps ticking (no slot held, no scheduler) until the delivery is complete, handles every merged ticket whose deployment is still owed
 (`scripts/deploy-ops.mjs`; recorded as `ship_ready[<ticket>].deployment`):
 
 - **Adopt.** A deployment GitHub already holds for an obligation environment, on the merge
@@ -274,8 +274,13 @@ each supervisor tick (`run` ends at SHIPPED; the installed tick keeps going, wit
   time covers every merged ticket that owes it (the release unit); a later merge waits for it.
 - **Verify.** `verified` only when the deployment record, or the run or command that ran at a
   revision GitHub reports as containing the merge commit, covers every obligation environment.
-  A command's exit status alone never verifies. `failed` when a deployment or run of the revision
-  failed (never sent again; a later deployment containing the revision may still verify it),
+  A command's exit status alone never verifies, and where the project keeps deployment records for the
+  environment (GitHub deployments) THEY verify: a green workflow exit never overrides a failed,
+  in-progress or other-revision record. Only where the project keeps none is the revision the trigger
+  ran at the evidence. `failed` when a deployment or run of the revision failed (a later deployment, or
+  a later release of the same unit that succeeded at a revision containing it, recovers it; a run the
+  infrastructure ended (cancelled, timed out, the runner killed) is re-sent up to two times, a failure
+  of the deployment itself is not repeated without new evidence),
   `pending` otherwise (in progress, a release still to come, unreadable), `needs_owner` when
   the owner must act: the trigger was refused (permission, no dispatch trigger, no such
   workflow), an interrupted command or an unconfirmed dispatch whose run never appeared
@@ -288,10 +293,27 @@ each supervisor tick (`run` ends at SHIPPED; the installed tick keeps going, wit
   own recorded state, different from `pending` and from `unknown`; the tick output reports
   `delivery`: `complete_no_deployment`, `complete_verified` or `deployment_open`.
 
-Not covered: obligations are every repository environment (unnarrowed, because narrowing
-would fail open), so an environment no merge deploys to stays `pending` unless the owner declares
-or closes it; a deployment the plan or ticket names that the coupling read cannot see is not
-observed; a project workflow that skips itself green (for example, missing secrets) reports a
+**Required environments (BRD 16.4).** The merge records the coupling candidates (every repository
+environment and every environment a workflow names). After the merge the Factory narrows them, only on
+positive evidence and recording each dropped one with its reason (`deploy_dropped`; the candidates stay
+as `deploy_candidates`): an environment the manifest `deployment` declares, one a workflow that a push
+to the base branch (or a chained or reusable workflow) deploys to, and one named by no workflow that
+the project has deployed from the base branch before (an integration) are required; one only
+manual, scheduled, release or pull-request workflows deploy to, and one nothing has ever deployed from the
+base branch, are not. A coupling that cannot be determined or a read that fails narrows nothing (retried).
+If nothing is left, the delivery is `not_required`.
+
+**The run follows the delivery.** `supervisor.mjs run` does not end at SHIPPED for an Automatic merge. It
+goes on reading, triggering where authorized, and verifying, until the deployment is verified, then returns
+`tracker_due` (exit code 3): the Factory process has no tracker client, so the orchestrator (the tracker
+integration) reads the item's status, applies the one completion transition, runs `tracker-done`, and runs
+`run` again, which finishes with the local cleanup (exit 0, every ticket `shipped`). A `failed` or
+`needs_owner` deployment ends the run for that ticket with the reason (exit 2). A deployment GitHub shows
+in flight or a trigger in progress is waited for; one that never appears is reported as `stalled` after a
+bounded number of reads, with nothing closed (the installed tick, or a later `run`, keeps observing).
+
+Not covered: a deployment the plan or ticket names only in prose (not in the manifest `deployment`) that
+the coupling read cannot see is not observed; a project workflow that skips itself green (for example, missing secrets) reports a
 successful deployment that deployed nothing, which only the project can tell. Manual Delivery
 never merges, deploys or triggers: a manifest that declares a trigger without Automatic is
 refused, and an owner merge the supervisor observes owes the Factory no deployment.
