@@ -145,7 +145,7 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
  * Apply a planned move { branch, head, T, R, N }: the work tree to R (merged over T with whatever it holds now), the branch to N by
  * compare-and-swap, the index to N. Idempotent and resumable. -> { ok: true, tree } | a refusal.
  */
-export function applySync(worktree, { branch, head, T, R, N }) {
+export function applySync(worktree, { branch, head, T, R, N }, { onStep } = {}) {
   const g = runner(worktree);
   if (![head, T, R, N].every((x) => OID.test(x ?? ''))) return no('base_sync_failed', 'the planned move is incomplete');
   const on = g(['symbolic-ref', '-q', 'HEAD']);
@@ -171,12 +171,14 @@ export function applySync(worktree, { branch, head, T, R, N }) {
     const rt = g(['read-tree', '-m', '-u', W, target]);
     if (rt.status !== 0) return no('base_sync_failed', `git read-tree -m -u: ${first(rt)}`);
   }
+  onStep?.('tree'); // crash tests: the work tree moved, the branch not yet
   const cur = g(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]).stdout.trim();
   if (cur !== N) {
     if (cur !== head) return no('base_sync_branch_moved', `${branch} is at ${cur || '(none)'}, neither the planned ${head} nor ${N}: never forced`);
     const u = g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${branch}`, N, head]);
     if (u.status !== 0) return no('base_sync_branch_moved', `${branch} could not be moved from ${head} to ${N}: ${first(u)}`);
   }
+  onStep?.('branch'); // crash tests: the branch moved, the index not yet
   if (g(['read-tree', N]).status !== 0) return no('base_sync_failed', 'the index could not be set to the new head');
   g(['update-index', '-q', '--refresh']);
   return { ok: true, tree: target };

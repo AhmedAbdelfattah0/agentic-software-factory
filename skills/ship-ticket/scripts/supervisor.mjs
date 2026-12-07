@@ -1347,10 +1347,11 @@ async function baseSyncStep(J, ctx, t, S, why) {
     if (!p.ok) return { blocked: await J.block(t.key, p.code, p.reason, { base: { from: S.base.merge_base, to: tip.tip }, ...(p.paths ? { paths: p.paths } : {}) }) };
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'call', op: SYNC_OP, gen, why, phase: 'checked', branch: t.branch, old_base: S.base.merge_base, new_base: tip.tip, conflicts: p.conflicts });
   }
-  const id = o.op_id, at = (phase, fields = {}) => J.update(id, { phase, ...fields });
+  const id = o.op_id, at = (phase, fields = {}) => J.update(id, { phase, ...fields }, `base-sync-${phase}`); // crash tests: each recorded phase is a boundary
+  const point = (name) => deps.hooks?.syncPoint?.(`base-sync-${name}`); // crash tests: an effect done, its phase not yet recorded
   const blockSync = async (code, reason, extra = {}) => { await J.move(id, 'recorded', { result: { outcome: 'blocked', code } }); return { blocked: await J.block(t.key, code, reason, { op_id: id, ...extra }) }; };
   const engine = async (step) => {
-    try { return { ok: true, v: await deps.syncSuccession(t, step) }; } catch (e) {
+    try { const v = await deps.syncSuccession(t, step); point(`engine-${step}`); return { ok: true, v }; } catch (e) {
       if (SYNC_WAIT.has(e.code)) return { wait: e.code };
       return { ok: false, code: e.code ?? 'succession_failed', reason: e.message };
     }
@@ -1376,7 +1377,7 @@ async function baseSyncStep(J, ctx, t, S, why) {
     o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts });
   }
   if (o.phase === 'staged') {
-    const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N });
+    const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N }, { onStep: point });
     if (!a.ok) return blockSync(a.code, a.reason, a.paths ? { paths: a.paths } : {});
     const lag = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, o.new_base) : null;
     if (lag) return blockSync('base_sync_local_base', lag);
@@ -1414,6 +1415,7 @@ async function baseSyncStep(J, ctx, t, S, why) {
         return blockSync(e.code ?? 'deviation_failed', e.message);
       }
       devs.push(dev);
+      point('deviation');
     }
     o = await at('deviated', { deviations: devs });
   }

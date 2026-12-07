@@ -5,13 +5,16 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fixture, primaryReview, secondOpinion, withOrigin } from './engine-test-fixture.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
+import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
+const HERE = dirname(fileURLToPath(import.meta.url));
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
 const BRANCH = 'feature/T-1';
@@ -20,7 +23,7 @@ const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch 
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 /** A succession run on a real origin, supervised by a one-ticket wave on its own ticket branch. */
-export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {} } = {}) {
+export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication } = {}) {
   const fx = fixture(t, { commit: true, nodes, behaviour, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
     pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
   for (const [p, c] of Object.entries(base)) { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); }
@@ -28,7 +31,7 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
   o.feature('HEAD', BRANCH);
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
-  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-D', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-D', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE], ...(publication ? { publication } : {}),
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: BRANCH, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '2'.repeat(64);
   const arts = join(fx.root, 'arts');
@@ -69,7 +72,30 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
     return ug('rev-parse', 'HEAD');
   };
   const read = (p) => readFileSync(join(fx.repo, p), 'utf8');
-  return { fx, o, deps, opts, J, S, art, ops, run, land, read };
+  // a tick in its own process (the run's pinned supervisor copy) that SIGKILLs itself at the first hit of crash point `kill`
+  const driver = join(fx.root, 'kill-tick.mjs'), killed = join(fx.root, 'killed');
+  writeFileSync(driver, `import { readFileSync, writeFileSync } from 'node:fs';
+const c = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const sup = await import(c.url);
+const hit = (b) => { if (b === c.kill) { writeFileSync(c.killed, b); process.kill(process.pid, 'SIGKILL'); } };
+const deps = { verifyWave: () => ({ ok: true, digest: c.D }), readManifest: () => ({ ok: true, manifest: c.manifest, digest: c.D, problems: [] }),
+  admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: c.env, verifySubscription: () => true,
+  agentSpec: (plan) => ({ file: process.execPath, args: [c.agent, plan.provider], shell: false }), hooks: { boundary: async (b) => hit(b), syncPoint: hit } };
+const r = await sup.tick(c.opts, deps);
+process.stdout.write(JSON.stringify(r.out));
+`);
+  /** Ticks in child processes until one is killed at `kill` (or `max` ticks pass). -> whether it was killed. */
+  const killTick = async (kill, max = 12) => {
+    const cfg = join(fx.root, 'kill-tick.json');
+    writeFileSync(cfg, JSON.stringify({ url: fx.moduleUrl('supervisor.mjs'), kill, killed, D, manifest, env: fx.env, agent, opts }));
+    for (let i = 0; i < max && !existsSync(killed); i++) {
+      const r = spawnSync(process.execPath, [driver, cfg], { encoding: 'utf8', env: fx.env, timeout: 120000 });
+      assert.ok(r.status === 0 || r.signal === 'SIGKILL', `kill tick: ${r.status} ${r.signal} ${r.stderr}`);
+      for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id);
+    }
+    return existsSync(killed);
+  };
+  return { fx, o, deps, opts, J, S, art, ops, run, land, read, killTick };
 }
 
 const reviewOp = (J, rx) => Object.values(J.ops).find((x) => x.op === 'review.primary' && (!rx || x.gen === rx || x.op_id.endsWith(`:${rx}`)));
@@ -105,13 +131,166 @@ test('ASTF-135 scenario 1: an UNRELATED change lands on main during BUILD: the s
 });
 
 /** Script the three review legs of `rx` (kind original) to PASS the CURRENT candidate (stamped as the launch stamps them). */
-function passingReview(w, kind, rx, { rows } = {}) {
-  const cand = w.fx.candidate();
-  const extra = rows ? { deviation_rows: rows } : {};
-  const primary = primaryReview(cand, { outcome: 'PASS', ...extra });
-  w.art(`primary-${kind}`, primary);
+function passingReview(w, kind, rx, { rows, cand = w.fx.candidate() } = {}) {
+  const primary = primaryReview(cand, { outcome: 'PASS' });
+  w.art(`primary-${kind}`, rows ? { ...primary, deviation_rows: rows } : primary); // the supervisor lifts the rows to the gate input itself
   w.art(`second-${kind}`, secondOpinion(cand));
   w.art(`reconcile-${kind}`, { kind, review_execution: rx, primary: { ...primary, reviewer_identity: 'claude:claude-strong-x' },
-    second_opinion: { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] }, ...extra });
+    second_opinion: { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
   return cand;
 }
+/** The candidate id of the work tree against `base` (the engine's own helper, with the run's exclusions). */
+const candidateOn = (w, base) => {
+  const r = spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', w.fx.repo, '--base', base, '--exclude', '.specs/plans/T-1.md', '--exclude', 'session-log.md'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout).candidate_id;
+};
+
+test('ASTF-135 scenario 2: an incoming change to a file the task also changed merges cleanly: the merged file is what is reviewed, on the new base', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { base: { 'src/a.txt': 'one\ntwo\nthree\n' }, behaviour: { a: { write: { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' } } } });
+  const tip = w.land({ 'src/a.txt': 'one\ntwo\nTHREE (main)\n' });
+  await w.run((J) => synced(J));
+  const S = w.S();
+  assert.equal(S.base.merge_base, tip);
+  assert.equal(w.read('src/a.txt'), 'ONE (task)\ntwo\nTHREE (main)\n', 'both changes are in the work tree, merged by git');
+  assert.equal(S.succession.generations[0].delta.base.map((e) => e.path).join(), 'src/a.txt', 'the generation records the incoming change it absorbed');
+  const cand = passingReview(w, 'original', 'rx-1');
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const done = w.S();
+  assert.deepEqual([done.ship_ready.candidate_id, done.review_chain.at(-1).candidate_id], [cand, cand], 'the merged candidate is the reviewed and SHIP_READY one');
+  assert.deepEqual([done.local_proof.base_commit, done.local_proof.generation], [tip, 1]);
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+test('ASTF-135 scenario 3: a conflict inside the approved writes is resolved by corrective work under drive (a recorded deviation); markers never reach the review', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { base: { 'src/a.txt': 'value = 1\n' }, behaviour: { a: { write: { 'src/a.txt': 'value = 2 (task)\n' } } } });
+  const tip = w.land({ 'src/a.txt': 'value = 3 (main)\n' });
+  const dev = `base-${tip.slice(0, 12)}-a`;
+  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [dev]: { write: { 'src/a.txt': 'value = 3 (main) + 2 (task)\n' } } }); // the resolving writer
+  // the move: the conflict is applied with its markers and the corrective work is recorded; no review leg runs on it
+  await w.run((J) => syncs(J).some((x) => x.phase === 'deviated'));
+  assert.match(w.read('src/a.txt'), /^<<<<<<< [\s\S]*=======[\s\S]*>>>>>>> /m, 'git merged it with conflict markers');
+  assert.deepEqual(w.S().deviations.map((d) => [d.id, d.node, d.authorized_by]), [[dev, 'a', 'factory:supervisor']], 'the existing deviation mechanism carries the corrective work');
+  assert.equal(reviewOp(w.J()), undefined, 'no review leg ran on the conflicted tree');
+  // the drive resolves it; only then does the move complete and the review start
+  await w.run((J) => synced(J));
+  assert.equal(w.read('src/a.txt'), 'value = 3 (main) + 2 (task)\n');
+  assert.equal(reviewOp(w.J()), undefined, 'still no review before the move is recorded');
+  const cand = passingReview(w, 'original', 'rx-1', { rows: [{ id: dev, outcome: 'PASS', evidence: 'src/a.txt keeps the incoming value and the task change' }] });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const done = w.S();
+  assert.equal(done.ship_ready.candidate_id, cand);
+  assert.equal(done.review_chain.at(-1).deviations_reviewed?.includes(dev), true, 'the review covered the deviation');
+  assert.equal(w.J().blocked['T-1'], undefined);
+  assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
+});
+
+test('ASTF-135 scenario 4: drift AFTER review and verification: SHIP_READY is re-validated before publication; the generation owes ONE fresh review, never a retained one', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { publication: 'pull_request' });
+  const first = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40); // reviewed, proved, SHIP_READY on the pinned base
+  const before = w.S();
+  assert.equal(before.ship_ready.candidate_id, first);
+  const tip = w.land({ 'docs/unrelated.md': 'merged after the review\n' });
+  await w.run((J) => synced(J));
+  const S = w.S();
+  assert.equal(S.ship_ready, undefined, 'the old SHIP_READY is no longer accepted');
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.review_required, g.new.base]), [['base', true, tip]], 'the generation owes its fresh review');
+  assert.equal(S.freeze, null, 'the review freeze is released, never carried over');
+  passingReview(w, 'original', 'rx-g1');
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const done = w.S();
+  assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.outcome, r.generation ?? 0]), [['rx-1', 'PASS', 0], ['rx-g1', 'PASS', 1]], 'exactly one fresh review, authorized by the generation');
+  assert.deepEqual([done.local_proof.base_commit, done.local_proof.generation, done.succession.generations[0].renewed.review], [tip, 1, 'rx-g1']);
+  assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+test('ASTF-135 scenario 5: protected user work: an uncommitted change outside the approved writes that the incoming change touches, or an ignored file it would overwrite, Blocks only this ticket and nothing is written', { skip: SKIP, timeout: 600000 }, async (t) => {
+  for (const [what, setup, code] of [
+    ['an uncommitted edit outside the writes', (w) => writeFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'my local notes\n'), 'base_drift_protected_change'],
+    ['an ignored local file where the base adds one', (w) => { writeFileSync(join(w.fx.repo, '.git', 'info', 'exclude'), 'docs/new.md\n'); writeFileSync(join(w.fx.repo, 'docs', 'new.md'), 'my ignored file\n'); }, 'base_sync_would_overwrite'],
+  ]) {
+    const w = driftWave(t);
+    setup(w);
+    const head = w.o.sha('HEAD'), before = w.S();
+    w.land({ 'docs/in.txt': 'input v2\n', 'docs/new.md': 'from main\n' });
+    await w.run((J) => Boolean(J.blocked['T-1']));
+    assert.equal(w.S().nodes.a.state, 'done', `${what}: the build ran; the review check point found the drift`);
+    assert.equal(w.J().blocked['T-1'].code, code, what);
+    assert.equal(w.o.sha('HEAD'), head, `${what}: the branch is not moved`);
+    assert.equal(w.S().base.merge_base, before.base.merge_base, `${what}: the run is not moved`);
+    assert.equal(w.S().succession?.transition, undefined, `${what}: no transition was even prepared`);
+    assert.equal(readFileSync(join(w.fx.repo, code === 'base_sync_would_overwrite' ? 'docs/new.md' : 'docs/in.txt'), 'utf8'), code === 'base_sync_would_overwrite' ? 'my ignored file\n' : 'my local notes\n', `${what}: the user's file is untouched`);
+    assert.equal(reviewOp(w.J()), undefined, `${what}: no review of the old base either`);
+  }
+});
+
+test('ASTF-135 scenario 5b: a rewound (force-pushed) base is not routine: Blocked base_rewound, nothing written', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  const pinned = w.S().base.merge_base, head = w.o.sha('HEAD');
+  w.o.rewind(w.o.sha(`${pinned}~1`)); // main is force-pushed below the commit the run was built on
+  await w.run((J) => Boolean(J.blocked['T-1']));
+  assert.equal(w.J().blocked['T-1'].code, 'base_rewound');
+  assert.deepEqual([w.o.sha('HEAD'), w.S().base.merge_base, w.S().succession?.transition], [head, pinned, undefined], 'nothing moved, nothing prepared');
+});
+
+/** The candidate the work tree WILL have once `files` are written (computed on the tree, then the tree restored). */
+function predicted(w, files) {
+  const saved = Object.fromEntries(Object.keys(files).map((p) => [p, existsSync(join(w.fx.repo, p)) ? readFileSync(join(w.fx.repo, p)) : null]));
+  for (const [p, c] of Object.entries(files)) writeFileSync(join(w.fx.repo, p), c);
+  const cand = w.fx.candidate();
+  for (const [p, b] of Object.entries(saved)) if (b === null) rmSync(join(w.fx.repo, p)); else writeFileSync(join(w.fx.repo, p), b);
+  return cand;
+}
+
+test('ASTF-135 scenario 3b: a conflict AFTER review: the resolution is recorded by succeed again and the ONE fresh review sees the resolved candidate', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { publication: 'pull_request', base: { 'src/a.txt': 'value = 1\n' }, behaviour: { a: { write: { 'src/a.txt': 'value = 2 (task)\n' } } } });
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'value = 2 (task)\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const tip = w.land({ 'src/a.txt': 'value = 3 (main)\n' });
+  const dev = `base-${tip.slice(0, 12)}-a`;
+  w.fx.behave({ [dev]: { write: { 'src/a.txt': 'value = 3 (main) + 2 (task)\n' } } });
+  await w.run((J) => synced(J));
+  const S = w.S();
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.review_required]), [['base', true], ['correction', true]], 'the base generation, then the resolution recorded by succeed again');
+  assert.equal(w.read('src/a.txt'), 'value = 3 (main) + 2 (task)\n');
+  assert.equal(reviewOp(w.J(), 'rx-g1') ?? reviewOp(w.J(), 'rx-g2'), undefined, 'no review leg ran on the conflicted tree');
+  const cand = passingReview(w, 'original', 'rx-g2', { rows: [{ id: dev, outcome: 'PASS', evidence: 'src/a.txt keeps both values' }] });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const done = w.S();
+  assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.outcome, r.generation ?? 0]), [['rx-1', 'PASS', 0], ['rx-g2', 'PASS', 2]], 'one fresh review, of the resolved candidate');
+  assert.deepEqual([done.ship_ready.candidate_id, done.local_proof.base_commit], [cand, tip]);
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+// scenario 6: interruption and restart during the recovery. A tick is SIGKILLed at a crash point of the move (each recorded phase, each
+// effect whose phase is not yet recorded, inside the Git step between the work tree and the branch and between the branch and the index);
+// fresh ticks then resume from the journal and the actual Git and engine state
+const CRASH_POINTS = ['base-sync-engine-prepare', 'base-sync-prepared', 'base-sync-staged', 'base-sync-tree', 'base-sync-branch', 'base-sync-applied', 'base-sync-engine-base', 'base-sync-done'];
+async function crashAt(t, point) {
+  const w = driftWave(t, { base: { 'src/a.txt': 'one\ntwo\nthree\n' }, behaviour: { a: { write: { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' } } } });
+  const pinned = w.S().base.merge_base;
+  const tip = w.land({ 'src/a.txt': 'one\ntwo\nTHREE (main)\n', 'docs/unrelated.md': 'x\n' });
+  assert.equal(await w.killTick(point), true, `the tick was killed at ${point}`);
+  await w.run((J) => synced(J));
+  const S = w.S();
+  assert.equal(w.J().blocked['T-1'], undefined, `${point}: ${JSON.stringify(w.J().blocked)}`);
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.old.base, g.new.base]), [['base', pinned, tip]], `${point}: exactly one generation`);
+  assert.equal(S.succession.transition, undefined, `${point}: no transition left prepared`);
+  assert.equal(w.o.sha('HEAD'), tip, `${point}: the branch is on the new base`);
+  assert.equal(w.read('src/a.txt'), 'ONE (task)\ntwo\nTHREE (main)\n', `${point}: the completed work is kept, merged`);
+  assert.equal(w.read('docs/unrelated.md'), 'x\n');
+  const status = w.o.gitRaw('status', '--porcelain', '--untracked-files=all').stdout.split('\n').filter(Boolean).map((l) => l.trim()).sort();
+  assert.deepEqual(status, ['M .specs/plans/T-1.md', 'M src/a.txt'], `${point}: the index is the new head; only the task delta is uncommitted`);
+  assert.equal(w.o.git('for-each-ref', 'refs/ship-ticket/base-sync'), '', `${point}: the move's pinned objects are released`);
+  assert.equal(syncs(w.J()).filter((x) => x.result?.outcome === 'synced').length, 1, `${point}: one recorded move`);
+  // and the run continues to its review on the new base
+  const cand = passingReview(w, 'original', 'rx-1');
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  assert.deepEqual([w.S().ship_ready.candidate_id, w.S().local_proof.base_commit], [cand, tip]);
+}
+test('ASTF-135 scenario 6: a tick killed between the work-tree move and the branch move: the restart completes the one move', { skip: SKIP, timeout: 600000 }, (t) => crashAt(t, 'base-sync-tree'));
+exhaustiveTest('exhaustive: ASTF-135 scenario 6: a tick killed at every crash point of a base move: one generation, the work kept, nothing lost or repeated', { skip: SKIP, timeout: 1800000 }, async (t) => {
+  for (const point of CRASH_POINTS) await t.test(point, (tt) => crashAt(tt, point));
+});
