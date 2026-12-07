@@ -715,7 +715,7 @@ test('ASTF-148: cancelling a stalled wrapped drive also cancels the detached gro
   const child = child0 = Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8'));
   const [a1] = driveOps(dir, 'A');
   await silentTicks(dir, clock, over, 4, 25_000);
-  assert.equal(alive(a1.pgid), false);
+  await waitFor(() => !alive(a1.pgid), 'the cancelled drive group is gone'); // the kill is sent on the tick; the group exits just after
   await waitFor(() => { try { process.kill(child, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 'the detached group it started is gone');
   assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
 });
@@ -729,7 +729,7 @@ test('ASTF-148: a hung review leg is cancelled on its silence and retried on the
   await waitFor(() => count(dir, (e) => e.kind === 'agent' && e.leg === 'primary') >= 1, 'primary leg started');
   const o1 = Object.values(journal(dir).ops).find((o) => o.spec_kind === 'agent' && /primary/.test(o.op_id));
   await silentTicks(dir, clock, over, 4, 25_000);
-  assert.equal(alive(o1.pgid), false);
+  await waitFor(() => !alive(o1.pgid), 'the cancelled review leg group is gone'); // the kill is sent on the tick; the group exits just after
   const rec = journal(dir).ops[o1.op_id];
   assert.deepEqual([rec.result.outcome, rec.result.cause], ['failed', 'no_progress']);
   assert.equal(journal(dir).blocked.T1, undefined);
