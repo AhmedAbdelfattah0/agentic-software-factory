@@ -224,6 +224,21 @@ function hashSkill(dir) {
 // fetches racing in one clone fail on git's ref locks — so the unattended check
 // fetches under a lock. It copies nothing. State is keyed by source path: two
 // clones on one machine must not share a lock.
+// ASTF-172 (BRD 22.4, 22.7): the one-time authorization for the Factory to file its own confirmed defects as public GitHub
+// issues. A signed-in `gh` is not that permission. The runtime (ship-ticket defect-report.mjs) reads this exact file.
+const REPORT_TARGET = { host: 'github.com', repo: 'AhmedAbdelfattah0/agentic-software-factory' };
+function defectReporting(args) {
+  const on = args.includes('--report-defects'), off = args.includes('--no-report-defects');
+  const file = join(homedir(), '.ai-skills-state', 'defect-reporting.json');
+  if (on && off) { console.error('❌ choose one of --report-defects and --no-report-defects'); process.exitCode = 1; return; }
+  if (on) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ authorized: true, ...REPORT_TARGET, at: new Date().toISOString() }) + '\n');
+    console.log(`✅ automatic Factory defect reporting authorized: sanitized public issues in ${REPORT_TARGET.host}/${REPORT_TARGET.repo}, filed with your gh account (--no-report-defects revokes)`);
+  } else if (off) { rmSync(file, { force: true }); console.log('✅ automatic Factory defect reporting is off: reports stay on this machine'); }
+  else if (!existsSync(file)) console.log(`ℹ️  Factory defect reports stay on this machine. To file them automatically as public issues in ${REPORT_TARGET.repo}: install --report-defects`);
+}
+
 function stateDir() {
   // STATE, not cache. The lock, the last-run stamp and the log are none of them
   // regenerable, and ~/.cache is what `brew cleanup`, macOS storage tools and
@@ -1839,7 +1854,12 @@ function runCommand(fn) {
 const [cmd, ...rest] = process.argv.slice(2);
 switch (cmd) {
   case 'list': cmdList(); break;
-  case 'install': case 'add': runCommand(() => cmdInstall(rest)); break;
+  case 'install': case 'add': runCommand(() => {
+    const others = rest.filter((a) => !/^--(no-)?report-defects$/.test(a));
+    // a reporting flag on its own changes only that choice: it never reinstalls, or widens what `update` tracks
+    if (others.length || others.length === rest.length) cmdInstall(others);
+    defectReporting(rest);
+  }); break;
   case 'update': case 'upgrade': cmdUpdate(rest); break;
   case 'autoupdate': case 'auto': cmdAutoupdate(rest); break;
   case 'validate': case 'lint': cmdValidate(); break;
