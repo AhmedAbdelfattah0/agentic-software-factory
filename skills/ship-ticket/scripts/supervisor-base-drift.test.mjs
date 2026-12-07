@@ -338,7 +338,7 @@ test('ASTF-135 review #2: a conflict git leaves WITHOUT markers (binary, modify/
   const w = driftWave(t, { base: { 'src/a.txt': 'value = 1\n' }, behaviour: { a: { write: { 'src/a.txt': 'value = 2 (task)\n' } } } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // the build ran on the pinned base; the change lands before the next tick
   const tip = w.land({ 'src/a.txt': 'value = 3 (main)\n' });
-  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': 'value = 3 (main)\n>>>>>>> left over\n' } } });
+  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': 'value = 3 (main)\n>>>>>>>>>> left over (a wider marker, as conflict-marker-size writes)\n' } } });
   await w.run((J) => Boolean(J.blocked['T-1']));
   assert.equal(w.J().blocked['T-1'].code, 'base_conflict_unresolved');
   assert.equal(reviewOp(w.J()), undefined, 'never reviewed');
@@ -417,4 +417,44 @@ test('ASTF-135 default config (no succession): drift before publication is a nam
   assert.match(out.tickets['T-1'].reason, /cannot follow the base in-run/);
   assert.equal(Object.values(w.J().ops).some((x) => ['commit', 'push', 'pr', 'basesync'].includes(x.op)), false, 'nothing published, nothing moved');
   assert.deepEqual([w.o.sha('HEAD'), w.J().blocked['T-1'], w.J().ship_ready['T-1']], [head, undefined, undefined]);
+});
+
+test('ASTF-135 round 2 (low): a marker-like line the file already had before the merge is content, not a leftover: the resolution is accepted', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const lit = '>>>>>>> a literal line this file has always had\n';
+  const w = driftWave(t, { base: { 'src/a.txt': `value = 1\n${lit}` }, behaviour: { a: { write: { 'src/a.txt': `value = 2 (task)\n${lit}` } } } });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // the build ran on the pinned base; the change lands before the next tick
+  const tip = w.land({ 'src/a.txt': `value = 3 (main)\n${lit}` });
+  w.fx.behave({ a: { write: { 'src/a.txt': `value = 2 (task)\n${lit}` } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': `value = 3 (main) + 2 (task)\n${lit}` } } });
+  await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.equal(w.read('src/a.txt'), `value = 3 (main) + 2 (task)\n${lit}`);
+});
+
+test('ASTF-135 round 2 #6: a fetch that fails once while an applied move is resumed is retried, never a permanent Block', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
+  const tip1 = w.land({ 'docs/one.md': '1\n' });
+  assert.equal(await w.killTick('base-sync-applied'), true);
+  const tip2 = w.land({ 'docs/two.md': '2\n' });
+  const real = w.deps.baseTip;
+  w.deps.baseTip = () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: the fetch fails this once' });
+  const out = await w.run(() => true, 1);
+  assert.equal(w.J().blocked['T-1'], undefined, `a failed fetch is not a Block: ${JSON.stringify(out.tickets)}`);
+  assert.equal(out.tickets['T-1']?.waiting, 'base_sync_generation', JSON.stringify(out.tickets));
+  if (real) w.deps.baseTip = real; else delete w.deps.baseTip;
+  await w.run((J) => synced(J, 2));
+  assert.deepEqual(w.S().succession.generations.map((g) => g.new.base), [tip1, tip2]);
+});
+
+test('ASTF-135 round 2 #7: a wave WITHOUT publication re-validates SHIP_READY before the hand-off: the run follows the moved base and is SHIP_READY again on it', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  const cand = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  passingReview(w, 'original', 'rx-g1', { cand }); // the unrelated move keeps the candidate: the fresh review is dispatched in the tick that follows the base
+  const tip = w.land({ 'docs/late.md': 'x\n' });
+  await w.run((J) => synced(J));
+  assert.equal(syncs(w.J())[0].why, 'handoff');
+  assert.equal(w.S().ship_ready, undefined, 'the stale SHIP_READY no longer stands');
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  assert.deepEqual([w.S().local_proof.base_commit, w.S().review_chain.at(-1).review_execution], [tip, 'rx-g1']);
 });

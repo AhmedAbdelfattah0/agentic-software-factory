@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
-  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments } from './merge-ops.mjs';
+  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments, mergeStep } from './merge-ops.mjs';
 import { tick, sweep, run, main as supervisorMain, deliveryOf } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
@@ -774,6 +774,24 @@ test('act claim: two (and three) same-base tickets green in the SAME tick: exact
   assert.deepEqual(['T1', 'T2', 'T3'].map((k) => J.ship_ready[k]?.merge).sort(), ['merged', 'prevented', 'prevented'], JSON.stringify(J.ship_ready));
   assert.equal(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1);
   assert.deepEqual(claimsLeft(dir), []);
+});
+
+test('ASTF-135 round 2: a prevention that a confirmed base move explains (base_moved with the old head not mergeable) is recovered on a succession run, never terminal; any other hard failure stays terminal', async () => {
+  const H = 'a'.repeat(40), t = { key: 'T1', run_id: 'run-T1' };
+  const published = { candidate: 'c'.repeat(64), commit: H, pushed: { remote: 'origin', ref: 'refs/heads/feat/T1', oid: H }, pr: { repo: 'o/r', number: 7, url: null, base: 'main' } };
+  const step = async (failures, succession) => {
+    const id = `r:T1:merge:h${H}.a1`;
+    const J = { doc: { ops: { [id]: { op_id: id, ticket: 'T1', op: 'merge', gen: `h${H}.a1`, state: 'recorded', result: { acted: false, outcome: 'prevented', failures } } }, ship_ready: {}, blocked: {} }, commit: async () => {} };
+    const ctx = { strategy: 'automatic', manifest: { merge_strategy: 'automatic', tickets: [t] }, repo: () => 'r' };
+    const r = await mergeStep(J, ctx, t, { seq: 3, config: succession ? { succession: { version: 1 } } : {} }, published);
+    return { r, rec: J.doc.ship_ready.T1 };
+  };
+  const h = (code) => ({ code, kind: 'hard', detail: null });
+  const both = [h('base_moved'), h('pr_not_mergeable'), { code: 'deploy_coupling_unreadable', kind: 'pending', detail: null }];
+  assert.deepEqual([(await step(both, true)).r.parked, (await step(both, true)).rec], ['base_moved', undefined], 'recovered: no terminal record');
+  assert.equal((await step(both, false)).rec?.merge, 'prevented', 'without succession: the owner\'s, as before');
+  assert.equal((await step([h('base_moved'), h('ci_failed')], true)).rec?.merge, 'prevented', 'a failure the move does not explain stays terminal');
+  assert.equal((await step([h('pr_not_mergeable')], true)).rec?.merge, 'prevented', 'not mergeable without a confirmed base move stays terminal');
 });
 
 test('ASTF-135: on a SUCCESSION run the sibling prevented only by base_moved is not terminal: no ship-ready record, the ticket stays stepped (parked base_moved) tick after tick, journal intact (POSIX; skipped on Windows)', { skip: SKIP, timeout: 300000 }, async (t) => {

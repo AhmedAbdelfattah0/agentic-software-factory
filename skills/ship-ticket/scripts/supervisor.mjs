@@ -131,7 +131,7 @@ import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
-import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, hasMarkers, isAncestor } from './base-recovery.mjs'; // ASTF-135
+import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1311,7 +1311,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
 const SYNC_OP = 'basesync';
 /** The engine gates that read the pinned base (RED on the base, the reassess diff, the proof, ship-ready): drift is recovered before them. */
 const BASE_GATES = Object.freeze(['gate red', 'gate reassess', 'gate prove', 'gate ship-ready']);
-const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout']);
+const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout', 'base_remote_unavailable']); // a remote read that failed once is retried, never a Block
 /** The base move of `key` in flight (not yet recorded), or null. */
 const syncOpen = (J, key) => opsOf(J, key).find((o) => o.op === SYNC_OP && o.state !== 'recorded') ?? null;
 /** The approved write paths of the run (node writes, deviation paths, RED specs): where a base conflict may be resolved. */
@@ -1455,7 +1455,13 @@ async function baseSyncStep(J, ctx, t, S, why) {
     // the work ran: a conflicted file that still holds exactly the merged-with-markers content was not resolved
     const left = o.conflicts.filter((p) => { const m = blobAt(t.worktree, o.R, p); return m !== null && fileBlob(t.worktree, p) === m; });
     if (left.length) return blockSync('base_conflict_unresolved', `the corrective work left ${left.join(', ')} exactly as git merged it, conflict markers included: never reviewed or published`);
-    const marked = o.conflicts.filter((p) => { try { return hasMarkers(readFileSync(join(t.worktree, p), 'utf8')); } catch { return false; } });
+    // a marker-like line the file already had before the merge (in the old base, the incoming base or the task) is content, not a leftover
+    const marked = o.conflicts.filter((p) => {
+      let now;
+      try { now = markerLines(readFileSync(join(t.worktree, p), 'utf8')); } catch { return false; }
+      const had = new Set([o.old_base, o.new_base, o.T].flatMap((tree) => { const b = blobAt(t.worktree, tree, p); return b ? markerLines(blobContent(t.worktree, b)) : []; }));
+      return now.some((l) => !had.has(l));
+    });
     if (marked.length) return blockSync('base_conflict_unresolved', `the corrective work left conflict marker lines in ${marked.join(', ')}: never reviewed or published`);
     // a review already on the chain: the resolution is recorded by succeed again, which authorizes the ONE fresh review of what is now there
     const gen = (now?.succession?.generations ?? []).at(-1);
@@ -1467,6 +1473,9 @@ async function baseSyncStep(J, ctx, t, S, why) {
     o = await at('done');
   }
   unpin(t.worktree, refs);
+  // publication or merge ops of the predecessor generation left WAITING (re-armed at intent, never acted) can never run again: superseded
+  for (const w of opsOf(J, t.key).filter((x) => (x.spec_kind === 'publish' || x.op === MERGE_OP) && x.state === 'intent' && !x.pid))
+    await J.move(w.op_id, 'recorded', { result: { outcome: 'superseded', reason: `the base moved to ${o.new_base}: the next generation publishes under its own op ids` } });
   await J.move(id, 'recorded', { result: { outcome: 'synced', from: o.old_base, to: o.new_base, head: o.N, generation: o.generation ?? null, ...(o.conflicts?.length ? { conflicts: o.conflicts, deviations: o.deviations } : {}) } });
   return { base_sync: 'synced', from: o.old_base, to: o.new_base, why: o.why };
 }
@@ -1682,7 +1691,17 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // a wave without publication hands the ticket over at the Engine's SHIP_READY (nothing more is recorded): the supervisor is done with it
-      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded')) { try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* never blocks the tick */ } }
+      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded')) {
+        // ASTF-135: SHIP_READY is re-validated against the current base before the hand-off: a succession run follows a moved base (the
+        // generation invalidates SHIP_READY and the ticket is driven again); a run without succession is never handed over stale
+        let Sh = null;
+        try { Sh = deps.readState(t); } catch { Sh = null; }
+        // a generation invalidated SHIP_READY (the RUN-STATE event of the earlier one remains): the ticket is driven again, never handed over
+        if (syncable(Sh) && !Sh.ship_ready) { nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: 'generation_renewal' }; continue; }
+        const moved = syncable(Sh) ? await baseSyncStep(J, ctx, t, Sh, 'handoff') : Sh ? staleBase(J, ctx, t, Sh) : null;
+        if (moved) { (out.tickets[t.key] ??= {}).handoff = moved; if (syncable(Sh)) nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: 'base_synced' }; continue; }
+        try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* never blocks the tick */ }
+      }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)

@@ -435,10 +435,10 @@ test('ASTF-135: after a routine base move of a PUBLISHED branch, the next genera
   assert.equal(J.ship_ready.T1.publication.commit, S2);
 });
 
-test('ASTF-135 review #4: on a succession run the push child reads the base again right before the push: a moved base is a no-effect WAIT (no marker, nothing pushed), never a stale publication', { skip: SKIP }, async (t) => {
+for (const succession of [true, false]) test(`ASTF-135 review #4 / round 2 #2: ${succession ? 'a succession' : 'a default-config'} run's push child reads the base again right before the push: a moved base is a no-effect WAIT (no marker, nothing pushed), never a stale publication`, { skip: SKIP }, async (t) => {
   const w = pubWorld(t);
   const S0 = readState(w.dir, 'T1');
-  writeState(w.dir, 'T1', { ...S0, config: { ...S0.config, succession: { version: 1 } } });
+  if (succession) writeState(w.dir, 'T1', { ...S0, config: { ...S0.config, succession: { version: 1 } } });
   const seed = join(w.dir, 'seed');
   writeFileSync(join(seed, 'NEWS.md'), 'moved\n');
   sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'the base moves'); sh(seed, 'push', '-q', w.bare, 'main');

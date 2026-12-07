@@ -491,7 +491,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const genHead = (S.succession?.generations ?? []).at(-1)?.git?.new_head;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     ...(typeof genHead === 'string' && OID.test(genHead) && genHead !== target.merge_base ? { parent: genHead } : {}),
-    ...(S.config?.succession !== undefined ? { base_ref: target.base } : {}), // ASTF-135: the children re-read the base before each remote write
+    base_ref: target.base, // ASTF-135: every child re-reads the base before each remote write (a moved base never gets published on)
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
@@ -535,7 +535,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
       && Number.isSafeInteger(o.result.number)).at(-1)?.result.number;
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
       branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body), ...(reuse !== undefined ? { reuse } : {}),
-      ...(S.config?.succession !== undefined ? { base_ref: target.base, merge_base: target.merge_base } : {}) }, body);
+      base_ref: target.base, merge_base: target.merge_base }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -687,7 +687,7 @@ function remoteRef(s, url) {
 }
 
 /**
- * ASTF-135: on a succession run the remote base is read again right before each remote write (push, PR create or edit). Moved from the
+ * ASTF-135: the remote base is read again right before each remote write (push, PR create or edit). Moved from the
  * run's merge base, or unreadable -> a no-effect WAIT (no act marker): the supervisor's base re-validation recovers the drift first.
  */
 function baseWait(s, url) {

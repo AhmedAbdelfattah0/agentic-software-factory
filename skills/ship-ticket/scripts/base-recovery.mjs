@@ -89,14 +89,25 @@ function mergeTrees(g, base, ours, theirs) {
   return { tree, conflicts: [...new Set(conflicts)].sort() };
 }
 
+/** A failed `git merge-tree`: named `base_sync_git_unsupported` when this git has no `--merge-base` (it needs git 2.40 or later). */
+function mergeTreeFailed(g) {
+  const h = g(['merge-tree', '-h']);
+  return /--merge-base/.test(`${h.stdout}${h.stderr}`) ? no('base_sync_failed', 'git merge-tree failed')
+    : no('base_sync_git_unsupported', 'this git has no `merge-tree --merge-base` (git 2.40 or later is needed to follow a moved base): nothing was moved');
+}
+
 /**
  * Paths `b` adds over `a` that already exist on disk (untracked or ignored files the move would overwrite). A path the same move
  * deletes under another case (a case-only rename on a case-insensitive file system) is the file being renamed, not someone's file.
  */
 function wouldOverwrite(worktree, entries) {
-  const gone = new Set(entries.filter((e) => e.status === 'D').map((e) => e.path.toLowerCase()));
-  return entries.filter((e) => e.status === 'A' && !gone.has(e.path.toLowerCase())).map((e) => e.path).filter((p) => {
-    try { lstatSync(join(worktree, p)); return true; } catch (e) { return e.code !== 'ENOENT'; } // ENOTDIR: an untracked file where a directory goes
+  const gone = entries.filter((e) => e.status === 'D').map((e) => e.path);
+  const entry = (p) => { try { const st = lstatSync(join(worktree, p)); return `${st.dev}:${st.ino}`; } catch { return null; } };
+  return entries.filter((e) => e.status === 'A').map((e) => e.path).filter((p) => {
+    let here;
+    try { const st = lstatSync(join(worktree, p)); here = `${st.dev}:${st.ino}`; } catch (e) { return e.code !== 'ENOENT'; } // ENOTDIR: an untracked file where a directory goes
+    // exempt only when the other spelling the move deletes IS this same directory entry (a case-insensitive file system), never a second file
+    return !gone.some((d) => d !== p && d.toLowerCase() === p.toLowerCase() && entry(d) === here);
   });
 }
 
@@ -104,15 +115,22 @@ function wouldOverwrite(worktree, entries) {
  * Staged content the move would lose: a path whose index entry differs from HEAD AND from the work tree (`git add`, then an edit),
  * or an unmerged entry. The move resets the index, so such staging is refused, never overwritten. -> [paths]
  */
-function stagedOnly(g) {
-  const cached = g(['diff', '--cached', '--name-only', '-z', '--no-renames']), wt = g(['diff', '--name-only', '-z', '--no-renames']), u = g(['ls-files', '-u', '-z']);
+function stagedOnly(g, worktree) {
+  const cached = g(['diff', '--cached', '--name-status', '-z', '--no-renames']), wt = g(['diff', '--name-only', '-z', '--no-renames']), u = g(['ls-files', '-u', '-z']);
   if (cached.status !== 0 || wt.status !== 0 || u.status !== 0) return ['(the index could not be read)'];
-  const dirty = new Set(zlist(wt.stdout));
-  return [...new Set([...zlist(cached.stdout).filter((p) => dirty.has(p)), ...zlist(u.stdout).map((l) => l.slice(l.indexOf('\t') + 1))])].sort();
+  const dirty = new Set(zlist(wt.stdout)), c = zlist(cached.stdout), out = [];
+  for (let i = 0; i + 1 < c.length; i += 2) {
+    const [st, p] = [c[i], c[i + 1]];
+    // a staged deletion whose file is back on disk (`git rm --cached`) is staging the index reset would silently undo
+    if (dirty.has(p) || (st === 'D' && existsSync(join(worktree, p)))) out.push(p);
+  }
+  return [...new Set([...out, ...zlist(u.stdout).map((l) => l.slice(l.indexOf('\t') + 1))])].sort();
 }
 
-/** A git conflict marker line (`<<<<<<< ` or `>>>>>>> `) in `text`. */
-export const hasMarkers = (text) => /^(<{7}|>{7})( |$)/m.test(String(text ?? ''));
+/** Git conflict marker lines (`<<<<<<<` / `>>>>>>>`, seven or more: the `conflict-marker-size` attribute widens them) in `text`. */
+const MARKER = /^(<{7,}|>{7,})( .*)?$/gm;
+export const markerLines = (text) => String(text ?? '').match(MARKER) ?? [];
+export const hasMarkers = (text) => markerLines(text).length > 0;
 const blobText = (g, oid) => { const r = g(['cat-file', 'blob', oid]); return r.status === 0 ? r.stdout : null; };
 
 /** The identity of a commit the step makes: the repository's own, else a neutral one (never a person's). */
@@ -137,7 +155,7 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   // a base that was rewound or force-pushed below what the run was built on is not routine drift: the owner's
   if (g(['merge-base', '--is-ancestor', oldBase, newBase]).status !== 0) return no('base_rewound', `the remote base ${newBase} does not descend from the run's base ${oldBase} (a force-push or rewind): not routine drift, the owner decides`);
   if (g(['merge-base', '--is-ancestor', oldBase, head]).status !== 0) return no('base_sync_failed', `HEAD ${head} does not descend from the run's base ${oldBase}`);
-  const staged = stagedOnly(g);
+  const staged = stagedOnly(g, worktree);
   if (staged.length) return no('base_sync_staged_change', `staged content that differs from both HEAD and the work tree (${staged.join(', ')}): the move resets the index and would lose it; nothing was moved`, { paths: staged });
   const T = snapshot(worktree);
   if (!T) return no('base_sync_failed', 'the work tree could not be read as a tree');
@@ -148,7 +166,7 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   const protectedHit = mine.map((e) => e.path).filter((p) => !covered(p, writes) && inc.some((q) => q === p || q.startsWith(p + '/') || p.startsWith(q + '/')));
   if (protectedHit.length) return no('base_drift_protected_change', `uncommitted change(s) outside the approved writes that the incoming base change also touches: ${protectedHit.join(', ')}: nothing was moved; the owner decides`, { paths: protectedHit });
   const m = mergeTrees(g, oldBase, newBase, T);
-  if (!m) return no('base_sync_failed', 'git merge-tree failed');
+  if (!m) return mergeTreeFailed(g);
   const outside = m.conflicts.filter((p) => !covered(p, writes));
   if (outside.length) return no('base_conflict_outside_scope', `the incoming base change conflicts outside the approved writes: ${outside.join(', ')}: not recoverable by the task's writers`, { paths: outside });
   // only a CONTENT conflict that git wrote with its markers is routine corrective work; a binary, modify/delete, rename or type conflict
@@ -180,7 +198,7 @@ export function applySync(worktree, { branch, head, T, R, N }, { onStep } = {}) 
   // the branch and the staging are checked BEFORE anything moves (a resume re-checks them): never a half move
   const cur = g(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]).stdout.trim();
   if (cur !== N && cur !== head) return no('base_sync_branch_moved', `${branch} is at ${cur || '(none)'}, neither the planned ${head} nor ${N}: never forced, nothing moved`);
-  const staged = stagedOnly(g);
+  const staged = stagedOnly(g, worktree);
   if (staged.length) return no('base_sync_staged_change', `staged content that differs from both HEAD and the work tree (${staged.join(', ')}): the move resets the index and would lose it; nothing more is moved`, { paths: staged });
   const W = snapshot(worktree);
   if (!W) return no('base_sync_failed', 'the work tree could not be read as a tree');
@@ -188,7 +206,7 @@ export function applySync(worktree, { branch, head, T, R, N }, { onStep } = {}) 
   if (W !== R && W !== T) {
     // a resumed or concurrent state: keep what changed since the plan (the run's own record files), finish what the move left
     const m = mergeTrees(g, T, R, W);
-    if (!m) return no('base_sync_failed', 'git merge-tree failed');
+    if (!m) return mergeTreeFailed(g);
     if (m.conflicts.length) return no('base_sync_interrupted_conflict', `the work tree changed where the base move writes (${m.conflicts.join(', ')}): neither the planned nor the moved content; nothing more is moved`, { paths: m.conflicts });
     target = m.tree;
   }
@@ -235,6 +253,8 @@ export function blobAt(worktree, tree, path) {
   const r = runner(worktree)(['rev-parse', '--verify', '--quiet', `${tree}:${path}`]);
   return r.status === 0 ? r.stdout.trim() : null;
 }
+/** The text of blob `oid`, or '' when it cannot be read. */
+export function blobContent(worktree, oid) { const r = runner(worktree)(['cat-file', 'blob', oid]); return r.status === 0 ? r.stdout : ''; }
 /** The blob id the work tree file `path` would have (no filters), or null when absent. */
 export function fileBlob(worktree, path) {
   if (!existsSync(resolve(worktree, path))) return null;

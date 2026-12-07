@@ -142,6 +142,8 @@ export const MERGE_OP = 'merge';
 export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
+/** ASTF-135: the merge failures a confirmed base move explains (the old head against the moved base): recovered, never terminal. */
+const BASE_DRIFT_CODES = new Set(['base_moved', 'pr_not_mergeable']);
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
@@ -1138,8 +1140,11 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
   // ASTF-135: a succession run prevented ONLY because the base moved is not terminal: nothing is written, the ticket stays stepped and the
   // supervisor's base re-validation at owner_publish recovers it (a successor generation, then a new head and a new merge op)
-  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending'); // a pending reading (a wait) beside it decides nothing
-  if (last?.outcome === 'prevented' && S?.config?.succession !== undefined && hardOf(last.failures).length && hardOf(last.failures).every((f) => f?.code === 'base_moved'))
+  // a pending reading (a wait) decides nothing; `pr_not_mergeable` only describes the OLD head against the moved base, which the new
+  // generation's head replaces: confirmed drift plus those is recovered too
+  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending');
+  const drifted = (fs) => hardOf(fs).some((f) => f?.code === 'base_moved') && hardOf(fs).every((f) => BASE_DRIFT_CODES.has(f?.code));
+  if (last?.outcome === 'prevented' && S?.config?.succession !== undefined && drifted(last.failures))
     return { parked: 'base_moved', op_id: cur.op_id, reason: 'the base moved under the merge: the run follows it (routine base drift) before a new merge' };
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
