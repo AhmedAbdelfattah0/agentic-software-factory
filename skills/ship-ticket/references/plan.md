@@ -697,9 +697,11 @@ repair cycle.
 
 ## The plan constrains the contract
 
-A file the contract needs but the plan lacks means the plan was wrong. That is a
-**material divergence**: it goes back through plan mode for re-approval and
-updates the artifact. Do not silently build past the plan the user approved.
+A file the contract needs but the plan lacks, found while writing the plan, is
+added before approval. Found after START, necessary technical work inside the
+approved business objective is a recorded deviation (`run-engine.mjs deviate`,
+BRD 7.1, 7.2) and needs no re-approval; only a change of the approved objective is a
+**material divergence** that goes back through plan mode.
 
 **The scope contract.** The Files touched column is explanation for the approver and is read by no script; the fenced `scope-contract` block is the authoritative scope.
 Generate it rather than typing it: `node scripts/check-pr-scope.mjs contract
