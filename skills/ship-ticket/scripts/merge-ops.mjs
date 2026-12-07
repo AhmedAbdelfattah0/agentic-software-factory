@@ -135,7 +135,7 @@ import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed, actRefusal } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
-import { ciRecover, RERUN_OP } from './ci-recovery.mjs'; // ASTF-156
+import { ciRecover, pacedRecheck, RERUN_OP, CORRECT_OP, CI_PENDING } from './ci-recovery.mjs'; // ASTF-156
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
@@ -144,6 +144,8 @@ export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
 export { RERUN_OP }; // ASTF-156: the one re-request of a red head whose runner never started (ci-recovery.mjs owns the name)
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
+/** ASTF-156: hard codes every head of the run carries alike (its configuration, not this head): they never hide a CI red from recovery. */
+const RUN_CONFIG = new Set(['range_unbound', 'second_opinion_pass_unproven']);
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP, RERUN_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
@@ -723,7 +725,7 @@ export function ciEvidence(gh, repo, dir, ci) {
   const executed = (j) => j.steps.filter((s) => s?.conclusion !== 'skipped').length;
   const silent = (js) => js.length > 0 && js.every((j) => executed(j) === 0 && !j.runner_name);
   const ofCheck = (c) => jobs.filter((j) => j.id === c.id || (typeof j.check_run_url === 'string' && j.check_run_url.endsWith(`/check-runs/${c.id}`)));
-  const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })), ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: jobs.filter((j) => j.run_id === r.id), run: true }))];
+  const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })), ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: jobs.filter((j) => j.run_id === r.id), run: r }))];
   // a red run with no job at all (an invalid workflow file, a startup_failure) never started either
   const notStarted = items.length > 0 && items.every((x) => (x.run && !x.jobs.length) || silent(x.jobs));
   const failedJobs = jobs.filter((j) => RED_CONCLUSIONS.includes(j.conclusion));
@@ -737,7 +739,14 @@ export function ciEvidence(gh, repo, dir, ci) {
     logs.push(file);
   }
   const runIds = [...new Set([...ci.red.runs.map((r) => r.id), ...failedJobs.map((j) => j.run_id)].filter(Number.isSafeInteger))].sort((a, b) => a - b);
-  return { failed: ci.failed, not_started: notStarted, runs: runIds,
+  // the re-request targets: ONLY the runs (and attempts) of the red items proven never started, never another run of the head
+  const targets = new Map();
+  if (notStarted) for (const x of items) {
+    if (x.run) targets.set(x.run.id, Number.isSafeInteger(x.run.run_attempt) ? x.run.run_attempt : 1);
+    for (const j of x.jobs) if (Number.isSafeInteger(j.run_id)) targets.set(j.run_id, Number(j.run_attempt) || 1);
+  }
+  return { failed: ci.failed, not_started: notStarted, runs: runIds, rerun_targets: [...targets].map(([id, attempt]) => ({ id, attempt })).sort((a, b) => a.id - b.id),
+    checks: ci.red.checks.map((c) => ({ name: c.name, id: c.id })), run_attempts: ci.red.runs.map((r) => ({ id: r.id, attempt: Number.isSafeInteger(r.run_attempt) ? r.run_attempt : 1 })),
     jobs: failedJobs.map((j) => ({ id: j.id, name: j.name ?? null, run_id: j.run_id ?? null, conclusion: j.conclusion, steps_executed: executed(j), failed_steps: j.steps.filter((s) => RED_CONCLUSIONS.includes(s?.conclusion)).map((s) => s.name ?? null) })),
     logs };
 }
@@ -995,24 +1004,45 @@ export async function runProbe(input, io = {}) {
 
 /**
  * ASTF-156: the one CI write of recovery: re-request the red workflow runs of a head whose jobs never started (no step executed on no
- * runner). `POST actions/runs/<id>/rerun` per run, after the durable `<input>.acting` marker, mirroring dispatchWorkflow's outcome
- * classes: `requested` (every POST answered 2xx), `refused` (a definite 4xx: nothing started), `unconfirmed` (anything else: it may
- * have started). Whatever it returns, the op is ONE per head and never replayed (ci-recovery.mjs reads the head's CI again).
+ * runner). `input.runs` = [{ id, attempt }]: ONLY the runs proven never started (ciEvidence `rerun_targets`). Each run is re-read right
+ * before its POST and re-requested only while it is still that completed red attempt (`skipped` otherwise: it moved on). Each POST
+ * follows its own durable marker (`<input>.acting.<id>`), so a child killed between POSTs leaves the unsent runs provably unsent
+ * (rerunSettled). Outcome classes mirror dispatchWorkflow: `requested` (2xx), `refused` (a definite 4xx: nothing started),
+ * `unconfirmed` (anything else: it may have started). The op is ONE per head and never replayed (ci-recovery.mjs reads the CI again).
  */
+export const rerunMarker = (inputFile, id) => `${markerOf(inputFile)}.${id}`;
 export async function runRerun(input, inputFile, io = {}) {
   const gh = io.gh ?? ghRunner();
+  const okRun = (x) => isObj(x) && Number.isSafeInteger(x.id) && Number.isSafeInteger(x.attempt);
   if (input?.schema !== INPUT_SCHEMA || input.mode !== 'rerun' || !SLUG.test(input.repo ?? '') || !SHA40.test(input.head_sha ?? '')
-    || !Array.isArray(input.runs) || !input.runs.length || !input.runs.every(Number.isSafeInteger)) return out({ acted: false, outcome: 'refused', reason: 'rerun_input_invalid' });
-  writeMarker(markerOf(inputFile));
+    || !Array.isArray(input.runs) || !input.runs.length || !input.runs.every(okRun)) return out({ acted: false, outcome: 'refused', reason: 'rerun_input_invalid' });
   const sent = [];
-  for (const id of input.runs) {
+  for (const { id, attempt } of input.runs) {
+    const now = readValidated(gh, 'workflow_run', `repos/${input.repo}/actions/runs/${id}`);
+    const run = now.ok ? now.value : null;
+    if (!run || run.head_sha !== input.head_sha || run.status !== 'completed' || !RED_CONCLUSIONS.includes(run.conclusion) || (Number.isSafeInteger(run.run_attempt) ? run.run_attempt : 1) !== attempt) {
+      sent.push({ run: id, outcome: 'skipped', reason: run ? `run ${id} is now ${run.status}/${run.conclusion} attempt ${run.run_attempt ?? 1}, not the red attempt ${attempt}` : `run ${id} unreadable: ${now.reason}` });
+      continue;
+    }
+    writeMarker(rerunMarker(inputFile, id));
     const r = gh(['api', '-X', 'POST', `repos/${input.repo}/actions/runs/${id}/rerun`]);
     const err = String(r.stderr ?? ''), http = /\bHTTP (\d{3})\b/.exec(err)?.[1] ?? null;
     const outcome = r.status === 0 ? 'requested' : !r.timedOut && http && /^4/.test(http) && http !== '408' && !/rate limit/i.test(err) ? 'refused' : 'unconfirmed';
     sent.push({ run: id, outcome, ...(outcome === 'requested' ? {} : { reason: err.trim().split('\n')[0].slice(0, 300) || `exit ${r.status ?? r.error}` }) });
   }
-  const outcome = sent.every((x) => x.outcome === 'requested') ? 'requested' : sent.some((x) => x.outcome === 'unconfirmed') ? 'unconfirmed' : sent.some((x) => x.outcome === 'requested') ? 'unconfirmed' : 'refused';
-  return out({ acted: true, outcome, runs: sent });
+  return out({ acted: sent.some((x) => x.outcome !== 'skipped'), outcome: rerunOutcome(sent), runs: sent });
+}
+const rerunOutcome = (runs) => {
+  const acted = runs.filter((x) => !['skipped', 'not_sent'].includes(x.outcome));
+  if (!acted.length) return runs.some((x) => x.outcome === 'not_sent') ? 'nothing_ran' : 'skipped';
+  return acted.every((x) => x.outcome === 'requested') && acted.length === runs.length ? 'requested' : acted.every((x) => x.outcome === 'refused') && acted.length === runs.length ? 'refused' : 'unconfirmed';
+};
+/** A re-request child that left no result (killed): per run, `unconfirmed` where its marker exists (the POST may have gone), else `not_sent`. */
+export function rerunSettled(inputFile) {
+  let input = null;
+  try { input = JSON.parse(readFileSync(inputFile, 'utf8')); } catch { /* none: nothing is known to be sent */ }
+  const runs = (Array.isArray(input?.runs) ? input.runs : []).map((x) => ({ run: x?.id ?? null, outcome: existsSync(rerunMarker(inputFile, x?.id)) ? 'unconfirmed' : 'not_sent' }));
+  return { schema: RESULT_SCHEMA, acted: runs.some((x) => x.outcome === 'unconfirmed'), outcome: rerunOutcome(runs), runs, why: 'the child left no result' };
 }
 
 // ------------------------------------------------------------------------------------------------- supervisor integration
@@ -1175,7 +1205,12 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     input: childInput(ctx, J, t, S, pub, mode) });
   // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
   // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
-  const hardRed = (failures) => { const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard'); return h.length > 0 && h.every((f) => f.code === 'ci_failed'); }; // a closed PR, a moved head or any other hard refusal is not CI's to correct
+  // a closed PR, a moved head or any other hard refusal is not CI's to correct; a head-independent RUN-CONFIGURATION code (no recorded range,
+  // an unrecorded second-opinion verdict: every head of a default run has them) never hides a red, nor (Manual) a precondition of the owner's merge
+  const hardRed = (failures, manual = false) => {
+    const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !RUN_CONFIG.has(f.code) && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
+    return h.length > 0 && h.every((f) => f.code === 'ci_failed');
+  };
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
     rerun: ({ runs, trigger }) => ctx.launch(J, ctx, t, { op: RERUN_OP, gen: `h${pub.head_sha}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'rerun'], direct: true,
       input: { schema: INPUT_SCHEMA, mode: 'rerun', repo: pub.repo, head_sha: pub.head_sha, runs, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id } }, record: { trigger } }) });
@@ -1202,7 +1237,13 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
     // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
     // unreadable rules or checks, an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED
-    if (hardRed(failures)) return recover(v, async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
+    const revalidate = async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') });
+    if (hardRed(failures, true)) return recover(v, revalidate);
+    // a CORRECTED head whose CI is still pending, unreadable or incomplete stays in paced validation (never the owner's hand-off of a head
+    // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
+    const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
+    const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
+    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
     const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
     return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
@@ -1299,6 +1340,7 @@ async function settleMergeOp(J, ctx, o) {
   // a probe that could not read GitHub is re-armed under the SAME op (a wait), never counted as a probe
   if (o.op === PROBE_OP && res?.schema === RESULT_SCHEMA && res.outcome === 'unreadable')
     return J.rearm(o.op_id, { wait: { kind: 'unreadable', cause: 'unreadable', reason: String(res.reason ?? ''), count: (o.wait?.count ?? 0) + 1, since: o.wait?.since ?? new Date().toISOString(), last_at: new Date().toISOString() } }, 'after-wait-record');
+  if (o.op === RERUN_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : rerunSettled(o.files.input) }); // ASTF-156: per run, never replayed
   if (o.op !== MERGE_OP) return J.move(o.op_id, 'recorded', { result: res?.schema === RESULT_SCHEMA ? res : { outcome: 'nothing_ran', acted: false } }); // read-only children
   if (res?.schema === RESULT_SCHEMA && res.acted === true && res.outcome === 'provider_refused' && o.state !== 'ambiguous') {
     // a provider refusal confirmed by a read (open, unmerged, same head): nothing merged; the marker goes and the SAME op waits

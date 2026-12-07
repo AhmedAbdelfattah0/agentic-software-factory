@@ -150,6 +150,7 @@ export function fakeGh(worldFile) {
     if (m) return W.logs?.[m[1]] !== undefined ? { status: 0, stdout: W.logs[m[1]], stderr: '' } : fail(1, 'gh: Not Found (HTTP 404)');
     m = /\/actions\/runs\/(\d+)$/.exec(path);
     if (m && (W.dispatch_runs ?? []).some((r) => r.id === Number(m[1]))) return ok(W.dispatch_runs.find((r) => r.id === Number(m[1])));
+    if (m && (W.runs ?? []).some((r) => r.id === Number(m[1]))) return ok({ head_sha: W.pr.head.sha, ...W.runs.find((r) => r.id === Number(m[1])) }); // ASTF-156: one run of the head, read before its re-request
     if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? BASE } } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);

@@ -2059,45 +2059,62 @@ test('ASTF-158: a dispatched run that cannot be read is not reported as in fligh
 
 // ------------------------------------------------------------------------------------------------- ASTF-156: recovery of a required CI failure
 
-const H2P = 'f'.repeat(40); // the placeholder of the corrected head in a world (replaced once the commit exists)
-const ciJob = (id, run, sha, conclusion, executed = true) => ({ id, name: 'test', run_id: run, run_attempt: 1, head_sha: sha, status: 'completed', conclusion, started_at: '2026-11-28T10:00:00Z',
+const HP = (k) => `${'f'.repeat(39)}${k}`; // the placeholder of the k-th corrected head in a world (replaced once the commit exists)
+const H2P = HP(2);
+const ciJob = (id, run, sha, conclusion, executed = true, attempt = 1) => ({ id, name: 'test', run_id: run, run_attempt: attempt, head_sha: sha, status: 'completed', conclusion, started_at: '2026-11-28T10:00:00Z',
   completed_at: '2026-11-28T10:01:00Z', runner_name: executed ? 'GitHub Actions 1' : '', check_run_url: `${ORIGIN}/repos/${REPO}/check-runs/${id}`,
   steps: executed ? [{ name: 'checkout', status: 'completed', conclusion: 'success', number: 1 }, { name: 'test', status: 'completed', conclusion, number: 2 }] : [] });
-const ciCheck = (id, sha, conclusion, annotations = 0) => ({ id, name: 'test', head_sha: sha, status: 'completed', conclusion, started_at: '2026-11-28T10:00:00Z', completed_at: '2026-11-28T10:01:00Z',
+const ciCheck = (id, sha, conclusion, annotations = 0, status = 'completed') => ({ id, name: 'test', head_sha: sha, status, conclusion, started_at: '2026-11-28T10:00:00Z', completed_at: status === 'completed' ? '2026-11-28T10:01:00Z' : null,
   url: `${ORIGIN}/repos/${REPO}/check-runs/${id}`, app: { slug: 'github-actions' }, output: { annotations_count: annotations } });
-/** Head HEAD red (a check whose test step EXECUTED and failed); `post`: what GitHub shows once the corrected head H2P is pushed. `executed: false`: the runner never started. */
-const redWorld = ({ executed = true, h2 = 'success' } = {}) => ({
+/** What GitHub shows for the k-th corrected head once it is pushed: one `test` check with `conclusion`. */
+const postOf = (k, conclusion = 'success') => ({ check_runs: [ciCheck(500 + 2 * k, HP(k), conclusion)], runs: [{ id: 900 + k, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HP(k), conclusion }],
+  jobs: { [`${900 + k}-1`]: [ciJob(500 + 2 * k, 900 + k, HP(k), conclusion)] } });
+/** Head HEAD red (a check whose test step EXECUTED and failed); `post`: what GitHub shows per corrected head. `executed: false`: the runner never started. */
+const redWorld = ({ executed = true, h2 = 'success', post } = {}) => ({
   check_runs: [ciCheck(501, HEAD, 'failure', executed ? 1 : 0)],
   runs: [{ id: 900, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HEAD, conclusion: 'failure' }],
   jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', executed)] },
-  post: { check_runs: [ciCheck(502, H2P, h2)], runs: [{ id: 901, name: 'ci', run_attempt: 1, status: 'completed', head_sha: H2P, conclusion: h2 }], jobs: { '901-1': [ciJob(502, 901, H2P, h2)] } },
-  trees: Object.fromEntries([BASE, HEAD, H2P].map((sha) => [sha, [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }]])),
+  post: post ?? [postOf(2, h2)],
+  trees: Object.fromEntries([BASE, HEAD, HP(2), HP(3), HP(4), HP(5)].map((sha) => [sha, [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }]])),
   annotations: { 501: [{ path: 'a.txt', start_line: 1, end_line: 1, annotation_level: 'failure', message: 'expected 2, got 1' }] }, logs: { 501: 'not ok 1 - adds\n  expected 2, got 1\n' } });
-const DIAG = (over = {}) => ({ class: 'implementation', cause: 'a.txt adds one too few', evidence: ['log: expected 2, got 1'], paths: ['a.txt'], brief: 'make a.txt add the second item', repeats: null, ...over });
+const DIAG = (over = {}) => ({ class: 'implementation', cause: 'a.txt adds one too few', evidence: ['log: expected 2, got 1'], paths: ['a.txt'], brief: 'make a.txt add the second item', ...over });
 
 /**
- * A wave whose ticket T1 is published at head H1 with red CI, plus the corrected head H2 (one more commit, made now and set aside: the
- * corrective work and its follow-up commit) with its candidate X2, and the publication of X2 to the SAME PR #7 already recorded (the real
- * follow-up commit and push are publish-ops' and are tested there). `deviate` (the engine call) records the deviation in the fake engine
- * state, moves the work tree to H2 and GitHub's PR head to H2; the fake engine then drives, reviews (rx-dev-*) and ship-readies X2.
+ * A wave whose ticket T1 is published at head H1 with red CI, plus `fixes` corrected heads H2.. (one more commit each, made now and set
+ * aside: the corrective work and its follow-up commit) with their candidates, and the publication of each to the SAME PR #7 already recorded
+ * (the real follow-up commit and push are publish-ops' and are tested there). The k-th `deviate` (the engine call) records the deviation in
+ * the fake engine state, moves the work tree and GitHub's PR head to the k-th corrected head and shows its CI (`post[k]`); the fake engine
+ * then drives, reviews (rx-dev-*) and ship-readies it. `unpinned`: the default config (no recorded base range, no second-opinion verdict).
  */
-async function redWave(t, { strategy = 'owner', world = redWorld(), diagnosis = [DIAG()], nodes = { a: { writes: ['a.txt', 'b.txt'] } } } = {}) {
+async function redWave(t, { strategy = 'owner', world = redWorld(), diagnosis = [DIAG()], seq, nodes = { a: { writes: ['a.txt', 'b.txt'] } }, fixes = 1, unpinned = false } = {}) {
   const w = await wave(t, [{ key: 'T1', world, state: { nodes, plan_digest: 'sha256:' + '1'.repeat(64) } }], { strategy });
   const wt = join(w.dir, 'wt', 'T1'), h1 = w.heads.T1;
   const g = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-  writeFileSync(join(wt, 'a.txt'), 'T1 corrected');
-  g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'the CI correction');
-  const h2 = g('rev-parse', 'HEAD');
-  const x2 = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', h1, '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
+  const heads = [], xs = [];
+  for (let k = 1; k <= fixes; k++) {
+    writeFileSync(join(wt, 'a.txt'), `T1 corrected ${k}`);
+    g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', `the CI correction ${k}`);
+    heads.push(g('rev-parse', 'HEAD'));
+    xs.push(JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', h1, '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id);
+  }
   g('reset', '-q', '--hard', h1);
   const f = join(w.dir, 'gh-T1.json');
-  writeFileSync(f, readFileSync(f, 'utf8').replaceAll(H2P, h2));
+  let text = readFileSync(f, 'utf8');
+  heads.forEach((h, i) => { text = text.replaceAll(HP(i + 2), h); });
+  writeFileSync(f, text);
   const wj = JSON.parse(readFileSync(join(w.dir, 'world.json'), 'utf8'));
-  wj.behaviour.T1 = { ci_diagnosis: diagnosis };
+  wj.behaviour.T1 = { ci_diagnosis: diagnosis, ...(seq ? { ci_diagnosis_seq: seq } : {}) };
   writeFileSync(join(w.dir, 'world.json'), JSON.stringify(wj));
+  if (unpinned) { // a run without a recorded base range or a recorded second-opinion verdict: publication still bound (its identity), the merge range not
+    const S = JSON.parse(readFileSync(join(w.dir, 'state', 'T1.json'), 'utf8'));
+    writeState(w.dir, 'T1', { ...S, no_verdict: true, base: { remote: 'origin', identity: S.base.identity, ref: 'main' }, ship_ready: { candidate_id: S.ship_ready.candidate_id, base: { merge_base: MB } },
+      review_chain: S.review_chain.map(({ second_opinion_outcome: _o, ...r }) => r) });
+  }
   await withJournal(journalPaths(join(w.dir, 'journal'), WAVE_ID), WAVE_ID, async (J) => {
-    const rec = (op, result) => { const id = opId('rtest', 'T1', op, `c${x2}`); J.doc.ops[id] = { op_id: id, ticket: 'T1', op, gen: `c${x2}`, kind: 'launch', spec_kind: 'publish', state: 'recorded', result: { outcome: 'published', ...result } }; };
-    rec('commit', { how: 'created', commit: h2 }); rec('push', { how: 'done', oid: h2 }); rec('pr', { how: 'adopted', number: 7, url: null });
+    xs.forEach((x, i) => {
+      const rec = (op, result) => { const id = opId('rtest', 'T1', op, `c${x}`); J.doc.ops[id] = { op_id: id, ticket: 'T1', op, gen: `c${x}`, kind: 'launch', spec_kind: 'publish', state: 'recorded', result: { outcome: 'published', ...result } }; };
+      rec('commit', { how: 'created', commit: heads[i] }); rec('push', { how: 'done', oid: heads[i] }); rec('pr', { how: 'adopted', number: 7, url: null });
+    });
     await J.commit();
   });
   const calls = [];
@@ -2105,30 +2122,33 @@ async function redWave(t, { strategy = 'owner', world = redWorld(), diagnosis = 
     calls.push(input);
     const S = JSON.parse(readFileSync(join(w.dir, 'state', `${tk.key}.json`), 'utf8'));
     if ((S.deviations ?? []).some((d) => d.id === input.id)) return { code: 'deviation_exists' };
-    spawnSync('git', ['-C', wt, 'reset', '-q', '--hard', h2]);
-    writeState(w.dir, tk.key, { ...S, phase: 'build', dev_review: `rx-dev-${input.id}`, next_candidate: x2, config: { ...S.config, base: h1 },
+    const k = (S.deviations ?? []).length;
+    spawnSync('git', ['-C', wt, 'reset', '-q', '--hard', heads[k]]);
+    writeState(w.dir, tk.key, { ...S, phase: 'build', dev_review: `rx-dev-${input.id}`, next_candidate: xs[k], config: { ...S.config, base: h1 },
       deviations: [...(S.deviations ?? []), { id: input.id, authorized_by: input.authorized_by, node: input.node, paths: input.paths ?? [], brief: input.brief }] });
     const W = JSON.parse(readFileSync(f, 'utf8'));
-    setWorld(w.dir, tk.key, { ...(W.post ?? {}), pr: { ...W.pr, head: { ...W.pr.head, sha: h2 } } });
+    setWorld(w.dir, tk.key, { ...(W.post?.[k] ?? {}), pr: { ...W.pr, head: { ...W.pr.head, sha: heads[k] } } });
     return { code: 'deviation_recorded' };
   };
-  return { ...w, wt, h1, h2, x2, calls, deviate, world: f };
+  return { ...w, wt, h1, h2: heads[0], x2: xs[0], heads, xs, calls, deviate, world: f };
 }
 const ciDeps = (r, over = {}) => deps(r.dir, { env: { ...deps(r.dir).env, FAKE_GH_DIR: r.dir }, deviate: r.deviate, ...NOSLEEP(r.dir), ...over });
 const ciOps = (dir, op) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === op);
 const ghPosts = (file, re) => calls(file).filter((a) => a.includes('POST') && re.test(a.at(-1)));
+const ticking = () => { let now = 1_000_000; return () => (now += 10 * 60 * 1000); }; // a clock that passes the provider back-off between reads
 
-for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'owner' ? 'Manual' : 'Automatic'}): ONE \`run\` recovers a required CI failure: red -> diagnosis -> correction (factory deviation) -> fresh review -> the SAME PR on the corrected head -> green -> delivery; no owner approval, no RETRY`, { skip: SKIP, timeout: 300000 }, async (t) => {
+for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'owner' ? 'Manual' : 'Automatic'}): ONE \`run\` recovers a required CI failure: red -> diagnosis -> correction (factory deviation of the diagnosis' exact paths) -> fresh review -> the SAME PR on the corrected head -> green -> delivery; no owner approval, no RETRY`, { skip: SKIP, timeout: 300000 }, async (t) => {
   const r = await redWave(t, { strategy });
   const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
   const J = journal(r.dir);
-  // the red head is evidence, never a terminal record: its diagnosis and its correction are journal ops of the head
+  // the red head is evidence, never a terminal record: its diagnosis and its correction are journal ops of the head and its captured failure
   const diag = ciOps(r.dir, 'ci.diagnose');
   assert.equal(diag.length, 1, `one diagnosis of the red head: ${JSON.stringify(res.out)} ${JSON.stringify(J.blocked)}`);
-  assert.deepEqual([diag[0].gen, diag[0].head, diag[0].failing, diag[0].diagnosis?.class], [`h${r.h1}`, r.h1, ['test', 'workflow:ci'], 'implementation']);
+  assert.ok(diag[0].gen.startsWith(`h${r.h1}.e`), diag[0].gen);
+  assert.deepEqual([diag[0].head, diag[0].failing, diag[0].identity, diag[0].occurrence, diag[0].diagnosis?.class], [r.h1, ['test', 'workflow:ci'], { checks: ['test', 'workflow:ci'], steps: ['test:test'] }, 1, 'implementation']);
   assert.equal(r.calls.length, 1, 'one deviation recorded');
-  assert.deepEqual([r.calls[0].id, r.calls[0].authorized_by, r.calls[0].node, r.calls[0].paths], [`ci-${r.h1.slice(0, 12)}`, 'factory:supervisor', 'a', undefined], 'brief-only: the node\'s approved write set');
-  assert.match(readFileSync(r.calls[0].brief, 'utf8'), /expected 2, got 1|a\.txt adds one too few/, 'the corrective brief carries the diagnosis');
+  assert.deepEqual([r.calls[0].id, r.calls[0].authorized_by, r.calls[0].node, r.calls[0].paths], [`ci-${r.h1.slice(0, 12)}`, 'factory:supervisor', 'a', ['a.txt']], 'the work may write only the diagnosis\' exact paths, not the node\'s whole write set');
+  assert.match(readFileSync(r.calls[0].brief, 'utf8'), /a\.txt adds one too few[\s\S]*the only files you may write\): a\.txt/, 'the corrective brief carries the diagnosis and its exact paths');
   const red = Object.values(J.ops).find((o) => o.op_id === diag[0].evidence_op);
   assert.ok(existsSync(`${red.files.input}.ci/check-runs.jsonl`) && existsSync(`${red.files.input}.ci/logs/501.txt`), 'the red capture and the failed log tail are kept');
   // the existing mechanisms carried it: the deviation's fresh original (no RETRY), ship-ready of X2, the same PR, green CI, delivery
@@ -2149,31 +2169,45 @@ for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'o
   assert.deepEqual(ghPosts(r.world, /rerun$/), [], 'a job that executed and failed is never re-run');
 });
 
-test('ASTF-156: a red head whose runner never started is re-requested ONCE (never a test re-run), then its CI is read again: green ships; still red parks it (never Blocked) and re-requests nothing more', { skip: SKIP, timeout: 300000 }, async (t) => {
+for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'owner' ? 'Manual' : 'Automatic'}, default config: no recorded base range, no recorded second-opinion verdict): the red is still recovered; the run-configuration codes alone never hide it`, { skip: SKIP, timeout: 300000 }, async (t) => {
+  const r = await redWave(t, { strategy, unpinned: true });
+  const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
+  const J = journal(r.dir);
+  assert.deepEqual([ciOps(r.dir, 'ci.diagnose').length, r.calls.length, J.blocked], [1, 1, {}], JSON.stringify(res.out));
+  assert.equal(J.ship_ready.T1.publication.pushed.oid, r.h2, 'the corrected head was published to the same PR and validated');
+  const codes = (J.ship_ready.T1.validation?.failures ?? J.ship_ready.T1.failures ?? []).map((f) => f.code).sort();
+  // the known default-config gap stays visible on the green corrected head: those codes are not CI's (ship.md)
+  assert.deepEqual(codes, ['range_unbound', 'second_opinion_pass_unproven'], JSON.stringify(J.ship_ready.T1));
+  assert.equal(J.ship_ready.T1.merge, strategy === 'owner' ? 'awaiting_owner_merge' : 'prevented');
+  assert.deepEqual(mergeCalls(r.world), []);
+});
+
+test('ASTF-156: a red head whose runner never started is re-requested ONCE (only those runs, never a test re-run), then its CI is read again: green ships; still red is diagnosed (never an eternal park) and never re-requested again', { skip: SKIP, timeout: 300000 }, async (t) => {
   const green = { check_runs: [ciCheck(501, HEAD, 'failure'), ciCheck(503, HEAD, 'success')], // GitHub lists every attempt's check run; the latest decides
     runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: HEAD, conclusion: 'success' }],
-    jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [{ ...ciJob(503, 900, HEAD, 'success'), run_attempt: 2 }] } };
+    jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [ciJob(503, 900, HEAD, 'success', true, 2)] } };
   const a = await redWave(t, { world: { ...redWorld({ executed: false }), rerun_world: green } });
   const res = await supervisorMain(['run', ...CLI(a.dir)], ciDeps(a));
   const J = journal(a.dir);
   assert.deepEqual([J.ship_ready.T1?.shipped, res.out.tickets?.T1], [true, 'shipped'], JSON.stringify(res.out));
   assert.deepEqual(ghPosts(a.world, /rerun$/).map((x) => x.at(-1)), [`repos/${REPO}/actions/runs/900/rerun`], 'one re-request of the run that never started');
+  assert.deepEqual(ciOps(a.dir, 'ci.rerun')[0].result.runs, [{ run: 900, outcome: 'requested' }]);
   assert.deepEqual([ciOps(a.dir, 'ci.rerun').length, ciOps(a.dir, 'ci.diagnose').length, a.calls.length], [1, 0, 0], 'no diagnosis, no correction');
   assert.equal(J.ship_ready.T1.publication.pushed.oid, a.h1, 'the same head');
-  // the re-run did not help: parked as infrastructure, read again on the existing back-off, never a second POST or a Block
-  const b = await redWave(t, { world: redWorld({ executed: false }) });
+  // the re-run did not help: the head is diagnosed (here: external, parked), never a second POST or a Block
+  const b = await redWave(t, { world: redWorld({ executed: false }), diagnosis: [DIAG({ class: 'external', cause: 'no runner picks the job up', paths: [] })] });
   const rb = await supervisorMain(['run', ...CLI(b.dir)], ciDeps(b));
   const Jb = journal(b.dir);
-  assert.deepEqual([rb.out.outcome, rb.out.tickets?.T1, Jb.ship_ready.T1, Jb.blocked], ['stalled', 'parked:ci_external', undefined, {}], JSON.stringify(rb.out));
-  assert.equal(rb.out.reasons.T1.cause, 'ci_runner_unavailable');
+  assert.deepEqual([rb.out.outcome, rb.out.tickets?.T1, Jb.ship_ready.T1, Jb.blocked, ciOps(b.dir, 'ci.diagnose').length], ['stalled', 'parked:ci_external', undefined, {}, 1], JSON.stringify(rb.out));
+  assert.match(rb.out.reasons.T1.reason, /no runner picks the job up/);
   assert.equal(ghPosts(b.world, /rerun$/).length, 1, 'never a second re-request of the same head');
   await supervisorMain(['run', ...CLI(b.dir)], ciDeps(b));
   assert.equal(ghPosts(b.world, /rerun$/).length, 1);
 });
 
-test('ASTF-156: an external blocker parks the ticket (paced reads of the SAME head, no correction, no Block); a later green of that head continues to delivery', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-156: an external blocker parks the ticket (paced reads of the SAME head, no correction, no Block); NEW red evidence on that head is diagnosed again; a later green of that head continues to delivery', { skip: SKIP, timeout: 300000 }, async (t) => {
   let now = 1_000_000;
-  const r = await redWave(t, { diagnosis: [DIAG({ class: 'external', cause: 'the package registry answered 503', paths: [] })] });
+  const r = await redWave(t, { seq: [DIAG({ class: 'external', cause: 'the package registry answered 503', paths: [] }), DIAG({ class: 'external', cause: 'the registry is still down', paths: [] })] });
   const first = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
   assert.deepEqual([first.code, first.out.outcome, first.out.tickets?.T1], [2, 'stalled', 'parked:ci_external'], 'run reports the park and ends: it never spins');
   assert.match(first.out.reasons.T1.reason, /external: the package registry answered 503/);
@@ -2181,37 +2215,81 @@ test('ASTF-156: an external blocker parks the ticket (paced reads of the SAME he
   const validations = ciOps(r.dir, 'merge.validate').length;
   await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
   assert.equal(ciOps(r.dir, 'merge.validate').length, validations, 'paced: no re-read before the back-off');
-  // the owner re-ran the external job: the SAME head is green; the next paced read hands it over SHIPPED
-  const W = JSON.parse(readFileSync(r.world, 'utf8'));
-  setWorld(r.dir, 'T1', { check_runs: [...W.check_runs, ciCheck(504, r.h1, 'success')], runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: r.h1, conclusion: 'success' }],
-    jobs: { ...W.jobs, '900-2': [{ ...ciJob(504, 900, r.h1, 'success'), run_attempt: 2 }] } });
+  // the owner re-ran it and it failed again: a NEW attempt of the same head, so a new diagnosis (bound to the captured failure, not the head)
+  let W = JSON.parse(readFileSync(r.world, 'utf8'));
+  setWorld(r.dir, 'T1', { check_runs: [...W.check_runs, ciCheck(504, r.h1, 'failure')], runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: r.h1, conclusion: 'failure' }],
+    jobs: { ...W.jobs, '900-2': [ciJob(504, 900, r.h1, 'failure', true, 2)] } });
+  now += 24 * 60 * 60 * 1000;
+  const again = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
+  assert.equal(ciOps(r.dir, 'ci.diagnose').length, 2, JSON.stringify(again.out));
+  assert.match(again.out.reasons.T1.reason, /the registry is still down/);
+  // ... and green at last: the next paced read hands it over SHIPPED; nothing is diagnosed again
+  W = JSON.parse(readFileSync(r.world, 'utf8'));
+  setWorld(r.dir, 'T1', { check_runs: [...W.check_runs, ciCheck(506, r.h1, 'success')], runs: [{ id: 900, name: 'ci', run_attempt: 3, status: 'completed', head_sha: r.h1, conclusion: 'success' }],
+    jobs: { ...W.jobs, '900-3': [ciJob(506, 900, r.h1, 'success', true, 3)] } });
   now += 24 * 60 * 60 * 1000;
   const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
-  assert.deepEqual([done.code, done.out.tickets?.T1, journal(r.dir).ship_ready.T1.shipped], [0, 'shipped', true], JSON.stringify(done.out));
-  assert.equal(ciOps(r.dir, 'ci.diagnose').length, 1, 'the head is diagnosed once');
+  assert.deepEqual([done.code, done.out.tickets?.T1, journal(r.dir).ship_ready.T1.shipped, ciOps(r.dir, 'ci.diagnose').length], [0, 'shipped', true, 2], JSON.stringify(done.out));
 });
 
-test('ASTF-156: no progress blocks that ticket alone: a corrected head red again whose diagnosis repeats the earlier attempt on the same failing checks', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const r = await redWave(t, { world: redWorld({ h2: 'failure' }), diagnosis: [DIAG(), DIAG({ repeats: 'HEAD1' })] });
-  writeFileSync(join(r.dir, 'world.json'), readFileSync(join(r.dir, 'world.json'), 'utf8').replace('HEAD1', r.h1.slice(0, 12)));
+test('ASTF-156 recurrence (BRD 12.8-12.12): keyed on the failure, never on wording: a reworded 2nd occurrence (no `repeats`) is corrected; the 3rd needs a root-cause analysis with a changed approach; the same failure after it Blocks this ticket alone', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const reds = { post: [postOf(2, 'failure'), postOf(3, 'failure'), postOf(4, 'failure')] };
+  const RCA = { why_earlier_failed: 'both corrections patched the symptom in a.txt', changed_approach: 'compute the count from the input instead of a constant' };
+  const r = await redWave(t, { fixes: 3, world: redWorld(reds), diagnosis: [DIAG(), DIAG({ cause: 'the adder is off by one (worded differently)' }), DIAG({ cause: 'a third look', rca: RCA })] });
   const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
   const J = journal(r.dir);
-  assert.equal(J.blocked.T1?.code, 'ci_recovery_no_progress', JSON.stringify(res.out));
-  assert.match(J.blocked.T1.reason, new RegExp(r.h1));
+  assert.equal(r.calls.length, 3, `occurrences 1 and 2 corrected (the 2nd though its cause is reworded), the 3rd after its RCA: ${JSON.stringify(res.out)}`);
   const diags = ciOps(r.dir, 'ci.diagnose');
-  assert.deepEqual(diags.map((o) => o.head), [r.h1, r.h2], 'the second diagnosis was of the corrected head');
-  assert.match(readFileSync(diags[1].files.prompt, 'utf8'), /Earlier correction attempts of this ticket \(1\)/, 'and was given the earlier attempt');
-  assert.equal(r.calls.length, 1, 'one correction only');
+  assert.deepEqual(diags.map((o) => [o.head, o.occurrence]), [[r.h1, 1], [r.heads[0], 2], [r.heads[1], 3]]);
+  assert.ok(!/ROOT-CAUSE ANALYSIS REQUIRED/.test(readFileSync(diags[1].files.prompt, 'utf8')) && /ROOT-CAUSE ANALYSIS REQUIRED/.test(readFileSync(diags[2].files.prompt, 'utf8')));
+  assert.match(readFileSync(r.calls[2].brief, 'utf8'), /compute the count from the input/, 'the RCA\'s changed approach drives the 3rd correction (judged by its fresh review)');
+  assert.equal(J.blocked.T1?.code, 'ci_recovery_no_progress', 'the same failure after the RCA correction');
+  assert.match(J.blocked.T1.reason, /after its root-cause correction/);
   assert.equal(res.out.tickets.T1, 'blocked');
+  // a 3rd occurrence whose diagnosis names no changed approach Blocks at once
+  const n = await redWave(t, { fixes: 2, world: redWorld({ post: [postOf(2, 'failure'), postOf(3, 'failure')] }), diagnosis: [DIAG(), DIAG(), DIAG()] });
+  await supervisorMain(['run', ...CLI(n.dir)], ciDeps(n));
+  assert.deepEqual([journal(n.dir).blocked.T1?.code, n.calls.length], ['ci_recovery_no_progress', 2]);
+  assert.match(journal(n.dir).blocked.T1.reason, /names no changed approach/);
 });
 
-test('ASTF-156: a correction never touches a CI definition outside the approved write set (blocked, nothing recorded); a RED spec on a default run is the owner\'s', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const r = await redWave(t, { diagnosis: [DIAG({ paths: ['.github/workflows/ci.yml'], brief: 'skip the flaky test in CI' })] });
+test('ASTF-156: a correction never touches a CI definition outside the approved write set, an EXISTING file outside it or a RED spec (blocked, nothing recorded); editing existing files AND adding a new test is one exact-path correction', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const r = await redWave(t, { diagnosis: [DIAG({ paths: ['.GitHub/workflows/ci.yml'], brief: 'skip the flaky test in CI' })] });
   await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
-  assert.deepEqual([journal(r.dir).blocked.T1?.code, r.calls.length], ['ci_correction_protected_path', 0]);
+  assert.deepEqual([journal(r.dir).blocked.T1?.code, r.calls.length], ['ci_correction_protected_path', 0], 'any letter case');
   const s = await redWave(t, { nodes: { a: { writes: ['a.txt', 'spec.test.mjs'], redSpecs: [{ file: 'spec.test.mjs', name: 'adds' }] } }, diagnosis: [DIAG({ class: 'test', paths: ['spec.test.mjs'] })] });
   await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s));
   assert.deepEqual([journal(s.dir).blocked.T1?.code, s.calls.length], ['ci_correction_red_spec', 0]);
+  const x = await redWave(t, { nodes: { a: { writes: ['b.txt'] } } }); // a.txt exists at the published head and no node writes it
+  await supervisorMain(['run', ...CLI(x.dir)], ciDeps(x));
+  assert.deepEqual([journal(x.dir).blocked.T1?.code, x.calls.length], ['ci_correction_out_of_scope', 0]);
+  const m = await redWave(t, { nodes: { a: { writes: ['a.txt'] } }, diagnosis: [DIAG({ paths: ['a.txt', 'a.test.mjs'] })] });
+  const rm = await supervisorMain(['run', ...CLI(m.dir)], ciDeps(m));
+  assert.deepEqual([m.calls[0]?.node, m.calls[0]?.paths, rm.out.tickets?.T1], ['a', ['a.txt', 'a.test.mjs'], 'shipped'], JSON.stringify(rm.out));
+});
+
+test('ASTF-156: one unreadable diagnosis reply is retried on the provider pacing; a second one Blocks the ticket alone', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const r = await redWave(t, { seq: ['not a diagnosis', DIAG()] });
+  const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: ticking() }));
+  assert.deepEqual([res.out.tickets?.T1, ciOps(r.dir, 'ci.diagnose').length, r.calls.length], ['shipped', 2, 1], JSON.stringify(res.out));
+  const b = await redWave(t, { seq: ['not a diagnosis', { class: 'flaky' }] });
+  await supervisorMain(['run', ...CLI(b.dir)], ciDeps(b, { now: ticking() }));
+  assert.deepEqual([journal(b.dir).blocked.T1?.code, ciOps(b.dir, 'ci.diagnose').length, b.calls.length], ['ci_diagnosis_unreadable', 2, 0]);
+});
+
+test('ASTF-156 (Manual): CI of a CORRECTED head that is still pending or incomplete stays in paced validation (never the owner hand-off of a head the Factory produced); green then ships', { skip: SKIP, timeout: 300000 }, async (t) => {
+  let now = 1_000_000;
+  const queued = { check_runs: [ciCheck(504, HP(2), null, 0, 'queued')], runs: [{ id: 902, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HP(2), conclusion: 'success' }], jobs: { '902-1': [] } };
+  const r = await redWave(t, { world: redWorld({ post: [queued] }) });
+  const first = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
+  const J = journal(r.dir);
+  assert.equal(J.ship_ready.T1, undefined, `no terminal record on the corrected head's unsettled CI: ${JSON.stringify(first.out)}`);
+  assert.deepEqual([first.out.tickets?.T1, J.ci_recovery?.T1?.head, J.ci_recovery?.T1?.code], ['parked:ci_pending', r.h2, 'ci_pending']);
+  setWorld(r.dir, 'T1', postOf(2));
+  writeFileSync(r.world, readFileSync(r.world, 'utf8').replaceAll(HP(2), r.h2));
+  now += 24 * 60 * 60 * 1000;
+  const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { now: () => now }));
+  assert.deepEqual([done.out.tickets?.T1, journal(r.dir).ship_ready.T1?.shipped, journal(r.dir).ship_ready.T1?.publication.pushed.oid], ['shipped', true, r.h2], JSON.stringify(done.out));
 });
 
 test('ASTF-156 interruption: a correction call whose engine record landed but whose journal record did not is reconciled from the engine state: one deviation, never repeated; the journey continues', { skip: SKIP, timeout: 300000 }, async (t) => {
@@ -2238,13 +2316,24 @@ test('ASTF-156 interruption: a correction call that did not land (a held engine 
   now += 24 * 60 * 60 * 1000;
   const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => now }));
   assert.deepEqual([done.out.tickets?.T1, c().length, c()[0].state, c()[0].result?.outcome, r.calls.length], ['shipped', 1, 'recorded', 'recorded', 1], JSON.stringify(done.out));
-  // the re-request child is killed after its POST landed: recorded without a result, never replayed; the head is read again
+  // the re-request child is killed after its POST landed: recorded per run from its markers (unconfirmed, never `requested`), never replayed
   const green = { check_runs: [ciCheck(501, HEAD, 'failure'), ciCheck(503, HEAD, 'success')], runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: HEAD, conclusion: 'success' }],
-    jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [{ ...ciJob(503, 900, HEAD, 'success'), run_attempt: 2 }] } };
+    jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [ciJob(503, 900, HEAD, 'success', true, 2)] } };
   const k = await redWave(t, { world: { ...redWorld({ executed: false }), rerun: 'kill', rerun_world: green } });
   const res = await supervisorMain(['run', ...CLI(k.dir)], ciDeps(k));
   const rr = ciOps(k.dir, 'ci.rerun');
-  assert.deepEqual([rr.length, rr[0].state, rr[0].result?.outcome], [1, 'recorded', 'nothing_ran'], JSON.stringify(rr.map((o) => o.result)));
+  assert.deepEqual([rr.length, rr[0].state, rr[0].result?.outcome, rr[0].result?.runs], [1, 'recorded', 'unconfirmed', [{ run: 900, outcome: 'unconfirmed' }]], JSON.stringify(rr.map((o) => o.result)));
   assert.equal(ghPosts(k.world, /rerun$/).length, 1, 'one POST: an op whose child died is never replayed');
   assert.deepEqual([res.out.tickets?.T1, journal(k.dir).ship_ready.T1?.shipped], ['shipped', true], JSON.stringify(res.out));
+});
+
+test('ASTF-156 (Manual): a precondition of the owner\'s merge (a required merge queue) never hides a red from recovery; a closed PR is never routed', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const r = await redWave(t, { world: { ...redWorld(), rules: [{ type: 'merge_queue' }] } });
+  await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
+  assert.deepEqual([ciOps(r.dir, 'ci.diagnose').length, r.calls.length, journal(r.dir).ship_ready.T1?.publication.pushed.oid], [1, 1, r.h2]);
+  const c = await redWave(t);
+  const W = JSON.parse(readFileSync(c.world, 'utf8'));
+  setWorld(c.dir, 'T1', { pr: { ...W.pr, state: 'closed' } });
+  await supervisorMain(['run', ...CLI(c.dir)], ciDeps(c));
+  assert.deepEqual([ciOps(c.dir, 'ci.diagnose').length, c.calls.length, journal(c.dir).ship_ready.T1?.merge], [0, 0, 'awaiting_owner_merge'], 'a closed PR is the owner\'s hand-off, not CI\'s to correct');
 });

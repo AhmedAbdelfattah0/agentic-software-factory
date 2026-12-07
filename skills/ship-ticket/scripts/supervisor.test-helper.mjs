@@ -95,7 +95,7 @@ const next = { build: 'review_owed', repair_owed: 'confirmation_owed', ship_owed
 if (sub === 'gate ship-ready' && S.next_candidate) {
   const X = S.next_candidate; delete S.next_candidate; delete S.dev_review;
   const last = S.review_chain[S.review_chain.length - 1];
-  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS', deviations_reviewed: (S.deviations || []).map((d) => d.id) });
+  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', ...(S.no_verdict ? {} : { second_opinion_outcome: 'PASS' }), deviations_reviewed: (S.deviations || []).map((d) => d.id) });
   S.freeze = { candidate: X }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }] };
   S.ship_ready = { ...(S.ship_ready || {}), candidate_id: X };
 }
@@ -133,7 +133,12 @@ process.stdin.on('end', () => {
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
     // ASTF-156: the CI diagnosis answers the k-th entry of beh.ci_diagnosis, k = the earlier correction attempts the prompt names
-    else if (leg === 'ci_diagnosis') { const k = Number(/Earlier correction attempts of this ticket \((\d+)\)/.exec(prompt)?.[1] ?? 0); out = [].concat(beh.ci_diagnosis || [])[k] || { class: 'external', cause: 'unknown' }; }
+    // (beh.ci_diagnosis_seq: one entry per call, in order, whatever the prompt)
+    else if (leg === 'ci_diagnosis') {
+      const k = Number(/Earlier correction attempts of this ticket \((\d+)\)/.exec(prompt)?.[1] ?? 0);
+      if (beh.ci_diagnosis_seq) { const f = path.join(W, 'diag-calls-' + key); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0; fs.writeFileSync(f, String(n + 1)); out = beh.ci_diagnosis_seq[n]; }
+      else out = [].concat(beh.ci_diagnosis || [])[k] || { class: 'external', cause: 'unknown' };
+    }
     const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
     if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
