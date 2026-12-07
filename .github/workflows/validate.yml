@@ -40,6 +40,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: ['22']
+        # The runner's own `--test-shard` splits the test files three ways (the `verify:behaviour:shardN` scripts) so the slowest OS
+        # no longer sets the PR wait; the three shards together are exactly the files `npm run verify:behaviour` runs (pinned by R17).
+        shard: ['1', '2', '3']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +52,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Behavioural tests
-        run: npm run verify:behaviour
+        run: npm run verify:behaviour:shard${{ matrix.shard }}
 
   # Does this change touch what the test-effectiveness checks protect? Push to main always runs them.
   scope:
