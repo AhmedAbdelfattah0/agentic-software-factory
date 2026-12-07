@@ -123,7 +123,7 @@ import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunc
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
-import { faultOf, diagnostic, environmental } from './factory-defect.mjs'; // ASTF-171
+import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 // ---- PR-6b merge (begin) ----
@@ -266,6 +266,7 @@ function engineJson(run, args, timeout, what) {
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
   if (r.status === 0 && out?.ok === true) return out;
+  if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', `run-engine ${what} crashed`), { fault: out.fault });
   throw coded(out?.code ?? `${what}_failed`, out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine ${what} exited ${r.status}`));
 }
 /** ASTF-137: record the RCA of the findings now due with the engine (`gate rca`), which checks its substance and enqueues its remedy repair. */
@@ -295,6 +296,7 @@ export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
     if (r.status === 0 && out?.ok === true) return { code: out.code, deviation: out.deviation };
+    if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', 'run-engine deviate crashed'), { fault: out.fault });
     throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'deviation_timeout' : 'deviation_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine deviate exited ${r.status}`));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -328,6 +330,7 @@ async function deviateStep(J, ctx, t, S, ask) {
     ctx.addOwns?.(t.key, ask.paths);
     return { deviated: id };
   } catch (e) {
+    if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
     // a held lock or a timeout is transient: reconciled by the deviation id (it may have taken effect), else paced and made again
     if (DEVIATE_TRANSIENT.has(e.code)) {
       let now = null;
@@ -601,9 +604,11 @@ async function act(J, ctx, o) {
   if (!child.pid) return sameOpRetry(o) ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
     : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
-  await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
+  // ASTF-171: a failed journal write leaves the launcher unreleased; closing its input ends it, and the next tick starts over
+  try { await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
-    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid');
+    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
+  catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; throw e; }
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
   child.unref();
@@ -672,17 +677,18 @@ function classify(ctx, o, env) {
 }
 /** ASTF-171: count a Factory fault for `ticket`; the first is retried by the next tick, the same one again Blocks this ticket alone. */
 async function factoryFault(J, ticket, fault, stage, key = null, extra = {}) {
-  const f = await J.fault(ticket, fault, stage, key);
+  if (J.doc.blocked[ticket]) return { blocked: J.doc.blocked[ticket] }; // already stopped: a later settle of its ops counts nothing more
+  const f = await J.fault(ticket, fault, stageOf(stage), key, { code: 'factory_defect', reason: `the Factory failed again at ${fault.frames[0]} (${fault.id}); no project change is needed`, defect: fault.id, ...extra });
   if (!f) return null;
-  return f.again ? { blocked: await J.block(ticket, 'factory_defect', `the Factory failed again at ${fault.frames[0]} (${fault.id}); no project change is needed`, { defect: fault.id, ...extra }) }
+  return f.again ? { blocked: J.doc.blocked[ticket] }
     : { parked: 'factory_fault', defect: fault.id };
 }
 /** ASTF-171: what a thrown error does to one ticket: a Factory fault is recorded and retried, an environmental one is retried, anything else Blocks. */
 async function caught(J, ticket, e, stage, fallback, extra = {}) {
-  const fault = faultOf(e);
+  const fault = faultOf(e) ?? diagnostic(e?.fault);
   if (fault) return factoryFault(J, ticket, fault, stage, null, extra);
   // every effect is a journal op with a fixed id and an ambiguous one is never replayed, so the next tick may simply try again
-  if (environmental(e)) return { parked: 'environment_fault', code: e.code ?? null };
+  if (environmental(e)) return { parked: 'environment_fault', cause: e.code ?? null };
   return { blocked: await J.block(ticket, e.code ?? fallback, e.message, extra) };
 }
 function classifyOutcome(ctx, o, env) {
@@ -1288,6 +1294,7 @@ async function recover(J, ctx, t, S) {
       await J.move(rid, 'recorded', { result: { outcome: 'recorded', ...(isObj(result) ? { detail: result } : {}) } });
       return { rca_recorded: J.op(rid).result };
     } catch (e) {
+      if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
       if (/_timeout$/.test(e.code ?? '')) return { waiting: 'rca call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
       await J.move(rid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'rca_failed', reason: e.message } });
       if (attempt === 2 || !RCA_RETRYABLE.has(e.code)) return { blocked: await J.block(t.key, e.code ?? 'rca_failed', e.message, { op_id: id, rca: record }) };
@@ -1311,6 +1318,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
+    if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
     if (/_timeout$/.test(e.code ?? '')) return { waiting: 'succession call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: sid }) };
@@ -1509,9 +1517,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
+      const readinessFaults = new Map(); // ASTF-171: a Factory fault in readiness would otherwise only read as "not stacked"
       const buildNodes = () => w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
-        if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch (e) { stacked = []; const fault = faultOf(e); if (fault) readinessFaults.set(t.key, fault); } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
@@ -1542,6 +1551,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (JSON.stringify(syncFailed) !== syncSeen) await J.commit();
       if (stackOf(decisions).length) { nodes = buildNodes(); ({ decisions, ready } = evaluateReadiness(nodes)); }
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
+      for (const [k, fault] of readinessFaults) out.tickets[k] = await factoryFault(J, k, fault, 'readiness');
       // what the supervisor could not bring onto its merged dependency stays named (a ticket whose branch diverged is the owner's)
       const stack = stackOf(decisions);
       if (stack.length) out.stack_needed = Object.fromEntries(stack);
@@ -1813,7 +1823,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
     const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some(running) : true;
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && !groupAlive(o))) : true; // a Blocked ticket's finished, unsettled op moves nothing
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];

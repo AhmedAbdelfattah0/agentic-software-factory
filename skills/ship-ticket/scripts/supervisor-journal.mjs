@@ -171,7 +171,7 @@ function journalApi(paths, doc, hooks) {
      * `issue_url` and moves `tracking`; `fault_seen` (ticket keys) stays local and is never part of a report. Commits.
      * -> { record, again: this ticket met this fault before } or null when `key` was already counted.
      */
-    async fault(ticket, d, stage, key = null) {
+    async fault(ticket, d, stage, key = null, block = null) {
       const seen = (doc.fault_seen ??= {})[ticket] ??= [];
       if (key && seen.some((s) => s.key === key)) return null;
       const again = seen.some((s) => s.id === d.id);
@@ -179,7 +179,10 @@ function journalApi(paths, doc, hooks) {
       const r = (doc.defects ??= {})[d.id] ??= { ...d, stage, occurrences: 0, confidence: 'suspected', recovery: 'retried', tracking: null, issue_url: null };
       r.occurrences += 1;
       if (r.occurrences > 1) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
-      if (again) r.recovery = 'task_blocked';
+      if (again) {
+        r.recovery = 'task_blocked';
+        if (block) doc.blocked[ticket] ??= block; // in the same commit: an interruption never leaves the repeat counted and the task free
+      }
       await J.commit('after-fault');
       return { record: r, again };
     },

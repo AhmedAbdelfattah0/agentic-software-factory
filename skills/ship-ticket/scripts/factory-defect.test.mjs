@@ -6,10 +6,10 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tick } from './supervisor.mjs';
+import { tick, rcaViaEngine, deviateViaEngine } from './supervisor.mjs';
 import { journalPaths, withJournal, readJournal } from './supervisor-journal.mjs';
 import { cli } from './run-engine.mjs';
-import { faultOf, diagnostic } from './factory-defect.mjs';
+import { faultOf, diagnostic, stageOf } from './factory-defect.mjs';
 import { makeWorld, worldDeps, opts, effects, journal } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
@@ -113,4 +113,35 @@ test('an interruption right after a defect is written replays into the same sing
   await record();
   const J = readJournal(paths, 'W');
   assert.deepEqual(Object.values(J.defects).map((r) => [r.id, r.occurrences, r.confidence]), [[d.id, 1, 'suspected']]);
+});
+
+test('a message shaped like a stack frame leaks nothing; two faults of one file stay two defects; coded refusals are not faults; unit ids never reach a stage', () => {
+  const quoted = faultOf(new TypeError(`bad value\n    at x (${join(HERE, 'PRIVATE-CUSTOMER.mjs')}:42:1)\n    at y (${join(HERE, 'gate.mjs')}:7:1)`));
+  assert.ok(quoted.frames.every((f) => f.startsWith('factory-defect.test.mjs:')), JSON.stringify(quoted));
+  const a = faultOf(new TypeError('a'));
+  const b = faultOf(new TypeError('b')); // a different source line of the same file
+  assert.notEqual(a.id, b.id);
+  assert.equal(faultOf(Object.assign(new TypeError('x'), { code: 'readiness_input_invalid' })), null);
+  assert.equal(diagnostic({ error: 'TypeError', frames: ['PRIVATE-CUSTOMER.mjs:42'] }), null);
+  assert.equal(stageOf('gate.unit-review'), 'gate.unit-review');
+  assert.equal(stageOf('review.unit:ACME-CUSTOMER'), 'engine');
+});
+
+test('a repeat is counted and its task Blocked in one commit', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fd-j2-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const paths = journalPaths(dir, 'W');
+  const d = diagnostic({ error: 'TypeError', frames: ['gate.mjs:1'] });
+  const record = (key, hooks) => withJournal(paths, 'W', (J) => J.fault('T1', d, 'drive', key, { code: 'factory_defect' }), { hooks });
+  await record('op-1');
+  await assert.rejects(record('op-2', { boundary: async (b) => { if (b === 'after-fault') throw new Error('killed'); } }), /killed/);
+  assert.equal(readJournal(paths, 'W').blocked.T1.code, 'factory_defect');
+});
+
+test('a synchronous engine call that crashed hands its diagnostic on instead of reading as a refusal', async () => {
+  const fault = { error: 'TypeError', frames: ['gate.mjs:1'] };
+  const run = () => ({ status: 1, stdout: JSON.stringify({ error: true, code: 'factory_fault', fault }), stderr: '' });
+  const t = { worktree: tmpdir(), key: 'T1', run_id: 'run-1' };
+  await assert.rejects(rcaViaEngine(t, {}, { run }), (e) => e.fault?.frames[0] === 'gate.mjs:1');
+  assert.throws(() => deviateViaEngine(t, {}, { run }), (e) => e.fault?.frames[0] === 'gate.mjs:1');
 });
