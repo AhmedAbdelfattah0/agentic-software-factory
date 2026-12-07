@@ -1915,7 +1915,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // ASTF-135: a base move journaled by an interrupted tick is resumed FIRST, through the claimed, fault-handled path: a move killed after
       // the work tree moved can leave the engine reporting post-freeze drift, which readiness would read as the owner's and never step
       for (const t of w.manifest.tickets) {
-        if (!syncOpen(J, t.key) || J.doc.blocked[t.key] || orphans.has(t.key) || w.unbound[t.key] /* no authority, no move */ || opsOf(J, t.key).some((o) => live(o) && o.op !== SYNC_OP && o.pid)) continue;
+        if (!syncOpen(J, t.key) || !['waiting_owner', 'corrupt'].includes(nodeStates[t.key].state) /* any other state is stepped by scheduling, one action a tick */ || J.doc.blocked[t.key] || orphans.has(t.key) || w.unbound[t.key] /* no authority, no move */ || opsOf(J, t.key).some((o) => live(o) && o.op !== SYNC_OP && o.pid)) continue;
         let Sr = null;
         try { Sr = deps.readState(t); } catch { Sr = null; }
         const r = await claimedMove(J, ctx, t, Sr, null, paths, w.manifest.wave_id);
