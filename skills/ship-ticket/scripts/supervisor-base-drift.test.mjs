@@ -8,13 +8,11 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { fixture, primaryReview, secondOpinion, withOrigin } from './engine-test-fixture.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
 import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
 const BRANCH = 'feature/T-1';
@@ -140,12 +138,6 @@ function passingReview(w, kind, rx, { rows, cand = w.fx.candidate() } = {}) {
     second_opinion: { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
   return cand;
 }
-/** The candidate id of the work tree against `base` (the engine's own helper, with the run's exclusions). */
-const candidateOn = (w, base) => {
-  const r = spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', w.fx.repo, '--base', base, '--exclude', '.specs/plans/T-1.md', '--exclude', 'session-log.md'], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(r.stdout).candidate_id;
-};
 
 test('ASTF-135 scenario 2: an incoming change to a file the task also changed merges cleanly: the merged file is what is reviewed, on the new base', { skip: SKIP, timeout: 600000 }, async (t) => {
   const w = driftWave(t, { base: { 'src/a.txt': 'one\ntwo\nthree\n' }, behaviour: { a: { write: { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' } } } });

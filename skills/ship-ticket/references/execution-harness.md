@@ -395,12 +395,12 @@ recording an obligation does not enforce deployment. Section 3b status rules are
 obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence
 (there is no waiver route, BRD 7.4).
 
-**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, opt-in, UNQUALIFIED;
+**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, declared by supervised DAGs ([plan.md](plan.md));
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
 `config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
 instead of a new run. The same route repairs a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
-correction outside every node's writes is refused, P4-15b). It is opt-in and UNQUALIFIED: use it on approved qualification runs until a live run has qualified it; it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+correction outside every node's writes is refused, P4-15b). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
 --prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
 paths, all inside some node's writes (`succession_out_of_scope` otherwise; a `ui` run's own design-parity artifact, exact path, also counts: a correction may cover it for a real content correction, never to record a review result, which goes in the REVIEW event); a mode-only change is kind `mode`; no record
 gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
@@ -452,6 +452,39 @@ is refused (`red_helper_dependency`). Completed node outputs, attempts, the revi
 kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
 unit re-review that are not counted against the `unitRecheckCeiling` allowance nor as invalidations.
 
+**Routine base drift** (ASTF-135, BRD 6.6, 9.9, 15.4, 15.5, 18.7; `scripts/base-recovery.mjs`, the supervisor's `basesync` op). On a
+succession run the supervisor recovers a moved base itself, with no owner RETRY and no new approval. It checks the remote base tip
+(`ls-remote`, fetched when absent) only at three points: before the first leg of a final review is launched (a review whose legs
+already ran finishes on the base they saw), at `owner_publish` before anything is handed over or published (so SHIP_READY is
+re-validated against the current base every tick until the hand-off, which also catches an Automatic merge `prevented: base_moved`
+before the merge is armed again), and for a dependent initialized on the old base whose dependency has merged (formerly
+`base_sync_failed`). A tip that is the pinned one is no drift; an unreadable remote leaves the engine's own base checks in charge.
+Every check runs before anything is written (planSync writes git objects only): the work tree is read as tree T (a temporary index,
+`add -A`) and merged with `git merge-tree --write-tree --merge-base=<old base> <new tip> T` into tree R, and the ticket alone is
+Blocked, nothing moved, on `base_rewound` (the old base is not an ancestor of the tip: a force-push or rewind is not routine),
+`base_drift_protected_change` (an uncommitted change outside the approved writes that the incoming change touches),
+`base_conflict_outside_scope` (a conflict outside the approved writes) and `base_sync_would_overwrite` (the move would add a path
+over an untracked or ignored file: `read-tree -m -u` overwrites an ignored file silently, so this is checked explicitly). Then
+`succeed --prepare true` retains the current head, T, R and the new head N are journaled and pinned under run-private refs, and the
+Git step applies the move: native two-tree `read-tree -m -u` from what the work tree holds to R, the branch moved by
+compare-and-swap to N (the tip itself when nothing is committed; otherwise a merge commit `commit-tree <tip>^{tree} -p HEAD -p <tip>`,
+so a pushed branch stays a fast-forward), the index set to N (the task delta stays uncommitted) and a lagging local base branch
+fast-forwarded (`base_moved_local`). `succeed` then records the `{ kind: base }` generation: RED, the proof and SHIP_READY are
+renewed by the normal gates, and a review already on the chain is renewed by the ONE fresh review the generation authorizes, never
+retained. A conflict inside the approved writes is applied with its markers and recorded as corrective work through the existing
+deviation route (`run-engine deviate`, one per owning node, brief under the run's supervisor directory); the supervisor drives it,
+refuses review dispatch and publication while it is open (from the journaled conflict list, after a restart too), Blocks
+`base_conflict_unresolved` when the work ends with a file still exactly as git merged it, and, after a review, records the
+resolution with `succeed` again so the fresh review sees the resolved candidate. Each phase of the op is recorded (checked,
+prepared, staged, applied, generation, deviated, done); a kill at any point resumes from the journal and the actual Git and engine
+state (the Git step merges what the work tree holds with R over T, so a half-applied tree, a moved branch or a reset index all
+complete; anything else in the way refuses). Publication after a base generation is keyed by the generation (`c<X>.g<g>`: an
+unrelated move keeps the candidate id), the SHIP commit may sit on the generation's merge commit (a descendant of the merge base
+with exactly its tree, `publish_parent_unrecognized` otherwise), the push is a plain fast-forward and the PR an earlier generation of
+the ticket opened is reused, its body renewed (`gh pr edit`, never another PR). A run without `config.succession` keeps today's
+behaviour (an advanced remote is accepted, a moved merge base is the owner's), and so does a ticket already handed over under Owner
+Merge (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).
+
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
@@ -473,7 +506,7 @@ are refused, never dropped.
   node `risk` for `gate ship-ready`), `acceptanceIds`, `unitRecheckCeiling` and `unitReview` (opt-in; [units.md](units.md)),
   `durableRun` (S1: absent or `{ version: 1 }` is the default durable run; `false` is the escape hatch to the legacy
   per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations),
-  `succession` and `redEnvironment` (PR-4b: opt-in; see Base and candidate succession). Billing is
+  `succession` and `redEnvironment` (PR-4b; declared by supervised DAGs, see Base and candidate succession and Routine base drift). Billing is
   `subscription`: the engine CLI has no API-billing switch, so every dispatch of a DAG with
   `billing: "api"` is refused (`dispatch refused: api billing requires allowApiBilling`) by design;
   `allowApiBilling` exists only for a library caller the user authorized.

@@ -107,8 +107,11 @@
  * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
  * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
  * the provider message in its record. A timeout, transport or rate-limit error, or unknown message stays ambiguous.
- * RESIDUAL: base renewal (PR-4b's successor generation) is not wired into this merge step, so a moved base is prevented
- * here, not revalidated ("repaired or revalidated" is partly true).
+ * BASE RENEWAL (ASTF-135): this step still never merges onto a moved base (`prevented: base_moved`, the op kept as history). On a
+ * succession run the supervisor re-validates the base at `owner_publish` BEFORE this step runs again (supervisor.mjs baseSyncStep):
+ * the moved base becomes a successor generation, SHIP_READY is renewed, and publication and this step run for the new head under
+ * the generation's own op ids. RESIDUAL: a run without config.succession, or an unreadable remote at that check, keeps the
+ * prevented record (the owner's), and an EXTERNAL merge between the last check and `gh pr merge` is the accepted residual above.
  *
  * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
  * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;

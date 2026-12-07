@@ -42,6 +42,8 @@
  *   a finding's third failed review         -> an RCA op (routed agent task) -> a different evidence-backed path ->
  *                                              `succeed` (PR-4b: run-engine succeed --plan, then the record with the RCA;
  *                                              a refusal -> ticket Blocked), else ticket Blocked
+ *   base drift (ASTF-135, a succession run) -> before a final review's first leg and at owner_publish: the routine base move
+ *                                              (baseSyncStep: base-recovery.mjs, then run-engine succeed); no owner RETRY
  *   any stop needing an authority event     -> refused (requestAuthority), the ticket alone is Blocked
  *   every other engine stop                 -> PARKED (recomputed every tick from the engine; never journal-Blocked)
  * Journal-Blocked (permanent for this wave) is reserved for the supervisor's own dead ends: an exhausted ambiguous op, a

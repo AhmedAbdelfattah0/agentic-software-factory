@@ -31,8 +31,10 @@ const SAFE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const GIT_TIMEOUT_MS = 120 * 1000;
 /** The environment of every git call: no inherited GIT_* (no redirected index, dir or object store), no prompt, no replace refs. */
 const env = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', ...extra });
-const runner = (cwd) => (args, { extra, input } = {}) => spawnSync('git', ['--no-replace-objects', '-C', cwd, ...args],
-  { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024, env: env(extra), ...(input !== undefined ? { input } : {}) });
+const runner = (cwd) => (args, { extra, input, timeout = GIT_TIMEOUT_MS } = {}) => spawnSync('git', ['--no-replace-objects', '-C', cwd, ...args],
+  { encoding: 'utf8', timeout, maxBuffer: 256 * 1024 * 1024, env: env(extra), ...(input !== undefined ? { input } : {}) });
+/** The bound of a remote read under the journal lock (ls-remote, fetch), like the supervisor's other remote reads. */
+const REMOTE_TIMEOUT_MS = 60 * 1000;
 const no = (code, reason, extra = {}) => ({ ok: false, code, reason, ...extra });
 const first = (r) => String(r.stderr ?? r.error?.message ?? '').trim().split('\n')[0].slice(0, 200);
 const zlist = (s) => String(s ?? '').split('\0').filter(Boolean);
@@ -45,12 +47,12 @@ const covered = (p, writes) => writes.some((w) => p === w || p.startsWith(w + '/
 export function baseTip(worktree, remote, ref) {
   const g = runner(worktree);
   if (!SAFE.test(String(remote)) || !SAFE.test(String(ref))) return no('base_tip_unreadable', `${JSON.stringify(remote)}/${JSON.stringify(ref)} is not a remote and branch`);
-  const ls = g(['ls-remote', '--', remote, `refs/heads/${ref}`]);
+  const ls = g(['ls-remote', '--', remote, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
   const tip = ls.status === 0 ? ls.stdout.split('\n').map((l) => l.split(/\s+/)).find(([, name]) => name === `refs/heads/${ref}`)?.[0] ?? null : null;
   if (!tip || !OID.test(tip)) return no('base_tip_unreadable', `ls-remote ${remote} refs/heads/${ref} gave no commit (exit ${ls.status ?? ls.error?.code})`);
   const has = () => g(['cat-file', '-e', `${tip}^{commit}`]).status === 0;
   if (!has()) {
-    const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${ref}`]);
+    const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
     if (f.status !== 0 || !has()) return no('base_tip_unreadable', `the remote base tip ${tip} could not be fetched from ${remote} (${first(f)})`);
   }
   return { ok: true, tip };
