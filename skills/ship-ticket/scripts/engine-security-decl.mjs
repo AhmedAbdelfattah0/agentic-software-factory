@@ -160,7 +160,7 @@ export function securitySubjects(S, kind = 'original') {
   return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : []), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
 }
 
-const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p)
+export const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p)
   && !/[\\*?[\]{}\u0000-\u001f\u007f]/.test(p) && !p.split('/').some(x => x === '..' || x === '.' || !x);
 const no = (code, reasons) => ({ ok: false, code, judgment_point: false, reasons });
 const SHAPE = '[{ subject, outcome: "PASS" | "FAIL", evidence, paths? }]';

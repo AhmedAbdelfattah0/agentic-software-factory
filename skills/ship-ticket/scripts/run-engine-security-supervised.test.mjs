@@ -765,6 +765,9 @@ test('C11 what a refused review found is only added to the fresh one: id clashes
     assert.equal(preserve({ primary: { [k]: 'PASS' } }, { primary: { [k]: 'FAIL' } }).primary[k], 'FAIL', k);
   assert.equal(preserve({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], failed_findings: ['F1'] } }, { primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'] } }).primary.failed_findings, undefined, 'every checked fix stays failed');
   assert.equal(preserve({ primary: { outcome: 'PASS' } }, { primary: { overflow: true } }).primary.outcome, 'FAIL');
+  assert.equal(preserve({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'] } }, { primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], failed_findings: ['F1'] } }).primary.failed_findings, undefined, 'a fresh all-failed verdict is not narrowed');
+  for (const bad of ['./src/a.ts', 'src/*.ts', 'src//a.ts', 'src\\a.ts', 'C:/x'])
+    assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: ['src/a.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: [bad] }] }).security_rows[0].paths, ['src/a.ts'], `a path the gate refuses is not carried: ${bad}`);
   assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'two', paths: ['src/a.ts', 'src/b.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'one', paths: ['src/a.ts'] }] }).security_rows[0].paths, ['src/a.ts', 'src/b.ts']);
   assert.equal(got.primary.revalidated_rejections[0].holds, false);
   assert.deepEqual(got.security_rows, [{ subject: 'omissions', outcome: 'FAIL', evidence: 'an export | looked', paths: ['src/x.ts'] }]);

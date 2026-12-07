@@ -127,7 +127,7 @@ import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mj
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
-import { securityRequest, securitySubjects, checkResults } from './engine-security-decl.mjs'; // ASTF-134
+import { securityRequest, securitySubjects, checkResults, exactRel } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -1327,7 +1327,6 @@ export const refusedInput = (o) => {
 };
 const list = (v) => (Array.isArray(v) ? v : []);
 const filled = (v) => typeof v === 'string' && v.trim().length > 0;
-const repoPath = (p) => filled(p) && !p.startsWith('/') && !p.split('/').includes('..');
 const union = (a, b) => [...new Set([...a, ...b])];
 /**
  * Every finding of `old` is added to the fresh ones, never over one: only an identical copy is one finding, a clashing id gets a
@@ -1358,7 +1357,7 @@ const notLess = (fresh, old, k) => {
   if (old === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && old === NEGATIVE_WHEN[k])) return old;
   if (k === 'findings') return list(old).length ? carryFindings(fresh, old) : fresh;
   if (k === 'failed_findings') return union(list(fresh), list(old));
-  if (k === 'paths') return union(list(fresh).filter(repoPath), list(old).filter(repoPath));
+  if (k === 'paths') return union(list(fresh).filter(exactRel), list(old).filter(exactRel)); // the gate's own path rule
   if (k === 'evidence') return union([old, fresh].filter(filled).flatMap((x) => x.split(' | ')), []).join(' | ') || fresh;
   if (Object.hasOwn(ROW_KEYS, k ?? '')) {
     const bad = list(old).filter((x) => negative(x));
@@ -1375,7 +1374,7 @@ const notLess = (fresh, old, k) => {
     const out = { ...(isObj(fresh) ? fresh : {}) };
     for (const [key, v] of Object.entries(old)) { const j = notLess(out[key], v, key); if (j !== undefined) out[key] = j; }
     // a FAILed confirmation naming no finding failed every one it checked: naming some on the other side never narrows it
-    if (old.outcome === 'FAIL' && old.checked_findings !== undefined && !list(old.failed_findings).length) delete out.failed_findings;
+    if ([old, fresh].some((a) => a?.outcome === 'FAIL' && a.checked_findings !== undefined && !list(a.failed_findings).length)) delete out.failed_findings;
     if (out.overflow === true) out.outcome = 'FAIL';
     return out;
   }
