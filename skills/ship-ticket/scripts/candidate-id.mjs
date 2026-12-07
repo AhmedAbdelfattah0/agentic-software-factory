@@ -42,7 +42,10 @@ function storedAsIs(root, repoPath, oid) {
   }
   if (!raw.equals(git(root, ['cat-file', 'blob', oid], null))) return null;
   const attrs = git(root, ['check-attr', '-z', 'filter', 'ident', 'working-tree-encoding', '--', repoPath]).split('\0');
-  return attrs.every((value, i) => i % 3 !== 2 || value === 'unspecified' || value === 'unset') ? raw : null;
+  const inactive = (name, value) => (value === 'unspecified' || value === 'unset')
+    // check-attr prints a filter literally NAMED `unset` or `unspecified` like the state: a configured one is active
+    && (name !== 'filter' || ['smudge', 'process'].every((key) => spawnSync('git', ['-C', root, 'config', '--get', `filter.${value}.${key}`]).status === 1));
+  return attrs.every((value, i) => i % 3 !== 2 || inactive(attrs[i - 1], value)) ? raw : null;
 }
 
 /** Parse --repo, --base and repeatable --exclude; --base is required. */

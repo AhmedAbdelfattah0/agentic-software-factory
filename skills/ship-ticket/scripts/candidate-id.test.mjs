@@ -125,6 +125,18 @@ test('ASTF-159: with core.autocrlf=true an LF work-tree file and a CRLF one both
   assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id);
 });
 
+test('ASTF-159: a filter literally NAMED unset or unspecified is still applied when --tree measures a blob equal to the work-tree bytes', (t) => {
+  for (const name of ['unset', 'unspecified']) {
+    const dir = repo(t);
+    const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });
+    writeFileSync(join(dir, '.gitattributes'), `*.f filter=${name}\n`); writeFileSync(join(dir, 'v.f'), 'reviewed\n');
+    g({}, 'config', `filter.${name}.smudge`, 'tr a-z A-Z');
+    const env = { GIT_INDEX_FILE: join(dir, '.git', 'tmp-index') };
+    g(env, 'read-tree', 'HEAD'); g(env, 'add', '-A');
+    assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id, name);
+  }
+});
+
 test('ASTF-159: with core.fileMode=false the work tree and the written tree still agree on the mode Git records (the base\'s for a tracked path, 100644 for a new one)', (t) => {
   const dir = repo(t);
   const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });

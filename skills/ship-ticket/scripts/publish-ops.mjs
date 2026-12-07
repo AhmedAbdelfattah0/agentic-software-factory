@@ -824,7 +824,8 @@ function healIndex(s, h) {
  * prepare-commit-msg and commit-msg on the message, post-commit after the ref moved) through native `git hook run`, so a hook is never
  * bypassed; a failing hook parks `commit_hook_failed` (its output named), and a hook (or a clean filter, or a concurrent write) that makes the TREE
  * differ from the reviewed candidate parks `commit_tree_mismatch`: the id of the written tree (what a checkout of it yields, smudge
- * filters applied) must equal X before the ref moves. No act marker
+ * filters applied; except a blob that IS the work-tree bytes with no filter, ident or encoding attribute, measured as stored, so
+ * line-ending conversion alone does not count) must equal X before the ref moves. No act marker
  * is needed: a crash after the ref moved leaves HEAD on its one child of the merge base, which the next run ADOPTS; a crash before
  * leaves only a temporary file.
  * -> null (nothing to create: adopt-or-park) | a parked / not_applied verdict | undefined (created; bind it)
