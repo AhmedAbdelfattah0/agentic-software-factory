@@ -25,6 +25,8 @@ export function challengeOwed(E) {
   const r = recompute(E);
   return !r.failed && Boolean(r.cls) && obligations(r.cls, S).debate;
 }
+/** A correction of round `last`: work recorded after it that was not cancelled. Judged by what happened, never by the deviation's id. */
+export const corrects = (S, d, last) => Boolean(d.work) && d.seq > last.seq && (S.repairs ?? []).find((r) => r.id === d.work)?.state !== 'cancelled';
 export const challengeRequestId = (round) => `post-start-${round}`;
 
 /** The next round's answer, verified: the debate's own response verifier, bound to this run's objective and round; an AGREE settles every earlier blocker or major. */
@@ -56,7 +58,7 @@ export function recordChallenge(E, input, { binding, candidate }) {
   const round = (S.challenges?.length ?? 0) + 1;
   const last = S.challenges?.at(-1);
   // a round after requested changes judges their correction: it must be recorded, and no repair (a replacement included) may still be open
-  if (last && !(S.deviations ?? []).some((d) => d.id === `challenge-fix-${last.round}` && d.work)) return no('challenge_correction_open', `round ${last.round} requested changes and no corrective work challenge-fix-${last.round} (a brief) is recorded`);
+  if (last && !(S.deviations ?? []).some((d) => corrects(S, d, last))) return no('challenge_correction_open', `round ${last.round} requested changes and no corrective work (a deviation with a brief) is recorded after it`);
   const unfinished = last && (S.repairs ?? []).find((r) => r.kind === 'deviation' && ['pending', 'running', 'failed'].includes(r.state)); // a replacement is deviation work too; failed unit or RCA repairs are recovered elsewhere
   if (unfinished) return no('challenge_correction_open', `repair ${unfinished.id} is ${unfinished.state}: the next round follows it`);
   const read = readAnswer(S, input.response);
