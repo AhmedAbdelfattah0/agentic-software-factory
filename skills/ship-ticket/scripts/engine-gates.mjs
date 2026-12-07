@@ -26,7 +26,7 @@ import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
+import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
@@ -322,7 +322,8 @@ async function reviewGate(E, input, candidate) {
   if (byGeneration?.g !== undefined) recordRenewal(S, 'review', null, input.review_execution);
   S.review_chain.push(v.record);
   recordDisputes(S, disputes, input.review_execution); // F12a: run-wide and add-only; disputedRefusal reads it
-  if (input.kind === 'original') { S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
+  // ASTF-156: an unpinned run (no S.base, no identity stage) records the merge base the review saw: the merge step binds the proof's range to it
+  if (input.kind === 'original') { const mb = !idAt && S.base == null ? mergeBase(E) : null; S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}), ...(mb ? { merge_base: mb } : {}) }; S.frozen_candidate = candidate; }
   if (input.kind === 'original' && idAt) note(S, 'BASE_FROZEN', { review_execution: input.review_execution, ...idAt.base });
   if (tk) S.test_kinds.freeze_evidence = tk.evidence_id; // informational: no decision reads it (F4/S1/S2 bind through the record)
   if (v.repair) {

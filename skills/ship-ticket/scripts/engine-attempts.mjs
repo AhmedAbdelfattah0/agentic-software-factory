@@ -202,7 +202,7 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !owns(S, p, a.allowed));
+    const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
@@ -349,7 +349,7 @@ function completeRepair(E, repair, a, paths) {
   S.review_chain.push({ review_execution: repair.review_execution, kind: 'repair', old_candidate: repair.old_candidate ?? null,
     new_candidate: c.candidate_id, write_set: [...repair.writes], attempt_id: a.attempt_id });
   note(S, 'REPAIR_RECORDED', { review_execution: repair.review_execution, new_candidate: c.candidate_id });
-  S.freeze = { candidate: c.candidate_id, seq: S.seq, ...(S.freeze?.base ? { base: S.freeze.base } : {}) }; // S-28a: the base of record is kept
+  S.freeze = { candidate: c.candidate_id, seq: S.seq, ...(S.freeze?.base ? { base: S.freeze.base } : {}), ...(S.freeze?.merge_base ? { merge_base: S.freeze.merge_base } : {}) }; // S-28a: the base of record is kept (ASTF-156: and the reviewed merge base; a confirmation reviews no base move)
   S.frozen_candidate = c.candidate_id;
   recordRepaired(E, c.candidate_id, c.paths ?? []); // PR-4b: a succession run records the repaired candidate's manifest (no-op otherwise)
 }
@@ -422,7 +422,7 @@ export function completedValid(E, a, env) {
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
-  return changed.every(p => owns(E.S, p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+  return changed.every(p => owns(E.S, p, a.allowed, a.kind === 'repair' ? a.node : null) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
 }
 
 /**

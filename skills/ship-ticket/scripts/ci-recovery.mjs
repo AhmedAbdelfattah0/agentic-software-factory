@@ -7,15 +7,12 @@
  *   transient    every red item ran no step on no runner, on POSITIVE evidence (merge-ops ciEvidence `not_started`): ONE re-request of
  *                exactly those runs (`ci.rerun`, a merge-ops child, one per head, never replayed whatever it returned; each run and its
  *                jobs are re-read right before its POST), then the head's CI is read again. Still red: diagnosed like any red.
- *   material     the failure's annotations (`path:line: message`) and failed log lines, each normalized (ANSI colour, the runner's
- *                timestamp prefix and runs of white space removed: the volatile parts of an Actions log line), placeholders of an
- *                unreadable log excluded. The diagnosis is shown this text and the recurrence rule reads it.
+ *   material     the failure's annotations (`path:line: message`) and the captured failed log tails: what the diagnosis is shown.
  *   diagnosis    ONE read-only agent op per captured failure (`ci.diagnose`, keyed by the head AND the red evidence; the RCA's strong
  *                route, no new model routing): { class: implementation | test | transient | external, cause, evidence, paths, brief,
- *                signature }. `signature` is quoted VERBATIM from the material (the failing test name or error line; at least
- *                SIGNATURE_MIN characters, never a generic runner line): a correction's signature that is not in the material is an
- *                unreadable reply. A failed provider (its process, or an error envelope printed with exit 0) cools the route and an
- *                alternate is taken; an unreadable reply is retried; the SAME field defect twice Blocks `ci_diagnosis_unreadable`.
+ *                and the recurrence judgment below }. A failed provider (its process, or an error envelope printed with exit 0) cools
+ *                the route and an alternate is taken; an unreadable reply is retried; the SAME field defect twice Blocks
+ *                `ci_diagnosis_unreadable` (a reply whose defect has no recorded field code never counts as the same defect).
  *   external     (or a diagnosed transient of a job that ran: never a blind re-run) parked `ci_external`: the SAME head is read again
  *                on the existing back-off (a later green continues, nothing is journal-Blocked); `run` reports the park, it never spins.
  *   correction   implementation | test: ONE recorded technical deviation (ASTF-133 `run-engine deviate`, authorized_by factory:supervisor,
@@ -23,19 +20,20 @@
  *                may write only them), with a corrective brief, reserved like the supervisor's own deviations. The existing mechanisms
  *                carry it out: drive, the deviation's fresh original review (rx-dev-*), the proof and SHIP_READY of the new candidate,
  *                then publication of a follow-up commit to the SAME PR (publish-ops.mjs) and a new validation of the new head.
- *   recurrence   (BRD 12.8-12.12) decided BEFORE the diagnosis, from the material, never from the model's wording: an earlier corrected
- *                attempt is the same failure when ITS signature appears in the current material. Each attempt records the family it
- *                joined (`chain`: the earlier attempts it was counted with, transitively), so a later reply quoting another line of the
- *                same failure never restarts the count; a failure none of whose earlier signatures appears starts a new family.
- *                Occurrence = the family's size + 1: occurrences 1 and 2 are corrected; the 3rd needs a root-cause analysis with a
- *                materially changed approach (the diagnosis' `rca`, carried in the deviation and judged by its fresh review:
- *                rca_verdict); an RCA naming no changed approach, or ANY recurrence of a family that already had its RCA correction,
- *                Blocks `ci_recovery_no_progress`. Termination: a family is corrected at most three times (the 3rd with its RCA) and
- *                its next occurrence Blocks; the same head red after its own correction Blocks; a head with none of the earlier
- *                signatures is a genuinely new failure and is fixed (BRD 12.11). No task-wide cap.
+ *   recurrence   (BRD 12.8-12.12) the engine's review identity convention (gate.mjs reviewJudgment): the candidates are the earlier
+ *                CORRECTED attempts of this ticket whose failing checks intersect this failure's. The diagnosis is shown each candidate
+ *                identity with its causes and correction briefs, and a correction must answer `repeats: "<identity>"` (the same
+ *                underlying failure; then `same_approach: true|false`, a rewording being the same approach) or `distinct: true`. A
+ *                missing or unknown answer is an unreadable reply. Identity is the repeated one's, else the attempt's own
+ *                (`ci-<head 12>`), so rewording never resets a count and a genuinely new failure starts at 1 (BRD 12.11). The run of
+ *                one approach is counted as the engine does (findingRecurrence: `same_approach: false` starts a new run); its 3rd
+ *                occurrence needs a root-cause analysis with a materially changed approach (the diagnosis' `rca`, carried in the
+ *                deviation and judged by its fresh review: rca_verdict). An RCA naming no changed approach, or ANY repeat of an
+ *                identity that already had its RCA correction, Blocks `ci_recovery_no_progress`; the same head red after its own
+ *                correction Blocks. Termination rests on that judgment, as in the engine's review loop; there is no task-wide cap.
  * Refusals (this ticket alone is Blocked, others continue): a CI definition path outside the approved write set (case-insensitive,
- * `ci_correction_protected_path`), an EXISTING file outside the approved write set (existence read from the published head's tree;
- * only genuinely new files are added, `ci_correction_out_of_scope`), a RED spec on a run that cannot re-establish RED after the
+ * `ci_correction_protected_path`), an EXISTING file outside the approved write set (existence read from the published head's tree, in
+ * any letter case; only genuinely new files are added, `ci_correction_out_of_scope`), a RED spec on a run that cannot re-establish RED after the
  * implementation (`ci_correction_red_spec`), a correction spanning nodes (`ci_correction_unsupported`), and no progress
  * (`ci_recovery_no_progress`). Decisions are read from the engine state (S.deviations) and the journal, never from elapsed time.
  */
@@ -73,20 +71,9 @@ export function failedOf(ev) {
   return String(f?.detail ?? '').split(',').map((x) => x.trim()).filter(Boolean).sort();
 }
 
-/** The least length of a normalized signature: a shorter quote ("error", "FAIL") would make unrelated failures one family. */
-export const SIGNATURE_MIN = 12;
-const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
-const STAMP = /^\uFEFF?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s?/; // the Actions runner's per-line timestamp prefix
-/** One material line, normalized: no ANSI colour, no runner timestamp prefix, white space collapsed (the volatile parts of a log line). */
-export const normLine = (x) => String(x).replace(ANSI, '').replace(STAMP, '').replace(/\s+/g, ' ').trim();
-/** Runner boilerplate that every failed job prints: never a failure's identity. */
-const GENERIC = /^(?:##\[error\]\s*)?(?:error:?\s*)?(?:process completed with exit code \d+|the operation was canceled|command failed with exit code \d+)\.?$/i;
-const PLACEHOLDER = /^\((?:log )?unreadable\b/; // the supervisor's own text for a log it could not read: never failure material
-
 /**
- * What the diagnosis is shown of a red capture, and what the recurrence rule reads: { annotations: [line], logs: [{ name, lines }],
- * lines: [every normalized line] }. Annotations are `path:line: message` (bounded); logs are the captured failed-job tails (merge-ops
- * ciEvidence, each at most 16 KiB), named by file basename (the job id).
+ * What the diagnosis is shown of a red capture: { annotations: [line], logs: [{ name, text }] }. Annotations are `path:line: message`
+ * (bounded); logs are the captured failed-job tails (merge-ops ciEvidence, each at most 16 KiB), named by file basename (the job id).
  */
 export function materialOf(ev) {
   const e = ev?.result?.ci_evidence ?? {};
@@ -95,21 +82,14 @@ export function materialOf(ev) {
   try {
     for (const f of readdirSync(join(dir, 'annotations')).sort()) for (const raw of readLines(join(dir, 'annotations', f), PROMPT_ANNOTATIONS)) {
       let x; try { x = JSON.parse(raw); } catch { x = null; }
-      const line = normLine(isObj(x) ? `${x.path ?? '?'}:${x.start_line ?? '?'}: ${x.message ?? ''}` : raw);
-      if (line) annotations.push(line);
+      annotations.push(isObj(x) ? `${x.path ?? '?'}:${x.start_line ?? '?'}: ${x.message ?? ''}` : raw);
     }
   } catch { /* none */ }
   const logs = (Array.isArray(e.logs) ? e.logs : []).map((f) => {
-    let x = ''; try { x = readFileSync(f, 'utf8'); } catch { x = ''; }
-    return { name: basename(String(f)), lines: x.split(/\r?\n/).map(normLine).filter((l) => l && !PLACEHOLDER.test(l)) };
+    let text = ''; try { text = readFileSync(f, 'utf8'); } catch { text = ''; }
+    return { name: basename(String(f)), text };
   });
-  const ann = annotations.slice(0, PROMPT_ANNOTATIONS);
-  return { annotations: ann, logs, lines: [...ann, ...logs.flatMap((l) => l.lines)] };
-}
-/** Whether `sig` (a diagnosis' signature) appears in `material`: normalized, long enough, not runner boilerplate, inside one line. */
-export function carries(material, sig) {
-  const s = normLine(str(sig));
-  return s.length >= SIGNATURE_MIN && !GENERIC.test(s) && material.lines.some((l) => l.includes(s));
+  return { annotations: annotations.slice(0, PROMPT_ANNOTATIONS), logs };
 }
 
 /** The key of the captured red evidence (red check runs, run attempts, jobs, the material shown): a diagnosis is bound to it, not only to the head. */
@@ -124,10 +104,11 @@ export function evidenceKey(ev, material = materialOf(ev)) {
 
 /**
  * A diagnosis reply, validated: -> { ok, d } | { ok: false, code, reason }. `code` names the defective FIELD (a stable identity for
- * "the same defect twice"); `reason` is diagnostic text. `rca`: the reply owes a root-cause analysis (BRD 12.9). `material`: the
- * failure's material (materialOf), in which a correction's signature must appear.
+ * "the same defect twice"); `reason` is diagnostic text. `identities`: the candidate identities (recurrenceCandidates): a correction
+ * answers `repeats` one of them (with `same_approach`) or `distinct: true`; with none, it may not claim a repeat. An `rca` reply
+ * ({ why_earlier_failed, changed_approach }, both non-empty) is read as given; whether it is owed is the caller's (BRD 12.9).
  */
-export function readDiagnosis(raw, { rca = false, material = { lines: [] } } = {}) {
+export function readDiagnosis(raw, { identities = [] } = {}) {
   const no = (code, reason) => ({ ok: false, code, reason });
   if (!isObj(raw)) return no('reply', 'the reply is not a JSON object');
   if (!CI_CLASSES.includes(raw.class)) return no('class', `class ${JSON.stringify(raw.class ?? null)} is not one of ${CI_CLASSES.join(', ')}`);
@@ -140,12 +121,17 @@ export function readDiagnosis(raw, { rca = false, material = { lines: [] } } = {
     const paths = neededPaths(d.paths);
     if (!paths.length || paths.length !== d.paths.length) return no('paths', 'a correction names exact repository-relative paths (no glob, directory step or absolute path)');
     d.paths = paths;
-    if (!carries(material, raw.signature)) return no('signature', `the signature ${JSON.stringify(str(raw.signature).slice(0, 200))} is not quoted verbatim from the failure's annotations or log lines (at least ${SIGNATURE_MIN} characters, not a generic runner line)`);
-    d.signature = normLine(raw.signature);
-    if (rca) {
-      const why = str(raw.rca?.why_earlier_failed).trim(), changed = str(raw.rca?.changed_approach).trim();
-      d.rca = why && changed ? { why_earlier_failed: why, changed_approach: changed } : null; // none: no progress (the caller Blocks)
+    // the recurrence judgment (gate.mjs reviewJudgment): repeats a known identity, or distinct; never both, never an unknown identity
+    const repeats = raw.repeats, distinct = raw.distinct === true;
+    if (repeats !== undefined && !(typeof repeats === 'string' && identities.includes(repeats))) return no('identity', `repeats ${JSON.stringify(repeats)} names no earlier corrected failure (${identities.length ? identities.join(', ') : 'there is none'})`);
+    if (repeats !== undefined && distinct) return no('identity', 'a reply says either repeats or distinct, not both');
+    if (identities.length && repeats === undefined && !distinct) return no('identity', `say repeats: "<identity>" (the same underlying failure as one of ${identities.join(', ')}) or distinct: true`);
+    if (repeats !== undefined) {
+      if (typeof raw.same_approach !== 'boolean') return no('same_approach', 'a repeated failure records same_approach: true|false (is this correction the SAME approach as the earlier ones? a rewording is the same)');
+      Object.assign(d, { repeats, same_approach: raw.same_approach });
     }
+    const why = str(raw.rca?.why_earlier_failed).trim(), changed = str(raw.rca?.changed_approach).trim();
+    d.rca = why && changed ? { why_earlier_failed: why, changed_approach: changed } : null; // none, when owed: no progress (the caller Blocks)
   }
   return { ok: true, d };
 }
@@ -178,46 +164,72 @@ export function correctionShape(S, paths, { exists = () => false } = {}) {
 }
 
 /**
- * Which of `paths` exist in commit `head`'s tree (a short read of the object store: an ignored or untracked file of the work tree is
- * not "at the published head"): a Set, or null when the tree could not be read (never read as "absent").
+ * Which of `paths` exist in commit `head`'s tree (a read of the object store: an ignored or untracked file of the work tree is not "at the
+ * published head"), compared in ANY letter case: a path differing only in case from a file of the head is that file on a case-insensitive
+ * checkout, never a new one. A Set of the given paths, or null when the tree could not be read (never read as "absent").
  */
 export function headPaths(worktree, head, paths) {
   if (!paths.length) return new Set();
-  const r = spawnSync('git', ['-C', worktree, '--literal-pathspecs', 'ls-tree', '-z', '--name-only', head, '--', ...paths], { encoding: 'utf8', timeout: 30000 });
+  const r = spawnSync('git', ['-C', worktree, 'ls-tree', '-r', '-z', '--name-only', head], { encoding: 'utf8', timeout: 30000, maxBuffer: 256 * 1024 * 1024 });
   if (r.status !== 0 || r.error) return null;
-  return new Set(r.stdout.split('\0').filter(Boolean));
+  const tree = new Set(r.stdout.split('\0').filter(Boolean).map((p) => p.toLowerCase()));
+  return new Set(paths.filter((p) => tree.has(String(p).toLowerCase())));
 }
 
 function readLines(file, max) {
   try { return readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(0, max); } catch { return []; }
 }
 
-/** The diagnosis prompt: the failure evidence of this head and every earlier attempt of the ticket. */
-function diagnosisPrompt(t, S, pub, ev, earlier, rca, material) {
+/**
+ * ASTF-156 (BRD 12.8-12.11): this ticket's earlier CORRECTED attempts (diagnosis ops of other heads whose correction was recorded), by
+ * identity in journal order: { groups: Map<identity, { identity, attempts, run, rca_done }>, candidates: [group] }. `run` counts the
+ * trailing attempts of one approach as gate.mjs findingRecurrence does (`same_approach: false` starts a new run); `candidates` are the
+ * identities one of whose attempts failed a check this failure (`failing`) also fails.
+ */
+export function recurrenceOf(ops, key, H, failing) {
+  const corrected = new Set(ops.filter((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded').map((o) => o.diagnosis_op));
+  const groups = new Map();
+  for (const o of ops) {
+    if (o.ticket !== key || o.op !== DIAGNOSE_OP || !corrected.has(o.op_id) || !isObj(o.diagnosis) || o.head === H) continue;
+    const id = typeof o.identity === 'string' ? o.identity : deviationIdOf(String(o.head ?? ''));
+    const g = groups.get(id) ?? { identity: id, attempts: [], run: 0, rca_done: false };
+    g.attempts.push(o);
+    g.run = o.diagnosis.same_approach === false ? 1 : g.run + 1;
+    g.rca_done ||= Boolean(o.diagnosis.rca);
+    groups.set(id, g);
+  }
+  const hit = new Set(failing);
+  return { groups, candidates: [...groups.values()].filter((g) => g.attempts.some((o) => (o.failing ?? []).some((f) => hit.has(f)))) };
+}
+
+/** The diagnosis prompt: the failure evidence of this head and the candidate identities it may repeat. */
+function diagnosisPrompt(t, S, pub, ev, candidates, material) {
   const e = ev.result?.ci_evidence ?? {};
-  const logs = material.logs.map((l) => { const x = l.lines.join('\n'); return `--- ${l.name}\n${x.length > PROMPT_LOG_BYTES ? x.slice(-PROMPT_LOG_BYTES) : x}`; });
+  const logs = material.logs.map((l) => `--- ${l.name}\n${l.text.length > PROMPT_LOG_BYTES ? l.text.slice(-PROMPT_LOG_BYTES) : l.text}`);
   const writes = Object.fromEntries(Object.entries(S?.nodes ?? {}).map(([id, n]) => [id, n.writes ?? []]));
   const reds = Object.entries(S?.nodes ?? {}).flatMap(([, n]) => (n.redSpecs ?? []).map((sp) => sp.file));
+  const shown = candidates.map((g) => ({ identity: g.identity, occurrences: g.attempts.length, run_of_one_approach: g.run, rca_done: g.rca_done,
+    attempts: g.attempts.map((o) => ({ head: o.head, failing: o.failing ?? [], class: o.diagnosis.class, cause: o.diagnosis.cause, approach: o.diagnosis.brief ?? null,
+      ...(typeof o.diagnosis.same_approach === 'boolean' ? { same_approach: o.diagnosis.same_approach } : {}), ...(o.diagnosis.rca ? { rca: o.diagnosis.rca } : {}) })) }));
   return [`# ship-ticket CI failure diagnosis: ticket ${t.key}, run ${t.run_id} (leg ci_diagnosis)`,
     `The required CI of the published head ${pub.head_sha} (PR ${pub.repo}#${pub.number}, base ${pub.base}) is red. You are read-only: diagnose, change nothing.`,
     `Failing checks: ${JSON.stringify(failedOf(ev))}.`,
     `Failed jobs (steps executed, failed steps): ${JSON.stringify(e.jobs ?? [])}.`,
     `Annotations:\n${material.annotations.length ? material.annotations.join('\n') : 'none'}`,
-    `Failed job log lines (normalized: no colour codes, no timestamps):\n${logs.length ? logs.join('\n') : '(none captured)'}`,
+    `Failed job logs (tails):\n${logs.length ? logs.join('\n') : '(none captured)'}`,
     `The approved write set by node: ${JSON.stringify(writes)}. RED specs (failing-first evidence): ${JSON.stringify(reds)}. A correction may edit files of ONE node's write set and add new files; it names every file it changes.`,
-    `Earlier correction attempts of this ticket (${earlier.length}), with the brief each correction was given: ${JSON.stringify(earlier)}.`,
-    ...(rca ? [`ROOT-CAUSE ANALYSIS REQUIRED: this failure has now occurred ${rca} times (the earlier attempts whose signature appears in this failure's material: ${JSON.stringify(rcaOf(earlier))}); their corrections did not hold. Find why they failed and name a MATERIALLY changed approach (restating an earlier correction in other words is not a change), in "rca": { "why_earlier_failed": string, "changed_approach": string }. If no changed approach exists, leave "rca" empty.`] : []),
+    candidates.length
+      ? `Earlier CORRECTED failures of this ticket that failed one of these checks, by identity, with each correction's cause and approach (its brief): ${JSON.stringify(shown)}. For "implementation" or "test", judge whether this failure is the SAME underlying failure (its behaviour and cause, never its wording) as one of them: say "repeats": "<identity>" and "same_approach": true|false (is the correction you propose the same approach as that identity's earlier corrections? the same fix in other words is the same approach), or "distinct": true. A repeat that makes this the ${RCA_OCCURRENCE}rd occurrence of one approach (run_of_one_approach + 1 with same_approach true) requires a ROOT-CAUSE ANALYSIS: find why the earlier corrections failed and name a MATERIALLY changed approach in "rca": { "why_earlier_failed": string, "changed_approach": string }; if no changed approach exists, leave "rca" empty. An identity whose rca_done is true has had its root-cause correction.`
+      : 'This ticket has no earlier corrected failure of these checks: a correction says "distinct": true (or nothing).',
     'Classify the cause: "implementation" (the change under review is wrong), "test" (a test of this change is wrong, not the product), "transient" (infrastructure flakiness: a re-run might pass) or "external" (outside this change: a service, a secret, a quota, the base branch, CI configuration). Never propose weakening, skipping or deleting a check or test to make CI pass, and never a CI definition change (.github/** and the like): name the cause external instead.',
-    `For "implementation" or "test", "signature" is ONE failing line quoted VERBATIM from the annotations or log lines above (at least ${SIGNATURE_MIN} characters: the failing test's name or the assertion or error message that identifies THIS failure, never a generic runner line such as "Process completed with exit code 1"). It is how a recurrence of this failure is recognized; a signature that is not in the text above makes the reply unreadable.`,
-    `Reply with ONLY JSON { "class": "implementation" | "test" | "transient" | "external", "cause": string, "evidence": [string] (quote the log line or annotation that shows it), "paths": [string] (the exact files a correction changes; empty unless implementation or test), "brief": string (the corrective instruction for the builder: what to change and how it is verified), "signature": string${rca ? ', "rca": { "why_earlier_failed": string, "changed_approach": string }' : ''} }.`, ''].join('\n\n');
+    `Reply with ONLY JSON { "class": "implementation" | "test" | "transient" | "external", "cause": string, "evidence": [string] (quote the log line or annotation that shows it), "paths": [string] (the exact files a correction changes; empty unless implementation or test), "brief": string (the corrective instruction for the builder: what to change and how it is verified)${candidates.length ? ', "repeats": "<identity>", "same_approach": boolean | "distinct": true, "rca": { "why_earlier_failed": string, "changed_approach": string }' : ', "distinct": true'} }.`, ''].join('\n\n');
 }
-const rcaOf = (earlier) => earlier.filter((x) => x.same_failure).map((x) => x.signature);
 
 /** The corrective brief (deterministic bytes: the deviation binds its digest; a re-record writes the same file). */
 function briefText(t, pub, failed, d, ev) {
   return [`# CI correction ${deviationIdOf(pub.head_sha)} for ${t.key} (run ${t.run_id})`, '',
     `The required CI of the published head ${pub.head_sha} failed: ${failed.join(', ')}. Diagnosis ${ev}: ${d.class}.`, '',
-    `Cause: ${d.cause}`, '', `Failure signature (the line that must no longer fail): ${d.signature}`, '', 'Evidence:', ...d.evidence.map((x) => `- ${x}`), '',
+    `Cause: ${d.cause}`, '', 'Evidence:', ...d.evidence.map((x) => `- ${x}`), '',
     ...(d.rca ? ['Root-cause analysis (the earlier corrections of this failure did not hold):', `- why they failed: ${d.rca.why_earlier_failed}`, `- the changed approach: ${d.rca.changed_approach}`, ''] : []),
     `Files (the only files you may write): ${d.paths.join(', ')}`, '', 'Correction:', d.brief, '',
     'Keep every check and test meaningful: never weaken, skip or delete one to make CI pass.', ''].join('\n');
@@ -257,35 +269,20 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   if (rr && rr.trigger === ev.op_id) return { ci_recheck: 'after_rerun', rerun: rr.result?.outcome ?? null, ...(await io.recheck()) };
   if (!rr && e.not_started === true && Array.isArray(e.rerun_targets) && e.rerun_targets.length) return { ci_rerun: await io.rerun({ runs: e.rerun_targets, trigger: ev.op_id }) };
   // (still red after the one re-request, or a red that ran: diagnosed)
-  // ---- recurrence (BRD 12.8-12.12), decided from the material before any diagnosis: an earlier CORRECTED attempt is this failure when
-  // its signature appears here; the family is every attempt counted with it (its recorded `chain`), so another quoted line of the
-  // same failure never restarts the count, and a failure with none of the earlier signatures is new
+  // ---- recurrence (BRD 12.8-12.12) by identity, the engine's convention: the diagnosis judges whether this failure repeats a candidate
   const material = materialOf(ev);
-  const corrected = new Set(Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded').map((o) => o.diagnosis_op));
-  const diags = Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === DIAGNOSE_OP);
-  const prior = diags.filter((o) => corrected.has(o.op_id) && isObj(o.diagnosis) && typeof o.diagnosis.signature === 'string' && o.head !== H);
-  const rootOf = (o) => (Array.isArray(o.chain) && o.chain.length ? o.chain[0] : o.op_id);
-  const roots = new Set(prior.filter((o) => carries(material, o.diagnosis.signature)).map(rootOf));
-  const family = prior.filter((o) => roots.has(rootOf(o)));
-  const rcaDone = family.find((o) => o.diagnosis.rca);
-  // the failure its root-cause correction addressed is here again: that correction did not hold (no diagnosis is needed to see it)
-  if (rcaDone) return block('ci_recovery_no_progress', `the failure ${JSON.stringify(rcaDone.diagnosis.signature)} recurred after its root-cause correction (head ${rcaDone.head}): ${failed.join(', ')}`, { op_id: rcaDone.op_id });
-  const occurrence = family.length + 1, rca = occurrence >= RCA_OCCURRENCE ? occurrence : 0;
+  const { groups, candidates } = recurrenceOf(Object.values(J.doc.ops), key, H, failed);
   // ---- diagnosis: one read-only agent op per captured failure (head + evidence); a failed provider or one unreadable reply is retried, paced
   const base = `h${H}.e${evidenceKey(ev, material)}`;
-  const mine = diags.filter((o) => o.gen === base || o.gen.startsWith(`${base}.`));
+  const mine = Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === DIAGNOSE_OP && (o.gen === base || o.gen.startsWith(`${base}.`)));
   const cur = mine.at(-1) ?? null;
-  const inFamily = new Set(family.map((o) => o.op_id));
-  // the earlier corrections, each with the brief ITS diagnosis gave (the record, never a file read back)
-  const earlier = prior.map((o) => ({ head: o.head, failing: o.failing ?? [], signature: o.diagnosis.signature, same_failure: inFamily.has(o.op_id), class: o.diagnosis.class,
-    cause: o.diagnosis.cause, paths: o.diagnosis.paths ?? [], brief: o.diagnosis.brief ?? null, ...(o.diagnosis.rca ? { rca: o.diagnosis.rca } : {}) }));
   // the RCA's route choice (ASTF-141): a diagnosis whose provider or process failed cools its route, an alternate is taken at once
   const launchDiag = async (gen) => {
     const pick = ctx.strongRoute(S, mine.filter((o) => o.state === 'recorded' && ctx.agentFailed(o)), ctx.deps.now());
     if (pick.refused) return block('review_route_refused', `ci diagnosis: ${pick.refused}`);
     if (!pick.route) return { parked: 'provider_failed', leg: 'ci-diagnose', retry_after_ms: pick.retry_after_ms };
-    return { ci_diagnosis: await ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, earlier, rca, material),
-      route: pick.route, ...(pick.requested ? { requested: pick.requested } : {}), record: { head: H, failing: failed, occurrence, chain: family.map((o) => o.op_id), evidence_op: ev.op_id } }) };
+    return { ci_diagnosis: await ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, candidates, material),
+      route: pick.route, ...(pick.requested ? { requested: pick.requested } : {}), record: { head: H, failing: failed, candidates: candidates.map((g) => g.identity), evidence_op: ev.op_id } }) };
   };
   if (!cur) return launchDiag(base);
   if (cur.state !== 'recorded') return { waiting: 'ci diagnosis live', op_id: cur.op_id };
@@ -294,15 +291,32 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   if (ctx.agentFailed(cur)) return launchDiag(`${base}.a${mine.length + 1}`);
   let d = cur.diagnosis ?? null;
   if (!d && !cur.unreadable) {
-    const r = readDiagnosis(ctx.agentJson(cur), { rca: Boolean(rca), material });
-    if (r.ok) d = J.doc.ops[cur.op_id].diagnosis = r.d; // the validated reply, on its own recorded op (later attempts read it as an earlier attempt)
-    else Object.assign(J.doc.ops[cur.op_id], { unreadable: r.reason, unreadable_code: r.code });
+    // the identities this diagnosis was SHOWN (its launch record), never a set that changed since
+    const shownIds = Array.isArray(cur.candidates) ? cur.candidates : candidates.map((g) => g.identity);
+    const r = readDiagnosis(ctx.agentJson(cur), { identities: shownIds });
+    if (r.ok) {
+      const g = r.d.repeats ? groups.get(r.d.repeats) : null;
+      // the run of one approach (gate.mjs findingRecurrence): a repeat with the same approach extends it, a changed approach starts a new one
+      const run = g ? (r.d.same_approach === false ? 1 : g.run + 1) : 1;
+      if (run < RCA_OCCURRENCE) r.d.rca = null; // an RCA is owed (and carried) only at the 3rd occurrence of one approach
+      // the validated reply and its identity, on its own recorded op (later attempts read it as an earlier attempt)
+      Object.assign(J.doc.ops[cur.op_id], { diagnosis: r.d, identity: g ? g.identity : deviationIdOf(H), occurrence: g ? g.attempts.length + 1 : 1, run });
+      d = r.d;
+    } else Object.assign(J.doc.ops[cur.op_id], { unreadable: r.reason, unreadable_code: r.code });
     await J.commit();
   }
-  // an unreadable reply is retried on the provider pacing; the SAME field defect twice Blocks (a model that cannot answer that part of the contract)
-  if (!d) return mine.filter((o) => o.unreadable_code === cur.unreadable_code).length >= 2 ? block('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
+  // an unreadable reply is retried on the provider pacing; the SAME field defect twice Blocks (a model that cannot answer that part of the
+  // contract). Only a recorded field code compares: a reply without one (an older record) or a provider failure is never "the same defect"
+  if (!d) {
+    const code = cur.unreadable_code;
+    return typeof code === 'string' && mine.filter((o) => o.unreadable_code === code).length >= 2 ? block('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
+  }
   if (['external', 'transient'].includes(d.class)) return park('ci_external', `${d.class}: ${d.cause}`);
-  if (rca && !d.rca) return block('ci_recovery_no_progress', `the failure ${failed.join(', ')} occurred ${occurrence} times and its root-cause analysis names no changed approach`, { op_id: cur.op_id });
+  const me = J.doc.ops[cur.op_id], occurrence = me.occurrence ?? 1;
+  // the failure its root-cause correction addressed is here again: that correction did not hold
+  const rcaDone = d.repeats ? groups.get(d.repeats)?.rca_done : false;
+  if (rcaDone) return block('ci_recovery_no_progress', `the failure ${d.repeats} recurred after its root-cause correction: ${failed.join(', ')}`, { op_id: cur.op_id });
+  if ((me.run ?? 1) >= RCA_OCCURRENCE && !d.rca) return block('ci_recovery_no_progress', `the failure ${me.identity} occurred ${me.run} times with one approach and its root-cause analysis names no changed approach`, { op_id: cur.op_id });
   // ---- correction: one recorded technical deviation (ASTF-133) of the diagnosis' exact paths, idempotent by its id
   let listed; // the published head's TREE, read once and only for a path no node owns (an ignored or untracked file is not in it)
   const exists = (p) => { if (listed === undefined) listed = headPaths(t.worktree, H, d.paths); return listed ? listed.has(p) : null; };

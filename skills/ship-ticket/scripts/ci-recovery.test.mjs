@@ -10,53 +10,41 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, existsSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { readDiagnosis, correctionShape, isCiDefinition, failedOf, deviationIdOf, evidenceKey, materialOf, carries, normLine, headPaths, SIGNATURE_MIN, ciRecover, DIAGNOSE_OP, CORRECT_OP } from './ci-recovery.mjs';
+import { readDiagnosis, correctionShape, isCiDefinition, failedOf, deviationIdOf, evidenceKey, materialOf, headPaths, ciRecover, DIAGNOSE_OP, CORRECT_OP } from './ci-recovery.mjs';
 import { ciEvidence, runRerun, rerunSettled, rerunMarker, INPUT_SCHEMA } from './merge-ops.mjs';
 import { opId } from './supervisor-journal.mjs';
 
 const tmp = (t) => { const d = realpathSync(mkdtempSync(join(tmpdir(), 'ci-rec-'))); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 const HEAD = 'a'.repeat(40);
 
-const M = (...lines) => ({ lines }); // a material with these (already normalized) lines
-const SIG = 'expected 2, got 1';
-
-test('readDiagnosis: one of four classes; a correction needs evidence, a brief, exact paths and a signature quoted from the material; an RCA, when owed, names why and a changed approach; a defect is named by a stable field code', () => {
-  const ok = { class: 'implementation', cause: 'c', evidence: ['line'], paths: ['src/a.js'], brief: 'fix', signature: SIG };
-  const mat = M('not ok 1 - adds', `AssertionError: ${SIG}`);
-  assert.deepEqual(readDiagnosis(ok, { material: mat }), { ok: true, d: { ...ok } });
-  assert.equal(readDiagnosis({ class: 'external', cause: 'registry down' }).ok, true, 'external needs no paths and no signature');
-  for (const [bad, code] of [[{ ...ok, class: 'flaky' }, 'class'], [{ ...ok, cause: ' ' }, 'cause'], [{ ...ok, evidence: [] }, 'evidence'],
+test('readDiagnosis: one of four classes; a correction needs evidence, a brief and exact paths, and answers the recurrence judgment (repeats a shown identity with same_approach, or distinct); a missing or unknown answer is unreadable; a defect is named by a stable field code', () => {
+  const ok = { class: 'implementation', cause: 'c', evidence: ['line'], paths: ['src/a.js'], brief: 'fix' };
+  assert.deepEqual(readDiagnosis(ok), { ok: true, d: { ...ok, rca: null } }, 'no candidate: nothing to repeat');
+  assert.equal(readDiagnosis({ class: 'external', cause: 'registry down' }, { identities: ['ci-1'] }).ok, true, 'external needs no paths and no identity answer');
+  const ids = { identities: ['ci-111111111111'] };
+  for (const [bad, code, opts] of [[{ ...ok, class: 'flaky' }, 'class'], [{ ...ok, cause: ' ' }, 'cause'], [{ ...ok, evidence: [] }, 'evidence'],
     [{ ...ok, brief: '' }, 'brief'], [{ ...ok, paths: [] }, 'paths'], [{ ...ok, paths: ['src/*.js'] }, 'paths'], [{ ...ok, paths: ['../x'] }, 'paths'],
-    [{ ...ok, paths: ['/etc/x'] }, 'paths'], [null, 'reply'], ['text', 'reply'], [{ ...ok, signature: undefined }, 'signature'],
-    [{ ...ok, signature: 'expected 3, got 1' }, 'signature'], [{ ...ok, signature: 'adds' }, 'signature']]) {
-    const r = readDiagnosis(bad, { material: mat });
+    [{ ...ok, paths: ['/etc/x'] }, 'paths'], [null, 'reply'], ['text', 'reply'],
+    [ok, 'identity', ids], [{ ...ok, repeats: 'ci-999999999999', same_approach: true }, 'identity', ids], [{ ...ok, repeats: 'ci-111111111111', distinct: true, same_approach: true }, 'identity', ids],
+    [{ ...ok, repeats: 'ci-111111111111' }, 'same_approach', ids], [{ ...ok, repeats: 'ci-111111111111', same_approach: true }, 'identity']]) {
+    const r = readDiagnosis(bad, opts);
     assert.deepEqual([r.ok, r.code], [false, code], JSON.stringify(bad));
   }
-  assert.equal(readDiagnosis({ ...ok, signature: 'expected   2,\tgot 1' }, { material: mat }).d.signature, SIG, 'white space is normalized, the words are verbatim');
-  assert.equal(readDiagnosis({ ...ok, repeats: 'abc', same_finding: false }, { material: mat }).d.repeats, undefined, 'the model\'s own repeat claim is not read: recurrence is the material\'s');
+  assert.deepEqual(readDiagnosis({ ...ok, repeats: 'ci-111111111111', same_approach: false }, ids).d, { ...ok, repeats: 'ci-111111111111', same_approach: false, rca: null });
+  assert.equal(readDiagnosis({ ...ok, distinct: true }, ids).ok, true);
   const rca = { why_earlier_failed: 'w', changed_approach: 'c' };
-  assert.deepEqual(readDiagnosis({ ...ok, rca }, { rca: true, material: mat }).d.rca, rca);
-  assert.equal(readDiagnosis({ ...ok, rca: { why_earlier_failed: 'w' } }, { rca: true, material: mat }).d.rca, null, 'no changed approach: none');
+  assert.deepEqual(readDiagnosis({ ...ok, rca }).d.rca, rca);
+  assert.equal(readDiagnosis({ ...ok, rca: { why_earlier_failed: 'w' } }).d.rca, null, 'no changed approach: none');
 });
 
-test('material: annotations as path:line: message and failed log lines, normalized (no ANSI colour, no runner timestamp prefix); an unreadable-log placeholder, runner boilerplate and a too-short quote are never a signature', (t) => {
+test('material: annotations as path:line: message and the captured failed log tails, as written; the evidence key binds the captured attempt and the content shown', (t) => {
   const dir = tmp(t), input = join(dir, 'in.json');
   mkdirSync(join(`${input}.ci`, 'annotations'), { recursive: true }); mkdirSync(join(`${input}.ci`, 'logs'), { recursive: true });
   writeFileSync(join(`${input}.ci`, 'annotations', '501.jsonl'), JSON.stringify({ path: 'a.txt', start_line: 3, message: 'expected 2, got 1' }) + '\n');
-  const log = join(`${input}.ci`, 'logs', '77.txt'), dead = join(`${input}.ci`, 'logs', '78.txt');
-  writeFileSync(log, '2026-12-01T10:00:00.1234567Z \x1b[31mnot ok 1 - adds the second item\x1b[0m\n2026-12-01T10:00:01.0000000Z ##[error]Process completed with exit code 1.\n');
-  writeFileSync(dead, '(log unreadable: gh: Not Found (HTTP 404))');
-  const ev = { files: { input }, result: { ci_evidence: { failed: ['test'], logs: [log, dead] } } };
-  const m = materialOf(ev);
-  assert.deepEqual(m.annotations, ['a.txt:3: expected 2, got 1']);
-  assert.deepEqual(m.logs.map((l) => [l.name, l.lines]), [['77.txt', ['not ok 1 - adds the second item', '##[error]Process completed with exit code 1.']], ['78.txt', []]], 'the log named by its basename (the job id)');
-  assert.equal(carries(m, '2026-12-09T23:59:59.9999999Z not ok 1 - adds the second item'), true, 'another run\'s timestamp prefix is the same line');
-  assert.equal(carries(m, 'expected 2, got 1'), true);
-  assert.equal(carries(m, '##[error]Process completed with exit code 1.'), false, 'runner boilerplate identifies no failure');
-  assert.equal(carries(m, 'log unreadable: gh: Not Found'), false, 'the supervisor\'s placeholder is not failure material');
-  assert.equal(carries(m, 'not ok 1'), false, `shorter than ${SIGNATURE_MIN} characters`);
-  assert.equal(normLine('  a\t b  '), 'a b');
-  // the evidence key binds the captured attempt and the content shown
+  const log = join(`${input}.ci`, 'logs', '77.txt');
+  writeFileSync(log, 'not ok 1 - adds the second item\n');
+  const m = materialOf({ files: { input }, result: { ci_evidence: { failed: ['test'], logs: [log] } } });
+  assert.deepEqual(m, { annotations: ['a.txt:3: expected 2, got 1'], logs: [{ name: '77.txt', text: 'not ok 1 - adds the second item\n' }] }, 'the log named by its basename (the job id)');
   const e = (over = {}) => ({ result: { ci_evidence: { failed: ['test'], jobs: [{ id: 1 }], checks: [{ id: 501 }], run_attempts: [{ id: 9, attempt: 1 }], ...over } } });
   const k1 = evidenceKey(e(), { annotations: [], logs: [] });
   assert.equal(k1, evidenceKey(e(), { annotations: [], logs: [] }));
@@ -102,6 +90,7 @@ test('headPaths: existence is read from the head COMMIT\'s tree (an ignored or u
   const H = g('rev-parse', 'HEAD');
   writeFileSync(join(dir, 'ignored.js'), 'i'); writeFileSync(join(dir, 'untracked.js'), 'u');
   assert.deepEqual([...headPaths(dir, H, ['src/a.js', 'ignored.js', 'untracked.js', 'src/new.js', '*.js'])], ['src/a.js'], 'a pathspec is literal: * matches nothing');
+  assert.deepEqual([...headPaths(dir, H, ['SRC/A.js', 'src/A.JS'])], ['SRC/A.js', 'src/A.JS'], 'a path differing only in letter case from a file of the head is that file, never new (read from the object store, whatever the file system)');
   assert.equal(headPaths(dir, 'f'.repeat(40), ['src/a.js']), null);
   assert.equal(headPaths(join(dir, 'nope'), H, ['src/a.js']), null);
 });
@@ -132,6 +121,7 @@ test('ciEvidence: not_started only on positive evidence for EVERY red item; re-r
   const startup = ciEvidence(gh, 'o/r', capture(t, { '5-2': [] }), red([], [{ id: 5, name: 'ci', run_attempt: 2 }]));
   assert.deepEqual([startup.not_started, startup.rerun_targets], [true, [{ id: 5, attempt: 2 }]], 'a red run whose captured job list is empty (startup_failure)');
   assert.equal(ciEvidence(gh, 'o/r', capture(t, {}), red([], [{ id: 5, name: 'ci', run_attempt: 2 }])).not_started, false, 'no captured job list for that attempt is no evidence');
+  assert.equal(ciEvidence(gh, 'o/r', capture(t, { '9-1': [{ ...job(83, 9, 1, 'failure', none, ''), runner_id: 7 }] }), red([{ id: 83, name: 'build' }])).not_started, false, 'a job assigned a runner (runner_id) started');
   // a job whose steps were not read proves nothing: missing steps are never "no step executed"
   const { steps: _s, ...unread } = job(82, 9, 1, 'failure', none, '');
   assert.equal(ciEvidence(gh, 'o/r', capture(t, { '9-1': [unread] }), red([{ id: 82, name: 'build' }])).not_started, false, 'a check whose job has no steps array');
@@ -171,6 +161,14 @@ test('runRerun: each run re-read right before its own marker and POST (one that 
   assert.deepEqual([unread.runs[0].outcome, sent], ['skipped', [10]], 'missing steps are no proof');
   const runner = await run(() => ({ status: 0 }), { jobs: { 9: [{ id: 94, name: 'build', run_id: 9, status: 'completed', conclusion: 'failure', runner_name: 'r1', steps: [] }] } });
   assert.deepEqual([runner.runs[0].outcome, sent], ['skipped', [10]], 'a job a runner picked up started');
+  const assigned = await run(() => ({ status: 0 }), { jobs: { 9: [{ id: 95, name: 'build', run_id: 9, status: 'completed', conclusion: 'failure', runner_name: '', runner_id: 7, steps: [] }] } });
+  assert.deepEqual([assigned.runs[0].outcome, sent], ['skipped', [10]], 'a job with a runner id was assigned a runner: it is not "never started"');
+  // an attempt with more jobs than the page returned (total_count): the unseen jobs prove nothing, never re-requested
+  const partial = (args) => { const jm = /runs\/9\/attempts\/\d+\/jobs/.exec(args.at(-1));
+    return jm ? { status: 0, stdout: JSON.stringify([{ total_count: 150, jobs: jobsOf[9] }]), stderr: '' } : fake(() => ({ status: 0 }))(args); };
+  for (const id of [9, 10]) rmSync(rerunMarker(file, id), { force: true }); sent.length = 0;
+  const part = await runRerun(input, file, { gh: (args) => (args.includes('POST') ? fake(() => ({ status: 0 }))(args) : partial(args)) });
+  assert.deepEqual([part.runs[0].outcome, sent], ['skipped', [10]], 'a partial job list is never proof that the attempt never started');
   const bad = await run(() => ({ status: 0 }), {}, { ...input, runs: [9] });
   assert.deepEqual([bad.outcome, sent.length], ['refused', 0], 'the input names runs with their attempts');
   // a child killed after run 9's marker (its POST may have gone) and before run 10's: per run, never all `requested`
@@ -186,7 +184,7 @@ test('ciRecover: a correction whose path another ticket holds is parked (reserva
   const ev = { op_id: 'ev1', files: { input: join(dir, 'in.json') }, result: { failures: [{ code: 'ci_failed', kind: 'hard', detail: 'test' }], ci_evidence: { failed: ['test'], jobs: [], not_started: false } } };
   const gen = `h${H}.e${evidenceKey(ev)}`, did = opId('r', 'T1', DIAGNOSE_OP, gen);
   const doc = { ops: { [did]: { op_id: did, ticket: 'T1', op: DIAGNOSE_OP, gen, state: 'recorded', result: { outcome: 'ran', at: 0 }, head: H,
-    diagnosis: { class: 'implementation', cause: 'c', evidence: ['e'], paths: ['src/a.js'], brief: 'fix', signature: 'expected 2, got 1' } } }, blocked: {} };
+    diagnosis: { class: 'implementation', cause: 'c', evidence: ['e'], paths: ['src/a.js'], brief: 'fix' } } }, blocked: {} };
   const J = { doc, op: (id) => doc.ops[id] ?? null, commit: async () => {}, block: async (k, code) => { doc.blocked[k] = { code }; return doc.blocked[k]; },
     intent: async (rec) => (doc.ops[rec.op_id] ??= { ...rec, state: 'intent' }), move: async (id, to, f) => Object.assign(doc.ops[id], f, { state: to }), update: async (id, f) => Object.assign(doc.ops[id], f) };
   let holder = 'T2';
@@ -204,7 +202,7 @@ test('ciRecover: a correction whose path another ticket holds is parked (reserva
 });
 
 /**
- * A unit journal and supervisor context for ciRecover: each `red(head, log)` is a red head whose failed log is `log`; `answer(reply)`
+ * A unit journal and supervisor context for ciRecover: each `red(head, log, failed)` is a red head of checks `failed` whose failed log is `log`; `answer(reply)`
  * records the live diagnosis with that reply. The k-th correction is recorded by ciRecover itself (the engine call is faked).
  */
 function unit(t, { nodes = { a: { writes: ['a.txt'] } } } = {}) {
@@ -219,57 +217,72 @@ function unit(t, { nodes = { a: { writes: ['a.txt'] } } } = {}) {
   const S = { plan_digest: 'sha256:x', nodes };
   const tk = { key: 'T1', run_id: 'run-1', worktree: dir };
   let n = 0;
-  const red = (head, log) => {
+  const red = (head, log, failed = ['test']) => {
     const input = join(dir, `ev${++n}.json`), file = join(`${input}.ci`, 'logs', `${n}.txt`);
     mkdirSync(join(`${input}.ci`, 'logs'), { recursive: true }); writeFileSync(file, log);
-    return { op_id: `ev${n}`, files: { input }, result: { failures: [{ code: 'ci_failed', kind: 'hard', detail: 'test' }], ci_evidence: { failed: ['test'], jobs: [{ id: n }], logs: [file], not_started: false } } };
+    return { op_id: `ev${n}`, files: { input }, result: { failures: [{ code: 'ci_failed', kind: 'hard', detail: failed.join(', ') }], ci_evidence: { failed, jobs: [{ id: n }], logs: [file], not_started: false } } };
   };
   const step = (head, ev) => ciRecover(J, ctx, tk, S, { head_sha: head, repo: 'o/r', number: 7, base: 'main' }, ev, { recheck: async () => ({ rechecked: true }), rerun: async () => ({}) });
   const live = () => Object.values(doc.ops).filter((o) => o.op === DIAGNOSE_OP).at(-1);
   const answer = (reply, extra = {}) => Object.assign(live(), { state: 'recorded', result: { outcome: 'ran', at: 0 }, reply, ...extra });
   /** One red head through to its outcome: diagnosis launched, answered with `reply`, then the correction (or a refusal). */
-  const correct = async (head, log, reply) => { const ev = red(head, log); const first = await step(head, ev); if (!first.ci_diagnosis) return { first }; answer(reply); return { first, out: await step(head, ev), diag: live() }; };
+  const correct = async (head, log, reply, failed) => { const ev = red(head, log, failed); const first = await step(head, ev); if (!first.ci_diagnosis) return { first }; answer(reply); return { first, out: await step(head, ev), diag: live() }; };
   return { doc, deviated, routed, red, step, answer, live, correct };
 }
 const H = (k) => String(k).repeat(40).slice(0, 40);
-const fix = (signature, over = {}) => ({ class: 'implementation', cause: 'the adder is off by one', evidence: ['e'], paths: ['a.txt'], brief: `fix for ${signature}`, signature, ...over });
+const fix = (over = {}) => ({ class: 'implementation', cause: 'the adder is off by one', evidence: ['e'], paths: ['a.txt'], brief: 'make add() count the second item', ...over });
 const RCA = { why_earlier_failed: 'both patched the symptom', changed_approach: 'compute the count from the input' };
 const LOG = 'not ok 1 - adds the second item\n  AssertionError: expected 2, got 1\n';
+const rep = (identity, same_approach, over = {}) => fix({ repeats: identity, same_approach, ...over });
 
-test('recurrence by signature: an earlier correction is this failure when ITS signature is in the current material: a reworded diagnosis (another quoted line) never resets the count, a runner timestamp never forks it, a new failure starts at 1; the 3rd needs the RCA, and the next occurrence of that family Blocks before any diagnosis', async (t) => {
+test('recurrence by identity (the engine\'s repeats/distinct convention): the candidates are earlier CORRECTED attempts whose failing checks intersect; a repeat keeps the identity whatever the log now shows, a distinct answer starts at 1 even on the same log; the 3rd occurrence of one approach needs the RCA; a changed approach starts a new run; a repeat after the RCA correction Blocks', async (t) => {
   const u = unit(t);
-  const a = await u.correct(H(1), LOG, fix('expected 2, got 1'));
-  assert.deepEqual([a.diag.occurrence, a.diag.chain, a.out.ci_corrected], [1, [], 'ci-111111111111']);
-  // 2nd: the same failure, worded differently AND quoting another line of it, behind other runner timestamps
-  const b = await u.correct(H(2), `2026-12-02T10:00:00.0000000Z not ok 1 - adds the second item\n2026-12-02T10:00:00.1000000Z   AssertionError: expected 2, got 1\n`,
-    fix('not ok 1 - adds the second item', { cause: 'an off-by-one in add(), worded otherwise' }));
-  assert.deepEqual([b.diag.occurrence, b.diag.chain], [2, [a.diag.op_id]], 'the earlier signature is in this material: the same failure');
-  assert.match(b.diag.prompt, /"brief":"fix for expected 2, got 1"/, 'the earlier brief comes from its diagnosis record');
-  // 3rd: only the SECOND attempt's line is present; the family still holds both (the chain), so it is the 3rd occurrence: RCA owed
-  const c1 = u.red(H(3), 'not ok 1 - adds the second item\n');
-  const launched = await u.step(H(3), c1);
-  assert.ok(launched.ci_diagnosis && /ROOT-CAUSE ANALYSIS REQUIRED: this failure has now occurred 3 times/.test(u.live().prompt));
-  assert.deepEqual([u.live().occurrence, u.live().chain], [3, [a.diag.op_id, b.diag.op_id]]);
-  u.answer(fix('not ok 1 - adds the second item'));
-  assert.deepEqual([(await u.step(H(3), c1)).blocked?.code], ['ci_recovery_no_progress'], 'the 3rd without a changed approach Blocks');
+  const a = await u.correct(H(1), LOG, fix());
+  assert.deepEqual([a.diag.identity, a.diag.occurrence, a.diag.run, a.out.ci_corrected], ['ci-111111111111', 1, 1, 'ci-111111111111']);
+  assert.match(a.diag.prompt, /no earlier corrected failure of these checks/);
+  // 2nd: the earlier line is GONE from the log (reworded failure output) but the diagnosis says it repeats: still counted
+  const b = await u.correct(H(2), 'not ok 1 - add() returned one item\n', rep('ci-111111111111', true, { cause: 'an off-by-one in add(), worded otherwise' }));
+  assert.deepEqual([b.diag.identity, b.diag.occurrence, b.diag.run, b.diag.candidates], ['ci-111111111111', 2, 2, ['ci-111111111111']], 'the same identity, never reset by wording');
+  assert.match(b.diag.prompt, /"identity":"ci-111111111111".*"approach":"make add\(\) count the second item"/, 'the candidate is shown with its cause and approach (from its record)');
+  // 3rd with the same approach: the RCA is owed; none names a changed approach: no progress
+  const c1 = u.red(H(3), LOG);
+  await u.step(H(3), c1);
+  u.answer(rep('ci-111111111111', true));
+  assert.deepEqual([(await u.step(H(3), c1)).blocked?.code, u.live().run], ['ci_recovery_no_progress', 3], 'the 3rd without a changed approach Blocks');
   // the same 3rd with an RCA is corrected, and the RCA rides in the deviation
   const v = unit(t);
-  await v.correct(H(1), LOG, fix('expected 2, got 1'));
-  await v.correct(H(2), LOG, fix('not ok 1 - adds the second item'));
-  const c = await v.correct(H(3), LOG, fix('AssertionError: expected 2, got 1', { rca: RCA }));
+  await v.correct(H(1), LOG, fix());
+  await v.correct(H(2), LOG, rep('ci-111111111111', true));
+  const c = await v.correct(H(3), LOG, rep('ci-111111111111', true, { rca: RCA }));
   assert.deepEqual([c.diag.occurrence, c.out.ci_corrected, v.deviated[2].rca?.remedy], [3, 'ci-333333333333', RCA.changed_approach]);
-  // a genuinely new failure (none of the earlier signatures in its material) is fixed, from occurrence 1
-  const d = await v.correct(H(4), 'not ok 2 - parses the header\n  TypeError: header is undefined\n', fix('TypeError: header is undefined'));
-  assert.deepEqual([d.diag.occurrence, d.diag.chain, d.out.ci_corrected], [1, [], 'ci-444444444444']);
-  // the RCA'd failure again, even quoting only its FIRST line (not the RCA attempt's own): Blocked at once, no diagnosis launched
-  const before = Object.values(v.doc.ops).filter((o) => o.op === DIAGNOSE_OP).length;
-  const e = await v.step(H(5), v.red(H(5), 'expected 2, got 1\n'));
-  assert.deepEqual([e.blocked?.code, Object.values(v.doc.ops).filter((o) => o.op === DIAGNOSE_OP).length], ['ci_recovery_no_progress', before]);
-  assert.match(e.blocked.reason, /recurred after its root-cause correction/);
+  // the same log but judged a DISTINCT failure: a new identity from occurrence 1, no RCA carried
+  const d = await v.correct(H(4), LOG, fix({ distinct: true, rca: RCA }));
+  assert.deepEqual([d.diag.identity, d.diag.occurrence, d.out.ci_corrected, v.deviated[3].rca], ['ci-444444444444', 1, 'ci-444444444444', undefined]);
+  // a repeat of the identity whose RCA correction was made: Blocked, whatever the approach
+  const e1 = v.red(H(5), LOG);
+  await v.step(H(5), e1);
+  v.answer(rep('ci-111111111111', false));
+  const e = await v.step(H(5), e1);
+  assert.equal(e.blocked?.code, 'ci_recovery_no_progress');
+  assert.match(e.blocked.reason, /ci-111111111111 recurred after its root-cause correction/);
+  // a changed approach (same_approach: false) starts a new run of one approach (the engine's findingRecurrence), the identity keeps counting
+  const w = unit(t);
+  await w.correct(H(1), LOG, fix());
+  await w.correct(H(2), LOG, rep('ci-111111111111', true));
+  const f = await w.correct(H(3), LOG, rep('ci-111111111111', false));
+  assert.deepEqual([f.diag.occurrence, f.diag.run, f.out.ci_corrected, w.deviated[2].rca], [3, 1, 'ci-333333333333', undefined]);
+  // a failure of OTHER checks never sees the earlier identities: nothing to repeat (a claimed repeat is unreadable)
+  const g1 = w.red(H(4), 'TypeError: header is undefined\n', ['lint']);
+  await w.step(H(4), g1);
+  assert.deepEqual(w.live().candidates, []);
+  w.answer(rep('ci-111111111111', true));
+  await w.step(H(4), g1);
+  assert.equal(Object.values(w.doc.ops).filter((o) => o.op === DIAGNOSE_OP).at(-2).unreadable_code, 'identity');
 });
 
-test('diagnosis replies: a provider error envelope (exit 0) is a provider failure (the route cools, an alternate is launched), never an unreadable reply; an unreadable reply is retried; the same FIELD defect twice Blocks whatever its wording, different fields keep being retried', async (t) => {
+test('diagnosis replies: a provider error envelope (exit 0) is a provider failure (the route cools, an alternate is launched), never an unreadable reply; an unreadable reply is retried; the same FIELD defect twice Blocks whatever its wording, different fields keep being retried; replies without a recorded field code never compare equal', async (t) => {
   const u = unit(t);
+  await u.correct(H(9), LOG, fix()); // a corrected earlier attempt: the next red of `test` must answer the identity judgment
   const ev = u.red(H(1), LOG);
   await u.step(H(1), ev);
   u.answer(null, { envelope_error: true });
@@ -277,15 +290,25 @@ test('diagnosis replies: a provider error envelope (exit 0) is a provider failur
   const again = await u.step(H(1), ev);
   assert.ok(again.ci_diagnosis, JSON.stringify(again));
   assert.deepEqual([u.doc.ops[failed].unreadable, u.routed.at(-1)], [undefined, [failed]], 'not read as a reply; fed to the route choice as a failure');
-  u.answer(fix('expected 9, got 1')); // a signature not in the material
+  u.answer(fix()); // no identity answer
   await u.step(H(1), ev);
-  u.answer(fix('expected 2, got 1', { paths: ['../a'] })); // another field
+  u.answer(fix({ distinct: true, paths: ['../a'] })); // another field
   await u.step(H(1), ev);
-  assert.deepEqual(Object.values(u.doc.ops).filter((o) => o.unreadable_code).map((o) => o.unreadable_code), ['signature', 'paths']);
+  assert.deepEqual(Object.values(u.doc.ops).filter((o) => o.unreadable_code).map((o) => o.unreadable_code), ['identity', 'paths']);
   assert.deepEqual(u.doc.blocked, {});
-  u.answer(fix('expected 7, got 1')); // the signature field again, in other words
+  u.answer(rep('ci-unknown', true)); // the identity field again, in other words
   const b = await u.step(H(1), ev);
   assert.equal(b.blocked?.code, 'ci_diagnosis_unreadable');
+  // older records: an unreadable reply recorded without a field code, twice, beside a provider failure, is retried, never Blocked
+  const o = unit(t);
+  const ev2 = o.red(H(2), LOG);
+  await o.step(H(2), ev2);
+  o.answer(null, { envelope_error: true });
+  await o.step(H(2), ev2);
+  for (let i = 0; i < 2; i++) { o.answer(null, { unreadable: 'the reply is not a JSON object' }); assert.ok((await o.step(H(2), ev2)).ci_diagnosis, 'retried'); }
+  o.answer(null, { unreadable: 'the reply is not a JSON object' });
+  const r = await o.step(H(2), ev2);
+  assert.deepEqual([r.blocked, o.doc.blocked], [undefined, {}], JSON.stringify(r));
 });
 
 test('the review of a CI correction carrying an RCA judges it even when a successor generation is reviewed too: both remedies, or the deviation\'s alone when the generation carries none (the gate owes the verdict for either)', async () => {
@@ -319,4 +342,36 @@ test('the REAL engine on the default config (a named config.base, no pinnedBase,
   assert.deepEqual(recordedBase(S, 'main'), { ref: 'main', sha: mb, merge_base: mb });
   assert.deepEqual(engineFailures(S, X, 'main'), []);
   assert.deepEqual(engineFailures(S, X).map((f) => f.code), ['range_unbound'], 'without the publication\'s base branch there is no range of record');
+});
+
+test('the REAL engine, default config: the review freeze records the merge base it reviewed; a branch rebased onto a moved base that keeps its bytes (same candidate id, silently reverting the base\'s change) and re-proven is range_unbound, never merged on the reviewed range', { skip: process.platform === 'win32' ? 'POSIX process groups (the engine fixture)' : false }, async (t) => {
+  const { fixture, passReview } = await import('./engine-test-fixture.mjs');
+  const { engineFailures } = await import('./merge-ops.mjs');
+  const fx = fixture(t, { commit: true, config: { base: 'main', testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+  const git = (...a) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: fx.repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('branch', '-M', 'main');
+  const ok = (r) => assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  ok(fx.gate('ship-ready', {}));
+  let S = fx.readState();
+  const X = S.ship_ready.candidate_id, M1 = git('rev-parse', 'main');
+  assert.deepEqual([S.freeze.merge_base, S.local_proof.inputs.merge_base], [M1, M1], 'the freeze records the merge base the review saw');
+  assert.deepEqual(engineFailures(S, X, 'main'), [], 'the control: the reviewed range is the proven range');
+  // the base moves and changes the very file the candidate writes; the branch is moved onto it keeping its own bytes
+  const mine = readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8');
+  rmSync(join(fx.repo, 'src', 'a.txt'));
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'the base\'s own change\n');
+  git('add', 'src/a.txt'); git('commit', '-qm', 'base changes src/a.txt');
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), mine);
+  const M2 = git('rev-parse', 'main');
+  assert.equal(fx.candidate(), X, 'the delta digest did not change: the review would be reused on another range');
+  ok(fx.gate('ship-ready', {}));
+  S = fx.readState();
+  assert.deepEqual([S.local_proof.inputs.merge_base, S.freeze.merge_base, S.ship_ready.candidate_id], [M2, M1, X], 'proven again on the new merge base; the review saw the old one');
+  assert.deepEqual(engineFailures(S, X, 'main').map((f) => f.code), ['range_unbound'], 'the proof\'s merge base is not the reviewed one');
+  // an older record without the reviewed merge base fails closed too
+  const { merge_base: _m, ...old } = S.freeze;
+  assert.deepEqual(engineFailures({ ...S, freeze: old, local_proof: { ...S.local_proof, inputs: { ...S.local_proof.inputs, merge_base: M1 } } }, X, 'main').map((f) => f.code), ['range_unbound']);
 });

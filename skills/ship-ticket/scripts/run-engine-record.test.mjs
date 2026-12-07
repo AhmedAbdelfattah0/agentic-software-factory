@@ -371,6 +371,9 @@ function goldenRun(t, config) {
   const originals = [...state.review_chain, ...outs.map((o) => o.out?.record).filter(Boolean)].filter((x) => x.kind === 'original'); // the chain and the gate's printed record
   assert.equal(originals.length, 2);
   for (const r of originals) { assert.ok(Object.hasOwn(r, SO_KEY), 'the original records the verdict'); delete r[SO_KEY]; }
+  // ASTF-156: an unpinned run's review freeze records the merge base it reviewed; the golden predates it (asserted here, then dropped)
+  assert.match(state.freeze?.merge_base ?? '', /^[0-9a-f]{40}$/, 'the freeze records the reviewed merge base');
+  delete state.freeze.merge_base;
   return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 

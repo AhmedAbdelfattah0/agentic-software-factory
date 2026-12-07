@@ -34,8 +34,8 @@
  *                   reviewed candidate digest is the head COMMIT's content, not a tree digest alone); the last review record
  *                   is a PASS on that candidate with an explicit second-opinion PASS (`second_opinion_outcome`).
  *   final gates     local_proof and ship_ready name the candidate, every proof command passed; C4(a): the recorded range
- *                   (pinned base: ref, tip, merge-base; ASTF-156, an unpinned run: the publication's base branch with the local
- *                   proof's merge base as both tip and merge-base) equals the live PR base and merge-base, so no gate row of another
+ *                   (pinned base: ref, tip, merge-base; ASTF-156, an unpinned run: the publication's base branch with the merge base
+ *                   the review freeze recorded, which the local proof must have run on, as both tip and merge-base) equals the live PR base and merge-base, so no gate row of another
  *                   range is reused (a same-content candidate on a moved base is refused).
  *   CI              a snapshot of the PR head (ci-snapshot.mjs) that is snapshot_valid and classifies `no_failure_observed`.
  *                   billing_blocked is NOT green (AC2 inactive: no qualified CI equivalent counts).
@@ -216,14 +216,15 @@ const authority = (code, detail = null) => ({ code, kind: 'authority', detail })
 
 /**
  * The recorded range of the run: the freeze base of record (identity stage), else the pinned base. ASTF-156: a run with NO pinned base
- * (no S.base: config.pinnedBase absent, the default) has the range its proof was taken on: the publication's base branch `baseRef`
- * and the merge base the local proof of record ran against (S.local_proof.inputs.merge_base), as both the merge base AND the tip of
- * record. So such a head is mergeable only while the live base tip and the live merge base both equal the reviewed merge base: a base
- * that advanced, or a branch that absorbed commits the proof never saw (a local base ref moved), fails closed (base_moved, range_moved).
+ * (no S.base: config.pinnedBase absent, the default) has the range it was REVIEWED and proven on: the publication's base branch
+ * `baseRef` and the merge base the review freeze recorded (S.freeze.merge_base), as both the merge base AND the tip of record, and only
+ * while the local proof of record ran against that same merge base (S.local_proof.inputs.merge_base). The candidate id is a delta
+ * digest, so a branch moved onto another base keeping its bytes keeps it: a proof on a merge base the review never saw (or a record
+ * without the reviewed merge base) binds no range (range_unbound). A base that advanced since fails closed live (base_moved, range_moved).
  */
 export const recordedBase = (S, baseRef = null) => [S?.ship_ready?.base, S?.freeze?.base, S?.base].find((b) => isObj(b) && SHA40.test(b.sha ?? '') && SHA40.test(b.merge_base ?? '') && typeof b.ref === 'string')
-  ?? (S?.base == null && typeof baseRef === 'string' && baseRef && SHA40.test(S?.local_proof?.inputs?.merge_base ?? '')
-    ? { ref: baseRef, sha: S.local_proof.inputs.merge_base, merge_base: S.local_proof.inputs.merge_base } : null);
+  ?? (S?.base == null && typeof baseRef === 'string' && baseRef && SHA40.test(S?.freeze?.merge_base ?? '') && S?.local_proof?.inputs?.merge_base === S.freeze.merge_base
+    ? { ref: baseRef, sha: S.freeze.merge_base, merge_base: S.freeze.merge_base } : null);
 
 /** Conditions read from the engine state alone, for candidate X (`baseRef`: the publication's base branch, recordedBase). */
 export function engineFailures(S, X, baseRef = null) {
@@ -711,6 +712,12 @@ export function captureCi(gh, repo, head, dir) {
 
 const LOG_JOBS_MAX = 5, LOG_TAIL_BYTES = 16 * 1024;
 /**
+ * ASTF-156: positive evidence that job `j` never started: its steps were read and none executed (a step that is not `skipped`), and no
+ * runner was assigned (no runner name, no runner id: any runner_id that is not null, 0 included, counts as assigned: fail closed).
+ * Missing or unreadable steps prove nothing. The one predicate of the evidence (ciEvidence) and of the re-request (runRerun).
+ */
+const neverStarted = (j) => isObj(j) && Array.isArray(j.steps) && j.steps.every((x) => x?.conclusion === 'skipped') && !j.runner_name && (j.runner_id ?? null) === null;
+/**
  * ASTF-156: the evidence of a red head for CI recovery (ci-recovery.mjs), from the capture `dir` just written: each red item with the
  * jobs behind it and how many of their steps EXECUTED (a step that is not `skipped`). `not_started` is true only on positive evidence
  * for EVERY red item: a red workflow run or check whose every job ran no step on no runner (a runner that never started, a
@@ -736,7 +743,7 @@ export function ciEvidence(gh, repo, dir, ci) {
   const jobs = all.filter((j) => (Number(j.run_attempt) || 1) === lastAttempt.get(j.run_id));
   // steps executed (a step that is not `skipped`); null when the job's steps were not read: UNKNOWN, never "none"
   const executed = (j) => (Array.isArray(j.steps) ? j.steps.filter((s) => s?.conclusion !== 'skipped').length : null);
-  const silent = (js) => js.length > 0 && js.every((j) => executed(j) === 0 && !j.runner_name);
+  const silent = (js) => js.length > 0 && js.every(neverStarted);
   const ofCheck = (c) => jobs.filter((j) => j.id === c.id || (typeof j.check_run_url === 'string' && j.check_run_url.endsWith(`/check-runs/${c.id}`)));
   const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })),
     ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: all.filter((j) => j.run_id === r.id && (Number(j.run_attempt) || 1) === attemptOf(r)), run: r }))];
@@ -1042,7 +1049,7 @@ export async function runRerun(input, inputFile, io = {}) {
     // ... and only on POSITIVE evidence, re-read now, that that attempt never started: every job's steps were read and none executed, on
     // no runner (a job whose steps are missing or unreadable proves nothing; a test failure is never re-run blindly)
     const jobs = readValidated(gh, 'jobs', `repos/${input.repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
-    const ran = jobs.ok ? jobs.items.filter((j) => !isObj(j) || !Array.isArray(j.steps) || j.steps.some((x) => x?.conclusion !== 'skipped') || j.runner_name) : null;
+    const ran = jobs.ok ? jobs.items.filter((j) => !neverStarted(j)) : null; // (readValidated: a list short of its total_count is unreadable)
     if (!ran || ran.length) {
       sent.push({ run: id, outcome: 'skipped', reason: ran ? `run ${id} has job(s) not proven never started (steps executed, unread, or a runner): ${ran.map((j) => j?.name ?? j?.id).join(', ')}` : `run ${id} jobs unreadable: ${jobs.reason}` });
       continue;
@@ -1229,9 +1236,15 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
   // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
   // a closed PR, a moved head or any other hard refusal is not CI's to correct; (Manual) a precondition of the owner's merge never hides a red
+  // a hard failure CI recovery may route: the red itself, and the missing verdict of an original recorded before every original carried it
+  // (no second_opinion_outcome key: the corrected head's fresh original records one; the refusal itself stays, engineFailures). A
+  // RECORDED verdict that is not PASS is never routed
+  const lastReview = (S?.review_chain ?? []).at(-1);
+  const verdictMissing = isObj(lastReview) && lastReview.kind === 'original' && !Object.hasOwn(lastReview, 'second_opinion_outcome');
+  const recoverable = (f) => f?.code === 'ci_failed' || (f?.code === 'second_opinion_pass_unproven' && verdictMissing);
   const hardRed = (failures, manual = false) => {
     const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
-    return h.length > 0 && h.every((f) => f.code === 'ci_failed');
+    return h.some((f) => f.code === 'ci_failed') && h.every(recoverable);
   };
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
     rerun: ({ runs, trigger }) => ctx.launch(J, ctx, t, { op: RERUN_OP, gen: `h${pub.head_sha}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'rerun'], direct: true,
@@ -1251,7 +1264,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
       validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`, ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
     // ASTF-156: a TERMINAL refusal (a closed PR, a moved head, a moved base: any hard failure that is neither CI's red nor the owner's
     // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
-    if (v.state === 'recorded' && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
+    if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
     if (v.state !== 'recorded') return { validating: v.op_id };

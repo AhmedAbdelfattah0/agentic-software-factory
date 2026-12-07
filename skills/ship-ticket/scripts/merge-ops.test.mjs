@@ -2062,10 +2062,10 @@ test('ASTF-158: a dispatched run that cannot be read is not reported as in fligh
 /**
  * The default config as the real engine records it (no config.pinnedBase, no config.auditRecord; publication needs a NAMED
  * config.base, supervisor bindPublishTarget): no S.base, a SHIP_READY without a base, the local proof's merge base
- * merge-base(HEAD, config.base) (here the base tip BASE: the base has not moved since the proof); every original records the second
- * opinion's verdict (gate.mjs). The range of record is the PR's base branch and that merge base (merge-ops recordedBase).
+ * merge-base(HEAD, config.base) (here the base tip BASE: the base has not moved since the proof), the one the review freeze recorded;
+ * every original records the second opinion's verdict (gate.mjs). The range of record is the PR's base branch and that merge base (merge-ops recordedBase).
  */
-const defaultConfig = (S) => { const { base: _pin, ...rest } = S; return { ...rest, config: { ...S.config, base: 'main' }, ship_ready: { candidate_id: S.ship_ready.candidate_id }, local_proof: { ...S.local_proof, inputs: { merge_base: BASE } } }; };
+const defaultConfig = (S) => { const { base: _pin, ...rest } = S; return { ...rest, config: { ...S.config, base: 'main' }, ship_ready: { candidate_id: S.ship_ready.candidate_id }, freeze: { ...S.freeze, merge_base: BASE }, local_proof: { ...S.local_proof, inputs: { merge_base: BASE } } }; };
 
 const HP = (k) => `${'f'.repeat(39)}${k}`; // the placeholder of the k-th corrected head in a world (replaced once the commit exists)
 const H2P = HP(2);
@@ -2087,7 +2087,7 @@ const redWorld = ({ executed = true, h2 = 'success', post } = {}) => ({
   post: post ?? [postOf(2, h2)],
   trees: Object.fromEntries([BASE, HEAD, HP(2), HP(3), HP(4), HP(5)].map((sha) => [sha, [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }]])),
   annotations: { 501: [{ path: 'a.txt', start_line: 1, end_line: 1, annotation_level: 'failure', message: 'expected 2, got 1' }] }, logs: { 501: RED_LOG } });
-const DIAG = (over = {}) => ({ class: 'implementation', cause: 'a.txt adds one too few', evidence: ['log: expected 2, got 1'], paths: ['a.txt'], brief: 'make a.txt add the second item', signature: 'expected 2, got 1', ...over });
+const DIAG = (over = {}) => ({ class: 'implementation', cause: 'a.txt adds one too few', evidence: ['log: expected 2, got 1'], paths: ['a.txt'], brief: 'make a.txt add the second item', ...over });
 
 /**
  * A wave whose ticket T1 is published at head H1 with red CI, plus `fixes` corrected heads H2.. (one more commit each, made now and set
@@ -2156,7 +2156,7 @@ for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'o
   const diag = ciOps(r.dir, 'ci.diagnose');
   assert.equal(diag.length, 1, `one diagnosis of the red head: ${JSON.stringify(res.out)} ${JSON.stringify(J.blocked)}`);
   assert.ok(diag[0].gen.startsWith(`h${r.h1}.e`), diag[0].gen);
-  assert.deepEqual([diag[0].head, diag[0].failing, diag[0].chain, diag[0].occurrence, diag[0].diagnosis?.class, diag[0].diagnosis?.signature], [r.h1, ['test', 'workflow:ci'], [], 1, 'implementation', 'expected 2, got 1']);
+  assert.deepEqual([diag[0].head, diag[0].failing, diag[0].candidates, diag[0].identity, diag[0].occurrence, diag[0].diagnosis?.class], [r.h1, ['test', 'workflow:ci'], [], `ci-${r.h1.slice(0, 12)}`, 1, 'implementation']);
   assert.equal(r.calls.length, 1, 'one deviation recorded');
   assert.deepEqual([r.calls[0].id, r.calls[0].authorized_by, r.calls[0].node, r.calls[0].paths], [`ci-${r.h1.slice(0, 12)}`, 'factory:supervisor', 'a', ['a.txt']], 'the work may write only the diagnosis\' exact paths, not the node\'s whole write set');
   assert.match(readFileSync(r.calls[0].brief, 'utf8'), /a\.txt adds one too few[\s\S]*the only files you may write\): a\.txt/, 'the corrective brief carries the diagnosis and its exact paths');
@@ -2240,30 +2240,31 @@ test('ASTF-156: an external blocker parks the ticket (paced reads of the SAME he
   assert.deepEqual([done.code, done.out.tickets?.T1, journal(r.dir).ship_ready.T1.shipped, ciOps(r.dir, 'ci.diagnose').length], [0, 'shipped', true, 2], JSON.stringify(done.out));
 });
 
-test('ASTF-156 recurrence (BRD 12.8-12.12): keyed on the failure\'s own lines (an earlier signature in the current material), never on wording; the 3rd occurrence needs an RCA that the fresh review judges (rca_verdict); a genuinely different failure keeps being fixed; the RCA\'d failure again Blocks', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-156 recurrence (BRD 12.8-12.12): by identity, the engine\'s repeats/distinct judgment over the earlier corrected failures of the same checks, never by wording; the 3rd occurrence of one approach needs an RCA that the fresh review judges (rca_verdict); a distinct failure keeps being fixed from 1; a repeat of the RCA\'d failure Blocks', { skip: SKIP, timeout: 900000 }, async (t) => {
   const OTHER = 'not ok 2 - parses\n  TypeError: header is undefined\n';
   const reds = { post: [postOf(2, 'failure'), postOf(3, 'failure'), postOf(4, 'failure', OTHER), postOf(5, 'failure')] };
   const RCA = { why_earlier_failed: 'both corrections patched the symptom in a.txt', changed_approach: 'compute the count from the input instead of a constant' };
-  const r = await redWave(t, { fixes: 4, world: redWorld(reds), diagnosis: [DIAG(), DIAG({ cause: 'the adder is off by one (worded differently)', signature: 'not ok 1 - adds' }),
-    DIAG({ cause: 'a third look', rca: RCA }), DIAG({ cause: 'the parser drops the header', signature: 'TypeError: header is undefined' }), DIAG({ cause: 'never asked' })] });
+  const r = await redWave(t, { fixes: 4, world: redWorld(reds), diagnosis: [DIAG(), DIAG({ cause: 'the adder is off by one (worded differently)', repeats: '@first', same_approach: true }),
+    DIAG({ cause: 'a third look', repeats: '@first', same_approach: true, rca: RCA }), DIAG({ cause: 'the parser drops the header', distinct: true }), DIAG({ cause: 'again', repeats: '@first', same_approach: false })] });
   const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
   const J = journal(r.dir);
-  assert.equal(r.calls.length, 4, `1st, reworded 2nd (another quoted line), RCA 3rd, a genuinely different 4th: ${JSON.stringify(res.out)} ${JSON.stringify(J.blocked)}`);
+  assert.equal(r.calls.length, 4, `1st, reworded 2nd, RCA 3rd, a distinct 4th: ${JSON.stringify(res.out)} ${JSON.stringify(J.blocked)}`);
   const diags = ciOps(r.dir, 'ci.diagnose');
-  assert.deepEqual(diags.map((o) => [o.head, o.occurrence]), [[r.h1, 1], [r.heads[0], 2], [r.heads[1], 3], [r.heads[2], 1]], 'the different failure starts its own count');
+  const first = `ci-${r.h1.slice(0, 12)}`;
+  assert.deepEqual(diags.map((o) => [o.head, o.identity, o.occurrence]), [[r.h1, first, 1], [r.heads[0], first, 2], [r.heads[1], first, 3], [r.heads[2], `ci-${r.heads[2].slice(0, 12)}`, 1], [r.heads[3], first, 4]],
+    'the distinct failure starts its own count; the identity keeps counting');
   const prompt = (i) => readFileSync(diags[i].files.prompt, 'utf8');
-  assert.ok(!/ROOT-CAUSE ANALYSIS REQUIRED/.test(prompt(1)) && /ROOT-CAUSE ANALYSIS REQUIRED/.test(prompt(2)));
-  assert.match(prompt(2), /make a\.txt add the second item/, 'the diagnosis is given the earlier corrections\' briefs');
+  assert.match(prompt(2), /"run_of_one_approach":2/);
+  assert.match(prompt(2), /make a\.txt add the second item/, 'the diagnosis is given the earlier corrections\' approaches');
   assert.deepEqual(r.calls[2].rca, { cause: RCA.why_earlier_failed, remedy: RCA.changed_approach, verification: 'the required checks test, workflow:ci pass on the corrected head' }, 'the RCA rides in the deviation');
   // the fresh review of the RCA correction is told to judge it (the existing rca_verdict: carried out, approach changed)
   const legs = Object.values(J.ops).filter((o) => o.op === 'review.primary' && o.gen.includes(`rx-dev-ci-${r.heads[1].slice(0, 12)}`));
   assert.ok(legs.length && /rca_verdict/.test(readFileSync(legs[0].files.prompt, 'utf8')), JSON.stringify(Object.values(J.ops).filter((o) => o.op.startsWith('review')).map((o) => [o.op, o.gen])));
-  // the 5th head shows the RCA'd failure again: Blocked from its material, with no 5th diagnosis
+  // the 5th head repeats the RCA'd failure (even with a changed approach): Blocked
   assert.equal(J.blocked.T1?.code, 'ci_recovery_no_progress');
   assert.match(J.blocked.T1.reason, /recurred after its root-cause correction/);
-  assert.equal(diags.length, 4);
-  // a 3rd occurrence whose diagnosis names no changed approach Blocks at once
-  const n = await redWave(t, { fixes: 2, world: redWorld({ post: [postOf(2, 'failure'), postOf(3, 'failure')] }), diagnosis: [DIAG(), DIAG(), DIAG()] });
+  // a 3rd occurrence of one approach whose diagnosis names no changed approach Blocks at once
+  const n = await redWave(t, { fixes: 2, world: redWorld({ post: [postOf(2, 'failure'), postOf(3, 'failure')] }), diagnosis: [DIAG(), DIAG({ repeats: '@first', same_approach: true }), DIAG({ repeats: '@first', same_approach: true })] });
   await supervisorMain(['run', ...CLI(n.dir)], ciDeps(n));
   assert.deepEqual([journal(n.dir).blocked.T1?.code, n.calls.length], ['ci_recovery_no_progress', 2]);
   assert.match(journal(n.dir).blocked.T1.reason, /names no changed approach/);
@@ -2365,6 +2366,20 @@ test('ASTF-156: a recorded second-opinion FAIL verdict is a real refusal of a re
   const J = journal(r.dir);
   assert.deepEqual([ciOps(r.dir, 'ci.diagnose').length, r.calls.length, J.ship_ready.T1?.merge, J.ship_ready.T1?.shipped], [0, 0, 'awaiting_owner_merge', false], JSON.stringify(J.ship_ready.T1));
   assert.ok(J.ship_ready.T1.validation.failures.some((f) => f.code === 'second_opinion_pass_unproven' && /"FAIL"/.test(f.detail)));
+});
+
+for (const strategy of ['owner', 'automatic']) test(`ASTF-156 (${strategy === 'owner' ? 'Manual' : 'Automatic'}): an original review record from before the second opinion's verdict was recorded (no second_opinion_outcome key) does not make a red head terminal: it is recovered, and the corrected head's fresh review records the verdict; that record alone still refuses the merge`, { skip: SKIP, timeout: 300000 }, async (t) => {
+  const r = await redWave(t, { strategy, unpinned: true });
+  const S = JSON.parse(readFileSync(join(r.dir, 'state', 'T1.json'), 'utf8'));
+  writeState(r.dir, 'T1', { ...S, review_chain: S.review_chain.map(({ second_opinion_outcome: _so, ...x }) => x) });
+  const { engineFailures } = await import('./merge-ops.mjs');
+  assert.ok(engineFailures(JSON.parse(readFileSync(join(r.dir, 'state', 'T1.json'), 'utf8')), S.ship_ready.candidate_id, 'main').some((f) => f.code === 'second_opinion_pass_unproven'), 'the merge refusal itself stays');
+  const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r));
+  const J = journal(r.dir);
+  assert.deepEqual([ciOps(r.dir, 'ci.diagnose').length, r.calls.length, J.blocked], [1, 1, {}], JSON.stringify(res.out));
+  assert.equal(J.ship_ready.T1.publication.pushed.oid, r.h2, 'recovered onto the corrected head');
+  if (strategy === 'owner') assert.deepEqual([J.ship_ready.T1.merge, J.ship_ready.T1.shipped], ['awaiting_owner_merge', true], JSON.stringify(J.ship_ready.T1));
+  else assert.deepEqual([J.ship_ready.T1.merge, mergeCalls(r.world).map((a) => a[a.indexOf('--match-head-commit') + 1])], ['merged', [r.h2]], JSON.stringify(J.ship_ready.T1));
 });
 
 // ------------------------------------------------------------------------------------------------- ASTF-156 Part B: the default config delivers

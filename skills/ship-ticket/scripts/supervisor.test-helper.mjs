@@ -99,7 +99,7 @@ if (sub === 'gate ship-ready' && S.next_candidate) {
   Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS', deviations_reviewed: (S.deviations || []).map((d) => d.id) });
   // as the real engine: the proof of the corrected candidate runs against the same named base (merge-base(HEAD, config.base) is still the
   // fork point after the follow-up commit), so the proof inputs the run recorded stay
-  S.freeze = { candidate: X }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }], ...(S.local_proof?.inputs ? { inputs: S.local_proof.inputs } : {}) };
+  S.freeze = { candidate: X, ...(S.freeze?.merge_base ? { merge_base: S.freeze.merge_base } : {}) }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }], ...(S.local_proof?.inputs ? { inputs: S.local_proof.inputs } : {}) };
   S.ship_ready = { ...(S.ship_ready || {}), candidate_id: X };
 }
 if (sub === 'drive' && S.phase === 'repair_owed') S.review_chain.push({ review_execution: 'rx-1', kind: 'repair' });
@@ -142,12 +142,14 @@ process.stdin.on('end', () => {
       out = beh.tamper ? { kind, review_execution: rx, primary: { reviewer_identity: 'forged', outcome: 'PASS' }, reconciliation: { dispositions } }
         : { reconciliation: { dispositions }, ...(beh.reorder ? { primary: reversed({ ...JSON.parse(fs.readFileSync(path.join(W, 'primary-' + key + '-' + kind + '.json'), 'utf8')), reviewer_identity: provider + ':' + args[args.indexOf('--model') + 1] }) } : {}), ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
-    // ASTF-156: the CI diagnosis answers the k-th entry of beh.ci_diagnosis, k = the earlier correction attempts the prompt names
+    // ASTF-156: the CI diagnosis answers the k-th entry of beh.ci_diagnosis, k = the earlier corrected attempts the prompt shows (each
+    // with its "head"); repeats: '@first' names the first candidate identity the prompt shows
     // (beh.ci_diagnosis_seq: one entry per call, in order, whatever the prompt)
     else if (leg === 'ci_diagnosis') {
-      const k = Number(/Earlier correction attempts of this ticket \((\d+)\)/.exec(prompt)?.[1] ?? 0);
+      const k = (prompt.match(/"head":"[0-9a-f]{40}"/g) || []).length;
       if (beh.ci_diagnosis_seq) { const f = path.join(W, 'diag-calls-' + key); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0; fs.writeFileSync(f, String(n + 1)); out = beh.ci_diagnosis_seq[n]; }
       else out = [].concat(beh.ci_diagnosis || [])[k] || { class: 'external', cause: 'unknown' };
+      if (out && out.repeats === '@first') out = { ...out, repeats: (/"identity":"([^"]+)"/.exec(prompt) || [])[1] };
     }
     const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
     if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);

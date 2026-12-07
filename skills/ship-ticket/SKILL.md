@@ -838,7 +838,7 @@ external failures"): under the supervisor, on any run (ASTF-156), the red head i
 corrected by a recorded factory deviation with a fresh independent review, then republished to the
 same PR; it is FAIL only when that recovery cannot resolve it. Seeded fake-provider tests only; not
 live-qualified; the follow-up commit itself waits on ASTF-135. On the default config a green head is
-delivered against the range its proof ran on (ship.md names it).
+delivered against the range its review and proof ran on (ship.md names it).
 
 ## When execution may yield
 

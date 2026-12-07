@@ -1532,3 +1532,18 @@ test('ASTF-156: whether a deviation widens a failed node is the engine\'s OWNERS
   S = fx.readState();
   assert.deepEqual([S.nodes.a.state, S.deviations.at(-1).added], ['pending', ['src/gen']], 'new scope: the failed node is reset');
 });
+
+test('ASTF-156: a correction\'s named paths are EXACT for its corrective work even when the node\'s directory already covers them: replacing the named file with a directory and writing under it is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/lib'] }],
+    behaviour: { a: { write: { 'src/lib/a.txt': 'a1' } }, swap: { remove: ['src/lib/a.txt'], write: { 'src/lib/a.txt/x.txt': 'under the named file' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-dirswap', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/lib/a.txt'], brief: prompt(fx, 'swap') }));
+  assert.deepEqual(fx.readState().deviations.at(-1).added, [], 'covered by the node\'s directory: it widens nothing');
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-dirswap')?.state, 'failed', J(S.repairs));
+  assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings' && /src\/lib\/a\.txt\/x\.txt/.test(j.reason)), J(S.judgments));
+});

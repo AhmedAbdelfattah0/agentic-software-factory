@@ -120,6 +120,9 @@ function dropVerdict(record) {
   const originals = [...record.state.review_chain, ...record.outputs.map((o) => o.out?.record).filter(Boolean)].filter((x) => x.kind === 'original');
   assert.equal(originals.length, 2);
   for (const r of originals) { assert.equal(r.second_opinion_outcome, 'PASS', 'the original records the verdict'); delete r.second_opinion_outcome; }
+  // ASTF-156: an unpinned run's review freeze records the merge base it reviewed (kept across the repair); the golden predates it
+  assert.match(record.state.freeze?.merge_base ?? '', /^[0-9a-f]{40}$/, 'the freeze records the reviewed merge base');
+  delete record.state.freeze.merge_base;
   return record;
 }
 

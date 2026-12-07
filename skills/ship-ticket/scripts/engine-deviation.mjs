@@ -346,10 +346,15 @@ export function deviationLatchHolds(S, code, candidate) {
 
 /** Every deviation-added path: owned EXACTLY (never as a subtree) at the runtime ownership check and in the scope record (Codex-5). */
 export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.added ?? []));
-/** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
-export function owns(S, p, allowed) {
+/**
+ * Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5).
+ * `work`: the id of a deviation's corrective work item; ASTF-156: the paths that deviation NAMED are exact for it too, whether or not they
+ * widened the node's set (a named file covered by the node's directory never becomes a directory the work may write under).
+ */
+export function owns(S, p, allowed, work = null) {
   const exact = exactPaths(S);
-  return allowed.some(w => (exact.has(w) ? p === w : under(p, [w])));
+  const named = new Set(work ? (S?.deviations ?? []).find(d => d.work === work)?.paths ?? [] : []);
+  return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
 }
 
 /**
