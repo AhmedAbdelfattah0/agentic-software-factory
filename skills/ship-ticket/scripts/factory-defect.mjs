@@ -1,14 +1,15 @@
 /**
  * ASTF-171 (BRD 22.1-22.3, 22.7, 22.9): tell a Factory fault from a target-project failure and an environmental one.
- *   factory      a programming error or a broken journal invariant raised by the Factory's own code
+ *   factory      a programming error or a broken journal invariant raised by the Factory's own code, or a dead end or missed
+ *                schedule the supervisor observes from its own records
  *   environment  an operating-system or timeout failure: retried, never reported
  *   anything else (a coded gate, test, review or worker outcome, an uncoded input error) is NOT a Factory fault
  * The diagnostic is built from an allowlist: error class, Factory code, Factory source locations, Factory version and runtime.
  * Never the message (it can quote project files, secrets or paths), never a ticket, wave, run, branch or project path.
- * Nothing here changes Factory source (22.3): a confirmed defect is only recorded (supervisor journal `defects`).
+ * Nothing here changes Factory source (22.3): a confirmed defect is recorded (supervisor journal `defects`) and reported (defect-report.mjs).
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commitOf } from './engine-runtime.mjs';
@@ -16,7 +17,7 @@ import { skillCommit } from './engine-policy.mjs';
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/') + '/';
 const PROGRAMMING = new Set(['TypeError', 'ReferenceError', 'RangeError', 'AssertionError']);
-const INVARIANTS = new Set(['op_move_refused', 'op_unknown']);
+const INVARIANTS = new Set(['op_move_refused', 'op_unknown', 'dead_end', 'missed_schedule']); // the last two are detected, never thrown (ASTF-172)
 const FRAME = /^[\w-]+(?:[./][\w-]+)*\.mjs:\d+$/;
 
 export const environmental = (e) => typeof e?.syscall === 'string' || /^E[A-Z0-9]+$/.test(e?.code ?? '') || /_timeout$/.test(e?.code ?? '');
@@ -82,4 +83,18 @@ export function diagnostic(d) {
   const id = 'fd-' + createHash('sha256').update(JSON.stringify([d.error, code, frames.map((f) => [f.split(':')[0], sourceAt(f)]), contextOf(frames[0])])).digest('hex').slice(0, 16);
   return { id, error: d.error, code, frames, factory_version: only(d.factory_version, /^[0-9a-f]{7,64}$/), node: only(d.node, /^\d+\.\d+\.\d+$/),
     platform: only(d.platform, /^(aix|android|darwin|freebsd|linux|openbsd|sunos|win32)$/) };
+}
+
+/**
+ * ASTF-172: a recorded defect as it may be published, rebuilt field by field against fixed vocabularies; null when it is not one. A
+ * frame must name a file of the Factory's own scripts, but not a line that still holds the same text: another version reports it.
+ */
+export function publishable(r) {
+  const own = (f) => typeof f === 'string' && FRAME.test(f) && existsSync(join(SCRIPTS, f.split(':')[0]));
+  const frames = Array.isArray(r?.frames) ? r.frames.filter(own).slice(0, 5) : [];
+  if (!/^fd-[0-9a-f]{16}$/.test(r?.id) || !frames.length || !(PROGRAMMING.has(r.error) || r.error === 'Invariant') || !Number.isSafeInteger(r.occurrences)) return null;
+  const only = (v, re) => (typeof v === 'string' && re.test(v) ? v : 'unknown');
+  return { id: r.id, error: r.error, code: INVARIANTS.has(r.code) ? r.code : null, frames, occurrences: r.occurrences, stage: stageOf(r.stage),
+    recovery: only(r.recovery, /^(retried|task_blocked|task_parked)$/), factory_version: only(r.factory_version, /^[0-9a-f]{7,64}$/),
+    node: only(r.node, /^\d+\.\d+\.\d+$/), platform: only(r.platform, /^(aix|android|darwin|freebsd|linux|openbsd|sunos|win32)$/) };
 }

@@ -226,6 +226,7 @@ export function worldDeps(dir, over = {}) {
     admitted: (argv) => ({ file: process.execPath, args: [join(dir, 'fake-engine.cjs'), ...argv.slice(1)], shell: false }),
     agentSpec: (plan) => ({ file: process.execPath, args: [join(dir, 'fake-agent.cjs'), plan.provider, ...plan.args], shell: false }),
     verifySubscription: () => true,
+    reportGh: () => ({ status: 1, stdout: '' }), // ASTF-172: GitHub is offline in every world; a test never reaches it
     isAlive: (pgid) => groupAlive(pgid),
     armClock: worldClock(dir),
     sweepClock: worldClock(dir),

@@ -167,24 +167,37 @@ function journalApi(paths, doc, hooks) {
     /**
      * ASTF-171: record the Factory fault `d` (factory-defect.mjs: sanitized) met while doing `stage` for `ticket`; `key` makes a
      * recorded op count once. The FIRST occurrence for a ticket is `suspected` and retried; the same fault again (this ticket or
-     * another) is `confirmed` and `pending` tracking. `defects` is the handoff to issue delivery (ASTF-172), which fills
+     * another) is `confirmed` and `pending` tracking. `defects` is read by issue delivery (defect-report.mjs), which fills
      * `issue_url` and moves `tracking`; `fault_seen` (ticket keys) stays local and is never part of a report. Commits.
      * -> { record, again: this ticket met this fault before } or null when `key` was already counted.
      */
-    async fault(ticket, d, stage, key = null, block = null) {
+    async fault(ticket, d, stage, key = null, block = null, observed = false) {
       const seen = (doc.fault_seen ??= {})[ticket] ??= [];
       if (key && seen.some((s) => s.key === key)) return null;
       const again = seen.some((s) => s.id === d.id);
       seen.push({ id: d.id, key });
       const r = (doc.defects ??= {})[d.id] ??= { ...d, stage, occurrences: 0, confidence: 'suspected', recovery: 'retried', tracking: null, issue_url: null };
       r.occurrences += 1;
-      if (r.occurrences > 1) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
+      // ASTF-172: an observed condition (a dead end, a missed schedule) is confirmed by its own evidence, not by a repeat
+      if (r.occurrences > 1 || observed) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
+      if (observed) r.recovery = 'task_parked';
       if (again) {
         r.recovery = 'task_blocked';
         if (block) doc.blocked[ticket] ??= block; // in the same commit: an interruption never leaves the repeat counted and the task free
       }
       await J.commit('after-fault');
       return { record: r, again };
+    },
+    /**
+     * ASTF-172 (BRD 17.4): the environmental failure `ticket` is stopped on, kept with its first occurrence. The same cause on the
+     * same inputs counts up; anything else starts again. `clear` is recorded once the step runs. Commits.
+     */
+    async environment(ticket, cause, stage, fp, now) {
+      const all = (doc.environment ??= {});
+      const same = all[ticket]?.cause === cause && all[ticket].stage === stage && all[ticket].fp === fp;
+      all[ticket] = { cause, stage, fp, first_at: same ? all[ticket].first_at : now, count: same ? all[ticket].count + 1 : 1, last_at: now };
+      await J.commit();
+      return all[ticket];
     },
     /** ASTF-171: forget the intent of an engine CALL (no launch) that crashed, so it is made again. Written by the fault's own commit. */
     drop(id) {
