@@ -517,6 +517,7 @@ const ENTRY_POINTS = Object.freeze({
   'carrier.mjs': 'config file: refused in-function (dispatch, inspect, REPAIR) unless the copy',
   'merge-ops.mjs': 'input file: refused in-function (run: the state file; probe: the named run) unless the copy',
   'publish-ops.mjs': 'spec file: refused in-function (the spec names its run) unless the copy',
+  'deploy-ops.mjs': 'input file: the detached trigger child the supervisor launches from the run\'s own copy; it reads no engine state',
   'supervisor.mjs': 'wave: tick/sweep handed to the runs\' copy before the wave is read; stepTicket guarded',
   'wave.mjs': 'wave: verify/status follow the runs\' copy; ticket: flags, entry rule (read-only)',
   'usage.mjs': 'no run: imports telemetry rows into a ledger file, each stamped with the writer\'s commit',
