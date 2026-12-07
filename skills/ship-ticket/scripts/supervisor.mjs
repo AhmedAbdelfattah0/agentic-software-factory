@@ -1155,11 +1155,11 @@ function secondVerdict(o) {
  * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
  * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header).
  */
-/** merge-base(HEAD, base) of the worktree (engine-prove mergeBase for an unpinned run), or null. */
+/** merge-base(HEAD, base) of the worktree (engine-prove mergeBase of an unpinned run): null with no base or no git work tree, undefined when git failed in one. */
 const reviewMergeBase = (cwd, base) => {
-  if (!base) return null;
+  if (!base || !existsSync(join(cwd, '.git'))) return null;
   const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000 });
-  return r.status === 0 ? r.stdout.trim() : null;
+  return r.status === 0 ? r.stdout.trim() : undefined;
 };
 
 async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
@@ -1183,12 +1183,11 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
   const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
-  // ASTF-156 (BRD 11.7): on an unpinned run the freeze records the merge base at collection, so the legs are bound to the one their reviewers
-  // were launched on: a base that moved before collection gets fresh legs, never a freeze on a base nobody reviewed
+  // ASTF-156 (BRD 11.7): on an unpinned run the legs are keyed by the merge base their reviewers are launched on, and the collection names
+  // that one to the gate (which records no other): a base that moved before collection gets fresh legs; an unreadable base waits
   const mb = !unit && kind === 'original' && S?.base == null ? reviewMergeBase(t.worktree, S?.config?.base) : null;
-  const firstMb = mb ? J.op(opId(repo, t.key, `${prefix}.primary`, opx0))?.merge_base : null;
-  const opx = firstMb && firstMb !== mb ? `${opx0}.b-${mb.slice(0, 10)}` : opx0;
-  const seen = mb ? { record: { merge_base: mb } } : {};
+  if (mb === undefined) return { waiting: 'review merge base unreadable' };
+  const opx = mb ? `${opx0}.b-${mb.slice(0, 10)}` : opx0;
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
@@ -1237,7 +1236,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
     if (P.wait) return P.wait;
-    started.push(await launch(J, ctx, t, { ...seen, op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
+    started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
       prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved

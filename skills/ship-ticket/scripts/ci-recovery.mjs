@@ -271,7 +271,7 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   // (still red after the one re-request, or a red that ran: diagnosed)
   // ---- recurrence (BRD 12.8-12.12) by identity, the engine's convention: the diagnosis judges whether this failure repeats a candidate
   const material = materialOf(ev);
-  const { groups, candidates } = recurrenceOf(Object.values(J.doc.ops), key, H, failed);
+  const { groups, candidates } = recurrenceOf(Object.values(J.doc.ops), key, H);
   // ---- diagnosis: one read-only agent op per captured failure (head + evidence); a failed provider or one unreadable reply is retried, paced
   const base = `h${H}.e${evidenceKey(ev, material)}`;
   const mine = Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === DIAGNOSE_OP && (o.gen === base || o.gen.startsWith(`${base}.`)));

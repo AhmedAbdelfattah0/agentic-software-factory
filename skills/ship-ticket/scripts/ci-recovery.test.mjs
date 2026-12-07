@@ -341,7 +341,7 @@ test('the REAL engine on the default config (a named config.base, no pinnedBase,
   const ok = (r) => assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  ok(fx.gate('review', { ...passReview('rx-1', fx.candidate()), reviewed_merge_base: spawnSync('git', ['merge-base', 'HEAD', 'main'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim() })); // as the supervisor collects it
   ok(fx.gate('ship-ready', {}));
   const S = fx.readState(), X = S.ship_ready.candidate_id;
   assert.deepEqual([S.base, S.config.pinnedBase, S.config.auditRecord], [undefined, undefined, undefined], 'the default config');
@@ -363,7 +363,7 @@ test('the REAL engine, default config: the review freeze records the merge base 
   const ok = (r) => assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  ok(fx.gate('review', { ...passReview('rx-1', fx.candidate()), reviewed_merge_base: git('rev-parse', 'main') })); // as the supervisor collects it
   ok(fx.gate('ship-ready', {}));
   let S = fx.readState();
   const X = S.ship_ready.candidate_id, M1 = git('rev-parse', 'main');
@@ -395,4 +395,8 @@ test('the REAL engine: the freeze records the merge base the dispatcher says the
   const r = fx.gate('review', { ...passReview('rx-1', fx.candidate()), reviewed_merge_base: seen });
   assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
   assert.equal(fx.readState().freeze.merge_base, seen);
+  const other = fixture(t, { commit: true, config: { base: 'main' } });
+  assert.equal(spawnSync('git', ['branch', '-M', 'main'], { cwd: other.repo }).status, 0);
+  for (const x of [other.cli('init', { dag: other.dagFile }), other.cli('drive'), other.gate('review', passReview('rx-1', other.candidate()))]) assert.equal(x.status, 0, `${x.stdout}${x.stderr}`);
+  assert.equal(other.readState().freeze.merge_base, undefined, 'a collection that names no reviewed merge base records none: the range stays unbound');
 });
