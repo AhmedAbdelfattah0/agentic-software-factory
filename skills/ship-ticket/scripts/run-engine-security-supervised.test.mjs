@@ -413,6 +413,18 @@ test('W2 and W3 an omission closes whatever the row order, and never through a r
   assert.equal(S.security.reassessed, undefined);
 });
 
+test('W4 a reopened omission keeps its starting point, and only the declaration reassess uses can cover one', async () => {
+  const { applySecurityRows, coveredOmission } = await import('./engine-security-decl.mjs');
+  const at = (path, boundary_id = 'orders-api') => ({ boundary_id, kind: 'server-input', path, principals: ['user'] });
+  const run = (...surfaces) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [{ boundary: 'orders-api', control: 'VAPT-API-01', node: 'impl', specs: [{ file: 'a.test.js', name: 'x' }] }] }, nodes: {}, seq: 9,
+    security: { reassessed: { declared: { surfaces: ['orders-api'], classifications: [] } }, omissions: [{ id: 'om-1', paths: ['a.ts'], seq: 5 }], declarations: [{ seq: 7, surfaces, classifications: [], controls: [] }] } });
+  const S = run(at('a.ts'));
+  applySecurityRows(S, { kind: 'confirmation', review_execution: 'rx' }, [{ subject: 'omission:om-1', outcome: 'FAIL', evidence: 'the control is deficient' }], {});
+  assert.equal(coveredOmission(S, S.security.omissions[1]), true, JSON.stringify(S.security.omissions));
+  const R = run(at('b.ts'), at('a.ts'));
+  assert.equal(coveredOmission(R, R.security.omissions[0]), false);
+});
+
 const FAKE_REVIEWER = String.raw`'use strict';
 const fs = require('fs'), path = require('path');
 const [provider, stateFile, root] = process.argv.slice(2);
@@ -453,10 +465,9 @@ process.stdin.on('end', () => {
       ? { subject: s, outcome: 'FAIL', evidence: 'src/lib/exporter.ts is an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
       : { subject: s, outcome: 'PASS', evidence: 'examined the diff itself for ' + s })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
-  else if (leg === 'reconcile') {
-    const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
-    out = { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion,
-      reconciliation: { dispositions: (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix', approach: 'declare and control it', distinct: true, evidence: 'undeclared boundary' })) } };
+  else if (leg === 'reconcile') { // ASTF-140: the exchange decides only the disputed findings
+    const disputed = JSON.parse(/Disputed findings: (\[[^\n]*\])/.exec(prompt)[1]);
+    out = { kind, review_execution: rx, reconciliation: { dispositions: disputed.map((f) => ({ finding_id: f.id, source: f.source, disposition: 'fix', approach: 'declare and control it', distinct: true, evidence: 'undeclared boundary' })) } };
   }
   process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
     : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out) }));

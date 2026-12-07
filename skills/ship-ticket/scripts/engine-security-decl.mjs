@@ -138,12 +138,12 @@ export function applySecurityRows(S, input, rows, record) {
   if (!securitySubjects(S, input?.kind) || !Array.isArray(rows)) return;
   record.security_rows = rows.map(r => ({ subject: r.subject, outcome: r.outcome, evidence: r.evidence, ...(r.paths ? { paths: [...r.paths] } : {}) }));
   S.security ??= {};
-  const open = (paths) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq: S.seq ?? 0 }; list.push(o); return o; };
+  const open = (paths, seq = S.seq ?? 0) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq }; list.push(o); return o; };
   let stale = false; // applied after the loop: closing an omission reads the reassessment, whatever the row order
   for (const r of rows) {
     const om = r.subject.startsWith('omission:') ? (S.security.omissions ?? []).find(o => `omission:${o.id}` === r.subject) : null;
     if (om && r.outcome === 'PASS' && coveredOmission(S, om)) om.closed = { review_execution: input.review_execution, kind: input.kind, seq: S.seq ?? 0 };
-    else if (om && r.outcome === 'FAIL') om.closed = { superseded_by: open(om.paths).id, seq: S.seq ?? 0 };
+    else if (om && r.outcome === 'FAIL') om.closed = { superseded_by: open(om.paths, om.seq).id, seq: S.seq ?? 0 };
     else if (r.outcome !== 'FAIL') continue;
     else if (r.subject.startsWith('classification:')) {
       S.security.rejected = [...new Set([...(S.security.rejected ?? []), r.subject.slice('classification:'.length)])];
@@ -166,8 +166,10 @@ export function openOmissions(S) {
 export function coveredOmission(S, o) {
   const used = new Set(S?.security?.reassessed?.declared?.surfaces ?? []);
   const effective = new Set(securityEvents(S).pairs.map(p => p.boundary));
-  const known = new Set(decls(S).filter(d => d.seq <= o.seq).flatMap(d => d.surfaces.map(x => x.boundary_id))); // a repeat is not new
-  return o.paths.every(p => decls(S).some(d => d.seq > o.seq && d.surfaces.some(x => x.path === p && !known.has(x.boundary_id) && used.has(x.boundary_id) && effective.has(x.boundary_id))));
+  // the declaration reassess uses of a boundary is its first readable one (declaredInputs): a repeat is neither new nor effective
+  const dropped = new Set((S?.security?.dropped ?? []).map(x => x.key)), first = new Map();
+  for (const d of decls(S)) for (const x of d.surfaces) if (!first.has(x.boundary_id) && !dropped.has(droppedKey('surface', x))) first.set(x.boundary_id, { path: x.path, seq: d.seq });
+  return o.paths.every(p => [...first].some(([id, x]) => x.path === p && x.seq > o.seq && used.has(id) && effective.has(id)));
 }
 
 /** Ship-ready: an omission stays open until an independent review PASSed it on a candidate that declares and controls its boundary. */
