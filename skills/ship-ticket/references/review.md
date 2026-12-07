@@ -389,16 +389,22 @@ review (`deviation_unreviewed` at ship-ready and confirmation) needs a fresh ori
 combined candidate (BRD 12.7). The deviation itself authorizes that ONE original, with no `RETRY`
 written (as a succession generation does), once its work is done and nothing is owed; the supervisor
 dispatches it with its deviation rows. A further original needs a `RETRY`.
-**Security rows (ASTF-134; mandatory on a classed policy-2 run whose reassessment saw a security signal or
-that holds a builder declaration).** The original review input carries `security_rows[]: subject · outcome (PASS |
+**Security rows (ASTF-134; mandatory on every original review and every confirmation of a classed policy-2
+run, with or without a detector signal or a declaration).** The original review input carries `security_rows[]: subject · outcome (PASS |
 FAIL) · evidence · paths?`, exactly one row per subject the engine names: `surface:<boundary_id>` per declared surface,
 `classification:<signal_id>` per declared classification the reassessment used, and `omissions`. The reviewer judges
 the implementation itself (the diff), never only the builder's declaration: a declared classification that does not
 hold, or a boundary nobody declared (`omissions` FAIL, its `paths` listed), is a FAIL row. The engine refuses an
 original without the rows (`security_rows_missing`) and a FAIL row without a primary FAIL and a finding to fix
-(`security_rows_unbacked`). A FAILed classification never closes its signal again; an omission keeps ship-ready
-refused (`security_omission_open`) until a later declaration covers its paths, after which reassess adds, the Factory
-implements and the proof proves its controls. The supervisor's primary-reviewer prompt names the subjects.
+(`security_rows_unbacked`). A confirmation carries one `omissions` row on the repair's own changes; its FAIL row
+records an omission and leaves the confirmation the reviewer's. A FAILed classification rejects its signal: no
+declared classification of it, however worded, closes it again. A classification declared by a review repair (seen
+only by its confirmation) closes nothing, and ship-ready refuses a declared classification the current reassessment
+uses that no original review judged PASS (`security_unjudged`). An omission keeps ship-ready refused
+(`security_omission_open`) until the current reassessment used a declared surface at each of its paths whose boundary
+has an effective control pair; when a reassessment of that tree leaves it open, the supervisor records corrective work
+that declares the boundary, then its controls are added, implemented and proven. The supervisor's primary-reviewer
+prompt names the subjects.
 
 The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
 label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can

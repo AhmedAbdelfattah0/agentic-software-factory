@@ -956,6 +956,9 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
     // ASTF-134: the reviewer judges the implementation itself, never only the builder's declaration
     ...(leg === 'primary' && kind === 'original' && facts.security_subjects?.length ? ['Security rows: examine the changed code (the diff) yourself for every trust boundary it introduces or changes, whatever the builder declared. Judge each declared surface and each declared classification against the code, and in the "omissions" row say whether the implementation has a boundary nobody declared. Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths, and every FAIL row needs a finding to fix (the control is then added, implemented and proven before delivery).',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`] : []),
+    // ASTF-134: a confirmation judges the repair's own code for an undeclared boundary (the omission is then declared and controlled)
+    ...(leg === 'primary' && kind === 'confirmation' && facts.security_subjects?.length ? ['Security rows: examine the repair\'s changed code yourself for any trust boundary it introduces or changes that nobody declared. Add security_rows [{ subject: "omissions", outcome: PASS | FAIL, evidence, paths? }] to your artifact; a FAIL lists the undeclared boundary paths in paths (its controls are then added, implemented and proven before delivery).',
+      `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`] : []),
     ''].join('\n\n');
 }
 
@@ -1152,7 +1155,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
   const { deviation_rows: devRows, security_rows: secRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
   const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
-    ...(!unit && kind === 'original' && securitySubjects(S) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's, never a unit's)
+    ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
@@ -1161,7 +1164,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === p.route.provider, second_opinion_op: so.op.op_id };
   const uc = !unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}; // a final review on unit reviews names each unit's current evidence (engine-gates consumedRefusal)
   const ub = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {};
-  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
+  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc, ...rows }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
   // ASTF-140 (BRD 12.4, 20.4): the agreement of the two reviewers is assembled deterministically from their immutable artifacts. A model is
   // launched ONLY for a finding the reviewers do not agree on (one targeted, evidence-based exchange), never to echo records or to
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
@@ -1439,7 +1442,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S) : null }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

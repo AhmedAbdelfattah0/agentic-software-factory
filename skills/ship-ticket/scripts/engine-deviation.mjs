@@ -141,6 +141,10 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     const ev = securityEvents(T), mine = (x) => x.addendum_id === d.id;
     const c = ev.conflicts.find(mine) ?? ev.outside.find(mine);
     if (c) return no(ev.conflicts.includes(c) ? 'addendum_conflict' : 'addendum_outside_contract', [c.reason], { judgment_point: false });
+    // bound to the candidate the reassessment owed them on, and only pairs it owed: a changed tree is reassessed first
+    const p = S.security?.pending, keys = d.controls.map(x => `${x.boundary}:${x.control}`);
+    if (!(p?.kind === 'add_controls' && p.candidate_id === candidate && keys.every(k => p.delta_pairs.includes(k))))
+      return no('addendum_not_owed', [`controls ${keys.join(', ')} are not owed by a reassessment of the current candidate ${candidate} (${p?.kind === 'add_controls' ? `owed on ${p.candidate_id}: ${p.delta_pairs.join(', ')}` : 'none owed'}): run gate reassess first`], { judgment_point: false });
   }
   const replacesNode = d.replaces.includes(d.node);
   const repairs = d.replaces.filter(x => x !== d.node).map(id => ({ id, r: S.repairs.find(r => r.id === id) }));

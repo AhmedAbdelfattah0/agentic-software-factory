@@ -1101,7 +1101,7 @@ function withApprovedSurfaces(approved, inventory) {
 export function reassess(input = {}) {
   const r = resolveCatalog(input.catalog);
   if (r.refusal) return r.refusal;
-  let unclassifiedSignals = null;
+  let unclassifiedSignals = null, inventoryGapList = null;
   const res = asResult(() => {
     const { catalog, digest, evaluator: ev } = r;
     const vocab = catalog.fact_vocabulary;
@@ -1160,6 +1160,7 @@ export function reassess(input = {}) {
     if (block.policy === 3 && !basis.length) {
       // C5 inventory completeness: a signalling path the plan writes (test-named or not) must be a listed surface (typed, before classification).
       const gaps = inventoryGaps({ files: files.filter((f) => contract.some((re) => re.test(f.path))), surfacePaths: surfaces.map((s) => s.path) });
+      if (gaps.length) inventoryGapList = gaps; // ASTF-134: structured, so the engine can route the correction
       if (gaps.length) refuse('surface_inventory_incomplete', ...gaps.map((g) => `${g.path}: ${g.kinds.join(', ')} with no surface at its path (add one to the inventory)`));
     }
 
@@ -1211,6 +1212,7 @@ export function reassess(input = {}) {
     return out;
   });
   if (res.ok === false && res.code === 'classification_missing' && unclassifiedSignals) Object.assign(res, unclassifiedSignals);
+  if (res.ok === false && res.code === 'surface_inventory_incomplete' && inventoryGapList) res.gaps = inventoryGapList.map((g) => ({ path: g.path, kinds: [...g.kinds] }));
   return res;
 }
 

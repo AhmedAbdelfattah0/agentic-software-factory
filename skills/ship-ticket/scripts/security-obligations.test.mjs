@@ -1389,3 +1389,17 @@ test('X1 differential (S1 3977b81, >= 4000 inputs): X1 accepts a subset of S1; e
   assert.deepEqual({ ...got, brokenAcceptedByS1: X1_S1.brokenAcceptedByS1 }, X1_S1, 'X1 outputs differ from S1 on inputs that keep the documented rule (or on format 2)');
   assert.ok(keptAccepted >= 1000 && broken >= 1000 && X1_S1.brokenAcceptedByS1 >= 500, J({ keptAccepted, broken, s1: X1_S1.brokenAcceptedByS1 }));
 });
+
+test('ASTF-134 (F5) a format-3 inventory gap after BUILD records the correction it owes (a declared surface), so the supervisor routes it, never parks', { skip: WIN_SKIP }, async (t) => {
+  const fx = obFx(t, { implFiles: { 'src/orders.ts': 'export const bearerOnly = true;\n', 'src/routes/admin.ts': "app.get('/admin', (req, res) => res.send('ok'));\n" } });
+  assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'ok');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const r = fx.gate('reassess', {});
+  assert.equal(r.out?.code, 'surface_inventory_incomplete', r.stdout);
+  const S = fx.readState();
+  assert.deepEqual([S.security?.pending?.kind, S.security?.pending?.paths], ['unclassified', ['src/routes/admin.ts']], J(S.security ?? null));
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  assert.match(securityRequest(S)?.id ?? '', /^sec-classify-impl-/);
+});

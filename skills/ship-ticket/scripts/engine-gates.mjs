@@ -16,7 +16,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail } from './engine-deviation.mjs'; // ASTF-133
-import { declaredInputs, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, openOmissions } from './engine-security-decl.mjs'; // ASTF-134
+import { declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -414,12 +414,7 @@ function unitShipRefusal(E) {
 }
 
 /** Ship-ready's security conjuncts on one security context (checked before the proof and again after it). */
-const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
-/** ASTF-134: a boundary the reviewer found omitted is open until a later declaration covers it (then reassess adds its controls). */
-function omissionRefusal(S) {
-  const open = openOmissions(S);
-  return open.length ? gateNo('security_omission_open', open.map(o => `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: a builder declares the surface, then its controls are added, implemented and proven`)) : null;
-}
+const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? unjudgedRefusal(S) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
 
 /**
  * B3/R2: a format-3 block's citations must exist (with their :symbol) in the candidate work tree (`sec.root`). Run at the
@@ -757,6 +752,8 @@ async function runEvidence(E, M, d, point) {
 
 /** ASTF-134: a classed policy-2 run takes builder declarations (engine-security-decl.mjs). */
 const declarationsOnRun = (S) => classedAuthority(S) && securityOn(S);
+/** security-plan.mjs's refusals of input it cannot read (its exit-1 codes). */
+const INPUT_REFUSALS = ['bad_input', 'fact_out_of_vocabulary', 'surface_facts_mismatch'];
 
 let securityPlanModule = null;
 /** security-plan.mjs for the policy-2 security-gate paths (a legacy init can still load the module through test-kinds.mjs). */
@@ -1010,19 +1007,42 @@ async function reassessGate(E, input, candidate) {
   // that surface; one that redefines an approved boundary id is refused bad_input; one outside the Design
   // Contract is a REAPPROVAL basis).
   // ASTF-134: a builder's recorded declarations join the input (add-only: an approved or input boundary is never redefined, an input
-  // classification wins, a rejected one never closes anything); a declaration reassess cannot read is dropped, never a stop of its own
-  const decl = declaredInputs(S, { approved: sec.block?.surfaces ?? [], input });
+  // classification wins, a rejected signal is never closed again); a declaration reassess cannot read is dropped alone and recorded
+  const approved = sec.block?.surfaces ?? [];
+  const dropped = () => new Set((S.security?.dropped ?? []).map(x => x.key));
+  let decl = declaredInputs(S, { approved, input, dropped: dropped() });
   const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
     // PR-3: a stage run's declared artifacts (exact .specs/ paths of the RETAINED approved line) are inside the Design Contract
     changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
     classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })) });
-  let used = decl, res = run(decl);
-  if (!res.ok && res.code === 'bad_input' && (decl.surfaces.length || decl.classifications.length)) { used = { surfaces: [], classifications: [] }; res = run(used); }
-  const declaredUsed = { surfaces: used.surfaces.map(x => x.boundary_id), classifications: used.classifications.map(c => c.signal_id).filter(id => (res.classifications_used ?? []).includes(id)) };
+  let res = run(decl);
+  const unreadable = (r) => !r.ok && INPUT_REFUSALS.includes(r.code);
+  if (unreadable(res) && (decl.surfaces.length || decl.classifications.length) && !unreadable(run({ surfaces: [], classifications: [] }))) {
+    const items = [...decl.surfaces.map(x => ['surface', x]), ...decl.classifications.map(x => ['classification', x])];
+    const alone = items.map(([type, x]) => [type, x, run(type === 'surface' ? { surfaces: [x], classifications: [] } : { surfaces: [], classifications: [x] })]);
+    const bad = alone.filter(([, , r]) => unreadable(r));
+    for (const [type, x, r] of bad.length ? bad : alone) { // none unreadable alone: they fail together, so none of them is used
+      const key = droppedKey(type, x);
+      if (dropped().has(key)) continue;
+      S.security ??= {};
+      (S.security.dropped ??= []).push({ key, type, id: type === 'surface' ? x.boundary_id : x.signal_id, code: r.code ?? res.code, reasons: (r.ok ? res : r).reasons ?? [], seq: S.seq ?? 0 });
+      note(S, 'SECURITY_DECLARATION_DROPPED', { key, code: r.code ?? res.code });
+    }
+    decl = declaredInputs(S, { approved, input, dropped: dropped() });
+    res = run(decl);
+  }
+  const used = decl;
+  const declaredUsed = { surfaces: used.surfaces.map(x => x.boundary_id), classifications: used.classifications.map(c => c.signal_id).filter(id => (res.classifications_used ?? []).includes(id)),
+    paths: Object.fromEntries(used.surfaces.map(x => [x.boundary_id, x.path])) };
   if (!res.ok) {
     if (res.code === 'classification_missing') {
       if (declarationsOnRun(S)) recordPending(S, candidate, { kind: 'unclassified', signals: res.unclassified ?? [], paths: (res.signals ?? []).filter(x => (res.unclassified ?? []).includes(x.id)).map(x => x.path) }); // ASTF-134
       return gateNo('reassess_unclassified', res.reasons, { unclassified: res.unclassified ?? [], signals: res.signals ?? [] });
+    }
+    // ASTF-134: a format-3 signalling path with no surface at it is owed a declared surface: the same correction as an unclassified signal
+    if (res.code === 'surface_inventory_incomplete' && declarationsOnRun(S) && Array.isArray(res.gaps)) {
+      recordPending(S, candidate, { kind: 'unclassified', signals: res.gaps.map(g => `inventory-gap@${g.path}`), paths: res.gaps.map(g => g.path) });
+      return gateNo(res.code, res.reasons, { gaps: res.gaps });
     }
     if (['plan_block_missing', 'plan_block_invalid'].includes(res.code)) return gateNo('security_pairs_mismatch', res.reasons, { judgment_point: true });
     if (['catalog_missing', 'catalog_invalid'].includes(res.code)) return gateNo('catalog_unavailable', res.reasons, { judgment_point: true });
@@ -1035,7 +1055,11 @@ async function reassessGate(E, input, candidate) {
     note(S, 'SECURITY_REAPPROVAL', { candidate_id: candidate });
     return gateNo('security_reapproval', res.reasons, { judgment_point: true, outcome: res.outcome, reapproval_basis: res.reapproval_basis });
   }
-  if (res.outcome === 'ADD_CONTROLS' && declarationsOnRun(S)) recordPending(S, candidate, { kind: 'add_controls', delta_pairs: res.delta_pairs }); // ASTF-134
+  if (res.outcome === 'ADD_CONTROLS' && declarationsOnRun(S)) { // ASTF-134: with each delta boundary's path (its owner implements its controls)
+    const at = new Map([...approved, ...(input.surfaces ?? []), ...used.surfaces].map(x => [x.boundary_id, x.path]));
+    const bounds = [...new Set(res.delta_pairs.map(k => k.slice(0, k.lastIndexOf(':'))))];
+    recordPending(S, candidate, { kind: 'add_controls', delta_pairs: res.delta_pairs, boundary_paths: Object.fromEntries(bounds.filter(b => at.has(b)).map(b => [b, at.get(b)])) });
+  }
   if (res.outcome === 'ADD_CONTROLS') return gateNo('addendum_required', res.delta_pairs.map(p => `${p}: not in an effective pair or a trusted SECURITY_ADDENDUM`),
     { judgment_point: true, outcome: res.outcome, delta_pairs: res.delta_pairs, addendum: res.addendum });
   note(S, 'SECURITY_REASSESSED', { candidate_id: candidate, outcome: res.outcome });

@@ -470,15 +470,20 @@ A builder's done attempt (a node, a repair or deviation work) may add `security`
 controls?: [{ boundary, control, specs: [{ file, name }] }] }` (strictly validated; anything else makes the report
 unstructured). The engine records it once per attempt (`S.security.declarations`) and `gate reassess` unites it with its
 input. It only adds: a declared surface never redefines an approved or input boundary, no classification closes a
-surface signal off every approved surface (unchanged), a classification the review rejected never closes anything again,
-and the detectors' own signals stay mandatory. The builder is never the sole source of applicability: the independent
+surface signal off every approved surface (unchanged), a signal whose classification the review rejected is never
+closed by a declaration again, a review repair's classification (seen only by a confirmation) closes nothing, a
+declaration reassess cannot read is dropped alone and recorded (`S.security.dropped`), and the detectors' own signals
+stay mandatory. The builder is never the sole source of applicability: the independent
 reviewer's `security_rows` judge each declaration and the implementation itself ([review.md](review.md)).
 
-What reassess still owes is recorded (`S.security.pending`), and the supervisor routes it through recorded factory
-deviations, idempotent by id, with briefs it writes itself: an unclassified signal gets corrective work that lists the
-signals; `ADD_CONTROLS` gets spec-writing work (one failing test per new pair, declared under `controls`), then a
-deviation carrying `controls` (an addendum applied by the same add-only rules as `SECURITY_ADDENDUM`) with the
-implementation brief. The addendum's RED runs before the implementation, then reassess, proof and review. The same
+What reassess still owes is recorded (`S.security.pending`; the recorded reassessment is dropped with it, and finished
+work makes both stale), and the supervisor routes it through recorded factory deviations, idempotent by id, with briefs
+it writes itself: an unclassified signal or a format-3 inventory gap gets corrective work that lists the signals;
+`ADD_CONTROLS` gets, one owning node's boundaries per round, spec-writing work (one failing test per new pair, declared
+under `controls`), then a deviation carrying `controls` (an addendum applied by the same add-only rules as
+`SECURITY_ADDENDUM`, accepted only for pairs the reassessment of the current candidate owes: `addendum_not_owed`) with the
+implementation brief; an omission a reassessment of the reviewed tree left open gets corrective work that declares
+the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
 request after a reassessment that saw its work is no progress: the ticket is Blocked with the evidence
 (`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
 
