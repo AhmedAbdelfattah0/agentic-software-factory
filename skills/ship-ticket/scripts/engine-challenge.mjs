@@ -56,8 +56,8 @@ export function recordChallenge(E, input, { binding, candidate }) {
   const round = (S.challenges?.length ?? 0) + 1;
   const last = S.challenges?.at(-1);
   // a round after requested changes judges their correction: it must be recorded, and no repair (a replacement included) may still be open
-  if (last && !(S.deviations ?? []).some((d) => d.id === `challenge-fix-${last.round}`)) return no('challenge_correction_open', `round ${last.round} requested changes and no correction challenge-fix-${last.round} is recorded`);
-  const unfinished = last && (S.repairs ?? []).find((r) => ['pending', 'running', 'failed'].includes(r.state));
+  if (last && !(S.deviations ?? []).some((d) => d.id === `challenge-fix-${last.round}` && d.work)) return no('challenge_correction_open', `round ${last.round} requested changes and no corrective work challenge-fix-${last.round} (a brief) is recorded`);
+  const unfinished = last && (S.repairs ?? []).find((r) => r.kind === 'deviation' && ['pending', 'running', 'failed'].includes(r.state)); // a replacement is deviation work too; failed unit or RCA repairs are recovered elsewhere
   if (unfinished) return no('challenge_correction_open', `repair ${unfinished.id} is ${unfinished.state}: the next round follows it`);
   const read = readAnswer(S, input.response);
   if (!read.ok) return no(read.code, read.why);

@@ -993,6 +993,15 @@ test('ASTF-140: requested changes persist the raise, need a recorded and carried
   assert.equal(fx.readState().classification.severity, 'ELEVATED', 'the raise is persisted with the round');
   const second = (findings) => input({ response: answer({ request_id: 'post-start-2', plan_version: 'v2', findings }) });
   refused(call(second([])), 'challenge_correction_open'); // no round before the correction is recorded
+  const bare = join(dir, 'bare.json'); writeFileSync(bare, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', paths: ['src/extra.txt'], reason: 'paths only' }));
+  { const probe = lightFx(t, { decl: true }); ok(probe.cli('init', { dag: probe.dagFile })); const d2 = probe.readState().plan_digest;
+    const send = (v) => { const f = join(dir, 'p.json'); writeFileSync(f, J(v)); return f; };
+    ok(probe.cli('drive'));
+    const a2 = (over) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: d2, verdict: 'AGREE', findings: [], ...over });
+    const st = probe.readState(); writeFileSync(probe.stateFile(), J({ ...st, classification: { ...st.classification, complexity: 'medium' } }));
+    ok(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) }) }));
+    ok(probe.cli('deviate', { input: send({ ...JSON.parse(readFileSync(bare, 'utf8')), objective: d2 }) }));
+    refused(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'confirmed' }] }) }) }), 'challenge_correction_open'); }
   const brief = join(dir, 'fix.md'); writeFileSync(brief, 'NODE=impl\n');
   const dev = join(dir, 'dev.json'); writeFileSync(dev, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', brief, reason: 'challenge round 1' }));
   ok(fx.cli('deviate', { input: dev }));
