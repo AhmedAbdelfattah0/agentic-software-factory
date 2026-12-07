@@ -2226,3 +2226,25 @@ test('ASTF-156 interruption: a correction call whose engine record landed but wh
   assert.equal(JSON.parse(readFileSync(join(r.dir, 'state', 'T1.json'), 'utf8')).deviations.length, 1);
   assert.deepEqual([J.ship_ready.T1?.shipped, res.out.tickets?.T1], [true, 'shipped'], JSON.stringify(res.out));
 });
+
+test('ASTF-156 interruption: a correction call that did not land (a held engine lock) is paced and made again under the SAME op: one deviation; a re-request whose child died after the POST is never sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
+  let now = 1_000_000, held = 0;
+  const r = await redWave(t);
+  const lock = (tk, input) => { if (!held++) throw Object.assign(new Error('run-engine: lock_held'), { code: 'lock_held' }); return r.deviate(tk, input); };
+  const first = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => now }));
+  const c = () => ciOps(r.dir, 'ci.deviate');
+  assert.deepEqual([first.out.tickets?.T1, c().length, c()[0].state, c()[0].transient, r.calls.length], ['parked:ci_correction_transient', 1, 'intent', 1, 0], JSON.stringify(first.out));
+  assert.deepEqual(journal(r.dir).blocked, {}, 'a held lock is never a Block');
+  now += 24 * 60 * 60 * 1000;
+  const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => now }));
+  assert.deepEqual([done.out.tickets?.T1, c().length, c()[0].state, c()[0].result?.outcome, r.calls.length], ['shipped', 1, 'recorded', 'recorded', 1], JSON.stringify(done.out));
+  // the re-request child is killed after its POST landed: recorded without a result, never replayed; the head is read again
+  const green = { check_runs: [ciCheck(501, HEAD, 'failure'), ciCheck(503, HEAD, 'success')], runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: HEAD, conclusion: 'success' }],
+    jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [{ ...ciJob(503, 900, HEAD, 'success'), run_attempt: 2 }] } };
+  const k = await redWave(t, { world: { ...redWorld({ executed: false }), rerun: 'kill', rerun_world: green } });
+  const res = await supervisorMain(['run', ...CLI(k.dir)], ciDeps(k));
+  const rr = ciOps(k.dir, 'ci.rerun');
+  assert.deepEqual([rr.length, rr[0].state, rr[0].result?.outcome], [1, 'recorded', 'nothing_ran'], JSON.stringify(rr.map((o) => o.result)));
+  assert.equal(ghPosts(k.world, /rerun$/).length, 1, 'one POST: an op whose child died is never replayed');
+  assert.deepEqual([res.out.tickets?.T1, journal(k.dir).ship_ready.T1?.shipped], ['shipped', true], JSON.stringify(res.out));
+});

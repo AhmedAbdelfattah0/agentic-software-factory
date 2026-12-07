@@ -1400,3 +1400,41 @@ test('ASTF-156: RED stays honest on a default run: a CI correction that rewrites
   assert.deepEqual([S.gates.red.api, S.gates.red_invalid?.api?.changed], [undefined, [LEAF_SPEC]], 'the old evidence no longer counts (kept in red_invalid)');
   assert.equal(S.ship_ready.candidate_id !== fx.candidate(), true, 'no SHIP_READY of the weakened candidate');
 });
+
+test('ASTF-156 supervised (real engine): after SHIP_READY of a publishing wave, the CI correction the supervisor records is carried by its own ticks: drive, the deviation\'s fresh original (no RETRY line) and a second SHIP_READY of the corrected candidate', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'a2 corrected' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  const X1 = fx.readState().ship_ready.candidate_id;
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1, publication: 'pull_request',
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'feat/T-1', deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '5'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
+  const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
+  const Jd = () => { try { return JSON.parse(readFileSync(jfile, 'utf8')); } catch { return null; } };
+  const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  // the correction the supervisor records for a red head (ci-recovery.mjs: its wave in the environment, a brief, keyed by the head)
+  const { deviateViaEngine } = await import(fx.moduleUrl('supervisor.mjs'));
+  deviateViaEngine({ worktree: fx.repo, key: 'T-1', run_id: 'run-1' }, { id: 'ci-0123456789ab', objective: fx.readState().plan_digest, authorized_by: 'factory:supervisor', node: 'a',
+    brief: fx.prompt('fix'), reason: 'CI correction of the published head: implementation defect' }, { wave: SUP_WAVE });
+  const settle = async () => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000), `op ${o.op_id} ended`); };
+  const twice = () => runStateEvents(fx.planFile).filter((e) => e.event === 'SHIP_READY').length === 2;
+  const outs = [];
+  for (let i = 0; i < 40 && !twice(); i++) { outs.push((await sup.tick(so, deps)).out); await settle(); }
+  assert.ok(twice(), `the ticks carry the correction to a second SHIP_READY: ${J(outs.slice(-3))} ${J(Jd()?.blocked)} ${J(Object.values(Jd()?.ops ?? {}).map((o) => [o.op, o.state, o.result?.outcome]))}`);
+  const S = fx.readState();
+  assert.notEqual(S.ship_ready.candidate_id, X1);
+  assert.deepEqual(S.review_chain.filter((r) => r.kind === 'original').map((r) => r.review_execution), ['rx-1', 'rx-dev-ci-0123456789ab']);
+  assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
+  assert.deepEqual(Jd().blocked, {});
+});

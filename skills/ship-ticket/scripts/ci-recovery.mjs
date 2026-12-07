@@ -192,7 +192,10 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   const cid = opId(repo, key, CORRECT_OP, `h${H}`);
   let c = J.op(cid);
   if (c?.state === 'recorded' && c.result?.outcome === 'refused') return block(c.result.code ?? 'ci_correction_refused', c.result.reason ?? 'the engine refused the correction', { op_id: cid });
-  if (c?.state === 'intent' && Number.isFinite(c.last_at)) { const w = ctx.providerWait(ctx, c.transient ?? 1, c.last_at, 'ci_deviate'); if (w) return w; }
+  if (c?.state === 'intent' && Number.isFinite(c.last_at)) { // a held lock or a timeout before: paced on the existing back-off, then made again (idempotent by id)
+    const w = ctx.providerWait(ctx, c.transient ?? 1, c.last_at, 'ci_deviate');
+    if (w) return { parked: 'ci_correction_transient', code: c.last_code ?? null, retry_after_ms: w.retry_after_ms };
+  }
   const brief = join(ctx.deps.runDir(t), 'ci-recovery', `${devId}.md`);
   mkdirSync(join(ctx.deps.runDir(t), 'ci-recovery'), { recursive: true });
   writeFileSync(brief, briefText(t, pub, failed, d, cur.op_id), { mode: 0o600 });

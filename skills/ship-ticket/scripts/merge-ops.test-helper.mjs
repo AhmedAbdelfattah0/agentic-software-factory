@@ -13,7 +13,7 @@
  *          with claims_dir: <dir>, the claims held at that moment as claims_at_kill),
  *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
  *          several worlds: read on every call, advanced by an applied merge),
- *          rerun_world: a partial world applied by `POST actions/runs/<id>/rerun` (ASTF-156; `rerun: 'refuse'` answers 403), logs: { <job id>: text },
+ *          rerun_world: a partial world applied by `POST actions/runs/<id>/rerun` (ASTF-156; `rerun: 'refuse'` answers 403, `'kill'` kills the child after the effect), logs: { <job id>: text },
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
  *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
  */
@@ -125,6 +125,7 @@ export function fakeGh(worldFile) {
         if (W.rerun === 'refuse') { save(); return fail(1, 'gh: This workflow run cannot be rerun (HTTP 403)'); }
         if (W.rerun_world) { Object.assign(W, W.rerun_world); delete W.rerun_world; }
         save();
+        if (W.rerun === 'kill' && process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL'); // the effect landed, the child died: no result
         return { status: 0, stdout: '', stderr: '' };
       }
       const wf = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path)?.[1];
