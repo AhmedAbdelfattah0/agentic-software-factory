@@ -2158,3 +2158,9 @@ test('ASTF-163: wave binding of a debate_policy 2 plan runs the same repository-
   assert.equal(r.ok, false);
   assert.match(r.reason, /^start_check_failed:.*start_digest_stale/, 'an appendix edit changes the narrative digest');
 });
+
+test('ASTF-141: a counterpart on the host\'s own model is never a debate, degraded or not', (t) => {
+  const carrier = { agent: 'claude', kind: 'claude_relay', identity: 'anthropic:Opus-5-5', degraded: true };
+  const x = converged(t, { narr: narrative({ carrier: { degraded: true } }), over: { carrier }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } });
+  assert.ok(codes(pre(x)).includes('debate_carrier_invalid'));
+});

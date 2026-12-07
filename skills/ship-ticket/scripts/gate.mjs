@@ -601,6 +601,8 @@ const DEFAULT_MODEL = ':provider-default';
  * '<provider>:...' reviewer (independence unknown is refused, never assumed).
  */
 /** ASTF-141: the gate's own builder rule over a list of builder identities, so route selection never picks a reviewer the gate then refuses. */
+/** ASTF-141: whether `p` and `s` can be the primary and second opinion (a risky unit: of different providers). The one rule builder routing and review dispatch share. */
+export const reviewPair = (p, s, crossProvider = false) => !sameReviewer(p, s) && !(crossProvider && canonicalProvider(p) === canonicalProvider(s));
 export const builtBy = (identities, identity) => builderOf({ builders: (identities ?? []).map((i) => ({ identity: i })) }, identity) !== undefined;
 const builderOf = (state, identity) => (state.builders ?? []).find((b) => sameIdentity(identity, b?.identity)
   || (nonEmpty(identity) && nonEmpty(b?.identity) && b.identity.endsWith(DEFAULT_MODEL)

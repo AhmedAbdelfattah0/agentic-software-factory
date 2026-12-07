@@ -95,7 +95,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { sameReviewer, builtBy, canonicalProvider } from './gate.mjs';
+import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1020,7 +1020,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // against the builders of this run: neither built anything, they are distinct (a risky unit: of another provider), by the gate's own identity rules.
   const builders = facts.excluded_reviewers ?? [];
   const built = (c) => builtBy(builders, routeId(c));
-  const pairs = (p, s) => !sameReviewer(routeId(p), routeId(s)) && !(unit && facts.risky === true && canonicalProvider(routeId(p)) === canonicalProvider(routeId(s)));
+  const pairs = (p, s) => reviewPair(routeId(p), routeId(s), Boolean(unit) && facts.risky === true);
   let strong;
   try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `primary: ${e.message}`) }; }
   if (!strong.length) return { blocked: await J.block(t.key, 'review_route_refused', 'primary: strong tier requires modelMap.strong on a verified adapter; refusing an unresolved model') };
@@ -1048,7 +1048,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // a second opinion already usable stands, and the primary is chosen beside it
   const spent = (o) => { if (o?.state !== 'recorded') return false; const v = secondVerdict(o); return !v.usable && !v.mismatch && (o.result?.outcome !== 'refused' || RETRYABLE_REFUSALS.has(o.result.code)); };
   const taken = soRoutes.flatMap((r, i) => { for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return []; if (o.state !== 'recorded' || secondVerdict(o).usable) return [r]; } });
-  const pool = primaries.filter((p) => light || (taken.length ? taken.every((s) => pairs(p, s)) : secondEligible(p).length));
+  const beside = (p) => taken.every((s) => pairs(p, s));
+  const pool = primaries.filter((p) => light || secondEligible(p).length).sort((a, b) => Number(beside(b)) - Number(beside(a)));
   if (!leg('primary') && !pool.length) {
     if (!primaries.length) return { blocked: await J.block(t.key, blockedBy(strong), `no eligible primary reviewer route: ${exhausted(strong)}${mapAll}`) };
     const open = soRoutes.filter((r) => !built(r));
@@ -1078,11 +1079,12 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const attempts = [];
   for (let i = 0; i < soRoutes.length && so === null; i++) {
     const o = leg(soName(i), soRound);
+    // an ineligible route (it built, or it is the primary reviewer itself) is never launched, and an artifact it already left never counts
+    if (!eligible.includes(i) && !(o && !live(o) && secondVerdict(o).mismatch)) {
+      attempts.push({ op_id: o?.op_id ?? null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${P.route ? routeId(P.route) : '(none)'}` });
+      continue;
+    }
     if (!o) {
-      if (!eligible.includes(i)) { // an ineligible route: it built, or it is the primary reviewer itself
-        attempts.push({ op_id: null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${routeId(P.route)}` });
-        continue;
-      }
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
         nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
       so = 'started';
@@ -1244,7 +1246,7 @@ async function recover(J, ctx, t, S) {
       if (r.result?.outcome === 'recorded') return { rca_recorded: r.result };
       refusal = `${r.result?.code ?? 'refused'}: ${r.result?.reason ?? ''}`;
       if (attempt === 1) continue; // one more try with the engine's reasons
-      return { blocked: await J.block(t.key, r.result?.code ?? 'rca_failed', refusal, { op_id: id }) };
+      return { blocked: await J.block(t.key, r.result?.code ?? 'rca_failed', refusal, { op_id: r.rca_op ?? id }) };
     }
     if (r) return { waiting: 'rca record unsettled' }; // an interrupted call: settle() reads the engine's own state (committed: recorded) or leaves it ambiguous (bounded)
     const rca = o.result?.outcome === 'ran' ? agentJson(o) : null;
@@ -1312,10 +1314,12 @@ async function stepTicket(J, ctx, t) {
   if (ask) return deviateStep(J, ctx, t, S, ask);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
   for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
-  let lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen) || (b.result.at ?? 0) - (a.result.at ?? 0))[0];
+  const endedAt = (o) => o.result.at ?? statSync(o.result.out).mtimeMs; // (a completed drive records no time: its output's own)
+  let lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen) || endedAt(b) - endedAt(a))[0];
   // ASTF-141 (BRD 17.8, 17.9): a drive that ended only because every route of its work was unavailable holds this ticket alone until the wait ends, then runs again
   const routeWait = lastDrive ? waitOf(lastDrive.result.out) : null;
-  if (routeWait !== null && lastDrive.result.at + routeWait > deps.now()) return { parked: 'route_unavailable', retry_after_ms: lastDrive.result.at + routeWait - deps.now() };
+  const until = routeWait === null ? 0 : endedAt(lastDrive) + routeWait;
+  if (until > deps.now()) return { parked: 'route_unavailable', retry_after_ms: Math.ceil(until - deps.now()) };
   if (routeWait !== null) lastDrive = undefined;
   const n = await deps.next(t, lastDrive?.result.out);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
@@ -1764,14 +1768,15 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || parkedOf(k) === 'provider_failed';
+    const selfEnding = (p) => p === 'provider_failed' || p === 'route_unavailable'; // ASTF-141: a cooling writer route ends by itself too
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k));
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : dl(k) ? dl(k).why ?? null
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: parkedOf(k) === 'provider_failed' ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,

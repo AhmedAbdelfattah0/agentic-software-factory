@@ -842,12 +842,13 @@ export function main(argv) {
   }
   if (cmd === 'one') { // ASTF-152: prints the one-ticket manifest and its plan line (writes nothing; the planner saves them before approval)
     const need = ['ticket', 'run-id', 'repo', 'branch'];
-    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'dag', 'merge', 'publication'].includes(k));
-    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
-    const parts = typeof flags['second-opinion'] === 'string' ? flags['second-opinion'].split(',') : []; // optional (ASTF-139): only a task owed two reviews needs a route
+    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'planner', 'plan-challenger', 'dag', 'merge', 'publication'].includes(k));
+    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--planner <routes>] [--plan-challenger <routes>] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
+    const named = [['second-opinion', 'second_opinion'], ['planner', 'planner'], ['plan-challenger', 'plan_challenger']].flatMap(([flag, role]) => (typeof flags[flag] === 'string' ? flags[flag].split(',') : []).map((x) => ({ role, x }))); // all optional (ASTF-139)
+    const parts = named.map((n) => n.x);
     const problem = (code, detail) => { process.stdout.write(JSON.stringify({ ok: false, problems: [{ code, detail }] }, null, 2) + '\n'); return 2; };
-    if (parts.length && !parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', '--second-opinion is provider:model[,provider:model...]');
-    const routes = parts.map((x) => { const i = x.indexOf(':'); return { provider: x.slice(0, i), model: x.slice(i + 1) }; });
+    if (parts.length && !parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', 'a review or planning route list is provider:model[,provider:model...]');
+    const routes = named.map(({ role, x }) => { const i = x.indexOf(':'); return { role, provider: x.slice(0, i), model: x.slice(i + 1) }; });
     // publication needs a base to publish against (BRD 21.6): refused now, while the plan can still name one, not after BUILD
     if ((flags.publication ?? 'pull_request') === 'pull_request') {
       let dag = null;

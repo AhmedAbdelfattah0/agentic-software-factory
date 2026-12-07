@@ -29,7 +29,7 @@
  * RUN-STATE block, unreadable file, invalid JSON, a refused --out), 2 a usage error or a DAG or recon
  * field that contains a newline, control character or backtick.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync, mkdirSync, existsSync, renameSync, rmSync, readdirSync, openSync, fstatSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -1333,10 +1333,10 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
       : role === 'plan_challenger' && sameReviewer(id, host) ? 'the host\'s own model: not an independent challenger'
         : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
     if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
-    const res = await probe({ relay: relays[r.provider], repo, outDir: join(outDir, `${role}-${i + 1}`), carrier: r.provider, model: r.model, cli: clis[r.provider] ?? null,
+    const res = await probe({ relay: relays[r.provider], repo, outDir: join(outDir, `${role}-${i + 1}-${randomUUID().slice(0, 8)}`), carrier: r.provider, model: r.model, cli: clis[r.provider] ?? null,
       ...(busyTimeout ? { busyTimeout } : {}), ...(probeTimeout ? { probeTimeout } : {}) });
-    const d = res.codex_route.dispatch;
-    if (d.result !== 'pass') { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
+    const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
+    if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
       degraded: role === 'plan_challenger' && r.provider !== PAIRED[hostProvider], codex_route: res.codex_route, tried };
   }

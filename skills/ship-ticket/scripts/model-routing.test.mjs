@@ -74,6 +74,31 @@ test('a cross-provider alternate launches that provider and is recorded under it
   assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['claude:m-one', 'codex:x-one']);
 });
 
+test('a failed attempt whose OWN output mentions 429 is not an outage: it takes the ordinary retry (routed up), then fails', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: 'm-build', strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { exit: 1 } } });
+  init(fx);
+  fx.cli('drive');
+  assert.deepEqual(launches(fx), ['a m-build', 'a m-s1'], 'the unsuccessful worker is escalated');
+  assert.equal(fx.readState().nodes.a.state, 'failed');
+  assert.ok(!fx.readState().attempts.some((a) => a.status === 'unavailable'));
+});
+
+test('a PROVE repair whose writer was unavailable keeps the batch it opened: it resumes later and spends no second one', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: 'm-build', strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+  init(fx); ok(fx.cli('drive'));
+  const promptFile = fx.prompt('fix');
+  fx.editState((S) => { S.rounds.prove_repair_batches = 1; S.repairs.push({ id: 'repair-p', kind: 'prove', state: 'pending', writes: ['src/a.txt'], promptFile, reads: [], resources: [], risk: [] }); });
+  down(fx, 'm-s1', 'm-s2', 'm-build');
+  fx.cli('drive');
+  assert.equal(fx.readState().rounds.prove_repair_batches, 2);
+  down(fx);
+  fx.editState((S) => { for (const a of S.attempts) if (a.unavailable_at) a.unavailable_at -= 60 * 60 * 1000; });
+  const r = fx.cli('drive');
+  assert.ok(!r.out.judgments.some((j) => j.code === 'round_limit'), r.stdout);
+  assert.deepEqual([fx.readState().repairs[0].state, fx.readState().rounds.prove_repair_batches], ['done', 2]);
+  assert.equal(launches(fx).at(-1), 'fix m-s1', 'a second batch is routed up, and returns to its preferred route');
+});
+
 // ---- delegated planning: the real PLAN carrier probe over a fake relay
 const RELAY = `import { writeFileSync, mkdirSync, readFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
