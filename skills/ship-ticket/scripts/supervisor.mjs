@@ -129,6 +129,7 @@ import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
+import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -247,6 +248,30 @@ export async function succeedViaEngine(t, { run = spawnSync, timeout = SUCCEED_B
   const plan = call(['--plan', 'true']).transition;
   // ASTF-137: the RCA is not an input here: the engine reads the recorded, digest-bound RCA remedy it carried out (engine-rca.mjs)
   const record = { kind: plan.kind, reason: 'RCA remedy carried out', ...(plan.kind === 'base' ? {} : { paths: plan.paths }) };
+  const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
+  try {
+    const file = join(dir, 'record.json');
+    writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const out = call(['--input', file]);
+    return { generation: out.generation.g, kind: out.generation.kind };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/**
+ * ASTF-135: the engine side of a routine base move, through the same `run-engine succeed` (the one lifecycle owner of the transition).
+ * `prepare`: record the transition and retain the current head BEFORE the work tree moves. `base`: the { kind: base } generation once
+ * the branch is on the new base. `resolved`: after a base conflict's corrective work, the change since the generation is recorded by
+ * succeed again (kind correction or mode, the engine's plan names it and its scope check applies). -> the engine's answer; a refusal
+ * throws its engine code.
+ */
+export async function syncSuccessionViaEngine(t, step, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
+  const call = (extra) => engineJson(run, [...argv, ...extra], timeout, 'succession');
+  if (step === 'prepare') return { transition: call(['--prepare', 'true']).transition };
+  const plan = call(['--plan', 'true']).transition;
+  if ((step === 'base') !== (plan.kind === 'base')) throw coded('succession_record_mismatch', `the work tree asks for a ${plan.kind} generation, the base move records ${step}`);
+  const record = plan.kind === 'base' ? { kind: 'base', reason: 'routine base drift: the ticket branch follows its moved base (ASTF-135)' }
+    : { kind: plan.kind, reason: 'the base-drift conflict resolution, inside the approved writes (ASTF-135)', paths: plan.paths };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
@@ -423,6 +448,8 @@ const defaultDeps = () => ({
   succeed: (t) => succeedViaEngine(t),
   rca: (t, record) => rcaViaEngine(t, record),
   deviate: (t, input, opts) => deviateViaEngine(t, input, opts), // ASTF-133
+  baseTip, planSync, applySync, // ASTF-135: the Git step of a base move (seams only so a test can observe or interrupt it)
+  syncSuccession: (t, step) => syncSuccessionViaEngine(t, step),
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -811,6 +838,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call' && o.op === 'deviate') return o; // ASTF-133: idempotent by id: its own step makes the call again
+  if (o.kind === 'call' && o.op === SYNC_OP) return o; // ASTF-135: a base move resumes from its recorded phase and the actual Git and engine state (its own step)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
     // generation naming the remedy): recorded, never re-run, never a Block. One the engine did not commit has no direct probe: its probe count still ends
@@ -1258,18 +1286,175 @@ async function succeedStep(J, ctx, t, S, remedy) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------- base drift (ASTF-135)
+
+/**
+ * ASTF-135 (BRD 6.6, 9.9, 15.4, 15.5, 18.7): ROUTINE base drift is recovered by the supervisor, on a succession run (config.succession,
+ * a pinned base), through the existing mechanisms only: the Git step (base-recovery.mjs), `run-engine succeed` (--prepare, then a
+ * { kind: base } generation: RED, the proof, SHIP_READY and the review freeze are invalidated and renewed by the normal gates; a review
+ * already on the chain is renewed by the ONE fresh review the generation authorizes, never retained), `run-engine deviate` for a
+ * conflict inside the approved writes (corrective work the drive carries out), then `succeed` again for what that work changed. No
+ * owner RETRY, no plan re-approval. Checked only where it matters, never on every tick: before a review dispatch and before
+ * publication (and for a started dependent whose base must take its merged dependency). A run without succession keeps today's
+ * behaviour (the engine accepts an advanced remote; a moved merge base is the owner's).
+ *
+ * One journal op per move (`basesync`, gen <old base>-<new tip>, kind call), its phase recorded at each step, resumed by this step
+ * after a kill at any point from the actual Git and engine state:
+ *   checked -> prepared (succeed --prepare) -> staged (T, R, N journaled and pinned) -> applied (work tree, branch, index, local base)
+ *   -> generation (succeed kind base) [-> deviated (a conflict: corrective work recorded) -> resolved (succeed again)] -> recorded.
+ * A refusal Blocks this ticket alone with its named code, and nothing is moved before the phase that refused (planSync writes objects
+ * only). The supervisor refuses review dispatch and publication while a conflict's corrective work is open, so conflict markers never
+ * reach review or publication, after a restart too.
+ */
+const SYNC_OP = 'basesync';
+const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout']);
+/** The base move of `key` in flight (not yet recorded), or null. */
+const syncOpen = (J, key) => opsOf(J, key).find((o) => o.op === SYNC_OP && o.state !== 'recorded') ?? null;
+/** The approved write paths of the run (node writes, deviation paths, RED specs): where a base conflict may be resolved. */
+const approvedWrites = (S) => [...new Set(Object.values(S?.nodes ?? {}).flatMap((n) => [...(n.writes ?? []), ...(n.redSpecs ?? []).map((s) => (isObj(s) ? s.file : s)).filter((x) => typeof x === 'string')]))];
+const syncable = (S) => S?.config?.succession !== undefined && isObj(S?.base) && OID_RE.test(String(S.base.merge_base)) && typeof S.base.remote === 'string' && typeof S.base.ref === 'string';
+
+/** The brief of a base conflict's corrective work (durable: the engine verifies its digest at dispatch). */
+function conflictBrief(t, id, node, from, to, paths) {
+  return [`NODE=${id}`, `# ship-ticket base conflict: ${t.key} ${t.run_id}`,
+    `The ticket branch was moved onto its moved base ${to} (from ${from}). Git could not merge these files of node ${node}'s approved writes automatically: ${paths.join(', ')}.`,
+    'Each conflicted file holds git conflict markers (<<<<<<<, =======, >>>>>>>). Resolve every conflict so that the file keeps the incoming base change AND this task\'s approved change, and remove every marker.',
+    'Change nothing else; the combined candidate is reviewed again.', ''].join('\n');
+}
+
+/**
+ * Detect and recover routine drift of ticket `t` (state `S`), or continue the move in flight. `why`: the check point (review,
+ * publication, dependency); null only continues an open move. -> null (nothing to do: no drift, not a succession run, an unreadable
+ * remote, which the engine's own base checks decide as before) | { base_sync, ... } (this step ends here) | { conflict_open, work_owed }
+ * (the corrective work of a conflict is not finished: the caller drives it and holds review and publication) | { parked } | { blocked }.
+ */
+async function baseSyncStep(J, ctx, t, S, why) {
+  const { deps } = ctx;
+  let o = syncOpen(J, t.key);
+  if (!o) {
+    if (!why || !syncable(S)) return null;
+    const tip = deps.baseTip(t.worktree, S.base.remote, S.base.ref);
+    if (!tip.ok || tip.tip === S.base.sha || tip.tip === S.base.merge_base) return null;
+    // one op per (old base, new tip); a move put off (deferred: nothing was written) is tried again under `.r<k>` at a later check point
+    const base = `${S.base.merge_base.slice(0, 12)}-${tip.tip.slice(0, 12)}`;
+    let k = 0;
+    while (J.op(opId(ctx.repo(t), t.key, SYNC_OP, k ? `${base}.r${k}` : base))?.result?.outcome === 'deferred') k++;
+    const gen = k ? `${base}.r${k}` : base, id = opId(ctx.repo(t), t.key, SYNC_OP, gen);
+    if (J.op(id)) return null; // recorded already (its block or its generation decides)
+    // every check before anything is written: a refusal leaves the work tree, the branch and the engine state exactly as they were
+    const writes = approvedWrites(S);
+    const p = deps.planSync(t.worktree, { branch: t.branch, oldBase: S.base.merge_base, newBase: tip.tip, writes });
+    if (!p.ok) return { blocked: await J.block(t.key, p.code, p.reason, { base: { from: S.base.merge_base, to: tip.tip }, ...(p.paths ? { paths: p.paths } : {}) }) };
+    o = await J.intent({ op_id: id, ticket: t.key, kind: 'call', op: SYNC_OP, gen, why, phase: 'checked', branch: t.branch, old_base: S.base.merge_base, new_base: tip.tip, conflicts: p.conflicts });
+  }
+  const id = o.op_id, at = (phase, fields = {}) => J.update(id, { phase, ...fields });
+  const blockSync = async (code, reason, extra = {}) => { await J.move(id, 'recorded', { result: { outcome: 'blocked', code } }); return { blocked: await J.block(t.key, code, reason, { op_id: id, ...extra }) }; };
+  const engine = async (step) => {
+    try { return { ok: true, v: await deps.syncSuccession(t, step) }; } catch (e) {
+      if (SYNC_WAIT.has(e.code)) return { wait: e.code };
+      return { ok: false, code: e.code ?? 'succession_failed', reason: e.message };
+    }
+  };
+  const refs = syncRefs(t.key, t.run_id, o.gen);
+  const moved = (now) => now?.base?.merge_base === o.new_base; // the engine already recorded the base generation (a kill after its commit)
+  if (o.phase === 'checked') {
+    if (!moved(S)) {
+      const r = await engine('prepare');
+      if (r.wait) { // nothing was written: the move is put off to the next check point (an owed repair or live work finishes first)
+        await J.move(id, 'recorded', { result: { outcome: 'deferred', code: r.wait } });
+        return { parked: 'base_sync_deferred', code: r.wait };
+      }
+      if (!r.ok) return blockSync(r.code, r.reason);
+    }
+    o = await at('prepared');
+  }
+  if (o.phase === 'prepared') {
+    // planned again now that the engine holds the transition (its record files may have changed): the plan that is applied
+    const p = deps.planSync(t.worktree, { branch: o.branch, oldBase: o.old_base, newBase: o.new_base, writes: approvedWrites(S), head: true });
+    if (!p.ok) return blockSync(p.code, p.reason, p.paths ? { paths: p.paths } : {});
+    if (!pin(t.worktree, refs, { t: p.T, r: p.R, n: p.N })) return blockSync('base_sync_failed', 'the move\'s objects could not be kept reachable');
+    o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts });
+  }
+  if (o.phase === 'staged') {
+    const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N });
+    if (!a.ok) return blockSync(a.code, a.reason, a.paths ? { paths: a.paths } : {});
+    const lag = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, o.new_base) : null;
+    if (lag) return blockSync('base_sync_local_base', lag);
+    o = await at('applied');
+  }
+  if (o.phase === 'applied') {
+    const now = deps.readState(t);
+    if (!moved(now)) {
+      const r = await engine('base');
+      if (r.wait) return { waiting: 'base_sync_generation', code: r.wait };
+      if (!r.ok) return blockSync(r.code, r.reason);
+    }
+    const g = deps.readState(t)?.succession?.g ?? null;
+    o = await at(o.conflicts?.length ? 'generation' : 'done', { generation: g });
+  }
+  if (o.phase === 'generation') {
+    // the conflicted files are inside the approved writes (planSync refused anything else): ONE corrective work item per owning node
+    const now = deps.readState(t), byNode = new Map();
+    for (const p of o.conflicts) {
+      const node = Object.entries(now?.nodes ?? {}).find(([, n]) => (n.writes ?? []).some((w) => p === w || p.startsWith(w + '/')))?.[0];
+      if (!node) return blockSync('base_conflict_outside_scope', `${p} is in no node's approved writes`);
+      byNode.set(node, [...(byNode.get(node) ?? []), p]);
+    }
+    const devs = [];
+    for (const [node, paths] of byNode) {
+      const dev = `base-${o.gen.slice(-12)}-${node}`.slice(0, 64).replace(/[^A-Za-z0-9._-]/g, '-');
+      const brief = join(deps.runDir(t), `${dev}.md`);
+      mkdirSync(dirname(brief), { recursive: true });
+      if (!existsSync(brief)) writeFileSync(brief, conflictBrief(t, dev, node, o.old_base, o.new_base, paths), { mode: 0o600 });
+      try {
+        await deps.deviate(t, { id: dev, objective: now.plan_digest, authorized_by: 'factory:supervisor', node, brief,
+          reason: `the base moved to ${o.new_base} and git could not merge ${paths.join(', ')} automatically: resolving that conflict inside node ${node}'s approved writes serves the approved objective unchanged` }, { wave: ctx.manifest?.wave_id });
+      } catch (e) {
+        if (DEVIATE_TRANSIENT.has(e.code)) return { waiting: 'base_conflict_deviation', code: e.code };
+        return blockSync(e.code ?? 'deviation_failed', e.message);
+      }
+      devs.push(dev);
+    }
+    o = await at('deviated', { deviations: devs });
+  }
+  if (o.phase === 'deviated') {
+    const now = deps.readState(t);
+    const work = (now?.repairs ?? []).filter((r) => r.kind === 'deviation' && o.deviations.includes(r.deviation));
+    if (work.length < o.deviations.length || work.some((r) => ['pending', 'running'].includes(r.state))) return { conflict_open: true, work_owed: work.some((r) => r.state === 'pending') };
+    if (work.some((r) => r.state !== 'done')) return blockSync('base_conflict_unresolved', `the corrective work of the base conflict ended ${work.map((r) => `${r.id} ${r.state}`).join(', ')}`);
+    // the work ran: a conflicted file that still holds exactly the merged-with-markers content was not resolved
+    const left = o.conflicts.filter((p) => { const m = blobAt(t.worktree, o.R, p); return m !== null && fileBlob(t.worktree, p) === m; });
+    if (left.length) return blockSync('base_conflict_unresolved', `the corrective work left ${left.join(', ')} exactly as git merged it, conflict markers included: never reviewed or published`);
+    // a review already on the chain: the resolution is recorded by succeed again, which authorizes the ONE fresh review of what is now there
+    const gen = (now?.succession?.generations ?? []).at(-1);
+    if (gen && gen.review_required && gen.g === o.generation) {
+      const r = await engine('resolved');
+      if (r.wait) return { waiting: 'base_sync_generation', code: r.wait };
+      if (!r.ok && r.code !== 'succession_nothing_changed') return blockSync(r.code, r.reason);
+    }
+    o = await at('done');
+  }
+  unpin(t.worktree, refs);
+  await J.move(id, 'recorded', { result: { outcome: 'synced', from: o.old_base, to: o.new_base, head: o.N, generation: o.generation ?? null, ...(o.conflicts?.length ? { conflicts: o.conflicts, deviations: o.deviations } : {}) } });
+  return { base_sync: 'synced', from: o.old_base, to: o.new_base, why: o.why };
+}
+
 // ---------------------------------------------------------------------------------------------------- one ticket
 
 async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(o.kind === 'call' && o.op === 'deviate') && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
+  const busy = (o) => live(o) && !(o.kind === 'call' && (o.op === 'deviate' || o.op === SYNC_OP)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too; ASTF-135: a base move is continued by its own step
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
   // a ticket of another version is parked, never driven, published or merged by this code
   try { readRunState(t.worktree, t.key, import.meta.url); } catch (e) { if (e.code !== 'not_a_repo') return { parked: e.code ?? 'state_unreadable', reason: e.message }; }
+  // ASTF-135: a base move in flight is continued before anything else; while a base conflict's corrective work is open, that work is
+  // driven and neither a review nor a publication starts (conflict markers never reach either, after a restart too)
+  const sync = syncOpen(J, t.key) ? await baseSyncStep(J, ctx, t, S, null) : null;
+  if (sync && !sync.conflict_open) return sync;
   // ASTF-137: an RCA is owed (recorded + carried out + generation) before any further review or drive of the same approach; a remedy in flight is driven by `next`
   const { work, remedy } = rcaWork(S);
   // (a remedy that wrote outside its paths is not recovered: `next` stops on the ownership judgment, the owner's)
@@ -1302,6 +1487,8 @@ async function stepTicket(J, ctx, t) {
   };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
   if (remedy && ['pending', 'running'].includes(remedy.state)) return engineRun('drive');
+  // ASTF-135: so is a base conflict's corrective work (the engine's `next` may already name the generation's review)
+  if (sync?.conflict_open) return sync.work_owed ? engineRun('drive') : { parked: 'base_conflict_unresolved', reason: 'the corrective work of a base conflict is not finished' };
   if (n.action === 'run') {
     // ASTF-144 (BRD 9.2, 9.8, 21.4): an approved run starts without a prompt. The manifest (owner-approved, digest-bound) names the
     // ticket's DAG; init itself refuses without a trusted START and a DAG bound by the plan, so the supervisor never approves anything.
@@ -1320,12 +1507,25 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id) }, generation, unit });
+    const gated = ctx.taskGate?.(t.key);
+    if (gated) return gated;
+    // ASTF-135: a review is of the candidate on the CURRENT base: routine drift is recovered before its first leg launches (the step ends;
+    // the engine names what is owed next). A review whose legs already ran finishes on the base they saw; drift after it is recovered
+    // before publication, and the generation then owes a fresh review (never a retained one). Unit reviews run mid-BUILD: not a check point.
+    const prefix = kind === 'original' ? 'review' : 'confirmation';
+    const started = opsOf(J, t.key).some((o) => o.op.startsWith(`${prefix}.`) && (o.gen === rx || String(o.gen).startsWith(`${rx}.`)));
+    const drift = unit || started ? null : await baseSyncStep(J, ctx, t, S, 'review');
+    if (drift) return drift;
+    return review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id) }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
   // ---- PR-6a publication, then PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented" ----
   if (n.code === 'owner_publish') {
+    // ASTF-135 (BRD 15.4, 15.5): SHIP_READY is re-validated against the CURRENT base before anything is handed over or published: routine
+    // drift is recovered (the generation invalidates SHIP_READY, the gates renew what it invalidated, publication then follows the new one)
+    const drift = await baseSyncStep(J, ctx, t, S, 'publication');
+    if (drift) return drift;
     // nextStep is fresh this tick; publishStep reads only the journal until its ops are recorded, then hands over its record
     if (ctx.publication !== 'pull_request') return mergeStep(J, ctx, t, S, null);
     const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
@@ -1976,27 +2176,8 @@ export function syncBase(t, { merge, remote, base }) {
   // `<base>` that already holds the merge commit (equal or ahead: the owner pulled) needs nothing. One checked out in ANOTHER work
   // tree is advanced there only as `git pull --ff-only` would: clean, on that branch, no merge/rebase/cherry-pick/bisect in progress,
   // never overwriting an ignored file; anything else is named and left alone.
-  const local = g(['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]);
-  if (local.status === 0 && g(['merge-base', '--is-ancestor', merge, local.stdout.trim()]).status !== 0) {
-    const old = local.stdout.trim();
-    if (g(['merge-base', '--is-ancestor', old, merge]).status !== 0) return no(`the local ${base} (${old}) has diverged from the merge commit ${merge}: it carries local-only commits, the owner decides`);
-    const holder = g(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b2) => ({ path: /^worktree (.+)$/m.exec(b2)?.[1], branch: /^branch (.+)$/m.exec(b2)?.[1] }))
-      .find((w) => w.branch === `refs/heads/${base}`);
-    if (holder) {
-      const h = (args) => spawnSync('git', ['-C', holder.path, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } });
-      const busy = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_LOG', 'sequencer', 'rebase-merge', 'rebase-apply'].find((n) => {
-        const p = h(['rev-parse', '--git-path', n]); return p.status !== 0 || existsSync(resolve(holder.path, p.stdout.trim())); // an unreadable state counts as busy: fail closed
-      });
-      if (busy) return no(`the local ${base} is checked out in ${holder.path} with a ${busy} operation in progress: finish it, then ${base} can follow the merge commit ${merge}`);
-      const st = h(['status', '--porcelain', '--untracked-files=no']);
-      if (st.status !== 0) return no(`the status of ${holder.path} could not be read: nothing was written to it`);
-      if (st.stdout.trim() !== '') return no(`the local ${base} is checked out in ${holder.path} with uncommitted changes and is behind the merge commit ${merge}: update it there (git -C ${holder.path} merge --ff-only ${merge})`);
-      const onBase = h(['symbolic-ref', '-q', 'HEAD']); // the checkout may have been switched since the listing: the write names its branch again
-      if (onBase.status !== 0 || onBase.stdout.trim() !== `refs/heads/${base}`) return no(`the checkout ${holder.path} is no longer on ${base}: nothing was written to it`);
-      const ffh = h(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
-      if (ffh.status !== 0) return no(`the local ${base} checked out in ${holder.path} could not be fast-forwarded to ${merge}: ${String(ffh.stderr).trim().split('\n')[0].slice(0, 200)}`);
-    } else if (g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status !== 0) return no(`the local ${base} could not be advanced to ${merge}`);
-  }
+  const lagging = advanceLocalBase(t.worktree, base, merge); // ASTF-135: the one local-base fast-forward (base-recovery.mjs), shared with drift recovery
+  if (lagging) return no(lagging);
   if (g(['merge-base', '--is-ancestor', merge, `refs/heads/${t.branch}`]).status !== 0) {
     const ff = g(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
     if (ff.status !== 0) return no(`${t.branch} cannot be fast-forwarded to ${merge} (own commits or local files the merge would overwrite): ${String(ff.stderr).trim().split('\n')[0].slice(0, 200)}`);
