@@ -80,6 +80,10 @@
  *     must be `file` (a symlink, directory/submodule or deletion stays material) and the exec-bit and shebang checks still
  *     apply. Manual mode has no label source and never accepts it; any other path follows the rules above;
  *  3. material: anything else.
+ *  3b. deviation (ASTF-133, engine mode only): a path that would be material but EQUALS (exact, never a subtree) a path a technical
+ *     deviation recorded in THIS run's engine state (run id and approved digest equal; never a RUN-STATE line) added to a
+ *     write set. It is listed with its deviation (`via`), the record carries `deviations` for the PR body, and it is not
+ *     material; the engine's combined-candidate review covers it (a mandatory deviation row).
  * Advisory flags never change the exit code: case_alias, symlink, symlink_target_outside_contract, submodule,
  * deleted, dependency_manifest, unlisted_under_directory_write, broad_planned, line_terminator, executable_mode,
  * shebang, docs_not_allowlisted, under_exclusion_file. A planned path always matches the engine's Design Contract
@@ -617,12 +621,30 @@ export function checkScope({ repo, ticket, runId, base, plan, dag }) {
     const kind = kindOf(join(top, path));
     files.push({ path, kind, class: 'material', via: null, flags: ['under_exclusion_file', ...(kind === 'file' ? [] : [kind])] });
   }
+  const deviations = c.mode === 'engine' ? recordedDeviations(repo, ticket, runId, approved.digest) : [];
+  for (const f of files) { // ASTF-133: a path a recorded deviation added (engine state, never RUN-STATE) is listed as that deviation's
+    const d = f.class === 'material' && !f.flags.includes('under_exclusion_file') ? deviations.find(x => x.paths.includes(f.path)) : null;
+    if (d) Object.assign(f, { class: 'deviation', via: d.id });
+  }
   const count = (k) => files.filter(f => f.class === k).length;
-  const counts = { planned: count('planned'), supporting: count('supporting'), material: count('material'), total: files.length };
+  const counts = { planned: count('planned'), supporting: count('supporting'), material: count('material'), ...(deviations.length ? { deviation: count('deviation') } : {}), total: files.length };
   const record = { schema: SCHEMA, ticket, run_id: runId, base, merge_base: cand.merge_base, candidate_id: cand.candidate_id,
     approved_plan_digest: approved.digest, mode: c.mode, dag_digest: c.dag, roots: [...c.planned].sort(), supporting: [...c.supporting].sort(), required_artifacts: required,
-    broad_planned: c.planned.filter(isBroad).sort(), contract: block.body, contract_sha256: block.bodySha, approval_caveat: APPROVAL_CAVEAT, exclusions, files, counts, outcome: counts.material ? 'MATERIAL' : 'CLEAN' };
+    broad_planned: c.planned.filter(isBroad).sort(), contract: block.body, contract_sha256: block.bodySha, approval_caveat: APPROVAL_CAVEAT, exclusions, ...(deviations.length ? { deviations } : {}), files, counts, outcome: counts.material ? 'MATERIAL' : 'CLEAN' };
   return { exit: counts.material ? 1 : 0, record, text: JSON.stringify(record, null, 1) + '\n' };
+}
+
+/**
+ * ASTF-133: the technical deviations recorded in this run's engine state (lib/run-placement.mjs), for the scope record and the
+ * PR body: only from the state of run `runId` bound to the approved narrative digest `digest`; anything else (no state, another
+ * run, an unreadable file) lists none, so those paths stay material. Engine state, never a RUN-STATE line.
+ */
+function recordedDeviations(repo, ticket, runId, digest) {
+  let S = null;
+  try { const P = enginePaths(repo, ticket); S = P && existsSync(P.state) ? JSON.parse(readFileSync(P.state, 'utf8')) : null; } catch { S = null; }
+  if (S?.run_id !== runId || S?.plan_digest !== digest || !Array.isArray(S?.deviations)) return [];
+  return S.deviations.filter(d => typeof d?.id === 'string' && Array.isArray(d.paths)).map(d => ({ id: d.id, actor: d.actor, authorized_by: d.authorized_by,
+    reason: d.reason, node: d.node, paths: [...d.paths], replaces: d.replaces ?? [], work: d.work ?? null, candidate_id: d.candidate_id ?? null }));
 }
 
 /** Where the record goes: --out (refused inside the work tree unless inside the git dir) or the git-dir default. */

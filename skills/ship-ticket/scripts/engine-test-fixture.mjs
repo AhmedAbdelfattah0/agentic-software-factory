@@ -378,6 +378,28 @@ exec "$REAL" "$@"
   return shim.reset();
 }
 
+/**
+ * ASTF-133: in a classed run a RETRY never cancels an owed review repair (`repair_owed`). A test whose subject is the RETRY
+ * itself first records a deviation that replaces every pending or failed repair with a clean corrective brief (NODE=replace-owed
+ * writes `write`), drives it, and spreads the returned `{ deviation_rows }` into the next original review. {} when nothing is owed.
+ */
+export function replaceOwedRepairs(fx, { node = 'a', write = { 'src/a.txt': 'fixed by the replacing approach' } } = {}) {
+  const S = fx.readState();
+  const owed = S.repairs.filter(r => ['pending', 'failed'].includes(r.state)).map(r => r.id);
+  if (!owed.length) return {};
+  let b = {};
+  try { b = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')); } catch { /* none yet */ }
+  fx.behave({ ...b, 'replace-owed': { write } });
+  const file = join(fx.root, 'replace-owed.json');
+  writeFileSync(file, JSON.stringify({ id: 'replace-owed', objective: S.plan_digest, authorized_by: 'factory', node, replaces: owed,
+    brief: fx.prompt('replace-owed'), reason: 'the repair approach failed or is superseded; a different fix of the same finding' }));
+  const r = fx.cli('deviate', { input: file });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const d = fx.cli('drive');
+  assert.equal(d.status, 0, d.stdout + d.stderr);
+  return { deviation_rows: [{ id: 'replace-owed', outcome: 'PASS', evidence: 'a different fix of the same reviewed finding' }] };
+}
+
 export function spawnSpy() {
   const calls = [];
   return { calls, fn: (...args) => { calls.push(args); return spawn(...args); } };

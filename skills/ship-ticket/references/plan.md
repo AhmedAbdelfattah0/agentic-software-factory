@@ -661,6 +661,15 @@ shared seam files, resolves duplicate ownership, and composes the proposals into
 the one Design Contract before any implementation worker starts. A proposal may
 flag a missing path; it may not expand the approved plan or write candidate files.
 
+**The approved plan is a guide to the objective, not a cage (BRD 7.2).** After approval the plan
+narrative, START, the DAG and their digests are never edited. A necessary technical change found
+during BUILD (a file outside a node's writes, a replaced approach, corrective work the plan omitted)
+is recorded as a technical deviation in engine state (`run-engine.mjs deviate`,
+[execution-harness.md](execution-harness.md)): bound to the approved objective, a trusted actor class
+and the candidate, inside the Design Contract from then on, and reviewed with a mandatory
+purpose-vs-objective row in the combined candidate ([review.md](review.md)). Only a change of the
+approved business objective needs a new approval through `ExitPlanMode`.
+
 ### The parity metadata
 
 Record `ui_required` and `owned_screens` in the plan's header. `ui_required` is

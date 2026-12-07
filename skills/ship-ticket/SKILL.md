@@ -61,7 +61,8 @@ in the current phase's next execution event in RUN-STATE (for BUILD, the PROVE
 event); a minor complementary change inside the Design Contract
 that the ticket needs to be complete is allowed and recorded the same way. Stop
 with **WAIT_FOR_USER** only for the cases listed in "When execution may yield":
-a material scope change or Design Contract expansion, a security or assurance
+a change of the approved business objective (a necessary technical deviation inside it is
+recorded with `run-engine.mjs deviate` and continues), a security or assurance
 exception, a destructive action, an unresolved blocker, or a decision that needs
 explicit owner authority.
 
@@ -394,8 +395,12 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
   two consecutive rounds show no progress, or the second-reviewer cap is spent,
-  or the fix would change requirements, scope, security guarantees or an
-  owner-reserved decision. Token usage never gates anything: `config.budget` is
+  or the fix would change the approved business objective (requirements, product
+  behaviour), security guarantees or an owner-reserved decision. A necessary
+  technical deviation inside the objective (a file outside the write set, a
+  replaced approach, corrective work the plan omitted) is not a scope stop: it is
+  recorded with `run-engine.mjs deviate` and the work continues (BRD 7.2; see
+  [references/execution-harness.md](references/execution-harness.md)). Token usage never gates anything: `config.budget` is
   an optional estimate recorded as passive telemetry, and usage over it (by any
   amount) never stops, warns, re-plans or returns to the owner
   ([references/execution-harness.md](references/execution-harness.md) "Token
@@ -623,8 +628,10 @@ Read the plan and Design Contract from disk before writing.
 At the full-stack join, verify the contract digest is unchanged, every changed
 path has exactly one owner, generated clients/types are current, and both provider
 and consumer conformance checks pass. Only then run real endpoint integration,
-end-to-end checks, and attacks. Contract drift pauses both sides and returns to
-PLAN approval through `ExitPlanMode`; it is never repaired independently by one worker.
+end-to-end checks, and attacks. A change of the pinned Integration Contract artifact (its digest) pauses
+both sides and returns to PLAN approval through `ExitPlanMode`; it is never repaired independently by one
+worker. A recorded deviation (`run-engine.mjs deviate`) changes write sets, approaches and corrective work,
+never that pinned artifact.
 
 Continue until implementation is complete. Report progress without yielding.
 
@@ -836,11 +843,14 @@ This list is the single owner of the stop points, by category: a stop named in a
 reference (a gate or engine refusal, an owner-authority event) belongs to one of
 these categories and still stops. Use **WAIT_FOR_USER** only for:
 
-- **plan approval and material scope change:** the one native plan approval, a
-  Design Contract expansion, or changed scope;
+- **plan approval and material scope change:** the one native plan approval, or a
+  change of the approved business objective (requirements, product behaviour, external
+  permissions). A technical path outside the Design Contract that the objective needs is a
+  recorded deviation (`run-engine.mjs deviate`), never a stop by itself;
 - **security or assurance exceptions:** an explicit [NN] waiver, no safe local environment for
   required attacks, an
-  `ADD_CONTROLS` reassessment awaiting the owner's `SECURITY_ADDENDUM`, or a
+  `ADD_CONTROLS` reassessment no `SECURITY_ADDENDUM` can settle (an additive addendum is the
+  Factory's own, owner or factory class), or a
   security-plan refusal of `plan_block_missing` or `plan_block_invalid`
   ([references/security-risk.md](references/security-risk.md));
 - **engine and gate safety refusals:** a nonzero `ship-ready-check` (a gate
@@ -864,7 +874,8 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   continue; a future-stage row deferred as an open obligation is not one,
   [references/ship.md](references/ship.md));
 - **explicit owner authority:** missing acceptance criteria or unresolved
-  product behavior, a live blocker or ownership conflict (including another
+  product behavior, a live blocker or ownership conflict (a path another Factory ticket of the
+  batch reserves only holds this ticket, `held_reservation`, never an owner stop; including another
   actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, or that introduces a material scope, security or contract conflict), an
   unproven subscription-billing route, or credentials, permissions and external
   authority only the user can provide.
@@ -874,8 +885,8 @@ whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (security, approval, ownership,
-a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
+owner for an owner-reserved class (security, approval, an ownership write that changes the
+business objective (a necessary technical one is a recorded deviation), a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
@@ -891,38 +902,37 @@ already present on the base branch, another ticket's or a recent merge's regress
 or fragile test, a dependency or configuration fault, an integration conflict, or a recoverable
 infrastructure failure. "Outside this ticket" is not a reason to stop at the diagnosis: the Factory
 always finds the root cause and prepares the correction itself. A cause inside the ticket's approved
-write set is resolved without a fresh owner approval; a cause outside it is prepared autonomously and
-then needs its own plan approval, as stated below:
+write set is resolved without a fresh owner approval; a cause outside it that the approved objective
+needs is a recorded technical deviation of the same run, also without a fresh approval, as stated below:
 
 - a cause inside the ticket's approved write set: the corrective-iteration rule
   ([references/ship.md](references/ship.md) "CI and external failures"); for a red CI found after
   the commit this holds only on a `config.succession` run (seeded test P4-15 only; not yet
   live-qualified), otherwise it is FAIL;
-- a cause outside it: a SEPARATE corrective run, with its own plan, branch, proof, independent
-  review and PR, so unrelated changes never enter the ticket's PR. The Factory does everything
-  up to the approval autonomously: diagnosis, the plan (root cause, evidence, minimal write
-  set, proof, `debate_policy: 2` and its Planning Debate) and the branch. **Status: the owner
-  approved this authority in principle, but it is NOT operational: a recorded autonomy
-limitation (one owner approval per corrective plan), not completed autonomous recovery.** It cannot be carried by
-  documentation alone: the qualified-surface rule needs an approved `ExitPlanMode` request
-  ([references/plan.md](references/plan.md), [references/review.md](references/review.md),
-  [references/ship.md](references/ship.md)), and a
-  corrective plan discovered after the batch is not covered by the unified plan
-  ([references/sprint.md](references/sprint.md)). Until the approval-surface verification is
-  changed by an explicit owner decision, a corrective plan is presented through `ExitPlanMode`
-  like any plan; nothing here relaxes that gate. The blocked ticket is `waiting` on the
-  corrective PR and, once it merges, continues through a succession `base` generation (a run
-  with `config.succession`) or the owner's RETRY route (a run without it).
+- a cause outside it that the approved objective needs (BRD 7.2, 13.12): a recorded technical
+  deviation of THIS run (`run-engine.mjs deviate`, [references/execution-harness.md](references/execution-harness.md)):
+  the exact paths join the write set, the corrective work runs through the engine's repair
+  dispatch, and the combined candidate is reviewed with a mandatory deviation row. One objective,
+  one approval, one engine lifecycle, one PR; no new `ExitPlanMode`. A path another active ticket
+  owns is a reservation conflict that parks only this ticket (the supervisor reserves deviation
+  paths like `owns`), never an owner stop;
+- a defect in the Factory's own source follows the independent lifecycle (BRD 22.3, 22.4), and
+  work unrelated to the approved objective needs its own authorization: a separate plan,
+  presented through `ExitPlanMode` like any plan. A separate corrective PR is not by itself an
+  approval condition.
 
 It never authorizes: weakening, skipping or rewriting a failing check or test to pass; fabricating
 evidence; reducing security or VAPT coverage; a merge or a deploy (the corrective run's merge
 follows the run's merge mode, Owner Merge by default). Unchanged and still owner-reserved:
-security findings and any security review class, requirement or business decisions, a Design
-Contract change, destructive or shared-state actions, credentials and permissions only the owner
-has, other high-risk actions, and no meaningful progress (two rounds without it). A corrective
-plan that is ELEVATED or security-sensitive (auth, tenancy, secrets, migrations, shared
-contracts, CI or workflow files, dependency changes) always returns to the owner. The engine
-enforces the corrective plan's write set and independent review exactly as for any plan.
+security findings and any security review class, requirement or business decisions, a change of
+the approved business objective, destructive actions on protected user resources, credentials,
+permissions and external authorization only the owner has, and no meaningful progress (two
+rounds without it). A technical category (a new dependency, a CI or workflow file, a migration, an
+auth change, an API route, a source-file deletion) is not by itself business scope: authority
+follows the change's purpose and its relation to the approved objective. Such a lexical signal
+adds engineering scrutiny (reassess signals and added controls, security rows, the deviation's
+review row), never an owner stop by category ([references/security-risk.md](references/security-risk.md)).
+The engine enforces the deviation's write set and the independent review of the combined candidate.
 
 Use **FAIL** for:
 
@@ -1006,7 +1016,9 @@ CLAUDE.md when present and follow pointers rather than duplicating them.
 **Close gaps in the same run, don't defer them by default.** A residual within
 the plan's recorded ship threshold is not a gap question: it ships with a
 recorded follow-up tracker item (REVIEW, Ship threshold). When PLAN, PROVE or
-REVIEW confirms any other real gap outside the Design Contract, closing it is a
+REVIEW confirms a gap the approved objective needs, or a related defect (BRD 7.2, 13.12), it is
+closed in this run as a recorded technical deviation (`run-engine.mjs deviate`), with no question.
+Any other real gap outside the Design Contract (business scope the objective does not cover) is a
 material scope change: ask the user once, as soon as it is confirmed. Batch every
 open gap into one `WAIT_FOR_USER` question, and offer these options, recommending
 the first:

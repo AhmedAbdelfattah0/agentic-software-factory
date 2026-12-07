@@ -5,7 +5,7 @@
  * barrier, durable resource locks, builder identities and finding-bound REPAIR
  * with its repair record. `E` is the command context built by run-engine.mjs `open()`.
  */
-import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { schedule } from './harness.mjs';
@@ -20,6 +20,8 @@ import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
+import { neededPaths, openDeviations, exactPaths } from './engine-deviation.mjs'; // ASTF-133
+import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
@@ -173,6 +175,11 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
  * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy that CHANGED the work (`edited`) is never superseded by the engine itself: partial edits are the owner's to
  * judge, as for every failed repair (the standing repair_failed / crash_with_writes judgments); one that changed nothing is superseded by a new RCA.
  */
+/** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
+function owns(S, p, allowed) {
+  const exact = exactPaths(S);
+  return allowed.some(w => (exact.has(w) ? p === w : under(p, [w])));
+}
 function record(E, a, item, env) {
   recordOutcome(E, a, item, env);
   if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; } // (a candidate that cannot be read is no proof the work is untouched)
@@ -190,15 +197,23 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !under(p, a.allowed));
+    const outside = changed.filter(p => !owns(S, p, a.allowed));
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
+      if (a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outside, cause: 'ownership_violation' }; // ASTF-133: what a deviation would add
       return;
     }
     const blockers = workerBlockers(a.provider, out); // Q-F2: checked after ownership so a blocker never hides a violation
     if (blockers.length) { // a node is re-run with `mark failed->pending`; a repair fails closed like any failed repair
       item.state = 'failed'; item.reason = 'worker reported it did not finish: ' + blockers.join('; ');
+      const report = parseWorkerReport(finalMessage(a.provider, out).text); // ASTF-133: the exact paths it needs, when it named paths
+      const asked = report.status === 'structured' ? neededPaths(report.report.needs_outside_ownership) : [];
+      const needs = asked.filter(p => !under(p, item.writes)); // a path it owns is no deviation
+      // N7: every path already owned is a no-progress request only when a deviation of this node already added them (a repeat, the supervisor
+      // Blocks it); a first such report is no request (the routine re-run stays)
+      const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.paths ?? []).includes(p)));
+      if (a.kind === 'node' && S.authority_model === 2 && (needs.length || repeat)) item.deviation_request = needs.length ? { paths: needs, cause: 'needs_outside_ownership' } : { paths: asked, cause: 'needs_outside_ownership', owned: true };
       return;
     }
     item.state = 'done'; item.reason = null;
@@ -242,6 +257,11 @@ function completeRepair(E, repair, a, paths) {
   }
   const ids = rebindFps(E, paths);
   if (repair.kind === 'unit-review') return recordUnitRepair(E, repair, a); // pre-freeze: no freeze, no final confirmation
+  // ASTF-133: the candidate a deviation's fresh original review must name (deviationAuthorization): its own work's output, and (N3) any repair's
+  // output for the open deviations already bound, so a review repair finishing after a paths-only deviation never dead-ends
+  const rebind = openDeviations(S).filter(d => d.bound || (repair.kind === 'deviation' && d.id === repair.deviation));
+  if (rebind.length) { const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions); if (c.candidate_id) for (const d of rebind) d.bound = { candidate: c.candidate_id, seq: S.seq }; }
+  if (repair.kind === 'deviation') return;
   if (repair.kind !== 'review') return;
   S.confirmation = { review_execution: repair.review_execution, closure: ids };
   const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
@@ -322,7 +342,7 @@ export function completedValid(E, a, env) {
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
-  return changed.every(p => under(p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+  return changed.every(p => owns(E.S, p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
 }
 
 /**
@@ -457,13 +477,25 @@ async function runAttempt(E, job) {
   const { item } = job, cfg = S.config, platform = ctx.platform ?? process.platform;
   const estimate = estimateMs(cfg.timeoutMs); // D10: the recorded duration estimate, never a limit
   item.state = 'running';
+  delete item.deviation_request; // ASTF-133: a request belongs to the attempt that raised it
+  // ASTF-133: a deviation's brief is dispatched only with the bytes it was recorded with: read once, verified, and launched from a private copy
+  let briefCopy = null;
+  if (item.brief_digest !== undefined && job.promptFile === item.promptFile) {
+    let bytes = null;
+    try { bytes = readFileSync(job.promptFile); } catch { bytes = null; }
+    if (!bytes || 'sha256:' + io.sha(bytes).replace(/^sha256:/, '') !== item.brief_digest) { item.state = 'failed'; item.reason = `brief changed since the deviation was recorded (${item.brief_digest}): record a new deviation`; await E.commit(); return false; }
+    mkdirSync(P.attempts, { recursive: true });
+    briefCopy = join(P.attempts, `${item.id}-${randomUUID()}.brief`);
+    writeFileSync(briefCopy, bytes, { mode: 0o600 });
+    job = { ...job, promptFile: briefCopy };
+  }
   let plan;
   try {
     plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
       ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
       promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
       complexity: S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium'), severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
-  } catch (e) { item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; }
+  } catch (e) { if (briefCopy) rmSync(briefCopy, { force: true }); item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; } // N9
   const env = childEnv(cfg.provider, plan.billing, ctx.env ?? process.env);
   const spec = spawnSpec(plan.executable, plan.args, platform, env);
   mkdirSync(P.attempts, { recursive: true });
@@ -475,7 +507,7 @@ async function runAttempt(E, job) {
   const a = { attempt_id: id, kind: job.kind, node: item.id, phase: job.phase, provider: cfg.provider, model: plan.model, role: plan.role,
     status: 'intent', resources: [...(job.resources ?? [])], pre_snapshot: pre, pre_snapshot_digest: io.sha(JSON.stringify(pre)),
     plan_before_file: planBefore === null ? null : planBeforeFile, allowed: job.allowed, excluded: [...job.othersOwned],
-    envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString() };
+    envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString(), ...(briefCopy ? { brief_copy: briefCopy } : {}) };
   for (const b of E.live.values()) { b.excluded.push(...job.writes); a.excluded.push(...b.writes); }
   E.live.set(id, Object.assign(a, { writes: job.writes }));
   S.attempts.push(a);
@@ -586,6 +618,11 @@ function authorize(S, r, batchOpen) {
     if (!r.writes?.length || !r.rca?.digest) return { code: 'repair_unauthorized', reason: 'an rca repair carries its recorded RCA and the paths it may change' };
     return { allowed: r.writes, phase: 'REPAIR' };
   }
+  // ASTF-133: a recorded deviation's corrective work, authorized by its engine-state record (never by a RUN-STATE line)
+  if (r.kind === 'deviation') {
+    if (!(S.deviations ?? []).some(d => d.id === r.deviation && d.work === r.id)) return { code: 'repair_unauthorized', reason: `no recorded deviation ${r.deviation} owns ${r.id}` };
+    return { allowed: r.writes, phase: 'BUILD' };
+  }
   if (r.kind === 'prove') {
     if (S.rounds.prove_repair_batches >= MAX_PROVE_BATCHES && !batchOpen) return { code: 'round_limit', reason: 'two PROVE repair batches already used' };
     return { allowed: r.writes, phase: 'PROVE' };
@@ -607,6 +644,14 @@ function startsFromFreeze(E, r, transient) {
   return false;
 }
 
+/** ASTF-133: corrective work recorded after the freeze starts from the candidate it was recorded on (no unexpected drift absorbed). */
+function startsFrom(E, r, transient) {
+  const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions);
+  if (c.candidate_id && c.candidate_id === r.old_candidate) return true;
+  transientOnce(transient, 'post_freeze_drift', r.id, `work tree is ${c.candidate_id ?? c.reason}, the deviation was recorded on ${r.old_candidate}: unexpected drift; the work waits`);
+  return false;
+}
+
 /** Authorized repairs, each through the RED barrier; counters move only on a real dispatch. */
 export async function runRepairs(E, transient) {
   const { S } = E;
@@ -617,6 +662,7 @@ export async function runRepairs(E, transient) {
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
+    if (r.kind === 'deviation' && r.old_candidate !== undefined && !startsFrom(E, r, transient)) continue; // ASTF-133: after the freeze
     if (r.kind === 'rca') { const c0 = baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions); r.start_candidate = c0.candidate_id ?? null; } // the remedy must change the work FROM HERE (a failed earlier remedy may have left edits)
     if (r.kind === 'unit-review' && !unitRepairCurrent(E, r)) continue;
     const onLaunch = () => {
@@ -625,7 +671,7 @@ export async function runRepairs(E, transient) {
         if (!r.round_held) rounds[r.review_execution] = (rounds[r.review_execution] ?? 0) + 1;
         r.round_held = true;
       } else if (r.kind === 'rca') { r.round_held = true; // no review round and no PROVE batch is spent
-      } else if (!batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; }
+      } else if (r.kind === 'prove' && !batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; } // ASTF-133: deviation work spends no PROVE budget
     };
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));

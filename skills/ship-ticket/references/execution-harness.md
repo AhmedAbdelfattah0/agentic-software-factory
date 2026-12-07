@@ -29,7 +29,7 @@ the capability resumes it without redoing unrelated work. A *safety refusal* blo
 | approval evidence missing or mismatched | return to approval; do not dispatch |
 | subscription auth not proven, unverified auth not acknowledged | **WAIT_FOR_USER**: the user decides billing |
 | unresolved `strong` model | **WAIT_FOR_USER** for a `modelMap.strong`, or run the node on the host itself |
-| `ownership_check: "violated"` | failed node; bounded repair of the listed paths |
+| `ownership_check: "violated"` | failed node; when the paths are necessary inside the approved objective, record them with `run-engine.mjs deviate` (below) and the node continues; else a bounded repair of the listed paths |
 | `host-admit.mjs run` exit 75 (`held_resource`, `claim_exists`, `held_claimer_identity`) | wait for the other claim; never terminate running work |
 
 ## Lifecycle integration
@@ -292,6 +292,7 @@ node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs resume --repo <R> --ticket <T> -
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'failed->pending' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'pending->cancelled' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text>   # accept hand edits to done nodes, only when the tree is the frozen candidate
+node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs deviate --repo <R> --ticket <T> --run-id <ID> --input <deviation.json>   # ASTF-133: a technical deviation inside the approved objective (below)
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs archive --repo <R> --ticket <T> --run-id <ID>   # copy state, engine log, usage and a sha256 manifest to the git common dir; run BEFORE `git worktree remove`
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the recovery sweep (boot-identity settlement; duration telemetry, never a kill)
 ```
@@ -1032,8 +1033,11 @@ not list goes to the OWNER (fail closed).
 | Judgment code | Goes to | Why |
 |---|---|---|
 | `crash_with_writes`, `quiescence_unknown`, `ownership_unavailable`, `candidate_unavailable`, `repair_failed`, `red_required`, `red_invalidated`, `dispatched_before_red`, unsupported RED runner output | Factory | a routine execution or gate failure; fix or re-dispatch inside the approved paths and re-run |
-| `ownership_violation`, `repair_outside_findings` | Owner | both come from the same outside-the-approved-write-set check; any write outside the approved set is owner-reserved (`SKILL.md` "When execution may yield"), and the owner decides whether it is accepted or reverted |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes is checked by the existing downstream scope gates (the reassess gate's out-of-plan check and the PR scope check), which ASTF-133's recorded technical deviations replace. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `ownership_violation`, `repair_outside_findings` | Factory (ASTF-133) | both come from the same outside-the-approved-write-set check. When the paths are necessary technical work for the approved objective, record a deviation (`deviate`: the node continues; a repair is replaced by the deviation's work); when they are not, revert them. Only a write that changes the business objective goes to the owner |
+| `repair_owed`, `mark_obligation_owed`, `deviation_review_missing`, `deviation_unreviewed`, `deviation_work_owed`, `deviation_work_failed`, `deviation_candidate_mismatch`, `prove_owed`, `deviation_attempts_live`, `deviation_conflict`, `deviation_replace_after_freeze`, `deviation_invalid` | Factory | ASTF-133: finish or replace the owed repair, keep the obligation, add the deviation rows, run the fresh original review the deviation authorizes (`rx-dev-<id>`, named by `next`; no RETRY), wait for the attempt, use a new id or corrective work; `deviation_candidate_mismatch`: record the later change as a deviation of its own (or revert the drift); `prove_owed`: run `gate prove` of the candidate (on an earlyChecks run `next` names it before every review, and the supervisor launches it) |
+| `rca_required` (also from a deviation's fresh original) | Factory | the RCA comes first (ASTF-137: `gate rca`, its remedy, the succession generation), then the review |
+| `deviation_outside_objective`, `objective_mismatch`, `actor_untrusted`, `deviation_path_protected`, `deviation_unsupported` | Owner | the deviation's purpose is outside the approved objective (BRD 7.3), it is not bound to the approved objective or a trusted actor class, it would write a protected resource, or the run predates recorded deviations |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. The owner when the FAIL carries a security finding on any ticket tier, when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `review_terminal` (an overflow FAIL) | Factory (Owner when it carries a security finding, until ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
@@ -1042,6 +1046,21 @@ not list goes to the OWNER (fail closed).
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
 Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+
+**`deviate`** (ASTF-133, BRD 7.1-7.3) records a necessary technical deviation inside the approved objective in engine
+state (never a RUN-STATE line; `engine-deviation.mjs`): `{ id, objective (= status's bound plan digest), authorized_by
+("factory" | "owner", optionally ":<detail>"), reason, node, paths?, brief?, replaces? }`. Exact `paths` (owned exactly, never as a subtree) join `node`'s write
+set (dispatch, Design Contract, scheduler); a node that failed for want of them continues; `replaces: [node]` re-runs it with
+`brief` before the freeze, keeping every obligation it owes; `replaces: [<repair id>]` hands a pending or failed repair to the
+deviation's work item; `brief` alone is one corrective work item dispatched like a repair. It refuses an untrusted actor, an
+objective mismatch, a protected path (pinned exclusion, plan root, `othersOwned`), a live attempt or leftover process group,
+a legacy run, and the same id with other content (`deviation_*`, `actor_untrusted`, `objective_mismatch`); the same id again
+is `deviation_exists`. Plan, START, DAG and hashes are never edited. Every original review then carries a row per deviation
+(review.md), ship-ready and a confirmation refuse an unreviewed one (`deviation_unreviewed`): the deviation itself authorizes ONE fresh original review of the combined candidate, with no RETRY written (as a succession generation does), once its work is done and nothing is owed; `next` names it (`rx-dev-<id>`) after its prerequisite steps and the supervisor dispatches what `next` returns; it is refused while an RCA is owed (`rca_required`), for a candidate other than the one the deviations are bound to (`deviation_candidate_mismatch`) and for a candidate that already FAILed; a FAIL deviation row is a recorded FAILed original; a further original needs a RETRY,
+and the scope record lists its paths as class `deviation`. The supervisor records one itself (actor `factory:supervisor`) for
+a builder's structured request (`deviation_request` on a failed node: its ownership violation or `needs_outside_ownership`
+paths) and reserves deviation paths like `owns`. In a classed run a RETRY never cancels an owed repair (`repair_owed`) and
+`mark pending->cancelled` never drops a node's owed RED, unit or security evidence (`mark_obligation_owed`).
 
 **`mark`** accepts only `failed->pending` (counted in the node's `retries`: telemetry, never refused by a count, D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
@@ -1072,8 +1091,9 @@ can outlive the leader: known limit N7 below),
 `repair_outside_findings`, `repair_unauthorized`, `round_limit`,
 `red_invalidated`, `red_required`, `candidate_unavailable`, `proof_failure_unresolved`, `proof_remediation_required`,
 `proof_diagnosis_invalid` (B59: a failing proof held on unchanged code) and `repair_failed` (computed: a final-review
-repair that failed; it is terminal for its review execution, and a RETRY of that review (see the table below for whose)
-cancels it as `superseded by retry`). The gate adds
+repair that failed; it is terminal for its review execution. In a run since ASTF-133 a RETRY never cancels it
+(`repair_owed`): a deviation that replaces it carries its obligation and its finding ids, and the deviation itself authorizes the fresh original of the combined candidate (`rx-dev-<id>`, named by `next`; no RETRY); in an older run a
+RETRY of that review (see the table below for whose) still cancels it as `superseded by retry`). The gate adds
 unsupported RED runner output, `dispatched_before_red` and a terminal overflow FAIL
 (`review_terminal`) (all returned with `judgment_point: true`; the CLI exits 2).
 

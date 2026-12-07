@@ -1,0 +1,366 @@
+/**
+ * ASTF-133 stage 2 (BRD 7.1-7.4, 12.7, 13.12, 17, 18.7): recorded technical deviations inside the approved objective.
+ * Node built-ins only. The command is `run-engine.mjs deviate`; this module holds its record, its review binding and the
+ * supervisor's request read. Contract: run-engine-deviation.test.mjs.
+ *
+ * A deviation is canonical engine state (S.deviations), written under the ticket lock by an orchestrator or the supervisor,
+ * never a RUN-STATE line: nothing reads a plan line for it. It is bound to the approved objective (the run's bound
+ * plan_digest), a trusted actor class (B-08: factory | owner) and the candidate at record time. It never edits START, the
+ * plan narrative, the DAG bytes or any hash. What it changes, in the run's own state, through the existing mechanisms:
+ * - `paths` join the write set of `node` (S.nodes[node].writes), so dispatch ownership, the Design Contract (reassess),
+ *   security addenda, units and the scheduler all read one set: a lexical signal on such a path is reassess's added
+ *   scrutiny (classification, ADD_CONTROLS + addendum), never REAPPROVAL by category;
+ * - a node that failed for want of those paths returns to pending (reactive), its failure and judgments retained;
+ * - `replaces: [node]` re-runs that node with `brief` (before the review freeze only), its evidence and prompt retained:
+ *   the node stays, so every obligation it owes (RED, unit, security pair) stays owed;
+ * - `replaces: [repair id]` hands a pending or failed repair's obligation to the deviation's work item (state `replaced`);
+ * - `brief` without a node replacement is ONE corrective work item (S.repairs kind 'deviation') dispatched by the existing
+ *   repair/attempt machinery (runRepairs), whose completion rebinds the affected fingerprints (completeRepair);
+ * - a security REAPPROVAL latch whose whole basis is out-of-plan paths the deviation now covers is cleared, retained.
+ * Review binding: every original review must carry a purpose-vs-objective row per deviation (deviation_rows); a deviation
+ * no accepted original covered refuses a confirmation, ship-ready, next and publication (deviation_unreviewed): the deviation
+ * itself authorizes one fresh original review of the combined candidate it is bound to (deviationAuthorization, BRD 12.7).
+ */
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, posix, join } from 'node:path';
+import { findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
+import { createHash } from 'node:crypto';
+import { note, judgment, under, overlap, isObj, normDigest } from './engine-dag.mjs';
+import { actorClass, classedAuthority } from './engine-authority.mjs';
+import { LIVE, groupIdentity } from './engine-quiesce.mjs';
+import { restoreCheckFailed } from './engine-units.mjs';
+
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces'];
+const PLAN_ROOTS = ['.specs', '.spec'];
+const OUTCOMES = ['PASS', 'FAIL'];
+const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
+const uniq = (xs) => [...new Set(xs)];
+/** An exact canonical repository path: relative, normalized, no glob or backslash (a deviation names files, not patterns). */
+const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !isAbsolute(p) && !/^[A-Za-z]:/.test(p)
+  && !/[\\*?[\]{}\u0000-\u001f\u007f]/.test(p) && !p.split('/').some(x => x === '..' || x === '.' || !x);
+
+/** The deviation's canonical content (idempotency: the same id with other content is a conflict). */
+function canonical(d) {
+  return JSON.stringify({ objective: normDigest(d.objective), authorized_by: d.authorized_by, reason: d.reason, node: d.node,
+    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])] });
+}
+/** The digest of a brief's bytes (bound at record time; dispatch verifies it, engine-attempts.mjs runAttempt). */
+export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(readFileSync(file)).digest('hex');
+
+/** Why `p` may never be a deviation path: a pinned exclusion, a plan root, a git dir or another owner's path. Null when allowed. */
+function protectedPath(S, p) {
+  const low = p.toLowerCase();
+  if ((S.pinned_exclusions ?? []).some(x => overlap(p, x))) return 'a pinned candidate exclusion';
+  if (PLAN_ROOTS.some(r => low === r || low.startsWith(r + '/'))) return 'a plan artifact root';
+  if (p.split('/').some(x => x.toLowerCase() === '.git')) return 'a git directory';
+  if (Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(o => overlap(p, o)))) return 'a path the approved plan names as owned by others';
+  return null;
+}
+
+/** Whether every basis entry of the security REAPPROVAL latch is an out-of-plan path that `writes` now cover. */
+function latchCovered(S, writes) {
+  const basis = S.security?.reapproval?.basis;
+  return Array.isArray(basis) && basis.length > 0 && basis.every(b => b?.kind === 'out-of-plan-path' && typeof b.path === 'string' && under(b.path, writes));
+}
+
+/** Validate the input document (shape only): -> the normalized deviation, or a refusal. */
+function shape(input) {
+  if (!isObj(input)) return no('deviation_invalid', ['the deviation input must be a JSON object']);
+  const extra = Object.keys(input).filter(k => !FIELDS.includes(k));
+  if (extra.length) return no('deviation_invalid', [`unknown field(s) ${extra.join(', ')}; fields: ${FIELDS.join(', ')}`]);
+  const d = { ...input, paths: input.paths ?? [], replaces: input.replaces ?? [] };
+  if (!SAFE_ID.test(d.id ?? '')) return no('deviation_invalid', ['id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}']);
+  if (!nonEmpty(d.reason)) return no('deviation_invalid', ['reason (the purpose and its relation to the approved objective) is required']);
+  if (typeof d.node !== 'string') return no('deviation_invalid', ['node (the node whose purpose the deviation serves) is required']);
+  if (!Array.isArray(d.paths) || d.paths.some(p => !exactRel(p))) return no('deviation_invalid', ['paths must be exact repository-relative paths (no glob, no ., .. or absolute path)']);
+  if (!Array.isArray(d.replaces) || d.replaces.some(x => typeof x !== 'string')) return no('deviation_invalid', ['replaces must be an array of node or repair ids']);
+  if (d.brief !== undefined) {
+    let file = false;
+    try { file = typeof d.brief === 'string' && isAbsolute(d.brief) && statSync(d.brief).isFile(); } catch { file = false; }
+    if (!file) return no('deviation_invalid', ['brief must be the absolute path of an existing brief file']);
+  }
+  if (d.replaces.length && d.brief === undefined) return no('deviation_invalid', ['a replacement needs the brief of the replacing approach']);
+  if (d.brief !== undefined) d.brief_digest = briefDigest(d.brief);
+  if (d.replaces.includes(d.node) && d.replaces.length > 1) return no('deviation_invalid', ['a deviation replaces either its node or pending or failed repairs, never both: each obligation needs its own successor']);
+  if (!d.paths.length && d.brief === undefined) return no('deviation_invalid', ['a deviation adds paths, corrective work (brief) or both']);
+  d.paths = uniq(d.paths);
+  return { ok: true, d };
+}
+
+/**
+ * Record deviation `input` in `E.S` (the caller holds the lock and has loaded and observed the state). `binding`: the
+ * verifyBinding judgments; `candidate`: the current candidate id (or null). -> a gate-shaped result.
+ */
+export function recordDeviation(E, input, { binding, candidate, fingerprints = null }) {
+  const S = E.S;
+  if (!classedAuthority(S)) return no('deviation_unsupported', ['a run initialized before ASTF-133 (authority_model 1) has no recorded-deviation route: its plan and DAG stay as approved'], { judgment_point: true });
+  const v = shape(input);
+  if (!v.ok) return v;
+  const { d } = v;
+  // the binding (run, approved narrative, DAG bytes) first; a REAPPROVAL latch this deviation fully answers is not a stop
+  const stops = binding.filter(j => !(j.code === 'security_reapproval' && latchCovered(S, uniq([...(S.nodes[d.node]?.writes ?? []), ...d.paths]))));
+  if (stops.length) return no(stops[0].code, stops.map(j => j.reason), { judgment_point: true });
+  const actor = actorClass(d.authorized_by);
+  if (!actor) return no('actor_untrusted', [`authorized_by ${JSON.stringify(d.authorized_by ?? null)} is not a trusted actor class: "factory" or "owner", optionally ":<detail>"`]);
+  if (normDigest(d.objective) !== S.plan_digest) return no('objective_mismatch', [`objective ${JSON.stringify(d.objective ?? null)} is not the approved objective ${S.plan_digest} of run ${S.run_id}`], { judgment_point: true });
+  const prior = (S.deviations ?? []).find(x => x.id === d.id);
+  if (prior) {
+    if (prior.content === canonical(d)) return { ok: true, code: 'deviation_exists', judgment_point: false, reasons: [], deviation: summary(prior) };
+    return no('deviation_conflict', [`deviation ${d.id} was recorded with other content; use a new id`]);
+  }
+  const live = (S.attempts ?? []).filter(a => LIVE.includes(a.status) || (a.leftover_process && groupIdentity(a, E.alive) === 'verified'));
+  if (live.length) return no('deviation_attempts_live', [`attempt(s) ${live.map(a => a.attempt_id).join(', ')} may still write; record the deviation once nothing is live`]);
+  const n = S.nodes[d.node];
+  if (!n || !Object.hasOwn(S.nodes, d.node)) return no('deviation_invalid', [`node ${d.node} is not a node of this run`]);
+  for (const p of d.paths) {
+    const why = protectedPath(S, p);
+    if (why) return no('deviation_path_protected', [`${p} is ${why}: never a technical deviation`], { judgment_point: true });
+    // a deviation names files: a directory (existing, or the parent of another node's writes) would widen a whole subtree
+    let dir = false;
+    try { dir = statSync(join(E.ctx.repoRoot, p)).isDirectory(); } catch { dir = false; }
+    if (dir || Object.values(S.nodes).some(x => (x.writes ?? []).some(w => w.startsWith(p + '/'))))
+      return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
+    const taken = (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/'))); // N5: never re-claims or widens over another deviation's paths
+    if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
+  }
+  const replacesNode = d.replaces.includes(d.node);
+  const repairs = d.replaces.filter(x => x !== d.node).map(id => ({ id, r: S.repairs.find(r => r.id === id) }));
+  const bad = repairs.filter(({ r }) => !r || !['pending', 'failed'].includes(r.state));
+  if (bad.length) return no('deviation_invalid', [`replaces names ${bad.map(b => b.id).join(', ')}: only this deviation's node or a pending or failed repair can be replaced`]);
+  if (replacesNode && S.freeze) return no('deviation_replace_after_freeze', [`node ${d.node} cannot be re-run after the review freeze: record corrective work (a brief without replaces) instead, which the existing repair path rebinds`]);
+  if (replacesNode && !['done', 'failed', 'stale', 'pending'].includes(n.state)) return no('deviation_invalid', [`node ${d.node} is ${n.state}`]);
+
+  // ---- apply (one commit by the caller) ----
+  const retained = [];
+  const takeJudgments = (id) => {
+    for (const j of S.judgments.filter(x => x.node === id)) retained.push({ judgment: j });
+    S.judgments = S.judgments.filter(x => x.node !== id);
+  };
+  const added = d.paths.filter(p => !n.writes.includes(p)); // the paths the approved write set did not have
+  n.writes = uniq([...n.writes, ...d.paths]);
+  if (replacesNode) {
+    retained.push({ node: d.node, state: n.state, reason: n.reason ?? null, fps: n.fps ?? null, promptFile: n.promptFile, attempts: n.attempts ?? 0,
+      ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
+    Object.assign(n, { state: 'pending', reason: null, fps: null, promptFile: d.brief, brief_digest: d.brief_digest });
+    delete n.deviation_request;
+    takeJudgments(d.node);
+    restoreCheckFailed(S, d.node);
+  } else if (n.state === 'failed' && d.paths.length) { // reactive: the node failed for want of these paths
+    retained.push({ node: d.node, state: 'failed', reason: n.reason ?? null, ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
+    Object.assign(n, { state: 'pending', reason: null });
+    delete n.deviation_request;
+    takeJudgments(d.node);
+    restoreCheckFailed(S, d.node);
+  }
+  for (const { id, r } of repairs) {
+    retained.push({ repair: id, state: r.state, reason: r.reason ?? null });
+    Object.assign(r, { state: 'replaced', reason: `replaced by deviation ${d.id}` });
+    takeJudgments(id);
+  }
+  if (S.security?.reapproval && latchCovered(S, n.writes)) {
+    retained.push({ reapproval: S.security.reapproval });
+    delete S.security.reapproval;
+  }
+  let work = null;
+  if (d.brief !== undefined && !replacesNode) {
+    const writes = uniq([...d.paths, ...repairs.flatMap(({ r }) => r.writes ?? [])]);
+    work = `deviation-${d.id}`;
+    const ws = writes.length ? writes : [...n.writes];
+    // a replaced repair's successor keeps what it owed: its review execution and finding ids (the fresh original review covers them)
+    const carries = repairs.map(({ id, r }) => ({ repair: id, review_execution: r.review_execution ?? null, findings: carriedFindings(S, r) }));
+    S.repairs.push({ id: work, kind: 'deviation', deviation: d.id, writes: ws, promptFile: d.brief, brief_digest: d.brief_digest, state: 'pending',
+      ...(carries.length ? { carries } : {}), ...(S.freeze ? { old_candidate: candidate } : {}) });
+    // after the freeze, a done node whose drift lies wholly inside the work's write set (a failed repair's leftover writes, say)
+    // is the tree the work starts from: its fingerprints are rebound (the originals retained), as completeRepair does after it
+    if (S.freeze && fingerprints) for (const [id, x] of Object.entries(S.nodes)) {
+      if (x.state !== 'done' || !x.fps) continue;
+      const now = fingerprints(Object.keys(x.fps)), drifted = Object.keys(x.fps).filter(p => x.fps[p] !== now[p]);
+      if (drifted.length && drifted.every(p => under(p, ws))) { retained.push({ node: id, fps: x.fps, rebound: drifted }); x.fps = now; }
+    }
+  }
+  note(S, 'DEVIATION_RECORDED', { id: d.id, node: d.node, paths: d.paths, actor, ...(work ? { work } : {}),
+    ...(d.replaces.length ? { replaces: d.replaces } : {}), candidate_id: candidate });
+  const rec = { id: d.id, seq: S.seq, objective: S.plan_digest, authorized_by: d.authorized_by, actor, reason: d.reason, node: d.node,
+    paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}),
+    // the candidate a fresh original review of this deviation must name: now (paths only), else its work's output (completeRepair)
+    replaces: d.replaces, work, retained, candidate_id: candidate, bound: work ? null : { candidate, seq: S.seq }, frozen_candidate: S.freeze?.candidate ?? null, content: canonical(d),
+    recorded_at: new Date().toISOString() };
+  (S.deviations ??= []).push(rec);
+  return { ok: true, code: 'deviation_recorded', judgment_point: false, reasons: [], deviation: summary(rec) };
+}
+
+/** The reported shape of one deviation (status, scope record, PR body). */
+export const summary = (r) => ({ id: r.id, seq: r.seq, actor: r.actor, authorized_by: r.authorized_by, reason: r.reason, node: r.node, paths: r.paths,
+  replaces: r.replaces, work: r.work, candidate_id: r.candidate_id, frozen_candidate: r.frozen_candidate });
+
+/** Every path deviations added to the run's write sets (status; the supervisor's reservation reads it). */
+export const deviationPaths = (S) => uniq((S.deviations ?? []).flatMap(d => d.paths)).sort();
+
+/** The deviation ids the last accepted original review covered. */
+const reviewedIds = (S) => new Set((S.review_chain ?? []).filter(r => r.kind === 'original').at(-1)?.deviations_reviewed ?? []);
+
+/** The finding ids a replaced repair owed: its final review's, its unit's chain (unit-review), or what a replaced deviation carried. */
+export function carriedFindings(S, r) {
+  if (r.kind === 'deviation') return (r.carries ?? []).flatMap(c => c.findings);
+  const chain = r.kind === 'unit-review' ? (S.unit_reviews?.[r.unit]?.chain ?? []) : (S.review_chain ?? []);
+  return [...(chain.find(x => x.kind === 'original' && x.review_execution === r.review_execution)?.fix_findings ?? [])];
+}
+
+/** The deviations no accepted original review has covered yet. */
+export const openDeviations = (S) => { const seen = reviewedIds(S); return (S?.deviations ?? []).filter(d => !seen.has(d.id)); };
+
+/**
+ * THE readiness check of a run with deviations (ship-ready, a confirmation, engine-accepted next, publish-ops pre-push and pre-PR):
+ * null, or { code, reason } while corrective work a deviation owes is not done or a deviation is not covered by an accepted
+ * original review. A historical SHIP_READY record is never rewritten; delivery simply needs a current one.
+ */
+export function deviationReadiness(S) {
+  // N1: an original whose deviation row FAILed stays the decision until a later original PASSes on changed work (never a repair past it)
+  const standing = standingObjectiveFail(S);
+  if (standing) return { code: 'deviation_outside_objective', reason: `review ${standing.review_execution} judged deviation(s) ${standing.deviation_failed.join(', ')} outside the approved objective: the owner decides (BRD 7.3); only an original the owner's RETRY opens, passing on changed work, clears it` };
+  const owed = (S?.repairs ?? []).filter(r => r.kind === 'deviation' && !['done', 'replaced'].includes(r.state));
+  if (owed.length) return { code: 'deviation_work_owed', reason: `corrective work ${owed.map(r => `${r.id} (${r.state})`).join(', ')} is not done: drive it, or record a deviation that replaces a failed one` };
+  const open = openDeviations(S);
+  if (open.length) return { code: 'deviation_unreviewed', reason: `deviation(s) ${open.map(d => d.id).join(', ')} are not covered by an accepted original review: a fresh original review of the combined candidate is required (the deviation authorizes it, no RETRY)` };
+  return null;
+}
+
+/**
+ * The review binding of a run with deviations (null otherwise): an original review must carry one purpose-vs-objective row per
+ * deviation (`deviation_rows`: [{ id, outcome: PASS|FAIL, evidence }], shape only here: a FAIL row makes the accepted original a
+ * recorded FAIL, markReviewed); a confirmation and ship-ready refuse while deviationReadiness does.
+ */
+export function deviationGateRefusal(S, kind, input, rows) {
+  const ids = (S.deviations ?? []).map(d => d.id);
+  if (!ids.length) return null;
+  if (kind === 'review' && input?.kind === 'original') {
+    const shape = '[{ id, outcome: "PASS" | "FAIL", evidence }]';
+    if (!Array.isArray(rows) || rows.some(r => !isObj(r) || !OUTCOMES.includes(r.outcome) || !nonEmpty(r.evidence) || typeof r.id !== 'string'))
+      return no('deviation_review_missing', [`the original review must carry deviation_rows ${shape}: one purpose-vs-objective row per recorded deviation (${ids.join(', ')})`]);
+    const got = rows.map(r => r.id);
+    const missing = ids.filter(id => !got.includes(id)), unknown = got.filter(id => !ids.includes(id)), dup = got.filter((id, i) => got.indexOf(id) !== i);
+    if (missing.length || unknown.length || dup.length) return no('deviation_review_missing', [`deviation_rows ${shape} must name each recorded deviation exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
+    return null;
+  }
+  if ((kind === 'review' && input?.kind === 'confirmation') || kind === 'ship-ready') {
+    const r = deviationReadiness(S);
+    if (r) return no(r.code, [r.reason], { judgment_point: r.code === 'deviation_unreviewed' });
+  }
+  return null;
+}
+
+/**
+ * THE authorization check of the fresh original a post-review deviation opens (BRD 12.7), shared by the review gate
+ * (deviationReview) and engine-accepted next (deviationReviewDue): nothing owed, no outstanding RCA (BRD 12.8-12.10), the
+ * reviewed candidate is the one the open deviations are bound to (unrelated drift is refused), and that candidate never
+ * FAILed review (never routine re-sampling, BRD 17.10). -> { ok, rx, deviations } or a refusal.
+ */
+export function deviationAuthorization(S, candidate) {
+  const open = openDeviations(S);
+  const standing = standingObjectiveFail(S); // N6: never a factory route past a standing outside-objective judgment
+  if (standing) return no('deviation_outside_objective', [`review ${standing.review_execution} judged deviation(s) ${standing.deviation_failed.join(', ')} outside the approved objective: only the owner's RETRY opens the next original`], { judgment_point: true });
+  const owed = (S.repairs ?? []).filter(r => ['pending', 'running', 'failed'].includes(r.state));
+  if (owed.length) return no('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed before the fresh original review of deviation(s) ${open.map(d => d.id).join(', ')}`]);
+  const rca = findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca;
+  if (rca.length) return no('rca_required', [`finding ${rca.map(k => k.key).join(', ')} failed review ${rca[0].since_rca} times: the RCA (a succession generation) comes first; a deviation never opens a review past it`]);
+  const bound = open.filter(d => d.bound).sort((a, b) => a.bound.seq - b.bound.seq).at(-1)?.bound?.candidate ?? null;
+  if (!bound || candidate !== bound) return no('deviation_candidate_mismatch', [`the work tree is ${candidate}, the deviations ${open.map(d => d.id).join(', ')} are bound to ${bound ?? '(no completed candidate)'}: a change after the deviation is recorded by a deviation of its own`]);
+  if ((S.review_chain ?? []).some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
+    return no('retry_unauthorized', [`candidate ${candidate} already FAILed review: the deviation's work must change it first`]);
+  return { ok: true, rx: `rx-dev-${open.at(-1).id}`, deviations: open.map(d => d.id) };
+}
+
+/**
+ * The review gate's route (engine-gates.mjs reviewGate): a deviation recorded after the last accepted original authorizes ONE fresh
+ * original, named `rx-dev-<last open deviation id>`, as a review-opening succession generation does: no RETRY is written or
+ * synthesized. null when it does not apply (another execution id falls to the RETRY route), else { ok: true } or a refusal.
+ */
+export function deviationReview(S, input, candidate) {
+  if (!classedAuthority(S) || input?.kind !== 'original' || !(S.review_chain ?? []).some(r => r.kind === 'original') || !openDeviations(S).length) return null;
+  const a = deviationAuthorization(S, candidate);
+  if (a.ok && input.review_execution !== a.rx) return null;
+  return a;
+}
+
+/** engine-accepted next: the fresh original due on `candidate` once every node is finished, as { rx } or a refusal; null when none applies. */
+export function deviationReviewDue(S, candidate) {
+  if (!classedAuthority(S) || !(S?.review_chain ?? []).some(r => r.kind === 'original') || !openDeviations(S).length) return null;
+  if (Object.values(S.nodes ?? {}).some(n => !['done', 'cancelled'].includes(n.state))) return null;
+  return deviationAuthorization(S, candidate);
+}
+
+/**
+ * Inside the review gate (engine-gates.mjs reviewGate), right after the artifacts are validated and before a repair brief is required
+ * or any repair is enqueued: the original's record keeps the deviations it covered and the primary reviewer's rows. A FAIL row makes
+ * it a FAILed original with no repair (BRD 7.3): `v.repair` is dropped and the fix findings are kept apart, in this one place.
+ * -> null, or the refusal the gate returns after recording that original.
+ */
+export function applyDeviationRows(S, input, rows, v) {
+  if (!(S.deviations ?? []).length || input?.kind !== 'original' || !v?.record) return null;
+  const rec = v.record;
+  rec.deviations_reviewed = S.deviations.map(d => d.id);
+  rec.deviation_rows = (rows ?? []).map(r => ({ id: r.id, outcome: r.outcome, evidence: r.evidence }));
+  const failed = rec.deviation_rows.filter(r => r.outcome === 'FAIL');
+  if (!failed.length) return null;
+  rec.outcome = 'FAIL';
+  rec.deviation_failed = failed.map(r => r.id);
+  if ((rec.fix_findings ?? []).length) { rec.deviation_fix_findings = rec.fix_findings; rec.fix_findings = []; }
+  v.repair = null;
+  return no('deviation_outside_objective', failed.map(r => `deviation ${r.id}: ${r.evidence}`), { judgment_point: true });
+}
+
+/**
+ * N6 (BRD 7.3): the standing outside-objective judgment: the last original whose deviation row FAILed, until an original opened
+ * by an OWNER RETRY passes on changed bytes (another candidate). Null when none stands. Neither a factory RETRY nor a deviation
+ * opens that original (deviationAuthorization, engine-gates.mjs reviewGate), so only the owner's decision clears it.
+ */
+export function standingObjectiveFail(S) {
+  const chain = S?.review_chain ?? [], i = chain.findLastIndex(r => r.kind === 'original' && (r.deviation_failed ?? []).length);
+  if (i < 0) return null;
+  const failed = chain[i];
+  const cleared = chain.slice(i + 1).some((r, k, later) => r.kind === 'original' && r.outcome === 'PASS' && r.candidate_id !== failed.candidate_id
+    && later.slice(0, k).some(x => x.kind === 'retry' && x.review_execution === r.review_execution && actorClass(x.authorized_by) === 'owner'));
+  return cleared ? null : failed;
+}
+
+/** Codex-3: whether a latched gate refusal of a deviation prerequisite still holds now (a refusal whose cause is gone latches nothing). */
+export function deviationLatchHolds(S, code, candidate) {
+  switch (code) {
+    case 'deviation_outside_objective': return Boolean(standingObjectiveFail(S));
+    case 'deviation_unreviewed': return openDeviations(S).length > 0;
+    case 'deviation_work_owed': return deviationReadiness(S)?.code === 'deviation_work_owed';
+    case 'deviation_candidate_mismatch': return deviationAuthorization(S, candidate).code === 'deviation_candidate_mismatch';
+    default: return true;
+  }
+}
+
+/** Every deviation-added path: owned EXACTLY (never as a subtree) at the runtime ownership check and in the scope record (Codex-5). */
+export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.added ?? []));
+
+/**
+ * The supervisor's read: the first failed node of a classed run whose builder recorded what it needs outside its write set
+ * (an ownership violation or a needs_outside_ownership report): { node, paths, cause }, or null.
+ */
+export function deviationRequest(S) {
+  return deviationRequests(S)[0] ?? null;
+}
+
+/** Every such request (status reports them, so a supervised ticket stopped only by them reads as resumable, wave.mjs). */
+export function deviationRequests(S) {
+  if (!classedAuthority(S)) return [];
+  const out = [];
+  for (const [id, n] of Object.entries(S?.nodes ?? {})) {
+    const q = n?.deviation_request;
+    if (n?.state === 'failed' && isObj(q) && Array.isArray(q.paths) && q.paths.length && q.paths.every(exactRel)) out.push({ node: id, paths: [...q.paths], cause: q.cause, ...(q.owned ? { owned: true } : {}) });
+  }
+  return out;
+}
+
+/** The paths of a worker's needs_outside_ownership report entries that name an exact path (free text is not a path). */
+export const neededPaths = (items) => uniq((items ?? []).map(x => (typeof x === 'string' ? x.trim() : '')).filter(x => !/\s/.test(x)).map(x => posix.normalize(x)).filter(exactRel));
+
+/** A failed corrective work item: its own judgment (a RETRY never continues it; a deviation replacing it does). */
+export const deviationWorkFailed = (r) => judgment('deviation_work_failed', r.id, `${r.reason ?? 'terminal failure'}; record a deviation that replaces ${r.id}`);
+

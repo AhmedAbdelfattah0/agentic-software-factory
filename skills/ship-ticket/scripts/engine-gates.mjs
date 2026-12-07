@@ -15,6 +15,7 @@ import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
+import { deviationReview, applyDeviationRows, standingObjectiveFail } from './engine-deviation.mjs'; // ASTF-133
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -230,7 +231,9 @@ async function reviewGate(E, input, candidate) {
   if (unitExecution(S, input.review_execution)) return gateNo('chain_broken', [`review_execution ${input.review_execution} belongs to a unit review chain`]);
   const originals = S.review_chain.filter(r => r.kind === 'original');
   // PR-4b (C2 (a)): a review-opening succession generation authorizes ONE fresh original naming it (no RETRY is written or synthesized)
-  const byGeneration = generationReview(S, input, candidate);
+  // ASTF-133: a post-review deviation opens one fresh original (a trusted RETRY for this execution, when written, still governs it)
+  const byGeneration = generationReview(S, input, candidate)
+    ?? (originals.length && retryEvent(S, input.review_execution, originals.at(-1).review_execution).retry ? null : deviationReview(S, input, candidate));
   if (byGeneration && !byGeneration.ok) return byGeneration;
   let retry = null;
   if (input.kind === 'original' && originals.length && !byGeneration) {
@@ -242,6 +245,9 @@ async function reviewGate(E, input, candidate) {
     if (!retry) return gateNo('retry_unauthorized', [`review ${predecessor} already ran; a new original review needs a RUN-STATE RETRY `
       + `{ review_execution: ${input.review_execution}, predecessor: ${predecessor}, authorized_by } (a fresh id alone is refused; in a run since ASTF-133 `
       + 'authorized_by is "owner" or "factory", optionally ":<detail>": any other label authorizes nothing)']);
+    // ASTF-133 (BRD 7.4): a RETRY never cancels an owed repair in a classed run; a deviation replacing it carries its obligation
+    const owed = classedAuthority(S) ? S.repairs.filter(r => ['pending', 'running', 'failed'].includes(r.state) && (r.kind === 'deviation' || r.review_execution === predecessor)) : [];
+    if (owed.length) return gateNo('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed: a RETRY would cancel them; finish them, or record a deviation that replaces a failed one, first`]);
     // ASTF-136 (BRD 12.8, 12.9): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
     const recurring = retry ? findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca : [];
     if (recurring.length) return gateNo('rca_required', [`finding ${recurring.map(k => k.key).join(', ')} failed review ${recurring[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
@@ -249,6 +255,7 @@ async function reviewGate(E, input, candidate) {
     // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
     // existing downstream scope gates (reassess and the PR scope check) until ASTF-133's recorded technical deviations.
     if (retry && classedAuthority(S) && actorClass(retry.authorized_by) === 'factory') {
+      if (standingObjectiveFail(S)) return gateNo('deviation_outside_objective', ['a deviation was judged outside the approved objective: only the owner\'s RETRY opens the next original (BRD 7.3)'], { judgment_point: true });
       if (S.review_chain.some(r => ['original', 'confirmation'].includes(r.kind) && r.outcome === 'FAIL' && r.candidate_id === candidate))
         return gateNo('retry_unauthorized', [`the factory RETRY for ${input.review_execution} would re-review candidate ${candidate}, which already FAILed `
           + 'review: change the work first (a re-review of the same failed work is never routine)']);
@@ -272,6 +279,7 @@ async function reviewGate(E, input, candidate) {
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
     input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) } });
   if (!v.ok) return { judgment_point: false, ...v };
+  const rowFail = applyDeviationRows(S, input, E.deviationRows, v); // ASTF-133: a FAIL deviation row is a FAILed original with no repair, decided here
   if (unitReviewOn(S)) {
     const stale = finalReviewRefusal(S, input);
     if (stale) return stale;
@@ -300,7 +308,7 @@ async function reviewGate(E, input, candidate) {
     for (const r of S.repairs) if (r.review_execution === retry.predecessor && ['pending', 'failed'].includes(r.state)) { r.state = 'cancelled'; r.reason = 'superseded by retry'; }
   }
   if (successionOn(S)) recordReviewed(E, v.record, candidate, baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []); // PR-4b
-  if (byGeneration) recordRenewal(S, 'review', null, input.review_execution);
+  if (byGeneration?.g !== undefined) recordRenewal(S, 'review', null, input.review_execution);
   S.review_chain.push(v.record);
   recordDisputes(S, disputes, input.review_execution); // F12a: run-wide and add-only; disputedRefusal reads it
   if (input.kind === 'original') { S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
@@ -311,6 +319,7 @@ async function reviewGate(E, input, candidate) {
       writes: [...v.repair.write_set], promptFile: brief, state: 'pending', old_candidate: candidate });
     note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution });
   }
+  if (rowFail) return rowFail; // recorded as a FAILed original above; the gate answers with the deviation judgment
   return { judgment_point: false, ...v };
 }
 

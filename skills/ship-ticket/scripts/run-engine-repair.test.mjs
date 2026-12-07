@@ -64,7 +64,7 @@ import { fileURLToPath } from 'node:url';
 import { init, drive, acquireLock, planNarrativeDigest } from './run-engine.mjs';
 import { verifyReviewExecution } from './carrier.mjs';
 import { POSIX, fixture, codes, runStateEvents, runLogEvents, waitUntil, delay, passReview, failReview,
-  confirmReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
+  confirmReview, primaryReview, secondOpinion, replaceOwedRepairs } from './engine-test-fixture.mjs';
 import { WORKER_FAILURE_BOUND_MS, processGone, shadowLowMemoryVmStat, lowMemoryVisible, LOW_MEMORY_SKIP } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -328,11 +328,15 @@ test('R6 a new original review after a FAIL or after the freeze needs a RUN-STAT
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-0', authorized_by: 'owner' });
   refused(fx.gate('review', passReview('rx-2', cand)), 'retry_unauthorized');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
-  ok(fx.gate('review', passReview('rx-2', cand)), 'an authorized retry linked to its predecessor is accepted');
+  // ASTF-133: the RETRY never cancels the owed repair (repair_owed); a deviation replacing it carries the finding first
+  refused(fx.gate('review', passReview('rx-2', cand)), 'repair_owed');
+  const rows = replaceOwedRepairs(fx);
+  const now = fx.candidate();
+  ok(fx.gate('review', { ...passReview('rx-2', now), ...rows }), 'an authorized retry linked to its predecessor is accepted');
   const s = fx.readState();
   assert.ok(s.review_chain.some(r => r.kind === 'retry' && r.review_execution === 'rx-2' && r.predecessor === 'rx-1'));
-  assert.equal(s.repairs.find(r => r.review_execution === 'rx-1').state, 'cancelled', 'the superseded repair is closed');
-  refused(fx.gate('review', passReview('rx-3', cand)), 'retry_unauthorized');
+  assert.equal(s.repairs.find(r => r.review_execution === 'rx-1').state, 'replaced', 'the owed repair is carried by the deviation, never cancelled');
+  refused(fx.gate('review', { ...passReview('rx-3', now), ...rows }), 'retry_unauthorized');
 });
 
 // ------------------------------------------------------------------ R7 builder roster

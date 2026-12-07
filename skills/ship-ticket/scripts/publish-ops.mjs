@@ -69,6 +69,7 @@ import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
 import { runStateEvents, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
+import { deviationReadiness } from './engine-deviation.mjs'; // ASTF-133
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -114,6 +115,8 @@ export function publishPreconditions(S, n) {
   if (last.candidate_id !== X) return no(`the latest review PASS is of ${last.candidate_id ?? 'no candidate'}, SHIP_READY of ${X}`);
   if (S.freeze?.candidate !== X) return no(`the freeze names ${S.freeze?.candidate ?? 'nothing'}, SHIP_READY ${X}`);
   if (S.local_proof?.candidate_id !== X) return no(`the local proof names ${S.local_proof?.candidate_id ?? 'nothing'}, SHIP_READY ${X}`);
+  const dev = deviationReadiness(S); // ASTF-133: a deviation recorded after SHIP_READY stops delivery until it is reviewed (the record is kept)
+  if (dev) return no(`${dev.code}: ${dev.reason}`);
   const okGate = (S.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'ship-ready').at(-1);
   if (okGate && okGate.ok !== true) return no('the latest ship-ready gate decision refused');
   const blocked = proofShipBlock(S, X, okGate?.seq ?? S.ship_ready.seq); // B59 (ASTF-183): the proof must still hold at ship time
@@ -256,9 +259,16 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   const out = [`Ticket ${t.key} (reference only: this PR closes no ticket), run ${t.run_id}.`, ''];
   const objective = firstSection(planText, OBJECTIVE);
   out.push('## Objective', '', objective || NR, '');
-  const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string'))].sort();
+  // ASTF-133: recorded technical deviations (engine state) are listed apart from the approved write set they joined
+  const devs = (Array.isArray(S.deviations) ? S.deviations : []).filter((d) => isObj(d) && typeof d.id === 'string');
+  const added = new Set(devs.flatMap((d) => (Array.isArray(d.added) ? d.added : [])));
+  const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string' && !added.has(w)))].sort();
   out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
     writes.length ? `Approved write set: ${joinCapped(capList(writes.map((w) => `\`${w}\``)), ', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);
+  if (devs.length) {
+    out.push('Technical deviations inside the approved objective (engine records; reviewed with the combined candidate):');
+    for (const d of capList(devs)) out.push(isOverflow(d) ? `- ${overflowLine(d)}` : `- ${d.id} (${String(d.authorized_by ?? d.actor ?? 'actor not recorded')}): ${(Array.isArray(d.paths) && d.paths.length ? d.paths.map((p) => `\`${String(p)}\``).join(', ') : 'no new path')}${d.work ? `, corrective work ${String(d.work)}` : ''}${Array.isArray(d.replaces) && d.replaces.length ? `, replaces ${d.replaces.map(String).join(', ')}` : ''}. ${String(d.reason ?? '')}`);
+  }
   // ship.md "the PR body lists the supporting and flagged paths": the PROVE event's scope record (RUN-STATE of the approved plan)
   const events = planText ? (() => { try { return runStateEvents(String(planText).replace(/\r\n/g, '\n')); } catch { return []; } })() : [];
   const scope = events.filter((e) => e?.event === 'PROVE' && e.run_id === t.run_id && isObj(e.scope)).at(-1)?.scope;

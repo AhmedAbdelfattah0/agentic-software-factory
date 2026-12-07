@@ -1055,7 +1055,9 @@ test('S6 and F11 wording pins', () => {
   assert.ok(plan.includes('When the change touches a shared contract (the Integration Contract is triggered, or the `shared-contract` risk label or test-trigger tag applies), section 3b has a row for old consumers, cached clients and deploy order, or lists it under `Not applicable:` with the reason.'));
   assert.ok(plan.includes('Supporting paths are outside the Design Contract'));
   assert.ok(review.includes('run `node scripts/check-pr-scope.mjs check --repo <repo> --ticket <ticket> --run-id <id> --base <base> --plan <plan> [--dag <dag>]` on the candidate'));
-  assert.ok(review.includes('Exit 1 (a material path) is a Design Contract expansion: **WAIT_FOR_USER** and re-approve through `ExitPlanMode`.'));
+  // ASTF-133: a necessary technical path is a recorded deviation (class `deviation`); only an objective change re-approves
+  assert.ok(review.includes('Exit 1 (a material path) is a path outside the approved contract.'));
+  assert.ok(review.includes('it is then listed as class `deviation`, never as material. Only a change of the approved business objective is **WAIT_FOR_USER** and re-approval through `ExitPlanMode`.'));
   assert.ok(review.includes('A contract or mode change is a plan change: re-approval through `ExitPlanMode`.'));
   assert.ok(review.includes('ambiguous, noncanonical or invalid contract block)') && !review.includes('invalid contract line)'));
   assert.ok(review.includes('An engine-mode contract always needs `--dag`'));

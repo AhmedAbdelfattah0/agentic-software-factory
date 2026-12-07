@@ -359,6 +359,10 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   // is stale, nothing resumes it by itself, and it holds no task slot (`work_lost`: the owner resumes or reconciles the run)
   const live = recorded && workAlive !== false;
   const withLive = (r) => (live ? { ...r, work_live: true } : r);
+  // ASTF-133: a run stopped only by nodes whose builders asked for exact paths (status.deviation_requests) is resumable: the supervisor
+  // records the factory deviation (stepTicket) instead of parking it as failed
+  const asked = new Set((Array.isArray(status.deviation_requests) ? status.deviation_requests : []).map((q) => q?.node).filter((x) => typeof x === 'string'));
+  if (asked.size && status.judgments.every((j) => asked.has(j?.node))) return withLive({ state: 'pending', reason: 'deviation_requested' });
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
   if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
@@ -562,6 +566,8 @@ export function readTicket(t, { engineCli = join(dirname(fileURLToPath(import.me
   const attemptsAlive = status && !statusError ? liveAttemptsAlive(status) : null;
   // `attempts_live`: an engine attempt (a proof runner after every node finished, say) whose process group may still run
   return { ...deriveTicketState({ status, statusError, shipReady, runId: t.run_id, gateRan, workAlive: attemptsAlive }), ...(attemptsAlive === true ? { attempts_live: true } : {}),
+    // ASTF-133: the exact paths recorded deviations added to this ticket's write sets: the supervisor reserves them as `owns`
+    ...(Array.isArray(status?.deviation_paths) && status.deviation_paths.length ? { deviation_paths: status.deviation_paths } : {}),
     plan_text: planText };
 }
 const readText = (p, o) => { try { return readRegular(p, o); } catch { return null; } };

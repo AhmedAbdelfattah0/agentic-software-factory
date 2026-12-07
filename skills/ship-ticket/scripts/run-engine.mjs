@@ -18,6 +18,7 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
+ *      run-engine.mjs deviate --repo <dir> --ticket <key> --run-id <id> --input <deviation.json> (ASTF-133, engine-deviation.mjs)
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
@@ -65,6 +66,8 @@ import { samePath } from './lib/run-log-paths.mjs';
 import { observe, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
+import { recordDeviation, deviationGateRefusal, summary as deviationSummary, deviationPaths, deviationWorkFailed, deviationRequests } from './engine-deviation.mjs'; // ASTF-133
+import { classedAuthority as classedRun } from './engine-authority.mjs';
 
 export { writeStateAtomic } from './engine-io.mjs';
 /** The ticket's engine lock (S1: in the run's placement: an existing run's, else the default of a new run, durable). */
@@ -351,7 +354,8 @@ function view(E, transient = []) {
   // A failed final-review (or PROVE) repair is terminal for its execution: only an owner RETRY of the
   // review continues (it cancels the repair). A failed unit repair is unit_review_terminal already.
   const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review')
-    .map(r => judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`));
+    .map(r => (r.kind === 'deviation' ? deviationWorkFailed(r) : judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; `
+      + (classedRun(S) ? `continuing needs a deviation that replaces ${r.id} (a RETRY never cancels an owed repair)` : `continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`))));
   const budget = budgetVerdict(E);
   const live = recompute(E); // read-only: the obligations a reviewer launched now would face, including a raise not yet persisted
   const cache = {}, units = hasUnits(S) ? unitStates(S, E.ctx.repoRoot, cache) : null;
@@ -703,6 +707,8 @@ export async function status(ctx) {
   if (E.S.base) out.base = baseStatus(E); // S-12: advisory only (never a judgment), and only for a pinned run
   if (E.S.stage) out.stage = { merge_stage: E.S.stage.merge_stage, obligations: E.S.stage.obligations }; // PR-3: open obligations survive every resume
   if (E.S.succession) out.succession = { g: E.S.succession.g, phase: transitionPhase(E.S), ...(E.S.succession.transition ? { transition: E.S.succession.transition } : {}) }; // PR-4b
+  if (E.S.deviations?.length) { out.deviations = E.S.deviations.map(deviationSummary); out.deviation_paths = deviationPaths(E.S); } // ASTF-133
+  if (deviationRequests(E.S).length) out.deviation_requests = deviationRequests(E.S); // ASTF-133: what a factory deviation would add
   return out;
 }
 
@@ -776,6 +782,9 @@ export async function mark(ctx) {
     const n = S.nodes[ctx.node];
     const [from, to] = MARKS[ctx.transition];
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
+    // ASTF-133 (BRD 7.4): cancelling never drops an owed obligation in a classed run (a deviation replaces the approach instead)
+    if (to === 'cancelled' && classedRun(S) && ((n.redSpecs ?? []).length || n.unit !== undefined || (securityOn(S) && (S.config.controlCoverage ?? []).some(p => p.node === ctx.node))))
+      throw coded('mark_obligation_owed', `node ${ctx.node} owes RED, unit or security evidence: a cancellation would drop it; record a deviation that replaces its approach instead`);
     let cleared = [];
     if (ctx.transition === 'failed->pending') {
       n.retries = (n.retries ?? 0) + 1;
@@ -840,6 +849,27 @@ export async function rebind(ctx) {
     await deliver(E);
     return view(E);
   });
+}
+
+/**
+ * ASTF-133: record a technical deviation inside the approved objective (engine-deviation.mjs; contract in
+ * run-engine-deviation.test.mjs). An orchestrator or supervisor command like mark and rebind: canonical engine state under
+ * the lock, never a RUN-STATE line. Gate-shaped result: exit 0 recorded (or the same record again), 2 refused.
+ */
+export async function deviate(ctx) {
+  const { input, ...rest } = ctx;
+  try {
+    return await locked(rest, async (E) => {
+      const binding = verifyBinding(E);
+      const c = baseCandidate(rest.repoRoot, E.S, E.S.pinned_exclusions);
+      const out = recordDeviation(E, input, { binding, candidate: c.candidate_id ?? null, fingerprints: (paths) => io.fingerprints(rest.repoRoot, paths) });
+      if (out.ok && out.code === 'deviation_recorded') await E.commit();
+      return { gate: 'deviation', ...out, ...(out.ok ? { status: view(E) } : {}) };
+    });
+  } catch (e) {
+    if (!GATE_REFUSALS.has(e.code)) throw e;
+    return { gate: 'deviation', ...gateNo(e.code, [e.message], { judgment_point: e.code !== 'lock_held' }) };
+  }
 }
 
 /**
@@ -1023,12 +1053,17 @@ export function gateAuditFields(kind, input, v) {
 export async function gate(ctx) {
   // PR-4b: `generation` (gate review) exists only on a config.succession run. Every other run refuses it with the frozen
   // message, byte for byte: gateInput of the unchanged GATE_FIELDS throws it (the field is unknown there).
-  const generation = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'generation');
-  const input = generation ? (() => { const { generation: g, ...rest } = ctx.input; try { return { ...gateInput(ctx.gate, rest), generation: g }; } catch { return gateInput(ctx.gate, ctx.input); } })()
-    : gateInput(ctx.gate, ctx.input);
+  // ASTF-133: `deviation_rows` (gate review) exists only on a run with recorded deviations; every other run refuses it with the
+  // frozen unknown-field message (the same strip-then-validate as `generation`)
+  const rowsGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'deviation_rows');
+  const raw = rowsGiven ? (({ deviation_rows: _r, ...r }) => r)(ctx.input) : ctx.input;
+  const generation = ctx.gate === 'review' && isObj(raw) && Object.hasOwn(raw, 'generation');
+  const input = generation ? (() => { const { generation: g, ...rest } = raw; try { return { ...gateInput(ctx.gate, rest), generation: g }; } catch { return gateInput(ctx.gate, raw); } })()
+    : gateInput(ctx.gate, raw);
   try {
     return await locked(ctx, async (E) => {
       if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
+      if (rowsGiven && !E.S.deviations?.length) gateInput(ctx.gate, ctx.input); // ASTF-133: the same frozen bad_input
       const unbound = verifyBinding(E);
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
@@ -1041,9 +1076,11 @@ export async function gate(ctx) {
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
       const evBefore = E.S.events?.length ?? 0;
+      E.deviationRows = rowsGiven ? ctx.input.deviation_rows : undefined; // ASTF-133: judged inside the review gate (engine-gates.mjs reviewGate)
+      const devNo = deviationGateRefusal(E.S, ctx.gate, input, rowsGiven ? ctx.input.deviation_rows : undefined); // ASTF-133
       const decided = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
-        : c.candidate_id ? await GATES[ctx.gate](E, input, c.candidate_id)
-        : gateNo('candidate_unavailable', [c.reason], { judgment_point: true });
+        : devNo ?? (c.candidate_id ? await GATES[ctx.gate](E, input, c.candidate_id)
+        : gateNo('candidate_unavailable', [c.reason], { judgment_point: true }));
       const v = unapplied(input, decided, (E.S.events ?? []).slice(evBefore).some(e => e.type === 'PROOF_DIAGNOSED'));
       const S = E.S;
       // W3-record: appended after the existing keys only with config.auditRecord (the binding-drift return above records nothing).
@@ -1096,6 +1133,16 @@ export async function main(argv) {
     if (held) throw coded(held.code, held.reason);
     return succeed({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], ...(input !== undefined ? { input } : {}),
       ...(flags.plan ? { mode: 'plan' } : flags.prepare ? { mode: 'prepare' } : {}) });
+  }
+  if (cmd === 'deviate') { // ASTF-133: its own flags, so every other command's usage is unchanged
+    const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'run-id', 'input'].includes(k));
+    if (extra.length || !flags.repo || !flags.ticket || !flags['run-id'] || !flags.input) throw new Error('Usage: run-engine.mjs deviate --repo <dir> --ticket <key> --run-id <id> --input <deviation.json>');
+    let input;
+    try { input = JSON.parse(readFileSync(flags.input, 'utf8')); } catch (e) { throw new Error(`deviate input ${flags.input}: ${e.message}`); }
+    // ASTF-152: on a supervised run a deviation is the supervisor's (gate-shaped: exit 2, the holder named)
+    const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
+    if (held) return { gate: 'deviation', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
+    return deviate({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
   }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));
