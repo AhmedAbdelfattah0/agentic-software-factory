@@ -945,8 +945,9 @@ Use **FAIL** for:
 - a reviewer result overflows with blockers or majors;
 - candidate identity changes unexpectedly during REVIEW or before commit;
 - a deterministic CI failure the supervisor's recovery cannot resolve: no progress (the same
-  head red again after its correction, or a correction repeating an earlier attempt on the same
-  failing checks), a correction that would change a CI definition or a RED spec, or an
+  head red again after its correction, a third occurrence of the same failure whose root-cause
+  analysis names no changed approach, or the same failure after that correction), a correction
+  that would change a CI definition, an existing file outside the write set or a RED spec, or an
   owner-reserved class; the route is in [references/ship.md](references/ship.md) "CI and external failures";
 - an unfixable correctness or security defect remains inside the approved scope.
 

@@ -227,20 +227,27 @@ check is a previously declared degradation, not a check to poll forever.
   rule ([SKILL.md](../SKILL.md)). Never mutate the reviewed commit in place, amend or force-push.
   **Supervised recovery (ASTF-156, any run, Manual and Automatic delivery; `scripts/ci-recovery.mjs`).**
   A hard red of the published head's required CI is evidence, not a terminal record (the red
-  capture stays beside the validation or merge op). A red whose jobs ran no step on no runner is
-  re-requested ONCE per head (`ci.rerun`), never a re-run of a job that executed. Otherwise one
-  read-only diagnosis per head (`ci.diagnose`, the RCA's strong route) classifies it
-  implementation, test, transient or external from the failing checks, annotations and failed
-  log tails. External (or transient) parks that ticket and re-reads the SAME head on the
-  existing back-off: a later green continues, nothing is Blocked. Implementation or test is one
-  recorded factory deviation (`ci-<head>`, `authorized_by: factory:supervisor`, idempotent by
-  id): drive, the deviation's fresh original review, the proof and SHIP_READY of the new
-  candidate, then a follow-up commit on the published head pushed fast-forward to the SAME PR,
-  whose body is updated to the new evidence (never a second PR), and its CI is validated again.
-  Refused (that ticket alone is Blocked): a correction naming a CI definition outside the
-  approved write set, a RED spec on a run that cannot re-establish RED, a correction spanning
-  nodes or new and existing files, and no progress (the same head red again, or a diagnosis
-  repeating an earlier attempt on the same failing checks). Status: seeded fake-provider tests
+  capture stays beside the validation or merge op; a run-configuration code such as
+  `range_unbound` never hides a red, a closed PR or moved head is never routed). A red whose
+  jobs ran no step on no runner has exactly those runs re-requested ONCE per head (`ci.rerun`,
+  each re-read right before its own POST), never a re-run of a job that executed; still red, it
+  is diagnosed. One read-only diagnosis per captured failure (`ci.diagnose`, the RCA's strong
+  route; new evidence on the same head is diagnosed again) classifies it implementation, test,
+  transient or external from the failing checks, annotations and failed log tails. External
+  (or transient) parks that ticket and re-reads the SAME head on the existing back-off: a later
+  green continues, nothing is Blocked. Implementation or test is one recorded factory deviation
+  (`ci-<head>`, `authorized_by: factory:supervisor`, idempotent by id, reserved like any
+  deviation) naming the diagnosis' exact paths, which are all its work may write: drive, the
+  deviation's fresh original review, the proof and SHIP_READY of the new candidate, then a
+  follow-up commit on the published head pushed fast-forward to the SAME PR, whose body is
+  updated to the new evidence (never a second PR), and its CI is validated again (pending CI of
+  a corrected head is re-read, paced, never handed over). Recurrence follows BRD 12.8-12.12 on
+  the failure's identity (failing checks and failed steps), never the model's wording: the 3rd
+  occurrence needs a root-cause analysis with a changed approach. Refused (that ticket alone is
+  Blocked): a CI definition outside the approved write set (any letter case), an existing file
+  outside it (only new files are added), a RED spec on a run that cannot re-establish RED, a
+  correction spanning nodes, and no progress (the same head red again, an RCA naming no changed
+  approach, or the same failure after the RCA correction). Status: seeded fake-provider tests
   only, not live-qualified; the follow-up commit itself waits on ASTF-135's parent rule. Known
   gap: on a run without a pinned base the merge step's validation still records `range_unbound`
   (and `second_opinion_pass_unproven` unless the second opinion's verdict is recorded), so a
