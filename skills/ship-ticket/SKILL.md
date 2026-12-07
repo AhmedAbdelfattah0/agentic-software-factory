@@ -85,7 +85,7 @@ and execution continues; measurement must never become a new blocker.
 | Phase | Outcome |
 |---|---|
 | **UNDERSTAND** | full tracker specification, startable ticket, detected stack and commands, pinned UI design, review capability preflight |
-| **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate) and Design Contract |
+| **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate, except a recorded explicit low-complexity STANDARD task, see [review](references/review.md) "Risk-proportional review") and Design Contract |
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
 | **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); one bounded challenge exchange on findings only one reviewer reported, before repair; at most one repair and targeted confirmation |
@@ -254,7 +254,7 @@ table, and an in-flight worker is not one of them.
   any new or changed `false`/disabled feature switch and blocks on it, unless
   the human asked for that switch to be off (record the request in the plan).
 - Coverage is applicability-driven. Every ticket checks every applicable rule,
-  screen and trust boundary, and every ticket gets the mandatory second opinion
+  screen and trust boundary, and every ticket owed two reviews gets the mandatory second opinion
   (Codex in a fresh session when available and within quota; otherwise a fresh
   Fable session, recorded as a same-provider independent review; CodeRabbit is
   optional extra coverage, never required; leave `config.unitReview` off when
@@ -299,12 +299,12 @@ complexity-driven review treatment lands (ASTF-139). The
 preflight may also select it when the reviewed scope has a material, explicitly
 recorded uncertainty.
 
-A structural path floor runs alongside your own judgement, only when the repository declares
-it. When `.ship-ticket/risk-paths.json` does not exist at the base commit and the plan does not
-opt into test kinds (the plan's test-kinds tag line, or a repository
-test-kinds declaration file under `.ship-ticket/` at base; both are named in `references/test-kinds.md`), skip `risk-floor.mjs` and record the single plan line `risk_floor: not
-declared`; your assessment is then the only protection. An opted-in test-kinds plan still runs
-`check` and records its strict record line (`declaration=none`), because test kinds require it. The
+A structural path floor and the task classification are recorded for EVERY plan. Run `risk-floor.mjs check` (with `--complexity`)
+and record its strict record line plus `classification: complexity=<low|medium|high>`, also when the repository declares no
+`.ship-ticket/risk-paths.json` (the line then reads `declaration=none`): the Engine classifies every task from these lines, a plan
+without them gets the full review treatment (a planning debate and two independent reviews), and only an explicit low complexity with
+STANDARD severity, with a DAG that has no risk label, no high-complexity node and no control pair, gets one independent review and no routine debate. Test kinds (the plan's test-kinds tag line, or a repository
+test-kinds declaration file under `.ship-ticket/` at base; both are named in `references/test-kinds.md`) need the same record. The
 repository declares its
 sensitive paths in `.ship-ticket/risk-paths.json` (read from the base commit; see
 [references/risk-paths.example.json](references/risk-paths.example.json); a pattern also covers
@@ -548,7 +548,7 @@ After approval:
 
 - create or reuse the ticket branch from an up-to-date base;
 - save the approved plan under .specs/plans/<TICKET>.md;
-- copy the debate bundle to the retained locator with `brief.mjs debate-retain --plan <plan> --bundle <bundle root> --repo <repo>` before START (a failed copy is **WAIT_FOR_USER**, never a START without the retained evidence);
+- when the plan carries `debate_policy: 2` (every plan except an explicit low + STANDARD one), copy the debate bundle to the retained locator with `brief.mjs debate-retain --plan <plan> --bundle <bundle root> --repo <repo>` before START (a failed copy is **WAIT_FOR_USER**, never a START without the retained evidence);
 - append a **START** event with the workflow run ID and approved-plan digest (compute it with `brief.mjs plan-digest`, never `shasum`), plus `debate_attestation_sha256` (the hash the final successful pre-approval `brief.mjs debate-check` printed, carried forward unchanged; never recomputed after approval and never restated to the owner) on a `debate_policy: 2` plan; then run `brief.mjs start-check --plan <plan> --run-id <id> --repo <repo>`; `approval_surface` (terminal, desktop or plannotator) is an OPTIONAL audit field, never evidence of approval. Stamp `approved_at` from `date -u`; `approved_by` is optional metadata. For a batch, do this for every ticket right after the one approval, without asking the owner again ([references/plan.md](references/plan.md) "One unified plan, one approval"). For a dependent ticket write the START with the others but DEFER `init` (base pinning) until its dependency holds for its `dep_mode` and its branch is synchronized: `merged` (the only mode), the dependency has MERGED into the required base and the supervisor has fast-forwarded the branch onto the new base (`syncBase`; wave readiness reports `dep_not_stacked` until then; SHIP_READY, or a SHIPPED dependency still awaiting the owner's merge, never satisfies a code dependency, references/sprint.md); an `init` before the sync pins the old base and triggers `base_moved_local` (an owner `RETRY`);
 - invoke the routed quality skill and write one Design Contract derived from the
   approved execution DAG;
@@ -679,7 +679,7 @@ Load [references/review.md](references/review.md).
 Compute the candidate ID. Dispatch one checklist-backed independent primary
 workflow. For a material full-stack diff, partition frontend, backend and shared
 contract coverage as defined in the review reference; otherwise use one reviewer.
-On every ticket, start the mandatory second opinion (Codex, else Fable)
+On every ticket the Engine's recorded classification decides the review count (see [review](references/review.md) "Risk-proportional review"); when two reviews are owed, start the mandatory second opinion (Codex, else Fable)
 concurrently in a fresh session when resources allow. Both reviews stay blind; findings
 only one reviewer reported then get one bounded challenge exchange before repair
 (review.md "Challenge exchange"), never a repeated review-repair loop.

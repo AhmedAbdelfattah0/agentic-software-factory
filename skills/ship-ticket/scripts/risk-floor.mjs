@@ -64,7 +64,7 @@ export const DECLARATION_PATH = '.ship-ticket/risk-paths.json';
 const RANK = { STANDARD: 0, ELEVATED: 1 };
 /** ASTF-138 (BRD 4.1-4.3): complexity is a second, independent dimension. Severity stays the profile above; breadth never raises it. */
 const CX = { low: 0, medium: 1, high: 2 };
-export const BROAD_AREAS = 4; // changed paths spanning this many top-level areas floor complexity high (a raise-only fact, never the sole basis)
+export const BROAD_AREAS = 4; // changed paths spanning this many top-level areas are REPORTED as a breadth signal; breadth alone never sets complexity or severity (BRD 4.1)
 export const normComplexity = (c) => (typeof c === 'string' && Object.hasOwn(CX, c.trim().toLowerCase()) ? c.trim().toLowerCase() : null);
 const maxCx = (...l) => l.reduce((x, y) => (CX[y] > CX[x] ? y : x));
 /** The risk-class name grammar (declaration and record line); test-kinds.mjs reuses it. */
@@ -183,12 +183,11 @@ export function assess({ paths, declaration = null, declSha = 'none', declChange
   const floor = errors.length || classes.size ? 'ELEVATED' : 'STANDARD';
   const final = [floor, c ?? 'ELEVATED', a ?? 'ELEVATED', ...also].reduce((x, y) => (RANK[y] > RANK[x] ? y : x));
   const areas = new Set(segs.map((p) => (p.length > 1 ? p[0] : '.'))), // root-level files are ONE area
-     cxReasons = [];
-  if (areas.size >= BROAD_AREAS) cxReasons.push(`broad_change:${areas.size}_areas`);
-  const cxFinal = maxCx(cx ?? 'high', cxReasons.length ? 'high' : 'low', ...alsoComplexity);
+     cxSignals = areas.size >= BROAD_AREAS ? [`broad_change:${areas.size}_areas`] : [];
+  const cxFinal = maxCx(cx ?? 'high', 'low', ...alsoComplexity); // raise-only: the claimed level and the recorded ones; breadth is a signal for review, never a floor
   const names = [...classes].sort(), n = Array.isArray(paths) ? paths.length : 0;
   return { ok: !errors.length, errors, floor, floor_classes: names, reasons, claimed: c ?? 'invalid', ai: a ?? 'invalid', final, raised: errors.length > 0 || final !== c,
-    classification: { complexity: cxFinal, severity: final }, complexity_reasons: cxReasons,
+    classification: { complexity: cxFinal, severity: final }, complexity_signals: cxSignals,
     counts: { paths: n, matched },
     // Class names, counts and short hashes only, never raw paths. Built AFTER the final error list.
     record_line: `risk-floor: floor=${floor}; classes=${names.join(',') || 'none'}; claimed=${c ?? 'invalid'}; ai=${a ?? 'invalid'}; final=${final}; paths=${n}; matched=${matched}; base=${baseSha}; head=${headLabel}; declaration=${declSha}${errors.length ? `; errors=${[...new Set(errors)].join(',')}` : ''}` };
@@ -328,6 +327,12 @@ export function parseRecordedLine(text) {
   return { floor: m[1], claimed: m[2], ai: m[3], final: m[4], base: m[5] };
 }
 
+/** The severity a recorded line supports: ELEVATED when ANY of floor, claim, assessment or final says so (a contradictory record is never read as STANDARD). */
+export const recordedSeverity = (rec) => [rec.floor, rec.claimed, rec.ai, rec.final].includes('ELEVATED') ? 'ELEVATED' : 'STANDARD';
+
+/** A plan whose own `review_profile:` line says ELEVATED is never light, whatever its risk-floor record says (ASTF-139). */
+export const profileElevated = (text) => typeof text === 'string' && /^[ \t]*review_profile:[ \t]*["']?ELEVATED\b/m.test(text);
+
 /** The optional recorded `classification: complexity=<level>` line (ASTF-138): at most one, strict. Returns the level or null. */
 export function parseRecordedComplexity(text) {
   const lines = typeof text === 'string' ? text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^classification:/.test(l)) : [];
@@ -349,7 +354,7 @@ export function reassess({ repo = '.', base, head, recordedLine, claimed, ai, co
     const r = assess({ paths: changedPaths(top, sha, head), declaration: d.declaration, declSha: d.declSha, declChanged: d.changed, claimed, ai, also: [rec.claimed, rec.ai, rec.final], baseSha: sha.slice(0, 12), headLabel: head === 'WORKTREE' ? 'worktree' : headSha.slice(0, 12),
       complexity, alsoComplexity: recCx ? [recCx] : [] });
     // Reclassification is automatic and raise-only: it needs no approval and never lowers either dimension (the recorded values are in the max).
-    r.reclassified = { complexity: r.classification.complexity !== (recCx ?? 'medium'), severity: r.final !== rec.final };
+    r.reclassified = { complexity: CX[r.classification.complexity] > CX[recCx ?? 'medium'], severity: RANK[r.final] > RANK[rec.final] };
     return r;
   } catch (e) { return failed(e, claimed, ai); }
 }

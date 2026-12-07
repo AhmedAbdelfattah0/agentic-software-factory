@@ -575,7 +575,7 @@ const sameIdentity = (a, b) => {
  * Two reviewers are one when their identities are the same or share '<provider>:<model>' (a role
  * suffix such as ':primary' and ':second' does not make the same model a second reviewer).
  */
-const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b)
+export const sameReviewer = (a, b) => sameIdentity(a, b) || (nonEmpty(a) && nonEmpty(b)
   && canonicalIdentity(a).split(':').slice(0, 2).join(':') === canonicalIdentity(b).split(':').slice(0, 2).join(':'));
 const DEFAULT_MODEL = ':provider-default';
 /**
@@ -768,7 +768,7 @@ export function exactExclusions(list, ticket) {
 }
 
 /** Ticket-level `config.riskLabels` (any evidence label, incl. `ui`) united with recorded and node risk labels. */
-function riskLabels(state) {
+export function riskLabels(state) {
   const nodeRisk = isObj(state.nodes) ? Object.values(state.nodes).flatMap((n) => (Array.isArray(n?.risk) ? n.risk : [])) : [];
   return [...new Set([...(state.risk_labels ?? []), ...(state.config?.riskLabels ?? []), ...nodeRisk])];
 }
@@ -807,6 +807,13 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
     const orig = chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
     if ((orig?.findings ?? []).some((f) => blockingSeverity(f.severity) && !BLOCKER_RESOLUTIONS.has(f.disposition))) add('unresolved_blocker');
   }
+  // ASTF-139 (BRD 4.4, 12.2): the engine derives what the CURRENT classification obliges (a reclassification updates it); absent = not judged here
+  const ob = current.obligations;
+  if (accepted && ob?.reviewers === 2) {
+    const orig2 = chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
+    if (!nonEmpty(orig2?.second_opinion_route)) add('second_review_missing');
+  }
+  if (ob?.debate === true && ob.debate_attested !== true) add('planning_debate_missing');
   if (accepted) {
     const graded = last.graded_artifacts ?? chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original')?.graded_artifacts ?? {};
     for (const [k, digest] of Object.entries(graded)) if (current.artifact_digests?.[k] !== digest) add('artifact_changed');

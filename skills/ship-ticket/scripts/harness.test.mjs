@@ -176,9 +176,15 @@ test('ASTF-129: an omitted width is a fixed 3, never the CPU count', () => {
 });
 
 test('ASTF-138: task severity routes independently of complexity; unknown severity is refused', () => {
-  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED' }), 'strong', 'a tiny sensitive task is routed up');
+  // ASTF-139 (BRD 4.3): severity routes by ROLE; the strongest tier is not assigned to every operation of an ELEVATED task.
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED' }), 'inherit', 'a tiny sensitive implementation is never economy, yet not strong either');
   assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: [], severity: 'STANDARD' }), 'economy', 'low severity and low complexity stay economy');
-  assert.equal(routeModel('REPAIR', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED', model: 'economy' }), 'strong', 'a requested tier never wins over severity');
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'medium', risk: [], severity: 'ELEVATED' }), 'inherit', 'implementation follows complexity');
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'high', risk: [], severity: 'ELEVATED' }), 'strong', 'high complexity still routes strong');
+  assert.equal(routeModel('PROVE', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED' }), 'strong', 'assurance roles go up');
+  assert.equal(routeModel('REPAIR', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED', model: 'economy' }), 'strong', 'a requested tier never wins over severity for repair');
+  assert.equal(routeModel('SHIP', { id: 'a', complexity: 'low', risk: [], severity: 'ELEVATED' }), 'inherit');
+  assert.equal(routeModel('BUILD', { id: 'a', complexity: 'low', risk: ['auth'], severity: 'ELEVATED' }), 'strong', 'a risk label still forces strong');
   assert.throws(() => routeModel('BUILD', { id: 'a', severity: 'HIGH' }), /severity must be/);
   assert.throws(() => run('BUILD', [node('a', { severity: 'HIGH' })]), /severity must be/);
 });

@@ -396,13 +396,13 @@ test('F-110-3 graft immunity: a .git/info/grafts file that makes an unrelated co
 
 // ---- ASTF-138: complexity and severity are two recorded dimensions (BRD 4.1-4.3) ----
 const AREAS = ['docs/a.md', 'tools/b.md', 'examples/c.md', 'scripts/d.md', 'assets/e.md'];
-test('ASTF-138 AC1: a tiny sensitive edit and a broad low-severity edit classify differently on the two dimensions', () => {
+test('ASTF-138 AC1: a tiny sensitive edit and a broad low-severity edit differ on severity; breadth is only a signal', () => {
   const r = repo();
   const tiny = RF.check({ repo: r.dir, base: r.base, plannedPaths: ['apps/api/src/auth/guard.ts'], claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
   const broad = RF.check({ repo: r.dir, base: r.base, plannedPaths: AREAS, claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
   assert.deepEqual(tiny.classification, { complexity: 'low', severity: 'ELEVATED' });
-  assert.deepEqual(broad.classification, { complexity: 'high', severity: 'STANDARD' });
-  assert.match(broad.complexity_reasons.join(','), /broad_change/);
+  assert.deepEqual(broad.classification, { complexity: 'low', severity: 'STANDARD' }, 'directory count is a reported signal, never sufficient evidence of complexity (BRD 4.1)');
+  assert.match(broad.complexity_signals.join(','), /broad_change/);
   assert.equal(RF.exitCodeFor(broad), 0, 'breadth alone never raises severity');
 });
 test('ASTF-138: complexity is raise-only; omitted means medium; an unknown value fails closed', () => {
@@ -436,10 +436,22 @@ test('ASTF-138 review fixes: failure paths fail closed on both dimensions; recla
   const r = repo({ 'README.md': 'x' });
   for (const [p, c] of Object.entries({ 'a/1.md': '1', 'b/2.md': '2', 'c/3.md': '3', 'd/4.md': '4' })) { mkdirSync(dirname(join(r.dir, p)), { recursive: true }); writeFileSync(join(r.dir, p), c); }
   const h = commit(r.dir);
-  const x = RF.reassess({ repo: r.dir, base: r.base, head: h, recordedLine: line(r), claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
+  const x = RF.reassess({ repo: r.dir, base: r.base, head: h, recordedLine: line(r), claimed: 'STANDARD', ai: 'STANDARD', complexity: 'high' });
   assert.equal(x.classification.complexity, 'high'); assert.equal(x.reclassified.complexity, true, 'raised from the default medium with no recorded line');
+  const y = RF.reassess({ repo: r.dir, base: r.base, head: h, recordedLine: line(r), claimed: 'STANDARD', ai: 'STANDARD', complexity: 'low' });
+  assert.equal(y.reclassified.complexity, false, 'four areas alone raise nothing'); assert.match(y.complexity_signals.join(), /broad_change:4/);
   assert.equal(chk(repo(), ['README.md', 'LICENSE', 'package.json', '.gitignore']).classification.complexity, 'medium', 'four root files are one area');
   const paths = JSON.stringify(AREAS);
   const o = out(cli(['check', '--base', r.base, '--planned-paths', paths, '--claimed', 'STANDARD', '--ai', 'STANDARD', '--complexity', 'low', '--repo', r.dir]));
-  assert.deepEqual(o.classification, { complexity: 'high', severity: 'STANDARD' });
+  assert.deepEqual(o.classification, { complexity: 'low', severity: 'STANDARD' });
+});
+
+test('ASTF-139: a contradictory recorded line (final below the claim, assessment or floor) is never read as STANDARD', () => {
+  const ln = (floor, claimed, ai, final) => ({ floor, claimed, ai, final });
+  assert.equal(RF.recordedSeverity(ln('STANDARD', 'STANDARD', 'STANDARD', 'STANDARD')), 'STANDARD');
+  for (const [a, b, c] of [['STANDARD', 'ELEVATED', 'ELEVATED'], ['STANDARD', 'ELEVATED', 'STANDARD'], ['STANDARD', 'STANDARD', 'ELEVATED'], ['ELEVATED', 'STANDARD', 'STANDARD']]) {
+    assert.equal(RF.recordedSeverity(ln(a, b, c, 'STANDARD')), 'ELEVATED', `${a}/${b}/${c}`);
+  }
+  assert.equal(RF.profileElevated('x\nreview_profile: ELEVATED\n'), true);
+  assert.equal(RF.profileElevated('review_profile: STANDARD'), false);
 });

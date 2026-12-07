@@ -53,6 +53,9 @@ import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
 import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
+import { canonicalIdentity } from './gate.mjs';
+import { debateEvidence } from './brief.mjs';
+import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
@@ -350,12 +353,16 @@ function view(E, transient = []) {
   const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review')
     .map(r => judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`));
   const budget = budgetVerdict(E);
+  const live = recompute(E); // read-only: the obligations a reviewer launched now would face, including a raise not yet persisted
   const cache = {}, units = hasUnits(S) ? unitStates(S, E.ctx.repoRoot, cache) : null;
   return { schema: STATUS_SCHEMA, ticket: S.ticket, run_id: S.run_id,
     nodes: Object.fromEntries(Object.entries(S.nodes).map(([id, n]) => [id, { state: n.state, attempts: n.attempts, retries: n.retries }])),
     repairs: S.repairs.map(r => ({ id: r.id, state: r.state })),
     judgments: [...S.judgments, ...transient.filter(j => !(j.code === 'security_reapproval' && S.security?.reapproval)), ...failed, ...failedRepairs,
       ...redInvalidJudgments(S), ...(units ? unitJudgments(S, units) : []), ...(unitReviewOn(S) ? unitReviewJudgments(S, units) : []), ...securityJudgments(S)],
+    // ASTF-139 launch preflight (BRD 4.4, 12.2): what the recorded classification obliges, and the builder identities a reviewer must not share.
+    ...(S.classification ? { review_obligations: { ...classObligations(live.cls, S), classification: { complexity: live.cls.complexity, severity: live.cls.severity }, complexity_signals: live.signals,
+      builder_identities: [...new Set((S.builders ?? []).map(b => canonicalIdentity(b.identity)).filter(Boolean))] } } : {}),
     rounds: structuredClone(S.rounds), confirmation: S.confirmation ?? null, red_pending: redPending(S),
     budget: budget && { ticket: budget.ticket, phase: budget.phase, usage_unknown: budget.usage_unknown,
       ...(budget.phase_unknown.records ? { phase_unknown: budget.phase_unknown } : {}) },
@@ -579,7 +586,7 @@ async function bindTestKinds(ctx, config, text, pinned = null) {
   const line = text.slice(0, text.indexOf(BEGIN)).split(/\r?\n/).map(l => l.trimStart()).find(l => /^(?:risk_floor:[ \t]*)?risk-floor:/.test(l));
   const rec = M.rf.parseRecordedLine(line); // requiredFor already validated exactly one strict line
   return { base_sha: baseSha, policy: 1, entry: entries[0][0], bound: { tags: req.tags, items: req.items, kinds: req.provenance, protected: [] }, declaration,
-    floor: { line, claimed: rec.claimed, ai: rec.ai }, classification: { complexity: M.rf.parseRecordedComplexity(text.slice(0, text.indexOf(BEGIN))) ?? 'medium', severity: rec.final }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
+    floor: { line, claimed: rec.claimed, ai: rec.ai }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
 }
 
 /** Create the state ledger after verifying the approved narrative, the DAG binding and the pinned exclusions. */
@@ -623,11 +630,20 @@ async function initLocked(ctx, placement) {
     if (idBound && !idBound.ok) throw coded(idBound.code, idBound.reasons.join('; '));
     const pin = pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null; // before the declaration read: it reads at the base
     const testKinds = await bindTestKinds(ctx, dag.config, text, pin ? { base: pin.base, config: dag.config } : null);
+    // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
+    const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
+    if (debate.errors.length) throw coded(debate.errors[0].code, debate.errors.map((e) => e.message).join('; '));
+    const classification = bindClassification(text.slice(0, text.indexOf(BEGIN)), debate.attested); // every run, not only test-kinds runs
+    // the debate a plan owes also follows what the validated DAG already shows (risk labels, a high node, bound control pairs): a plan that
+    // records low but is sensitive, or has no readable record, cannot start implementation without verified evidence (BRD 5.7)
+    const facts = { config: dag.config, nodes: Object.fromEntries(dag.nodes.map((n) => [n.id, n])) };
+    if (classObligations(classification, facts).debate && !debate.attested) throw coded('planning_debate_missing', 'this plan owes a planning debate (BRD 5.7: no explicit low + STANDARD classification, or a sensitive DAG) and has no verified evidence');
     const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === ctx.runId);
     const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
+      ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],

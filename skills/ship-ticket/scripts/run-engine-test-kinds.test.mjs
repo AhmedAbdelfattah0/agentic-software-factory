@@ -103,7 +103,7 @@ function tkFx(t, { triggers = 'input-path', testCommands = { unit: ENTRY }, test
   git(fx.repo, 'add', '-A'); assert.equal(git(fx.repo, 'commit', '-q', '-m', 'base').status, 0);
   const base = git(fx.repo, 'rev-parse', 'HEAD').stdout.trim();
   const text = readFileSync(fx.planFile, 'utf8'), narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', FLOOR(base));
-  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`) };
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`), debate_attestation_sha256: `sha256:${'a'.repeat(64)}` };
   writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${J(start)}\n${END}\n`);
   fx.env.FAKE_VITEST = join(fx.root, 'vitest.json');
   return Object.assign(fx, { base, control: (c) => writeFileSync(fx.env.FAKE_VITEST, J(c)),
@@ -246,8 +246,8 @@ test('[AC5] active init binds S.test_kinds with policy_version 2; a partial acti
   ok(fx.cli('init', { dag: fx.dagFile }));
   const S = fx.readState();
   assert.equal(S.policy_version, 2);
-  assert.deepEqual(Object.keys(S.test_kinds).sort(), ['base_sha', 'bound', 'classification', 'declaration', 'entry', 'floor', 'freeze_evidence', 'policy', 'records', 'refused', 'tests'].sort());
-  assert.deepEqual(S.test_kinds.classification, { complexity: 'medium', severity: /final=ELEVATED/.test(S.test_kinds.floor.line) ? 'ELEVATED' : 'STANDARD' }, 'ASTF-138: both dimensions are bound at init (complexity defaults to medium)');
+  assert.deepEqual(Object.keys(S.test_kinds).sort(), ['base_sha', 'bound', 'declaration', 'entry', 'floor', 'freeze_evidence', 'policy', 'records', 'refused', 'tests'].sort());
+  assert.deepEqual([S.classification.complexity, S.classification.severity], ['medium', /final=ELEVATED/.test(S.test_kinds.floor.line) ? 'ELEVATED' : 'STANDARD'], 'ASTF-138: both dimensions are bound at init, for every run (complexity defaults to medium)');
   assert.equal(S.test_kinds.base_sha, fx.base);
   assert.deepEqual(Object.keys(S.test_kinds.bound.kinds), ['negative']);
   assert.equal(S.test_kinds.entry, 'unit');

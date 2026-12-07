@@ -128,7 +128,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    the worktree and branch, extract the ticket's section byte for byte from the
    approved file to `.specs/plans/<KEY>.md`, check that `brief.mjs plan-digest` of
    the extract equals both the digest table and the retained staged draft, run
-   `debate-retain`, append START (below) and run `start-check`. No new script is
+   `debate-retain` (only for a plan that carries `debate_policy: 2`), append START (below) and run `start-check` (for every plan). No new script is
    needed; the extract is checked against the digest table in the approved unified file, and `start-check` then binds it to its own START (no new check). Then it executes in dependency order with work-conserving
    parallelism; the ticket plan files, digests and STARTs are internal Factory
    artifacts, never owner approval surfaces.
@@ -200,7 +200,7 @@ The YAML header above this body carries (plain text in this template; a debate_p
      plan_mode_carrier: codex|claude|headless
      host_agent: claude|codex|other|unknown
      counterpart_agent: codex|claude|fable|other|unavailable
-     debate_policy: 2                    every new implementation plan (START refuses a new plan without it)
+     debate_policy: 2                    every new implementation plan except an explicit low + STANDARD one (START and the Engine's init refuse a plan that owes a debate without verified evidence)
      plan_debate: {outcome: CONVERGED|UNRESOLVED|SKIPPED (LIMIT_REACHED is reserved and refused; SKIPPED only with an owner exception in the debate-dispositions-v1 line), carrier: {agent, kind, degraded}}   known before the freeze; round counts, calls, minutes and timing live only in the plan-resident attestation `metrics` (RUN-STATE body, outside the digest)
      codex_route: {dispatch, fresh_result, resume, cancellation, coverage}   PLAN carrier probe: each pass|fail with class permission_denied|auth|provider|relay
      worker_width: <available concurrent workers>
@@ -210,9 +210,9 @@ The YAML header above this body carries (plain text in this template; a debate_p
      ui_required: <bool>                 contract owns a screen OR diff touches the view layer
      review_profile: STANDARD|ELEVATED
      review_profile_reasons: [<evidence-backed trigger>]
-     risk_floor: <the `risk-floor.mjs check` record_line (planned paths), or `not declared` when the base has no `.ship-ticket/risk-paths.json` and the plan does not opt into test kinds>
-     classification: complexity=<low|medium|high>   the independent complexity dimension (BRD 4.1); severity is the review profile above; `reassess` raises, never lowers, either
-     risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release; omitted when risk_floor is `not declared`>
+     risk_floor: <the `risk-floor.mjs check` record_line (planned paths, with `--complexity`); ALWAYS record it, also when the base has no `.ship-ticket/risk-paths.json` (it then reads `declaration=none`): the Engine classifies every task from this line, and a plan without it gets the full treatment>
+     classification: complexity=<low|medium|high>   the independent complexity dimension (BRD 4.1); severity is the review profile above; `reassess` raises, never lowers, either. Record `complexity=low` only for a task that is simple and low-risk, whose DAG has no risk label, no high-complexity node and no security control pair (otherwise the Engine's `init` refuses the plan for the debate it owes, after approval: record medium or higher and run the debate): with STANDARD severity it is the one case that skips the planning debate and needs a single independent review (BRD 4.4, [review](review.md) "Risk-proportional review"); an omitted value means medium and keeps the full treatment
+     risk_reassess: <the `reassess` record_line (actual changed paths), recorded before release>
      review_timeouts: {primary: 12m, confirmation: 6m}   (optional ESTIMATES, recorded as telemetry only: never a ceiling or a stop; owner D10)
      second_opinion_estimate: 10m   (optional ESTIMATE, recorded as telemetry only: no ceiling, no fallback; owner D10)
      owned_screens:                      one entry per screen:

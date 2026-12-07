@@ -236,9 +236,26 @@ with at most three minors. More than twelve blockers/majors returns
 `overflow: true` and `outcome: FAIL`; it does not spend time narrating an
 unbounded catalogue.
 
+## Risk-proportional review
+
+The Engine carries one recorded classification for every run (BRD 4.1, `status` shows it as `review_obligations`): severity STANDARD or ELEVATED, complexity low, medium or high. It decides what review is owed (BRD 4.4, 12.2):
+
+- **Explicit low complexity with STANDARD severity:** one independent review, no second opinion and no routine planning debate. The mandatory security, quality and proof checks are unchanged.
+- **Everything else, including a missing or unreadable record, medium or omitted complexity, high complexity and ELEVATED severity:** a planning debate and two independent reviews on different models. The gate refuses `missing_second_opinion` or `second_review_missing` without the second review and `planning_debate_missing` without the debate record.
+
+Light also requires that the run holds no risk label (config, recorded or node), no high-complexity node and no bound security selection (policy 2 itself is mandatory for new runs and does not make a task sensitive; its reassessment, review rows and proof still apply to a light task): a plan that records "low" never lightens work the Engine already treats as sensitive. A recorded line whose `final` is below its claim, assessment or floor, or a plan whose `review_profile:` is ELEVATED, is read as ELEVATED. Only declared risk classes raise severity automatically, and complexity is the plan's recorded claim: directory breadth is shown as `complexity_signals` in `status` for the reviewer and never raises anything. The planning-debate evidence is verified by the one existing check, `brief.mjs` `debateStartCheck`: `start-check` and wave verification run it, and the Engine's `init` runs the same function for every entry point (supervised or direct), so a run whose plan owes a debate cannot start without valid retained evidence (`debate_policy_missing`, `debate_attestation_*`, `debate_evidence_*`); a `debate_policy: 2` marker, a placeholder hash or a forged record is refused. The Engine records that evidence as verified (`debate_attested`); a plan that owed none (explicit low + STANDARD) is not credited with one, so a later raise is refused at ship-ready with `planning_debate_missing` until the plan is re-planned with the debate and re-approved.
+
+A raise after START cannot be undone inside the run: the raised task owes two reviews (a new original review after a RETRY if one was already accepted) and, when it had no planning debate, `planning_debate_missing` stays until the plan is re-planned with the debate and re-approved with a new START. That is the intended fail-closed outcome. A plan with no valid recorded classification is refused at init when it owes a debate it cannot show (post-cutoff) and otherwise keeps the full treatment. The supervised runner follows the same classification: it recomputes it before launching reviewers, launches only the primary reviewer for a light task (no second opinion leg; a clean PASS needs no reconciliation model, findings use the existing disposition, repair and targeted-confirmation path) and both reviewers, with the duplicate-model check before any launch, for every other task.
+
+Before launching a reviewer, read `review_obligations` from `status` (it recomputes from the current changed paths, so a raise is visible before the first review is submitted): it names the reviewer count and the builder identities (ASTF-128 canonical `<provider>:<model>`). Choose a reviewer model that is not among them and, when two reviews are owed, not the other reviewer's; the gate refuses `reviewer_is_builder` and `reviewers_not_distinct` otherwise, so a duplicate-model launch is wasted work.
+
+Reclassification is automatic and raise-only: the review and ship-ready gates recompute from the changed paths and raise the recorded classification (`CLASSIFICATION_RAISED`), which raises these obligations at once, with no approval. Directory breadth is a reported signal only. A run whose recompute fails is decided strictly for that call and is never stored.
+
 ## The mandatory second opinion
 
-On every ticket, start Codex in a fresh session, concurrently with the primary
+When the classification owes two reviews (every task that is not explicit low + STANDARD):
+
+Start Codex in a fresh session, concurrently with the primary
 workflow when resources allow. It is a free-form second opinion, not another rule
 pass or approver. A route falls back only on an actual failure: the Fable
 fallback runs after Codex only when Codex is unavailable, fails, is refused or is

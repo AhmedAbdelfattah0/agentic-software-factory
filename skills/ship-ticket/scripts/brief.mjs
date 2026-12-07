@@ -37,6 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
+import { parseRecordedLine, parseRecordedComplexity, profileElevated, recordedSeverity } from './risk-floor.mjs';
 import { parseRunState, malformedReason, splitLines, eventLine } from './run-state.mjs';
 
 export const SECTIONS = [
@@ -949,11 +950,30 @@ export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
  * retained bundle (never the original scratch paths) and, unless CONVERGED or SKIPPED, a disposition that authorizes for
  * every outstanding canonical finding in the approved digest.
  */
+/**
+ * The planning-debate part of start-check for the Engine's init, so EVERY entry point (supervised wave, direct init) refuses a run whose
+ * plan owes a debate it cannot show: the same verification `start-check` runs (policy marker, attestation hash, retained evidence),
+ * never a second implementation. `attested` is true only for verified policy-2 evidence or a START approved before the debate cutoff.
+ */
+export function debateEvidence(planText, start, { repo } = {}) {
+  const errors = [];
+  const bundleDir = repo ? retainedDirFor(planText, repo)?.dir ?? null : null;
+  debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
+  const policy2 = debatePolicy(narrativeOf(planText)).value === '2';
+  return { errors, attested: errors.length === 0 && (policy2 || debateLegacyApproval(start)) };
+}
+
+/** BRD 4.4 / 5.7 (ASTF-139): only an explicit recorded low complexity with STANDARD severity is exempt from the planning debate. Anything unreadable or missing is not light. */
+export function isLightPlan(narrative) {
+  try { return !profileElevated(narrative) && recordedSeverity(parseRecordedLine(narrative)) === 'STANDARD' && parseRecordedComplexity(narrative) === 'low'; } catch { return false; }
+}
+
 function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   let added = 0;
   const put = (code, message) => { added += 1; add(code, message); };
   const policy = debatePolicy(narrativeOf(planText));
   if (policy.count === 0) {
+    if (isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)))) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
     if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
     return;
   }

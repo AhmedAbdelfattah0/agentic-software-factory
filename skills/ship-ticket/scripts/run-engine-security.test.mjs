@@ -34,7 +34,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import * as DAG from './engine-dag.mjs';
 // The one cutoff constant (never a copy of its value here: it is finalized at merge).
 const SECURITY_POLICY_CUTOFF = DAG.SECURITY_POLICY_CUTOFF;
@@ -826,4 +826,81 @@ test('C1 meta: every ENGINE_SECURITY_CODES code executes a refusing case and an 
     assert.equal(refusedCode, code, `${code}: the refusing case (CLI)`);
     assert.equal(accepted, 'ok', `${code}: the accepting twin (CLI)`);
   }
+});
+
+// ------------------------------------------------------------------ ASTF-139: light tasks under policy 2
+
+/** A policy-2 run whose approved plan records the classification (the way the plan skill writes it), approved after the debate cutoff. */
+function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites, afterEnd = false, attest, ...more } = {}) {
+  const fx = secFx(t, { ...more, surfaces, implWrites, startAt: '2026-12-05T00:00:00Z', narrative: (sel) => `${SP.renderSection3a(sel)}\nFLOOR_LINE\nCX_LINE` });
+  if (decl) { mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true }); writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), J({ version: 1, classes: [{ name: 'ledger', floor: 'ELEVATED', globs: ['src/ledger/**'] }] }));
+    spawnSync('git', ['add', '-A'], { cwd: fx.repo }); spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'decl'], { cwd: fx.repo }); }
+  const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+  const floor = `${policyLine}risk-floor: floor=STANDARD; classes=none; claimed=${final}; ai=${final}; final=${final}; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  const text = readFileSync(fx.planFile, 'utf8');
+  const rec = `${floor}\nclassification: complexity=${cx}\n`;
+  const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', afterEnd ? '' : floor).replace('CX_LINE', afterEnd ? '' : `classification: complexity=${cx}`);
+  const tail = afterEnd ? rec : ''; // the record lines AFTER the run-state block: not part of the approved narrative head
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n${tail}`), ...(attest ? { debate_attestation_sha256: attest } : {}) };
+  writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${J(start)}\n${END}\n${tail}`);
+  return fx;
+}
+test('ASTF-139: a plan that owes a planning debate cannot start without VALID debate evidence, whatever the entry point; a placeholder or forged record is refused at init', { skip: WIN_SKIP }, (t) => {
+  const initErr = (o) => { const fx = lightFx(t, o); const r = fx.cli('init', { dag: fx.dagFile }); assert.equal(r.status, 1, JSON.stringify(o) + r.stdout + r.stderr); return r.stderr; };
+  const PH = `sha256:${'a'.repeat(64)}`, MARK = 'debate_policy: 2\n';
+  assert.match(initErr({ cx: 'high' }), /debate_policy_missing/, 'high complexity, no debate_policy');
+  assert.match(initErr({ final: 'ELEVATED' }), /debate_policy_missing/, 'ELEVATED, no debate_policy');
+  assert.match(initErr({ cx: 'medium' }), /debate_policy_missing/, 'medium (full treatment), no debate_policy');
+  assert.match(initErr({ cx: 'high', policyLine: MARK }), /debate_attestation_(missing|invalid)/, 'debate_policy: 2 with no attestation');
+  assert.match(initErr({ cx: 'high', policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'a placeholder attestation hash is refused: the marker alone is no evidence');
+  assert.match(initErr({ policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
+});
+
+const oneReviewSec = (fx, rx) => { const r = secReview(fx, rx); delete r.second_opinion; return r; };
+
+test('ASTF-139: a real policy-2 run with an evidenced EMPTY selection and a recorded low + STANDARD classification reaches SHIP_READY with ONE reviewer, and every security obligation still applies', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t);
+  ok(fx.cli('init', { dag: fx.dagFile }), 'init: policy 2 binds, the light plan owes no debate');
+  assert.equal(fx.readState().classification.complexity, 'low');
+  ok(fx.cli('drive')); ok(fx.cli('drive'));
+  refused(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'reassess_stale'); // the security reassessment is still required before review
+  ok(fx.gate('reassess', {}), 'reassess');
+  ok(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'one reviewer is enough');
+  ok(fx.gate('ship-ready', {}), 'SHIP_READY');
+});
+
+test('ASTF-139: a sensitive policy-2 selection (bound pairs) is not light even when the plan records low: it cannot start without verified debate evidence', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { surfaces: true });
+  const r = fx.cli('init', { dag: fx.dagFile });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /planning_debate_missing/, 'bound pairs make the DAG sensitive: no start without verified debate evidence');
+});
+
+test('ASTF-139: a light plan with no planning debate that the changed paths raise to ELEVATED cannot ship: two reviews and planning_debate_missing', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.cli('drive')); ok(fx.gate('reassess', {}));
+  refused(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'missing_second_opinion'); // reclassified up: the single review is refused
+  assert.equal(fx.readState().classification.severity, 'ELEVATED');
+  ok(fx.gate('review', secReview(fx, 'rx-1')), 'two reviews');
+  const ship = fx.gate('ship-ready', {});
+  assert.equal(ship.status, 2, ship.stdout);
+  assert.ok(ship.out.reasons.includes('planning_debate_missing'), 'the raise owes the debate the plan never had: ' + ship.stdout);
+});
+
+test('ASTF-139: a trusted security addendum that adds an effective pair makes a recorded-light run sensitive: two reviewers', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { extraNodes: [{ id: 'extra', writes: ['spec2'] }], behaviour: { extra: { write: { [ADD_SPEC.file]: addSpecText } } },
+    testCommands: { unit: UNIT, unit2: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', ADD_SPEC.file], format: 'tap' } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  assert.equal(fx.cli('status').out.review_obligations.reviewers, 1, 'an evidenced empty selection is light');
+  fx.appendRunState(ADDENDUM);
+  ok(fx.cli('drive'));
+  assert.equal(fx.cli('status').out.review_obligations.reviewers, 2, 'the addendum pair is effective: the run is sensitive');
+});
+
+test('ASTF-139: a recorded-light plan whose validated DAG shows a risk label or a high-complexity node cannot start without verified debate evidence; neither can one whose record lines sit outside the narrative head', { skip: WIN_SKIP }, (t) => {
+  const initErr = (o) => { const fx = lightFx(t, o); const r = fx.cli('init', { dag: fx.dagFile }); assert.equal(r.status, 1, J(o) + r.stdout + r.stderr); return r.stderr; };
+  assert.match(initErr({ riskLabels: ['payments'] }), /planning_debate_missing/, 'a ticket risk label');
+  assert.match(initErr({ extraNodes: [{ id: 'x', writes: ['spec2'], risk: ['auth'] }] }), /planning_debate_missing/, 'a node risk label');
+  assert.match(initErr({ extraNodes: [{ id: 'x', writes: ['spec2'], complexity: 'high' }] }), /planning_debate_missing/, 'a high-complexity node');
+  assert.match(initErr({ afterEnd: true }), /planning_debate_missing|debate_policy_missing/, 'a record placed after RUN-STATE:END binds nothing');
 });

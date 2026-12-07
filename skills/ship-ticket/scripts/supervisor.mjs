@@ -69,10 +69,14 @@
  * telemetry; the sweep never signals or ends an op or a tick because of elapsed time, however far past its estimate; a slow
  * op and a hung one cannot be told apart and both keep running: accepted limitation). Tests inject a clock.
  *
+ * PROPORTIONAL REVIEW (ASTF-139, BRD 4.4, 12.2): review() recomputes the run's classification (engine-classification.mjs) before it launches
+ * reviewers. An explicit low + STANDARD task with nothing sensitive launches ONE reviewer (no second-opinion leg); every other task, and
+ * any failed recomputation, launches both with the duplicate-model checks first. The routes below are only used when two reviews are owed.
+ *
  * SECOND OPINION (PR-5b, S7 Option A): its routes are the owner's CONFIGURATION, never this file's: the ordered
  * `review_routes` entries of role `second_opinion` in the approved wave manifest (wave.mjs; digest-bound, persisted in the
  * wave binding, so a changed list is `wave_plan_changed`). A provider id is resolved only through the carrier's adapter lookup
- * (supportsAgentProvider; an unknown id or no second_opinion route refuses the wave). ONE attempt per route, in order; the
+ * (supportsAgentProvider; an unknown id refuses the wave; no second_opinion route blocks only a task that owes two reviews). ONE attempt per route, in order; the
  * next route only after the previous one ACTUALLY failed (non-zero exit, refusal, launch failure, provider unavailable, usage
  * limit, no artifact). Owner D10: duration is passive telemetry, so a second-opinion leg has NO deadline: a slow leg keeps
  * its ticket waiting (ticket-local, never skipped, never accepted); a route's budget_ms is informational only. None usable
@@ -91,6 +95,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { sameReviewer } from './gate.mjs';
+import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
@@ -412,8 +418,9 @@ function reviewRoutesCheck(m) {
   const all = Array.isArray(m?.review_routes) ? m.review_routes : [];
   const unknown = all.find((r) => !isObj(r) || !supportsAgentProvider(r.provider));
   if (unknown) return { ok: false, code: 'review_route_provider_unknown', detail: `review route provider ${JSON.stringify(unknown?.provider)} has no verified carrier adapter` };
+  // ASTF-139: a wave of explicit low + STANDARD tasks never launches a second opinion, so its absence is not a wave refusal; a task that
+  // OWES two reviews and finds no route is Blocked in review() (`second_opinion_route_missing`), before any reviewer launches.
   const second = reviewRoutesOf(m, 'second_opinion');
-  if (!second.length) return { ok: false, code: 'second_opinion_route_missing', detail: 'the approved wave manifest names no second_opinion review route: the mandatory second opinion has no route' };
   return { ok: true, all, second: second.map((r) => ({ provider: r.provider, model: r.model })) };
 }
 
@@ -866,7 +873,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   const repo = ctx.repo(t), prefix = kind === 'original' ? 'review' : 'confirmation';
   const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
   const primaryRequested = { provider: primaryRoute.provider, model: primaryRoute.modelMap.strong }; // REVIEW is always the strong tier
-  const soRoutes = ctx.secondRoutes ?? [];
+  // BRD 4.4, 12.2 (ASTF-139): the recorded classification, recomputed from the changed paths now (a raise is seen on every tick),
+  // decides whether one independent reviewer or two are launched; a failed recompute is the strictest (two).
+  const light = obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1;
+  const soRoutes = light ? [] : (ctx.secondRoutes ?? []);
   // a generation review is told what the recorded RCA promised (the reviewers judge it; the supervisor judges nothing)
   // (the latest RCA generation at or before this one: a re-recording of the work before the review never drops it)
   const gens = S?.succession?.generations ?? [];
@@ -890,17 +900,17 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
     try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
     catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
     if (name === 'primary') primaryPlan = plan;
-    else if (requested && plan.provider === primaryPlan.provider && plan.model === primaryPlan.model)
+    else if (requested && sameReviewer(`${plan.provider}:${plan.model}`, `${primaryPlan.provider}:${primaryPlan.model}`))
       return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `${name}: route ${plan.provider}:${plan.model} is the primary reviewer's own route`) };
   }
-  if (!soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route') };
+  if (!light && !soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route') };
   // a builder on a reviewer provider's unresolved default model makes every reviewer of that provider non-independent
   // (gate.mjs builderOf). Checked only for the reviewers ACTUALLY about to launch: the primary and the first route here,
   // a fallback route only when it is about to launch (round 2: an unused route never Blocks).
   const defaultBuilt = (pv) => (facts.excluded_reviewers ?? []).includes(`${pv}:provider-default`);
   const unmappedWhy = (who, pv) => `${who} runs on ${pv}, and a builder ran on ${pv}:provider-default: no ${pv} reviewer can be shown independent; map every builder tier in the DAG modelMap`;
   if (!leg('primary') && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
-  if (!leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
+  if (!light && !leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
   const started = [];
   const P = legAt('primary');
   if (!P.o) {
@@ -922,7 +932,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
     const w = providerWait(ctx, soRound, ats.length ? Math.max(...ats) : NaN, 'second_opinion');
     if (w) return w;
   }
-  let so = null;
+  let so = light ? 'none' : null; // a light task has no second leg
   const attempts = [];
   for (let i = 0; i < soRoutes.length && so === null; i++) {
     const o = leg(soName(i), soRound);
@@ -953,10 +963,14 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pArt = agentJson(p);
   if (!isObj(pArt)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
-  const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, second_opinion: so.artifact }; // identity from the launch, never the reviewer's text
+  const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
-  const provenance = { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
+  const provenance = light ? { second_opinion: null, same_provider: null, second_opinion_op: null }
+    : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation
+  // one reviewer: nothing to reconcile between reviewers. A clean PASS carries an empty reconciliation; findings keep the existing
+  // disposition leg (the same reconcile op, over the one artifact), never a debate (BRD 12.4-12.7)
+  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, primary: artifacts.primary, reconciliation: { dispositions: [] } }, provenance });
   const R = legAt('reconcile'), r = R.o;
   if (!r) {
     const w = R.last ? providerWait(ctx, R.k, R.last.result.at, 'reconcile') : null;

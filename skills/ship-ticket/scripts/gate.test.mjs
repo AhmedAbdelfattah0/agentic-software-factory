@@ -972,6 +972,15 @@ test('SHIP_READY is emitted only when every binding holds', () => {
   assert.deepEqual(r.event, { type: 'SHIP_READY', candidate_id: 'sha256:c1' });
 });
 
+test('ASTF-139 ship-ready obligations: two reviews owe a second review and a debate record; one review owes neither', () => {
+  const st = (so) => shipState({ review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'sha256:c1', ...(so ? { second_opinion_route: 'codex' } : {}) }] });
+  const ok = (state, ob) => gateShipReady({ state, current: current({ obligations: ob }) });
+  assert.equal(ok(st(false), { reviewers: 1, debate: false, debate_attested: false }).ok, true, 'light: one review, no debate');
+  refusedFor(ok(st(false), { reviewers: 2, debate: false, debate_attested: true }), 'second_review_missing');
+  refusedFor(ok(st(true), { reviewers: 2, debate: true, debate_attested: false }), 'planning_debate_missing');
+  assert.equal(ok(st(true), { reviewers: 2, debate: true, debate_attested: true }).ok, true);
+});
+
 test('ship-ready refuses a candidate that differs from the reviewed one', () => {
   refusedFor(gateShipReady({ state: shipState(), current: current({ candidate_id: 'sha256:c9' }) }), 'candidate_mismatch');
 });
