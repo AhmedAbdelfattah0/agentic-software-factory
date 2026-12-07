@@ -25,8 +25,8 @@ export function challengeOwed(E) {
   const r = recompute(E);
   return !r.failed && Boolean(r.cls) && obligations(r.cls, S).debate;
 }
-/** A correction of round `last`: work recorded after it that was not cancelled. Judged by what happened, never by the deviation's id. */
-export const corrects = (S, d, last) => Boolean(d.work) && d.seq > last.seq && (S.repairs ?? []).find((r) => r.id === d.work)?.state !== 'cancelled';
+/** The state of the corrective work `d` recorded after round `last`, else null. Judged by what happened, never by the deviation's id. */
+export const correctionState = (S, d, last) => (d.work && d.seq > last.seq ? (S.repairs ?? []).find((r) => r.id === d.work)?.state ?? null : null);
 export const challengeRequestId = (round) => `post-start-${round}`;
 
 /** The next round's answer, verified: the debate's own response verifier, bound to this run's objective and round; an AGREE settles every earlier blocker or major. */
@@ -58,7 +58,7 @@ export function recordChallenge(E, input, { binding, candidate }) {
   const round = (S.challenges?.length ?? 0) + 1;
   const last = S.challenges?.at(-1);
   // a round after requested changes judges their correction: it must be recorded, and no repair (a replacement included) may still be open
-  if (last && !(S.deviations ?? []).some((d) => corrects(S, d, last))) return no('challenge_correction_open', `round ${last.round} requested changes and no corrective work (a deviation with a brief) is recorded after it`);
+  if (last && !(S.deviations ?? []).some((d) => correctionState(S, d, last) === 'done')) return no('challenge_correction_open', `round ${last.round} requested changes and no corrective work (a deviation with a brief) recorded after it is done`);
   const unfinished = last && (S.repairs ?? []).find((r) => r.kind === 'deviation' && ['pending', 'running', 'failed'].includes(r.state)); // a replacement is deviation work too; failed unit or RCA repairs are recovered elsewhere
   if (unfinished) return no('challenge_correction_open', `repair ${unfinished.id} is ${unfinished.state}: the next round follows it`);
   const read = readAnswer(S, input.response);

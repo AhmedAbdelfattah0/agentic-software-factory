@@ -27,7 +27,7 @@
  * Legacy runs: no new key, event or output (C3).
  * ======================================================================================
  */
-import { corrects } from './engine-challenge.mjs';
+import { correctionState } from './engine-challenge.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
@@ -1009,8 +1009,12 @@ test('ASTF-140: requested changes persist the raise, need a recorded and carried
     ok(probe.cli('drive'));
     const done = probe.readState(); writeFileSync(probe.stateFile(), J({ ...done, repairs: [...done.repairs, { id: 'other', kind: 'review', state: 'failed', writes: [] }] }));
     ok(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'confirmed' }] }) }) }), 'recorded');
-    const S = { repairs: [{ id: 'w', state: 'done' }, { id: 'c', state: 'cancelled' }] }, last = { seq: 5 };
-    assert.deepEqual([{ work: 'w', seq: 6 }, { work: 'w', seq: 4 }, { work: 'c', seq: 6 }, { work: null, seq: 6 }].map((d) => corrects(S, d, last)), [true, false, false, false], 'older, cancelled and workless records correct nothing'); }
+    const S = { repairs: [{ id: 'w', state: 'done' }, { id: 'p', state: 'replaced' }, { id: 'c', state: 'cancelled' }] }, last = { seq: 5 };
+    assert.deepEqual([{ work: 'w', seq: 6 }, { work: 'w', seq: 4 }, { work: 'p', seq: 6 }, { work: 'c', seq: 6 }, { work: null, seq: 6 }].map((d) => correctionState(S, d, last)), ['done', null, 'replaced', 'cancelled', null], 'only done work recorded after the round corrects it');
+    // a replaced correction whose successor was cancelled carried nothing out: the next round is refused
+    const cut = probe.readState(); cut.challenges.pop(); cut.repairs = cut.repairs.map((r) => (r.kind === 'deviation' ? { ...r, state: r.id === 'deviation-challenge-fix-1-r2' ? 'replaced' : 'cancelled' } : r));
+    cut.repairs.push({ id: 'successor', kind: 'deviation', state: 'cancelled', writes: [] }); writeFileSync(probe.stateFile(), J(cut));
+    refused(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'conceded' }] }) }) }), 'challenge_correction_open'); }
   const brief = join(dir, 'fix.md'); writeFileSync(brief, 'NODE=impl\n');
   const dev = join(dir, 'dev.json'); writeFileSync(dev, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', brief, reason: 'challenge round 1' }));
   ok(fx.cli('deviate', { input: dev }));

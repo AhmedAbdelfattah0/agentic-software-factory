@@ -106,7 +106,7 @@ import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './en
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
-import { challengeOwed, corrects, challengeRequestId, readAnswer } from './engine-challenge.mjs';
+import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
@@ -1056,9 +1056,9 @@ async function challengeStep(J, ctx, t, S, facts) {
     const named = Object.keys(S.nodes).filter((id) => (S.nodes[id].writes ?? []).some((w) => notes.some((n) => mentions(n, w.replace(/\/$/, '')))));
     for (const [i, node] of (named.length ? named : Object.keys(S.nodes).slice(0, 1)).entries()) {
       const base = `challenge-fix-${last.round}${i ? `-${i + 1}` : ''}`;
-      // an id taken by a record that corrects nothing (no work, older than the round, cancelled) never blocks the round: the next id is used
+      // an id taken by a record that corrects nothing (no work, older than the round, replaced or cancelled) never blocks the round: the next id is used
       let id = base, taken;
-      for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !corrects(S, taken, last); n++) id = `${base}-r${n}`;
+      for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
       if (rounds.length > 3) return { blocked: await J.block(t.key, 'planning_challenge_unresolved', `independent challengers still request changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}`) };
       return factoryDeviation(J, ctx, t, S, id, node, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
