@@ -567,7 +567,7 @@ test('ASTF-159: a .gitattributes change that alters how an UNCHANGED file checks
   assert.equal(J.ship_ready.T1.publication.candidate, ok.X);
 });
 
-test('ASTF-159: the real index is replaced only under Git\'s own index lock: a lock held by another process stops the commit; staging by another writer while the commit is built is never overwritten', { skip: SKIP }, async (t) => {
+test('ASTF-159: the real index is written only by Git, under its own index lock: a lock held by another process stops the commit; staging by another writer while the commit is built is never overwritten', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   const lock = join(w.wt, '.git', 'index.lock');
   writeFileSync(lock, '');
@@ -585,8 +585,8 @@ test('ASTF-159: the real index is replaced only under Git\'s own index lock: a l
   await runTicks(c.dir, 4); // every attempt meets a writer that stages again
   const op = Object.values(journal(c.dir).ops).find((o) => o.op === 'commit');
   assert.equal(op.wait?.cause, 'awaiting_commit');
-  assert.match(op.wait.reason, /index changed while the commit was built/);
-  assert.equal(sh(c.wt, 'rev-parse', 'HEAD'), c.base, 'the ref did not move');
+  assert.match(op.wait.reason, /uncommitted candidate paths: zz-/, 'the other writer\'s entry is named');
+  assert.equal(pushes(c.dir).length, 0, 'nothing is published');
   assert.match(sh(c.wt, 'ls-files', '--stage'), /zz-\d+\.txt/, 'the other writer\'s staged entry is still in the real index');
 });
 
@@ -608,17 +608,36 @@ test('ASTF-153: a crash after the branch moved but before the index followed is 
   assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
 });
 
-test('ASTF-159: killed after the branch moved, the Engine\'s own index.lock (HEAD\'s index) is finished, not mistaken for another writer', { skip: SKIP }, async (t) => {
+test('ASTF-159: a crash after the branch moved with part of the work already staged is healed by the same native index update', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
-  const index = join(w.wt, '.git', 'index'), atBase = readFileSync(index);
   sh(w.wt, 'add', '-A');
   const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
-  writeFileSync(`${index}.lock`, readFileSync(index)); writeFileSync(index, atBase); // the lock was filled, the rename never happened
+  sh(w.wt, 'reset', '-q'); sh(w.wt, 'add', 'src/T1.txt');
   sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
   const J = await settleAll(w.dir);
   assert.equal(J.ship_ready.T1.publication.commit, oid);
-  assert.equal(existsSync(`${index}.lock`), false);
   assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+});
+
+test('ASTF-159: staged content that differs from the reviewed work tree is never overwritten: nothing is committed', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const file = join(w.wt, 'src', 'T1.txt'), reviewed = readFileSync(file);
+  writeFileSync(file, 'an older staged version\n'); sh(w.wt, 'add', 'src/T1.txt'); writeFileSync(file, reviewed);
+  const staged = sh(w.wt, 'ls-files', '--stage');
+  await runTicks(w.dir, 3);
+  assert.equal(waitCause(w.dir), 'awaiting_commit');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
+  assert.equal(sh(w.wt, 'ls-files', '--stage'), staged);
+});
+
+test('ASTF-159: an IGNORED .gitattributes cannot hide what the commit stores', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, '.git', 'info', 'exclude'), '.gitattributes\n');
+  writeFileSync(join(w.wt, '.gitattributes'), '*.txt filter=b64\n');
+  sh(w.wt, 'config', 'filter.b64.clean', 'base64'); sh(w.wt, 'config', 'filter.b64.smudge', 'base64 --decode');
+  await runTicks(w.dir, 3);
+  assert.equal(waitCause(w.dir), 'commit_tree_mismatch');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
 });
 
 test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {

@@ -51,7 +51,7 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
-import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, mkdtempSync, rmSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -780,63 +780,15 @@ function approvedPlan(t, S) {
 }
 
 /**
- * The real index is replaced only the way Git itself does it: under `index.lock` (created exclusively, so a concurrent `git add`,
- * `checkout` or commit of another process fails instead of losing its write), by renaming a complete index over it.
- * -> { fd, file } | null (the lock is held by someone else, or the index cannot be located)
+ * The real index follows the branch by Git's own two-tree merge (`read-tree -i -m <merge base> <commit>`): Git takes and releases its
+ * index lock, entries nobody staged move to the commit, other staged work is kept, and a staged entry that conflicts refuses the whole
+ * update with nothing written. The work tree is never touched. `dry` only asks whether it would succeed.
  */
-function lockIndex(s) {
-  const r = git(s.worktree, ['rev-parse', '--path-format=absolute', '--git-path', 'index'], 30000);
-  if (r.status !== 0) return null;
-  const file = r.stdout.trim();
-  try { return { fd: openSync(`${file}.lock`, 'wx'), file }; } catch { return null; }
-}
-const unlockIndex = (L) => { try { closeSync(L.fd); } catch { /* closed */ } try { unlinkSync(`${L.file}.lock`); } catch { /* gone */ } };
-/** Write `temp` (a complete index) into the held lock; `installIndex` then renames it over the index. The caller releases a failed lock. */
-function fillIndex(L, temp) { writeFileSync(L.fd, readFileSync(temp)); fsyncSync(L.fd); closeSync(L.fd); }
-const installIndex = (L) => renameSync(`${L.file}.lock`, L.file);
-/** A fingerprint of what the real index STAGES (entries, modes, flags; not Git's stat cache, which a plain `git diff` rewrites). */
-function indexHash(s) {
-  const r = git(s.worktree, ['ls-files', '-s', '-v', '-z'], 60000);
-  return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
-}
+const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
 
-/**
- * A crash (or a failed index install) after the branch moved to the Engine's commit leaves the real index at the merge base, which `git status`
- * reads as staged changes against the new HEAD. Healed ONLY when HEAD is one commit on the merge base AND the work tree already equals
- * that HEAD (staged into a temporary index it writes HEAD's tree), and then only under the index lock with the index still exactly the
- * merge base: the complete temporary index replaces it. Anything else is never touched.
- */
+/** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way, losing nothing. */
 function healIndex(s, h) {
-  if (h.head === s.merge_base || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
-  const g = (args) => git(s.worktree, args, 60000);
-  if (g(['diff-index', '--quiet', '--cached', 'HEAD']).status === 0) return; // the index already is HEAD
-  if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0) return; // the index is not exactly the interrupted commit's pre-write state: staged work of someone else
-  const dir = mkdtempSync(join(tmpdir(), 'ship-heal-'));
-  try {
-    // killed between the ref move and the rename: OUR `index.lock` is left, holding the complete index of HEAD. Recognised by that content
-    // only (any other lock is another process's and stays), and finished by the same rename.
-    const at = g(['rev-parse', '--path-format=absolute', '--git-path', 'index']);
-    const lock = at.status === 0 ? `${at.stdout.trim()}.lock` : null;
-    if (lock && existsSync(lock)) {
-      const copy = join(dir, 'locked');
-      try { writeFileSync(copy, readFileSync(lock)); } catch { return; }
-      const held = authGit(s.worktree, ['write-tree'], { timeout: 60000, env: { ...CHILD_ENV(), GIT_INDEX_FILE: copy } });
-      const want = g(['rev-parse', '--verify', '--quiet', 'HEAD^{tree}']);
-      if (held.status === 0 && want.status === 0 && held.stdout.trim() === want.stdout.trim()) { try { renameSync(lock, at.stdout.trim()); } catch { /* the next run retries */ } }
-      return;
-    }
-    const temp = join(dir, 'index');
-    const env = { ...CHILD_ENV(), GIT_INDEX_FILE: temp };
-    const t = (args) => authGit(s.worktree, args, { timeout: 60000, env });
-    if (t(['read-tree', 'HEAD']).status !== 0 || t(['add', '-A']).status !== 0) return;
-    const tree = t(['write-tree']), head = g(['rev-parse', '--verify', '--quiet', 'HEAD^{tree}']);
-    if (tree.status !== 0 || head.status !== 0 || tree.stdout.trim() !== head.stdout.trim()) return; // real, unreviewed changes: never reset
-    const L = lockIndex(s);
-    if (!L) return;
-    // staged, or HEAD moved, under us meanwhile
-    if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0 || g(['rev-parse', 'HEAD']).stdout.trim() !== h.head) { unlockIndex(L); return; }
-    try { fillIndex(L, temp); installIndex(L); } catch { unlockIndex(L); /* the next run retries */ }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  if (h.head !== s.merge_base && h.parents.length === 1 && h.parents[0] === s.merge_base) syncIndex(s, h.head);
 }
 
 /**
@@ -887,6 +839,14 @@ function attributeDrift(s, tree) {
   const diff = g(['diff-tree', '-r', '--name-only', '-z', '--no-renames', s.merge_base, tree]);
   if (diff.status !== 0) return 'the changed paths of the tree could not be read: nothing is committed';
   const changed = diff.stdout.split('\0').filter(Boolean), isChanged = new Set(changed);
+  // the tree was measured with the live checkout's attribute files: one that is not part of the tree (ignored) would hide stored bytes
+  const dirs = new Set(['']);
+  for (const p of changed) for (let at = p.indexOf('/'); at !== -1; at = p.indexOf('/', at + 1)) dirs.add(p.slice(0, at + 1));
+  for (const file of [...dirs].map((d) => `${d}.gitattributes`)) {
+    if (!existsSync(join(s.worktree, file))) continue;
+    const known = g(['--literal-pathspecs', 'ls-tree', '--name-only', tree, '--', file]);
+    if (known.status !== 0 || !known.stdout.trim()) return `${file} is in the work tree but not in the commit (ignored): a fresh checkout would not apply it, remove it or commit it; nothing is committed`;
+  }
   if (!changed.some((p) => p === '.gitattributes' || p.endsWith('/.gitattributes'))) return null;
   const all = g(['ls-tree', '-r', '-z', '--name-only', tree]);
   if (all.status !== 0) return 'the tree could not be listed: nothing is committed';
@@ -914,7 +874,6 @@ function createCommit(s) {
   if (gone) return gone;
   const candidate = () => { try { return baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { return { reason: e.message }; } };
   const same = (c) => c?.candidate_id === s.candidate;
-  const baseline = indexHash(s); // the real index as this attempt found it: any other writer's change to it before the install aborts the commit
   const first = candidate();
   if (typeof first?.candidate_id !== 'string') return { outcome: 'not_applied', code: 'candidate_unreadable', reason: String(first?.reason ?? 'unknown') };
   if (!same(first)) return park('awaiting_commit', `the work tree has candidate ${first.candidate_id}, the reviewed candidate is ${s.candidate}: nothing is committed`);
@@ -956,25 +915,18 @@ function createCommit(s) {
     const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
     const oid = made.stdout.trim();
     if (made.status !== 0 || !OID.test(oid)) return park('commit_failed', `git commit-tree failed: ${String(made.stderr).trim().slice(0, 300)}`);
-    // The ref and the real index move together under the index lock (Git's own protocol): a concurrent `git add`, `checkout` or commit of
-    // another process fails to start or was seen in the fingerprint, so its work is never overwritten; HEAD must still be this branch. The
-    // branch moves by compare-and-swap (a moved branch refuses it), then the complete temporary index (the new HEAD's tree) replaces the
-    // real one. The lock holds that index BEFORE the ref moves, so a crash between the two is finished by the next run (healIndex).
-    const L = lockIndex(s);
-    if (!L) return park('awaiting_commit', 'the index is locked by another Git process (a concurrent add, checkout or commit): nothing is committed');
-    let installed = false;
-    try {
-      if (indexHash(s) !== baseline) return park('awaiting_commit', 'the index changed while the commit was built (another writer staged something): nothing is committed');
-      const sym = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000);
-      if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
-      const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
-      if (again) return again;
-      try { fillIndex(L, join(dir, 'index')); } catch { return park('commit_failed', 'git could not write the index: nothing is committed'); }
-      const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
-      if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
-      installed = true; // from here the lock holds HEAD's index: a failed rename (or a crash) is finished by healIndex, never discarded
-      try { installIndex(L); } catch { return park('commit_failed', 'the commit was made but git could not update the index: the next run finishes it'); }
-    } finally { if (!installed) unlockIndex(L); }
+    // HEAD must still be this branch and the index must accept the commit BEFORE the ref moves (a held index lock, or staged content that
+    // conflicts, stops here). The branch moves by compare-and-swap (a moved branch refuses it), then the index follows (syncIndex).
+    const sym = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000);
+    if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
+    const fits = syncIndex(s, oid, true);
+    if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
+    const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
+    if (again) return again;
+    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
+    if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
+    const synced = syncIndex(s, oid);
+    if (synced.status !== 0) return park('commit_failed', `the commit was made but the index could not follow (the next run retries it): ${String(synced.stderr).trim().slice(0, 200)}`);
     runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
     return undefined;
   } finally { rmSync(dir, { recursive: true, force: true }); }

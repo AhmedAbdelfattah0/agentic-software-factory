@@ -76,8 +76,9 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
     if (entry.branch !== branchRef) return no('worktree_wrong_branch', `${worktree} is on ${entry.branch ?? 'a detached HEAD'}, not ${branch}: it is left as it is`);
     const head = out(git(['rev-parse', 'HEAD'], worktree));
     const st = git(['status', '--porcelain'], worktree);
-    const dirty = st.status !== 0 || st.stdout.trim() !== '';
-    const bad = head && prerequisites(head, 'worktree', dirty); // uncommitted work is work: an in-progress workspace is resumed
+    if (!head || st.status !== 0) return no('worktree_unreadable', `${worktree} cannot be read (HEAD or status): it is left as it is`);
+    const dirty = st.stdout.trim() !== '';
+    const bad = prerequisites(head, 'worktree', dirty); // uncommitted work is work: an in-progress workspace is resumed
     if (bad) return bad;
     return { ok: true, action: 'adopted', base_oid: baseOid, head, dirty };
   }
