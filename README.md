@@ -181,6 +181,11 @@ backlog.
 
 Needs `git` and Node 22+. The supported ways to install are these three.
 
+**Factory defect reporting (optional, one time).** When the Factory confirms a defect in itself it can file a sanitized
+public issue in this repository with your `gh` account. Nothing is sent unless you authorize it once:
+`node scripts/cli.mjs install --report-defects` (or the same `install` through `npx`); `--no-report-defects` revokes it.
+Until then reports stay on your machine.
+
 ```bash
 # A. One line, with update notifications (macOS, Linux, WSL or Git Bash)
 curl -fsSL https://raw.githubusercontent.com/AhmedAbdelfattah0/agentic-software-factory/main/install.sh | bash

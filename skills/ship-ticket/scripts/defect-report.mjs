@@ -8,16 +8,27 @@
  *   offline        any failed read or write keeps the record `pending` and retries it, paced, from whatever wave ticks next
  *   privacy        title and body are built here from re-validated allowlisted fields only: no message, path, ticket, wave, op id,
  *                  reason or tool output ever reaches GitHub
- * The repository is a constant: `gh` is never allowed to pick it from the working directory, which is the target project's.
+ * The host and repository are constants: `gh` is never allowed to pick them from GH_HOST or the target project's directory.
+ *   authorization  a signed-in `gh` is not permission to publish. Nothing is sent until the user has authorized it once on this
+ *                  machine (`install --report-defects`, which writes AUTHORIZATION below for exactly this host and repository);
+ *                  until then every report stays `pending`. After that there is no per-issue approval.
  */
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { acquireLock, boundary } from './lib/durable-io.mjs';
 import { journalPaths, withJournal, readJournal } from './supervisor-journal.mjs';
 import { publishable } from './factory-defect.mjs';
 
+export const FACTORY_HOST = 'github.com';
 export const FACTORY_REPO = 'AhmedAbdelfattah0/agentic-software-factory';
+/** The user's one-time authorization, beside the Factory's other per-user state; scripts/cli.mjs `install` writes it. */
+export const authorizationFile = (home = homedir()) => join(home, '.ai-skills-state', 'defect-reporting.json');
+export function reportingAuthorized(home) {
+  try { const a = JSON.parse(readFileSync(authorizationFile(home), 'utf8')); return a.authorized === true && a.host === FACTORY_HOST && a.repo === FACTORY_REPO; }
+  catch { return false; }
+}
 export const REPORT_RETRY_BASE_MS = 60 * 1000;
 export const REPORT_RETRY_MAX_MS = 30 * 60 * 1000;
 const CALL_MS = 15 * 1000;
@@ -57,11 +68,20 @@ function issueOf(d, key) {
 
 /** One bounded `gh api` call; a failure of any kind throws `report_unavailable` (its output is never kept). */
 function api(gh, args) {
-  const r = gh(['api', '--hostname', 'github.com', ...args], CALL_MS); // never the host GH_HOST names
+  const r = gh(['api', '--hostname', FACTORY_HOST, ...args], CALL_MS); // never the host GH_HOST names
   if (r.status === 0) { try { return JSON.parse(r.stdout); } catch { /* not JSON */ } }
   throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
 }
-const pages = (gh, path) => api(gh, ['--paginate', '--slurp', path]).flat();
+/** Every item of a list, one bounded call per page: a growing repository never outruns a single call's time limit. */
+function pages(gh, path) {
+  const all = [];
+  for (let page = 1; ; page += 1) {
+    const items = api(gh, [`${path}&page=${page}`]);
+    if (!Array.isArray(items)) throw Object.assign(new Error('report_unavailable'), { code: 'report_unavailable' });
+    all.push(...items);
+    if (items.length < 100) return all;
+  }
+}
 
 /** Create or update the one issue of `d`; returns its number. */
 async function file(gh, d, key, hooks) {
@@ -106,7 +126,7 @@ async function deliverWave(stateDir, waveId, { gh, now, hooks }) {
       await record(paths, waveId, r.id, (x) => { x.report = { failures: (x.report?.failures ?? 0) + 1, last_at: now() }; });
       return true;
     }
-    await record(paths, waveId, r.id, (x) => { Object.assign(x, { tracking: 'filed', issue_url: `https://github.com/${FACTORY_REPO}/issues/${number}`, reported: d.occurrences }); delete x.report; });
+    await record(paths, waveId, r.id, (x) => { Object.assign(x, { tracking: 'filed', issue_url: `https://${FACTORY_HOST}/${FACTORY_REPO}/issues/${number}`, reported: d.occurrences }); delete x.report; });
     return true;
   }
   return false;
@@ -116,8 +136,8 @@ async function deliverWave(stateDir, waveId, { gh, now, hooks }) {
  * Deliver ONE report any wave journal under `stateDir` still owes (a finished or offline wave's report is picked up by a later tick
  * of any wave). Never throws and never changes a ticket (22.6): one record per tick bounds the time it adds.
  */
-export async function deliverReports(stateDir, { gh, now = () => Date.now(), hooks } = {}) {
-  if (!existsSync(stateDir)) return;
+export async function deliverReports(stateDir, { gh, home, now = () => Date.now(), hooks } = {}) {
+  if (!reportingAuthorized(home) || !existsSync(stateDir)) return;
   let lock;
   try { lock = await acquireLock({ lockFile: join(stateDir, 'factory-report.lock'), runId: 'factory-report' }); } catch { return; }
   try {

@@ -6,11 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tick, run } from './supervisor.mjs';
 import { ghRunner } from './merge-ops.mjs';
+import { authorizationFile } from './defect-report.mjs';
 import { makeWorld, worldDeps, opts, journal, writeState, readState } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
 const SKIP = process.platform === 'win32' ? 'process groups and the durable launcher are POSIX here' : false;
 const CANARIES = ['sk-live-CANARY123', '/home/canary-user/acme', 'ACME-CUSTOMER'];
+
+const authorize = (home, record = { authorized: true, host: 'github.com', repo: 'AhmedAbdelfattah0/agentic-software-factory' }) => {
+  mkdirSync(join(home, '.ai-skills-state'), { recursive: true });
+  writeFileSync(authorizationFile(home), JSON.stringify(record));
+};
 
 /** A GitHub of one repository in `<bin>/github.json`; `offline` fails every call, `lose` creates and then loses the answer. */
 const STUB = `#!${process.execPath}
@@ -29,14 +35,15 @@ if (a.includes('POST')) {
   else { G.issues.push({ number: G.issues.length + 1, title: field('title'), body: field('body'), comments: [] }); out = { number: G.issues.length }; }
   fs.writeFileSync(db, JSON.stringify(G));
   if (G.lose) { G.lose = false; fs.writeFileSync(db, JSON.stringify(G)); process.exit(1); }
-} else out = [m ? G.issues[m[1] - 1].comments : G.issues];
+} else { const page = Number(/[?&]page=(\\d+)/.exec(url)[1]); out = (m ? G.issues[m[1] - 1].comments : G.issues).slice((page - 1) * 100, page * 100); }
 process.stdout.write(JSON.stringify(out));
 `;
 
-function world(t, tickets) {
+function world(t, tickets, options) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dr-')));
   t.after(() => { try { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* none */ } rmSync(dir, { recursive: true, force: true }); });
-  makeWorld(dir, tickets);
+  makeWorld(dir, tickets, options);
+  authorize(dir);
   const bin = join(dir, 'ghbin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'gh'), STUB);
@@ -183,4 +190,29 @@ test('a gate that answers success and records no decision is a dead end, not an 
   await until(w, over, (j) => Object.keys(j.defects ?? {}).length);
   assert.equal(only(w).code, 'dead_end');
   assert.equal(Object.values(journal(w.dir).ops).length, 2);
+});
+
+test('a signed-in gh is not permission: without the user\'s authorization for this repository nothing is sent and the report waits; once given it goes out', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }, { key: 'T2' }]);
+  rmSync(authorizationFile(w.dir));
+  w.github({ offline: false });
+  const out = await until(w, crashing(w), (j) => j.blocked.T1 && j.ship_ready.T2);
+  assert.match(out.defect_reporting, /unauthorized/);
+  assert.equal(only(w).tracking, 'pending');
+  authorize(w.dir, { authorized: true, host: 'github.com', repo: 'someone/else' });
+  await ticks(w, 2, crashing(w));
+  assert.equal(w.calls(), '', 'gh is never called');
+  authorize(w.dir);
+  await ticks(w, 1, crashing(w));
+  assert.equal(w.github().issues.length, 1);
+});
+
+test('through `run`, a finished command that keeps failing to settle ends the run instead of looping; a task waiting for a slot is not a missed schedule', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }, { key: 'T2' }], { slots: 1 });
+  const first = await ticks(w, 1);
+  assert.equal(first.held.T2 !== undefined, true);
+  assert.equal(journal(w.dir).defects, undefined);
+  const r = await run(opts(w.dir), w.deps({ opResult: () => { throw Object.assign(new Error('x'), { code: 'EIO', syscall: 'read' }); }, now: () => { w.later(); return w.deps().now(); }, runPaceMs: 1, sleep: () => new Promise((r) => setTimeout(r, 100)) })); // the clock jumps hours: commands need real time to end
+  assert.equal(r.out.reasons.T1.parked, 'environment_unresolved');
+  assert.equal(journal(w.dir).defects, undefined);
 });

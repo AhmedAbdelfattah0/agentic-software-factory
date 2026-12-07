@@ -192,10 +192,10 @@ function journalApi(paths, doc, hooks) {
      * ASTF-172 (BRD 17.4): the environmental failure `ticket` is stopped on, kept with its first occurrence. The same cause on the
      * same inputs counts up; anything else starts again. `clear` is recorded once the step runs. Commits.
      */
-    async environment(ticket, cause, stage, fp, now) {
+    async environment(ticket, cause, stage, fp, now, opId = null) {
       const all = (doc.environment ??= {});
-      const same = all[ticket]?.cause === cause && all[ticket].stage === stage && all[ticket].fp === fp;
-      all[ticket] = { cause, stage, fp, first_at: same ? all[ticket].first_at : now, count: same ? all[ticket].count + 1 : 1, last_at: now };
+      const same = all[ticket]?.cause === cause && all[ticket].stage === stage && all[ticket].fp === fp && all[ticket].op_id === opId;
+      all[ticket] = { cause, stage, fp, op_id: opId, first_at: same ? all[ticket].first_at : now, count: same ? all[ticket].count + 1 : 1, last_at: now };
       await J.commit();
       return all[ticket];
     },
