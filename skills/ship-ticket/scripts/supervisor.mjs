@@ -1299,9 +1299,10 @@ const refusedReviews = (J, repo, t, prefix, opx) => {
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.f1)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
     && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
 };
-/** Whether anything in a refused review's input is negative: any FAIL, any finding, a rejection that no longer holds (unreadable: yes). */
+/** Whether anything in a refused review's input is negative: any FAIL, finding, overflow, negative verdict flag (unreadable: yes). */
+const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true };
 const foundSomething = (o) => {
-  const neg = (v, k) => (v === 'FAIL' || (k === 'holds' && v === false) || ((k === 'findings' || k === 'failed_findings') && (!Array.isArray(v) || v.length > 0))
+  const neg = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && (!Array.isArray(v) || v.length > 0))
     || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => neg(x, key))));
   try {
     const { primary, second_opinion, security_rows, deviation_rows } = JSON.parse(readFileSync(o.files.input, 'utf8'));

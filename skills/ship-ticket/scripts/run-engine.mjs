@@ -649,7 +649,7 @@ async function initLocked(ctx, placement) {
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     // ASTF-165: a check with no source, or a rejected one, is added as a spec during the run, which only a formatted runner can report
     if (dag.config.securityPolicy === 2
-      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format && !e.evidence))
+      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
       throw coded('dag_invalid', 'a policy-2 run needs a formatted config.testCommands runner: a mandatory security check the run must add or replace is reported through it');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
