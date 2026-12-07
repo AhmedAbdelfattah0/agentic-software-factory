@@ -683,6 +683,16 @@ test('ASTF-159: a rule the commit does not carry (ignored .gitattributes, info/a
   await runTicks(o.dir, 3);
   assert.equal(waitCause(o.dir), 'commit_tree_mismatch');
   assert.equal(sh(o.wt, 'rev-parse', 'HEAD'), o.base);
+  // so does switching off a committed line-ending rule: a fresh checkout would have other bytes
+  const e = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt text eol=crlf\n' } });
+  writeFileSync(join(e.wt, '.git', 'info', 'attributes'), '*.txt -text\n');
+  await runTicks(e.dir, 3);
+  assert.equal(waitCause(e.dir), 'commit_tree_mismatch');
+  assert.equal(sh(e.wt, 'rev-parse', 'HEAD'), e.base);
+  // a local rule that differs but changes no byte either way (a binary mark under committed `text=auto`) publishes
+  const n = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt text=auto\n' } });
+  writeFileSync(join(n.wt, '.git', 'info', 'attributes'), '*.txt binary\n');
+  assert.ok((await settleAll(n.dir)).ship_ready.T1.publication);
 });
 
 test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {

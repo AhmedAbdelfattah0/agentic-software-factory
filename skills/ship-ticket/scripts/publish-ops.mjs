@@ -882,8 +882,11 @@ function outsideConversion(s, tree, changed) {
       || run(['read-tree', tree], indexed).status !== 0) return unreadable;
     const input = [...stored.keys()].map((p) => `${p}\0`).join('');
     const here = run(['check-attr', '-z', '--stdin', ...CONVERTING], indexed, input);
-    const alone = spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${dir}`, 'check-attr', '--cached', '-z', '--stdin', ...CONVERTING],
-      { cwd: dir, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+    const co = join(dir, 'co'); // the empty repository's own work tree
+    mkdirSync(co);
+    const empty = (args, opts) => spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${co}`, '--literal-pathspecs', ...args],
+      { cwd: co, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts });
+    const alone = empty(['check-attr', '--cached', '-z', '--stdin', ...CONVERTING], { encoding: 'utf8', input });
     if (here.status !== 0 || alone.status !== 0) return unreadable;
     const byPath = (out) => {
       const m = new Map(), f = out.split('\0');
@@ -895,7 +898,13 @@ function outsideConversion(s, tree, changed) {
       const a = live.get(path), b = committed.get(path);
       if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
       const raw = run(['hash-object', '--no-filters', '--', path]);
-      if (raw.status !== 0 || raw.stdout.trim() !== oid || CONVERTING.some((k) => b?.[k] !== 'unspecified' && b?.[k] !== 'unset')) hidden.push(path); // `-attr` converts nothing
+      if (raw.status !== 0 || raw.stdout.trim() !== oid) { hidden.push(path); continue; }
+      if (CONVERTING.every((k) => b?.[k] === 'unspecified' || b?.[k] === 'unset')) continue; // `-attr` converts nothing
+      // The committed rules convert: harmless only if, under them alone, these bytes are stored and checked out unchanged (a binary under
+      // `text=auto`). A differing filter is never judged so: its driver may be configured only here.
+      const same = () => empty(['checkout-index', '-f', '--', path], {}).status === 0 && readFileSync(join(co, path)).equals(readFileSync(join(s.worktree, path)))
+        && empty(['add', '--renormalize', '-f', '--', path], {}).status === 0 && empty(['ls-files', '-s', '-z', '--', path], { encoding: 'utf8' }).stdout.split(' ')[1] === oid;
+      if (a?.filter !== b?.filter || !same()) hidden.push(path);
     }
     return hidden.length ? `${hidden.slice(0, 5).join(', ')} is converted differently here than by the attribute rules the commit carries (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed` : null;
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -992,7 +1001,7 @@ function createCommit(s) {
     const marker = pendingIndex(s);
     const before = stagedDigest(s);
     if (!before) return park('commit_failed', 'the index could not be read: nothing is committed');
-    try { writeFileSync(marker, `${oid} ${before}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
+    try { writeFileSync(marker, `${oid} ${before}\n`, { flush: true }); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
     const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
