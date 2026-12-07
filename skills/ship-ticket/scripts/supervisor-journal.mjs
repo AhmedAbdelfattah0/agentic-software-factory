@@ -164,6 +164,33 @@ function journalApi(paths, doc, hooks) {
       if (!list.some((e) => e.op_id === entry.op_id && e.code === entry.code)) { list.push(entry); await J.commit(); }
       return list;
     },
+    /**
+     * ASTF-171: record the Factory fault `d` (factory-defect.mjs: sanitized) met while doing `stage` for `ticket`; `key` makes a
+     * recorded op count once. The FIRST occurrence for a ticket is `suspected` and retried; the same fault again (this ticket or
+     * another) is `confirmed` and `pending` tracking. `defects` is the handoff to issue delivery (ASTF-172), which fills
+     * `issue_url` and moves `tracking`; `fault_seen` (ticket keys) stays local and is never part of a report. Commits.
+     * -> { record, again: this ticket met this fault before } or null when `key` was already counted.
+     */
+    async fault(ticket, d, stage, key = null, block = null) {
+      const seen = (doc.fault_seen ??= {})[ticket] ??= [];
+      if (key && seen.some((s) => s.key === key)) return null;
+      const again = seen.some((s) => s.id === d.id);
+      seen.push({ id: d.id, key });
+      const r = (doc.defects ??= {})[d.id] ??= { ...d, stage, occurrences: 0, confidence: 'suspected', recovery: 'retried', tracking: null, issue_url: null };
+      r.occurrences += 1;
+      if (r.occurrences > 1) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
+      if (again) {
+        r.recovery = 'task_blocked';
+        if (block) doc.blocked[ticket] ??= block; // in the same commit: an interruption never leaves the repeat counted and the task free
+      }
+      await J.commit('after-fault');
+      return { record: r, again };
+    },
+    /** ASTF-171: forget the intent of an engine CALL (no launch) that crashed, so it is made again. Written by the fault's own commit. */
+    drop(id) {
+      if (doc.ops[id]?.kind !== 'call' || doc.ops[id].state !== 'intent') throw coded('op_move_refused', `${id} is not an open engine call`);
+      delete doc.ops[id];
+    },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {
       assertNoAuthority(extra, `block ${ticket}`);

@@ -2662,6 +2662,18 @@ test('ASTF-148: a descendant group that exits between the scan that found it and
   assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
 });
 
+test('ASTF-171: a crashed RCA call is made again; a repeat is a recorded Factory defect, never an unresolved op', { skip: SKIP }, async (t) => {
+  const crash = () => Object.assign(new Error('factory_fault: crashed'), { code: 'factory_fault', fault: { error: 'TypeError', frames: ['gate.mjs:1'] } });
+  const make = () => world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  let calls = 0;
+  const J = await settleAll(make(), { rca: async () => { calls += 1; if (calls === 1) throw crash(); return { repair: 'rca-x' }; } });
+  assert.equal(calls, 2);
+  assert.equal(J.blocked.T1, undefined);
+  const J2 = await settleAll(make(), { rca: async () => { throw crash(); } });
+  assert.equal(J2.blocked.T1.code, 'factory_defect');
+  assert.deepEqual(Object.values(J2.defects).map((d) => [d.confidence, d.tracking, d.occurrences]), [['confirmed', 'pending', 2]]);
+});
+
 // ------------------------------------------------------------------------------------------------- ASTF-140: deterministic agreement, targeted debate only for disputes
 
 const disputedIds = (dir) => { try { return readFileSync(join(dir, 'disputed.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l).ids); } catch { return []; } };
