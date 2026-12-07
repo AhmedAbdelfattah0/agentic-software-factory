@@ -1703,13 +1703,13 @@ test('install --write says the written plists activate at the next login', { ski
 });
 
 // real engine: the run lock and the real review gate (the fake engine models neither)
-function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { origin = false } = {}) {
+function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { origin = false, routes = [CODEX_ROUTE] } = {}) {
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
     ...(behaviour ? { behaviour } : {}), ...(nodes ? { nodes } : {}) });
   if (origin) withOrigin(fx).feature();
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
-  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-R', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: routes,
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'main', deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '1'.repeat(64);
   const arts = join(fx.root, 'arts');
@@ -2765,4 +2765,62 @@ test('ASTF-140: a rejection decided in the exchange reaches the confirmation wit
   const prompt = readFileSync(J.ops['rtest:T1:confirmation.primary:rx-1'].files.prompt, 'utf8');
   assert.match(prompt, /revalidated_rejections/);
   assert.match(prompt, /"rested_on":"src\/a\.txt line 1 shows the guard exists"/, 'the rejection and the evidence it rested on');
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-140: the ASTF-139 residuals, through the real engine
+test('ASTF-140 e2e (real engine): a run that comes to owe a planning challenge AFTER start, in a wave naming no second-opinion route, recovers by itself: challenge, recorded correction, second challenge AGREE, two-model review, no Block', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, { a: { write: { 'src/a.txt': 'a1' } }, 'deviation-challenge-fix-1': { write: { 'src/a.txt': 'corrected' } } }, undefined, { routes: [] });
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  // the risk rose after START: the recorded classification now owes a debate START never had (what reclassify records from the changed paths)
+  const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: w.fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base, line, debate_attested: false } }));
+  const digest = w.S().plan_digest;
+  const answer = (round, verdict, findings) => ({ v: 1, request_id: `post-start-${round}`, plan_version: `v${round}`, plan_digest: digest, verdict, findings });
+  w.art('rca-rca', answer(1, 'CHANGES_REQUESTED', [{ id: 'C1', status: 'new', severity: 'major', note: 'the write is unguarded' }]));
+  await w.run(() => w.S().challenges?.length === 1, 20);
+  w.art('rca-rca', answer(2, 'AGREE', [{ id: 'C1', status: 'conceded' }]));
+  await w.run(() => w.S().challenges?.length === 2, 30);
+  assert.deepEqual(w.S().challenges.map((c) => c.verdict), ['CHANGES_REQUESTED', 'AGREE']);
+  assert.deepEqual(w.S().deviations.map((d) => [d.id, d.actor]), [['challenge-fix-1', 'factory']], 'the standing finding was corrected through the recorded deviation');
+  const cand = w.fx.candidate();
+  w.art('primary-original', { ...primaryReview(cand), deviation_rows: [{ id: 'challenge-fix-1', outcome: 'PASS', evidence: 'src/a.txt holds the correction' }] });
+  w.art('second-original', secondOpinion(cand));
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 30);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  const rec = w.S().review_chain.at(-1);
+  assert.equal(rec.outcome, 'PASS');
+  assert.ok(rec.second_opinion_route, 'a second reviewer was routed from the configured alternates');
+  assert.equal(w.S().classification.debate_attested, false, 'START evidence is untouched: the post-START record stands on its own');
+  assert.equal(w.S().plan_digest, digest);
+  await w.run(() => w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready'), 30);
+  const ship = w.S().events.filter((e) => e.type === 'GATE' && e.gate === 'ship-ready').at(-1);
+  assert.equal(ship.ok, true, JSON.stringify(ship));
+  assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'challenge').length, 2, 'two rounds, none repeated');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-140 e2e (real engine): a task raised AFTER its one-reviewer review was accepted gets the challenge and one fresh two-reviewer review before ship-ready, never a stuck refusal', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, undefined, undefined, { routes: [] });
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: w.fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  const classify = (complexity) => writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity, severity: 'STANDARD', base, line, debate_attested: false } }));
+  classify('low');
+  w.art('primary-original', primaryReview(w.fx.candidate()));
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 20);
+  assert.equal(w.S().review_chain.at(-1).second_opinion_route, null, 'a light task: one reviewer');
+  classify('medium');
+  const digest = w.S().plan_digest;
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [] });
+  await w.run(() => (w.S().deviations ?? []).some((d) => d.id === 'raise-review'), 30);
+  await w.run(() => (w.S().repairs ?? []).every((r) => r.state === 'done'), 30);
+  const cand = w.fx.candidate();
+  w.art('primary-original', { ...primaryReview(cand), deviation_rows: [{ id: 'raise-review', outcome: 'PASS', evidence: 'nothing to correct' }] });
+  w.art('second-original', secondOpinion(cand));
+  await w.run(() => w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && e.ok), 40);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.ok(w.S().review_chain.at(-1).second_opinion_route);
+  assert.ok(!w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && !e.ok), 'ship-ready was never refused on the way');
+  await w.run(() => true, 1);
 });

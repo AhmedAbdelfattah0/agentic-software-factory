@@ -18,6 +18,7 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
+ *      run-engine.mjs challenge --repo <dir> --ticket <key> --run-id <id> --input <challenge.json> (ASTF-140, engine-challenge.mjs)
  *      run-engine.mjs deviate --repo <dir> --ticket <key> --run-id <id> --input <deviation.json> (ASTF-133, engine-deviation.mjs)
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
@@ -58,6 +59,7 @@ import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CL
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
 import { debateEvidence } from './brief.mjs';
+import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
@@ -897,6 +899,23 @@ export async function deviate(ctx) {
   }
 }
 
+/** ASTF-140: record one round of a post-START planning challenge (engine-challenge.mjs), under the ticket lock like `deviate`. */
+export async function challenge(ctx) {
+  const { input, ...rest } = ctx;
+  try {
+    return await locked(rest, async (E) => {
+      const binding = verifyBinding(E);
+      const c = baseCandidate(rest.repoRoot, E.S, E.S.pinned_exclusions);
+      const out = recordChallenge(E, input, { binding, candidate: c.candidate_id ?? null });
+      if (out.ok && out.code === 'challenge_recorded') await E.commit();
+      return { gate: 'challenge', ...out };
+    });
+  } catch (e) {
+    if (!GATE_REFUSALS.has(e.code)) throw e;
+    return { gate: 'challenge', ...gateNo(e.code, [e.message], { judgment_point: e.code !== 'lock_held' }) };
+  }
+}
+
 /**
  * Copy the run's durable records out of the work tree's own git dir, which `git worktree remove`
  * deletes (TICKET-A lost its state, engine log and usage ledger that way). Destination:
@@ -1172,6 +1191,15 @@ export async function main(argv) {
     const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
     if (held) return { gate: 'deviation', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
     return deviate({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
+  }
+  if (cmd === 'challenge') { // ASTF-140: same flags and supervised ownership as deviate
+    const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'run-id', 'input'].includes(k));
+    if (extra.length || !flags.repo || !flags.ticket || !flags['run-id'] || !flags.input) throw new Error('Usage: run-engine.mjs challenge --repo <dir> --ticket <key> --run-id <id> --input <challenge.json>');
+    let input;
+    try { input = JSON.parse(readFileSync(flags.input, 'utf8')); } catch (e) { throw new Error(`challenge input ${flags.input}: ${e.message}`); }
+    const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
+    if (held) return { gate: 'challenge', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
+    return challenge({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
   }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));

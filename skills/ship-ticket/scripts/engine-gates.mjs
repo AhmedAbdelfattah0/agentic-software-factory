@@ -6,6 +6,7 @@
  * RUN-STATE RETRY event), the builder roster, the repair it enqueues, and the local proof (it runs
  * the DAG's testCommands itself). Inputs only select. `E` is run-engine.mjs's command context.
  */
+import { challengeStands } from './engine-challenge.mjs';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
@@ -497,7 +498,7 @@ async function shipReadyGate(E, input, candidate) {
   if (early) return owed ? { ...early, reasons: [...early.reasons, ...owed.reasons] } : early; // ASTF-124: an owed RED is never hidden
   const reclass = await reclassify(E, 'S1');
   const ob = classObligations(reclass.cls, S);
-  const current = { candidate_id: candidate, obligations: { reviewers: ob.reviewers, debate: reclass.cls ? ob.debate : false, debate_attested: S.classification?.debate_attested === true },
+  const current = { candidate_id: candidate, obligations: { reviewers: ob.reviewers, debate: reclass.cls ? ob.debate : false, debate_attested: S.classification?.debate_attested === true || challengeStands(S) }, // ASTF-140: or a post-START challenge of the approved objective
     exclusions: input.exclusions ?? S.pinned_exclusions, artifact_digests: io.artifactDigests(E.ctx.repoRoot, input.artifacts),
     ...(sec ? { control_pairs: controlPairs(E, sec, candidate) } : {}) };
   let v = gateShipReady({ state: S, current });

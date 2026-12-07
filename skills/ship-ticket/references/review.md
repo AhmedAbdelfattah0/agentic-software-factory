@@ -481,6 +481,15 @@ record per review: wall, tokens by role, findings by severity, repairs and confi
 A rejected finding that could affect correctness, security or
 parity must be included in the targeted confirmation even when no bytes change
 (with no repair pending, the primary's outcome re-judgment above is that re-look).
+**A planning challenge owed after START (BRD 5.7, 7.1).** When the changed paths raise a run whose plan had no debate, nothing is re-approved and
+START and the plan stay as approved. Before the review legs, an independent configured model (never a builder) challenges the approved plan; the engine
+verifies the `counterpart-response-v1` answer and records it (`run-engine.mjs challenge --repo --ticket --run-id --input`, with `objective`,
+`authorized_by`, `challenger`, `response`; request id `post-start-<round>`, version `v<round>`). `CHANGES_REQUESTED` becomes one recorded technical
+deviation (corrective work) and another round. The same challenger defends or concedes; another configured model is asked after two corrections did not settle it, and the owner is asked only when no independent model is configured or the third correction did not settle it either.
+
+A wave that names no `second_opinion` route uses the other independent models the owner already configured (the strong-tier alternates and the
+plan challenger); it is Blocked only when none is eligible.
+
 **A rejection is re-assessed after the repair (BRD 11.5, 12.7).** A rejection can rest on code the repair never wrote, so every
 finding the repaired review rejected is re-assessed by the confirming primary, which is shown what each rejection rested on (the
 `reason` the record keeps). It adds `revalidated_rejections: [{ finding_id, source, holds: true|false, evidence }]` to its confirmation
