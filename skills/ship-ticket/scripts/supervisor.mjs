@@ -103,7 +103,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf } from './wave.mjs';
+import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
@@ -123,6 +123,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
+import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -197,9 +198,9 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const VALID_OUTCOMES = new Set(['ran', 'collected', 'refused']);
 const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 /** The ONLY engine commands the supervisor launches. None of them writes RUN-STATE. */
-export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready', 'gate review', 'reconcile']);
+export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'reconcile']);
 /** The engine commands nextStep may name that the supervisor launches as ops (gate review is the collect op). */
-const LAUNCHED = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate ship-ready']);
+const LAUNCHED = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready']); // ASTF-133: gate prove, an earlyChecks run's pre-review step (BRD 9.8, 21.5)
 export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
 const OUTPUT_CAP = 1024 * 1024;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -267,6 +268,70 @@ export async function rcaViaEngine(t, record, { run = spawnSync, timeout = SUCCE
     return { repair: out.record?.id, digest: out.record?.digest };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
+
+/** ASTF-133: the bound of one `run-engine deviate` call (a state record under the lock: never a launch op). */
+export const DEVIATE_BOUND_MS = 120 * 1000;
+/**
+ * ASTF-133: record a technical deviation through the engine's own CLI (`run-engine deviate`, idempotent by id). Any refusal
+ * throws its engine code, so the step Blocks the ticket alone. -> the recorded deviation's summary.
+ */
+export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_BOUND_MS, env = process.env, wave } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-deviate-'));
+  try {
+    const file = join(dir, 'deviation.json');
+    writeFileSync(file, JSON.stringify(input), { mode: 0o600 });
+    const r = run(process.execPath, [RUN_ENGINE, 'deviate', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--input', file],
+      { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, env: { ...env, ...(wave ? { [SUPERVISOR_ENV]: wave } : {}) } }); // ASTF-152: the supervisor's own command
+    let out = null;
+    try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+    if (r.status === 0 && out?.ok === true) return { code: out.code, deviation: out.deviation };
+    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'deviation_timeout' : 'deviation_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine deviate exited ${r.status}`));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/**
+ * ASTF-133 (BRD 7.1, 7.2): a builder that stopped for want of exact paths outside its write set (the engine's structured
+ * deviation_request) gets a factory deviation within the approved objective: no failed review, no owner stop. The call is
+ * idempotent by its id, so an interrupted one is simply made again; a refusal Blocks this ticket alone.
+ */
+async function deviateStep(J, ctx, t, S, ask) {
+  // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket is Blocked
+  if (ask.owned) return { blocked: await J.block(t.key, 'deviation_no_progress', `node ${ask.node} again needs ${ask.paths.join(', ')}, which it already owns: a deviation cannot resolve it`) };
+  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.paths)).digest('hex').slice(0, 12)}`;
+  const repo = ctx.repo(t), opOf = (k) => J.op(opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id));
+  // the same request already recorded once and still present: the deviation did not resolve it, so this ticket is Blocked (never no_progress forever)
+  let k = 0, last = null;
+  for (;; k++) { const o = opOf(k); if (o?.state === 'recorded' && o.result?.outcome === 'transient') { last = o; continue; } break; }
+  const o = opOf(k), sid = opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id);
+  if (o?.state === 'recorded') return o.result?.outcome === 'recorded'
+    ? { blocked: await J.block(t.key, 'deviation_no_progress', `the recorded deviation ${id} did not resolve node ${ask.node}'s request for ${ask.paths.join(', ')}`, { op_id: sid }) }
+    : { blocked: o.result?.code ?? 'deviation_refused' };
+  const held = ctx.reservedBy?.(t.key, ask.paths); // reservation first: nothing is recorded while another ticket holds a requested path
+  if (held) return { parked: 'held_reservation', by: held, paths: ask.paths };
+  if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; } // ASTF-147 pacing of a transient refusal
+  if (!o) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'deviate', gen: k ? `${id}.r${k}` : id });
+  const input = { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: ask.node, paths: ask.paths,
+    reason: `node ${ask.node} needs ${ask.paths.join(', ')} to reach the approved objective (${ask.cause}); the combined candidate is reviewed with this deviation's row` };
+  try {
+    const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
+    await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null } });
+    ctx.addOwns?.(t.key, ask.paths);
+    return { deviated: id };
+  } catch (e) {
+    // a held lock or a timeout is transient: reconciled by the deviation id (it may have taken effect), else paced and made again
+    if (DEVIATE_TRANSIENT.has(e.code)) {
+      let now = null;
+      try { now = ctx.deps.readState(t); } catch { now = null; }
+      if ((now?.deviations ?? []).some((d) => d.id === id)) { await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: 'deviation_reconciled' } }); ctx.addOwns?.(t.key, ask.paths); return { deviated: id }; }
+      await J.move(sid, 'recorded', { result: { outcome: 'transient', code: e.code, at: ctx.deps.now() } });
+      return { parked: 'deviation_transient', code: e.code };
+    }
+    await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'deviation_failed' } });
+    return { blocked: await J.block(t.key, e.code ?? 'deviation_failed', e.message, { op_id: sid }) };
+  }
+}
+/** ASTF-133: the deviate refusals a later call may not share (a held run lock, a bounded call that timed out). */
+const DEVIATE_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'deviation_timeout']);
 
 /** The bound of the `run-engine archive` call made before a delivered work tree is removed (it copies a few small files). */
 export const ARCHIVE_BOUND_MS = 120 * 1000;
@@ -350,6 +415,7 @@ const defaultDeps = () => ({
   reconcile: (t) => runEngine(engineArgv('reconcile', t, ['--deadlines', 'true']), RECONCILE_BOUND_MS),
   succeed: (t) => succeedViaEngine(t),
   rca: (t, record) => rcaViaEngine(t, record),
+  deviate: (t, input, opts) => deviateViaEngine(t, input, opts), // ASTF-133
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -710,6 +776,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
   if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
+  if (o.kind === 'call' && o.op === 'deviate') return o; // ASTF-133: idempotent by id: its own step makes the call again
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
     // generation naming the remedy): recorded, never re-run, never a Block. One the engine did not commit has no direct probe: its probe count still ends
@@ -799,6 +866,8 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + `\n${JSON.stringify(artifacts)}`
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.`
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge whether the remedy below was actually carried out as recorded and whether it removed the cause, in addition to the full review: ${JSON.stringify(rcaNote)}` : ''),
+    // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
+    ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     ''].join('\n\n');
 }
 
@@ -961,8 +1030,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   if (P.k > 0) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: p.op_id, attempts_failed: P.k });
   const pst = launchStamp(p);
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
-  const pArt = agentJson(p);
-  if (!isObj(pArt)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
+  const pRaw = agentJson(p);
+  if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
+  const { deviation_rows: devRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
+  const rows = kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {};
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const provenance = light ? { second_opinion: null, same_provider: null, second_opinion_op: null }
@@ -970,7 +1041,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts }, provenance }); // gate.mjs confirm(): no reconciliation
   // one reviewer: nothing to reconcile between reviewers. A clean PASS carries an empty reconciliation; findings keep the existing
   // disposition leg (the same reconcile op, over the one artifact), never a debate (BRD 12.4-12.7)
-  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, primary: artifacts.primary, reconciliation: { dispositions: [] } }, provenance });
+  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, primary: artifacts.primary, reconciliation: { dispositions: [] }, ...rows }, provenance }); // ASTF-133: the primary's rows, as on the reconciled path
   const R = legAt('reconcile'), r = R.o;
   if (!r) {
     const w = R.last ? providerWait(ctx, R.k, R.last.result.at, 'reconcile') : null;
@@ -987,7 +1058,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation }) {
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
   // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
   const fields = { ...Object.fromEntries(Object.entries(input).filter(([k]) => GATE_FIELDS.review.includes(k) && k !== 'repair_prompt_file')), ...(generation ? { generation } : {}) };
-  return collect(J, ctx, t, { prefix, kind, rx, input: fields, provenance });
+  return collect(J, ctx, t, { prefix, kind, rx, input: { ...fields, ...rows }, provenance });
 }
 
 /** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */
@@ -1033,7 +1104,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
-  if (kind === 'original' && input.primary?.outcome === 'FAIL') {
+  if (kind === 'original' && input.primary?.outcome === 'FAIL' && !(Array.isArray(input.deviation_rows) && input.deviation_rows.some((r) => r?.outcome === 'FAIL'))) { // ASTF-133: a FAIL row opens no repair (the gate validates the shape)
     const findings = fixFindings(input);
     if (findings.length) {
       const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, rx)).brief;
@@ -1139,7 +1210,7 @@ async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
+  const busy = (o) => live(o) && !(o.kind === 'call' && o.op === 'deviate') && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
@@ -1148,6 +1219,10 @@ async function stepTicket(J, ctx, t) {
   // ASTF-137: an RCA is owed (recorded + carried out + generation) before any further review or drive of the same approach; a remedy in flight is driven by `next`
   const { work, remedy } = rcaWork(S);
   if (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length)) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
+  const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
+  if (ask) return deviateStep(J, ctx, t, S, ask);
+  // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
+  for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
   const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
   const n = await deps.next(t, lastDrive?.result.out);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
@@ -1186,9 +1261,10 @@ async function stepTicket(J, ctx, t) {
   if (n.action === 'dispatch') {
     const kind = n.command.input?.kind ?? 'original';
     const rx = n.command.input?.review_execution ?? 'rx-1';
+    // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
-    if (kind === 'original' && !generation && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: n.facts ?? {}, generation });
+    if (kind === 'original' && !generation && !n.facts?.deviation_review && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: (S?.deviations ?? []).map((d) => d.id) }, generation });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
@@ -1202,7 +1278,8 @@ async function stepTicket(J, ctx, t) {
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
@@ -1284,12 +1361,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
       if (cleared) await J.commit('after-predecessor-block-cleared');
       const nodeStates = {};
+      const devOwns = {}; // ASTF-133: paths recorded deviations added to a ticket's write sets are reserved like its `owns`
       for (const t of w.manifest.tickets) {
         let state, reason = null;
         // ASTF-143: slot evidence comes from the raw engine read (a journal-recorded ship-ready ticket is done and not read): a
         // worker the engine still reports keeps its slot and its `owns`, whatever the journal overlay decides for readiness
         let read = null, failed = false;
         try { read = J.doc.ship_ready[t.key] ? null : deps.readTicket(t); } catch { failed = true; }
+        devOwns[t.key] = Array.isArray(read?.deviation_paths) ? read.deviation_paths : [];
         const evidence = J.doc.ship_ready[t.key] ? 'idle'
           : read?.state === 'running' || read?.work_live === true || read?.attempts_live === true ? 'runs' // positive evidence first
             : !existsSync(t.worktree) ? 'idle' // ASTF-147: a missing worktree holds no running work: its slot is not kept on an unreadable state
@@ -1312,7 +1391,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
         if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
-          owns: t.owns ?? [], stacked };
+          owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
       const stackOf = (decisions) => Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
       let nodes = buildNodes();
@@ -1358,7 +1437,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const slots = w.manifest.heavy_slots;
       const readySet = new Set(ready);
       const stepped = new Set();
-      const ownsOf = (k) => byKey.get(k)?.owns ?? [];
+      const ownsOf = (k) => [...(byKey.get(k)?.owns ?? []), ...(devOwns[k] ?? [])];
       const taskOp = (o) => !isDeployOp(o); // ASTF-143 (PO: slot until SHIPPED): publication, CI verification and merge run inside the task slot; ASTF-158: a deployment trigger runs after SHIPPED and is never task work
       const groupAlive = (o) => !o.pgid || deps.isAlive(o.pgid) !== false;
       const stateNow = (x) => (J.doc.blocked[x.id] ? 'failed' : J.doc.ship_ready[x.id] ? nodeStateOf(J.doc.ship_ready[x.id]) : x.state);
@@ -1380,6 +1459,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         return held ? { held } : null;
       };
       ctx.taskGate = launchGate; // every task launch path in stepTicket (engineRun, review, recover) and every deferred release
+      // ASTF-133: a deviation's requested paths are checked against every other entry's reservation BEFORE it is recorded, and join
+      // this ticket's `owns` for the rest of the tick once recorded (a conflict parks only the requesting ticket)
+      ctx.reservedBy = (key, paths) => J.doc.slots.find((e) => e.id !== key && ownsOf(e.id).some((o) => paths.some((p) => ownsOverlap(o, p))))?.id ?? null;
+      ctx.addOwns = (key, paths) => { devOwns[key] = [...(devOwns[key] ?? []), ...paths]; };
       const step = async (key) => {
         stepped.add(key);
         if (orphans.has(key)) { out.tickets[key] = { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' }; return; } // ASTF-148

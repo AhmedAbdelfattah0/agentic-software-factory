@@ -50,8 +50,11 @@ Finish these checks before announcing REVIEW or appending its start event:
   hide or run content does not qualify, by that policy. The reviewer reads the block and checks every supporting path, which lies outside the Design Contract (on an
   engine policy-2 run reassess reports it as out-of-plan; supporting is most
   useful in manual mode). Exit 1 (a material
-  path) is a Design Contract expansion: **WAIT_FOR_USER** and re-approve through
-  `ExitPlanMode`. An engine-mode contract always needs `--dag` (`dag_required`),
+  path) is a path outside the approved contract. When it is necessary technical work inside the
+  approved objective (BRD 7.2), record it as a technical deviation (`run-engine.mjs deviate`, see
+  [execution-harness.md](execution-harness.md)) and rerun the check: it is then listed as class
+  `deviation`, never as material. Only a change of the approved business objective is
+  **WAIT_FOR_USER** and re-approval through `ExitPlanMode`. An engine-mode contract always needs `--dag` (`dag_required`),
   also after a failed engine init; a manual-mode contract refuses `--dag` and any
   engine evidence of the run. A contract or mode change is a plan change: re-approval through `ExitPlanMode`.
   Exit 2 or 3 is never a pass. When the plan text itself must change (a missing,
@@ -370,6 +373,34 @@ findings[]: id · severity · path · quoted evidence · consequence · fix shap
 overflow: true | false
 outcome: PASS | FAIL
 ```
+
+**Deviation rows (mandatory when the run recorded a technical deviation).** The original
+review input carries `deviation_rows[]: id · outcome (PASS | FAIL) · evidence`, exactly one row
+per deviation in engine `status.deviations` (ASTF-133). The row judges the deviation's PURPOSE
+against the approved objective: PASS when the change is necessary technical work for that objective
+(BRD 7.2, 13.12); FAIL when it introduces unrelated business behaviour, widens external
+permissions or makes an unrelated destructive change (BRD 7.3). The engine refuses an original
+review without the rows (`deviation_review_missing`); a FAIL row is
+`deviation_outside_objective`, the owner's business-scope call (WAIT_FOR_USER). The rest of the
+review covers the deviation's paths like any other path of the combined candidate, and a path a
+lexical signal flagged (route, auth, migration, dependency, CI, deletion) gets its security rows
+and, where the reassess added controls, their pairs. A deviation recorded after the original
+review (`deviation_unreviewed` at ship-ready and confirmation) needs a fresh original review of the
+combined candidate (BRD 12.7). The deviation itself authorizes that ONE original, with no `RETRY`
+written (as a succession generation does), once its work is done and nothing is owed; the supervisor
+dispatches it with its deviation rows. A further original needs a `RETRY`.
+The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
+label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can
+run the engine as this user can write either), so the mandatory row in this independent review, not the
+label, decides whether the purpose serves the approved objective (BRD 7.2, 13.12). The row is the
+primary reviewer's own: the supervisor takes it from the primary's artifact, never from the reconciler,
+and the engine keeps it with the review execution; a FAIL row records that original as FAILed, with no
+repair (decided inside the review gate). That judgment stands until an original opened by the owner's
+`RETRY` passes on changed work: neither a factory `RETRY` nor a later deviation opens one (BRD 7.3).
+Accepted boundary: a review the gate refuses for a later prerequisite (a stale `units_consumed`, missing
+security rows, a citation) records nothing, the FAIL row included; nothing is lost, because the same
+execution's artifacts are what is resubmitted (the supervisor never re-runs its reviewers), so they record
+the FAIL once the prerequisite holds, never a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
 not reopen the repository or restart review. A still-unusable primary result is

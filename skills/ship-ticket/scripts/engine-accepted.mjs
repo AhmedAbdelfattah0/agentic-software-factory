@@ -56,13 +56,15 @@ import { gitPath, fingerprints } from './engine-io.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 import { redChanges } from './engine-attempts.mjs';
-import { securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor, redRunner, runnerNames } from './engine-dag.mjs';
+import { earlyChecksOn, securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor, redRunner, runnerNames } from './engine-dag.mjs';
 import { successionOn } from './engine-succession.mjs';
 import { openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { securityPlan } from './engine-gates.mjs';
-import { securityEvents } from './engine-authority.mjs';
+import { securityEvents, classedAuthority } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
+import { deviationReviewDue, deviationReadiness, deviationLatchHolds } from './engine-deviation.mjs'; // ASTF-133
+import { earlyChecksPassed } from './engine-prove.mjs'; // the review gate's own pre-review prove predicate (proveRefusal)
 
 export const VIEW_SCHEMA = 'ship-ticket-accepted-view-v1';
 export const NEXT_SCHEMA = 'ship-ticket-next-v1';
@@ -72,7 +74,7 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Judgments only the binding check emits (run-engine.mjs verifyBinding): approval or security owner-class. */
 const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'run_state_malformed', 'security_policy_required', 'security_reapproval']);
 /** Gate codes that record the gate's own acceptance (review_terminal is ok:true but never one). */
-const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted']);
+const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
 /** Event types that are progress between two refusals; every other type (RESUME, LOCAL_PROOF, ok:false GATE, ...) is not. */
 const PROGRESS = new Set(['DISPATCH', 'REPAIR_RECORDED', 'RED_ACCEPTED', 'RED_RESTORED', 'UNIT_CHECKED', 'UNIT_REVIEWED',
   'UNIT_REPAIR_RECORDED', 'SECURITY_REASSESSED', 'MARK', 'REBIND', 'ADOPTED', 'SHIP_READY']);
@@ -261,13 +263,26 @@ function review({ S, X, at }) {
   if (remedy && ['pending', 'running'].includes(remedy.state)) return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is owed: drive carries it out`, [], { code: 'repair_owed', owed: 'rca_remedy' });
   if (remedy?.state === 'done') return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is done: record it as a succession generation (succeed)`, [], { code: 'rca_generation_owed', repair: remedy.id });
   const gen = (S.succession?.generations ?? []).at(-1);
-  if (gen?.review_required && !gen.renewed?.review) return P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
-  if (!last) return P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
+  // Codex-2 (BRD 9.8, 21.5): on an earlyChecks run a review needs a passing pre-review prove of X (the gate's predicate): next names gate prove
+  // first, before a generation's fresh review too (D4: the generation keeps its precedence over the deviation route)
+  const proveFirst = earlyChecksOn(S) && !earlyChecksPassed(S, X) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
+  if (gen?.review_required && !gen.renewed?.review) return proveFirst ?? P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
+  if (!last) return proveFirst ?? P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
+  // ASTF-133 (BRD 12.7): a deviation recorded after the last original opens ONE fresh original of the combined candidate, named for it;
+  // this phase issues it after its prerequisites (the earlier phases: drive, RED, reassess, prove). Its refusal is the stop.
+  const due = deviationReviewDue(S, X);
+  if (due?.ok && proveFirst) return proveFirst;
+  if (due?.ok) return P('REVIEW', 'not_accepted', `deviation(s) ${due.deviations.join(', ')} recorded after the last original review: they authorize one fresh original review ${due.rx} of the combined candidate (no RETRY)`, [], { code: 'review_owed', review_execution: due.rx, deviation_review: true });
+  if (due) return P('REVIEW', 'not_accepted', due.reasons.join('; '), [], { code: due.code });
+  const dev = deviationReadiness(S);
+  // N6: a standing outside-objective judgment is named before the FAIL branch (the owner's decision, not review_fail_no_repair)
+  if (dev && ['deviation_work_owed', 'deviation_outside_objective'].includes(dev.code)) return P('REVIEW', 'not_accepted', dev.reason, [], { code: dev.code });
   const ev = [at(['review_chain', i, 'kind'], last.kind), ...(last.outcome !== undefined ? [at(['review_chain', i, 'outcome'], last.outcome)] : []),
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
   if (['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS') {
+    if (dev) return P('REVIEW', 'not_accepted', dev.reason, ev, { code: dev.code }); // ASTF-133: never accepted past an unreviewed deviation
     if (last.candidate_id === X && S.freeze?.candidate === X) return P('REVIEW', 'accepted', `${last.kind} PASS on the current candidate`, [...ev, at(['freeze', 'candidate'], S.freeze.candidate)]);
-    return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new review needs an owner RETRY`, ev, { code: 'candidate_moved' });
+    return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new original review needs a RETRY (owner or factory, by the judgment-code table)${classedAuthority(S) ? ', or a deviation that records the change' : ''}`, ev, { code: 'candidate_moved' });
   }
   if (last.kind === 'original' && last.outcome === 'FAIL') {
     if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only an owner RETRY continues', ev, { code: 'review_terminal' });
@@ -275,7 +290,7 @@ function review({ S, X, at }) {
     if (Array.isArray(last.rca_required) && last.rca_required.length) return P('REVIEW', 'not_accepted', 'a finding failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first', ev, { code: 'rca_required' });
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
-  if (last.kind === 'repair') return P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
+  if (last.kind === 'repair') return proveFirst ?? P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
   if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only an owner RETRY continues', ev, { code: 'confirmation_fail' });
   return P('REVIEW', 'not_accepted', `unrecognized last chain record ${last.kind}`, ev, { code: 'chain_unrecognized' });
 }
@@ -298,9 +313,13 @@ function shipReady({ S, X, at }, rev) {
 // ---------------------------------------------------------------------------- refusals since the gate's last acceptance
 
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */
-function refusalOf(S, gate, ix) {
+function refusalOf(S, gate, ix, X = null) {
   const events = S.events ?? [];
-  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate);
+  // ASTF-133 (Codex-3/4, D1): a refusal whose cause is gone is filtered BEFORE the latch is selected, so it never masks a newer one: a deviation
+  // refusal whose prerequisite no longer holds (deviationLatchHolds), and a prove refusal of another candidate than X (scoped to the proof it rejected)
+  const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
+    || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X));
+  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);
   if (!refusals.length) return null;
@@ -364,7 +383,8 @@ export function acceptedView(input) {
   return { ...base, exists: true, candidate: { id: X, ...(X ? {} : { reason: input.candidate?.reason ?? null }) }, last: L,
     freshness: { problems: freshnessProblems(input.freshness) }, blockers,
     phases: phs,
-    gates: Object.fromEntries(['red', 'reassess', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix)])),
+    // Codex-3: a latched refusal of a deviation prerequisite latches only while that prerequisite still holds
+    gates: Object.fromEntries(['red', 'reassess', 'prove', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix, X)])),
     facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, red_addendum_runners: addRunners, freeze: S.freeze?.candidate ?? null } };
 }
 
@@ -422,9 +442,14 @@ export function nextStep(v) {
         return gated('REASSESS', 'reassess', go('REASSESS', 'run', cmd('gate reassess', {}), null,
           `${p.reason}: run gate reassess on the current candidate (add classifications/surfaces if it asks for them)`, p.evidence, { want: p.want }));
       case 'REVIEW':
-        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', p.generation ? { generation: p.generation, review_execution: `rx-g${p.generation}` } : undefined), 'reviewer',
+        // Codex 3: a confirmation or ship-ready refused because the deviation is unreviewed never latches the fresh original that resolves it
+        if (p.code === 'review_owed' && p.deviation_review && ['deviation_unreviewed', 'deviation_work_owed'].includes(v.gates.review?.key?.code))
+          return go('REVIEW', 'dispatch', cmd('gate review', { kind: 'original', review_execution: p.review_execution }), 'reviewer',
+            'dispatch the primary reviewer and the second opinion on the candidate the deviations are bound to, then record their artifacts with gate review (kind original)', p.evidence,
+            { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, deviation_review: true });
+        if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', p.generation ? { generation: p.generation, review_execution: `rx-g${p.generation}` } : p.deviation_review ? { kind: 'original', review_execution: p.review_execution } : undefined), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
-          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
+          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(p.deviation_review ? { deviation_review: true } : {}) }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the
         // finding-bound repair the engine enqueued (runRepairs). confirmation_owed: the targeted confirmation of that same
         // review execution is dispatched (gate review kind confirmation). Every other REVIEW code stays a stop.
@@ -432,7 +457,9 @@ export function nextStep(v) {
         if (p.code === 'confirmation_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', { kind: 'confirmation', review_execution: p.review_execution }), 'reviewer',
           'dispatch the targeted confirmation of the repaired candidate, then record it with gate review (kind confirmation)', p.evidence,
           { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
-        return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : 'owner', p.reason, p.evidence);
+        if (p.code === 'prove_owed') return gated('REVIEW', 'prove', go('REVIEW', 'run', cmd('gate prove', {}), null, p.reason, p.evidence));
+        // Codex-4: the deviation route's technical stops are the Factory's (the judgment-code table), never an owner stop by category
+        return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : ['deviation_candidate_mismatch', 'rca_required'].includes(p.code) ? 'off_happy_path' : 'owner', p.reason, p.evidence);
       case 'SHIP_READY': return gated('SHIP_READY', 'ship-ready', go('SHIP_READY', 'run', cmd('gate ship-ready', {}), null, p.reason, p.evidence));
       default: return stop(p.phase, 'unlisted_phase', 'unknown', p.reason, p.evidence);
     }

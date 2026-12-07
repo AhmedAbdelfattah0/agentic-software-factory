@@ -8,7 +8,8 @@
  * - `gate ship-ready`: a local proof that changed the work tree is recorded with candidate_id null
  *   (`dropped: ['candidate_mismatch']`), so it never proves the tree it left (4505924540).
  * - `drive`/`status`: a failed review repair is a computed `repair_failed` judgment (never outcome
- *   done); an owner RETRY cancels it ('superseded by retry') with the pending ones (4505924571).
+ *   done); ASTF-133: in a classed run a RETRY never cancels it (`repair_owed`): a deviation replacing it carries its
+ *   obligation, then a RETRY opens a fresh original review (4505924571). A legacy run keeps 'superseded by retry'.
  * - `gate review` confirmation: a supplied second-opinion confirmation is validated and counted; it
  *   is required when the repair write set overlaps a node labelled concurrency or security
  *   (review.md Targeted confirmation) (4507607914).
@@ -107,8 +108,9 @@ test('4505924571 (D10) a review repair 2.5x past its duration estimate is not ki
   slowRepairCompletes(fx);
 });
 
-test('4505924571 a review repair that fails by provider error is a repair_failed judgment after its one infra retry; an owner RETRY continues', { skip: WIN_SKIP }, (t) => {
+test('4505924571 a review repair that fails by provider error is a repair_failed judgment after its one infra retry; a deviation replacing it, then a RETRY, continues', { skip: WIN_SKIP }, (t) => {
   const fx = reviewedFail(t, { exit: 1 });
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, fix: { exit: 1 }, fix2: { write: { 'src/a.txt': 'fixed' } } });
   failingRepairExits(fx);
   retryContinues(fx);
 });
@@ -126,17 +128,27 @@ test('4505924571 (load, D10) a slow repair completes when the proof takes 1.5 s 
   slowRepairCompletes(fx);
 });
 
-/** After a repair_failed judgment: status reports it; an owner RETRY cancels the repair, drive is done, ship-ready proves. */
+/**
+ * After a repair_failed judgment: status reports it. ASTF-133: a RETRY no longer cancels the owed repair (repair_owed); a
+ * deviation replacing it carries the finding to a different fix, then a RETRY opens a fresh original of the combined candidate.
+ */
 function retryContinues(fx) {
   assert.ok(fx.cli('status').out.judgments.some(j => j.code === 'repair_failed'), 'status reports it too');
   fx.appendRunState(retry('rx-2', 'rx-1'));
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  const owed = fx.gate('review', passReview('rx-2', fx.candidate()));
+  assert.equal(owed.out?.code, 'repair_owed', owed.stdout);
+  assert.equal(fx.readState().repairs[0].state, 'failed', 'the RETRY cancelled nothing');
+  const file = join(fx.root, 'deviation.json');
+  writeFileSync(file, JSON.stringify({ id: 'dev-fix2', objective: fx.readState().plan_digest, authorized_by: 'factory', node: 'a',
+    replaces: ['repair-rx-1'], brief: fx.prompt('fix2'), reason: 'the repair approach failed; a different fix of the same finding' }));
+  ok(fx.cli('deviate', { input: file }));
   const s = fx.readState().repairs[0];
-  assert.deepEqual([s.state, s.reason], ['cancelled', 'superseded by retry']);
+  assert.deepEqual([s.state, s.reason], ['replaced', 'replaced by deviation dev-fix2']);
   const d = fx.cli('drive');
   ok(d);
   assert.equal(d.out.outcome, 'done');
   assert.equal(d.out.judgments.length, 0, d.stdout);
+  ok(fx.gate('review', { ...passReview('rx-2', fx.candidate()), deviation_rows: [{ id: 'dev-fix2', outcome: 'PASS', evidence: 'fixes the reviewed finding' }] }));
   ok(fx.gate('ship-ready', {}));
 }
 

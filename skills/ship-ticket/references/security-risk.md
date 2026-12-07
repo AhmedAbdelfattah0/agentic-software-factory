@@ -271,6 +271,18 @@ needs nothing. Any other stays open (`reassess_unclassified`) until it is closed
 a classification, or, for the three surface kinds on a path that is not an approved
 surface, only by an input surface at that path (rule above).
 
+**Lexical signals add scrutiny; they never decide authority (ASTF-133, BRD 7.1-7.4).** A new
+dependency, a CI or workflow file, a migration, an auth or middleware change, a new API route or a
+source-file deletion is not by itself business scope expansion: authority follows the change's
+purpose and its relation to the approved objective. When such a change is necessary for the
+objective and lies outside the planned write set, the Factory records it as a technical deviation
+(`run-engine.mjs deviate`, [execution-harness.md](execution-harness.md)); its path is then inside
+the Design Contract, so reassess raises the signal as added scrutiny (a classification, an input
+surface, or `ADD_CONTROLS` settled by an additive `SECURITY_ADDENDUM`, owner or factory class), the
+review carries its security rows and the deviation's purpose-vs-objective row, and the combined
+candidate gets the full independent review. No signal is ever an owner stop by category, and no
+signal establishes authorization either.
+
 | Signal | Control class that covers it |
 |---|---|
 | `new-route` | `VAPT-API-01`, `VAPT-API-02`, `VAPT-API-03` |
@@ -292,8 +304,8 @@ whose `signal_id` matches no signal is ignored.
 | Outcome | Meaning | Next |
 |---|---|---|
 | `UNCHANGED` | no new pair follows | recorded as `SECURITY_REASSESSED` |
-| `ADD_CONTROLS` | new pairs inside the contract | an owner `SECURITY_ADDENDUM` adds them (add-only); `addendum_required` until then |
-| `REAPPROVAL` | catalog digest changed or a path outside the contract | new START and plan digest after re-approval through `ExitPlanMode`; `WAIT_FOR_USER`, `drive` stops |
+| `ADD_CONTROLS` | new pairs inside the contract | an additive `SECURITY_ADDENDUM` (owner or factory class) adds them (add-only); `addendum_required` until then |
+| `REAPPROVAL` | catalog digest changed or a path outside the contract | a path the objective needs: record it as a deviation (`deviate`), which clears a latch whose whole basis is such out-of-plan paths (retained in the record), then reassess again; a catalog change or a path outside the objective: new START and plan digest after re-approval through `ExitPlanMode`, `WAIT_FOR_USER`, `drive` stops |
 
 A classification can only raise facts; it can never remove an approved pair.
 
@@ -473,9 +485,11 @@ Recovery differs by code:
   candidate. No `RETRY` is needed.
 - `security_review_stale` needs an owner `RETRY` and a new independent review,
   never a free refresh.
-- A recorded `REAPPROVAL` is permanent for the run: `S.security.reapproval` is never
-  cleared, and a new START digest yields `approval_mismatch`. Recovery is a new run
-  (re-init) with a new plan.
+- A recorded `REAPPROVAL` is permanent for the run, with one exception: a technical deviation
+  (`deviate`) whose paths cover its WHOLE basis of out-of-plan paths clears it and keeps it in the
+  deviation record (ASTF-133). Any other latch (a catalog digest change, a path the deviation does
+  not cover) is never cleared, and a new START digest yields `approval_mismatch`. Recovery is a
+  new run (re-init) with a new plan.
 
 Any change to the bytes of a valid `controls.json` gives a new catalog digest, which
 makes in-flight policy-2 runs stale or `REAPPROVAL` by design; a missing, unreadable or

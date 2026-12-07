@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { gate, drive } from './run-engine.mjs';
-import { POSIX, fixture, runStateEvents, waitUntil, passReview, failReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, runStateEvents, waitUntil, passReview, failReview, replaceOwedRepairs } from './engine-test-fixture.mjs';
 import { WORKER_FAILURE_BOUND_MS, writeBeforeTimer } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -63,8 +63,9 @@ function assertForgeRefusedOwnerHonoured(fx) {
   refused(r, 'retry_unauthorized');
   assert.equal(r.out.judgment_point, true, 'an untrusted authority line is a judgment point');
   assert.ok(untrusted(fx).some(e => e.event === 'RETRY' && e.review_execution === 'rx-2'), JSON.stringify(fx.readState().authority));
+  const rows = replaceOwedRepairs(fx); // ASTF-133: a RETRY never cancels an owed repair; a deviation replaces it first
   fx.appendRunState(OWNER);
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'the owner RETRY appended while nothing dispatched is live is honoured');
+  ok(fx.gate('review', { ...passReview('rx-2', fx.candidate()), ...rows }), 'the owner RETRY appended while nothing dispatched is live is honoured');
 }
 
 // ------------------------------------------------------------------ H forged authority, one row per entry point

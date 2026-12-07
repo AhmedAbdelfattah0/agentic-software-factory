@@ -26,7 +26,7 @@ import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { drive } from './run-engine.mjs';
 import { groupAlive } from './engine-io.mjs';
-import { POSIX, fixture, waitUntil, passReview, failReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, waitUntil, passReview, failReview, replaceOwedRepairs } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -117,8 +117,9 @@ for (const [path, how, plant] of ROWS) {
     assert.equal(post.out.judgment_point, true, 'an untrusted authority line is a judgment point');
     assert.equal(r.status, 2, `the planting command is refused: ${r.stdout}${r.stderr}`);
     assert.ok(pre.out?.judgments?.some(j => j.code === 'run_state_malformed'), `a block with a hidden line break is rejected: ${pre.stdout}`);
+    const rows = replaceOwedRepairs(fx); // ASTF-133: a RETRY never cancels an owed repair; a deviation replaces it first
     fx.appendRunState(OWNER);
-    ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'a distinct owner RETRY appended while nothing dispatched is live is honoured');
+    ok(fx.gate('review', { ...passReview('rx-2', fx.candidate()), ...rows }), 'a distinct owner RETRY appended while nothing dispatched is live is honoured');
   });
 }
 

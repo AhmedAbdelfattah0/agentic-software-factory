@@ -28,7 +28,7 @@ const END = '<!-- RUN-STATE:END -->';
 const LIVE = ['intent', 'launched', 'running', 'unknown'];
 /** Coded refusals a CLI command may print as `run-engine: <code>: ...` with exit 1 (P11). */
 // D11: `retry_cap` is gone (a mark is never refused by a count), so an exit naming it is a P11 violation.
-const EXIT1_REFUSALS = ['mark_refused', 'approval_mismatch', 'dag_mismatch',
+const EXIT1_REFUSALS = ['mark_refused', 'mark_obligation_owed', 'approval_mismatch', 'dag_mismatch',
   'run_mismatch', 'run_state_malformed', 'lock_held', 'lock_foreign_host', 'lock_malformed'];
 const AUTHORITY = ['START', 'DAG_BOUND', 'RETRY'];
 const hex = (b) => createHash('sha256').update(b).digest('hex');

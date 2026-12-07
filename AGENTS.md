@@ -510,8 +510,7 @@ developing:
 |---|---|
 | REVIEW accepts at most one consolidated repair batch and one targeted confirmation; a failed confirmation is the result | §12.8–12.12: per underlying finding, at most two repair rounds with the same approach; the third occurrence triggers root cause analysis and a changed approach; genuinely new findings continue to be fixed |
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
-| A Design Contract expansion always returns to human approval | §7.1–7.3, §18.7: technical expansion within the approved objective is autonomous; approval is reserved for material business changes, new external authorization and destructive actions on protected user resources |
-| An Integration Contract drift returns to human approval; an explicitly authorized retry gets a new REVIEW execution ID | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
+| An Integration Contract drift returns to human approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work, not a change of the pinned Integration Contract artifact, whose digest the BUILD join verifies | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
 | Reciprocal PLAN debate is the default for every plan, skipped only with an owner exception | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
 | The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules (the engine's security and test-kind waivers and its unit clear were removed in ASTF-133; their legacy lines authorize nothing) | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
@@ -645,9 +644,12 @@ and a hung one cannot be told apart; the round keeps waiting. A missing Codex se
 
 In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
 one targeted confirmation. Read-only checks and compact append-only execution
-events spend neither limit. A Design Contract expansion always returns to human
-approval (re-entering Plan Mode and presenting the revised plan with `ExitPlanMode`,
-never a chat reply) rather than being disguised as a repair.
+events spend neither limit. A necessary technical path outside the Design Contract, a replaced
+approach or corrective work the plan omitted is a recorded technical deviation
+(`run-engine.mjs deviate`, ASTF-133): engine state bound to the approved objective, a trusted actor
+class and the candidate, never an edit of the plan, START or DAG, and reviewed with a mandatory
+purpose-vs-objective row. Only a change of the approved business objective re-enters Plan Mode and
+is presented with `ExitPlanMode` (never a chat reply).
 
 It is also a **delegator**: it owns the workflow and routes every
 language/framework judgment to the code-quality family and to the repo's own

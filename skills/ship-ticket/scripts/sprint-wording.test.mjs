@@ -77,6 +77,11 @@ test('M1: a dependent ticket is planned up front and approved once; waiting is a
   has(sprint, 'A dependent ticket is planned up front in the same unified plan and approved in the same single approval, with its START written like the others.');
   has(sprint, 'Its state is `waiting` until its dependency holds (`dep_mode`); it then runs automatically with the approved plan as is (`waiting` is an execution state, not an approval state).');
   has(sprint, 'the ticket returns to the owner for reapproval.');
+  // ASTF-133: only an objective change returns to the owner; a technical adjustment is a recorded deviation
+  has(sprint, 'If the approved business objective can no longer be met as approved after the merge (a material change to requirements or product behaviour), the ticket returns to the owner for reapproval.');
+  has(sprint, 'A technical adjustment inside the objective (a write set, an approach, corrective work) is a recorded deviation (`run-engine.mjs deviate`) and the ticket continues; it never needs reapproval.');
+  has(sprint, 'A change of the pinned Integration Contract artifact is not a deviation: the BUILD join verifies its digest, and its drift still returns to approval.');
+  assert.ok(!sprint.includes('a material change to requirements, scope, contract or security'), 'contract and scope adjustments are no longer reapproval causes');
   has(sprint, 'A ticket whose plan cannot be written before its dependency exists is not plannable in the batch and needs its own plan approval later.');
   has(plan, 'A dependent ticket is planned UP FRONT, in the same unified plan and the same single approval, with its START written like the others.');
   has(plan, '`waiting` is an execution state, not an approval state.');

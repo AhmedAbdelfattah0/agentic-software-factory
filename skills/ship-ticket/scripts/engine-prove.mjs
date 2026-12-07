@@ -443,6 +443,12 @@ function completedGeneration(S, candidate) {
     && S.early_checks.candidate_id === candidate && S.local_proof?.generation === g.id ? g : null;
 }
 
+/**
+ * The pre-review prove predicate shared with engine-accepted `next` (Codex-2, N8): a completed, successful generation of `candidate`
+ * whose early checks passed and whose proof names it. proveRefusal checks this, then the inputs (environment) still hold.
+ */
+export const earlyChecksPassed = (S, candidate) => Boolean(completedGeneration(S, candidate)) && EARLY_OK.includes(S.early_checks?.result) && proven(S, candidate);
+
 /** Review (original or confirmation): refused unless a prove of this candidate passed and its inputs still hold. Null when it did. */
 export async function proveRefusal(E, candidate, hooks) {
   const S = E.S, ec = S.early_checks, why = [], g = S.prove_generation;

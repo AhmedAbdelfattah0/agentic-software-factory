@@ -466,6 +466,18 @@ test('T6 hard stops: run mismatch, a candidate moved after review (RETRY authori
     assert.equal(n.out.stop_class, 'owner');
     writeFileSync(file, before);
   }
+  // ASTF-133: an edit of the approved objective (the narrative) or the DAG bytes still stops above; a technical deviation takes the
+  // recorded route instead: engine state only, the plan and DAG bytes untouched, and no binding stop follows it
+  const planBytes = readFileSync(fx.planFile), dagBytes = readFileSync(fx.dagFile);
+  const file = join(fx.root, 'deviation.json');
+  writeFileSync(file, JSON.stringify({ id: 'dev-1', objective: fx.readState().plan_digest, authorized_by: 'factory', node: 'a', paths: ['src/helper.txt'],
+    reason: 'a helper the approved objective needs' }));
+  ok(fx.cli('deviate', { input: file }));
+  assert.deepEqual([readFileSync(fx.planFile), readFileSync(fx.dagFile)], [planBytes, dagBytes]);
+  const after = drive(fx);
+  assert.ok(!after.r.out.judgments.some(j => ['approval_mismatch', 'dag_mismatch'].includes(j.code)), after.r.stdout);
+  const n = next(fx, { last: after.file });
+  assert.ok(!['approval_mismatch', 'dag_mismatch'].includes(n.out?.code), n.stdout);
 });
 
 test('T6 a state committed between the two state reads (around status) is refused as state_moved, never mixed', { skip: WIN_SKIP }, async (t) => {
@@ -510,6 +522,11 @@ test('T6 a cancelled RED-bearing node owes no RED: next goes on to review instea
   mkdirSync(join(fx.repo, 'spec'), { recursive: true });
   writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), SPEC);
   ok(fx.cli('init', { dag: fx.dagFile }));
+  // ASTF-133: a classed run refuses this cancellation (mark_obligation_owed, run-engine-deviation.test.mjs E7); the reader's handling of
+  // a cancelled RED node is pinned on a legacy run (authority_model 1), where the mark is still accepted
+  const refusedMark = fx.cli('mark', { node: 'r', transition: 'pending->cancelled', reason: 'descoped by the owner' });
+  assert.match(refusedMark.stderr, /mark_obligation_owed/);
+  fx.editState((S) => { delete S.authority_model; });
   ok(fx.cli('mark', { node: 'r', transition: 'pending->cancelled', reason: 'descoped by the owner' }));
   const d = drive(fx);
   assert.equal(d.r.out.outcome, 'done');

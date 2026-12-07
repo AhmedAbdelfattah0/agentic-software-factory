@@ -82,7 +82,9 @@ concurrently, then join once:
   out-of-plan path (REAPPROVAL).
   The pre-REVIEW run is recorded in the PROVE event as
   `scope: {outcome, material[], record_sha}` (`record_sha` is the sha256 of the
-  record it printed), and the PR body lists the supporting and flagged paths.
+  record it printed), and the PR body lists the supporting and flagged paths and every
+  recorded technical deviation (from engine state: id, actor, paths, corrective work, reason;
+  the scope record lists its paths as class `deviation`, ASTF-133).
   Use the run's base as `--base` and, on an engine run, the bound DAG as `--dag`.
   The scope is the approved fenced `scope-contract` block; a contract or mode
   change is a plan change, re-approved through `ExitPlanMode`, never an edit at
@@ -90,7 +92,9 @@ concurrently, then join once:
   restated. The check does not prove what the
   owner saw or authorize execution: native ExitPlanMode approval given on a qualified
   approval surface remains mandatory, and without it SHIP reports `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build`.
-  At SHIP, exit 1 is **WAIT_FOR_USER** (a Design Contract expansion needs
+  At SHIP, exit 1 is **WAIT_FOR_USER** (a material path is neither planned nor a recorded
+  deviation: a path the objective needs is recorded with `deviate`, which invalidates the review
+  (the deviation authorizes one fresh original review of the combined candidate); anything else is business scope and needs
   re-approval); exit 2 or 3 means fix the input and rerun, and never commit
   meanwhile. A refusal leaves any earlier record in place by design; it is never
   read as evidence.
