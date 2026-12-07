@@ -758,16 +758,16 @@ const claimsLeft = (dir) => { try { return readdirSync(join(journalPaths(join(di
 const opOf = (J, key) => Object.values(J.ops).find((o) => o.op === 'merge' && o.ticket === key);
 
 test('act claim: two (and three) same-base tickets green in the SAME tick: exactly one merge, every other one prevented base_moved; no claim residue, no Block (POSIX; skipped on Windows)', { skip: SKIP, timeout: 900000 }, async (t) => {
-  for (let i = 0; i < 20; i++) {
+  // one end-to-end run each for two and three tickets (the interleavings are decided deterministically by the claim tests below)
+  {
     const { dir } = await sharedWave(t, [{ key: 'T1', shared: true }, { key: 'T2', shared: true }]);
     const J = await runWith(dir, 8);
     const outcomes = ['T1', 'T2'].map((k) => J.ship_ready[k]?.merge).sort();
-    assert.deepEqual(outcomes, ['merged', 'prevented'], `run ${i}: ${JSON.stringify(J.ship_ready)}`);
+    assert.deepEqual(outcomes, ['merged', 'prevented'], JSON.stringify(J.ship_ready));
     const loser = ['T1', 'T2'].find((k) => J.ship_ready[k].merge === 'prevented');
-    assert.ok(J.ship_ready[loser].failures.some((f) => f.code === 'base_moved'), `run ${i}: ${JSON.stringify(J.ship_ready[loser])}`);
-    assert.equal(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1, `run ${i}: one merge call`);
-    assert.deepEqual([J.blocked, claimsLeft(dir)], [{}, []], `run ${i}`);
-    rmSync(dir, { recursive: true, force: true });
+    assert.ok(J.ship_ready[loser].failures.some((f) => f.code === 'base_moved'), JSON.stringify(J.ship_ready[loser]));
+    assert.equal(Object.values(perTicketMerges(dir)).reduce((a, b) => a + b, 0), 1, 'one merge call');
+    assert.deepEqual([J.blocked, claimsLeft(dir)], [{}, []]);
   }
   const { dir } = await sharedWave(t, [{ key: 'T1', shared: true }, { key: 'T2', shared: true }, { key: 'T3', shared: true }]);
   const J = await runWith(dir, 10);
@@ -836,6 +836,49 @@ test('act claim: an unparseable (empty/partial) claim is held by an unknown live
   mkdirSync(dirname(c), { recursive: true }); writeFileSync(`${c}.99999.deadbeef.tmp`, JSON.stringify({ input: '/gone', head: HEAD, ticket: 'T9' }));
   const J = await runWith(dir, 6);
   assert.deepEqual([J.ship_ready.T1?.merge, existsSync(c)], ['merged', false]);
+});
+
+test('act claim release, by holder state: only a holder that sent nothing or is settled loses its claim; an unreadable claim and a temp file are never touched', async (t) => {
+  const { releaseClaims } = await import('./merge-ops.mjs');
+  const d = tmp(t, 'mo-release-'), path = join(d, 'merge-claims', 'x.claim');
+  mkdirSync(dirname(path), { recursive: true });
+  const holder = (over) => ({ o1: { op: 'merge', files: { input: '/in/T1' }, ...over } });
+  const kept = (content, ops) => { writeFileSync(path, content); releaseClaims({ paths: { dir: d }, doc: { ops } }); return existsSync(path); };
+  const claim = JSON.stringify({ input: '/in/T1', head: HEAD, ticket: 'T1' });
+  for (const [why, ops, want] of [
+    ['no holder op in the journal', {}, false],
+    ['another op\'s input only', holder({ state: 'acted', files: { input: '/in/T9' } }), false],
+    ['settled (recorded)', holder({ state: 'recorded' }), false],
+    ['re-armed after a wait', holder({ state: 'intent', wait: { cause: 'x' } }), false],
+    ['re-armed after named failures', holder({ state: 'intent', failures: [] }), false],
+    ['a fresh intent about to launch', holder({ state: 'intent' }), true],
+    ['a relaunched intent with a live pid', holder({ state: 'intent', pid: 4242, wait: { cause: 'x' } }), true],
+    ['running (acted)', holder({ state: 'acted', pid: 4242 }), true],
+    ['ambiguous (a possibly-sent merge)', holder({ state: 'ambiguous' }), true],
+  ]) assert.equal(kept(claim, ops), want, why);
+  for (const content of ['', '{"input":"/w', '{}', 'null']) assert.equal(kept(content, holder({ state: 'recorded' })), true, `unreadable claim ${JSON.stringify(content)}`);
+  rmSync(path);
+  writeFileSync(`${path}.99999.deadbeef.tmp`, claim);
+  releaseClaims({ paths: { dir: d }, doc: { ops: {} } });
+  assert.deepEqual(readdirSync(join(d, 'merge-claims')), ['x.claim.99999.deadbeef.tmp']);
+});
+
+test('act claim interleaving: a sibling that claims while the holder runs, or is ambiguous, waits across every settle and wins only after the holder is settled', async (t) => {
+  const { takeClaim, releaseClaims } = await import('./merge-ops.mjs');
+  const d = tmp(t, 'mo-interleave-'), path = join(d, 'merge-claims', 'x.claim');
+  const take = (k) => takeClaim({ claim: path, head_sha: 'h', ticket: { key: k } }, `/in/${k}`);
+  const settle = (state) => releaseClaims({ paths: { dir: d }, doc: { ops: { o1: { op: 'merge', files: { input: '/in/T1' }, state } } } });
+  assert.equal(take('T1').ok, true);
+  for (const state of ['acted', 'ambiguous']) {
+    settle(state);
+    const r = take('T2');
+    assert.equal(r.ok, false, state);
+    assert.match(r.reason, /of T1 onto/);
+    assert.equal(take('T1').ok, true, `${state}: the holder keeps its own claim`);
+  }
+  settle('recorded');
+  assert.equal(take('T2').ok, true);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).ticket, 'T2');
 });
 
 test('act claim exclusivity across PROCESSES (runs on every platform: no process groups): exactly one of 12 concurrent claimants wins, every loser reads the winner, no temp left; the publish is a link', { timeout: 300000 }, async (t) => {

@@ -14,6 +14,7 @@ import * as EVAL from '../../vapt/controls.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs'; // test-only parity check; the module itself imports no engine file
 import { scoreSelector } from '../../vapt/fixtures/selector.mjs';
 import * as OB from './security-obligations.test-helper.mjs';
+import { requiredArtifacts } from './stage-obligations.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 const GC = OB.gated();
 
@@ -406,6 +407,18 @@ test('reassess: an out-of-contract path forces REAPPROVAL; the same path inside 
   assert.equal(ok(rea(sel, { changed: { contract_paths: ['src/*.ts'], files: [{ path: 'src/x/a.ts' }] } })).outcome, 'REAPPROVAL', '* stays in one segment');
   const inv = { surfaces: [surf('A', 'request-handler', 'src/a.ts'), surf('Z', 'rendering-sink', 'lib/z.ts')] };
   assert.equal(ok(rea(sel, { inventory: inv })).outcome, 'REAPPROVAL', 'an inventory surface outside the contract');
+});
+
+test('[D5] a ui run\'s contract holds its parity artifact literally: every lookalike path is out-of-plan-path (REAPPROVAL)', () => {
+  const sel = approvedSyn(), PARITY = '.specs/design-parity/T-1.md';
+  const at = (path) => ok(rea(sel, { changed: { contract_paths: ['src/a.ts', ...requiredArtifacts(['ui'], 'T-1')], files: [{ path: 'src/a.ts' }, { path }] } }));
+  assert.equal(at(PARITY).outcome, 'UNCHANGED', 'the control: the artifact itself is inside the contract');
+  for (const path of [`${PARITY}/inner.md`, '.specs/design-parity/T-1xmd', `${PARITY}x`, '.specs/design-parity/T-1.mdx', `${PARITY}/x`,
+    '.specs/design-parity/T-1.json', '.specs/reviews/T-1.md', 'docs/outside.md']) {
+    const r = at(path);
+    assert.equal(r.outcome, 'REAPPROVAL', path);
+    assert.deepEqual(r.reapproval_basis, [{ kind: 'out-of-plan-path', path }], path);
+  }
 });
 
 test('reassess: a catalog digest change forces REAPPROVAL', () => {

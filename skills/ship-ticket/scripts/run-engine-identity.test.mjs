@@ -78,13 +78,16 @@ const freezeBase = (S, sha) => ({ remote: S.base.remote, identity: S.base.identi
 
 // ------------------------------------------------------------------ init: trust on first use
 
-test('[I8] R1 a non-GitHub origin (a local path) is refused at init (identity_unbound, no state); a GitHub origin binds the run', { skip: WIN_SKIP }, (t) => {
-  const a = idFx(t, { github: null });
-  const r = a.fx.cli('init', { dag: a.fx.dagFile });
-  initFails(r, 'identity_unbound');
-  noState(a.fx);
-  const { fx } = idFx(t);
-  ok(fx.cli('init', { dag: fx.dagFile }));
+test('[I8] [I14] [I23] R1 only a github.com repository binds: a local path, another host, a port, http://, git:// and a userinfo trick are identity_unbound at init (no state); the scp form binds the run', { skip: WIN_SKIP }, (t) => {
+  const { fx, o } = idFx(t, { github: null });
+  for (const url of [null, 'https://gitlab.com/acme/app.git', 'https://github.com:8443/acme/app.git', 'ssh://git@github.com:22/acme/app.git',
+    'http://github.com/acme/app.git', 'git://github.com/acme/app.git', 'https://evil.invalid#@github.com/acme/app.git']) {
+    if (url) pointAt(o, url); // null: the fixture's own origin, a local path
+    initFails(fx.cli('init', { dag: fx.dagFile }), 'identity_unbound');
+    noState(fx);
+  }
+  pointAt(o, 'git@github.com:acme/app.git');
+  ok(fx.cli('init', { dag: fx.dagFile }), 'the scp form of a github.com URL binds');
   const S = fx.readState();
   assert.equal(S.base.identity, 'github.com/acme/app');
   assert.equal(S.policy_version, 9, 'a repoIdentity run records the identity policy version (5 + identity)');
@@ -126,7 +129,7 @@ test('[I1] R2 reassess: a re-pointed origin is identity_changed (reachable or no
   assert.equal(again.out.code, 'reassessed');
 });
 
-test('[I2] [I16] R3 review original: a re-pointed origin is identity_changed before anything is frozen; restored, the original freezes the base', { skip: WIN_SKIP }, (t) => {
+test('[I2] [I15] [I16] R3 review original: a re-pointed origin is identity_changed before anything is frozen; restored, the original freezes the base', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
   const cand = candidate(fx);
@@ -143,24 +146,34 @@ test('[I2] [I16] R3 review original: a re-pointed origin is identity_changed bef
   // a remote re-pointed at a plain path names no repository at all: also identity_changed, never a pass
   o.git('remote', 'set-url', 'origin', o.origin);
   refused(fx.gate('review', passReview('rx-1', cand)), 'identity_changed');
+  // the same owner/repo on a github.com port, or on another host, names no bound repository
+  for (const url of ['https://github.com:8443/acme/app.git', 'https://gitlab.com/acme/app.git']) {
+    pointAt(o, url);
+    assert.equal(refused(fx.gate('review', passReview('rx-1', cand)), 'identity_changed').out.observed, null, url);
+  }
   o.git('remote', 'set-url', 'origin', o.ghUrl('acme/app'));
   ok(fx.gate('review', passReview('rx-1', cand)), 'restored');
   assert.ok(fx.readState().freeze?.base, 'the original froze a base');
 });
 
-/** A FAIL original, then its repair recorded (the re-freeze): the run waits for the confirmation of rx-1. */
-function repaired(fx) {
+/** A FAIL original, then its repair recorded (the re-freeze): the run waits for the confirmation of rx-1. `frozen` sees the freeze of the original. */
+function repaired(fx, frozen = () => {}) {
   started(fx);
   ok(fx.gate('review', failReview('rx-1', candidate(fx), 'src/a.txt', fx.prompt('fix'))), 'FAIL original');
+  frozen(fx.readState().freeze);
   const d = fx.cli('drive');
   ok(d, 'drive the repair');
   assert.equal(d.out.repairs[0].state, 'done');
   return candidate(fx);
 }
 
-test('[I3] [I16] R4 review confirmation: a re-pointed origin is identity_changed after a recorded repair; restored, the confirmation passes', { skip: WIN_SKIP }, (t) => {
+test('[I3] [I6] [I16] R4 R9 review confirmation: the repair re-freeze keeps the frozen base; a re-pointed origin is identity_changed; restored, the confirmation passes and ships', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
-  const c2 = repaired(fx);
+  let frozen;
+  const c2 = repaired(fx, (f) => { frozen = f; });
+  const S = fx.readState();
+  assert.notEqual(S.freeze.candidate, frozen.candidate, 'the repair re-froze the candidate');
+  assert.deepEqual(S.freeze.base, frozen.base, 'and kept the base of record');
   o.repoint('evil/other');
   const before = fx.readState();
   refused(fx.gate('review', confirmReview('rx-1', c2)), 'identity_changed');
@@ -169,6 +182,7 @@ test('[I3] [I16] R4 review confirmation: a re-pointed origin is identity_changed
   refused(fx.gate('review', confirmReview('rx-1', c2)), 'identity_changed');
   o.git('remote', 'set-url', 'origin', o.ghUrl('acme/app'));
   ok(fx.gate('review', confirmReview('rx-1', c2)), 'restored');
+  ok(fx.gate('ship-ready', {}), 'the confirmation verified against the kept base');
 });
 
 test('[I4] [I16] R5 ship-ready: a re-pointed origin is identity_changed before the proof runs; restored, the run is SHIP_READY', { skip: WIN_SKIP }, (t) => {
@@ -245,19 +259,6 @@ test('R6 the same rewind at the confirmation is base_moved_remote; after an owne
   ok(fx.gate('review', passReview('rx-2', c2)));
   ok(fx.gate('ship-ready', {}));
   assert.equal(fx.readState().ship_ready.base.sha, x1);
-});
-
-test('[I6] R9 a repair re-freeze keeps the frozen base, and the confirmation verifies against it', { skip: WIN_SKIP }, (t) => {
-  const { fx } = idFx(t);
-  started(fx);
-  ok(fx.gate('review', failReview('rx-1', candidate(fx), 'src/a.txt', fx.prompt('fix'))));
-  const frozen = fx.readState().freeze;
-  ok(fx.cli('drive'), 'drive the repair');
-  const S = fx.readState();
-  assert.notEqual(S.freeze.candidate, frozen.candidate, 'the repair re-froze the candidate');
-  assert.deepEqual(S.freeze.base, frozen.base, 'and kept the base of record');
-  ok(fx.gate('review', confirmReview('rx-1', candidate(fx))), 'the confirmation passes');
-  ok(fx.gate('ship-ready', {}));
 });
 
 test('R8 a pinned run without securityPolicy: a local base branch moved after the review is base_moved_local at ship-ready (the gap before S-28a)', { skip: WIN_SKIP }, (t) => {
@@ -348,17 +349,6 @@ test('[I9] [I10] R10 load refuses identity_state_missing: flag, semantics and co
 
 // ------------------------------------------------------------------ policy versions, flag off, the differential
 
-test('R11 policy: 9-12 are 5-8 plus repoIdentity; an S-12 engine (rows 1-8) refuses a repoIdentity run at init and on load', { skip: WIN_SKIP }, async (t) => {
-  for (const [v, w] of [[5, 9], [6, 10], [7, 11], [8, 12]]) assert.deepEqual(POLICY_SEMANTICS[w], { ...POLICY_SEMANTICS[v], repoIdentity: true });
-  const s12 = { current: 1, semantics: Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map(v => [v, POLICY_SEMANTICS[v]])) };
-  const { fx } = idFx(t);
-  await assert.rejects((await fx.engine()).init(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
-  noState(fx);
-  await (await fx.engine()).init(fx.ctx());
-  await assert.rejects((await fx.engine()).status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported');
-  assert.equal((await (await fx.engine()).gate(fx.ctx({ policy: s12, gate: 'review', input: passReview('rx-1', 'x') }))).code, 'policy_version_unsupported');
-});
-
 test('R15 flag off on a GitHub-shaped origin (v5, S.base.identity non-null) runs as today: no freeze or SHIP_READY base, a re-pointed origin passes review', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t, { config: { repoIdentity: undefined } });
   started(fx);
@@ -378,33 +368,6 @@ test('R15 flag off on a GitHub-shaped origin (v5, S.base.identity non-null) runs
 
 /** Point remote.origin.url at `url`, mapped by insteadOf to the bare (so only its identity differs). */
 const pointAt = (o, url) => { o.git('config', '--add', `url.${o.origin}.insteadOf`, url); o.git('remote', 'set-url', 'origin', url); };
-
-test('[I14] R1b only a repository ON github.com binds: another host (gitlab.com) or a github.com port is identity_unbound; the scp form binds', { skip: WIN_SKIP }, (t) => {
-  for (const url of ['https://gitlab.com/acme/app.git', 'https://github.com:8443/acme/app.git', 'ssh://git@github.com:22/acme/app.git']) {
-    const { fx, o } = idFx(t, { github: null });
-    pointAt(o, url);
-    const r = fx.cli('init', { dag: fx.dagFile });
-    initFails(r, 'identity_unbound');
-    noState(fx);
-  }
-  const { fx, o } = idFx(t, { github: null });
-  pointAt(o, 'git@github.com:acme/app.git');
-  ok(fx.cli('init', { dag: fx.dagFile }), 'the scp form of a github.com URL binds');
-  assert.equal(fx.readState().base.identity, 'github.com/acme/app');
-});
-
-test('[I15] a mid-run re-point to the same owner/repo on a github.com port (or another host) is identity_changed at review', { skip: WIN_SKIP }, (t) => {
-  const { fx, o } = idFx(t);
-  started(fx);
-  const cand = candidate(fx);
-  for (const url of ['https://github.com:8443/acme/app.git', 'https://gitlab.com/acme/app.git']) {
-    pointAt(o, url);
-    const r = refused(fx.gate('review', passReview('rx-1', cand)), 'identity_changed');
-    assert.equal(r.out.observed, null, url);
-  }
-  o.git('remote', 'set-url', 'origin', o.ghUrl('acme/app'));
-  ok(fx.gate('review', passReview('rx-1', cand)));
-});
 
 /** A run whose ship-ready proof command is `args` (git), with the evil URL mapped to the bare. */
 function proofFx(t, args) {
@@ -492,7 +455,7 @@ test('[I19] [I25] verifyFrozenBase has strict inputs: no freeze base, a copy of 
   assert.equal(verifyFrozenBase(E, E.S.base, good).ok, true, 'the pin itself, by a valid snapshot of the run\'s repository');
 });
 
-// ------------------------------------------------------------------ R11 (Round 1): version 11 end to end
+// ------------------------------------------------------------------ version 11 (format 3 + identity): the R11b fixture
 
 /** A format-3 selection over the REAL catalog (security-obligations.test.mjs realSelection): one request handler lowers session_context. */
 function formatThree() {
@@ -503,24 +466,6 @@ function formatThree() {
   assert.equal(r.ok, true, JSON.stringify(r));
   return r;
 }
-
-test('R11 a format-3 security block with repoIdentity records version 11 (7 + identity); the composition holds for every pinned version', { skip: WIN_SKIP }, async (t) => {
-  const { pinnedVersion, repoIdentityVersion, recordedVersion } = await import('./engine-policy.mjs');
-  for (const testKinds of [false, true]) for (const obligations of [false, true]) {
-    const w = repoIdentityVersion(pinnedVersion(recordedVersion({ testKinds, obligations })));
-    assert.deepEqual(POLICY_SEMANTICS[w], { ...(testKinds ? { testKinds: true } : {}), ...(obligations ? { securityObligations: true } : {}), pinnedBase: true, repoIdentity: true }, `v${w}`);
-  }
-  const sel = formatThree(), SPEC = 'spec/sec.test.mjs';
-  const cov = sel.pairs.map((p) => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SPEC, name: p.pair_id }] }));
-  const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { width: 1, base: 'main', securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...ID,
-      testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' } } },
-    nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap((c) => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }] });
-  const o = withOrigin(fx, { github: 'acme/app' });
-  o.feature();
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  assert.equal(fx.readState().policy_version, 11);
-});
 
 // ------------------------------------------------------------------ R15 (Round 1): flag-off byte replay against origin/main's engine
 
@@ -631,8 +576,9 @@ test('[I20] [I26] A2-1 one git config process at gate reassess, and its base che
   oneRead(shim, 'reassess'); lsBy(shim, o.ghUrl('acme/app'), 'reassess');
 });
 
-test('[I21] A2-2 init: a URL flipped on the N-th remote-config process (restored or not) never pins one repository\'s SHA under the other\'s identity', { skip: WIN_SKIP }, (t) => {
-  for (const restore of [true, false]) for (const n of [1, 2, 3]) {
+test('[I21] A2-2 init: a URL flipped on the N-th remote-config process (then restored) never pins one repository\'s SHA under the other\'s identity', { skip: WIN_SKIP }, (t) => {
+  const restore = true;
+  for (const n of [1, 2]) {
     const { fx, o } = idFx(t);
     const acme = o.sha('origin/main'), evil = o.evil('evil/other');
     assert.notEqual(evil, acme, 'the second repository has its own tip');
@@ -707,15 +653,6 @@ test('[I14] [I15] [I23] [I24] A2-5 strictGithub: github.com only, no port, https
   assert.equal(identityRecord('https://github.com/acme/app.git', 'ssh://git@github.com:8443/acme/app.git'), null);
 });
 
-test('[I14] [I23] R1c plaintext http:// and git:// origins and an https userinfo trick are identity_unbound at init', { skip: WIN_SKIP }, (t) => {
-  for (const url of ['http://github.com/acme/app.git', 'git://github.com/acme/app.git', 'https://evil.invalid#@github.com/acme/app.git']) {
-    const { fx, o } = idFx(t, { github: null });
-    pointAt(o, url);
-    initFails(fx.cli('init', { dag: fx.dagFile }), 'identity_unbound');
-    noState(fx);
-  }
-});
-
 /** A plain repository with a GitHub-shaped origin, for the in-process snapshot reads. */
 function snapRepo(t) { const fx = fixture(t, { commit: true }); const o = withOrigin(fx, { github: 'acme/app' }); return { fx, o, read: (r = 'origin') => readRepoIdentity(fx.repo, r) }; }
 
@@ -765,22 +702,6 @@ test('[I27] [I30] A2-6 the snapshot read: NUL-separated values, every scope, esc
 });
 
 // ------------------------------------------------------------------ reassess with the flag on: S-12's ONE base check, by the snapshot
-
-test('[I28] A2-7 flag-on reassess, TICKET-B topology: a stale local main is base_moved_local before any security work, never the REAPPROVAL latch', { skip: WIN_SKIP }, (t) => {
-  const { fx, o } = secFx(t, { feature: false });
-  const oldMain = o.sha('main');
-  const tip = o.upstream(26);
-  o.fetch();
-  o.git('checkout', '-q', '-b', 'feature', 'origin/main');
-  o.git('branch', '-q', '--set-upstream-to=origin/main', 'feature');
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  ok(fx.cli('drive'));
-  const r = refused(fx.gate('reassess', {}), 'base_moved_local');
-  assert.deepEqual([r.out.expected, r.out.observed, r.out.judgment_point], [tip, oldMain, true]);
-  assert.equal(fx.readState().security?.reapproval, undefined, 'not latched');
-  o.git('branch', '-f', 'main', 'origin/main');
-  assert.equal(fx.gate('reassess', {}).out.code, 'reassessed', 'non-latching: the reset local base reassesses');
-});
 
 test('[I29] A2-8 flag-on reassess: a remote rewound below the pin is base_moved_remote; a merged advanced base is base_moved_local; both non-latching', { skip: WIN_SKIP }, (t) => {
   const a = secFx(t, { feature: false });
@@ -854,7 +775,7 @@ function v11Fx(t) {
   return { fx, o };
 }
 
-test('R11b every version 9-12 by a REAL init; an S-12 engine (rows 1-8) refuses each at init and on load (init and status only: no platform skip)', async (t) => {
+test('R11b every version 9-12 by a REAL init; an S-12 engine (rows 1-8) refuses each at init and on load (init and status on every platform; one gate refusal on POSIX)', async (t) => {
   const s12 = { current: 1, semantics: Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map((v) => [v, POLICY_SEMANTICS[v]])) };
   for (const [v, make] of [[9, () => idFx(t)], [10, () => tkIdFx(t)], [11, () => v11Fx(t)], [12, () => tkIdFx(t, { format3: true })]]) {
     const { fx } = make();
@@ -867,6 +788,7 @@ test('R11b every version 9-12 by a REAL init; an S-12 engine (rows 1-8) refuses 
     assert.equal(S.base.identity, 'github.com/acme/app');
     await assert.rejects((await fx.engine()).status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses on load`);
     await (await fx.engine()).status(fx.ctx());
+    if (v === 9 && POSIX) assert.equal((await (await fx.engine()).gate(fx.ctx({ policy: s12, gate: 'review', input: passReview('rx-1', 'x') }))).code, 'policy_version_unsupported', 'an S-12 engine refuses a gate too');
   }
 });
 

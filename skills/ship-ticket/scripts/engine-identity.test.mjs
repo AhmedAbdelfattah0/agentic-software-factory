@@ -8,7 +8,7 @@ import { POSIX, fixture, withOrigin } from './engine-test-fixture.mjs';
 import { wellFormedFreezeBase, identityStateHolds, identityRefusal, identityStage, IDENTITY_CODES } from './engine-identity.mjs';
 import { strictGithub, identityRecord, validIdentityRecord } from './github-identity.mjs';
 import { validateEngineDag, repoIdentityOn } from './engine-dag.mjs';
-import { POLICY_SEMANTICS, REPO_IDENTITY_VERSION_OF, repoIdentityVersion } from './engine-policy.mjs';
+import { POLICY_SEMANTICS, REPO_IDENTITY_VERSION_OF, repoIdentityVersion, pinnedVersion, recordedVersion } from './engine-policy.mjs';
 
 const SHA = 'a'.repeat(40), MB = 'b'.repeat(40);
 const PIN = { remote: 'origin', identity: 'github.com/acme/app', ref: 'main', sha: SHA, merge_base: MB, pinned_at_seq: 1 };
@@ -67,6 +67,10 @@ test('policy: rows 9-12 are rows 5-8 plus repoIdentity, frozen; 1-8 are unchange
     assert.equal(repoIdentityVersion(Number(v)), w);
   }
   for (const v of [1, 2, 3, 4, 5, 6, 7, 8]) assert.equal(POLICY_SEMANTICS[v].repoIdentity, undefined, `v${v} has no identity flag`);
+  for (const testKinds of [false, true]) for (const obligations of [false, true]) { // the composition holds for every pinned version
+    const w = repoIdentityVersion(pinnedVersion(recordedVersion({ testKinds, obligations })));
+    assert.deepEqual(POLICY_SEMANTICS[w], { ...(testKinds ? { testKinds: true } : {}), ...(obligations ? { securityObligations: true } : {}), pinnedBase: true, repoIdentity: true }, `v${w}`);
+  }
   for (const v of [1, 4, 9, 13, '5', null]) assert.throws(() => repoIdentityVersion(v), (e) => e.code === 'policy_version_unsupported', JSON.stringify(v));
 });
 
