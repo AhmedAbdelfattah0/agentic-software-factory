@@ -1359,7 +1359,7 @@ const notLess = (fresh, old, k) => {
   if (k === 'findings') return list(old).length ? carryFindings(fresh, old) : fresh;
   if (k === 'failed_findings') return union(list(fresh), list(old));
   if (k === 'paths') return union(list(fresh).filter(repoPath), list(old).filter(repoPath));
-  if (k === 'evidence') return union([old, fresh].filter(filled), []).join(' | ') || fresh;
+  if (k === 'evidence') return union([old, fresh].filter(filled).flatMap((x) => x.split(' | ')), []).join(' | ') || fresh;
   if (Object.hasOwn(ROW_KEYS, k ?? '')) {
     const bad = list(old).filter((x) => negative(x));
     if (!bad.length) return fresh;
