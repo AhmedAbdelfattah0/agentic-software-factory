@@ -599,15 +599,16 @@ process.stdin.on('end', () => {
   const cand = /candidate ([0-9a-f]{64})/.exec(prompt)?.[1];
   const devs = JSON.parse(/one row each\): (\[[^\n]*\])/.exec(prompt)?.[1] ?? '[]');
   let out;
+  const flag = (f) => require('fs').existsSync(require('path').join(__dirname, f));
   if (leg === 'primary') out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/a.txt'], reasoned_exclusions: [],
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED',
-    security_outcome: 'PASS', findings: [], overflow: false, outcome: 'PASS',
-    ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: require('fs').existsSync(require('path').join(__dirname, 'fail-rows')) ? 'FAIL' : 'PASS', evidence: 'the purpose judged against the approved objective' })) } : {}) };
+    security_outcome: 'PASS', findings: flag('fail-primary') ? [{ id: 'F1', severity: 'major', path: 'src/a.txt' }] : [], overflow: false, outcome: flag('fail-primary') ? 'FAIL' : 'PASS',
+    ...(devs.length ? { deviation_rows: flag('object-rows') ? { bad: true } : devs.map((id) => ({ id, outcome: flag('fail-rows') ? 'FAIL' : 'PASS', evidence: 'the purpose judged against the approved objective' })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
   else if (leg === 'reconcile') {
     const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
-    out = { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions: [] } };
+    out = { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions: (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix' })) } };
   }
   process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
     : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out) }));
@@ -1135,8 +1136,10 @@ test('Codex-2: the supervisor launches gate prove on a supervised earlyChecks ru
   for (let i = 0; i < 3; i++) { last = await sup.tick(so, deps); for (const o of ops()) if (o.pgid) await waitUntil(() => groupGone(o.pgid), 60000); }
   assert.ok(!ops().some(o => o.op.startsWith('review.')), `no reviewer leg after a failing prove: ${J(ops().map(o => o.op))}`);
   const p = ops().find(o => o.op === 'gate.prove');
-  assert.equal(p.result?.outcome === 'ran' && p.result?.code === 'proved', false, `the prove op recorded its failure: ${J(p.result)}`);
-  assert.ok(last.out.tickets['T-1']?.parked, `the ticket parks visibly: ${J(last.out.tickets)}`);
+  assert.deepEqual([p.result?.outcome, p.result?.exit_code], ['ran', 2], `the prove op ran and was refused (exit 2): ${J(p.result)}`);
+  const note = fx.readState().events.filter((e) => e.type === 'GATE' && e.gate === 'prove').at(-1);
+  assert.deepEqual([note.ok, note.code], [false, 'early_check_failed'], 'the engine recorded the early-check failure');
+  assert.equal(last.out.tickets['T-1']?.parked, 'gate_refused', `the ticket parks visibly on the refusal: ${J(last.out.tickets)}`);
 });
 
 
@@ -1245,4 +1248,81 @@ test('Codex-2: on a supervised run a FAIL row hands the ticket to the owner (aut
   writeFileSync(join(fx.repo, 'src', 'extra.txt'), 'the owner-approved helper');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-owner', predecessor: failed.review_execution, authorized_by: 'owner' });
   ok(fx.gate('review', review(fx, 'rx-owner', [S.deviations[0].id])));
+});
+
+
+// ------------------------------------------------------------------ delta review 4 (one-reviewer rows, malformed rows, the refusal boundary)
+
+/** A real supervised run of `fx` (fake reviewer CLIs), ticking until `done`. */
+async function supervised(t, fx, done, max = 24) {
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '8'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
+  const Jd = () => { try { return JSON.parse(readFileSync(join(so.stateDir, SUP_WAVE, 'journal.json'), 'utf8')); } catch { return null; } };
+  const gone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  const outs = [];
+  for (let i = 0; i < max && !done(Jd()); i++) { outs.push((await sup.tick(so, deps)).out); for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => gone(o.pgid), 60000)); }
+  return { J: Jd(), outs };
+}
+/** A run with one recorded paths-only deviation, driven, ready for a supervised first original; `light`: recorded low + STANDARD (one reviewer). */
+function readyForReview(t, { light = false } = {}) {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
+    nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(deviate(fx, { id: 'dev-r', node: 'a', paths: ['src/r.txt'] }));
+  ok(fx.cli('drive'));
+  if (light) {
+    const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+    const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+    fx.editState((S) => { S.classification = { complexity: 'low', severity: 'STANDARD', base, line, debate_attested: true }; });
+  }
+  return fx;
+}
+const chainOriginal = (fx) => fx.readState().review_chain.findLast((r) => r.kind === 'original');
+
+test('delta 4 (1): a supervised ONE-reviewer original on a run with a deviation reaches the gate with the primary\'s rows and passes', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const fx = readyForReview(t, { light: true });
+  const { J: Jn, outs } = await supervised(t, fx, () => Boolean(chainOriginal(fx)));
+  const rec = chainOriginal(fx);
+  assert.ok(rec, `an original was recorded: ${J(outs.slice(-2))} ${J(Jn?.blocked)}`);
+  assert.equal(Object.values(Jn.ops).filter((o) => o.op === 'review.second').length, 0, 'one reviewer');
+  assert.deepEqual([rec.outcome, rec.deviation_rows.map((r) => r.id)], ['PASS', ['dev-r']]);
+});
+
+test('delta 4 (2): object-valued deviation_rows on a FAIL primary reach the gate (deviation_review_missing), never a supervisor_error Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const fx = readyForReview(t);
+  writeFileSync(join(fx.root, 'fail-primary'), ''); writeFileSync(join(fx.root, 'object-rows'), '');
+  const collected = (Jx) => Object.values(Jx?.ops ?? {}).some((o) => o.op === 'review' && o.state === 'recorded') || Boolean(Jx?.blocked?.['T-1']);
+  const { J: Jn } = await supervised(t, fx, collected);
+  assert.equal(Jn.blocked['T-1'], undefined, J(Jn.blocked));
+  const op = Object.values(Jn.ops).find((o) => o.op === 'review');
+  assert.deepEqual([op?.result?.outcome, op?.result?.code], ['refused', 'deviation_review_missing'], J(op?.result));
+});
+
+test('delta 4 (declined boundary pinned): a refused review records nothing; the same artifacts resubmitted give the same refusal, and once the prerequisite holds they record the FAIL, never a PASS', { skip: WIN_SKIP }, (t) => {
+  const fx = secRun(t, { impl: { write: { 'src/impl.txt': 'done' } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(deviate(fx, { id: 'dev-x', node: 'impl', paths: ['src/x.txt'] }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'api' }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  const cand = fx.candidate();
+  const cached = { ...passReview('rx-1', cand), deviation_rows: [{ id: 'dev-x', outcome: 'FAIL', evidence: 'unrelated feature' }] }; // the pair rows are missing
+  const first = fx.gate('review', cached);
+  assert.equal(first.status, 2);
+  assert.notEqual(first.out.code, 'deviation_outside_objective', 'a later prerequisite refused it');
+  assert.equal(fx.readState().review_chain.length, 0, 'a refused review records nothing');
+  assert.equal(fx.gate('review', cached).out.code, first.out.code, 'the same artifacts: the same refusal');
+  const rule = [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...fx.ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SEC_SPEC }))];
+  refused(fx.gate('review', { ...cached, primary: primaryReview(cand, { rule_rows: rule }) }), 'deviation_outside_objective');
+  assert.deepEqual(chainOriginal(fx).deviation_failed, ['dev-x']);
 });
