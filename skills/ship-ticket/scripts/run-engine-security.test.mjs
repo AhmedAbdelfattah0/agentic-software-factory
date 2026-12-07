@@ -974,7 +974,13 @@ test('ASTF-140: the post-START challenge is verified and recorded by the engine,
   refused(call(input({ response: answer({ plan_digest: `sha256:${'1'.repeat(64)}` }) })), 'debate_digest_mismatch');
   refused(call(input({ response: answer({ findings: [{ id: 'C1', status: 'maintained' }] }) })), 'debate_response_invalid');
   assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'), 'no refused call satisfies anything');
-  ok(call(input()), 'recorded');
+  ok(call(input({ response: answer({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) })), 'round 1 recorded');
+  assert.equal(fx.readState().classification.severity, 'ELEVATED', 'the raise is persisted with the round');
+  const second = (findings) => input({ response: answer({ request_id: 'post-start-2', plan_version: 'v2', findings }) });
+  refused(call(second([])), 'debate_open_finding');
+  refused(call(second([{ id: 'C1', status: 'new', severity: 'minor' }])), 'debate_open_finding'); // never relabelled away
+  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'));
+  ok(call(second([{ id: 'C1', status: 'conceded' }])), 'recorded');
   const ship = fx.gate('ship-ready', {});
   assert.ok(!/planning_debate_missing/.test(ship.stdout), ship.stdout);
   assert.equal(readFileSync(fx.planFile, 'utf8').split(BEGIN)[0], plan);

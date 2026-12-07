@@ -19,8 +19,11 @@ const no = (code, reason, judgment = false) => ({ ok: false, code, judgment_poin
 export const challengeStands = (S) => S.challenges?.at(-1)?.verdict === 'AGREE';
 /** Whether a post-START challenge is owed now. A failed recomputation is transient and launches nothing (the ship gate stays strict). */
 export function challengeOwed(E) {
+  const S = E.S;
+  if (S.classification?.debate_attested === true || challengeStands(S)) return false;
+  if (S.challenges?.length) return true; // an opened challenge is owed until it converges, whatever a correction does to the changed paths
   const r = recompute(E);
-  return !r.failed && Boolean(r.cls) && obligations(r.cls, E.S).debate && E.S.classification?.debate_attested !== true && !challengeStands(E.S);
+  return !r.failed && Boolean(r.cls) && obligations(r.cls, S).debate;
 }
 export const challengeRequestId = (round) => `post-start-${round}`;
 
@@ -34,7 +37,7 @@ export function readAnswer(S, response) {
     if (f.status === 'new' && f.severity !== 'minor') open.add(f.id);
     if (f.status === 'conceded' || f.status === 'confirmed') open.delete(f.id);
   }
-  const unsettled = [...open].filter((id) => !parsed.obj.findings.some((f) => f.id === id));
+  const unsettled = [...open].filter((id) => !parsed.obj.findings.some((f) => f.id === id && (f.status === 'conceded' || f.status === 'confirmed'))); // never relabelled away
   return unsettled.length ? { ok: false, code: 'debate_open_finding', why: `AGREE leaves earlier finding(s) ${unsettled.join(', ')} neither conceded nor confirmed` } : parsed;
 }
 
@@ -51,10 +54,15 @@ export function recordChallenge(E, input, { binding, candidate }) {
   if (typeof input.challenger !== 'string' || !/^[^:\s]+:\S+$/.test(input.challenger)) return no('challenge_invalid', 'challenger must be provider:model');
   if (builtBy((S.builders ?? []).map((b) => b.identity), input.challenger)) return no('challenge_not_independent', `${input.challenger} built this run`);
   const round = (S.challenges?.length ?? 0) + 1;
+  const unfinished = (S.repairs ?? []).find((r) => r.kind === 'deviation' && String(r.deviation).startsWith('challenge-fix-') && !['done', 'replaced'].includes(r.state));
+  if (unfinished) return no('challenge_correction_open', `the correction ${unfinished.id} is ${unfinished.state}: the next round follows it`);
   const read = readAnswer(S, input.response);
   if (!read.ok) return no(read.code, read.why);
   const { verdict, findings } = read.obj;
+  const raised = recompute(E);
+  if (!raised.failed && raised.cls) S.classification = raised.cls; // the raise that owes this challenge is persisted (raise-only), never only recomputed
   note(S, 'PLANNING_CHALLENGE_RECORDED', { round, challenger: input.challenger, verdict, actor, candidate_id: candidate });
-  (S.challenges ??= []).push({ round, seq: S.seq, objective: S.plan_digest, authorized_by: input.authorized_by, challenger: input.challenger, verdict, findings, response_sha256, candidate_id: candidate });
+  (S.challenges ??= []).push({ round, seq: S.seq, objective: S.plan_digest, authorized_by: input.authorized_by, challenger: input.challenger, verdict, findings, response_sha256, candidate_id: candidate,
+    ...(typeof input.source === 'string' ? { source: input.source.slice(0, 300) } : {}) }); // audit: the supervisor's op and the sha256 of its raw output
   return { ok: true, code: 'challenge_recorded', judgment_point: false, reasons: [], verdict };
 }

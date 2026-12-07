@@ -2786,3 +2786,28 @@ test('ASTF-140 e2e (real engine): a run that comes to owe a planning challenge A
   assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'challenge').length, 2, 'two rounds, none repeated');
   await w.run(() => true, 1);
 });
+
+test('ASTF-140 e2e (real engine): a task raised AFTER its one-reviewer review was accepted gets the challenge and one fresh two-reviewer review before ship-ready, never a stuck refusal', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, undefined, undefined, { routes: [] });
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: w.fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+  const classify = (complexity) => writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity, severity: 'STANDARD', base, line, debate_attested: false } }));
+  classify('low');
+  w.art('primary-original', primaryReview(w.fx.candidate()));
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 20);
+  assert.equal(w.S().review_chain.at(-1).second_opinion_route, null, 'a light task: one reviewer');
+  classify('medium');
+  const digest = w.S().plan_digest;
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [] });
+  await w.run(() => (w.S().deviations ?? []).some((d) => d.id === 'raise-review'), 30);
+  await w.run(() => (w.S().repairs ?? []).every((r) => r.state === 'done'), 30);
+  const cand = w.fx.candidate();
+  w.art('primary-original', { ...primaryReview(cand), deviation_rows: [{ id: 'raise-review', outcome: 'PASS', evidence: 'nothing to correct' }] });
+  w.art('second-original', secondOpinion(cand));
+  await w.run(() => w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && e.ok), 40);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.ok(w.S().review_chain.at(-1).second_opinion_route);
+  assert.ok(!w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && !e.ok), 'ship-ready was never refused on the way');
+  await w.run(() => true, 1);
+});
