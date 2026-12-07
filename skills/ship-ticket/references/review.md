@@ -410,7 +410,8 @@ supervisor's primary-reviewer prompt names the subjects.
 
 A supervised review the gate refuses for its artifact (`security_rows_missing`, `security_rows_unbacked`,
 `security_row_escape`, `security_outcome_escape`, `incomplete_contract`) is collected once more by fresh reviewers, told the
-code. Rows the refused review marked FAIL stay FAIL, whatever the fresh reviewer returns. A second refusal Blocks the ticket (`review_refused`).
+code and what the refused review found. A fresh review that drops a finding, a FAIL row or a FAIL verdict is not submitted
+(the ticket Blocks, `review_refused`). A second refusal Blocks the ticket (`review_refused`).
 
 The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
 label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can
@@ -422,8 +423,8 @@ repair (decided inside the review gate). That judgment stands until an original 
 `RETRY` passes on changed work: neither a factory `RETRY` nor a later deviation opens one (BRD 7.3).
 Accepted boundary: a review the gate refuses for a later prerequisite (a stale `units_consumed`, missing
 security rows, a citation) records nothing, the FAIL row included; nothing is lost: the same execution's
-artifacts are what is resubmitted, or, for an artifact refusal (above), the FAIL row is carried into the
-fresh reviewers' submission. It never becomes a PASS.
+artifacts are what is resubmitted, or, for an artifact refusal (above), the fresh reviewers' submission
+must still carry it. It never becomes a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
 not reopen the repository or restart review. A still-unusable primary result is

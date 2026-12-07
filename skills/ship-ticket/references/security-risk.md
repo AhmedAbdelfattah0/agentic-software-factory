@@ -504,7 +504,9 @@ A run initialized with this rule (policy 2) owes a source for all three:
 - `gate ship-ready` refuses `security_check_unproven` unless each category is `verified` in the candidate's own proof or
   `not_applicable`; the others are `failed`, `skipped` and `missing`. The three results are recorded on `SHIP_READY`.
 
-Limit: a command source is judged by its exit status. A tool that exits 0 without scanning is caught by the reviewer's
+A skipped or missing result at ship-ready is routed the same way: the builder makes the verification run.
+
+Limit: a command source is judged by its exit status, the tool's own contract; a wrapper must exit non-zero when it did not scan. A tool that exits 0 without scanning is caught by the reviewer's
 `check:` row, not by the engine.
 
 ## 8. Freshness

@@ -698,3 +698,18 @@ test('C8 supervised: a FAIL row of a refused review is not reviewed away by the 
   assert.equal(Jd().blocked['T-1'].code, 'review_refused', trail());
   assert.ok(!shipped(fx));
 });
+
+test('C9 supervised: a verification that is skipped at ship-ready is repaired by the Factory, never parked', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
+  const skipped = specFor(['check:sca'], 'src/impl.txt') + "test('check:sast', { skip: 'tool unavailable' }, () => {});\n";
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-check-api': { write: { [CHECK_SPEC]: skipped }, ...report({ checks: declaredChecks }) } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  // the first correction leaves sast skipped; once ship-ready refused it, the repair writes a running one
+  assert.ok(await until(() => fx.readState().security?.pending?.unproven !== undefined), `ship-ready recorded what is owed: ${trail()}`);
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-check-api': { write: { [CHECK_SPEC]: specFor(checkIds, 'src/impl.txt') }, ...report({ checks: declaredChecks }) } });
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
+});

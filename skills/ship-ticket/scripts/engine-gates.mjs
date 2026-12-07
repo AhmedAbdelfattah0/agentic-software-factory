@@ -596,7 +596,10 @@ async function shipReadyGate(E, input, candidate) {
   }
   // ASTF-165 (BRD 14.8, 14.9): every mandatory check is verified by THIS proof or judged not applicable; the outcomes are kept
   const unchecked = v.ok ? checkUnprovenRefusal(S, S.local_proof) : null;
-  if (unchecked) return unchecked;
+  if (unchecked) { // the supervisor routes it: the verification is made to run (a failed command is already a proof failure)
+    recordPending(S, candidate, { kind: 'checks', categories: unverifiedChecks(unchecked.security_checks).map(c => c.category), unproven: unverifiedChecks(unchecked.security_checks).map(c => `${c.category} ${c.status}`) });
+    return unchecked;
+  }
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;

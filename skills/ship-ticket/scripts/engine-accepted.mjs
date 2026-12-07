@@ -325,7 +325,8 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
-      && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type))));
+      && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
+    || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
   // ASTF-165 (BRD 17.3, 17.4): up to two artifact refusals of a classed run's review leave the review dispatchable (the supervisor
   // collects it again once, then Blocks with the evidence); a third latches like any refusal
   const since = events.slice(events.findLastIndex(e => e.type === 'GATE' && e.gate === gate && e.ok === true) + 1)

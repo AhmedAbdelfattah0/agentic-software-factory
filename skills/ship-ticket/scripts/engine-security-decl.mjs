@@ -281,10 +281,10 @@ export function securityRequest(S) {
   if (p.kind === 'checks') {
     const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];
     const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e.format).map(([name, e]) => ({ name, cmd: e.cmd, args: e.args ?? [] }));
-    return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, `sec-check-${node}-${h([p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null)])}`, { node,
-      reason: `mandatory security check(s) ${p.categories.join(', ')} have no accepted verification: the builder adds one with the project's own tooling`,
+    return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, `sec-check-${node}-${h([p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null), p.unproven ?? null])}`, { node,
+      reason: `mandatory security check(s) ${p.categories.join(', ')} are not verified: the builder adds or repairs the verification with the project's own tooling`,
       brief_text: [`NODE=sec-check-${node}`, '# ship-ticket security verification',
-        `These mandatory security checks have no accepted verification: ${JSON.stringify(p.categories)} (sca: dependency vulnerabilities; secrets: secret scanning; sast: static analysis).`,
+        `These mandatory security checks are not verified: ${JSON.stringify(p.unproven ?? p.categories)} (sca: dependency vulnerabilities; secrets: secret scanning; sast: static analysis).`,
         `Using the project's own tooling, write one test per category under your write set that runs the real check over this change and fails on a finding. Never skip it when the tool is unavailable and never replace it with a stub: an independent reviewer judges what it runs. The proof runs these formatted commands: ${JSON.stringify(runners)}.`,
         'Declare them in your ship-ticket-report under "security": { "checks": [{ "category", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
   }
