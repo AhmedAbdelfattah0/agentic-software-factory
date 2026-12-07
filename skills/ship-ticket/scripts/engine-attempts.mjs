@@ -30,6 +30,8 @@ const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const itemOf = (S, a) => (a.kind === 'repair' ? S.repairs.find(r => r.id === a.node) : S.nodes[a.node]);
 const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.code === code && j.node === node)) S.judgments.push(judgment(code, node, reason)); };
+/** ASTF-137 (owner 2026-12-07): a failed RCA remedy is recovered by a new RCA, never parked on the owner: its failure is recorded on the repair and in the event log, not as a standing judgment. */
+const failJudgment = (S, item, code, node, reason) => (item?.kind === 'rca' ? note(S, 'RCA_REMEDY_FAILED', { repair: item.id, code, reason }) : pushJudgment(S, code, node, reason));
 const transientOnce = (list, code, node, reason) => { if (!list.some(j => j.code === code && j.node === node)) list.push(judgment(code, node, reason)); };
 
 // ---- usage telemetry ---------------------------------------------------------------------------
@@ -172,8 +174,8 @@ function changes(E, a) {
 const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_file) : null);
 
 /**
- * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy that CHANGED the work (`edited`) is never superseded by the engine itself: partial edits are the owner's to
- * judge, as for every failed repair (the standing repair_failed / crash_with_writes judgments); one that changed nothing is superseded by a new RCA.
+ * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy is superseded by a new RCA
+ * (`gate rca`), also when it CHANGED the work (`edited`, with the paths in `changed`): the partial edits stay in the work tree and the new RCA builds on what is valid.
  */
 /** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
 function owns(S, p, allowed) {
@@ -182,7 +184,7 @@ function owns(S, p, allowed) {
 }
 function record(E, a, item, env) {
   recordOutcome(E, a, item, env);
-  if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; } // (a candidate that cannot be read is no proof the work is untouched)
+  if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; if (item.edited) { item.changed = changes(E, a) ?? item.changed ?? null; if (item.changed && item.changed.every(p => under(p, a.allowed))) rebindFps(E, item.changed); } } // (a candidate that cannot be read is no proof the work is untouched; the remedy's own authorized edits are no drift, finished or not: the next RCA builds on them)
 }
 function recordOutcome(E, a, item, env) {
   const { S } = E;
@@ -193,14 +195,21 @@ function recordOutcome(E, a, item, env) {
   const changed = changes(E, a);
   if (changed === null) {
     item.state = 'failed'; item.reason = 'ownership check unavailable: git could not snapshot the work tree';
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
+    failJudgment(S, item, 'ownership_unavailable', a.node, item.reason);
+    return;
+  }
+  // a remedy's write outside its authority is the owner's whatever the provider's exit: checked before success or failure is read
+  const stray = item.kind === 'rca' ? changed.filter(p => !under(p, a.allowed)) : [];
+  if (stray.length) {
+    item.state = 'failed'; item.reason = 'wrote outside its write set: ' + stray.join(', '); item.outside = stray;
+    pushJudgment(S, 'repair_outside_findings', a.node, item.reason);
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
     const outside = changed.filter(p => !owns(S, p, a.allowed));
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
-      pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
+      pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
       if (a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outside, cause: 'ownership_violation' }; // ASTF-133: what a deviation would add
       return;
     }
@@ -408,13 +417,16 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   if (changed === null) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
     if (item.kind === 'rca') item.edited = true; // unknown whether it wrote: the owner's
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
+    failJudgment(S, item, 'ownership_unavailable', a.node, item.reason);
     return;
   }
   if (changed.length) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
     if (item.kind === 'rca') item.edited = true; // partial edits of a crashed remedy are the owner's
-    pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
+    const outsideCrash = changed.filter(p => !under(p, a.allowed));
+    if (item.kind === 'rca') { item.changed = changed; if (outsideCrash.length) item.outside = outsideCrash; else rebindFps(E, changed); } // only a wholly authorized set of edits is no drift (a rebind refreshes the whole node)
+    if (outsideCrash.length) pushJudgment(S, 'crash_with_writes', a.node, `changed outside its write set: ${outsideCrash.join(', ')}`);
+    else failJudgment(S, item, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
   if (!stalled) { a.status = 'abandoned'; item.state = 'pending'; return; }
@@ -676,7 +688,7 @@ export async function runRepairs(E, transient) {
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
-    const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; // a repeat RCA's remedy routes up (BRD 12.12)
+    const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; 
     await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
       promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity }); // an rca remedy names its own id (carrier: the round being repaired)
   }

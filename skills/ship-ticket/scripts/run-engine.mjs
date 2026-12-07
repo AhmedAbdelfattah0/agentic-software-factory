@@ -353,7 +353,7 @@ function view(E, transient = []) {
     .map(([id, n]) => judgment('node_failed', id, n.reason ?? 'terminal failure; an explicit mark failed->pending is required'));
   // A failed final-review (or PROVE) repair is terminal for its execution: only an owner RETRY of the
   // review continues (it cancels the repair). A failed unit repair is unit_review_terminal already.
-  const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review')
+  const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review' && r.kind !== 'rca') // (a failed RCA remedy is recovered by a new RCA: ASTF-137)
     .map(r => (r.kind === 'deviation' ? deviationWorkFailed(r) : judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; `
       + (classedRun(S) ? `continuing needs a deviation that replaces ${r.id} (a RETRY never cancels an owed repair)` : `continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`))));
   const budget = budgetVerdict(E);

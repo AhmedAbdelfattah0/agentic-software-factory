@@ -441,8 +441,11 @@ export function findingRecurrence(chain = [], generations = []) {
   for (const r of chain) {
     if (r?.outcome !== 'FAIL' || !['original', 'confirmation'].includes(r.kind)) continue;
     const approaches = new Map((r.kind === 'original' ? r.findings ?? [] : []).filter((f) => f?.disposition === 'fix' && f.approach).map((f) => [identityOf(r.review_execution, f), f.approach]));
+    // the reconciler's recorded judgment that this occurrence's repair is a DIFFERENT approach from the earlier ones (same_approach: false); a confirmation is the same repair's
+    const changed = new Set((r.kind === 'original' ? r.findings ?? [] : []).filter((f) => f?.disposition === 'fix' && f.same_approach === false).map((f) => identityOf(r.review_execution, f)));
     for (const id of new Set(failedIdentities(r, chain))) {
-      const g = groups.get(id) ?? { key: id, records: new Set(), approaches: [] };
+      const g = groups.get(id) ?? { key: id, records: new Set(), approaches: [], steps: [] };
+      g.steps.push({ pair: `${id}@${r.review_execution}:${r.kind}`, fresh: changed.has(id) });
       g.records.add(`${r.review_execution}:${r.kind}`);
       if (approaches.has(id)) g.approaches.push(approaches.get(id));
       groups.set(id, g);
@@ -451,8 +454,14 @@ export function findingRecurrence(chain = [], generations = []) {
   // an RCA generation answers the failed records of the findings it named; a later record is a new occurrence
   // (an answer is the pair `<identity>@<record>`: answering one finding never answers another reported in the same review records)
   const answered = new Set(generations.flatMap((g) => (Array.isArray(g?.rca_answered) ? g.rca_answered : [])));
-  const keys = [...groups.values()].map((g) => ({ key: g.key, occurrences: g.records.size, since_rca: [...g.records].filter((id) => !answered.has(`${g.key}@${id}`)).length, approaches: g.approaches, record_ids: [...g.records] }));
-  return { keys, needs_rca: keys.filter((k) => k.since_rca >= 3) };
+  // BRD 12.8: the RCA is owed at the THIRD occurrence of a finding repaired the SAME way twice: `run` counts the trailing occurrences since the last RCA that are
+  // one approach (a recorded same_approach: false starts a new run), so a genuinely changed approach earns its own rounds and a reworded one (same_approach: true) never resets it
+  const keys = [...groups.values()].map((g) => {
+    let run = 0;
+    for (const st of g.steps) if (!answered.has(st.pair)) run = st.fresh ? 1 : run + 1;
+    return { key: g.key, occurrences: g.records.size, since_rca: [...g.records].filter((id) => !answered.has(`${g.key}@${id}`)).length, run, approaches: g.approaches, record_ids: [...g.records] };
+  });
+  return { keys, needs_rca: keys.filter((k) => k.run >= 3) };
 }
 /**
  * The judgment a fix finding owes (BRD 12.11, 12.8): wherever its paths intersect an EARLIER fix finding's (failed or not, resolved or not),
@@ -472,6 +481,7 @@ function reviewJudgment(rows, earlier) {
     if (row.repeats !== undefined && !(typeof row.repeats === 'string' && known.has(row.repeats))) gaps.push(`${label}: repeats ${JSON.stringify(row.repeats)} names no earlier fix finding`);
     else if (!judged && hits.length) gaps.push(`${label}: its paths intersect earlier fix finding(s) ${[...new Set(hits.map((h) => h.identity))].join(', ')}: say repeats: "<that finding>" (the same underlying finding) or distinct: true, with the reason in evidence`);
     else if (judged && !nonEmpty(row.evidence)) gaps.push(`${label}: a ${row.repeats !== undefined ? 'repeats' : 'distinct'} judgment records its reason in evidence`);
+    else if (row.repeats !== undefined && typeof row.same_approach !== 'boolean') gaps.push(`${label}: a repeated finding also records same_approach: true|false (BRD 12.8: is this repair the SAME approach as the earlier repair(s) of it, or a different one? a rewording is the same), with the reason in evidence`);
   }
   return gaps;
 }
@@ -495,10 +505,17 @@ export function rcaCandidates(S) {
   const chains = [S?.review_chain ?? [], ...Object.values(S?.unit_reviews ?? {}).map((u) => (Array.isArray(u?.chain) ? u.chain : []))];
   const rec = findingRecurrence(reviewRecordsOf(S), answeredGenerations(S));
   const lastFailed = new Set(chains.flatMap((c) => { const last = c.at(-1); return last?.kind === 'confirmation' && last.outcome === 'FAIL' ? failedIdentities(last, c) : []; }));
-  return { due: rec.needs_rca, stalled: rec.keys.filter((k) => !rec.needs_rca.includes(k) && lastFailed.has(k.key) && k.since_rca >= 2), keys: rec.keys };
+  return { due: rec.needs_rca, stalled: rec.keys.filter((k) => !rec.needs_rca.includes(k) && lastFailed.has(k.key) && k.run >= 2), keys: rec.keys };
 }
 /** Every review chain of a run: the final review's and each unit review's (a unit's repair loop is a review loop too). */
-export const reviewRecordsOf = (S) => [...(S?.review_chain ?? []), ...Object.values(S?.unit_reviews ?? {}).flatMap((u) => (Array.isArray(u?.chain) ? u.chain : []))];
+export const reviewRecordsOf = (S) => {
+  // chronological across the chains: a unit record carries the engine sequence it was recorded at; a final record's is that of its accepted `gate review` event (the record's
+  // own bytes are unchanged). A record with neither keeps its place (stable)
+  const gates = (S?.events ?? []).filter((e) => e?.type === 'GATE' && e.gate === 'review' && e.ok === true).map((e) => e.seq);
+  let i = 0;
+  const final = (S?.review_chain ?? []).map((r) => (['original', 'confirmation'].includes(r?.kind) ? { ...r, seq: r.seq ?? gates[i++] } : r));
+  return [...final, ...Object.values(S?.unit_reviews ?? {}).flatMap((u) => (Array.isArray(u?.chain) ? u.chain : []))].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
+};
 /** review.md rows: non-empty, each an object with the named non-empty fields and an outcome from `outcomes`. */
 const rowsOk = (rows, keys, outcomes) => rows.length > 0 && rows.every((r) => isObj(r) && keys.every((k) => nonEmpty(r[k])) && outcomes.has(r.outcome));
 
@@ -618,6 +635,17 @@ export function gateReview(input, policy = {}) {
   if (b) return no('reviewer_is_builder', [`${p.reviewer_identity} built ${b.node}`]);
   if (p.candidate_id !== state.frozen_candidate) return no('stale_candidate', [`primary reviewed ${p.candidate_id}, frozen is ${state.frozen_candidate}`]);
 
+  // ASTF-137 (BRD 12.9, 12.10): the first review after an RCA's remedy (a generation's, or the release of a unit) records the independent reviewer's JUDGMENT of the remedy: was it
+  // carried out as recorded and is its approach materially different from the failed ones? A review that says no cannot PASS. No similarity is computed: the reviewer judges, with evidence.
+  const verdict = p.rca_verdict;
+  if (policy.rcaVerdict === true) {
+    if (!isObj(verdict) || typeof verdict.remedy_carried_out !== 'boolean' || typeof verdict.approach_changed !== 'boolean' || !nonEmpty(verdict.evidence)) {
+      return no('rca_verdict_missing', ['this review follows an RCA remedy: primary.rca_verdict = { remedy_carried_out: boolean, approach_changed: boolean, evidence: string } records whether the remedy was carried out as recorded and whether its approach materially differs from the failed ones']);
+    }
+    if (p.outcome === 'PASS' && !(verdict.remedy_carried_out && verdict.approach_changed)) {
+      return no('rca_verdict_negative', [`the reviewer judged the remedy ${verdict.remedy_carried_out ? '' : 'not carried out as recorded'}${!verdict.remedy_carried_out && !verdict.approach_changed ? ' and ' : ''}${verdict.approach_changed ? '' : 'not a materially changed approach'}: such a review cannot PASS (record the FAIL with its finding)`]);
+    }
+  }
   const so = input.second_opinion;
   const hasSo = so !== undefined && so !== null;
   if (!hasSo && policy.secondOpinion !== 'optional') return no('missing_second_opinion', ['no second-opinion artifact']);
@@ -670,7 +698,8 @@ export function gateReview(input, policy = {}) {
   const repairable = p.outcome === 'FAIL' && fixes.length > 0 && !overflow;
   const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
     paths: [...pathsOf(f)], disposition: d.disposition, ...(d.disposition === 'fix' && typeof d.repeats === 'string' ? { identity: rootOf(d.repeats) } : {}),
-    ...(d.disposition === 'fix' && nonEmpty(d.approach) ? { approach: String(d.approach).slice(0, APPROACH_MAX) } : {}) }; });
+    ...(d.disposition === 'fix' && nonEmpty(d.approach) ? { approach: String(d.approach).slice(0, APPROACH_MAX) } : {}),
+    ...(d.disposition === 'fix' && typeof d.repeats === 'string' && typeof d.same_approach === 'boolean' ? { same_approach: d.same_approach } : {}) }; });
   // ASTF-136 (BRD 12.8, 12.9): a finding's third occurrence opens no ordinary repair: the RCA and a changed approach come first
   // policy.rcaFirst = { records, generations }: every review chain of the run (the final review's and each unit's) and its RCA generations
   const rcaFirst = repairable && policy.rcaFirst ? findingRecurrence([...policy.rcaFirst.records, { review_execution: rx, kind: 'original', outcome: 'FAIL', findings }], policy.rcaFirst.generations).needs_rca : [];
@@ -679,6 +708,7 @@ export function gateReview(input, policy = {}) {
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
     ...(rcaFirst.length ? { rca_required: rcaFirst.map((k) => k.key) } : {}),
+    ...(policy.rcaVerdict === true ? { rca_verdict: { remedy_carried_out: verdict.remedy_carried_out, approach_changed: verdict.approach_changed, evidence: String(verdict.evidence).slice(0, SUMMARY_MAX) } } : {}),
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
       second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) } : {}) };
   if (overflow) {

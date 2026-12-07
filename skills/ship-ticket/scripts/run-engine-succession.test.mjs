@@ -400,6 +400,8 @@ test('P4-9 real FAIL rounds across generations: a moved base never ships an unfi
 });
 
 /** A fix disposition row with the reconciler's identity judgment (repeats / distinct) and approach merged in. */
+/** The independent reviewer's verdict on an RCA remedy (BRD 12.9, 12.10): carried out, and a materially changed approach. */
+const verdict = (review, over = {}) => ({ ...review, primary: { ...review.primary, rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/impl.mjs now reseeds at the producer; the formatter patch is gone', ...over } } });
 function judged(review, row) { return { ...review, reconciliation: { dispositions: review.reconciliation.dispositions.map(d => ({ ...d, ...row })) } }; }
 const failConfirm = (rx, c) => ({ ...confirmReview(rx, c), primary: { ...confirmReview(rx, c).primary, outcome: 'FAIL' } });
 const RCA = (over = {}) => ({ cause: 'the fix patched the formatter but the stale value comes from the cached fixture', evidence: ['rx1:F1 failed review twice: the patch to the formatter did not hold'],
@@ -448,7 +450,14 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   assert.equal(gen.review_required, true);
   // the generation's own review: no RETRY, exactly one
   const c = candidate(fx, stateOf(fx));
-  ok(fx.gate('review', { ...passReview('rx-g1', c), generation: 1 }), 'the generation review is authorized without a RETRY');
+  // the generation's review records the independent reviewer's verdict on the remedy: required, and a denial cannot PASS (a padded restatement that passed the word floor is caught HERE, by judgment)
+  refused(fx.gate('review', { ...passReview('rx-g1', c), generation: 1 }), 'rca_verdict_missing');
+  // nor does an owner RETRY skip the verdict: the first original after the RCA generation owes it however it is authorized
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-r', predecessor: stateOf(fx).review_chain.filter(r => r.kind === 'original').at(-1).review_execution, authorized_by: 'owner' });
+  refused(fx.gate('review', passReview('rx-r', c)), 'rca_verdict_missing');
+  refused(fx.gate('review', { ...verdict(passReview('rx-g1', c), { approach_changed: false }), generation: 1 }), 'rca_verdict_negative');
+  refused(fx.gate('review', { ...verdict(passReview('rx-g1', c), { evidence: '' }), generation: 1 }), 'rca_verdict_missing');
+  ok(fx.gate('review', { ...verdict(passReview('rx-g1', c)), generation: 1 }), 'the generation review is authorized without a RETRY');
   assert.equal(stateOf(fx).review_chain.filter(r => r.kind === 'retry').length, 0);
   assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'the failure history is kept');
 });
@@ -475,7 +484,7 @@ test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersed
   ok(second, second.stdout);
   assert.equal(second.out.record.repeat, true, 'a superseding RCA is a repeat');
   const repairs = stateOf(fx).repairs.filter(r => r.kind === 'rca');
-  assert.deepEqual(repairs.map(r => [r.id === id1 ? 'first' : 'second', r.state, r.complexity ?? null]), [['first', 'cancelled', null], ['second', 'pending', 'high']], 'the failed remedy is kept as history; the new one routes at high complexity');
+  assert.deepEqual(repairs.map(r => [r.id === id1 ? 'first' : 'second', r.state, r.complexity ?? null]), [['first', 'cancelled', null], ['second', 'pending', null]], 'the failed remedy is kept as history; the new one is not routed to the review tier (its builder could not review)');
   const id2 = second.out.record.id;
   writeFileSync(repairs[1].promptFile, 'NODE=remedy\n');
   fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), remedy: { write: { 'src/impl.mjs': IMPL_V2 + '// the different approach\n' } } });
@@ -484,7 +493,7 @@ test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersed
   assert.equal(done.state, 'done');
   assert.ok(done.rca.result_candidate, 'the remedy\'s outcome is recorded');
   const att = stateOf(fx).attempts.filter(a => a.kind === 'repair').at(-1);
-  assert.ok(JSON.stringify(att).includes('claude-strong-x'), 'the repeat remedy ran on the strong tier: ' + JSON.stringify(att).slice(0, 300));
+  assert.ok(!JSON.stringify(att).includes('claude-strong-x'), 'the repeat remedy did NOT run on the review tier (its builder could not review): ' + JSON.stringify(att).slice(0, 300));
   writeFileSync(join(fx.repo, 'src', 'impl.mjs'), IMPL_V2 + '// something else changed afterwards\n');
   refused(succeed(fx, { kind: 'correction', reason: 'x', paths: ['src/impl.mjs'] }), 'rca_remedy_drift'); // the generation records the remedy's outcome, not later edits
   writeFileSync(join(fx.repo, 'src', 'impl.mjs'), IMPL_V2 + '// the different approach\n');
@@ -508,8 +517,16 @@ test('ASTF-137 (engine): a remedy that wrote edits and then failed is the OWNER\
   const dead = stateOf(fx).repairs.find(r => r.id === first.out.record.id);
   assert.deepEqual([dead.state, dead.edited], ['failed', true]);
   const again = gateRca(fx, RCA({ remedy: 'invalidate the cache at the producer and add a regression spec for the stale read', verification: 'the new regression spec fails before and passes after' }));
-  assert.equal(again.out.code, 'rca_remedy_edited', again.stdout); // never superseded over edits it did not make or judge
-  assert.equal(stateOf(fx).repairs.find(r => r.id === first.out.record.id).state, 'failed', 'the failed remedy stays as it is for the owner');
+  // ASTF-137 (owner 2026-12-07): a failed remedy that edited is recovered, not parked on the owner: a new RCA supersedes it, keeps the work as it is,
+  // (the repeat's DIAGNOSIS is escalated by the supervisor; its remedy is not routed to the review tier); the failed attempt stays in the record
+  ok(again, again.stdout);
+  assert.equal(again.out.code, 'rca_recorded');
+  assert.deepEqual(dead.changed, ['src/impl.mjs'], 'the failed remedy names what it changed (the next RCA is told)');
+  const after = stateOf(fx);
+  assert.equal(after.repairs.find(r => r.id === first.out.record.id).state, 'cancelled', 'superseded, kept as history');
+  assert.equal(after.repairs.find(r => r.id === again.out.record.id).complexity, undefined, 'the remedy is never routed to the review tier: its builder could not review');
+  assert.equal(readFileSync(join(fx.repo, 'src/impl.mjs'), 'utf8'), IMPL_V2 + '// half of the remedy\n', 'the partial edits are preserved, never reverted');
+  assert.deepEqual(fx.cli('status').out.judgments.map(j => j.code), [], 'no standing owner judgment: the failure is recovered by the new RCA');
 });
 
 
@@ -526,8 +543,10 @@ test('ASTF-137 (engine): the third occurrence opens no repair, a RETRY is refuse
   ok(third, third.stdout);
   assert.deepEqual(third.out.rca_required, ['rx1:F1']);
   assert.equal(stateOf(fx).repairs.filter(r => r.review_execution === 'rx2').length, 0, 'the third occurrence opens no ordinary repair');
-  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx3', predecessor: 'rx2', authorized_by: 'factory:bounded-retry' });
-  refused(fx.gate('review', failReview('rx3', c, 'src/impl.mjs', fx.prompt('fix'), { repeats: 'rx1:F1' })), 'rca_required');
+  // owner AND factory RETRY, in each state of the RCA: owed, remedy pending, remedy failed (the changed-nothing remedy): none lets the finding past (decision 1)
+  const retried = (n, by, pred) => { fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: n, predecessor: pred, authorized_by: by }); refused(fx.gate('review', failReview(n, c, 'src/impl.mjs', fx.prompt('fix'), { repeats: 'rx1:F1' })), 'rca_required'); };
+  retried('rx3', 'factory:bounded-retry', 'rx2'); // RCA owed (factory)
+  retried('rx3o', 'owner', 'rx2'); // RCA owed (owner)
   chmodSync(join(fx.repo, 'src', 'impl.mjs'), 0o755);
   refused(succeed(fx, { kind: 'mode', reason: 'x', paths: ['src/impl.mjs'] }), 'rca_required'); // no generation without the RCA and its remedy
   chmodSync(join(fx.repo, 'src', 'impl.mjs'), 0o644);
@@ -535,6 +554,12 @@ test('ASTF-137 (engine): the third occurrence opens no repair, a RETRY is refuse
   ok(rec, rec.stdout);
   assert.equal(gateRca(fx, RCA({ finding_keys: ['rx1:F1'], remedy: 'a different remedy in other words altogether' })).out.code, 'rca_pending');
   assert.equal(rcaRepairHistory(fx).length, 1);
+  retried('rx4', 'factory:bounded-retry', 'rx2'); // remedy pending
+  retried('rx4o', 'owner', 'rx2');
+  fx.cli('drive'); // the remedy's brief names no behaviour: it changes nothing and FAILS
+  assert.equal(rcaRepairHistory(fx)[0].state, 'failed', 'the remedy failed');
+  retried('rx5', 'factory:bounded-retry', 'rx2'); // remedy failed
+  retried('rx5o', 'owner', 'rx2');
 });
 const rcaRepairHistory = (fx) => stateOf(fx).repairs.filter(r => r.kind === 'rca');
 
@@ -769,6 +794,9 @@ test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> reme
   const rec = gateRca(fx, RCA({ evidence: ['urx-1:F1 failed review twice: the patch to the formatter did not hold'] }));
   ok(rec, rec.stdout);
   const id = rec.out.record.id;
+  // while the remedy is open, not even an owner RETRY re-reviews the unit (the stalled finding's RCA is recorded: it is carried out first)
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-open', predecessor: 'urx-1', authorized_by: 'owner' });
+  refused(unitGate('u-impl', (eid) => passReview('urx-open', eid)), 'rca_required');
   writeFileSync(stateOf(fx).repairs.find(r => r.id === id).promptFile, 'NODE=remedy\n');
   fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), remedy: { write: { 'src/impl.mjs': IMPL_V2 + '// the different approach\n' } } });
   fx.cli('drive'); // exits 2: the unit's terminal judgment stands until the generation; the remedy itself ran
@@ -778,7 +806,11 @@ test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> reme
   refused(succeed(fx, { kind: 'correction', reason: 'RCA remedy', paths: ['src/impl.mjs'] }), 'succession_pre_review');
   assert.deepEqual(findingRecurrence(stateOf(fx).unit_reviews['u-impl'].chain, [{ rca_answered: stateOf(fx).repairs.find(r => r.id === id).rca.answered }]).keys.map(k => k.since_rca), [0], 'the answered failures no longer count');
   fx.cli('drive'); // the unit re-checks on the changed tree
-  const fresh = unitGate('u-impl', (eid) => passReview('urx-2', eid));
+  // the release review must record the reviewer's verdict on the remedy, and a verdict that denies it cannot PASS (BRD 12.9, 12.10: judged, never scored)
+  refused(unitGate('u-impl', (eid) => passReview('urx-2', eid)), 'rca_verdict_missing');
+  refused(unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid), { approach_changed: false })), 'rca_verdict_negative');
+  refused(unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid), { remedy_carried_out: false })), 'rca_verdict_negative');
+  const fresh = unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid)));
   ok(fresh, 'the unit is re-reviewed once without a RETRY: ' + fresh.stdout);
   assert.equal(stateOf(fx).unit_reviews['u-impl'].chain.find(r => r.kind === 'retry').rca_repair, id, 'the release is on the record, bound to the remedy');
   refused(unitGate('u-impl', (eid) => failReview('urx-3', eid, 'src/impl.mjs', fx.prompt('fix'))), 'unit_review_current'); // spent: one release per remedy
@@ -1620,4 +1652,21 @@ test('P4-16d idempotence: after the renewal the next drive is a no-op; a done re
   assert.deepEqual(d.out.judgments, [], d.stdout);
   assert.deepEqual(stateOf(g).gates.red.r, before, 'RED evidence untouched');
   ok(g.gate('ship-ready', {}));
+});
+
+for (const exit of [0, 1]) test(`ASTF-137: a remedy that writes OUTSIDE its write set (exit ${exit}) is the owner's (a standing judgment, nothing rebound), never recovered by a new RCA as valid work`, { skip: SKIP }, (t) => {
+  const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } }, fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
+  ok(fx.cli('drive'), 'repair');
+  ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'confirmation FAIL');
+  const rec = gateRca(fx, RCA());
+  ok(rec, rec.stdout);
+  const id = rec.out.record.id;
+  writeFileSync(stateOf(fx).repairs.find(r => r.id === id).promptFile, 'NODE=stray\n');
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), stray: { write: { 'src/impl.mjs': IMPL_V2 + '// remedy\n', 'src/elsewhere.mjs': 'export const x = 1;\n' }, exit } });
+  fx.cli('drive');
+  assert.equal(stateOf(fx).repairs.find(r => r.id === id).state, 'failed');
+  assert.ok(fx.cli('status').out.judgments.some(j => ['repair_outside_findings', 'ownership_violation'].includes(j.code)), 'the out-of-scope write stands as the owner\'s judgment: ' + JSON.stringify(fx.cli('status').out.judgments));
+  assert.equal(gateRca(fx, RCA({ remedy: 'invalidate the cache at the producer and add a regression spec' })).out.code, 'rca_remedy_outside', 'and no new RCA supersedes it');
 });

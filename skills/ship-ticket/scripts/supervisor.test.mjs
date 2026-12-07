@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findingRecurrence } from './gate.mjs';
-import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS, operatorView, syncBase as realSyncBase } from './supervisor.mjs';
+import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS, operatorView, syncBase as realSyncBase, opFiles } from './supervisor.mjs';
 import { stackedDeps as realStackedDeps } from './wave.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS, HONOURED_AUTHORITY_EVENTS, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
@@ -137,9 +137,9 @@ test('supervisor source: no RUN-STATE writer, and only the allowed engine comman
   for (const w of ['appendRunStateOnce', 'eventLine', 'runStateAppendOnly', 'workerRunStateAppend', 'appendFileSync']) assert.ok(!src.includes(w), `no RUN-STATE writer: ${w}`);
   assert.ok(!/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/.test(src), 'never runs launchctl');
   // ASTF-133 (BRD 9.8, 21.5): gate prove is launched on an earlyChecks run (its pre-review step); a deliberate change of this pin
-  assert.deepEqual(ENGINE_COMMANDS, ['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'reconcile']);
+  assert.deepEqual(ENGINE_COMMANDS, ['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'gate unit-review', 'reconcile']);
   const t = { key: 'T1', worktree: '/w', run_id: 'r' };
-  for (const bad of ['mark', 'archive', 'adopt', 'rebind', 'resume', 'gate unit-review', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
+  for (const bad of ['mark', 'archive', 'adopt', 'rebind', 'resume', 'succeed']) assert.throws(() => engineArgv(bad, t), /command_refused/, bad);
   assert.deepEqual(engineArgv('drive', t).slice(2), ['drive', '--repo', '/w', '--ticket', 'T1', '--run-id', 'r']);
 });
 
@@ -576,9 +576,9 @@ async function e2eRecovery(t, { third }) {
   assert.equal(w.S().succession.g, 1, 'one generation');
   assert.equal(w.S().succession.generations[0].rca.digest, repair.rca.digest, 'the generation binds the engine-recorded RCA by digest');
   const cand = fx.candidate();
-  const stamped = { ...primaryReview(cand, { outcome: 'PASS' }), reviewer_identity: 'claude:claude-strong-x' };
+  const stamped = { ...primaryReview(cand, { outcome: 'PASS', rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }), reviewer_identity: 'claude:claude-strong-x' };
   const second = { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' };
-  w.art('primary-original', primaryReview(cand, { outcome: 'PASS' }));
+  w.art('primary-original', primaryReview(cand, { outcome: 'PASS', rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }));
   w.art('second-original', secondOpinion(cand));
   w.art('reconcile-original', { kind: 'original', review_execution: 'rx-g1', primary: stamped, second_opinion: second, reconciliation: { dispositions: [] } });
   const isGen = (J) => Object.values(J.ops).filter((o) => /:review\.primary:rx-g1$/.test(o.op_id));
@@ -600,6 +600,173 @@ async function e2eRecovery(t, { third }) {
 }
 test('ASTF-137 e2e (real engine): a confirmation that failed a second time -> RCA recorded by the engine -> remedy driven -> generation -> exactly one generation review, accepted, no RETRY, across a restart', { skip: SKIP, timeout: 900000 }, (t) => e2eRecovery(t, { third: false }));
 test('ASTF-137 e2e (real engine): the THIRD occurrence (no repair opened) -> RCA -> remedy -> generation -> exactly one generation review, accepted, no RETRY, across a restart', { skip: SKIP, timeout: 900000 }, (t) => e2eRecovery(t, { third: true }));
+
+// ASTF-137 (BRD 9.1, 12.9): the unit reviews are dispatched, collected and gated by the supervisor like the final review (no second review lifecycle)
+function unitWave(t, behaviour = {}, extra = {}, node = {}) {
+  const pass = { cmd: process.execPath, args: ['-e', ''] };
+  const w = realWave(t, { width: 1, base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, unitReview: true, acceptanceIds: ['AC1'], testCommands: { proof: pass, unit: pass }, ...extra },
+    { a: { write: { 'src/a.txt': 'a1' } }, ...behaviour }, [{ id: 'a', writes: ['src/a.txt'], unit: 'u1', checks: ['unit'], acceptance: ['AC1'], ...node }], { origin: true });
+  const evidence = () => { const u = w.fx.cli('status').out.units?.u1; return u?.state === 'verified' ? u.evidence.id : null; }; // the unit's CURRENT verified evidence (null while stale)
+  const chain = () => w.S().unit_reviews.u1.chain;
+  const stamp = (a) => ({ ...a, reviewer_identity: 'claude:claude-strong-x' });
+  return { ...w, evidence, chain, stamp };
+}
+const unitPrimary = (id, over = {}) => primaryReview(id, over);
+test('ASTF-137 e2e (real engine): a unit review is dispatched by the supervisor, accepted by gate unit-review, and the final review then names the unit evidence it consumed, across a restart', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  await w.run(() => Boolean(w.evidence()), 12); // drive builds the unit and runs its checks
+  w.art('primary-original', unitPrimary(w.evidence()));
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome, r.unit]), [['original', 'PASS', 'u1']], 'the unit review is recorded by gate unit-review');
+  assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id)).length, 1, 'exactly one unit review leg');
+  assert.equal(w.S().review_chain.length, 0, 'the final review has not run yet');
+  // the final review: its input names the unit's current evidence (units_consumed), which the supervisor takes from the engine
+  const cand = w.fx.candidate();
+  const stamped = { ...primaryReview(cand), reviewer_identity: 'claude:claude-strong-x' };
+  const second = { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' };
+  w.art('primary-original', primaryReview(cand)); w.art('second-original', secondOpinion(cand));
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: stamped, second_opinion: second, reconciliation: { dispositions: [] } });
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 20);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome]), [['original', 'PASS']]);
+  assert.deepEqual(w.S().review_chain[0].units_consumed, [{ unit: 'u1', evidence_id: w.evidence() }], 'the final review consumed the unit evidence');
+  for (let i = 0; i < 3; i++) await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  await w.run(() => true, 1);
+  assert.equal(w.chain().length, 1, 'a restart re-runs no unit review');
+  assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id)).length, 1);
+});
+
+const stampedFail = (id) => { const primary = primaryReview(id, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
+  return { primary, stamped: { ...primary, reviewer_identity: 'claude:claude-strong-x' } }; };
+test('ASTF-137 e2e (real engine): a unit FAIL -> its finding-bound repair (drive) -> the targeted unit confirmation, all dispatched by the supervisor', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } });
+  await w.run(() => Boolean(w.evidence()), 12);
+  const ev = w.evidence();
+  const fail = stampedFail(ev);
+  w.art('primary-original', fail.primary);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: fail.stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', distinct: true, approach: 'patch the writer' }] } });
+  await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null]], 'FAIL recorded by gate unit-review, then the unit repair carried out by drive');
+  const repaired = w.evidence();
+  assert.notEqual(repaired, ev, 'the unit was re-checked on the repaired work');
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: repaired, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' });
+  await w.run(() => w.chain().some((r) => r.kind === 'confirmation'), 20);
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'PASS']]);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.equal(Object.values(w.J().ops).filter((o) => /:uconfirmation\.u1\.primary:/.test(o.op_id)).length, 1, 'one confirmation leg');
+  await w.run(() => true, 1);
+});
+
+// the unit's RCA -> remedy -> release, through the supervisor (a unit-only run: no review has frozen the work, so no generation is recorded)
+async function unitRca(t) {
+  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } }, remedy: { write: { 'src/a.txt': 'the different approach' } }, halfway: { write: { 'src/a.txt': 'half of the remedy' }, exit: 1 } }); // halfway: writes, then the provider fails
+  await w.run(() => Boolean(w.evidence()), 12);
+  const ev = w.evidence(), fail = stampedFail(ev);
+  w.art('primary-original', fail.primary);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: fail.stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', distinct: true, approach: 'patch the writer' }] } });
+  w.art('rca-rca', { cause: 'the writer patched the symptom: the fixture seeds stale data', evidence: ['urx-u1-1:F1 failed its unit review and its confirmation: the patch to the writer did not hold'],
+    remedy: 'reseed the fixture where the value is produced instead of patching the writer', verification: 'the unit check passes after the reseed', paths: ['src/a.txt'], path: 'succession' });
+  await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  const repaired = w.evidence();
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: repaired, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'rcarec' && o.state === 'recorded'), 30);
+  const remedy = w.S().repairs.find((r) => r.kind === 'rca');
+  assert.ok(remedy, 'the engine holds the remedy repair: ' + JSON.stringify(w.S().repairs.map((r) => [r.id, r.kind, r.state])));
+  return { w, ev, repaired, remedy };
+}
+test('ASTF-137 e2e (real engine): a unit whose confirmation failed -> RCA -> remedy -> the unit is released ONCE with no RETRY (no generation: nothing is frozen), the release review is told the RCA', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w, repaired, remedy } = await unitRca(t);
+  writeFileSync(remedy.promptFile, 'NODE=remedy\n');
+  await w.run(() => w.S().repairs.find((r) => r.kind === 'rca')?.state === 'done' && Boolean(w.evidence()) && w.evidence() !== repaired, 30);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  w.art('primary-original', unitPrimary(w.evidence(), { rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }));
+  await w.run(() => w.chain().some((r) => r.kind === 'original' && r.outcome === 'PASS'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
+  const retry = w.chain().find((r) => r.kind === 'retry');
+  assert.deepEqual([retry.authorized_by, retry.rca_repair], ['factory:rca-remedy', remedy.id], 'released by the carried-out remedy, not by a RETRY');
+  assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'succeed').length, 0, 'no generation was recorded: nothing was frozen');
+  const rel = Object.values(w.J().ops).find((o) => /:ureview\.u1\.primary:urx-u1-2\.e-/.test(o.op_id)); // the op generation binds the evidence the reviewer was shown
+  assert.ok(readFileSync(rel.files.prompt, 'utf8').includes('reseed the fixture where the value is produced'), 'the release review is told what the RCA promised');
+  assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'rca').length, 1, 'one RCA');
+  // the ticket is NOT parked by the unit's earlier terminal judgment: the final review follows and consumes the released unit's evidence
+  const cand = w.fx.candidate();
+  w.art('primary-original', primaryReview(cand)); w.art('second-original', secondOpinion(cand));
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: w.stamp(primaryReview(cand)), second_opinion: { ...secondOpinion(cand), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome]), [['original', 'PASS']], 'the final review ran after the release');
+  assert.deepEqual(w.S().review_chain[0].units_consumed, [{ unit: 'u1', evidence_id: w.evidence() }]);
+  for (let i = 0; i < 3; i++) await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  await w.run(() => true, 1);
+  assert.equal(w.chain().filter((r) => r.kind === 'original').length, 2, 'a restart reviews nothing again');
+});
+
+test('ASTF-137 e2e (real engine): a remedy that FAILED after editing is recovered by a new RCA (the failure diagnosed on the strong tier, the partial work kept) and the unit is then released, with no owner decision', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w, repaired, remedy } = await unitRca(t);
+  writeFileSync(remedy.promptFile, 'NODE=halfway\n');
+  // the second RCA agent will answer with a different remedy, once the first has failed
+  w.art('rca-rca', { cause: 'the first remedy reseeded the wrong table and stopped halfway: the producer also needs its default fixed', evidence: ['urx-u1-1:F1 failed twice and the reseed remedy failed halfway after editing src/a.txt'],
+    remedy: 'move the default into the producer and delete the consumer-side patching entirely', verification: 'the unit check passes with the default produced once', paths: ['src/a.txt'], path: 'succession' });
+  await w.run(() => w.S().repairs.find((r) => r.id === remedy.id)?.state === 'failed', 30);
+  const failed = w.S().repairs.find((r) => r.id === remedy.id);
+  assert.deepEqual([failed.state, failed.edited, failed.changed], ['failed', true, ['src/a.txt']], 'the engine records that it failed after editing, and what it changed');
+  assert.equal(readFileSync(join(w.fx.repo, 'src/a.txt'), 'utf8'), 'half of the remedy', 'the partial work is in the tree');
+  await w.run(() => w.S().repairs.some((r) => r.kind === 'rca' && r.id !== remedy.id && r.state === 'pending'), 30);
+  assert.equal(w.J().blocked['T-1'], undefined, 'no owner decision: ' + JSON.stringify(w.J().blocked));
+  const second = w.S().repairs.find((r) => r.kind === 'rca' && r.id !== remedy.id);
+  assert.equal(w.S().repairs.find((r) => r.id === remedy.id).state, 'cancelled', 'the failed remedy is superseded and kept as history');
+  assert.equal(second.complexity, undefined, 'the remedy builder is not routed to the review tier (it could not review the result)');
+  const rcas = Object.values(w.J().ops).filter((o) => o.op === 'rca');
+  assert.equal(rcas.length, 2, 'a second RCA agent');
+  assert.equal(rcas[1].requested?.model, 'claude-strong-x', 'the diagnosis of a repeat is escalated to the strong tier');
+  const told = readFileSync(rcas[1].files.prompt, 'utf8');
+  assert.ok(told.includes('FAILED') && told.includes('src/a.txt') && told.includes('keep what is valid'), 'the second RCA is told the failure and what the partial work changed');
+  writeFileSync(second.promptFile, 'NODE=remedy\n');
+  await w.run(() => w.S().repairs.find((r) => r.id === second.id)?.state === 'done' && Boolean(w.evidence()) && w.evidence() !== repaired, 30);
+  w.art('primary-original', unitPrimary(w.evidence(), { rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }));
+  await w.run(() => w.chain().some((r) => r.kind === 'original' && r.outcome === 'PASS'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
+  assert.equal(w.chain().find((r) => r.kind === 'retry').rca_repair, second.id, 'released by the second remedy');
+  assert.equal(readFileSync(join(w.fx.repo, 'src/a.txt'), 'utf8'), 'the different approach');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a second opinion on another provider (both dispatched by the supervisor, reconciled, gated by gate unit-review)', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { riskLabels: ['shared-contract'] }); // a ticket-level label: the unit is risky without routing its builder to the review tier
+  await w.run(() => Boolean(w.evidence()), 12);
+  const id = w.evidence();
+  const second = { ...secondOpinion(id), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' };
+  w.art('primary-original', unitPrimary(id)); w.art('second-original', secondOpinion(id));
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: w.stamp(unitPrimary(id)), second_opinion: second, reconciliation: { dispositions: [] } });
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  const rec = w.chain()[0];
+  assert.deepEqual([rec.kind, rec.outcome, rec.risky, rec.second_opinion_identity], ['original', 'PASS', true, 'codex:codex-strong-5'], 'the risky unit needed, and has, its second opinion');
+  assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.second:/.test(o.op_id)).length, 1, 'one second-opinion leg');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-137: a node-risky unit whose builder is routed to the review tier is stopped BEFORE any reviewer runs (no independent route until ASTF-141); the run is not wasted', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, {}, { risk: ['shared-contract'] });
+  await w.run((J) => Boolean(J.blocked['T-1']), 12);
+  assert.equal(w.J().blocked['T-1'].code, 'reviewer_is_builder');
+  assert.match(w.J().blocked['T-1'].reason, /ASTF-141/);
+  assert.equal(Object.values(w.J().ops).filter((o) => /ureview/.test(o.op_id)).length, 0, 'no reviewer agent was launched');
+});
+
+test('ASTF-137: a long ticket and unit name never exceed a file name limit (the journal keeps the full op id)', () => {
+  const id = `r${'x'.repeat(100)}:T-${'k'.repeat(98)}:ureview.${'u'.repeat(64)}.primary:urx-${'u'.repeat(64)}-1@${'e'.repeat(40)}`;
+  const f = opFiles('/d', id);
+  for (const [k, v] of Object.entries(f)) assert.ok(Buffer.byteLength(v.split('/').pop()) <= 200, `${k} ${v.length}`);
+  // and the journal's own id bound holds for a 64-character unit: the evidence binding is hashed into the generation
+  const u = 'u'.repeat(64);
+  assert.doesNotThrow(() => opId('r0123456789ab', 'T-1', `uconfirmation.${u}.primary`, `urx-${u}-12.e-0123456789.r3`));
+  assert.notEqual(opFiles('/d', id + 'x').out, f.out, 'distinct ids keep distinct files');
+});
 
 test('never drive or repair while a review op of that ticket is live', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
