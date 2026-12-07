@@ -28,6 +28,9 @@ function sourceAt(frame) {
   try { return readFileSync(join(SCRIPTS, file), 'utf8').split('\n')[Number(line) - 1]?.trim() ?? null; } catch { return null; }
 }
 
+/** The two lines before a frame: two identical failing lines of one file are still two places. */
+const contextOf = (frame) => { const [file, line] = frame.split(':'); return [1, 2].map((n) => sourceAt(`${file}:${Number(line) - n}`)); };
+
 /** Factory source locations of the stack, relative to the scripts directory, innermost first. */
 function framesOf(e) {
   const out = [];
@@ -73,9 +76,10 @@ export function diagnostic(d) {
   const frames = Array.isArray(d?.frames) ? d.frames.filter((f) => sourceAt(f) !== null).slice(0, 5) : [];
   if (!frames.length || !(PROGRAMMING.has(d.error) || d.error === 'Invariant')) return null;
   const code = INVARIANTS.has(d.code) ? d.code : null;
-  const word = (v) => (typeof v === 'string' && /^[\w.-]{1,64}$/.test(v) ? v : 'unknown');
+  const only = (v, re) => (typeof v === 'string' && re.test(v) ? v : 'unknown');
   // the identity names the defect, not the occurrence: the failing source TEXT survives line shifts between releases and
   // still tells two faults of one file apart
-  const id = 'fd-' + createHash('sha256').update(JSON.stringify([d.error, code, frames.map((f) => f.split(':')[0]), sourceAt(frames[0])])).digest('hex').slice(0, 16);
-  return { id, error: d.error, code, frames, factory_version: word(d.factory_version), node: word(d.node), platform: word(d.platform) };
+  const id = 'fd-' + createHash('sha256').update(JSON.stringify([d.error, code, frames.map((f) => [f.split(':')[0], sourceAt(f)]), contextOf(frames[0])])).digest('hex').slice(0, 16);
+  return { id, error: d.error, code, frames, factory_version: only(d.factory_version, /^[0-9a-f]{7,64}$/), node: only(d.node, /^\d+\.\d+\.\d+$/),
+    platform: only(d.platform, /^(aix|android|darwin|freebsd|linux|openbsd|sunos|win32)$/) };
 }

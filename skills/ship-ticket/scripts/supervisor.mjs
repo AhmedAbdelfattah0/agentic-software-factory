@@ -368,6 +368,7 @@ async function securityStep(J, ctx, t, req, S) {
     await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null } });
     return { deviated: req.id };
   } catch (e) {
+    if (e.fault) throw e; // ASTF-171: as deviateStep
     if (DEVIATE_TRANSIENT.has(e.code)) {
       let now = null;
       try { now = ctx.deps.readState(t); } catch { now = null; }
@@ -645,7 +646,7 @@ async function act(J, ctx, o) {
   try { await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
     deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
-  catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; throw e; }
+  catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; try { await J.commit(); } catch { /* the first error is the one reported */ } throw e; }
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
   child.unref();
@@ -1368,7 +1369,7 @@ async function recover(J, ctx, t, S) {
       await J.move(rid, 'recorded', { result: { outcome: 'recorded', ...(isObj(result) ? { detail: result } : {}) } });
       return { rca_recorded: J.op(rid).result };
     } catch (e) {
-      if (e.fault) { await J.drop(rid); throw e; } // ASTF-171: as succeedStep: a crashed call is made again, never left unsettled
+      if (e.fault) { J.drop(rid); throw e; } // ASTF-171: as succeedStep: a crashed call is made again, never left unsettled
       if (/_timeout$/.test(e.code ?? '')) return { waiting: 'rca call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
       await J.move(rid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'rca_failed', reason: e.message } });
       if (attempt === 2 || !RCA_RETRYABLE.has(e.code)) return { blocked: await J.block(t.key, e.code ?? 'rca_failed', e.message, { op_id: id, rca: record }) };
@@ -1392,7 +1393,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
-    if (e.fault) { await J.drop(sid); throw e; } // ASTF-171: the engine crashed, it refused nothing; the engine state records any effect, so the call is made again
+    if (e.fault) { J.drop(sid); throw e; } // ASTF-171: the engine crashed, it refused nothing; the engine state records any effect, so the call is made again
     if (/_timeout$/.test(e.code ?? '')) return { waiting: 'succession call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: sid }) };
@@ -1600,7 +1601,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
-      const stackOf = (decisions) => Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
+      const stackOf = (decisions) => Object.entries(decisions).filter(([k]) => !readinessFaults.has(k)).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
       let nodes = buildNodes();
       let { decisions, ready } = evaluateReadiness(nodes);
       // ASTF-153 (ASTF-142/157 residual): a not-started dependent whose base lacks its merged dependency's merge result is brought onto
@@ -1899,7 +1900,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
     const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && (depsIn.isAlive ?? groupAlive)(o.pgid) !== true)) : true; // a Blocked ticket's finished, unsettled op moves nothing
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];

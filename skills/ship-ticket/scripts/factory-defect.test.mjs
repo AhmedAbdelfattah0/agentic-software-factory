@@ -123,6 +123,8 @@ test('a message shaped like a stack frame leaks nothing; two faults of one file 
   assert.notEqual(a.id, b.id);
   assert.equal(faultOf(Object.assign(new TypeError('x'), { code: 'readiness_input_invalid' })), null);
   assert.equal(diagnostic({ error: 'TypeError', frames: ['PRIVATE-CUSTOMER.mjs:42'] }), null);
+  const forged = diagnostic({ error: 'TypeError', frames: ['gate.mjs:1'], factory_version: 'PRIVATE', node: 'PRIVATE', platform: 'PRIVATE' });
+  assert.ok(!JSON.stringify(forged).includes('PRIVATE'), JSON.stringify(forged));
   assert.equal(stageOf('gate.unit-review'), 'gate.unit-review');
   assert.equal(stageOf('review.unit:ACME-CUSTOMER'), 'engine');
 });
