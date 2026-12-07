@@ -126,7 +126,7 @@ import { rcaGate } from './engine-rca.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { parseRunnerOutput, gateRed, gateReview, gateShipReady, requiredEvidence, findSpec, specStatus, findingRecurrence, rcaCandidates, unansweredFailedRecords, reviewRecordsOf } from './gate.mjs';
+import { parseRunnerOutput, gateRed, gateReview, gateShipReady, requiredEvidence, findSpec, specStatus, findingRecurrence, rcaCandidates, unansweredFailedRecords, reviewRecordsOf, canonicalJson, sameContent, assembleDispositions, earlierFixFindings } from './gate.mjs';
 import { openRemedy } from './engine-rca.mjs';
 
 // ---------------------------------------------------------------------------
@@ -1311,4 +1311,141 @@ test('ASTF-137: a failed remedy a recorded deviation REPLACED is no longer open 
   const S = (state) => ({ repairs: [{ id: 'rca-1', kind: 'rca', state, rca: {} }] });
   assert.equal(openRemedy(S('failed'))?.id, 'rca-1');
   assert.equal(openRemedy(S('replaced')), null);
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-140: canonical comparison, deterministic agreement, rejection revalidation
+
+test('ASTF-140: canonicalJson compares CONTENT: object-key order is irrelevant at every depth, array order and values are not', () => {
+  assert.equal(canonicalJson({ a: 1, b: { c: [1, 2], d: null } }), canonicalJson({ b: { d: null, c: [1, 2] }, a: 1 }));
+  assert.ok(sameContent({ x: { y: 1, z: 2 } }, { x: { z: 2, y: 1 } }));
+  assert.ok(!sameContent({ a: [1, 2] }, { a: [2, 1] }), 'array order is content');
+  assert.ok(!sameContent({ a: 1 }, { a: '1' }), 'a changed value is not the same content');
+  assert.ok(!sameContent({ a: 1 }, { a: 1, b: 2 }), 'an added key is changed content');
+});
+
+const F = (id, path, over = {}) => ({ id, severity: 'major', path, fix: 'add the guard', ...over });
+const bothFail = (pf, sf) => [primary({ outcome: 'FAIL', findings: pf }), second({ outcome: 'FAIL', findings: sf, route: 'codex:gpt' })];
+
+test('ASTF-140: no findings at all assemble to nothing to reconcile (no model is owed)', () => {
+  assert.deepEqual(assembleDispositions(primary(), second()), { dispositions: [], disputed: [] });
+});
+
+test('ASTF-140: the SAME finding raised by both reviewers (content for content, id aside) is AGREED and fixed with the reviewers\' own fix as its approach; anything else is DISPUTED', () => {
+  const [p, s] = bothFail([F('F1', 'src/a.mjs'), F('F2', 'src/only-primary.mjs')], [F('S1', 'src/a.mjs')]);
+  const r = assembleDispositions(p, s);
+  assert.deepEqual(r.dispositions.map((d) => [d.finding_id, d.source, d.disposition, d.approach]), [['F1', 'primary', 'fix', 'add the guard'], ['S1', 'codex:gpt', 'fix', 'add the guard']]);
+  assert.deepEqual(r.disputed.map((d) => [d.source, d.finding.id]), [['primary', 'F2']]);
+  assert.ok(r.dispositions.every((d) => /agreed/.test(d.evidence)), 'the agreement is recorded in the row');
+});
+
+test('ASTF-140: sharing a FILE is not agreement: another claim in the same file, or a directory over it, is disputed (identity is never a path heuristic)', () => {
+  const [p, s] = bothFail([F('F1', 'src/a.mjs', { evidence: 'injection' })], [F('S1', 'src/a.mjs', { evidence: 'stale comment' })]);
+  assert.deepEqual(assembleDispositions(p, s).disputed.map((d) => d.finding.id), ['F1', 'S1']);
+  const [p2, s2] = bothFail([F('F1', 'src/')], [F('S1', 'src/a.mjs')]);
+  assert.equal(assembleDispositions(p2, s2).disputed.length, 2, 'a directory does not agree with the files under it');
+});
+
+test('ASTF-140: agreement is the same whatever the key order of the artifacts', () => {
+  const [p, s] = bothFail([F('F1', 'src/a.mjs')], [F('S1', 'src/a.mjs')]);
+  const rev = (o) => (Array.isArray(o) ? o.map(rev) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).reverse().map(([k, v]) => [k, rev(v)])) : o);
+  assert.deepEqual(assembleDispositions(rev(p), rev(s)), assembleDispositions(p, s));
+});
+
+test('ASTF-140: a PASS reviewer, a pathless or fix-less finding, and an earlier fix finding on the place are never agreed', () => {
+  assert.deepEqual(assembleDispositions(primary({ outcome: 'FAIL', findings: [F('F1', 'src/a.mjs')] }), second()).disputed.map((d) => d.finding.id), ['F1'], 'the other reviewer passed: a disagreement');
+  const [p2, s2] = bothFail([{ id: 'F1', severity: 'major', fix: 'x' }], [{ id: 'S1', severity: 'major', fix: 'x' }]);
+  assert.equal(assembleDispositions(p2, s2).disputed.length, 2, 'no path: nothing to bind a deterministic fix to');
+  const [p4, s4] = bothFail([F('F1', 'src/a.mjs', { fix: '  ' })], [F('S1', 'src/a.mjs', { fix: '  ' })]);
+  assert.equal(assembleDispositions(p4, s4).disputed.length, 2, 'no stated fix: no approach to record, so the exchange gives one');
+  const earlier = [{ identity: 'rx-0:F9', own: 'rx-0:F9', paths: ['src/a.mjs'] }];
+  const [p3, s3] = bothFail([F('F1', 'src/a.mjs')], [F('S1', 'src/a.mjs')]);
+  assert.equal(assembleDispositions(p3, s3, earlier).disputed.length, 2, 'the repeats-or-distinct judgment is the reconciler\'s');
+  const [p5, s5] = bothFail([F('F1', 'src/moved.mjs')], [F('S1', 'src/moved.mjs')]);
+  assert.equal(assembleDispositions(p5, s5, earlier).disputed.length, 2, 'the code may have moved: whether it repeats the earlier finding is judged, not compared by path');
+});
+
+test('ASTF-140: a single reviewer\'s findings are all its own (disputed: the existing disposition leg), never agreed with itself', () => {
+  const r = assembleDispositions(primary({ outcome: 'FAIL', findings: [F('F1', 'src/a.mjs')] }), null);
+  assert.deepEqual([r.dispositions.length, r.disputed.length], [0, 1]);
+});
+
+test('ASTF-140: an agreed assembly is accepted by the gate, and the approach reaches the record the RCA reads', () => {
+  const [p, s] = bothFail([F('F1', 'skills/ship-ticket/scripts/gate.mjs')], [F('S1', 'skills/ship-ticket/scripts/gate.mjs')]);
+  const asm = assembleDispositions(p, s);
+  const r = gateReview(reviewInput({ primary: p, second_opinion: s, reconciliation: { dispositions: asm.dispositions } }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.record.fix_findings, ['F1', 'S1']);
+  assert.ok(r.record.findings.every((f) => f.approach === 'add the guard'));
+  assert.ok(r.repair, 'agreed findings open the repair');
+});
+
+test('ASTF-140: the record of a rejection is unchanged (no free text enters the review chain)', () => {
+  const p = primary({ outcome: 'FAIL', findings: [F('F1', 'skills/ship-ticket/scripts/gate.mjs'), F('F2', 'skills/ship-ticket/scripts/other.mjs')] });
+  const r = gateReview(reviewInput({ primary: p, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'guard' },
+    { finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong', evidence: 'other.mjs:3 has the guard' }] } }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(Object.keys(r.record.findings.find((f) => f.id === 'F2')).sort(), ['disposition', 'id', 'paths', 'severity', 'source']);
+});
+
+// ASTF-127 residual (BRD 11.5, 12.7): a rejection is re-assessed after the repair
+const rejectedChain = (paths) => [{ ...failedRecord, write_set: ['skills/ship-ticket/scripts/gate.mjs'],
+  findings: [{ id: 'F1', source: 'primary', paths: ['skills/ship-ticket/scripts/gate.mjs'], disposition: 'fix' }, { id: 'F2', source: 'primary', paths, disposition: 'reject — factually wrong'}] }, repairRecord];
+const confirmWith = (chain, p = {}) => confirmInput({ state: { ...reviewState(), frozen_candidate: 'sha256:c2', review_chain: chain }, primary: { ...confirmInput().primary, ...p } });
+
+test('ASTF-140: every finding the repaired review rejected must be revalidated, whatever file it named (it can rest on code the repair never wrote)', () => {
+  for (const paths of [['skills/ship-ticket/scripts/gate.mjs'], ['docs/other.md'], []]) {
+    const r = gateReview(confirmWith(rejectedChain(paths)));
+    assert.equal(r.code, 'incomplete_contract', JSON.stringify(paths) + JSON.stringify(r));
+    assert.match(r.reasons.join(' '), /rejected finding primary:F2/);
+  }
+  assert.equal(gateReview(confirmWith([{ ...failedRecord, findings: [{ id: 'F1', source: 'primary', paths: ['a'], disposition: 'fix' }] }, repairRecord])).ok, true, 'no rejection, nothing owed');
+});
+
+test('ASTF-140: a revalidation needs one row with a verdict and evidence; a holding rejection confirms; a rejection that no longer holds FAILS the confirmation and is counted as its own finding', () => {
+  const chain = rejectedChain(['docs/other.md']);
+  const row = (over) => ({ finding_id: 'F2', source: 'primary', holds: true, evidence: 'helper.mjs:40 still has the guard', ...over });
+  const rows = (...o) => ({ revalidated_rejections: o.map((x) => row(x)) });
+  assert.equal(gateReview(confirmWith(chain, rows({ evidence: '' }))).code, 'incomplete_contract', 'no evidence');
+  assert.equal(gateReview(confirmWith(chain, rows({ holds: 'yes' }))).code, 'incomplete_contract', 'no boolean verdict');
+  assert.equal(gateReview(confirmWith(chain, rows({}, { holds: false }))).code, 'incomplete_contract', 'conflicting rows for one rejection never pass');
+  const ok = gateReview(confirmWith(chain, rows({})));
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.record.outcome, 'PASS');
+  assert.deepEqual(ok.record.revalidated_rejections, [{ key: 'primary:F2', holds: true }]);
+  const reopened = gateReview(confirmWith(chain, rows({ holds: false, evidence: 'the repair removed the guard in helper.mjs' })));
+  assert.equal(reopened.ok, true);
+  assert.equal(reopened.record.outcome, 'FAIL', 'a reopened rejection is a finding that stands');
+  assert.deepEqual(reopened.record.reopened_rejections, [{ key: 'primary:F2', identity: 'rx-1:F2', paths: ['docs/other.md'], evidence: 'the repair removed the guard in helper.mjs' }]);
+  assert.deepEqual(reopened.record.finding_keys, ['rx-1:F2'], 'it counts against its own identity (ASTF-136/137), not a shared unattributed key');
+});
+
+test('ASTF-140: a reopened rejection is a finding a later review can say it repeats (its RCA count continues); a new regression in the same confirmation still counts', () => {
+  const chain = rejectedChain(['docs/other.md']);
+  const row = { finding_id: 'F2', source: 'primary', holds: false, evidence: 'the guard is gone' };
+  const re = gateReview(confirmWith(chain, { revalidated_rejections: [row] }));
+  assert.deepEqual(earlierFixFindings([...chain, re.record]).filter((e) => e.identity === 'rx-1:F2').map((e) => e.paths), [['docs/other.md']]);
+  const stray = gateReview(confirmWith(chain, { outcome: 'FAIL', failed_findings: ['NEW-REGRESSION'], revalidated_rejections: [row] }));
+  assert.ok(stray.record.finding_keys.includes('rx-1:F2') && stray.record.finding_keys.includes('unattributed'), JSON.stringify(stray.record.finding_keys));
+});
+
+test('ASTF-140: naming the reopened rejection among the failed findings is not a second, unattributed failure', () => {
+  const chain = rejectedChain(['docs/other.md']);
+  const r = gateReview(confirmWith(chain, { outcome: 'FAIL', failed_findings: ['F2'], revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: false, evidence: 'the guard is gone' }] }));
+  assert.deepEqual(r.record.finding_keys, ['rx-1:F2']);
+});
+
+test('ASTF-140: an agreed pair is ONE identity for recurrence; a nameless primary FAIL that only reopened a rejection does not fail the fixes that held', () => {
+  const [p, s] = bothFail([F('F1', 'skills/ship-ticket/scripts/gate.mjs')], [F('S1', 'skills/ship-ticket/scripts/gate.mjs')]);
+  const r = gateReview(reviewInput({ primary: p, second_opinion: s, reconciliation: { dispositions: assembleDispositions(p, s).dispositions } }));
+  assert.deepEqual(findingRecurrence([r.record], []).keys.map((k) => k.key), [`${r.record.review_execution}:F1`]);
+  const re = gateReview(confirmWith(rejectedChain(['docs/other.md']), { outcome: 'FAIL', failed_findings: [], revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: false, evidence: 'the guard is gone' }] }));
+  assert.deepEqual(re.record.finding_keys, ['rx-1:F2']);
+  const unnamed = gateReview(confirmWith(rejectedChain(['docs/other.md']), { outcome: 'FAIL', revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: false, evidence: 'the guard is gone' }] }));
+  assert.deepEqual(unnamed.record.finding_keys, ['rx-1:F1', 'rx-1:F2'], 'no list never hides a failed fix');
+  // a repeat judged on one copy only still gives the pair one identity
+  const one = gateReview(reviewInput({ primary: p, second_opinion: s, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'a' },
+    { finding_id: 'S1', source: s.route, disposition: 'fix', approach: 'a', repeats: 'rx-0:F9', same_approach: true, evidence: 'the same defect' }] } }),
+    { rcaFirst: { records: [{ review_execution: 'rx-0', kind: 'original', outcome: 'FAIL', findings: [{ id: 'F9', source: 'primary', paths: ['docs/old.md'], disposition: 'fix' }] }], generations: [] } });
+  assert.equal(one.ok, true, JSON.stringify(one));
+  assert.deepEqual(one.record.findings.map((f) => [f.identity, f.same_approach]), [['rx-0:F9', true], ['rx-0:F9', true]]);
 });
