@@ -48,7 +48,9 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj } from './engine-dag.mjs';
+import { successionOn, isObj, factoryDefaults, DEFAULT_PIN_REMOTE } from './engine-dag.mjs';
+import { underHardenedGit } from './engine-base-read.mjs';
+import { remoteUrl } from './remote-identity.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -514,7 +516,9 @@ export async function preflight(ctx) {
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
-  return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}), block_format: block.policy, effective_pairs: block.pairs.length,
+  const recovery = recoveryDefaults(ctx, doc, initPlacement(ctx)); // ASTF-135: advisory only, never a refusal
+  return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}),
+    base_drift_recovery: recovery.skipped ? { available: false, skipped: recovery.skipped } : { available: true, supplied: recovery.applied }, block_format: block.policy, effective_pairs: block.pairs.length,
     dropped_pairs: (block.na_pairs ?? []).length, counts: m.counts, matrix_digest: m.matrix_digest, matrix: m.matrix,
     ...(stage ? { stage: { policy_digest: stage.policy.policy_digest, merge_stage: stage.policy.merge_stage, stages: stage.policy.stages,
       obligations: stage.policy.deferred.map(d => d.row),
@@ -594,6 +598,19 @@ async function bindTestKinds(ctx, config, text, pinned = null) {
     floor: { line, claimed: rec.claimed, ai: rec.ai }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
 }
 
+/**
+ * ASTF-135: factoryDefaults over a validated DAG document `doc` (its approved config) for a run in `placement`: the pin's remote is the
+ * declared one or DEFAULT_PIN_REMOTE, resolved by the hardened local read of its one configured URL (remoteUrl; nothing is fetched).
+ */
+function recoveryDefaults(ctx, doc, placement) {
+  const name = isObj(doc.config.pinnedBase) ? doc.config.pinnedBase.remote : DEFAULT_PIN_REMOTE;
+  // the remote is read last, and only for a run every other condition admits: a run that cannot be defaulted runs no extra git process
+  const pre = factoryDefaults(doc.config, doc.nodes, { placement, remote: { name, ok: true } });
+  if (pre.skipped) return pre;
+  const remote = { name, ...underHardenedGit(() => { const u = remoteUrl(ctx.repoRoot, name); return u.ok ? { ok: true } : { ok: false, reason: u.reasons.join('; ') }; }) };
+  return factoryDefaults(doc.config, doc.nodes, { placement, remote });
+}
+
 /** Create the state ledger after verifying the approved narrative, the DAG binding and the pinned exclusions. */
 export async function init(ctx) {
   const placement = initPlacement(ctx);
@@ -623,7 +640,11 @@ async function initLocked(ctx, placement) {
     try { raw = readFileSync(ctx.dagFile); } catch { throw coded('dag_invalid', 'dagFile unreadable'); }
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
-    const dag = validateEngineDag(doc, { ticket: ctx.ticket });
+    validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
+    // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
+    // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
+    const defaults = recoveryDefaults(ctx, doc, E.P.placement);
+    const dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); // the effective config is validated again
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
     await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);
@@ -663,6 +684,9 @@ async function initLocked(ctx, placement) {
         { stage: stage !== null, hostClaims: hostClaimRequiredOn(dag), succession: successionOn(dag) }), ...(testKinds ? { test_kinds: testKinds } : {}),
       ...(E.P.placement === 'durable' ? { durable: { version: 1, worktree: worktreeTop(ctx.repoRoot) } } : {}), ...(stage ? { stage: initialStage(stage.policy) } : {}),
       ...(successionOn(dag) ? { succession: { g: 0, generations: [], head: headOid(ctx.repoRoot) } } : {}) }; // PR-4b
+    // ASTF-135: what init supplied (or why it supplied nothing): the record a parked drift names. A legacy (per-worktree) run, the
+    // frozen-byte escape hatch, records nothing: it stays byte for byte the run it was before
+    if (E.P.placement === 'durable') note(E.S, 'FACTORY_DEFAULTS', defaults.skipped ? { applied: [], skipped: defaults.skipped } : { applied: defaults.applied, skipped: null });
     if (pin) {
       note(E.S, 'BASE_PINNED', { ...pin.base });
       E.S.base = { ...pin.base, pinned_at_seq: E.S.seq };

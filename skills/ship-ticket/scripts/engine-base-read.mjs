@@ -84,7 +84,7 @@ export function wellFormedBase(B) {
  * init with config.pinnedBase { remote }: the base of record is the commit the REMOTE names for the base branch (config.base when
  * it names a branch, else the remote's default branch, `ls-remote --symref`), read once here; its merge base with HEAD is what
  * every base read of the run uses (baseRef). Throws coded refusals (nothing is written): remote_ambiguous; base_unverified (no
- * configured URL, a detached HEAD, a branch with no upstream, no shared history); base_remote_unavailable.
+ * configured URL, a detached HEAD, no shared history); base_remote_unavailable.
  */
 export function pinBaseRecord(root, config, record) {
   return underHardenedGit(() => {
@@ -98,8 +98,10 @@ export function pinBaseRecord(root, config, record) {
     if (!u.ok) throw coded(u.code, u.reasons.join('; '));
     if (authGit(root, ['symbolic-ref', '-q', 'HEAD']).status !== 0)
       throw coded('base_unverified', 'HEAD is detached: a pinned base is recorded for a branch, so check out the ticket branch, then init');
-    if (authGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']).status !== 0)
-      throw coded('base_unverified', `the current branch has no upstream: set one (git branch --set-upstream-to=${remote}/<branch>), then init`);
+    // ASTF-135: no upstream is required of the ticket branch. Nothing reads it (the base is the commit the remote's ONE URL names,
+    // verified below), the Factory creates the branch from an object id (workspace.mjs) and publishes it by refspec, never by tracking
+    // (ship.md), so a required upstream only made a Factory-created workspace unpinnable. Setting one would be a hazard instead (a
+    // bare `git push`/`pull` against the base branch).
     const ref = resolveBaseRef({ config }, root, u.url);
     if (!ref.ok) throw coded(ref.code, ref.reasons.join('; '));
     const v = verifyBase(root, { ref: ref.ref, remote: u.url, identity: id.identity });

@@ -405,7 +405,7 @@ recording an obligation does not enforce deployment. Section 3b status rules are
 obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence
 (there is no waiver route, BRD 7.4).
 
-**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, declared by supervised DAGs ([plan.md](plan.md));
+**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, supplied by `init` by default where the run is eligible (ASTF-135, see Routine base drift) or declared ([plan.md](plan.md));
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
 `config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
@@ -462,7 +462,19 @@ is refused (`red_helper_dependency`). Completed node outputs, attempts, the revi
 kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
 unit re-review that are not counted against the `unitRecheckCeiling` allowance nor as invalidations.
 
-**Routine base drift** (ASTF-135, BRD 6.6, 9.9, 15.4, 15.5, 18.7; `scripts/base-recovery.mjs`, the supervisor's `basesync` op). On a
+**Routine base drift** (ASTF-135, BRD 6.6, 9.9, 15.4, 15.5, 18.7; `scripts/base-recovery.mjs`, the supervisor's `basesync` op). It is
+available BY DEFAULT: `init` (on every path, supervised or by hand) supplies `config.pinnedBase: { remote }` and
+`config.succession: { version: 1 }` to a run that declares no succession when the run is durable, has no `config.repoIdentity`,
+names its base branch in `config.base`, its remote (the declared `pinnedBase.remote`, else `origin`) has exactly one configured URL
+(a local read), and either declares `config.redEnvironment` or can never run RED (no node pins `redSpecs`, and no policy-2 RED
+runner an addendum could use). A declared value always wins. The supplied values live in the run's `S.config` (with the matching
+policy version), never in the DAG bytes, the plan or START, so nothing is re-approved. `init` records `FACTORY_DEFAULTS` with what
+it supplied, or the reason it supplied nothing (`declared`, `legacy_placement`, `repo_identity`, `base_unnamed`,
+`red_environment_undeclared`, `remote_unresolved`). An unreachable remote at `init` refuses it (`base_remote_unavailable`, retried by
+the supervisor); it is never initialized without the pin. `preflight` reports the same decision as `base_drift_recovery` (advisory).
+A ticket branch needs no upstream: the pin is the commit the remote's one URL names. A run initialized before this change keeps
+its recorded `S.config` and is never converted: one pinned at `init` (ASTF-131) runs on its pinned runtime copy; one without
+`S.runtime` runs on the installed engine, which reads its recorded config and supplies nothing after `init`. On a
 succession run the supervisor recovers a moved base itself, with no owner RETRY and no new approval. It checks the remote base tip
 (`ls-remote`, fetched when absent) only at check points: the first BUILD dispatch and each base-dependent gate (`gate red`, `gate
 reassess`, `gate prove`, `gate ship-ready`) while nothing of the run is owed or live, before the first leg of a final review is
@@ -502,9 +514,10 @@ re-validates SHIP_READY the same way before the hand-off: behind the supervision
 hand-off is recorded in the journal (`handed_off`) and the run is then the owner's (a regressed engine state is the supervisor's
 again); a drift it finds is followed by the ticket's own step. Every base move runs through a claimed, fault-handled ticket path. The Git step needs git 2.40 or later (`merge-tree --merge-base`;
 `base_sync_git_unsupported` otherwise). A merge prevented by `base_moved` (with, at most, `pr_not_mergeable` of the old head) is
-not terminal on a succession run. A run without `config.succession`
-cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at `owner_publish` a moved
-base parks it `base_drift_needs_succession` (never handed over, published or merged stale; the owner rebases and RETRYs). A ticket
+not terminal on a succession run. A run without `config.succession` (one `init` could not supply it to, or one initialized
+before it did) cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at
+`owner_publish` a moved base parks it `base_drift_needs_succession`, naming the recorded `FACTORY_DEFAULTS` reason (never handed
+over, published or merged stale; the owner rebases and RETRYs). A ticket
 already handed over under Owner Merge is the owner's (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).
 
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
@@ -528,7 +541,8 @@ are refused, never dropped.
   node `risk` for `gate ship-ready`), `acceptanceIds`, `unitRecheckCeiling` and `unitReview` (opt-in; [units.md](units.md)),
   `durableRun` (S1: absent or `{ version: 1 }` is the default durable run; `false` is the escape hatch to the legacy
   per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations),
-  `succession` and `redEnvironment` (PR-4b; declared by supervised DAGs, see Base and candidate succession and Routine base drift). Billing is
+  `succession` and `redEnvironment` (PR-4b; `succession` is supplied by `init` by default where eligible, `redEnvironment` is declared
+  by any durable DAG whose RED should follow a moved base; see Base and candidate succession and Routine base drift). Billing is
   `subscription`: the engine CLI has no API-billing switch, so every dispatch of a DAG with
   `billing: "api"` is refused (`dispatch refused: api billing requires allowApiBilling`) by design;
   `allowApiBilling` exists only for a library caller the user authorized.
@@ -537,7 +551,7 @@ are refused, never dropped.
   `phase` (`BUILD|PROVE|SHIP`; REPAIR is never a node: the engine dispatches repairs from review
   records only, so a REPAIR node is `dag_invalid`), `role` (`builder|repair|evidence`),
   `evidence`, `redSpecs` (`{ file, name, kind? }`; `kind` is a `*-spec` risk-evidence kind this spec proves), and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
-  (PR-4b, succession runs only: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
+  (PR-4b, read on succession runs only, declarable on any durable DAG without `repoIdentity`: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
 - `acceptance` and `config.acceptanceIds` are legal on a DAG without units; [units.md](units.md) applies only when a node has `unit`.
 
 `status` prints the compact `ship-ticket-engine-status-v1` view, including
@@ -775,8 +789,9 @@ Limits:
   in `run-engine.mjs` and one in `run-engine-record.test.mjs`. Resolve each by keeping both sides.
   The candidate's `skill_revision`, recorded at enrollment, duplicates `skill_commit`.
 
-**Pinned base (S-12, opt-in).** A DAG with `config.pinnedBase: { remote: "<name>" }` (exactly that
-shape, never defaulted, bound by the DAG digest) pins the run's base at `init`. The base branch is
+**Pinned base (S-12).** A DAG with `config.pinnedBase: { remote: "<name>" }` (exactly that
+shape, bound by the DAG digest when declared; `init` supplies it with succession by default where eligible, see Routine base
+drift) pins the run's base at `init`. The base branch is
 `config.base` when it names a branch, else the default branch the remote names
 (`git ls-remote --symref <remote> HEAD`). Its commit is the one the remote names now
 (`git ls-remote`), never a local ref. The state records
@@ -791,8 +806,8 @@ files into the candidate, and the first `gate reassess` recorded a permanent REA
 - `remote_ambiguous`: several `remote.<name>.url` values, several push URLs, or a push URL that is
   neither the fetch URL nor the same repository (checked whatever host the fetch URL names).
 - `base_unverified`: no configured URL for the remote (git would read the bare name as a local path,
-  such as an in-tree `origin` directory), a detached HEAD, a ticket branch with no upstream, or no
-  history shared with the remote base.
+  such as an in-tree `origin` directory), a detached HEAD, or no history shared with the remote base
+  (a ticket branch needs no upstream, ASTF-135: the Factory creates and publishes it without one).
 - `base_remote_unavailable`: offline, no such remote or branch, no default branch, or the remote
   commit not fetched yet.
 

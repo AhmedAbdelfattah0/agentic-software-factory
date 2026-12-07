@@ -234,8 +234,8 @@ check is a previously declared degradation, not a check to poll forever.
   task-specific proof, one fresh independent review of the corrected candidate, `ship-ready`,
   then a follow-up commit pushed fast-forward, in the same run and with no owner RETRY.
   Status: seeded test P4-15 only; a live run is still required before this is operational.
-  Limits: without `config.succession` the candidate is not repaired in place (it is opt-in and
-  not yet live-qualified: use it on approved qualification runs). A cause outside every node's writes (`succession_out_of_scope`),
+  Limits: without `config.succession` the candidate is not repaired in place (`init` supplies it by
+  default where the run is eligible, execution-harness.md "Routine base drift"; not yet live-qualified). A cause outside every node's writes (`succession_out_of_scope`),
   such as a failure already on the base branch, is a separate corrective run
   ([SKILL.md](../SKILL.md) "Standing corrective authority", not yet operational: its plan still
   needs `ExitPlanMode` approval), never part of this generation. Without `config.succession`

@@ -49,8 +49,8 @@ export const BASE_MUTANTS = [
     from: 'export function wellFormedBase(B) {\n', to: 'export function wellFormedBase(B) {\n  return true;\n' },
   { tag: 'B11', name: 'remoteIdentity: a foreign push URL is skipped when the fetch URL names no GitHub repository', file: 'ship-ticket/scripts/remote-identity.mjs',
     from: 'if (push !== null && push !== url && !(id && sameRepository(repositoryOf(push), id)))', to: 'if (push !== null && push !== url && id && !sameRepository(repositoryOf(push), id))' },
-  { tag: 'B12', name: 'init: a branch with no upstream is pinned', file: 'ship-ticket/scripts/engine-base-read.mjs',
-    from: "    if (authGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']).status !== 0)\n", to: '    if (false)\n' },
+  // B12 (init refused a ticket branch with no upstream) is retired with its guard (ASTF-135): nothing read the upstream, and the Factory's
+  // own workspaces (workspace.mjs) and publication (by refspec) never set one; run-engine-base.test.mjs pins that such a branch is pinned.
   { tag: 'B13', name: 'S.base: sha is not required to be a string (a coercible array or object passes the regexp)', file: 'ship-ticket/scripts/engine-base-read.mjs',
     from: "typeof B.sha === 'string' && SHA.test(B.sha)", to: 'SHA.test(B.sha)' },
   { tag: 'B14', name: 'S.base: merge_base is not required to be a string (a coercible array or object passes the regexp)', file: 'ship-ticket/scripts/engine-base-read.mjs',

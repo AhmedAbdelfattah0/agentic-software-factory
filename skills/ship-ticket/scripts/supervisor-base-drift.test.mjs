@@ -14,6 +14,8 @@ import { markerPath } from './engine-supervised.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
 import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
+import { prepareWorkspace } from './workspace.mjs';
+import { fileURLToPath } from 'node:url';
 
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
@@ -48,23 +50,36 @@ if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number ==
 save(); process.stderr.write('fake gh: not served'); process.exit(1);
 `;
 
-export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false, github = null } = {}) {
-  const fx = fixture(t, { commit: true, nodes, behaviour, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
+/**
+ * `workspace: true` (ASTF-135): the ticket's work tree is created by code (workspace.mjs, as the Factory's PLAN step does: a new branch from
+ * the fetched base OID, so it has NO upstream), the DAG is the committed `.specs/plans/T-1.dag.json` and the SUPERVISOR runs init. Otherwise
+ * the fixture repo is the work tree, on a branch tracking origin/main, initialized here.
+ */
+export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false, github = null, workspace = false, narrativeExtra = '' } = {}) {
+  const fx = fixture(t, { commit: true, nodes, behaviour, narrativeExtra, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
     pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
   for (const [p, c] of Object.entries(base)) { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); }
+  const dagRel = '.specs/plans/T-1.dag.json';
+  if (workspace) writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile)); // the approved DAG bytes, committed with the base
   const o = withOrigin(fx, github ? { github } : {});
-  o.feature('HEAD', BRANCH);
+  const wt = workspace ? join(fx.root, 'wt', 'T-1') : fx.repo;
+  if (workspace) {
+    const made = prepareWorkspace({ repo: fx.repo, worktree: wt, branch: BRANCH, base: 'origin/main', fetch: true });
+    assert.equal(made.ok, true, JSON.stringify(made));
+  } else o.feature('HEAD', BRANCH);
   if (github) {
     // the SHIP commit is made with the repository's own identity (as `git commit` would be): a CI runner has no global one
     o.git('config', 'user.name', 't'); o.git('config', 'user.email', 't@example.com');
     const git = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
     writeFileSync(join(fx.root, 'bin', 'gh'), FAKE_GH(join(fx.root, 'gh.json'), o.origin, git), { mode: 0o755 });
   }
-  const init = fx.cli('init', { dag: fx.dagFile });
-  assert.equal(init.status, 0, init.stdout + init.stderr);
+  if (!workspace) {
+    const init = fx.cli('init', { dag: fx.dagFile });
+    assert.equal(init.status, 0, init.stdout + init.stderr);
+  }
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-D', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE], ...(publication ? { publication } : {}),
     tickets: [...(dependency ? [{ key: 'T-0', plan: '.specs/plans/T-0.md', run_id: 'run-0', worktree: join(fx.root, 'gone-T-0'), branch: 'feature/T-0', deps: [], dep_mode: 'merged', resources: [] }] : []),
-      { key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: BRANCH, deps: dependency ? ['T-0'] : [], dep_mode: 'merged', resources: [] }] };
+      { key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: wt, branch: BRANCH, deps: dependency ? ['T-0'] : [], dep_mode: 'merged', resources: [], ...(workspace ? { dag: dagRel } : {}) }] };
   const D = 'sha256:' + '2'.repeat(64);
   const arts = join(fx.root, 'arts');
   mkdirSync(arts, { recursive: true });
@@ -105,7 +120,15 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
     ug('commit', '-q', '-m', msg); ug('push', '-q', 'origin', 'HEAD:refs/heads/main');
     return ug('rev-parse', 'HEAD');
   };
-  const read = (p) => readFileSync(join(fx.repo, p), 'utf8');
+  const read = (p) => readFileSync(join(wt, p), 'utf8');
+  const wtGit = (...a) => spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' });
+  const wtSha = (ref) => wtGit('rev-parse', ref).stdout.trim();
+  /** The candidate of the work tree as it is now (measured from HEAD, as fx.candidate does in the fixture repo). */
+  const candidate = () => {
+    const r = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs/plans/T-1.md', '--exclude', 'session-log.md'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).candidate_id;
+  };
   // a tick in its own process (the run's pinned supervisor copy) that SIGKILLs itself at the first hit of crash point `kill`
   const driver = join(fx.root, 'kill-tick.mjs'), killed = join(fx.root, 'killed');
   writeFileSync(driver, `import { readFileSync, writeFileSync } from 'node:fs';
@@ -129,7 +152,7 @@ process.stdout.write(JSON.stringify(r.out));
     }
     return existsSync(killed);
   };
-  return { fx, o, deps, opts, J, S, art, ops, run, land, read, killTick };
+  return { fx, o, deps, opts, J, S, art, ops, run, land, read, killTick, wt, wtGit, wtSha, candidate };
 }
 
 const reviewOp = (J, rx) => Object.values(J.ops).find((x) => x.op === 'review.primary' && (!rx || x.gen === rx || x.op_id.endsWith(`:${rx}`)));
@@ -269,7 +292,7 @@ test('ASTF-135 scenario 5b: a rewound (force-pushed) base is not routine: Blocke
 /** The candidate the work tree WILL have once `files` are written (computed on the tree, then the tree restored). */
 function predicted(w, files) {
   const saved = Object.fromEntries(Object.keys(files).map((p) => [p, existsSync(join(w.fx.repo, p)) ? readFileSync(join(w.fx.repo, p)) : null]));
-  for (const [p, c] of Object.entries(files)) writeFileSync(join(w.fx.repo, p), c);
+  for (const [p, c] of Object.entries(files)) { mkdirSync(dirname(join(w.fx.repo, p)), { recursive: true }); writeFileSync(join(w.fx.repo, p), c); }
   const cand = w.fx.candidate();
   for (const [p, b] of Object.entries(saved)) if (b === null) rmSync(join(w.fx.repo, p)); else writeFileSync(join(w.fx.repo, p), b);
   return cand;
@@ -442,17 +465,7 @@ test('ASTF-135 review #9 and refs: a branch moved during an interrupted move ref
   assert.equal(w.o.git('for-each-ref', 'refs/ship-ticket/base-sync'), '', 'no pinned objects left after the Block');
 });
 
-test('ASTF-135 default config (no succession): drift before publication is a named stop, never a stale hand-over or publication', { skip: SKIP, timeout: 600000 }, async (t) => {
-  const w = driftWave(t, { publication: 'pull_request', config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
-  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
-  await w.run(() => Boolean(w.S().ship_ready), 40);
-  const head = w.o.sha('HEAD');
-  w.land({ 'docs/other.md': 'x\n' });
-  const out = await w.run((J, o) => o.tickets?.['T-1']?.parked === 'base_drift_needs_succession');
-  assert.match(out.tickets['T-1'].reason, /cannot follow the base in-run/);
-  assert.equal(Object.values(w.J().ops).some((x) => ['commit', 'push', 'pr', 'basesync'].includes(x.op)), false, 'nothing published, nothing moved');
-  assert.deepEqual([w.o.sha('HEAD'), w.J().blocked['T-1'], w.J().ship_ready['T-1']], [head, undefined, undefined]);
-});
+// ASTF-135: the former 'default config (no succession)' stop is now the run init could not supply recovery to: see 'by default, skipped' below
 
 test('ASTF-135 round 2 (low): a marker-like line the file already had before the merge is content, not a leftover: the resolution is accepted', { skip: SKIP, timeout: 600000 }, async (t) => {
   const lit = '>>>>>>> a literal line this file has always had\n';
@@ -550,8 +563,10 @@ test('ASTF-135 round 3 A2: the hand-off check runs behind the supervision claim:
 
 test('ASTF-135 round 3 A3: run() reports a hand-off only after a successful base check (never without succession on an unreadable base)', { skip: SKIP, timeout: 900000 }, async (t) => {
   // A3: no succession and an unreadable base: never reported as handed over
-  const d = driftWave(t, { config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
-  passingReview(d, 'original', 'rx-1', { cand: predicted(d, { 'src/a.txt': 'a1\n' }) });
+  // (ASTF-135: a run init supplies no succession to: RED-bearing, no declared RED environment)
+  const d = driftWave(t, { ...RED_RUN, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined, testCommands: { proof: PASS_CMD, unit: RED_TAP } } });
+  assert.equal(d.S().config.succession, undefined);
+  passingReview(d, 'original', 'rx-1', { cand: predicted(d, RED_DONE) });
   const sup = await d.fx.runModule('supervisor.mjs'), fast = { sleep: (ms) => new Promise((r) => setTimeout(r, ms)), runPaceMs: 500 };
   const r1 = await within(240000, sup.run(d.opts, { ...d.deps, ...fast, baseTip: () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: unreadable' }) }), 'run() with an unreadable base');
   assert.equal(r1.out.outcome, 'stalled', JSON.stringify(r1.out));
@@ -705,4 +720,133 @@ test('ASTF-135 round 6: an interrupted move is not resumed once the ticket\'s pl
   assert.deepEqual([syncs(w.J())[0].phase, r1.out.tickets['T-1']?.waiting], [before, undefined], 'no authority: the move is left where it was');
   const r2 = await sup.tick(w.opts, { ...w.deps, syncSuccession: late });
   assert.equal(r2.out.tickets['T-1']?.waiting, 'base_sync_generation', JSON.stringify(r2.out.tickets));
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-135: recovery by default
+
+const RED_TAP = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
+const RED_SPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\ntest('fails on assertion', () => { assert.equal(value(), 2); });\n";
+/** A RED-bearing run: r writes the RED spec, impl (after r) makes it pass; the base carries impl v1. */
+const RED_RUN = {
+  nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+  behaviour: { r: { write: { 'spec/red.test.mjs': RED_SPEC } }, impl: { write: { 'src/impl.mjs': 'export const value = () => 2;\n' } } },
+  base: { 'src/impl.mjs': 'export const value = () => 1;\n' },
+};
+const RED_DONE = { 'spec/red.test.mjs': RED_SPEC, 'src/impl.mjs': 'export const value = () => 2;\n' };
+const defaultsEvent = (S) => S.events.filter((e) => e.type === 'FACTORY_DEFAULTS');
+
+test('ASTF-135 by default: a run whose workspace workspace.mjs created (no upstream) and whose DAG declares no succession is initialized BY THE SUPERVISOR with recovery supplied; drift then recovers with no RETRY; the plan and DAG bytes are untouched', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  const planBefore = readFileSync(join(w.wt, '.specs/plans/T-1.md')), dagBefore = readFileSync(join(w.wt, '.specs/plans/T-1.dag.json'));
+  assert.equal(w.wtGit('rev-parse', '--abbrev-ref', '@{upstream}').status === 0, false, 'precondition: the created ticket branch has no upstream');
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
+  const S0 = w.S();
+  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'init' && x.result?.outcome === 'ran').length, 1, 'the supervisor ran init');
+  assert.deepEqual([S0.config.pinnedBase, S0.config.succession, S0.config.redEnvironment], [{ remote: 'origin' }, { version: 1 }, undefined], 'pinnedBase and succession supplied, nothing else');
+  assert.deepEqual(defaultsEvent(S0).map((e) => [e.applied, e.skipped]), [[['pinnedBase', 'succession'], null]], 'the record of what init supplied');
+  assert.ok(S0.policy_version >= 400, `the succession twin is recorded (policy and config agree): ${S0.policy_version}`);
+  assert.equal(S0.base.merge_base, w.wtSha('HEAD'), 'pinned to the remote base');
+  assert.deepEqual(JSON.parse(dagBefore).config.succession, undefined, 'the approved DAG declares nothing');
+  const tip = w.land({ 'docs/unrelated.md': 'merged by someone else\n' });
+  await w.run((J) => synced(J));
+  const S = w.S();
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.new.base]), [['base', tip]], 'one in-run base generation');
+  assert.equal(w.wtSha('HEAD'), tip, 'the ticket branch follows the new base');
+  assert.equal(w.read('docs/unrelated.md'), 'merged by someone else\n');
+  assert.equal(w.read('src/a.txt'), 'a1\n', 'the completed work is kept');
+  passingReview(w, 'original', 'rx-1', { cand: w.candidate() });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  assert.deepEqual([w.S().local_proof.base_commit, w.S().ship_ready.base?.merge_base ?? w.S().base.merge_base], [tip, tip], 'proved and SHIP_READY on the new base');
+  assert.equal(readFileSync(join(w.wt, '.specs/plans/T-1.md'), 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
+  assert.ok(readFileSync(join(w.wt, '.specs/plans/T-1.dag.json')).equals(dagBefore), 'the DAG bytes are unchanged');
+  const narrative = (b) => { const s = b.toString('utf8'); return s.slice(0, s.indexOf('<!-- RUN-STATE')); };
+  assert.equal(narrative(readFileSync(join(w.wt, '.specs/plans/T-1.md'))), narrative(planBefore), 'the approved narrative is unchanged');
+});
+
+test('ASTF-135 by default, RED: a RED-bearing run that declares only config.redEnvironment gets recovery supplied, and RED is renewed on the moved base', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { ...RED_RUN, config: { pinnedBase: undefined, succession: undefined, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: RED_TAP } } });
+  assert.deepEqual([w.S().config.succession, defaultsEvent(w.S())[0].applied], [{ version: 1 }, ['pinnedBase', 'succession']]);
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive' && x.state === 'recorded') && Boolean(w.S().gates.red.r));
+  const tip = w.land({ 'docs/unrelated.md': 'x\n' });
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, RED_DONE) });
+  await w.run(() => Boolean(w.S().ship_ready), 60);
+  const S = w.S();
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.new.base]), [['base', tip]]);
+  assert.equal(S.gates.red.r.base_commit, tip, 'RED renewed on the new base');
+  assert.equal(S.local_proof.base_commit, tip);
+});
+
+test('ASTF-135 by default, skipped: a RED-bearing run that declares no config.redEnvironment keeps the archive route; a moved base parks it naming the recorded reason, never published stale', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { ...RED_RUN, publication: 'pull_request', config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined, testCommands: { proof: PASS_CMD, unit: RED_TAP } } });
+  const S0 = w.S();
+  assert.deepEqual([S0.config.pinnedBase, S0.config.succession, S0.base], [undefined, undefined, undefined], 'nothing supplied: the run is byte-for-byte today\'s config');
+  assert.deepEqual(defaultsEvent(S0).map((e) => e.skipped?.code), ['red_environment_undeclared']);
+  assert.ok(S0.policy_version < 400, 'no succession twin');
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, RED_DONE) });
+  await w.run(() => Boolean(w.S().ship_ready), 60);
+  const head = w.o.sha('HEAD');
+  w.land({ 'docs/other.md': 'x\n' });
+  const out = await w.run((J, o) => o.tickets?.['T-1']?.parked === 'base_drift_needs_succession');
+  assert.match(out.tickets['T-1'].reason, /red_environment_undeclared/, 'the park names the recorded skip reason');
+  assert.equal(Object.values(w.J().ops).some((x) => ['commit', 'push', 'pr', 'basesync'].includes(x.op)), false, 'nothing published, nothing moved');
+  assert.deepEqual([w.o.sha('HEAD'), w.J().blocked['T-1'], w.J().ship_ready['T-1']], [head, undefined, undefined]);
+});
+
+test('ASTF-135 by default: an origin unreachable at init is refused (base_remote_unavailable) and retried by the next tick, never initialized without the pin', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  const url = w.wtGit('config', '--get', 'remote.origin.url').stdout.trim();
+  assert.equal(w.wtGit('config', 'remote.origin.url', join(w.fx.root, 'offline.git')).status, 0);
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'init' && x.state === 'recorded'), 5);
+  const refusedInit = Object.values(w.J().ops).find((x) => x.op === 'init');
+  // held: an unavailable remote is retried on the supervisor's hold pacing, never parked as permanent nor Blocked
+  assert.deepEqual([refusedInit.result.outcome, refusedInit.result.cause], ['held', 'base_remote_unavailable']);
+  assert.equal(existsSync(w.fx.stateFile()), false, 'no state: never initialized without the pin');
+  assert.equal(w.J().blocked['T-1'], undefined);
+  assert.equal(w.wtGit('config', 'remote.origin.url', url).status, 0); // the remote is back
+  w.deps.now = () => Date.now() + 2 * 60 * 60 * 1000; // past the hold pacing (the clock paces only)
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'init' && x.result?.outcome === 'ran'));
+  assert.deepEqual([w.S().config.succession, w.S().base.merge_base], [{ version: 1 }, w.wtSha('HEAD')], 'initialized with recovery once the remote answers');
+  assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+test('ASTF-135 by default: declared values win (a declared remote and RED environment are kept as written)', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { config: { pinnedBase: { remote: 'origin' }, succession: undefined, redEnvironment: { setup: [{ cmd: process.execPath, args: ['-e', ''] }] } } });
+  const S = w.S();
+  assert.deepEqual([S.config.pinnedBase, S.config.redEnvironment, S.config.succession], [{ remote: 'origin' }, { setup: [{ cmd: process.execPath, args: ['-e', ''] }] }, { version: 1 }]);
+  assert.deepEqual(defaultsEvent(S)[0].applied, ['succession'], 'only what was missing is supplied');
+  const full = driftWave(t);
+  assert.deepEqual(defaultsEvent(full.S()).map((e) => e.skipped?.code), ['declared'], 'a DAG declaring succession is used exactly as approved');
+});
+
+test('ASTF-135 by default, policy 2 on a Factory workspace: the caller checkout keeps main checked out BEHIND origin; init pins, reassess passes, drift recovers; the caller checkout is reported as it is', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const SP = await import('./security-plan.mjs');
+  const cat = SP.loadCatalog();
+  const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map((k) => [k, false])), evidence: Object.fromEntries(bools.map((k) => [k, 'src/a.txt:1'])) });
+  assert.equal(sel.ok, true);
+  const w = driftWave(t, { workspace: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
+    config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined, securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } });
+  // origin moves past the caller's local main before the workspace exists? (the workspace was created on the fetched tip; local main stays)
+  const callerHead = w.o.sha('HEAD'), callerStatus = w.o.git('status', '--porcelain');
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive') || Boolean(J.blocked['T-1']));
+  const S0 = w.S();
+  assert.deepEqual([S0.config.securityPolicy, S0.config.succession], [2, { version: 1 }], JSON.stringify(defaultsEvent(S0)));
+  const tip = w.land({ 'docs/unrelated.md': 'x\n' });
+  await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.equal(w.S().base.merge_base, tip);
+  t.diagnostic(`caller checkout: HEAD ${callerHead} -> ${w.o.sha('HEAD')}, status ${JSON.stringify(callerStatus)} -> ${JSON.stringify(w.o.git('status', '--porcelain'))}`);
+});
+
+test('ASTF-135 by default on a Factory workspace: the caller checkout has main checked out with uncommitted work: the move is refused before anything is written (base_sync_local_base), the user work untouched', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
+  const wtHead = w.wtSha('HEAD'), callerHead = w.o.sha('HEAD');
+  writeFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'the user edits main\n');
+  w.land({ 'docs/unrelated.md': 'x\n' });
+  await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
+  assert.equal(w.J().blocked['T-1']?.code, 'base_sync_local_base', JSON.stringify(w.J().blocked));
+  assert.deepEqual([readFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'utf8'), w.o.sha('HEAD'), w.wtSha('HEAD'), w.S().succession.g], ['the user edits main\n', callerHead, wtHead, 0], 'nothing moved: the user work, the caller checkout, the ticket branch, the engine');
 });

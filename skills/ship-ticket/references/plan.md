@@ -520,16 +520,18 @@ unit need its own independent review before the final review
 ([units.md](units.md), Unit review).
 New runs may set `config.auditRecord: true` to keep both reviewers' verdicts and timestamps (opt-in, off by default; see harness-internals.md).
 
-**Supervised DAGs declare base succession.** A DAG the supervisor will run declares
-`config.pinnedBase: { "remote": "origin" }` (the ticket branch tracks that remote's base),
-`config.base` (the base branch), `config.succession: { "version": 1 }` and
-`config.redEnvironment: { "setup": [...] }` (the steps that prepare a checkout of the approved base for
-RED; `[]` when none are needed). With them the supervisor recovers routine base drift itself: the
-ticket branch follows its moved base, a successor generation renews RED, the proof and, after a
-review, the one fresh review, with no owner RETRY and no new approval
-([execution-harness.md](execution-harness.md), Routine base drift). A DAG without them keeps the
-older route: a moved merge base is the owner's (archive and start a new run, or a RETRY), and a base
-that moved before publication parks the ticket `base_drift_needs_succession` (never published stale).
+**Base-drift recovery is the default.** `init` supplies `config.pinnedBase` (remote `origin` unless the DAG
+names one) and `config.succession: { "version": 1 }` to a durable run that names its base branch in
+`config.base`, so the supervisor recovers routine base drift itself: the ticket branch follows its moved
+base, a successor generation renews RED, the proof and, after a review, the one fresh review, with no owner
+RETRY and no new approval ([execution-harness.md](execution-harness.md), Routine base drift). The DAG only
+has to say what cannot be guessed: a run whose nodes pin `redSpecs` (or a policy-2 run with a RED runner)
+declares `config.redEnvironment: { "setup": [...] }` (the steps that prepare a checkout of the approved base
+for RED; `[]` when none are needed). `preflight` prints `base_drift_recovery` with the decision. A run init
+cannot supply it to (no `config.base`, a RED-bearing run without `redEnvironment`, `config.durableRun: false`,
+`config.repoIdentity`, no resolvable remote) keeps the older route: a moved merge base is the owner's (archive
+and start a new run, or a RETRY), and a base that moved before publication parks the ticket
+`base_drift_needs_succession`, naming the recorded reason (never published stale).
 
 **Risk-evidence specs name their kind.** When a risk label requires a `*-spec` evidence kind
 (`RISK_EVIDENCE` in `harness.mjs`; e.g. payments → `failure-path-spec`, `idempotency-spec`), the DAG node that

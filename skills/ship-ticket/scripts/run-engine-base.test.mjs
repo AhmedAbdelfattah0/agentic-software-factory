@@ -8,7 +8,7 @@
  * `security_reapproval` (R0, the proof that the replica bites). With config.pinnedBase the same topology gives the non-latching
  * `base_moved_local` with the expected (pinned) and observed (local) merge bases (R1): the differential pair R0/R1 is the one
  * intended difference. AC2 (an advanced remote has no effect), AC3 (a real delta still needs REAPPROVAL), the Neg cases
- * (offline, detached HEAD, no upstream, an ambiguous remote), a rewound remote, a mid-run merge base change, one accessor for
+ * (offline, detached HEAD, an ambiguous remote; a ticket branch with no upstream is pinned), a rewound remote, a mid-run merge base change, one accessor for
  * every base read, and in-flight compatibility (policy versions 5-8, a partial pin) follow.
  */
 import test from 'node:test';
@@ -310,8 +310,10 @@ test('no engine module reads config.base except through baseRef (a partial switc
     .filter(([, , l]) => BASE_READ.test(l) && !/^\s*(\*|\/\/)/.test(l)).map(([f, , l]) => `${f}: ${l.trim()}`);
   const ALLOWED = ["engine-dag.mjs: export const baseRef = (S) => (pinnedBaseOn(S) ? pinnedMergeBase(S) : S?.config?.base ?? 'HEAD');",
     "run-engine.mjs: try { ({ declaration, baseSha } = pinned ? onBase(pinned, () => tk.readDeclaration(ctx.repoRoot, baseRef(pinned))) : tk.readDeclaration(ctx.repoRoot, config.base ?? 'HEAD')); }",
-    "run-engine.mjs: note(E.S, 'BASE_LOCAL_DIVERGED', { advisory: true, ref: dag.config.base, expected: pin.base.merge_base, observed: pin.local });"];
-  assert.deepEqual(hits.sort(), [...ALLOWED].sort(), 'every base read goes through baseRef (the accessor, the flag-off declaration read, and one event label)');
+    "run-engine.mjs: note(E.S, 'BASE_LOCAL_DIVERGED', { advisory: true, ref: dag.config.base, expected: pin.base.merge_base, observed: pin.local });",
+    // ASTF-135: init's default eligibility (whether config.base names a branch at all), no git read
+    "engine-dag.mjs: if (!(typeof config.base === 'string' && config.base !== 'HEAD')) return skip('base_unnamed', 'config.base names no base branch: there is no remote base to follow');"];
+  assert.deepEqual(hits.sort(), [...ALLOWED].sort(), 'every base read goes through baseRef (the accessor, the flag-off declaration read, one event label and the default eligibility check)');
   // every candidate id and base commit is read through the base-read module, never io directly
   const direct = files.filter(f => f !== 'engine-base-read.mjs').flatMap(f => readFileSync(join(HERE, f), 'utf8').split('\n').filter(l => /io\.(candidateId|resolveCommit)\(/.test(l)).map(l => `${f}: ${l.trim()}`));
   assert.deepEqual(direct, []);
@@ -475,11 +477,12 @@ test('[B11] Neg4 a push URL of another repository is refused even when the fetch
   ok(fx.cli('init', { dag: fx.dagFile }), 'a push URL equal to the fetch URL is fine');
 });
 
-test('[B12] Neg3 a ticket branch with no upstream is refused at init (base_unverified, no state)', { skip: WIN_SKIP }, (t) => {
+test('ASTF-135: a ticket branch with no upstream (as workspace.mjs creates it) is pinned to the commit the remote names', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = baseFx(t, { config: PIN });
   o.git('checkout', '-q', '-b', 'feature');
-  const r = fx.cli('init', { dag: fx.dagFile });
-  initFails(r, 'base_unverified');
-  assert.match(r.stderr, /no upstream/);
-  noState(fx);
+  assert.equal(o.gitRaw('rev-parse', '--abbrev-ref', '@{upstream}').status === 0, false, 'the branch has no upstream');
+  ok(fx.cli('init', { dag: fx.dagFile }), 'init');
+  const S = fx.readState();
+  assert.equal(S.base.sha, o.sha('origin/main'), 'the pin is the remote base');
+  assert.equal(S.base.merge_base, o.sha('HEAD'));
 });

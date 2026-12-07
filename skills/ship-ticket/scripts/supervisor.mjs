@@ -1463,10 +1463,12 @@ const approvedWrites = (S) => [...new Set(Object.values(S?.nodes ?? {}).flatMap(
 const syncable = (S) => S?.config?.succession !== undefined && isObj(S?.base) && OID_RE.test(String(S.base.merge_base)) && typeof S.base.remote === 'string' && typeof S.base.ref === 'string';
 
 /**
- * ASTF-135: a run WITHOUT succession (the default config) cannot follow a moved base in-run: its RED would have to be re-proved on the new
- * base without D-RED's base export, and its review re-opened without a generation (both are the owner's today). So it is never handed over,
- * published or merged on a stale base: parked `base_drift_needs_succession` (recomputed every tick, nothing written) until the owner moves
- * it (rebase and an owner RETRY, or a new run). An unreadable remote or base leaves the existing publication checks in charge.
+ * ASTF-135: a run WITHOUT succession (init supplies it by default; this is a run it could not supply it to, or one initialized before that)
+ * cannot follow a moved base in-run: its RED would have to be re-proved on the new base without D-RED's base export, and its review
+ * re-opened without a generation (both are the owner's). So it is never handed over, published or merged on a stale base: parked
+ * `base_drift_needs_succession` (recomputed every tick, nothing written), naming why init supplied none (its recorded FACTORY_DEFAULTS
+ * skip), until the owner moves it (rebase and an owner RETRY, or a new run). An unreadable remote or base leaves the existing publication
+ * checks in charge.
  */
 function staleBase(J, ctx, t, S) {
   const b = baseOf(J, t, S);
@@ -1476,7 +1478,10 @@ function staleBase(J, ctx, t, S) {
   // only a real ADVANCE (the recorded merge base below the tip) is drift; anything else is left to the existing publication checks
   // (a merge base outside the remote base is `publish_base_unverified`)
   if (!tip.ok || tip.tip === mb || !isAncestor(t.worktree, mb, tip.tip)) return null;
-  return { parked: 'base_drift_needs_succession', reason: `${remote}/${ref} moved to ${tip.tip}; this run was reviewed and proved on ${mb} and has no config.succession, so it cannot follow the base in-run: never published or merged stale (rebase, then an owner RETRY, or a succession run)` };
+  const fd = (S?.events ?? []).findLast((e) => e?.type === 'FACTORY_DEFAULTS');
+  const why = fd?.skipped?.code ? `init supplied none: ${fd.skipped.code}, ${fd.skipped.reason}` : 'the run was initialized before init supplied it by default';
+  return { parked: 'base_drift_needs_succession', ...(fd?.skipped?.code ? { skipped: fd.skipped.code } : {}),
+    reason: `${remote}/${ref} moved to ${tip.tip}; this run was reviewed and proved on ${mb} and has no config.succession (${why}), so it cannot follow the base in-run: never published or merged stale (rebase, then an owner RETRY, or a succession run)` };
 }
 
 /**
