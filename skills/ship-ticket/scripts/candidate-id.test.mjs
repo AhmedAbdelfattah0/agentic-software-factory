@@ -14,7 +14,6 @@ function repo(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = (...a) => spawnSync('git', ['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' });
   git('init', '-q', '-b', 'main');
-  git('config', 'core.autocrlf', 'false'); // --tree reads what a checkout writes; Git for Windows defaults to true
   writeFileSync(join(dir, 'a.txt'), 'a');
   git('add', '-A');
   git('commit', '-q', '-m', 'base');
@@ -111,6 +110,19 @@ test('ASTF-159: --tree measures a written tree exactly as the work tree it came 
   // flip whatever was recorded: a core.fileMode=false host (Windows) adds x.sh as 100644
   g(env, 'update-index', g(env, 'ls-tree', tree, 'x.sh').stdout.startsWith('100755 ') ? '--chmod=-x' : '--chmod=+x', 'x.sh');
   assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id, 'a mode change is seen');
+});
+
+test('ASTF-159: with core.autocrlf=true an LF work-tree file and a CRLF one both measure the same from the written tree', (t) => {
+  const dir = repo(t);
+  const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });
+  g({}, 'config', 'core.autocrlf', 'true');
+  writeFileSync(join(dir, 'a.txt'), 'edited\n'); writeFileSync(join(dir, 'lf.txt'), 'one\ntwo\n'); writeFileSync(join(dir, 'crlf.txt'), 'one\r\ntwo\r\n');
+  const env = { GIT_INDEX_FILE: join(dir, '.git', 'tmp-index') };
+  g(env, 'read-tree', 'HEAD'); g(env, 'add', '-A');
+  assert.equal(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id);
+  // an `ident` file stored as written still checks out expanded: stored == work-tree bytes is not enough there
+  writeFileSync(join(dir, '.gitattributes'), '*.id ident\n'); writeFileSync(join(dir, 'v.id'), '$Id$\n'); g(env, 'add', '-A');
+  assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id);
 });
 
 test('ASTF-159: with core.fileMode=false the work tree and the written tree still agree on the mode Git records (the base\'s for a tracked path, 100644 for a new one)', (t) => {

@@ -26,6 +26,25 @@ function git(repo, args, encoding = 'utf8') {
   return result.stdout;
 }
 
+/**
+ * The work-tree bytes of `repoPath` when they ARE the stored blob and no filter, ident or working-tree-encoding attribute applies;
+ * null otherwise. Line-ending conversion (core.autocrlf, the Git for Windows default) leaves an LF file stored as it is, while a
+ * checkout would write CRLF: the stored bytes are still the reviewed ones.
+ */
+function storedAsIs(root, repoPath, oid) {
+  let raw;
+  try {
+    if (!lstatSync(resolve(root, repoPath)).isFile()) return null;
+    raw = readFileSync(resolve(root, repoPath));
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+    throw error;
+  }
+  if (!raw.equals(git(root, ['cat-file', 'blob', oid], null))) return null;
+  const attrs = git(root, ['check-attr', '-z', 'filter', 'ident', 'working-tree-encoding', '--', repoPath]).split('\0');
+  return attrs.every((value, i) => i % 3 !== 2 || value === 'unspecified' || value === 'unset') ? raw : null;
+}
+
 /** Parse --repo, --base and repeatable --exclude; --base is required. */
 function parseArgs(argv) {
   let repo = process.cwd();
@@ -115,14 +134,15 @@ for (const [repoPath, pathBuffer] of entries) {
 
   if (tree) {
     // ASTF-159: the content a checkout of the tree would write (smudge filters applied), so a clean filter that stores other
-    // bytes than the work tree held is seen: the id equals the work tree's only when the stored object round-trips to it
+    // bytes than the work tree held is seen: the id equals the work tree's only when the stored object round-trips to it, or is
+    // those bytes with nothing but line-ending conversion configured (storedAsIs)
     const line = git(root, ['ls-tree', '-z', tree, '--', repoPath], null);
     if (line.length) {
       const [meta] = line.toString('utf8').split('\t', 1);
       const [m, type, oid] = meta.split(' ');
       if (type === 'commit') { kind = 'submodule'; mode = '160000'; content = Buffer.from(oid); }
       else if (m === '120000') { kind = 'symlink'; mode = '120000'; content = git(root, ['cat-file', 'blob', oid], null); }
-      else { kind = 'file'; mode = m === '100755' ? '100755' : '100644'; content = git(root, ['cat-file', '--filters', `--path=${repoPath}`, oid], null); }
+      else { kind = 'file'; mode = m === '100755' ? '100755' : '100644'; content = storedAsIs(root, repoPath, oid) ?? git(root, ['cat-file', '--filters', `--path=${repoPath}`, oid], null); }
     }
   } else try {
     const stat = lstatSync(absolute);

@@ -526,6 +526,16 @@ test('ASTF-159: a hook that changes what would be committed (the index or the wo
   assert.equal(pushes(f.dir).length, 0);
 });
 
+test('ASTF-159: with core.autocrlf=true (the Git for Windows default) LF-written files are committed and published', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'config', 'core.autocrlf', 'true');
+  const J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  assert.equal(J.ship_ready.T1.publication.candidate, w.X);
+  assert.equal(J.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'));
+  assert.equal(pushes(w.dir).length, 1);
+});
+
 test('ASTF-159: a Git clean filter that stores other bytes than the work tree held is never committed (the tree is measured as a checkout of it would write it); one that round-trips is', { skip: SKIP || process.platform === 'win32' }, async (t) => {
   const lossy = pubWorld(t, { commit: false });
   writeFileSync(join(lossy.wt, '.git', 'info', 'attributes'), '*.txt filter=up\n');
