@@ -693,6 +693,10 @@ test('ASTF-159: a rule the commit does not carry (ignored .gitattributes, info/a
   const n = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt text=auto\n' } });
   writeFileSync(join(n.wt, '.git', 'info', 'attributes'), '*.txt binary\n');
   assert.ok((await settleAll(n.dir)).ship_ready.T1.publication);
+  // the same for a file the committed rules do convert, when the local difference changes nothing
+  const c = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.bat text eol=crlf\n', 'src/w.bat': 'x\r\n' } });
+  writeFileSync(join(c.wt, '.git', 'info', 'attributes'), '*.bat -ident\n');
+  assert.ok((await settleAll(c.dir)).ship_ready.T1.publication);
 });
 
 test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {
