@@ -266,7 +266,10 @@ check is a previously declared degradation, not a check to poll forever.
   seeded fake-provider tests only, not live-qualified; the follow-up commit itself waits on
   ASTF-135's parent rule. Delivery on the default config (no `config.pinnedBase`, no
   `config.auditRecord`): every original review records the second opinion's verdict, and the review
-  freeze records the merge base it reviewed. The range of record is the PR's base branch with that
+  freeze records the merge base it reviewed. A second opinion that said FAIL does not by itself refuse delivery:
+  the review gate's final disposition decides when the accepted original passed, nothing overflowed
+  and every one of its findings was refuted with evidence (BRD 12.4, 12.5); the verdict stays
+  recorded. The range of record is the PR's base branch with that
   merge base as both its tip and merge base, and only while the local proof of record ran on the
   same merge base: the candidate id is a delta digest, so a branch moved onto another base keeping
   its bytes keeps it, and a proof on a merge base the review never saw (or a record without the

@@ -32,7 +32,7 @@
  *                   phase accepted, REASSESS included = security findings resolved, no judgment, no blocker).
  *   exact head      worktree HEAD == recorded head == live PR head, worktree clean outside the pinned exclusions (so the
  *                   reviewed candidate digest is the head COMMIT's content, not a tree digest alone); the last review record
- *                   is a PASS on that candidate with an explicit second-opinion PASS (`second_opinion_outcome`).
+ *                   is a PASS on that candidate with a second opinion that passed (`second_opinion_outcome`) or had every finding refuted.
  *   final gates     local_proof and ship_ready name the candidate, every proof command passed; C4(a): the recorded range
  *                   (pinned base: ref, tip, merge-base; ASTF-156, an unpinned run: the publication's base branch with the merge base
  *                   the review freeze recorded, which the local proof must have run on, as both tip and merge-base) equals the live PR base and merge-base, so no gate row of another
@@ -226,6 +226,19 @@ export const recordedBase = (S, baseRef = null) => [S?.ship_ready?.base, S?.free
   ?? (S?.base == null && typeof baseRef === 'string' && baseRef && SHA40.test(S?.freeze?.merge_base ?? '') && S?.local_proof?.inputs?.merge_base === S.freeze.merge_base
     ? { ref: baseRef, sha: S.freeze.merge_base, merge_base: S.freeze.merge_base } : null);
 
+const REJECTED = new Set(['reject — factually wrong', 'reject — out of scope', 'not applicable']);
+/**
+ * ASTF-156 (owner decision; BRD 12.4, 12.5): the review gate's final disposition is authoritative. A second opinion that said FAIL is
+ * settled when the ACCEPTED original passed, nothing overflowed, and EVERY one of its findings was rejected (the gate refuses a
+ * rejection without evidence). Not a waiver: a finding to fix, none listed, or a confirmation's FAIL still refuses.
+ */
+const secondOpinionSettled = (r) => {
+  if (r.second_opinion_outcome === 'PASS') return true;
+  if (r.second_opinion_outcome !== 'FAIL' || r.kind !== 'original' || r.overflow !== false) return false;
+  const theirs = (r.findings ?? []).filter((x) => x?.source === r.second_opinion_route);
+  return theirs.length > 0 && theirs.every((x) => REJECTED.has(x.disposition));
+};
+
 /** Conditions read from the engine state alone, for candidate X (`baseRef`: the publication's base branch, recordedBase). */
 export function engineFailures(S, X, baseRef = null) {
   const f = [];
@@ -234,9 +247,9 @@ export function engineFailures(S, X, baseRef = null) {
   if (!last || !['original', 'confirmation'].includes(last.kind) || last.outcome !== 'PASS') f.push(hard('review_not_passed', last ? `${last.kind} ${last.outcome}` : 'no review'));
   else {
     if (last.candidate_id !== X || S.freeze?.candidate !== X) f.push(hard('review_not_exact_head', `review ${last.candidate_id}, freeze ${S.freeze?.candidate}, head candidate ${X}`));
-    // AC3: an independent second-opinion PASS on that same record; a primary PASS alone (or no recorded verdict) is not one
+    // AC3: an independent second opinion that passed, or whose every finding was refuted, on that same record; a primary PASS alone (or no recorded verdict) is not one
     // ASTF-139 (BRD 4.4, 12.2): a run whose classification owes one review (explicit low + STANDARD, nothing sensitive) merges on that one; any other run needs the second
-    if (obligations(S?.classification ?? null, S).reviewers === 2 && (!(typeof last.second_opinion_route === 'string' && last.second_opinion_route) || last.second_opinion_outcome !== 'PASS'))
+    if (obligations(S?.classification ?? null, S).reviewers === 2 && (!(typeof last.second_opinion_route === 'string' && last.second_opinion_route) || !secondOpinionSettled(last)))
       f.push(hard('second_opinion_pass_unproven', `second_opinion_outcome ${JSON.stringify(last.second_opinion_outcome ?? null)}`));
   }
   const lp = S?.local_proof;

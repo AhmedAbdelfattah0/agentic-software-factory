@@ -4,6 +4,7 @@
  * merge children under the REAL durable launcher), a real temporary git worktree, the real wave journal. No network.
  * NOT covered here: real GitHub, a real consumer repository, a real deployment coupling.
  */
+import { gateReview } from './gate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, statSync, mkdirSync } from 'node:fs';
@@ -2356,6 +2357,25 @@ test('ASTF-156 (Manual): a precondition of the owner\'s merge (a required merge 
   setWorld(c.dir, 'T1', { pr: { ...W.pr, state: 'closed' } });
   await supervisorMain(['run', ...CLI(c.dir)], ciDeps(c));
   assert.deepEqual([ciOps(c.dir, 'ci.diagnose').length, c.calls.length, journal(c.dir).ship_ready.T1?.merge], [0, 0, 'awaiting_owner_merge'], 'a closed PR is the owner\'s hand-off, not CI\'s to correct');
+});
+
+test('ASTF-156: the gate\'s final disposition decides: a second-opinion FAIL is settled only when every one of its findings was refuted on the accepted original', () => {
+  const X = 'sha256:' + 'a'.repeat(64);
+  const clean = { reviewer_identity: 'claude:p', candidate_id: X, outcome: 'PASS', findings: [], overflow: false, reviewed_paths: ['a.txt'], reasoned_exclusions: [], coverage_partitions: [{ identity: 'all', owned: ['a.txt'], outcome: 'PASS' }],
+    acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'read' }], rule_rows: [{ subject_id: 'UNIVERSAL', outcome: 'PASS', evidence: 'read' }],
+    parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'PASS', security_outcome: 'PASS', evidence: ['read'] };
+  const second = { route: 'codex', reviewer_identity: 'codex:s', candidate_id: X, outcome: 'FAIL', overflow: false, findings: [{ id: 'S1', severity: 'high', path: 'a.txt' }, { id: 'S2', severity: 'low', path: 'b.txt' }] };
+  const row = (finding_id, disposition) => ({ finding_id, source: 'codex', disposition, evidence: 'a.txt:1 shows otherwise' });
+  const accepted = gateReview({ kind: 'original', review_execution: 'rx1', primary: clean, second_opinion: second, state: { frozen_candidate: X, review_chain: [] },
+    reconciliation: { dispositions: [row('S1', 'reject — factually wrong'), row('S2', 'not applicable')] } });
+  assert.equal(accepted.code, 'review_accepted', JSON.stringify(accepted.reasons));
+  const refused = (record) => engineFailures({ review_chain: [record] }, X).some((f) => f.code === 'second_opinion_pass_unproven');
+  const r = accepted.record;
+  assert.equal(r.second_opinion_outcome, 'FAIL', 'the original verdict is preserved');
+  assert.equal(refused(r), false);
+  const fix = { ...r.findings[1], disposition: 'fix' };
+  for (const [why, bad] of [['one finding unresolved', { findings: [r.findings[0], fix] }], ['no finding of the second opinion', { findings: [] }],
+    ['overflow', { overflow: true }], ['a confirmation', { kind: 'confirmation' }]]) assert.equal(refused({ ...r, ...bad }), true, why);
 });
 
 test('ASTF-156: a recorded second-opinion FAIL verdict is a real refusal of a red head too: the owner\'s hand-off, never routed to recovery', { skip: SKIP, timeout: 300000 }, async (t) => {
