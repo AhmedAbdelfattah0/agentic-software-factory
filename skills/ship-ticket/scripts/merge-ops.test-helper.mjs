@@ -13,6 +13,7 @@
  *          with claims_dir: <dir>, the claims held at that moment as claims_at_kill),
  *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
  *          several worlds: read on every call, advanced by an applied merge),
+ *          rerun_world: a partial world applied by `POST actions/runs/<id>/rerun` (ASTF-156; `rerun: 'refuse'` answers 403), logs: { <job id>: text },
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
  *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
  */
@@ -117,6 +118,15 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
     // ASTF-158: a workflow_dispatch (POST) starts a run of the world's `dispatch_runs`; the runs are listed, one read by id, a commit's tree is fixed
     if (args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST') {
+      // ASTF-156: a re-request of a red run; `rerun_world` (a partial world) is what GitHub shows once the run ran again
+      const rr = /\/actions\/runs\/(\d+)\/rerun$/.exec(path)?.[1];
+      if (rr) {
+        W.reruns = [...(W.reruns ?? []), Number(rr)];
+        if (W.rerun === 'refuse') { save(); return fail(1, 'gh: This workflow run cannot be rerun (HTTP 403)'); }
+        if (W.rerun_world) { Object.assign(W, W.rerun_world); delete W.rerun_world; }
+        save();
+        return { status: 0, stdout: '', stderr: '' };
+      }
       const wf = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path)?.[1];
       if (!wf) return fail(2, 'fake gh: unsupported POST');
       const mode = W.dispatch ?? 'ok', ref = args[args.indexOf('-f') + 1]?.replace(/^ref=/, '');
@@ -135,6 +145,8 @@ export function fakeGh(worldFile) {
       return mode === 'applied_lost' ? fail(1, 'gh: Bad Gateway (HTTP 502)') : { status: 0, stdout: '', stderr: '' };
     }
     if (/\/actions\/workflows\/[^/]+\/runs\?/.test(path)) return ok({ workflow_runs: W.dispatch_runs ?? [] });
+    m = /\/actions\/jobs\/(\d+)\/logs$/.exec(path); // ASTF-156: a failed job's log (plain text)
+    if (m) return W.logs?.[m[1]] !== undefined ? { status: 0, stdout: W.logs[m[1]], stderr: '' } : fail(1, 'gh: Not Found (HTTP 404)');
     m = /\/actions\/runs\/(\d+)$/.exec(path);
     if (m && (W.dispatch_runs ?? []).some((r) => r.id === Number(m[1]))) return ok(W.dispatch_runs.find((r) => r.id === Number(m[1])));
     if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? BASE } } });

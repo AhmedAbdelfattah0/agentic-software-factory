@@ -129,6 +129,7 @@ import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
+import { CORRECT_OP, settleCorrection } from './ci-recovery.mjs'; // ASTF-156
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -819,6 +820,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call' && o.op === 'deviate') return o; // ASTF-133: idempotent by id: its own step makes the call again
+  if (o.kind === 'call' && o.op === CORRECT_OP) { const t = ctx.ticket(o.ticket); return settleCorrection(J, t ? deps.readState(t) : null, o); } // ASTF-156: the same, read from the engine state
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
     // generation naming the remedy): recorded, never re-run, never a Block. One the engine did not commit has no direct probe: its probe count still ends
@@ -1300,7 +1302,7 @@ async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(o.kind === 'call' && o.op === 'deviate') && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
+  const busy = (o) => live(o) && !(o.kind === 'call' && [CORRECT_OP, 'deviate'].includes(o.op)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
@@ -1429,6 +1431,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
+    agentJson, providerWait, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it

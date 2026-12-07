@@ -91,6 +91,14 @@ if (sub === 'gate review') {
   return;
 }
 const next = { build: 'review_owed', repair_owed: 'confirmation_owed', ship_owed: 'published' };
+// ASTF-156: a corrected candidate (a CI correction's deviation) becomes the reviewed, proven and SHIP_READY one at ship-ready
+if (sub === 'gate ship-ready' && S.next_candidate) {
+  const X = S.next_candidate; delete S.next_candidate; delete S.dev_review;
+  const last = S.review_chain[S.review_chain.length - 1];
+  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS', deviations_reviewed: (S.deviations || []).map((d) => d.id) });
+  S.freeze = { candidate: X }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }] };
+  S.ship_ready = { ...(S.ship_ready || {}), candidate_id: X };
+}
 if (sub === 'drive' && S.phase === 'repair_owed') S.review_chain.push({ review_execution: 'rx-1', kind: 'repair' });
 if (next[S.phase]) S.phase = next[S.phase];
 note({ type: sub === 'drive' ? 'DISPATCH' : 'GATE', ...(sub === 'drive' ? {} : { gate: a[2], ok: true, code: 'ok' }) });
@@ -124,6 +132,8 @@ process.stdin.on('end', () => {
       out = beh.tamper ? { kind, review_execution: rx, primary: { ...arts.primary, outcome: 'PASS' }, second_opinion: arts.second_opinion, reconciliation: { dispositions } }
         : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
+    // ASTF-156: the CI diagnosis answers the k-th entry of beh.ci_diagnosis, k = the earlier correction attempts the prompt names
+    else if (leg === 'ci_diagnosis') { const k = Number(/Earlier correction attempts of this ticket \((\d+)\)/.exec(prompt)?.[1] ?? 0); out = [].concat(beh.ci_diagnosis || [])[k] || { class: 'external', cause: 'unknown' }; }
     const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
     if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
@@ -174,7 +184,8 @@ function fakeNext(dir, t) {
   const stop = (code, cls) => ({ action: 'stop', phase: 'X', command: null, code, stop_class: cls, reason: code, facts: {} });
   switch (S.phase) {
     case 'build': return go('run', 'drive');
-    case 'review_owed': return go('dispatch', 'gate review');
+    // ASTF-156: a recorded deviation names its own fresh original (the engine's `next` facts.deviation_review), no RETRY
+    case 'review_owed': return S.dev_review ? { ...go('dispatch', 'gate review', { kind: 'original', review_execution: S.dev_review }), facts: { candidate_id: 'cand', excluded_reviewers: S.builders ?? [], deviation_review: true } } : go('dispatch', 'gate review');
     case 'repair_owed': return go('run', 'drive');
     case 'confirmation_owed': return go('dispatch', 'gate review', { kind: 'confirmation', review_execution: 'rx-1' });
     case 'ship_owed': return go('run', 'gate ship-ready', {});

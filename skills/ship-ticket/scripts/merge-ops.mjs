@@ -49,6 +49,9 @@
  *                   (owner 2026-11-29): a DEFINITE refusal (ghJson `refused`: HTTP 404 or a feature-unavailable 403) of the rules endpoint means no
  *                   ruleset, so no org required workflow rule to detect (recorded in the protection note), not a wait; any
  *                   other rules failure waits (`rules_unreadable`); environments, trees and workflow blobs stay fail-closed.
+ * ASTF-156: a hard `ci_failed` of the published head (Manual validation or an Automatic attempt) is never a terminal record: it goes to
+ * CI recovery (ci-recovery.mjs: one re-request of a never-started run, `ci.rerun`; else a diagnosis and a corrective deviation), and the
+ * head's CI is read again as a new op, so the red capture `<input>.ci` (with its `ci_evidence`) stays as evidence.
  * Outcomes: authority -> needs-owner-authority (parked); hard -> prevented (this ticket only); pending -> held: a WAIT, never
  * counted or Blocked by count or duration (owner D11). The child's held result (no act marker) RE-ARMS the same op
  * (supervisor-journal rearm: one record per wait, `wait: { kind, cause, reason, count, since, last_at, keys }`, count/since/
@@ -132,15 +135,17 @@ import { baseCandidate } from './engine-base-read.mjs';
 import { publishLaunchFailed, actRefusal } from './publish-ops.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { checkRuntime, readRunState } from './engine-runtime.mjs'; // ASTF-131
+import { ciRecover, RERUN_OP } from './ci-recovery.mjs'; // ASTF-156
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const MERGE_OPS_SCRIPT = join(HERE, 'merge-ops.mjs');
 export const MERGE_OP = 'merge';
 export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
+export { RERUN_OP }; // ASTF-156: the one re-request of a red head whose runner never started (ci-recovery.mjs owns the name)
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
-const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP]);
+const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP, RERUN_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
 export const ORIGIN = 'https://api.github.com';
@@ -690,7 +695,51 @@ export function captureCi(gh, repo, head, dir) {
   }
   for (const r of newest.values()) if (r.status === 'completed' && RED_CONCLUSIONS.includes(r.conclusion)) failed.push(`workflow:${r.name ?? r.id}`);
   failed.sort();
-  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))] };
+  const red = { checks: [...latest.values()].filter((x) => x.head_sha === head && x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)),
+    runs: [...newest.values()].filter((r) => r.status === 'completed' && RED_CONCLUSIONS.includes(r.conclusion)) };
+  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))], red };
+}
+
+const LOG_JOBS_MAX = 5, LOG_TAIL_BYTES = 16 * 1024;
+/**
+ * ASTF-156: the evidence of a red head for CI recovery (ci-recovery.mjs), from the capture `dir` just written: each red item with the
+ * jobs behind it and how many of their steps EXECUTED (a step that is not `skipped`). `not_started` is true only on positive evidence
+ * for EVERY red item: a red workflow run or check whose every job ran no step on no runner (a runner that never started, a
+ * startup_failure); a check without a matched job is not evidence. The failed log tail of up to LOG_JOBS_MAX executed failed jobs is
+ * captured into `<dir>/logs/<job id>.txt` (a read; unreadable is named, never a failure). -> { failed, not_started, runs, jobs, logs }.
+ */
+export function ciEvidence(gh, repo, dir, ci) {
+  const all = [];
+  try {
+    for (const f of readdirSync(join(dir, 'jobs'))) for (const line of readFileSync(join(dir, 'jobs', f), 'utf8').split('\n')) {
+      let j; try { j = JSON.parse(line); } catch { continue; }
+      if (isObj(j) && Number.isSafeInteger(j.id) && Array.isArray(j.steps)) all.push(j);
+    }
+  } catch { /* no jobs captured: nothing is evidence of a runner that never started */ }
+  // the LATEST attempt of each run decides (an earlier attempt's jobs are superseded by a re-run)
+  const lastAttempt = new Map();
+  for (const j of all) lastAttempt.set(j.run_id, Math.max(lastAttempt.get(j.run_id) ?? 0, Number(j.run_attempt) || 1));
+  const jobs = all.filter((j) => (Number(j.run_attempt) || 1) === lastAttempt.get(j.run_id));
+  const executed = (j) => j.steps.filter((s) => s?.conclusion !== 'skipped').length;
+  const silent = (js) => js.length > 0 && js.every((j) => executed(j) === 0 && !j.runner_name);
+  const ofCheck = (c) => jobs.filter((j) => j.id === c.id || (typeof j.check_run_url === 'string' && j.check_run_url.endsWith(`/check-runs/${c.id}`)));
+  const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })), ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: jobs.filter((j) => j.run_id === r.id), run: true }))];
+  // a red run with no job at all (an invalid workflow file, a startup_failure) never started either
+  const notStarted = items.length > 0 && items.every((x) => (x.run && !x.jobs.length) || silent(x.jobs));
+  const failedJobs = jobs.filter((j) => RED_CONCLUSIONS.includes(j.conclusion));
+  const logs = [];
+  mkdirSync(join(dir, 'logs'), { recursive: true });
+  for (const j of failedJobs.filter((x) => executed(x) > 0).slice(0, LOG_JOBS_MAX)) {
+    const r = gh(['api', `repos/${repo}/actions/jobs/${j.id}/logs`]);
+    const text = r.status === 0 ? String(r.stdout ?? '') : `(log unreadable: ${String(r.stderr ?? '').trim().split('\n')[0].slice(0, 200) || `exit ${r.status}`})`;
+    const file = join(dir, 'logs', `${j.id}.txt`);
+    writeFileSync(file, text.length > LOG_TAIL_BYTES ? text.slice(-LOG_TAIL_BYTES) : text);
+    logs.push(file);
+  }
+  const runIds = [...new Set([...ci.red.runs.map((r) => r.id), ...failedJobs.map((j) => j.run_id)].filter(Number.isSafeInteger))].sort((a, b) => a - b);
+  return { failed: ci.failed, not_started: notStarted, runs: runIds,
+    jobs: failedJobs.map((j) => ({ id: j.id, name: j.name ?? null, run_id: j.run_id ?? null, conclusion: j.conclusion, steps_executed: executed(j), failed_steps: j.steps.filter((s) => RED_CONCLUSIONS.includes(s?.conclusion)).map((s) => s.name ?? null) })),
+    logs };
 }
 
 /**
@@ -854,7 +903,8 @@ export async function runMerge(input, inputFile, io = {}) {
   // protection or a definite refusal (404, feature-unavailable 403) is no failure, a transient rules failure is a wait. The BRANCH read (the live tip) is required.
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
   let obligations; // the deploy coupling's obligations once read and determined (ASTF-154), recorded on every later result
-  const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}) });
+  let ciRead = null; // ASTF-156: the evidence of a hard CI red (ciEvidence), recorded on every later result
+  const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}), ...(ciRead ? { ci_evidence: ciRead } : {}) });
   if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S) : null;
@@ -877,6 +927,8 @@ export async function runMerge(input, inputFile, io = {}) {
   }
   const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req?.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
+  // ASTF-156: a hard red of this head carries its evidence (the capture stays beside the input): CI recovery reads it, never GitHub
+  if (ci.ok && failures.some((f) => f.code === 'ci_failed')) ciRead = ciEvidence(gh, input.repo, `${inputFile}.ci`, ci);
   const B = S ? recordedBase(S) : null;
   if (pr && B) {
     const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))]);
@@ -939,6 +991,28 @@ export async function runProbe(input, io = {}) {
   if (!pr.ok) return out({ outcome: 'unreadable', reason: pr.reason }); // a provider read error: a wait, never an indeterminate probe
   if (pr.ok && pr.value.merged === false && (pr.value.head?.sha !== input.head_sha || pr.value.state === 'closed')) return out({ outcome: 'not_merged', head: pr.value.head?.sha ?? null, state: pr.value.state });
   return out({ outcome: 'indeterminate' });
+}
+
+/**
+ * ASTF-156: the one CI write of recovery: re-request the red workflow runs of a head whose jobs never started (no step executed on no
+ * runner). `POST actions/runs/<id>/rerun` per run, after the durable `<input>.acting` marker, mirroring dispatchWorkflow's outcome
+ * classes: `requested` (every POST answered 2xx), `refused` (a definite 4xx: nothing started), `unconfirmed` (anything else: it may
+ * have started). Whatever it returns, the op is ONE per head and never replayed (ci-recovery.mjs reads the head's CI again).
+ */
+export async function runRerun(input, inputFile, io = {}) {
+  const gh = io.gh ?? ghRunner();
+  if (input?.schema !== INPUT_SCHEMA || input.mode !== 'rerun' || !SLUG.test(input.repo ?? '') || !SHA40.test(input.head_sha ?? '')
+    || !Array.isArray(input.runs) || !input.runs.length || !input.runs.every(Number.isSafeInteger)) return out({ acted: false, outcome: 'refused', reason: 'rerun_input_invalid' });
+  writeMarker(markerOf(inputFile));
+  const sent = [];
+  for (const id of input.runs) {
+    const r = gh(['api', '-X', 'POST', `repos/${input.repo}/actions/runs/${id}/rerun`]);
+    const err = String(r.stderr ?? ''), http = /\bHTTP (\d{3})\b/.exec(err)?.[1] ?? null;
+    const outcome = r.status === 0 ? 'requested' : !r.timedOut && http && /^4/.test(http) && http !== '408' && !/rate limit/i.test(err) ? 'refused' : 'unconfirmed';
+    sent.push({ run: id, outcome, ...(outcome === 'requested' ? {} : { reason: err.trim().split('\n')[0].slice(0, 300) || `exit ${r.status ?? r.error}` }) });
+  }
+  const outcome = sent.every((x) => x.outcome === 'requested') ? 'requested' : sent.some((x) => x.outcome === 'unconfirmed') ? 'unconfirmed' : sent.some((x) => x.outcome === 'requested') ? 'unconfirmed' : 'refused';
+  return out({ acted: true, outcome, runs: sent });
 }
 
 // ------------------------------------------------------------------------------------------------- supervisor integration
@@ -1099,6 +1173,12 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const pub = publicationOf(published);
   const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
     input: childInput(ctx, J, t, S, pub, mode) });
+  // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
+  // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
+  const hardRed = (failures) => Array.isArray(failures) && failures.some((f) => f?.code === 'ci_failed');
+  const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
+    rerun: ({ runs, trigger }) => ctx.launch(J, ctx, t, { op: RERUN_OP, gen: `h${pub.head_sha}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'rerun'], direct: true,
+      input: { schema: INPUT_SCHEMA, mode: 'rerun', repo: pub.repo, head_sha: pub.head_sha, runs, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id } }, record: { trigger } }) });
   if (ctx.strategy !== 'automatic') { // Owner Merge (the default): validate a published PR, record, never merge
     // a wave without publication keeps the pre-PR-6b record exactly; nothing to validate
     // ASTF-143 (PO 2026-12-03): Manual SHIPPED = the PR published and its required CI passed, ready for the owner's handover. No
@@ -1122,6 +1202,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
     // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
     // unreadable rules or checks, an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED
+    if (hardRed(failures)) return recover(v, async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
     const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
     return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
@@ -1133,6 +1214,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const cur = attempts.at(-1);
   const last = cur?.state === 'recorded' ? cur.result : null;
   if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
+  if (last?.outcome === 'prevented' && hardRed(last.failures)) return recover(cur, async () => ({ merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') }));
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
   const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
@@ -1275,10 +1357,10 @@ async function probeStep(J, ctx, o) {
 
 export async function main(argv) {
   const [cmd, flag, file, ...rest] = argv;
-  if (!['run', 'probe'].includes(cmd) || flag !== '--input' || !file || rest.length) { process.stderr.write('usage: merge-ops.mjs run|probe --input <file>\n'); return 2; }
+  if (!['run', 'probe', 'rerun'].includes(cmd) || flag !== '--input' || !file || rest.length) { process.stderr.write('usage: merge-ops.mjs run|probe|rerun --input <file>\n'); return 2; }
   let input = null;
   try { input = JSON.parse(readFileSync(file, 'utf8')); } catch { /* reported below */ }
-  const res = cmd === 'probe' ? await runProbe(input ?? {}) : await runMerge(input, file);
+  const res = cmd === 'probe' ? await runProbe(input ?? {}) : cmd === 'rerun' ? await runRerun(input, file) : await runMerge(input, file);
   process.stdout.write(JSON.stringify(res) + '\n');
   return 0;
 }
