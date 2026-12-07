@@ -168,7 +168,7 @@ function validateSecurityChecks(c, bad) {
     if (!['sca', 'secrets', 'sast'].includes(k)) bad(`config.securityChecks.${k}: unknown category (sca | secrets | sast)`);
     const keys = isObj(v) ? Object.keys(v).join() : '';
     if (!['command', 'notApplicable'].includes(keys) || typeof v[keys] !== 'string' || !v[keys].trim()) bad(`config.securityChecks.${k} must be exactly { command: <testCommands name> } or { notApplicable: <reason> }`);
-    if (keys === 'command' && !(Object.hasOwn(c.testCommands ?? {}, v.command) && !c.testCommands[v.command].evidence)) bad(`config.securityChecks.${k}.command must name a testCommands entry that is not an evidence runner`);
+    if (keys === 'command' && !Object.hasOwn(c.testCommands ?? {}, v.command)) bad(`config.securityChecks.${k}.command must name a testCommands entry`);
     if (keys === 'notApplicable' && k === 'secrets') bad('config.securityChecks.secrets cannot be notApplicable: secret scanning applies to every change');
   }
 }

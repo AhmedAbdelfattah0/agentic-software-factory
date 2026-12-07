@@ -164,14 +164,19 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   const warmedUp = warmFakeClaude(bin, env);
 
   const promptFor = (id) => { const p = join(root, `prompt-${id}.txt`); writeFileSync(p, `NODE=${id}\n`); return p; };
+  const checkDefaults = (given) => {
+    const testCommands = Object.keys(given).length ? given : { secscan: { cmd: process.execPath, args: ['--test', '--test-reporter=tap'], format: 'tap' } };
+    const source = { command: Object.keys(testCommands)[0] };
+    return { testCommands, securityChecks: { sca: source, secrets: source, sast: source } };
+  };
   const dag = {
     schema: 'ship-ticket-engine-dag-v1',
     config: { provider: 'claude', modelMap: {}, permissionMode: 'acceptEdits', billing: 'subscription', width: 2,
       memoryBudgetMb: 4096, timeoutMs: 10000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'],
       testCommands: {}, base: commit ? 'HEAD' : 'main', ...config,
-      // ASTF-165: a policy-2 fixture answers the mandatory checks with its first command unless the test states its own
-      ...(config.securityPolicy === 2 && !('securityChecks' in config) && Object.keys(config.testCommands ?? {}).some(n => !config.testCommands[n].evidence)
-        ? { securityChecks: { sca: { command: Object.keys(config.testCommands).find(n => !config.testCommands[n].evidence) }, secrets: { command: Object.keys(config.testCommands).find(n => !config.testCommands[n].evidence) }, sast: { notApplicable: 'fixture: no source' } } } : {}) },
+      // ASTF-165: a policy-2 fixture answers the mandatory checks with its first command (a no-op one when it has none) unless the
+      // test states its own
+      ...(config.securityPolicy === 2 && !('securityChecks' in config) && !(config.stagePolicy && !Object.keys(config.testCommands ?? {}).length) ? checkDefaults(config.testCommands ?? {}) : {}) },
     nodes: nodes.map(n => ({ deps: [], reads: [], writes: [], othersOwned: [], resources: [], risk: [], complexity: 'low',
       modelTier: 'inherit', estimatedMemoryMb: 64, promptFile: promptFor(n.id), phase: 'BUILD', role: 'builder',
       evidence: [], redSpecs: [], ...n })),

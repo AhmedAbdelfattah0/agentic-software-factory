@@ -281,6 +281,8 @@ export function securityRequest(S) {
   if (p.kind === 'checks') {
     const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];
     const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e.format).map(([name, e]) => ({ name, cmd: e.cmd, args: e.args ?? [] }));
+    // a genuine missing prerequisite, said at once: no declared spec could ever be reported
+    if (!runners.length) return { blocked: `no formatted config.testCommands runner can report a verification of ${p.categories.join(', ')} (${p.candidate_id}): the plan needs a command that performs it, or a runner in a supported format`, deviation: null };
     return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, `sec-check-${node}-${h([p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null), p.unproven ?? null])}`, { node,
       reason: `mandatory security check(s) ${p.categories.join(', ')} are not verified: the builder adds or repairs the verification with the project's own tooling`,
       brief_text: [`NODE=sec-check-${node}`, '# ship-ticket security verification',

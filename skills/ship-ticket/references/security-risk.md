@@ -506,6 +506,9 @@ A run initialized with this rule (policy 2) owes a source for all three:
 
 A skipped or missing result at ship-ready is routed the same way: the builder makes the verification run.
 
+Without a formatted runner nothing can report an added verification: the ticket Blocks at once with that reason. A plan that
+leaves a category open is refused at `init` unless it has one.
+
 Limit: a command source is judged by its exit status, the tool's own contract; a wrapper must exit non-zero when it did not scan. A tool that exits 0 without scanning is caught by the reviewer's
 `check:` row, not by the engine.
 
