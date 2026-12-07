@@ -1136,6 +1136,11 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const cur = attempts.at(-1);
   const last = cur?.state === 'recorded' ? cur.result : null;
   if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
+  // ASTF-135: a succession run prevented ONLY because the base moved is not terminal: nothing is written, the ticket stays stepped and the
+  // supervisor's base re-validation at owner_publish recovers it (a successor generation, then a new head and a new merge op)
+  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending'); // a pending reading (a wait) beside it decides nothing
+  if (last?.outcome === 'prevented' && S?.config?.succession !== undefined && hardOf(last.failures).length && hardOf(last.failures).every((f) => f?.code === 'base_moved'))
+    return { parked: 'base_moved', op_id: cur.op_id, reason: 'the base moved under the merge: the run follows it (routine base drift) before a new merge' };
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)
   const telemetry = cur?.wait ? { waits: { count: cur.wait.count, cause: cur.wait.cause, since: cur.wait.since, last: cur.wait.last_at } } : {};
