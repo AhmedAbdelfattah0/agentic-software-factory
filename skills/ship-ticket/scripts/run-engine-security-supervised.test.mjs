@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
@@ -30,6 +30,8 @@ import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
+import { preserve, refusedInput } from './supervisor.mjs';
+import { tmpdir } from 'node:os';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -691,8 +693,11 @@ test('C7 supervised: reviews refused again and again are paced, never a permanen
   assert.equal(refusedOps(), 2, `the third review waits its pace: ${trail()}`);
   assert.deepEqual(Jd().blocked, {});
   assert.ok(!shipped(fx));
+  fx.clockOffset = 24 * 3600 * 1000; // a third and later refusal must not latch the review either
+  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
   rmSync(join(fx.root, 'drop-rows-always'));
-  fx.clockOffset = 24 * 3600 * 1000;
+  fx.clockOffset = 72 * 3600 * 1000;
   assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
 });
 
@@ -723,6 +728,7 @@ test('C10 supervised: a finding of a refused review survives a fresh review that
   const first = fx.readState().review_chain.find(r => r.kind === 'original');
   assert.equal(first.outcome, 'FAIL', J(first));
   assert.ok(first.fix_findings.includes('F-x'), J(first));
+  assert.ok(existsSync(join(fx.root, 'told-refused')), 'the first review was refused and a fresh one collected');
   assert.deepEqual(Jd().blocked, {});
 });
 
@@ -739,4 +745,45 @@ test('C9 supervised: a verification that is skipped at ship-ready is repaired by
     'sec-check-api': { write: { [CHECK_SPEC]: specFor(checkIds, 'src/impl.txt') }, ...report({ checks: declaredChecks }) } });
   assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
   assert.deepEqual(Jd().blocked, {});
+});
+
+test('C11 what a refused review found is only added to the fresh one: id clashes, second opinion, flags, and malformed items', (t) => {
+  const old = { primary: { outcome: 'FAIL', overflow: true, failed_findings: ['F9'], findings: [{ id: 'F1', path: 'src/a.ts', title: 'missing authorization' }],
+    rule_rows: [{ subject_id: 'r1', outcome: 'FAIL', evidence: '' }], revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: false, evidence: 'x' }] },
+  second_opinion: { outcome: 'FAIL', findings: [{ id: 'P1', severity: 'major', paths: ['src/a.ts'] }] },
+  security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'an export', paths: ['/abs'] }] };
+  const fresh = { primary: { outcome: 'PASS', overflow: false, findings: [{ id: 'F1', path: 'src/a.ts', severity: 'critical', title: 'sql injection' }],
+    rule_rows: [{ subject_id: 'r1', outcome: 'PASS', evidence: 'src/a.ts:1' }] },
+  second_opinion: { outcome: 'PASS', findings: [{ id: 'P1', severity: 'major', paths: ['src/b.ts'] }] },
+  security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'looked', paths: ['src/x.ts'] }] };
+  const got = preserve(fresh, old);
+  assert.deepEqual(got.primary.findings.map(f => [f.id, f.severity, f.title]), [['F1', 'critical', 'sql injection'], ['F1~prior', 'major', 'missing authorization']]);
+  assert.deepEqual(got.second_opinion.findings.map(f => [f.id, f.paths]), [['P1', ['src/b.ts']], ['P1~prior', ['src/a.ts']]]);
+  assert.deepEqual([got.primary.outcome, got.second_opinion.outcome, got.primary.overflow, got.primary.failed_findings], ['FAIL', 'FAIL', true, ['F9']]);
+  assert.deepEqual(got.primary.rule_rows, [{ subject_id: 'r1', outcome: 'FAIL', evidence: 'src/a.ts:1' }]);
+  for (const k of ['parity_outcome', 'attack_review_outcome', 'security_outcome'])
+    assert.equal(preserve({ primary: { [k]: 'PASS' } }, { primary: { [k]: 'FAIL' } }).primary[k], 'FAIL', k);
+  assert.equal(preserve({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], failed_findings: ['F1'] } }, { primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'] } }).primary.failed_findings, undefined, 'every checked fix stays failed');
+  assert.equal(preserve({ primary: { outcome: 'PASS' } }, { primary: { overflow: true } }).primary.outcome, 'FAIL');
+  assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'two', paths: ['src/a.ts', 'src/b.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'one', paths: ['src/a.ts'] }] }).security_rows[0].paths, ['src/a.ts', 'src/b.ts']);
+  assert.equal(got.primary.revalidated_rejections[0].holds, false);
+  assert.deepEqual(got.security_rows, [{ subject: 'omissions', outcome: 'FAIL', evidence: 'an export | looked', paths: ['src/x.ts'] }]);
+  assert.deepEqual(preserve(got, old), got, 'carrying the same refusal again adds nothing');
+  const dir = join(tmpdir(), `astf165-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const input = (v) => { const f = join(dir, 'input.json'); writeFileSync(f, v); return { files: { input: f } }; };
+  assert.equal(refusedInput(input('{')), null);
+  assert.equal(refusedInput(input(J({ primary: { findings: ['a defect'] } }))), null);
+  assert.ok(refusedInput(input(J({ primary: { outcome: 'PASS', findings: [] } }))));
+});
+
+test('C12 a policy-2 run that leaves a check open and declares no runner is refused at init', { skip: WIN_SKIP }, (t) => {
+  const fx = secRun(t, quiet, { runners: [], checks: {} });
+  const bare = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(SP.selectControls(CATALOG, { security_policy: 2, surfaces: [], facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) })) + '\n\n',
+    config: { securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: [], securityChecks: {} } });
+  const r = bare.cli('init', { dag: bare.dagFile });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /leaves a mandatory check open/);
+  ok(fx.cli('init', { dag: fx.dagFile }));
 });

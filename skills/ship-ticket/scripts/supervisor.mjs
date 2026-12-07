@@ -1319,47 +1319,74 @@ const negative = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '
   || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => negative(x, key))));
 const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion'], coverage_partitions: ['identity'], revalidated_rejections: ['finding_id', 'source'], security_rows: ['subject'], deviation_rows: ['id'] };
 /** A refused review's input, or null when what it found cannot be carried (unreadable, or a negative list that is not a list). */
-const refusedInput = (o) => {
+export const refusedInput = (o) => {
   const i = readJsonFile(o.files.input);
   if (!isObj(i)) return null;
   const lists = [i, i.primary ?? {}, i.second_opinion ?? {}].flatMap((a) => [...Object.keys(ROW_KEYS), 'findings', 'failed_findings'].map((k) => [k, a[k]]));
-  return lists.some(([k, v]) => v !== undefined && !Array.isArray(v) && negative(v, k)) ? null : i;
+  return lists.some(([k, v]) => (v !== undefined && !Array.isArray(v) && negative(v, k)) || (k === 'findings' && list(v).some((f) => !isObj(f)))) ? null : i;
 };
 const list = (v) => (Array.isArray(v) ? v : []);
-/** The negative rows of `old` over `fresh`: a FAILed (or no longer holding) row stands; fields only the fresh row has are kept. */
-const carryRows = (fresh, old, keys) => {
-  const out = [...list(fresh)], same = (a, b) => keys.every((k) => a?.[k] === b?.[k]);
-  for (const r of list(old).filter((x) => negative(x))) { const i = out.findIndex((x) => same(x, r)); if (i < 0) out.push(r); else out[i] = { ...out[i], ...r }; }
-  return out;
-};
-/** Every finding of `old` is in the result: it replaces a fresh one of the same id and path, else it is added under a free id. */
+const filled = (v) => typeof v === 'string' && v.trim().length > 0;
+const repoPath = (p) => filled(p) && !p.startsWith('/') && !p.split('/').includes('..');
+const union = (a, b) => [...new Set([...a, ...b])];
+/**
+ * Every finding of `old` is added to the fresh ones, never over one: only an identical copy is one finding, a clashing id gets a
+ * free one. A carried finding the gate would refuse for its shape is completed (no severity counts as major; its path from the
+ * fresh finding of that id), so a malformed finding is never refused forever.
+ */
 const carryFindings = (fresh, old) => {
   const out = [...list(fresh)];
   for (const f of list(old)) {
-    const i = out.findIndex((x) => x?.id === f?.id && x?.path === f?.path);
-    if (i >= 0) { out[i] = f; continue; }
-    let id = f?.id;
-    while (out.some((x) => x?.id === id)) id = `${id}~prior`;
-    out.push(id === f?.id ? f : { ...f, id });
+    const twin = list(fresh).find((x) => x?.id === f.id);
+    const path = f.path ?? (f.paths === undefined ? twin?.path : undefined);
+    const base = filled(f.id) ? f.id : 'prior';
+    const c = { ...f, id: base, severity: filled(f.severity) ? f.severity : 'major', ...(path === undefined ? {} : { path }) };
+    const bare = (x) => ({ ...x, id: String(x?.id).replace(/(~prior)+$/, '') });
+    if (out.some((x) => sameContent(bare(x), bare(c)))) continue;
+    while (out.some((x) => x?.id === c.id)) c.id = `${c.id}~prior`;
+    out.push(c);
   }
   return out;
 };
-const carryArtifact = (fresh, old) => {
-  if (!isObj(old) || !negative(old)) return fresh;
-  const out = { ...(fresh ?? {}) };
-  if (old.outcome === 'FAIL') out.outcome = 'FAIL';
-  if (old.overflow === true) out.overflow = true;
-  if (list(old.findings).length) out.findings = carryFindings(out.findings, old.findings);
-  if (list(old.failed_findings).length) out.failed_findings = [...new Set([...list(out.failed_findings), ...old.failed_findings])];
-  for (const k of ['rule_rows', 'acceptance_criteria', 'coverage_partitions', 'revalidated_rejections']) if (list(old[k]).some((x) => negative(x))) out[k] = carryRows(out[k], old[k], ROW_KEYS[k]);
-  if (negative(old.rca_verdict)) out.rca_verdict = { ...out.rca_verdict, ...Object.fromEntries(Object.entries(old.rca_verdict).filter(([k, v]) => negative(v, k))), evidence: old.rca_verdict.evidence };
-  return out;
+/**
+ * ONE rule for every field of a review: the join is never less negative than either side, and never less well formed than the
+ * fresh one. A FAIL or a negative flag of the refused value wins; findings and negative rows are added or joined, never replaced;
+ * evidence and paths are united; anything else is the fresh reviewer's (the refused one's only where the fresh one says nothing).
+ */
+const notLess = (fresh, old, k) => {
+  if (old === undefined) return fresh;
+  if (old === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && old === NEGATIVE_WHEN[k])) return old;
+  if (k === 'findings') return list(old).length ? carryFindings(fresh, old) : fresh;
+  if (k === 'failed_findings') return union(list(fresh), list(old));
+  if (k === 'paths') return union(list(fresh).filter(repoPath), list(old).filter(repoPath));
+  if (k === 'evidence') return union([old, fresh].filter(filled), []).join(' | ') || fresh;
+  if (Object.hasOwn(ROW_KEYS, k ?? '')) {
+    const bad = list(old).filter((x) => negative(x));
+    if (!bad.length) return fresh;
+    const out = [...list(fresh)];
+    for (const r of bad) {
+      const i = out.findIndex((x) => ROW_KEYS[k].every((id) => x?.[id] === r?.[id]));
+      if (i < 0) out.push(r); else out[i] = notLess(out[i], r);
+    }
+    return out;
+  }
+  if (isObj(old)) {
+    if (!negative(old, k) && fresh !== undefined && k !== undefined) return fresh;
+    const out = { ...(isObj(fresh) ? fresh : {}) };
+    for (const [key, v] of Object.entries(old)) { const j = notLess(out[key], v, key); if (j !== undefined) out[key] = j; }
+    // a FAILed confirmation naming no finding failed every one it checked: naming some on the other side never narrows it
+    if (old.outcome === 'FAIL' && old.checked_findings !== undefined && !list(old.failed_findings).length) delete out.failed_findings;
+    if (out.overflow === true) out.outcome = 'FAIL';
+    return out;
+  }
+  return fresh === undefined || fresh === '' ? old : fresh;
 };
 /** `next` ({ primary, second_opinion, security_rows, deviation_rows }) with everything negative `old` held. */
-const preserve = (next, old) => ({ ...next,
-  ...(old.primary ? { primary: carryArtifact(next.primary, old.primary) } : {}),
-  ...(old.second_opinion ? { second_opinion: carryArtifact(next.second_opinion, old.second_opinion) } : {}),
-  ...Object.fromEntries(['security_rows', 'deviation_rows'].filter((k) => list(old[k]).some((x) => negative(x))).map((k) => [k, carryRows(next[k], old[k], ROW_KEYS[k])])) });
+export const preserve = (next, old) => {
+  const out = { ...next };
+  for (const k of ['primary', 'second_opinion', 'security_rows', 'deviation_rows']) if (old[k] !== undefined && negative(old[k], k)) out[k] = notLess(out[k], old[k], k);
+  return out;
+};
 
 /**
  * ASTF-140: the rejected findings the confirmation re-assesses, each with what its rejection rested on: the evidence of its disposition row, read from the
