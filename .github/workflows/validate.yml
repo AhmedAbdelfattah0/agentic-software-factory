@@ -82,6 +82,12 @@ jobs:
     # Linux only: a mutant patches source text and asks whether a tagged test fails, which does not depend on the OS, and the
     # POSIX-only suites skip themselves elsewhere. Platform behaviour is covered by the three-OS `behaviour` job.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The runner's `--test-shard` splits the test files three ways (the `verify:mutation:shardN` scripts) so the mutation
+        # checks no longer set the PR wait; the shards together are exactly what `npm run verify:mutation` runs (pinned).
+        shard: ['1', '2', '3']
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,7 +96,7 @@ jobs:
         with:
           node-version: '22'
       - name: Test-effectiveness (mutation) checks
-        run: npm run verify:mutation
+        run: npm run verify:mutation:shard${{ matrix.shard }}
 
   # Exhaustive recovery sweeps (every hit of every crash boundary, the engine state search): the three-OS `behaviour` job
   # runs a representative of each, this job runs the whole sweep on Linux when the code it protects changes (same trigger as
