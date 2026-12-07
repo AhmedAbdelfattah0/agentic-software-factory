@@ -1175,7 +1175,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     input: childInput(ctx, J, t, S, pub, mode) });
   // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
   // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
-  const hardRed = (failures) => Array.isArray(failures) && failures.some((f) => f?.code === 'ci_failed');
+  const hardRed = (failures) => { const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard'); return h.length > 0 && h.every((f) => f.code === 'ci_failed'); }; // a closed PR, a moved head or any other hard refusal is not CI's to correct
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
     rerun: ({ runs, trigger }) => ctx.launch(J, ctx, t, { op: RERUN_OP, gen: `h${pub.head_sha}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'rerun'], direct: true,
       input: { schema: INPUT_SCHEMA, mode: 'rerun', repo: pub.repo, head_sha: pub.head_sha, runs, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id } }, record: { trigger } }) });
