@@ -23,6 +23,10 @@
  *           number or headRefOid == the pushed OID); several -> refused `pr_multiple_matches`; an OPEN same head/base PR
  *           on another head OID -> refused `pr_conflict_open`; none -> `gh pr create` once. A post-create list miss is NOT
  *           proof of non-creation: the op stays `ambiguous`.
+ *           ASTF-156: a FOLLOW-UP candidate (a CI correction of this ticket) carries the ticket's recorded PR number and body digest:
+ *           that PR is adopted on the pushed OID with its body updated (`gh pr edit --body-file`, after the act marker) only while the
+ *           live body is the recorded one; a PR not OPEN is refused `pr_prior_not_open` and no second PR is created (successorPr).
+ *           The commit and push specs carry the earlier pushed OID (`prior_oid`) for the follow-up commit's parent rule (ASTF-135).
  *
  * ACT / NOTHING-RAN / AMBIGUOUS. Every git/gh command runs in a DETACHED child (this file's CLI, launched by the supervisor's
  * launch protocol: pid, pgid, leader_start and the deadline persisted before the release byte), never under the journal lock.
@@ -486,6 +490,12 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
   const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
+  // ASTF-156: the publication of an EARLIER candidate of this ticket (a CI correction's predecessor): its pushed OID is the parent of
+  // the follow-up commit (fast-forward, never a force) and its PR is the one this candidate updates (never a second PR)
+  const priorOf = (op) => Object.values(J.doc.ops).filter((o) => o.ticket === t.key && o.op === op && o.spec_kind === 'publish' && !o.probe_of && o.state === 'recorded'
+    && o.result?.outcome === 'published' && o.gen !== gen && !o.gen.startsWith(`${gen}.`)).at(-1)?.result ?? null;
+  const priorPush = priorOf('push'), priorPr = priorOf('pr');
+  const successor = { ...(OID.test(priorPush?.oid ?? '') ? { prior_oid: priorPush.oid } : {}) };
   const step = async (op, g, prior, spec, body) => ({ publishing: await go(op, g, spec, body), ...telemetry(prior) });
 
   // 1. commit: the child CREATES the one SHIP commit when the work tree IS the reviewed candidate (ASTF-153), else adopts or parks (HEAD on the branch, one parent = the merge base, clean, candidate == X)
@@ -499,14 +509,14 @@ export async function publishStep(J, ctx, t, S, n, sup) {
       const key = waitKey(w.cause, seqOfS(S), t.worktree, w.delta ?? []);
       if (key !== null && w.keys?.[0] === key && w.keys?.[1] === key) return { parked: 'no_progress', cause: w.cause, ...telemetry(prior) };
     }
-    return step('commit', g, prior, { op: 'commit', ...bind, message: approvedPlan(t, S).title });
+    return step('commit', g, prior, { op: 'commit', ...bind, ...successor, message: approvedPlan(t, S).title });
   }
   if (prior.result?.outcome !== 'published') return { parked: 'commit_not_recorded', op_id: prior.op_id };
   const commit = prior.result.commit;
 
   // 2. push the exact OID (non-force); the child re-binds the content to X immediately before the act
   ({ g, prior } = cur('push'));
-  if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
+  if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, ...successor, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
   if (prior.result?.outcome !== 'published') return { parked: 'push_not_recorded', op_id: prior.op_id };
   const pushed = prior.result.oid;
 
@@ -520,7 +530,8 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     // is adopted or recorded only when its body is this one (ASTF-155 "verified body")
     const body = publishBody(t, pre, target, S, planText);
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
-      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body) }, body);
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body),
+      ...(Number.isSafeInteger(priorPr?.number) && typeof priorPr.body_sha256 === 'string' ? { prior_number: priorPr.number, prior_body_sha256: priorPr.body_sha256 } : {}) }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -710,9 +721,40 @@ function listPrs(s) {
   try { const v = JSON.parse(r.stdout); return Array.isArray(v) ? { ok: true, prs: v } : { ok: false }; } catch { return { ok: false }; }
 }
 
+/**
+ * ASTF-156: the PR step of a FOLLOW-UP candidate (a CI correction): the ticket's recorded PR `prior_number` is THE PR. It is adopted once
+ * GitHub shows it OPEN on the pushed OID, after its body is updated to this candidate's evidence (`gh pr edit --body-file`, after the act
+ * marker) only when the live body is still the one the Factory recorded (ASTF-155: a body somebody else edited is never overwritten).
+ * Never `gh pr create`: a recorded PR that is not OPEN is refused (`pr_prior_not_open`), and another OPEN PR of the branch too.
+ */
+function successorPr(mode, s, prs) {
+  const n = s.prior_number;
+  const ours = (x) => isObj(x) && x.headRefName === s.branch && x.baseRefName === s.base && x.isCrossRepository === false && eqi(x.headRepositoryOwner?.login, s.owner) && eqi(x.headRepository?.name, s.repo);
+  const p = prs.find((x) => ours(x) && x.number === n);
+  const facts = (q) => ({ number: n, url: typeof q?.url === 'string' ? q.url : null, body_sha256: s.body_sha256 });
+  if (!p || p.state !== 'OPEN') return mode === 'probe' ? { outcome: 'inconclusive' } : { outcome: 'refused', code: 'pr_prior_not_open', reason: `the recorded PR #${n} of this ticket is ${p?.state ?? 'not listed'}: a follow-up commit is never published as a second PR` };
+  const others = prs.filter((x) => ours(x) && x.state === 'OPEN' && x.number !== n).map((x) => x.number);
+  if (others.length) return mode === 'probe' ? { outcome: 'inconclusive' } : { outcome: 'refused', code: 'pr_conflict_open', reason: `another OPEN PR ${others.join(', ')} of ${s.branch} -> ${s.base} exists beside the recorded #${n}` };
+  // GitHub moves the PR head after the push asynchronously: the predecessor OID still listed is a wait, never a conflict
+  if (p.headRefOid !== s.oid) return mode === 'probe' ? { outcome: 'inconclusive' } : { outcome: 'waiting', code: 'pr_head_pending', reason: `PR #${n} still shows ${p.headRefOid}, the pushed head is ${s.oid}` };
+  const live = bodyDigest(p.body ?? '');
+  if (live === s.body_sha256) return { outcome: mode === 'probe' ? 'match' : 'adopted', facts: facts(p) };
+  if (mode === 'probe') return { outcome: 'inconclusive' };
+  if (live !== s.prior_body_sha256) return { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${n}'s body is neither the recorded evidence body (sha256 ${s.prior_body_sha256}) nor this candidate's: it was edited since, and is never overwritten` };
+  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the edit
+  if (late) return late;
+  writeDurable(s.act_file, { op: 'pr', edit: n, repo: `${s.owner}/${s.repo}`, oid: s.oid, body_sha256: s.body_sha256 });
+  const e = gh(['pr', 'edit', String(n), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', s.body_file], s.worktree);
+  const after = listPrs(s);
+  const q = after.ok ? after.prs.find((x) => ours(x) && x.number === n) : null;
+  if (q?.state === 'OPEN' && q.headRefOid === s.oid && bodyDigest(q.body ?? '') === s.body_sha256) return { outcome: 'done', facts: facts(q) };
+  return { outcome: 'ambiguous', reason: `pr edit exit ${e.status ?? e.error}; the PR list ${after.ok ? `shows #${n} ${q ? `${q.state} on ${q.headRefOid}, body ${bodyDigest(q.body ?? '') === s.body_sha256 ? 'updated' : 'not updated'}` : 'missing'}` : 'was unavailable'}` };
+}
+
 function prChild(mode, s) {
   const rc = checkRemote(s);
   if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
+  const successor = Number.isSafeInteger(s.prior_number) && typeof s.prior_body_sha256 === 'string';
   const created = readJson(s.created_file);
   const target = { owner: s.owner, repo: s.repo, head: s.branch, base: s.base, oid: s.oid, number: Number.isSafeInteger(created?.number) ? created.number : null };
   // the PR of the recorded number on ANOTHER head OID exists for a moved head: reported, never recorded as published, never replayed
@@ -733,6 +775,7 @@ function prChild(mode, s) {
     const l = listPrs(s);
     if (!l.ok) return { outcome: 'inconclusive' };
     listed = l.prs;
+    if (successor) return successorPr(mode, s, l.prs);
     return movedPr(l.prs) ?? verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
   }
   const p = remoteRef(s, rc.url);
@@ -741,6 +784,7 @@ function prChild(mode, s) {
   const l = listPrs(s);
   if (!l.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
   listed = l.prs;
+  if (successor) return successorPr(mode, s, l.prs);
   const v = movedPr(l.prs) ?? verdict(matchPrs(l.prs, target));
   if (v) return v;
   // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW

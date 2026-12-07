@@ -100,7 +100,7 @@ const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringi
 const [c1, c2] = a;
 log({ kind: 'gh:call', argv: a }); // ASTF-155: EVERY invocation, logged on entry (an out-of-scope call is visible)
 if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process.stderr.write('fake gh: merge is never expected here'); process.exit(1); }
-if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create'); process.exit(2); }
+if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create|edit'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
   // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection
   // (CI runners have neither; without it the move silently did nothing and the test raced nothing)
@@ -115,12 +115,23 @@ const moveHead = (head) => { // a cooperating process fast-forwards the remote b
 if (c2 === 'list') {
   log({ kind: 'gh:list', argv: a });
   if (pub.move_on_list && !fs.existsSync(path.join(W, 'moved'))) moveHead(flag('head'));
+  // ASTF-156 (pub.follow_push): GitHub moves an OPEN PR's head to its branch as pushed
+  if (pub.follow_push) for (const p of st.prs) if (p.state === 'OPEN') { const r = spawnSync(${JSON.stringify(realGit)}, ['ls-remote', path.join(W, 'remote.git'), 'refs/heads/' + p.headRefName], { encoding: 'utf8' }); const o = (r.stdout.split('\\t')[0] || '').trim(); if (o) p.headRefOid = o; }
   const out = st.prs.filter((p) => !(st.hidden[p.number] > 0));
   for (const k of Object.keys(st.hidden)) if (st.hidden[k] > 0) st.hidden[k] -= 1;
   save();
   process.stdout.write(JSON.stringify(out));
   if (pub.kill_after_list) { const f = path.join(W, 'hits-gh-list'); const k = (fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0) + 1; fs.writeFileSync(f, String(k));
     if (k === pub.kill_after_list) { fs.writeFileSync(path.join(W, 'killed'), 'gh:list:' + k); process.kill(process.ppid, 'SIGKILL'); } }
+  process.exit(0);
+}
+if (c2 === 'edit') { // ASTF-156: the body of a recorded PR is updated for a follow-up candidate
+  log({ kind: 'gh:edit', argv: a });
+  const p = st.prs.find((x) => x.number === Number(a[2]));
+  if (!p) { process.stderr.write('no pull request found'); process.exit(1); }
+  p.body = fs.readFileSync(flag('body-file'), 'utf8');
+  save();
+  process.stdout.write(p.url + '\\n');
   process.exit(0);
 }
 if (c2 === 'create') {
@@ -327,7 +338,7 @@ test('source: publication never forces, never merges, never runs a shell; no tag
   assert.ok(/`\$\{s\.oid\}:refs\/heads\/\$\{s\.branch\}`/.test(code), 'the push refspec is the exact OID to the exact ref');
   assert.ok(code.includes('`--title=${s.title}`') && code.includes("'--body-file'"), 'the title is one argv element; the body a file');
   assert.ok(code.includes("'--no-follow-tags', '--recurse-submodules=no'"), 'tags and submodules never ride the push');
-  assert.equal((code.match(/'--repo', `github\.com\/\$\{s\.owner\}\/\$\{s\.repo\}`/g) ?? []).length, 2, 'gh list and create name the host: GH_HOST cannot redirect');
+  assert.equal((code.match(/'--repo', `github\.com\/\$\{s\.owner\}\/\$\{s\.repo\}`/g) ?? []).length, 3, 'gh list, create and (ASTF-156) the follow-up body edit name the host: GH_HOST cannot redirect');
   const sup = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8');
   assert.ok(!/localHead|authGit|spawnSync\(\s*'git'/.test(sup.slice(sup.indexOf('async function stepTicket'), sup.indexOf('// ---------------------------------------------------------------------------------------------------- tick'))), 'no git under the journal lock in stepTicket');
 });
@@ -1801,3 +1812,77 @@ for (const [name, from, to] of PUB_MUTANTS) {
     await assert.rejects(slotUntilShipped(t, mutant.tick), (e) => e instanceof assert.AssertionError, `mutant ${name} survived`);
   });
 }
+
+// ------------------------------------------------------------------------------------------------- ASTF-156: the follow-up of a CI correction
+
+const PUBLISH_OPS = join(HERE, 'publish-ops.mjs');
+/** Run the publication child `op` of a follow-up candidate as the supervisor launches it (its own process, the world's git and gh). */
+function followUp(w, spec, n) {
+  const dir = join(w.dir, `follow-${n}`);
+  mkdirSync(dir, { recursive: true });
+  const body = join(dir, 'body.md');
+  writeFileSync(body, spec.body);
+  const file = join(dir, 'spec.json');
+  const { body: _b, ...rest } = spec;
+  writeFileSync(file, JSON.stringify({ op: 'pr', worktree: w.wt, ticket: 'T1', remote: 'origin', identity: IDENTITY, owner: 'acme', repo: 'widget', branch: 'feat/T1', base: 'main',
+    candidate: w.X, title: 'T1: Widget: add a', body_sha256: bodyDigest(spec.body), act_file: join(dir, 'act'), created_file: join(dir, 'created'), body_file: body, ...rest }));
+  const r = spawnSync(process.execPath, [PUBLISH_OPS, 'run', '--spec', file], { encoding: 'utf8', env: { ...process.env, SUP_WORLD: w.dir, PATH: `${join(w.dir, 'bin')}:${process.env.PATH}` } });
+  return JSON.parse(r.stdout.trim().split('\n').at(-1));
+}
+const setPub = (w, pub) => { const x = JSON.parse(readFileSync(join(w.dir, 'world.json'), 'utf8')); writeFileSync(join(w.dir, 'world.json'), JSON.stringify({ ...x, pub })); };
+const editPr = (w, patch) => { const st = ghState(w.dir); Object.assign(st.prs[0], patch); writeFileSync(join(w.dir, 'gh.json'), JSON.stringify(st)); };
+
+test('ASTF-156: the PR of a follow-up candidate is the ticket\'s recorded PR: adopted on the fast-forwarded head with its body updated to the new evidence; never a second PR; a body edited by someone else, a closed PR or a lagging head are never written over', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { follow_push: true } });
+  const J = await settleAll(w.dir);
+  const pr = Object.values(J.ops).find((o) => o.op === 'pr' && o.spec_kind === 'publish' && !o.probe_of);
+  const first = pr.result.body_sha256;
+  assert.equal(typeof first, 'string', 'the recorded evidence body of the PR');
+  // the corrected candidate's follow-up commit, pushed fast-forward onto the published head (the commit and push children: ASTF-135's parent rule)
+  writeFileSync(join(w.wt, 'src', 'T1.txt'), 'the corrected candidate of T1\n');
+  sh(w.wt, 'commit', '-q', '-am', 'T1: CI correction');
+  const c2 = sh(w.wt, 'rev-parse', 'HEAD');
+  sh(w.wt, 'push', '-q', w.bare, `${c2}:refs/heads/feat/T1`);
+  const B2 = 'evidence of the corrected candidate\n';
+  const r = followUp(w, { oid: c2, body: B2, prior_number: 100, prior_body_sha256: first }, 1);
+  assert.deepEqual([r.outcome, r.facts?.number, r.facts?.body_sha256], ['done', 100, bodyDigest(B2)], JSON.stringify(r));
+  assert.deepEqual(ghState(w.dir).prs.map((p) => [p.number, p.state, p.headRefOid, p.body]), [[100, 'OPEN', c2, B2]], 'one PR, on the new head, with the new body');
+  assert.deepEqual([count(w.dir, 'gh:create'), count(w.dir, 'gh:edit')], [1, 1], 'never a second PR');
+  // a re-run (an interrupted record) adopts it: nothing is edited again
+  assert.equal(followUp(w, { oid: c2, body: B2, prior_number: 100, prior_body_sha256: first }, 2).outcome, 'adopted');
+  assert.equal(count(w.dir, 'gh:edit'), 1);
+  // somebody edited the body since: ASTF-155's verified body is never overwritten
+  editPr(w, { body: 'the owner\'s notes' });
+  const mine = followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: bodyDigest(B2) }, 3);
+  assert.deepEqual([mine.outcome, mine.code, count(w.dir, 'gh:edit')], ['refused', 'pr_body_mismatch', 1]);
+  // GitHub has not moved the PR head yet: a wait, not a conflict
+  setPub(w, {});
+  editPr(w, { body: B2, headRefOid: w.commit });
+  const lag = followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: bodyDigest(B2) }, 4);
+  assert.deepEqual([lag.outcome, lag.code, existsSync(join(w.dir, 'follow-4', 'act'))], ['waiting', 'pr_head_pending', false]);
+  // the recorded PR was closed: refused, and no second PR is ever opened
+  editPr(w, { state: 'CLOSED', headRefOid: c2 });
+  const closed = followUp(w, { oid: c2, body: 'B3\n', prior_number: 100, prior_body_sha256: bodyDigest(B2) }, 5);
+  assert.deepEqual([closed.outcome, closed.code, count(w.dir, 'gh:create')], ['refused', 'pr_prior_not_open', 1]);
+});
+
+test('ASTF-156: the supervisor republishes a corrected candidate as ONE follow-up commit on the published head, pushed fast-forward to the SAME PR (waiting on ASTF-135: the commit and push children\'s parent rule)', { skip: SKIP || 'waiting on ASTF-135: createCommit/bindContent accept only one commit on the merge base; the parent = last recorded pushed OID case is added after it merges' }, async (t) => {
+  const w = pubWorld(t, { pub: { follow_push: true } });
+  await settleAll(w.dir);
+  // this fake gh serves no CI reads: the hand-off record stands in for the red head routed to recovery (merge-ops.test.mjs): it is removed
+  const Jd = journal(w.dir); delete Jd.ship_ready.T1; writeFileSync(journalFile(w.dir), JSON.stringify(Jd));
+  writeFileSync(join(w.wt, 'src', 'T1.txt'), 'the corrected candidate of T1\n');
+  const X2 = baseCandidate(w.wt, { config: { pinnedBase: { remote: 'origin' }, base: 'main' }, base: readState(w.dir, 'T1').base }, ['.specs/plans/T1.md', 'session-log.md']).candidate_id;
+  const S = readState(w.dir, 'T1');
+  writeState(w.dir, 'T1', { ...S, seq: S.seq + 2, events: [...S.events, { seq: S.seq + 2, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }],
+    review_chain: [...S.review_chain, { review_execution: 'rx-dev-ci-1', kind: 'original', outcome: 'PASS', candidate_id: X2, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }],
+    freeze: { ...S.freeze, candidate: X2 }, local_proof: { candidate_id: X2, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { ...S.ship_ready, candidate_id: X2, seq: S.seq + 2 } });
+  const J = await settleAll(w.dir);
+  const head = sh(w.wt, 'rev-parse', 'HEAD');
+  assert.deepEqual(sh(w.wt, 'rev-list', '--parents', '-n', '1', head).split(' ').slice(1), [w.commit], 'one follow-up commit, parented on the published head');
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), head, 'fast-forwarded');
+  assert.ok(pushes(w.dir).every((p) => !p.argv.some((a) => /^(-f|--force.*|\+.*)$/.test(a))));
+  assert.deepEqual(ghState(w.dir).prs.map((p) => [p.number, p.headRefOid]), [[100, head]], 'the SAME PR');
+  assert.equal(count(w.dir, 'gh:create'), 1);
+  assert.equal(J.ship_ready.T1.publication.pr.number, 100);
+});
