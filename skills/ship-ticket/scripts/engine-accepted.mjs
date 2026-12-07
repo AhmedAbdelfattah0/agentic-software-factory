@@ -59,6 +59,7 @@ import { redChanges } from './engine-attempts.mjs';
 import { earlyChecksOn, securityOn, sha, planNarrativeDigest, proofShipBlock, redRunnersFor, redRunner, runnerNames } from './engine-dag.mjs';
 import { successionOn } from './engine-succession.mjs';
 import { openRemedy } from './engine-rca.mjs'; // ASTF-137
+import { unitRemedy, unitWrites, confirmationHeld } from './engine-unit-review.mjs'; // ASTF-137
 import { securityPlan } from './engine-gates.mjs';
 import { securityEvents, classedAuthority } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
@@ -345,6 +346,34 @@ function refusalOf(S, gate, ix, X = null) {
 // ---------------------------------------------------------------------------- view
 
 /**
+ * ASTF-137 (BRD 9.1, 12.9): the next step of the unit reviews, from the engine's own review states, so a supervised run reaches them like
+ * the final review. Null when no unit review is owed or none can be dispatched (a terminal unit nothing releases stays a judgment).
+ * { action: 'run', reason } = drive (checks, the unit's repair); { action: 'dispatch', unit, kind, review_execution, facts } = a unit review.
+ */
+function unitNext(S, statusOut) {
+  const pending = [...(statusOut.unit_reviews_pending ?? [])].sort();
+  for (const u of pending) {
+    const st = statusOut.units?.[u], rv = st?.review;
+    if (!st || !rv) continue;
+    // a terminal unit nothing releases is no step of ours (an owner or factory RETRY, or the supervisor's RCA recovery, comes first); one its remedy releases is
+    const release = rv.terminal === true && Boolean(unitRemedy(S, u, rv.review_execution));
+    if (rv.terminal && !release) continue;
+    if (st.state !== 'verified') return { action: 'run', unit: u, reason: `unit ${u} is ${st.state}: drive runs its checks`, ...(release ? { release: true } : {}) };
+    const chain = S.unit_reviews?.[u]?.chain ?? [];
+    const facts = { unit: u, candidate_id: st.evidence.id, base_commit: st.evidence.base_commit, approved_plan_digest: S.plan_digest, dag_digest: S.dag_digest,
+      risky: rv.risky === true, writes: unitWrites(S, u), excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))] };
+    const dispatch = (kind, rx, release = false) => ({ action: 'dispatch', unit: u, kind, review_execution: rx, facts, ...(release ? { release: true } : {}) });
+    if (rv.state === 'fail' && !rv.terminal) {
+      // a confirmation whose cycle hold was released (the evidence went stale, then its bytes were restored) has ended: a fresh original review opens (the gate says so)
+      if (rv.awaiting === 'confirmation' && confirmationHeld(S, u, rv.review_execution)) return dispatch('confirmation', rv.review_execution);
+      if (rv.awaiting !== 'confirmation') return { action: 'run', unit: u, reason: `unit ${u} review ${rv.review_execution} awaits its ${rv.awaiting}: drive carries it out` };
+    }
+    return dispatch('original', `urx-${u}-${chain.filter(r => r.kind === 'original').length + 1}`, release);
+  }
+  return null;
+}
+
+/**
  * Pure accepted-view. input: { ticket, runId, S|null, raw, statusOut, statusError?, candidate: { candidate_id, reason? },
  * logText, last: { file, value } | { file, error } | null, freshness: { plan, dag, drifted, error? }, sec: { catalog_digest,
  * addendum_set } | { error } | null, files: { state, log } }.
@@ -363,13 +392,19 @@ export function acceptedView(input) {
   const blockers = [];
   const block = (code, cls, reason, evidence = [], facts = {}) => blockers.push({ code, class: cls, reason, evidence, facts });
   if (S.run_id !== input.runId) block('run_mismatch', 'owner', `the engine state belongs to run ${S.run_id}, not ${input.runId}`, [at(['run_id'], S.run_id)]);
-  if ((statusOut.judgments ?? []).length) block(statusOut.judgments[0].code, 'judgment', 'the engine reports open judgment(s)', [], { judgments: statusOut.judgments.map(j => ({ code: j.code, node: j.node ?? null, reason: j.reason })) });
+  const uNext = unitNext(S, statusOut); // ASTF-137: the unit review the engine itself owes (a terminal unit an RCA remedy releases is no stop)
+  const judgments = (statusOut.judgments ?? []).filter(j => !(uNext?.release && j.code === 'unit_review_terminal' && j.node === uNext.unit));
+  if (judgments.length) block(judgments[0].code, 'judgment', 'the engine reports open judgment(s)', [], { judgments: judgments.map(j => ({ code: j.code, node: j.node ?? null, reason: j.reason })) });
   if ((statusOut.authority_untrusted ?? []).length) block('authority_untrusted', 'owner', 'RUN-STATE authority line(s) appeared while work was live: the owner re-appends them', [], { lines: statusOut.authority_untrusted });
   // D9: statusOut.budget (token estimate/actual/delta) is passive telemetry and never a blocker, at any overrun or unknown usage
   const live = (S.attempts ?? []).map((a, i) => [a, i]).filter(([a]) => LIVE.includes(a.status));
   if (live.length) block('attempts_live', 'unknown', 'attempts are live or their quiescence is unproven', live.map(([a, i]) => at(['attempts', i, 'status'], a.status)));
-  if (L.usable && L.outcome === 'judgment' && !L.judgments.some(j => BINDING.has(j.code))) block('drive_judgment', 'judgment', 'the drive output ended in a judgment', [{ source: 'last', file: L.file, pointer: '/outcome', value: 'judgment' }], { judgments: L.judgments });
-  if ((statusOut.unit_reviews_pending ?? []).length) block('unit_review_owed', 'off_happy_path', 'unit review(s) are owed', [], { units: statusOut.unit_reviews_pending });
+  // (the unit review a remedy released is no stop: its terminal judgment in an earlier drive output is history)
+  // (a unit_review_terminal judgment in an earlier drive output is history once its unit is no longer terminal: the release review, or a RETRY, ended it)
+  const stillTerminal = (u) => statusOut.units?.[u]?.review?.terminal === true;
+  const driveJ = L.usable && L.outcome === 'judgment' ? L.judgments.filter(j => !(j.code === 'unit_review_terminal' && (!stillTerminal(j.node) || (uNext?.release && j.node === uNext.unit)))) : [];
+  if (driveJ.length && !L.judgments.some(j => BINDING.has(j.code))) block('drive_judgment', 'judgment', 'the drive output ended in a judgment', [{ source: 'last', file: L.file, pointer: '/outcome', value: 'judgment' }], { judgments: driveJ });
+  if ((statusOut.unit_reviews_pending ?? []).length && !uNext) block('unit_review_owed', 'off_happy_path', 'unit review(s) are owed', [], { units: statusOut.unit_reviews_pending });
   if (!X) block('candidate_unavailable', 'unknown', `the current candidate cannot be computed: ${input.candidate?.reason ?? 'unknown'}`);
   const ix = gateIndex(input.logText, S, files.log);
   const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e?.format && !e.evidence).map(([k]) => k);
@@ -385,7 +420,8 @@ export function acceptedView(input) {
     phases: phs,
     // Codex-3: a latched refusal of a deviation prerequisite latches only while that prerequisite still holds
     gates: Object.fromEntries(['red', 'reassess', 'prove', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix, X)])),
-    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, red_addendum_runners: addRunners, freeze: S.freeze?.candidate ?? null } };
+    facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, red_addendum_runners: addRunners, freeze: S.freeze?.candidate ?? null, unit_next: uNext,
+      ...(S.unit_reviews && statusOut.units ? { units_consumed: Object.entries(statusOut.units).map(([unit, p]) => ({ unit, evidence_id: p.evidence?.id ?? null })) } : {}) } };
 }
 
 // ---------------------------------------------------------------------------- next
@@ -418,6 +454,12 @@ export function nextStep(v) {
   const redOwed = red?.code === 'red_pending' && v.facts.red_runners_by_node?.[red.nodes[0]]?.length === 1 ? cmd('gate red', { node: red.nodes[0], command: v.facts.red_runners_by_node[red.nodes[0]][0] }) : null;
   const addOwed = ['red_addendum_owed', 'red_addendum_stale'].includes(red?.code);
   const addCmd = addOwed && v.facts.red_addendum_runners?.length === 1 ? cmd('gate red', { node: red.node, command: v.facts.red_addendum_runners[0], addendum: red.addendum }) : null;
+  // ASTF-137: the release of a terminal unit by its carried-out RCA remedy comes first: the unit's own terminal judgment would otherwise keep every drive
+  // output (and so BUILD) unsettled, and the release is the only thing that ends it (the gate re-derives binding, evidence and the remedy itself)
+  const rel = v.facts.unit_next?.release && red?.code !== 'red_pending' && !addOwed ? v.facts.unit_next : null; // (a RED a remedy made owed is settled first, by the existing path)
+  if (rel?.action === 'run') return go('REVIEW', 'run', cmd('drive'), 'builder', `${rel.reason}`, [], { owed: 'unit_review', unit: rel.unit });
+  if (rel) return gated('REVIEW', 'unit-review', go('REVIEW', 'dispatch', cmd('gate unit-review', { unit: rel.unit, kind: rel.kind, review_execution: rel.review_execution }), 'reviewer',
+    `unit ${rel.unit}: its RCA remedy was carried out: dispatch its release review on the changed evidence, then record it with gate unit-review (no RETRY)`, [], { owed: 'unit_review', ...rel.facts }));
   for (const p of v.phases) {
     if (['accepted', 'not_applicable'].includes(p.state)) continue;
     // ASTF-150: a stale or absent addendum RED slot is renewed by the same gate, targeted at that addendum and node, BEFORE a drive
@@ -441,25 +483,31 @@ export function nextStep(v) {
         if (p.code !== 'reassess_owed') return stop('REASSESS', p.code, 'owner', p.reason, p.evidence);
         return gated('REASSESS', 'reassess', go('REASSESS', 'run', cmd('gate reassess', {}), null,
           `${p.reason}: run gate reassess on the current candidate (add classifications/surfaces if it asks for them)`, p.evidence, { want: p.want }));
-      case 'REVIEW':
+      case 'REVIEW': {
+        // ASTF-137: every unit's review comes before the final one (the gate refuses `unit_reviews_missing`); the same dispatch, one more command
+        const un = v.facts.unit_next;
+        if (un?.action === 'run') return go('REVIEW', 'run', cmd('drive'), 'builder', `${un.reason}`, p.evidence, { owed: 'unit_review', unit: un.unit });
+        if (un?.action === 'dispatch') return gated('REVIEW', 'unit-review', go('REVIEW', 'dispatch', cmd('gate unit-review', { unit: un.unit, kind: un.kind, review_execution: un.review_execution }), 'reviewer',
+          `dispatch the ${un.kind} review of unit ${un.unit} on its verified evidence, then record it with gate unit-review`, p.evidence, { owed: 'unit_review', ...un.facts }));
         // Codex 3: a confirmation or ship-ready refused because the deviation is unreviewed never latches the fresh original that resolves it
         if (p.code === 'review_owed' && p.deviation_review && ['deviation_unreviewed', 'deviation_work_owed'].includes(v.gates.review?.key?.code))
           return go('REVIEW', 'dispatch', cmd('gate review', { kind: 'original', review_execution: p.review_execution }), 'reviewer',
             'dispatch the primary reviewer and the second opinion on the candidate the deviations are bound to, then record their artifacts with gate review (kind original)', p.evidence,
-            { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, deviation_review: true });
+            { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, deviation_review: true, ...(v.facts.units_consumed ? { units_consumed: v.facts.units_consumed } : {}) });
         if (p.code === 'review_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', p.generation ? { generation: p.generation, review_execution: `rx-g${p.generation}` } : p.deviation_review ? { kind: 'original', review_execution: p.review_execution } : undefined), 'reviewer',
           'dispatch the primary reviewer and the second opinion on the frozen candidate, then record their artifacts with gate review (kind original)', p.evidence,
-          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(p.deviation_review ? { deviation_review: true } : {}) }));
+          { candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(p.deviation_review ? { deviation_review: true } : {}), ...(v.facts.units_consumed ? { units_consumed: v.facts.units_consumed } : {}) }));
         // PR-5 (S7a): the two owed steps of the bounded review loop are named instead of stopping. repair_owed: drive runs the
         // finding-bound repair the engine enqueued (runRepairs). confirmation_owed: the targeted confirmation of that same
         // review execution is dispatched (gate review kind confirmation). Every other REVIEW code stays a stop.
         if (p.code === 'repair_owed') return go('REVIEW', 'run', cmd('drive'), 'repair', `${p.reason}: drive dispatches the finding-bound repair`, p.evidence, { owed: 'repair_owed' });
         if (p.code === 'confirmation_owed') return gated('REVIEW', 'review', go('REVIEW', 'dispatch', cmd('gate review', { kind: 'confirmation', review_execution: p.review_execution }), 'reviewer',
           'dispatch the targeted confirmation of the repaired candidate, then record it with gate review (kind confirmation)', p.evidence,
-          { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers }));
+          { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(v.facts.units_consumed ? { units_consumed: v.facts.units_consumed } : {}) }));
         if (p.code === 'prove_owed') return gated('REVIEW', 'prove', go('REVIEW', 'run', cmd('gate prove', {}), null, p.reason, p.evidence));
         // Codex-4: the deviation route's technical stops are the Factory's (the judgment-code table), never an owner stop by category
         return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : ['deviation_candidate_mismatch', 'rca_required'].includes(p.code) ? 'off_happy_path' : 'owner', p.reason, p.evidence);
+      }
       case 'SHIP_READY': return gated('SHIP_READY', 'ship-ready', go('SHIP_READY', 'run', cmd('gate ship-ready', {}), null, p.reason, p.evidence));
       default: return stop(p.phase, 'unlisted_phase', 'unknown', p.reason, p.evidence);
     }

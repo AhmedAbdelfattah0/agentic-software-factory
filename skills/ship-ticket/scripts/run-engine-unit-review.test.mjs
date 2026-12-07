@@ -320,7 +320,7 @@ test('ASTF-137: a unit finding failing review a third time opens no repair, says
   const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
+  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt', row: { distinct: true, approach: 'patch the symptom in the writer' } })));
   ok(fx.cli('drive'));
   const c = fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' })); // the second occurrence
   assert.equal(c.out.code, 'unit_review_terminal', c.stdout);
@@ -331,6 +331,18 @@ test('ASTF-137: a unit finding failing review a third time opens no repair, says
   assert.equal(fx.runs('fix').length, 1, 'no second repair');
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-3', predecessor: 'urx-2', authorized_by: 'owner' });
   refused(fx.gate('unit-review', unitReview(fx, 'api', 'urx-3', { fail: 'src/a.txt', row: { repeats: 'urx-1:F1' } })), 'rca_required');
+  // owner AND factory RETRY in every state of the RCA (owed above; now remedy pending, remedy failed): none lets the finding past (ASTF-137 decision 1)
+  const retried = (n, by) => { fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: n, predecessor: 'urx-2', authorized_by: by }); refused(fx.gate('unit-review', unitReview(fx, 'api', n, { fail: 'src/a.txt', row: { repeats: 'urx-1:F1' } })), 'rca_required'); };
+  retried('urx-3f', 'factory:bounded-retry');
+  const rca = fx.gate('rca', { cause: 'the writer patched the symptom: the fixture seeds stale data', evidence: ['urx-1:F1 failed its unit review and its confirmation'], remedy: 'reseed the fixture where the value is produced',
+    verification: 'the unit check passes after the reseed', paths: ['src/a.txt'] });
+  ok(rca, rca.stdout);
+  retried('urx-4', 'owner'); // remedy pending
+  retried('urx-4f', 'factory:bounded-retry');
+  fx.cli('drive'); // the remedy's brief names no behaviour: it changes nothing and fails
+  assert.equal(fx.readState().repairs.find((r) => r.kind === 'rca').state, 'failed');
+  retried('urx-5', 'owner'); // remedy failed
+  retried('urx-5f', 'factory:bounded-retry');
 });
 
 test('allowance: an opened repair holds its whole cycle; a second unit\'s FAIL past the allowance opens its own repair (D11) and strands neither; the carrier authorizes only opened repairs', { skip: WIN_SKIP }, async (t) => {

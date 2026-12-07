@@ -22,7 +22,7 @@ import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
-import { rcaGate } from './engine-rca.mjs'; // ASTF-137
+import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
@@ -69,6 +69,11 @@ function finalReviewRefusal(S, input) {
   }
   return consumedRefusal(S, input.units_consumed, 'the final review');
 }
+
+/** ASTF-137: the latest RCA generation has not had its review accepted yet (a base or correction generation recorded in between does not close it). */
+const rcaReviewOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
+  // (a RETRY or another route may have run that first review: an accepted original that recorded the verdict closes it too)
+  && !(S.review_chain ?? []).some(r => r.kind === 'original' && r.rca_verdict && (r.generation ?? 0) >= g.g); };
 
 /** `units_consumed_stale` unless `list` names every unit exactly once with its current verified evidence id (else null). */
 function consumedRefusal(S, list, who) {
@@ -251,6 +256,9 @@ async function reviewGate(E, input, candidate) {
     // ASTF-136 (BRD 12.8, 12.9): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
     const recurring = retry ? findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca : [];
     if (recurring.length) return gateNo('rca_required', [`finding ${recurring.map(k => k.key).join(', ')} failed review ${recurring[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
+    // ASTF-137 (BRD 12.8, 12.9): nor does a RETRY while a recorded RCA's remedy is open (pending, running, failed or done and not yet recorded as a generation)
+    const openR = openRemedy(S);
+    if (openR) return gateNo('rca_required', [`remedy ${openR.id} (${openR.state}) of a recorded RCA is not yet recorded as a generation: a RETRY cannot bypass it`]);
     // ASTF-133 (B-08): a factory RETRY is routine recovery under the gate's rules below. It never re-reviews work that already
     // FAILed (autonomy is not re-sampling reviewers until one passes: the work must change first, BRD 17.10). Scope stays with the
     // existing downstream scope gates (reassess and the PR scope check) until ASTF-133's recorded technical deviations.
@@ -277,7 +285,8 @@ async function reviewGate(E, input, candidate) {
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
-    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) } });
+    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) },
+      rcaVerdict: rcaReviewOwed(S) }); // the first original after an RCA generation, however it was authorized (the generation itself, or a RETRY) // ASTF-137: the generation an RCA's remedy opened is judged for that remedy
   if (!v.ok) return { judgment_point: false, ...v };
   const rowFail = applyDeviationRows(S, input, E.deviationRows, v); // ASTF-133: a FAIL deviation row is a FAILed original with no repair, decided here
   if (unitReviewOn(S)) {

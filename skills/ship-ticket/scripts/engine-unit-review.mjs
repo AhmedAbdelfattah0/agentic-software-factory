@@ -19,7 +19,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { gateReview, canonicalProvider, reviewRecordsOf, findingRecurrence, answeredGenerations } from './gate.mjs';
-import { rcaRepairs } from './engine-rca.mjs';
+import { rcaRepairs, openRemedy } from './engine-rca.mjs';
 import * as io from './engine-io.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { note, judgment, normDigest, under, auditOn } from './engine-dag.mjs';
@@ -30,14 +30,14 @@ import { unitStates, spendCeiling, ceiling, dict, releaseHold, releaseSlot, ceil
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: false, reasons, ...extra });
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 /** Whether review execution `rx` of unit `u` still holds its confirmation slot (its repair cycle is open: reconcileReviews releases it when the cycle ends or goes stale). */
-const confirmationHeld = (S, u, rx) => ceilingHolds(S).some(h => h.unit === u && h.review_execution === rx && h.slots.includes('confirmation'));
+export const confirmationHeld = (S, u, rx) => ceilingHolds(S).some(h => h.unit === u && h.review_execution === rx && h.slots.includes('confirmation'));
 
 /** Whether the run records unit reviews (the bound DAG set config.unitReview: true). */
 export const unitReviewOn = (S) => S.unit_reviews !== undefined;
 
 const members = (S, u) => Object.values(S.nodes).filter(n => n.unit === u);
 /** The union of the declared writes of unit `u`'s nodes (a unit repair may write nothing else). */
-const unitWrites = (S, u) => [...new Set(members(S, u).flatMap(n => n.writes))].sort();
+export const unitWrites = (S, u) => [...new Set(members(S, u).flatMap(n => n.writes))].sort();
 
 /**
  * A unit is risky (its review and its confirmation need the second opinion) when any of its nodes
@@ -141,6 +141,11 @@ const usedElsewhere = (S, rx, u) => (S.review_chain ?? []).some(r => r.review_ex
 /** Whether review execution `rx` names a unit review (a final review may not reuse it). */
 export const unitExecution = (S, rx) => unitReviewOn(S) && Object.values(S.unit_reviews).some(R => R.chain.some(r => r.review_execution === rx));
 
+/** ASTF-137: the carried-out RCA remedy that answers unit `u`'s terminal review `rx` and has not released it yet (the one release, no RETRY). */
+export const unitRemedy = (S, u, rx) => rcaRepairs(S).find(r => r.state === 'done' && (!r.consumed || r.consumed === 'pre-review')
+  && (r.rca?.record_ids ?? []).some(id => id === `${rx}:original` || id === `${rx}:confirmation`)
+  && !(S.unit_reviews?.[u]?.chain ?? []).some(c => c.rca_repair === r.id));
+
 /**
  * `gate unit-review`: validate and record one unit review step (an original review or the targeted
  * confirmation of its repair). Refusals record nothing and raise no durable judgment.
@@ -170,6 +175,9 @@ export function unitReviewGate(E, input, candidate) {
   const { approved_plan_digest: _a, dag_digest: _d, base_commit: _b, unit: _u, ...review } = input;
   // ASTF-136: a unit's third occurrence of a finding opens no repair either; its RCA is the same succession generation
   policy.rcaFirst = { records: reviewRecordsOf(S), generations: answeredGenerations(S) };
+  // ASTF-137: the review that RELEASES a terminal unit by its carried-out RCA remedy is judged for that remedy (the independent reviewer's verdict, as for a generation)
+  const pre = rv.terminal && input.kind === 'original' ? unitRemedy(S, u, rv.review_execution) : null;
+  if (pre) policy.rcaVerdict = true;
   const v = gateReview({ ...review, state: { builders: S.builders, frozen_candidate: ev.id, review_chain: R.chain } }, policy);
   const bind = { unit: u, evidence_id: ev.id, tree_candidate: ev.candidate_id, base_commit: ev.binding.base_commit,
     approved_plan_digest: S.plan_digest, dag_digest: S.dag_digest, risky: risk.risky, risk_labels: risk.labels };
@@ -192,8 +200,7 @@ function original(E, input, u, rv, v, bind, candidate) {
     const found = retryEvent(S, rx, rv.review_execution); // ASTF-133: a unit's RETRY is routine (owner or factory)
     retry = found.retry;
     // ASTF-137 (BRD 12.9, 12.12): a recorded RCA whose remedy was carried out releases the unit it answered, once, without a RETRY (the work changed)
-    const remedy = retry ? null : rcaRepairs(S).find(r => r.state === 'done' && (!r.consumed || r.consumed === 'pre-review') && (r.rca?.record_ids ?? []).some(id => id === `${rv.review_execution}:original` || id === `${rv.review_execution}:confirmation`)
-      && !(R.chain ?? []).some(c => c.rca_repair === r.id));
+    const remedy = retry ? null : unitRemedy(S, u, rv.review_execution);
     if (remedy) retry = { predecessor: rv.review_execution, authorized_by: 'factory:rca-remedy', rca_repair: remedy.id };
     else if (!retry && found.forged) return no('retry_unauthorized', [`a RETRY for ${rx} appeared while dispatched work could run, so it is not trusted authority; `
       + 'once status shows nothing live, re-append a distinct RETRY (owner or factory, e.g. with a timestamp)'], { judgment_point: true });
@@ -203,6 +210,9 @@ function original(E, input, u, rv, v, bind, candidate) {
     // what the remedy answers no longer counts; any other finding at its third occurrence still needs its own RCA
     const due = findingRecurrence(reviewRecordsOf(S), [...answeredGenerations(S), ...(remedy ? [{ rca_answered: remedy.rca.answered ?? [] }] : [])]).needs_rca;
     if (due.length) return no('rca_required', [`finding ${due.map(k => k.key).join(', ')} failed review ${due[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
+    // ASTF-137: nor while a recorded RCA's remedy is open (a release by the carried-out remedy itself is the one way past it)
+    const openR = !retry.rca_repair ? openRemedy(S) : null;
+    if (openR) return no('rca_required', [`remedy ${openR.id} (${openR.state}) of a recorded RCA is not yet carried out and recorded: a RETRY cannot bypass it`]);
     // ASTF-133: as at the final gate, a factory RETRY never re-reviews unit evidence that already FAILed (change the work first)
     const evidence = S.unit_checks?.[u]?.evidence?.id;
     if (classedAuthority(S) && actorClass(retry.authorized_by) === 'factory'

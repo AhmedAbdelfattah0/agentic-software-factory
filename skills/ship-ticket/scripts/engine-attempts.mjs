@@ -12,7 +12,7 @@ import { schedule } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, zombieOnly, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { redOwed } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
@@ -30,6 +30,8 @@ const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const itemOf = (S, a) => (a.kind === 'repair' ? S.repairs.find(r => r.id === a.node) : S.nodes[a.node]);
 const pushJudgment = (S, code, node, reason) => { if (!S.judgments.some(j => j.code === code && j.node === node)) S.judgments.push(judgment(code, node, reason)); };
+/** ASTF-137 (owner 2026-12-07): a failed RCA remedy is recovered by a new RCA, never parked on the owner: its failure is recorded on the repair and in the event log, not as a standing judgment. */
+const failJudgment = (S, item, code, node, reason) => (item?.kind === 'rca' ? note(S, 'RCA_REMEDY_FAILED', { repair: item.id, code, reason }) : pushJudgment(S, code, node, reason));
 const transientOnce = (list, code, node, reason) => { if (!list.some(j => j.code === code && j.node === node)) list.push(judgment(code, node, reason)); };
 
 // ---- usage telemetry ---------------------------------------------------------------------------
@@ -172,8 +174,8 @@ function changes(E, a) {
 const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_file) : null);
 
 /**
- * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy that CHANGED the work (`edited`) is never superseded by the engine itself: partial edits are the owner's to
- * judge, as for every failed repair (the standing repair_failed / crash_with_writes judgments); one that changed nothing is superseded by a new RCA.
+ * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy is superseded by a new RCA
+ * (`gate rca`), also when it CHANGED the work (`edited`, with the paths in `changed`): the partial edits stay in the work tree and the new RCA builds on what is valid.
  */
 /** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
 function owns(S, p, allowed) {
@@ -182,7 +184,7 @@ function owns(S, p, allowed) {
 }
 function record(E, a, item, env) {
   recordOutcome(E, a, item, env);
-  if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; } // (a candidate that cannot be read is no proof the work is untouched)
+  if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; if (item.edited) { item.changed = changes(E, a) ?? item.changed ?? null; if (item.changed && item.changed.every(p => under(p, a.allowed))) rebindFps(E, item.changed); } } // (a candidate that cannot be read is no proof the work is untouched; the remedy's own authorized edits are no drift, finished or not: the next RCA builds on them)
 }
 function recordOutcome(E, a, item, env) {
   const { S } = E;
@@ -193,14 +195,21 @@ function recordOutcome(E, a, item, env) {
   const changed = changes(E, a);
   if (changed === null) {
     item.state = 'failed'; item.reason = 'ownership check unavailable: git could not snapshot the work tree';
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
+    failJudgment(S, item, 'ownership_unavailable', a.node, item.reason);
+    return;
+  }
+  // a remedy's write outside its authority is the owner's whatever the provider's exit: checked before success or failure is read
+  const stray = item.kind === 'rca' ? changed.filter(p => !under(p, a.allowed)) : [];
+  if (stray.length) {
+    item.state = 'failed'; item.reason = 'wrote outside its write set: ' + stray.join(', '); item.outside = stray;
+    pushJudgment(S, 'repair_outside_findings', a.node, item.reason);
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
     const outside = changed.filter(p => !owns(S, p, a.allowed));
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
-      pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason);
+      pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
       if (a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outside, cause: 'ownership_violation' }; // ASTF-133: what a deviation would add
       return;
     }
@@ -372,7 +381,7 @@ function confirmedStall(E, a) {
  * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
  * writes (or never released) -> re-queued.
  */
-export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
+export async function settle(E, a, { wait = 0, owned = false, bootEnded = false, afterStall = null } = {}) {
   const { S } = E;
   const item = itemOf(S, a);
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
@@ -387,12 +396,16 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     return;
   }
   if (!env) {
-    let alive = bootEnded ? false : E.alive(a.pgid); // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
+    let alive = bootEnded ? false : E.alive(a.pgid);
+    if (alive === true && !owned && zombieOnly(a.pgid)) alive = false; // a dead leader awaiting its parent's wait() holds no work: the supervisor's cancel judges it the same way // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
     for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
     if (!env) ({ raw, env } = workerResult(a, how));
     // a live group, or a launcher still running beside an on-disk envelope: never signalled, except a CONFIRMED stall of a verified group
     // (ASTF-148: no progress signal moved for the quiet window; below it is retired like a crashed worker, its locks released)
     if (!env && alive === true) { if (owned || raw || !confirmedStall(E, a)) return 'live'; stalled = true; }
+    // ASTF-148: the supervisor cancelled this run's last drive as a confirmed stall (`drive --after-stall true`) and ended its whole tree, so a
+    // worker it left with no envelope and no group is that stall: counted against the node like one this engine cancelled itself (below)
+    else if (!env && !raw && afterStall?.has(a.attempt_id) && !owned && alive === false) stalled = true;
     if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
   if (stalled) { // a confirmed stall is retired strictly (a verified group, proven gone), then the launcher's own result is read AGAIN: a valid one that arrived meanwhile wins
@@ -408,20 +421,25 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   if (changed === null) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope; ownership check unavailable';
     if (item.kind === 'rca') item.edited = true; // unknown whether it wrote: the owner's
-    pushJudgment(S, 'ownership_unavailable', a.node, item.reason);
+    failJudgment(S, item, 'ownership_unavailable', a.node, item.reason);
     return;
   }
   if (changed.length) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
     if (item.kind === 'rca') item.edited = true; // partial edits of a crashed remedy are the owner's
-    pushJudgment(S, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
+    const outsideCrash = changed.filter(p => !under(p, a.allowed));
+    if (item.kind === 'rca') { item.changed = changed; if (outsideCrash.length) item.outside = outsideCrash; else rebindFps(E, changed); } // only a wholly authorized set of edits is no drift (a rebind refreshes the whole node)
+    if (outsideCrash.length) pushJudgment(S, 'crash_with_writes', a.node, `changed outside its write set: ${outsideCrash.join(', ')}`);
+    else failJudgment(S, item, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     return;
   }
   if (!stalled) { a.status = 'abandoned'; item.state = 'pending'; return; }
   // ASTF-148: a cancelled stall is a failed attempt like a provider error: the existing one retry per node (MAX_RETRIES), then the node FAILS
   // with its cause (recovered by the ordinary failure path), never an endless cancel-and-relaunch of an equivalent hung worker
   a.status = 'no_progress'; note(S, 'NO_PROGRESS', { node: a.node, attempt_id: a.attempt_id });
-  if ((item.retries ?? 0) < MAX_RETRIES) { item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_progress' }); }
+  item.stalls = (item.stalls ?? 0) + 1; // per node: a stall of one node is never counted against another (the retry below is routed up for THIS node)
+  // the FIRST stall of a node always gets its escalated retry, even when an earlier provider error spent the ordinary one (BRD 17.6); a second stall fails it
+  if ((item.retries ?? 0) < MAX_RETRIES || item.stalls === 1) { item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_progress' }); }
   else { item.state = 'failed'; item.reason = 'no progress: the worker was cancelled after its group showed no CPU, output or path change; retried once already'; }
 }
 
@@ -452,7 +470,7 @@ export function clearSpent(S) {
 }
 
 /** Settle every unfinished attempt left by an earlier engine or gate process (workers and runners). */
-export async function reconcile(E, wait) {
+export async function reconcile(E, wait, { afterStall = null } = {}) {
   let live = false;
   for (const a of E.S.attempts) {
     if (E.live.has(a.attempt_id)) continue;
@@ -462,7 +480,7 @@ export async function reconcile(E, wait) {
     // locks and blocks dispatch, so a node marked failed->pending never runs beside it.
     if (!runner && a.status === 'unknown') { if (!(await retire(E.S, a, E.alive, 'abandoned'))) live = true; continue; }
     if (!(runner ? ['intent', 'running', 'unknown'] : UNSETTLED).includes(a.status)) continue;
-    if ((runner ? await settleRunner(E, a) : await settle(E, a, { wait })) === 'live') live = true;
+    if ((runner ? await settleRunner(E, a) : await settle(E, a, { wait, afterStall })) === 'live') live = true;
   }
   return live;
 }
@@ -490,11 +508,17 @@ async function runAttempt(E, job) {
     job = { ...job, promptFile: briefCopy };
   }
   let plan;
+  const dispatch = (complexity) => prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
+    ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+    promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
+    complexity, severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+  const own = S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium');
   try {
-    plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-      ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
-      promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
-      complexity: S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium'), severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+    // ASTF-148 (BRD 17.6): the retry of a node whose worker stalled is routed UP by the existing routing (high complexity -> the strong tier), never the same
+    // tier again; when no stronger route resolves (no modelMap.strong) it runs on its own route, and that is recorded
+    if ((item.stalls ?? 0) > 0 && own !== 'high') {
+      try { plan = dispatch('high'); } catch (e) { note(S, 'ESCALATION_UNAVAILABLE', { node: item.id, reason: String(e.message).slice(0, 200) }); plan = dispatch(own); }
+    } else plan = dispatch(own);
   } catch (e) { if (briefCopy) rmSync(briefCopy, { force: true }); item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; } // N9
   const env = childEnv(cfg.provider, plan.billing, ctx.env ?? process.env);
   const spec = spawnSpec(plan.executable, plan.args, platform, env);
@@ -676,7 +700,7 @@ export async function runRepairs(E, transient) {
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
-    const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; // a repeat RCA's remedy routes up (BRD 12.12)
+    const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; 
     await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
       promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity }); // an rca remedy names its own id (carrier: the round being repaired)
   }

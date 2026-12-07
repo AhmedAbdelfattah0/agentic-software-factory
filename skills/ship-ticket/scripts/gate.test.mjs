@@ -126,7 +126,8 @@ import { rcaGate } from './engine-rca.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { parseRunnerOutput, gateRed, gateReview, gateShipReady, requiredEvidence, findSpec, specStatus, findingRecurrence, rcaCandidates, unansweredFailedRecords } from './gate.mjs';
+import { parseRunnerOutput, gateRed, gateReview, gateShipReady, requiredEvidence, findSpec, specStatus, findingRecurrence, rcaCandidates, unansweredFailedRecords, reviewRecordsOf } from './gate.mjs';
+import { openRemedy } from './engine-rca.mjs';
 
 // ---------------------------------------------------------------------------
 // Fixtures: node --test TAP captured from Node 22 (temp paths replaced by /repo)
@@ -665,10 +666,10 @@ test('ASTF-128: a builder is recognised under any spelling of its identity (alia
 
 // ASTF-137 (BRD 12.8, 12.11): a finding's identity is a recorded judgment (repeats / distinct), never inferred from wording, class or paths
 const GATE = 'skills/ship-ticket/scripts/gate.mjs', SUP = 'skills/ship-ticket/scripts/supervisor.mjs';
-/** An original FAIL: findings [{ id, path, ...row }] each with a fix row (row: { repeats?, distinct?, approach? }). */
+/** An original FAIL: findings [{ id, path, ...row }] each with a fix row (row: { repeats?, distinct?, approach?, same_approach? }; a repeat is the SAME approach unless it says otherwise). */
 const fixInput = (findings, { chain = [], rx = 'rx-9', policy } = {}) => ({ input: reviewInput({ state: { ...reviewState(), review_chain: chain }, review_execution: rx,
   primary: primary({ outcome: 'FAIL', findings: findings.map((f) => ({ id: f.id, severity: 'major', path: f.path })) }),
-  reconciliation: { dispositions: findings.map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix', approach: 'fix it', evidence: 'because', ...(f.row ?? {}) })) } }), policy });
+  reconciliation: { dispositions: findings.map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix', approach: 'fix it', evidence: 'because', ...(f.row?.repeats !== undefined && f.row.same_approach === undefined ? { same_approach: true } : {}), ...(f.row ?? {}) })) } }), policy });
 /** The accepted record of a FAIL original `rx` after the earlier records `chain`. */
 const failed = (chain, rx, ...findings) => { const { input } = fixInput(findings, { chain, rx }); const r = gateReview(input); assert.equal(r.ok, true, JSON.stringify(r)); return { ...r.record, review_execution: rx }; };
 
@@ -1274,4 +1275,40 @@ test('Codex P0/P1 severities block, and invisible characters are not evidence', 
   }
   assert.equal(gateReview(dispInput('reject — out of scope', { evidence: 'follow-up ASTF-9' }, { severity: 'P3' })).ok, true);
   for (const evidence of ['\u034f', '\ufe0f', '\u200b', '...']) assert.equal(gateReview(dispInput('reject — factually wrong', { evidence }, { severity: 'minor' })).code, 'invalid_disposition');
+});
+
+test('ASTF-137 (BRD 12.8): the RCA is owed at the third occurrence of a finding repaired the SAME way; a recorded different approach earns its own rounds, a reworded one never resets', () => {
+  const run = (...rows) => { let chain = []; rows.forEach(([rx, row], i) => { chain = [...chain, failed(chain, rx, { id: 'F1', path: GATE, row })]; }); return findingRecurrence(chain, []).keys[0]; };
+  const keyed = (rx) => ({ rx });
+  // A, then A again (same approach), then A: the third occurrence of one approach
+  assert.equal(run(['rx-1', { distinct: true }], ['rx-2', { repeats: 'rx-1:F1' }], ['rx-3', { repeats: 'rx-1:F1' }]).run, 3);
+  // A, then a recorded DIFFERENT approach B, then B again: the third occurrence of the finding, but only the second of its approach
+  const changed = run(['rx-1', { distinct: true }], ['rx-2', { repeats: 'rx-1:F1', same_approach: false }], ['rx-3', { repeats: 'rx-1:F1' }]);
+  assert.deepEqual([changed.since_rca, changed.run], [3, 2], 'the finding failed three times, the approach twice: no RCA yet');
+  assert.equal(findingRecurrence([failed([], 'rx-1', { id: 'F1', path: GATE, row: { distinct: true } })], []).needs_rca.length, 0);
+  // a reworded repair that the reconciler judges the SAME approach keeps the run (cosmetic rewording never resets it)
+  assert.equal(run(['rx-1', { distinct: true, approach: 'patch the formatter' }], ['rx-2', { repeats: 'rx-1:F1', approach: 'apply a patch in the formatter', same_approach: true }], ['rx-3', { repeats: 'rx-1:F1', approach: 'formatter patch', same_approach: true }]).run, 3);
+  // the judgment is required: a repeat that does not say whether its approach changed is refused
+  const { input } = fixInput([{ id: 'F1', path: GATE, row: { repeats: 'rx-1:F1', same_approach: undefined } }], { chain: [failed([], 'rx-1', { id: 'F1', path: GATE })], rx: 'rx-2' });
+  input.reconciliation.dispositions[0].same_approach = undefined;
+  const r = gateReview(input);
+  assert.equal(r.code, 'incomplete_contract');
+  assert.match(r.reasons.join(' '), /same_approach/);
+});
+
+test('ASTF-137: a finding that moves between a unit review and the final review is counted in the order it happened, not chain by chain', () => {
+  const u1 = { ...failed([], 'urx-1', { id: 'F1', path: GATE, row: { distinct: true, approach: 'A' } }), seq: 1 };
+  const u2 = { ...failed([u1], 'urx-2', { id: 'F1b', path: GATE, row: { repeats: 'urx-1:F1', same_approach: false, approach: 'B' } }), seq: 3 };
+  const f1 = { ...failed([u1, u2], 'rx-1', { id: 'F1c', path: GATE, row: { repeats: 'urx-1:F1', same_approach: true } }), seq: 4 };
+  const f2 = { review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL', seq: 5 };
+  const S = { review_chain: [f1, f2], unit_reviews: { u: { chain: [u1, u2] } } };
+  const k = findingRecurrence(reviewRecordsOf(S), []).keys.find((x) => x.key === 'urx-1:F1');
+  assert.equal(k.run, 3, 'A, then B, then B again twice: the third occurrence of the approach B (the final chain is not read first)');
+  assert.deepEqual(findingRecurrence(reviewRecordsOf(S), []).needs_rca.map((x) => x.key), ['urx-1:F1']);
+});
+
+test('ASTF-137: a failed remedy a recorded deviation REPLACED is no longer open (it never blocks a new RCA, a generation or a RETRY forever)', () => {
+  const S = (state) => ({ repairs: [{ id: 'rca-1', kind: 'rca', state, rca: {} }] });
+  assert.equal(openRemedy(S('failed'))?.id, 'rca-1');
+  assert.equal(openRemedy(S('replaced')), null);
 });

@@ -351,7 +351,9 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   if (status.schema !== STATUS_SCHEMA) return { state: 'corrupt', reason: 'status_schema_unknown' };
   if (runId !== null && status.run_id !== runId) return { state: 'corrupt', reason: 'status_run_id_mismatch' };
   if (!Array.isArray(status.judgments) || typeof status.nodes !== 'object' || status.nodes === null || !Array.isArray(status.repairs)) return { state: 'corrupt', reason: 'status_shape_invalid' };
-  const codes = status.judgments.map((j) => j?.code).filter((c) => typeof c === 'string');
+  // ASTF-137: a terminal unit review is stepped like a terminal final review (the engine's `next` names its RCA, its release or the RETRY authority
+  // request), so its computed judgment alone does not park the ticket
+  const codes = status.judgments.map((j) => j?.code).filter((c) => typeof c === 'string' && c !== 'unit_review_terminal');
   // ASTF-143: a node or repair still running is reported beside any other state (`work_live`), so a failed or waiting run whose
   // sibling worker still runs keeps its task slot and its `owns` until that work ends
   const recorded = Object.values(status.nodes).some((n) => RUNNING_NODE.has(n?.state)) || status.repairs.some((r) => r?.state === 'running');
