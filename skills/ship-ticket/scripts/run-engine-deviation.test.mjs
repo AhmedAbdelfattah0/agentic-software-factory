@@ -1487,3 +1487,31 @@ test('ASTF-156: ship-ready re-judges only the RED specs a correction ACTUALLY ch
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'ship_ready', J(r.out));
 });
+
+test('ASTF-156: a correction that carries an RCA owes the EXISTING rca_verdict on its fresh original (carried out, approach changed; false is never a PASS); an RCA needs corrective work', { skip: WIN_SKIP }, (t) => {
+  const fx = shippedRun(t, { 'src/a.txt': 'a2 corrected' });
+  const rca = { cause: 'two corrections patched the symptom', remedy: 'compute the value from the input', verification: 'the test check passes' };
+  refused(deviate(fx, { id: 'ci-rca-paths', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/new.txt'], rca }), 'deviation_invalid');
+  ok(deviate(fx, { id: 'ci-rca', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix'), rca }));
+  assert.deepEqual(fx.readState().deviations.at(-1).rca, rca);
+  ok(fx.cli('drive'));
+  const cand = fx.candidate();
+  const withVerdict = (v) => ({ ...passReview('rx-dev-ci-rca', cand, { primary: primaryReview(cand, v ? { rca_verdict: v } : {}) }), deviation_rows: rows('ci-rca') });
+  refused(fx.gate('review', withVerdict(null)), 'rca_verdict_missing');
+  refused(fx.gate('review', withVerdict({ remedy_carried_out: true, approach_changed: false, evidence: 'the same constant again' })), 'rca_verdict_negative');
+  ok(fx.gate('review', withVerdict({ remedy_carried_out: true, approach_changed: true, evidence: 'computed from the input now' })));
+  ok(fx.gate('ship-ready', {}));
+});
+
+test('ASTF-156: corrective work naming only paths its node already writes adds nothing, so a failed node is NOT reset and its judgments stay', { skip: WIN_SKIP }, (t) => {
+  const fx = extraFile(t); // node a fails for writing src/extra.txt outside its write set
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.cli('drive');
+  const before = fx.readState();
+  assert.equal(before.nodes.a.state, 'failed');
+  const judgments = J(before.judgments);
+  ok(deviate(fx, { id: 'ci-owned', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'a') }));
+  const S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, J(S.judgments)], ['failed', judgments], 'no reset, no judgment cleared');
+  assert.deepEqual(S.deviations.at(-1).added, []);
+});

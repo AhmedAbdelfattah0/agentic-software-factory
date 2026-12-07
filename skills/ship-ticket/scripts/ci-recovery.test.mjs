@@ -24,6 +24,9 @@ test('readDiagnosis: one of four classes; a correction needs evidence, a brief a
     [{ ...ok, brief: '' }, 'no brief'], [{ ...ok, paths: [] }, 'no path'], [{ ...ok, paths: ['src/*.js'] }, 'a glob'], [{ ...ok, paths: ['../x'] }, 'a parent step'],
     [{ ...ok, paths: ['/etc/x'] }, 'absolute'], [null, 'not an object'], ['text', 'a string']]) assert.equal(readDiagnosis(bad).ok, false, why);
   assert.equal(readDiagnosis({ ...ok, repeats: 'abc' }).d.repeats, undefined, 'the model\'s own repeat claim is not read: recurrence is the failure\'s');
+  const after = readDiagnosis({ ...ok, same_finding: false, same_finding_evidence: 'another assertion fails' }, { afterRca: true });
+  assert.deepEqual([after.ok, after.d.same_finding], [true, false]);
+  assert.equal(readDiagnosis(ok, { afterRca: true }).ok, false, 'after a root-cause correction the diagnosis must say whether it is the same finding, with evidence');
   const rca = { why_earlier_failed: 'w', changed_approach: 'c' };
   assert.deepEqual(readDiagnosis({ ...ok, rca }, { rca: true }).d.rca, rca);
   assert.equal(readDiagnosis({ ...ok, rca: { why_earlier_failed: 'w' } }, { rca: true }).d.rca, null, 'no changed approach: none');
@@ -64,6 +67,8 @@ test('failure identity: the failing checks and failed steps, never the wording; 
   const k1 = evidenceKey(ev(['test'], [{ id: 1 }], { checks: [{ id: 501 }], run_attempts: [{ id: 9, attempt: 1 }] }));
   assert.equal(k1, evidenceKey(ev(['test'], [{ id: 1 }], { checks: [{ id: 501 }], run_attempts: [{ id: 9, attempt: 1 }] })));
   assert.notEqual(k1, evidenceKey(ev(['test'], [{ id: 2 }], { checks: [{ id: 504 }], run_attempts: [{ id: 9, attempt: 2 }] })), 'a new attempt is new evidence');
+  const same = ev(['test'], [{ id: 1 }], { checks: [{ id: 501 }], run_attempts: [{ id: 9, attempt: 1 }] });
+  assert.notEqual(evidenceKey(same, { annotations: ['expected 2, got 1'], logs: [] }), evidenceKey(same, { annotations: ['expected 3, got 1'], logs: [] }), 'the same ids with other content shown to the diagnosis are other evidence');
   assert.equal(deviationIdOf(HEAD), 'ci-aaaaaaaaaaaa');
 });
 
@@ -104,8 +109,11 @@ test('runRerun: each run re-read right before its own marker and POST (one that 
   writeFileSync(file, JSON.stringify(input));
   const runs = { 9: { id: 9, head_sha: HEAD, status: 'completed', conclusion: 'failure', run_attempt: 1 }, 10: { id: 10, head_sha: HEAD, status: 'completed', conclusion: 'startup_failure' } };
   const sent = [];
+  const jobsOf = { 9: [{ id: 91, run_id: 9, status: 'completed', conclusion: 'failure', steps: [] }], 10: [] };
   const fake = (post, over = {}) => (args) => {
     if (args.includes('POST')) { const id = Number(/runs\/(\d+)\/rerun/.exec(args.at(-1))[1]); sent.push(id); assert.ok(existsSync(rerunMarker(file, id)), 'the run\'s marker exists before its POST'); return post(id); }
+    const jm = /runs\/(\d+)\/attempts\/\d+\/jobs/.exec(args.at(-1));
+    if (jm) { const list = over.jobs?.[jm[1]] ?? jobsOf[jm[1]]; return { status: 0, stdout: JSON.stringify(args.includes('--slurp') ? [{ total_count: list.length, jobs: list }] : { total_count: list.length, jobs: list }), stderr: '' }; }
     const id = Number(/runs\/(\d+)$/.exec(args.at(-1))[1]);
     return { status: 0, stdout: JSON.stringify({ ...runs[id], ...over[id] }), stderr: '' };
   };
@@ -117,6 +125,8 @@ test('runRerun: each run re-read right before its own marker and POST (one that 
   assert.equal((await run(() => ({ status: null, timedOut: true }))).outcome, 'unconfirmed');
   const moved = await run(() => ({ status: 0 }), { 9: { run_attempt: 2, status: 'in_progress', conclusion: null } });
   assert.deepEqual([moved.runs[0].outcome, sent], ['skipped', [10]], 'a run that moved on since the capture is never re-requested');
+  const executed = await run(() => ({ status: 0 }), { jobs: { 9: [{ id: 92, name: 'test', run_id: 9, status: 'completed', conclusion: 'failure', steps: [{ name: 'test', conclusion: 'failure' }] }] } });
+  assert.deepEqual([executed.runs[0].outcome, sent], ['skipped', [10]], 'a run with a job that executed and failed is never re-requested');
   const bad = await run(() => ({ status: 0 }), {}, { ...input, runs: [9] });
   assert.deepEqual([bad.outcome, sent.length], ['refused', 0], 'the input names runs with their attempts');
   // a child killed after run 9's marker (its POST may have gone) and before run 10's: per run, never all `requested`

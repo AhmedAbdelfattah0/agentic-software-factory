@@ -124,7 +124,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
-import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
+import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -933,6 +933,14 @@ const failuresOf = (ops) => (id) => {
   const mine = ops.filter((o) => `${o.route?.provider}:${o.route?.modelMap?.strong}` === id);
   return { n: mine.length, at: mine.at(-1)?.result?.at };
 };
+/** ASTF-141/156: the strong-tier route of a read-only diagnosis, as the RCA picks it: the configured candidates, a failed one cooling. */
+function strongRoute(S, failed, now) {
+  let strong;
+  try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { refused: e.message }; }
+  if (!strong.length) return { route: { provider: S?.config?.provider, modelMap: {}, billing: S?.config?.billing } };
+  const pick = chooseRoute(strong, failuresOf(failed), now, ROUTE_PACING);
+  return pick.route ? { route: routeOf(S, pick.route), requested: { provider: pick.route.provider, model: pick.route.model } } : { retry_after_ms: pick.retry_after_ms };
+}
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
   const text = readText(o.files.out);
@@ -1005,7 +1013,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const reviewedAt = gens.filter((g) => g.g < generation && g.renewed?.review).at(-1)?.g ?? 0; // a generation whose review already ran closes every RCA before it
   const genRca = generation ? gens.filter((g) => g.g <= generation && g.g > reviewedAt && g.rca).at(-1)?.rca ?? null : null;
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
-  const rcaSrc = genRca ?? released?.rca ?? null;
+  // ASTF-156: a deviation carrying an RCA (a CI correction of a recurring failure) is judged for that remedy by its fresh original
+  const devRca = !unit && kind === 'original' && !generation ? openDeviations(S ?? {}).filter((d) => d.rca).at(-1)?.rca ?? null : null;
+  const rcaSrc = genRca ?? released?.rca ?? devRca;
   const rcaNote = rcaSrc ? { cause: rcaSrc.cause, remedy: rcaSrc.remedy, verification: rcaSrc.verification, finding_keys: rcaSrc.finding_keys } : null;
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);
@@ -1431,7 +1441,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
-    agentJson, providerWait, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
+    agentJson, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it
@@ -1771,7 +1781,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const selfEnding = (p) => p === 'provider_failed' || p === 'route_unavailable'; // ASTF-141: a cooling writer route ends by itself too
+    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read
     const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k));
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
@@ -1779,7 +1789,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : dl(k) ? dl(k).why ?? null
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,

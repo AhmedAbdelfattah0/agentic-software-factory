@@ -146,6 +146,8 @@ export { RERUN_OP }; // ASTF-156: the one re-request of a red head whose runner 
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
 /** ASTF-156: hard codes every head of the run carries alike (its configuration, not this head): they never hide a CI red from recovery. */
 const RUN_CONFIG = new Set(['range_unbound', 'second_opinion_pass_unproven']);
+/** Only an ABSENT second-opinion verdict is run configuration (a run that records no verdicts); a recorded non-PASS verdict is a real refusal. */
+const runConfig = (f) => RUN_CONFIG.has(f?.code) && (f.code !== 'second_opinion_pass_unproven' || /second_opinion_outcome null$/.test(String(f.detail ?? '')));
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP, RERUN_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
@@ -1024,6 +1026,13 @@ export async function runRerun(input, inputFile, io = {}) {
       sent.push({ run: id, outcome: 'skipped', reason: run ? `run ${id} is now ${run.status}/${run.conclusion} attempt ${run.run_attempt ?? 1}, not the red attempt ${attempt}` : `run ${id} unreadable: ${now.reason}` });
       continue;
     }
+    // ... and only while none of that attempt's jobs EXECUTED a step and failed (a test failure is never re-run blindly)
+    const jobs = readValidated(gh, 'jobs', `repos/${input.repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
+    const ran = jobs.ok ? jobs.items.filter((j) => RED_CONCLUSIONS.includes(j.conclusion) && (Array.isArray(j.steps) ? j.steps : []).some((x) => x?.conclusion !== 'skipped')) : null;
+    if (!ran || ran.length) {
+      sent.push({ run: id, outcome: 'skipped', reason: ran ? `run ${id} has job(s) that executed and failed: ${ran.map((j) => j.name ?? j.id).join(', ')}` : `run ${id} jobs unreadable: ${jobs.reason}` });
+      continue;
+    }
     writeMarker(rerunMarker(inputFile, id));
     const r = gh(['api', '-X', 'POST', `repos/${input.repo}/actions/runs/${id}/rerun`]);
     const err = String(r.stderr ?? ''), http = /\bHTTP (\d{3})\b/.exec(err)?.[1] ?? null;
@@ -1208,7 +1217,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   // a closed PR, a moved head or any other hard refusal is not CI's to correct; a head-independent RUN-CONFIGURATION code (no recorded range,
   // an unrecorded second-opinion verdict: every head of a default run has them) never hides a red, nor (Manual) a precondition of the owner's merge
   const hardRed = (failures, manual = false) => {
-    const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !RUN_CONFIG.has(f.code) && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
+    const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !runConfig(f) && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
     return h.length > 0 && h.every((f) => f.code === 'ci_failed');
   };
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
@@ -1243,7 +1252,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
+    const terminal = (failures ?? []).some((f) => f?.kind === 'hard' && !runConfig(f) && !OWNER_MERGE_PRECONDITIONS.has(f.code)); // a closed PR, a moved head: the hand-off, never a wait
+    if (corrected && unsettled.length && !terminal) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
     const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
     return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
       ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });

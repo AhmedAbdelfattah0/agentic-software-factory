@@ -31,7 +31,7 @@ import { LIVE, groupIdentity } from './engine-quiesce.mjs';
 import { restoreCheckFailed } from './engine-units.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces'];
+const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces', 'rca']; // ASTF-156: `rca` { cause, remedy, verification? }: the fresh original judges it (rca_verdict)
 const PLAN_ROOTS = ['.specs', '.spec'];
 const OUTCOMES = ['PASS', 'FAIL'];
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
@@ -44,7 +44,7 @@ const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512
 /** The deviation's canonical content (idempotency: the same id with other content is a conflict). */
 function canonical(d) {
   return JSON.stringify({ objective: normDigest(d.objective), authorized_by: d.authorized_by, reason: d.reason, node: d.node,
-    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])] });
+    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])], ...(d.rca ? { rca: d.rca } : {}) });
 }
 /** The digest of a brief's bytes (bound at record time; dispatch verifies it, engine-attempts.mjs runAttempt). */
 export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -73,6 +73,8 @@ function shape(input) {
   const d = { ...input, paths: input.paths ?? [], replaces: input.replaces ?? [] };
   if (!SAFE_ID.test(d.id ?? '')) return no('deviation_invalid', ['id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}']);
   if (!nonEmpty(d.reason)) return no('deviation_invalid', ['reason (the purpose and its relation to the approved objective) is required']);
+  if (d.rca !== undefined && !(isObj(d.rca) && nonEmpty(d.rca.cause) && nonEmpty(d.rca.remedy) && (d.rca.verification === undefined || typeof d.rca.verification === 'string') && d.brief !== undefined))
+    return no('deviation_invalid', ['rca must be { cause, remedy, verification? } (strings) on corrective work (a brief)']);
   if (typeof d.node !== 'string') return no('deviation_invalid', ['node (the node whose purpose the deviation serves) is required']);
   if (!Array.isArray(d.paths) || d.paths.some(p => !exactRel(p))) return no('deviation_invalid', ['paths must be exact repository-relative paths (no glob, no ., .. or absolute path)']);
   if (!Array.isArray(d.replaces) || d.replaces.some(x => typeof x !== 'string')) return no('deviation_invalid', ['replaces must be an array of node or repair ids']);
@@ -151,7 +153,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     delete n.deviation_request;
     takeJudgments(d.node);
     restoreCheckFailed(S, d.node);
-  } else if (n.state === 'failed' && d.paths.length) { // reactive: the node failed for want of these paths
+  } else if (n.state === 'failed' && added.length) { // reactive: the node failed for want of these paths (ASTF-156: paths it already wrote add nothing: no reset)
     retained.push({ node: d.node, state: 'failed', reason: n.reason ?? null, ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
     Object.assign(n, { state: 'pending', reason: null });
     delete n.deviation_request;
@@ -187,7 +189,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   note(S, 'DEVIATION_RECORDED', { id: d.id, node: d.node, paths: d.paths, actor, ...(work ? { work } : {}),
     ...(d.replaces.length ? { replaces: d.replaces } : {}), candidate_id: candidate });
   const rec = { id: d.id, seq: S.seq, objective: S.plan_digest, authorized_by: d.authorized_by, actor, reason: d.reason, node: d.node,
-    paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}),
+    paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}), ...(d.rca ? { rca: { cause: d.rca.cause, remedy: d.rca.remedy, ...(d.rca.verification !== undefined ? { verification: d.rca.verification } : {}) } } : {}),
     // the candidate a fresh original review of this deviation must name: now (paths only), else its work's output (completeRepair)
     replaces: d.replaces, work, retained, candidate_id: candidate, bound: work ? null : { candidate, seq: S.seq }, frozen_candidate: S.freeze?.candidate ?? null, content: canonical(d),
     recorded_at: new Date().toISOString() };

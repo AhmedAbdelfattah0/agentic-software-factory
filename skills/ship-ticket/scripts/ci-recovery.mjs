@@ -71,20 +71,37 @@ export function failureIdentity(ev) {
 export const sameFailure = (a, b) => a.checks.some((c) => b.checks.includes(c)) && (!a.steps.length || !b.steps.length || a.steps.some((s) => b.steps.includes(s)));
 
 /** The key of the captured red evidence (red check runs, run attempts, jobs): a diagnosis is bound to it, not only to the head. */
-export function evidenceKey(ev) {
+export function evidenceKey(ev, material = promptMaterial(ev)) {
   const e = ev?.result?.ci_evidence ?? {};
   const ids = { checks: (e.checks ?? []).map((c) => c.id).sort(), runs: (e.run_attempts ?? []).map((r) => `${r.id}.${r.attempt}`).sort(),
-    jobs: (e.jobs ?? []).map((j) => j.id).sort(), failed: failedOf(ev) };
+    jobs: (e.jobs ?? []).map((j) => j.id).sort(), failed: failedOf(ev),
+    // the content the diagnosis is SHOWN (annotations, log tails): the same ids with other text are other evidence
+    content: createHash('sha256').update(JSON.stringify([material.annotations, material.logs])).digest('hex') };
   return createHash('sha256').update(JSON.stringify(ids)).digest('hex').slice(0, 10);
 }
 
+/** What the diagnosis is shown of a red capture: its annotations and failed log tails (bounded), read once for the prompt and the key. */
+export function promptMaterial(ev) {
+  const e = ev?.result?.ci_evidence ?? {};
+  const dir = `${ev?.files?.input}.ci`;
+  let annotations = [];
+  try { for (const f of readdirSync(join(dir, 'annotations')).sort()) annotations.push(...readLines(join(dir, 'annotations', f), PROMPT_ANNOTATIONS)); } catch { /* none */ }
+  annotations = annotations.slice(0, PROMPT_ANNOTATIONS);
+  const logs = (Array.isArray(e.logs) ? e.logs : []).map((f) => { let x = ''; try { x = readFileSync(f, 'utf8'); } catch { x = '(unreadable)'; } return `--- ${String(f).split('/').pop()}\n${x.slice(-PROMPT_LOG_BYTES)}`; });
+  return { annotations, logs };
+}
+
 /** A diagnosis reply, validated: -> { ok, d } | { ok: false, reason }. `rca`: the reply must carry a root-cause analysis (BRD 12.9). */
-export function readDiagnosis(raw, { rca = false } = {}) {
+export function readDiagnosis(raw, { rca = false, afterRca = false } = {}) {
   if (!isObj(raw)) return { ok: false, reason: 'the reply is not a JSON object' };
   if (!CI_CLASSES.includes(raw.class)) return { ok: false, reason: `class ${JSON.stringify(raw.class ?? null)} is not one of ${CI_CLASSES.join(', ')}` };
   if (!str(raw.cause).trim()) return { ok: false, reason: 'no cause' };
   const evidence = Array.isArray(raw.evidence) ? raw.evidence.map(String).filter((x) => x.trim()) : [];
   const d = { class: raw.class, cause: str(raw.cause).trim(), evidence, paths: Array.isArray(raw.paths) ? raw.paths : [], brief: str(raw.brief).trim() };
+  if (afterRca) { // after a root-cause correction of these checks the diagnosis says whether this is that finding again, with evidence
+    if (typeof raw.same_finding !== 'boolean' || !str(raw.same_finding_evidence).trim()) return { ok: false, reason: 'same_finding (boolean) and same_finding_evidence are required after a root-cause correction' };
+    d.same_finding = raw.same_finding; d.same_finding_evidence = str(raw.same_finding_evidence).trim();
+  }
   if (['implementation', 'test'].includes(d.class)) {
     if (!evidence.length) return { ok: false, reason: 'a correction needs evidence from the failure' };
     if (!d.brief) return { ok: false, reason: 'a correction needs a brief' };
@@ -126,13 +143,9 @@ function readLines(file, max) {
 }
 
 /** The diagnosis prompt: the failure evidence of this head and every earlier attempt of the ticket. */
-function diagnosisPrompt(t, S, pub, ev, earlier, rca) {
+function diagnosisPrompt(t, S, pub, ev, earlier, rca, material, afterRca) {
   const e = ev.result?.ci_evidence ?? {};
-  const dir = `${ev.files?.input}.ci`;
-  let annotations = [];
-  try { for (const f of readdirSync(join(dir, 'annotations'))) annotations.push(...readLines(join(dir, 'annotations', f), PROMPT_ANNOTATIONS)); } catch { /* none */ }
-  annotations = annotations.slice(0, PROMPT_ANNOTATIONS);
-  const logs = (Array.isArray(e.logs) ? e.logs : []).map((f) => { let x = ''; try { x = readFileSync(f, 'utf8'); } catch { x = '(unreadable)'; } return `--- ${f.split('/').pop()}\n${x.slice(-PROMPT_LOG_BYTES)}`; });
+  const { annotations, logs } = material;
   const writes = Object.fromEntries(Object.entries(S?.nodes ?? {}).map(([id, n]) => [id, n.writes ?? []]));
   const reds = Object.entries(S?.nodes ?? {}).flatMap(([, n]) => (n.redSpecs ?? []).map((sp) => sp.file));
   return [`# ship-ticket CI failure diagnosis: ticket ${t.key}, run ${t.run_id} (leg ci_diagnosis)`,
@@ -142,10 +155,11 @@ function diagnosisPrompt(t, S, pub, ev, earlier, rca) {
     `Annotations: ${annotations.length ? annotations.join('\n') : 'none'}.`,
     `Failed job log tails:\n${logs.length ? logs.join('\n') : '(none captured)'}`,
     `The approved write set by node: ${JSON.stringify(writes)}. RED specs (failing-first evidence): ${JSON.stringify(reds)}. A correction may edit files of ONE node's write set and add new files; it names every file it changes.`,
-    `Earlier correction attempts of this ticket (${earlier.length}): ${JSON.stringify(earlier)}.`,
+    `Earlier correction attempts of this ticket (${earlier.length}), with the brief each correction was given: ${JSON.stringify(earlier)}.`,
+    ...(afterRca ? [`A ROOT-CAUSE correction of a failure on these checks was already made (${afterRca}). Decide, with evidence from this failure's own log or annotations, whether this is the SAME finding that correction addressed or a genuinely different one, in "same_finding": boolean and "same_finding_evidence": string. The same finding again means the root-cause correction did not hold.`] : []),
     ...(rca ? [`ROOT-CAUSE ANALYSIS REQUIRED: this failure has now occurred ${rca} times; the earlier corrections of it did not hold. Find why they failed and name a MATERIALLY changed approach (restating an earlier correction in other words is not a change), in "rca": { "why_earlier_failed": string, "changed_approach": string }. If no changed approach exists, leave "rca" empty.`] : []),
     'Classify the cause: "implementation" (the change under review is wrong), "test" (a test of this change is wrong, not the product), "transient" (infrastructure flakiness: a re-run might pass) or "external" (outside this change: a service, a secret, a quota, the base branch, CI configuration). Never propose weakening, skipping or deleting a check or test to make CI pass, and never a CI definition change (.github/** and the like): name the cause external instead.',
-    `Reply with ONLY JSON { "class": "implementation" | "test" | "transient" | "external", "cause": string, "evidence": [string] (quote the log line or annotation that shows it), "paths": [string] (the exact files a correction changes; empty unless implementation or test), "brief": string (the corrective instruction for the builder: what to change and how it is verified)${rca ? ', "rca": { "why_earlier_failed": string, "changed_approach": string }' : ''} }.`, ''].join('\n\n');
+    `Reply with ONLY JSON { "class": "implementation" | "test" | "transient" | "external", "cause": string, "evidence": [string] (quote the log line or annotation that shows it), "paths": [string] (the exact files a correction changes; empty unless implementation or test), "brief": string (the corrective instruction for the builder: what to change and how it is verified)${rca ? ', "rca": { "why_earlier_failed": string, "changed_approach": string }' : ''}${afterRca ? ', "same_finding": boolean, "same_finding_evidence": string' : ''} }.`, ''].join('\n\n');
 }
 
 /** The corrective brief (deterministic bytes: the deviation binds its digest; a re-record writes the same file). */
@@ -197,31 +211,41 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   const diags = Object.values(J.doc.ops).filter((o) => o.ticket === key && o.op === DIAGNOSE_OP);
   const prior = diags.filter((o) => corrected.has(o.op_id) && isObj(o.diagnosis) && isObj(o.identity) && o.head !== H);
   const same = prior.filter((o) => sameFailure(o.identity, identity));
-  if (same.some((o) => o.diagnosis.rca)) return block('ci_recovery_no_progress', `the failure ${failed.join(', ')} recurred after its root-cause correction (${same.filter((o) => o.diagnosis.rca).map((o) => o.head).join(', ')}): no progress`);
+  // BRD 12.12: after a root-cause correction of these checks the label alone decides nothing: the diagnosis says, with evidence, whether this
+  // is that finding again (Blocked: the root-cause correction did not hold) or a different one (corrected, with its own RCA: see below)
+  const afterRca = same.filter((o) => o.diagnosis.rca).map((o) => o.head).join(', ');
   const occurrence = same.length + 1, rca = occurrence >= RCA_OCCURRENCE ? occurrence : 0;
   // ---- diagnosis: one read-only agent op per captured failure (head + evidence); a failed provider or one unreadable reply is retried, paced
-  const base = `h${H}.e${evidenceKey(ev)}`;
+  const material = promptMaterial(ev);
+  const base = `h${H}.e${evidenceKey(ev, material)}`;
   const mine = diags.filter((o) => o.gen === base || o.gen.startsWith(`${base}.`));
   const cur = mine.at(-1) ?? null;
-  const earlier = prior.map((o) => ({ head: o.head, failing: o.identity.checks, steps: o.identity.steps, class: o.diagnosis.class, cause: o.diagnosis.cause, paths: o.diagnosis.paths ?? [], ...(o.diagnosis.rca ? { rca: o.diagnosis.rca } : {}) }));
-  const launchDiag = (gen) => ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, earlier, rca),
-    route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing },
-    ...(S?.config?.modelMap?.strong ? { requested: { provider: S.config.provider, model: S.config.modelMap.strong } } : {}),
-    record: { head: H, failing: failed, identity, occurrence, evidence_op: ev.op_id } });
-  if (!cur) return { ci_diagnosis: await launchDiag(base) };
+  const briefOf = (o) => { const c = Object.values(J.doc.ops).find((x) => x.op === CORRECT_OP && x.diagnosis_op === o.op_id); try { return readFileSync(c.brief, 'utf8').slice(0, 2000); } catch { return null; } };
+  const earlier = prior.map((o) => ({ head: o.head, failing: o.identity.checks, steps: o.identity.steps, class: o.diagnosis.class, cause: o.diagnosis.cause, paths: o.diagnosis.paths ?? [],
+    ...(o.diagnosis.rca ? { rca: o.diagnosis.rca } : {}), brief: briefOf(o) }));
+  // the RCA's route choice (ASTF-141): a diagnosis whose provider or process failed cools its route, an alternate is taken at once
+  const launchDiag = async (gen) => {
+    const pick = ctx.strongRoute(S, mine.filter((o) => o.state === 'recorded' && o.result?.outcome !== 'ran'), ctx.deps.now());
+    if (pick.refused) return block('review_route_refused', `ci diagnosis: ${pick.refused}`);
+    if (!pick.route) return { parked: 'provider_failed', leg: 'ci-diagnose', retry_after_ms: pick.retry_after_ms };
+    return { ci_diagnosis: await ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, earlier, rca, material, afterRca),
+      route: pick.route, ...(pick.requested ? { requested: pick.requested } : {}), record: { head: H, failing: failed, identity, occurrence, evidence_op: ev.op_id } }) };
+  };
+  if (!cur) return launchDiag(base);
   if (cur.state !== 'recorded') return { waiting: 'ci diagnosis live', op_id: cur.op_id };
-  const retry = async () => { const w = ctx.providerWait(ctx, mine.length, cur.result?.at, 'ci_diagnosis'); return w ?? { ci_diagnosis: await launchDiag(`${base}.a${mine.length + 1}`) }; };
-  if (cur.result?.outcome !== 'ran') return retry(); // the provider or its process failed: paced, then a derived generation (never a Block)
+  const retry = async () => { const w = ctx.providerWait(ctx, mine.length, cur.result?.at, 'ci_diagnosis'); return w ?? launchDiag(`${base}.a${mine.length + 1}`); };
+  if (cur.result?.outcome !== 'ran') return launchDiag(`${base}.a${mine.length + 1}`); // the provider or its process failed: the route's own pacing, then a derived generation (never a Block)
   let d = cur.diagnosis ?? null;
   if (!d && !cur.unreadable) {
-    const r = readDiagnosis(ctx.agentJson(cur), { rca: Boolean(rca) });
+    const r = readDiagnosis(ctx.agentJson(cur), { rca: Boolean(rca), afterRca: Boolean(afterRca) });
     if (r.ok) d = J.doc.ops[cur.op_id].diagnosis = r.d; // the validated reply, on its own recorded op (later attempts read it as an earlier attempt)
     else J.doc.ops[cur.op_id].unreadable = r.reason;
     await J.commit();
   }
-  // one unreadable reply is retried on the provider pacing; a second one Blocks (a model that cannot answer the contract)
-  if (!d) return mine.filter((o) => o.unreadable).length >= 2 ? block('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
+  // an unreadable reply is retried on the provider pacing; the SAME defect twice Blocks (a model that cannot answer that part of the contract)
+  if (!d) return mine.filter((o) => o.unreadable === cur.unreadable).length >= 2 ? block('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
   if (['external', 'transient'].includes(d.class)) return park('ci_external', `${d.class}: ${d.cause}`);
+  if (d.same_finding === true) return block('ci_recovery_no_progress', `the finding on ${failed.join(', ')} recurred after its root-cause correction (${afterRca}): ${d.same_finding_evidence}`, { op_id: cur.op_id });
   if (rca && !d.rca) return block('ci_recovery_no_progress', `the failure ${failed.join(', ')} occurred ${occurrence} times and its root-cause analysis names no changed approach`, { op_id: cur.op_id });
   // ---- correction: one recorded technical deviation (ASTF-133) of the diagnosis' exact paths, idempotent by its id
   const exists = (p) => { try { lstatSync(join(t.worktree, p)); return true; } catch { return false; } }; // the work tree IS the published head (the child checked HEAD and a clean tree)
@@ -239,9 +263,11 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   const brief = join(ctx.deps.runDir(t), 'ci-recovery', `${devId}.md`);
   mkdirSync(join(ctx.deps.runDir(t), 'ci-recovery'), { recursive: true });
   writeFileSync(brief, briefText(t, pub, failed, d, cur.op_id), { mode: 0o600 });
+  // a root-cause correction carries its RCA into the deviation: the fresh original must judge it (rca_verdict: carried out, approach changed)
   const input = { id: devId, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: shape.node, paths: shape.paths, brief,
+    ...(d.rca ? { rca: { cause: d.rca.why_earlier_failed, remedy: d.rca.changed_approach, verification: `the required checks ${failed.join(', ')} pass on the corrected head` } } : {}),
     reason: `CI correction of the published head ${H} (${failed.join(', ')}, occurrence ${occurrence}): ${d.class} defect: ${d.cause}`.slice(0, 1000) };
-  if (!c) c = await J.intent({ op_id: cid, ticket: key, kind: 'call', op: CORRECT_OP, gen: `h${H}`, deviation: devId, diagnosis_op: cur.op_id, paths: shape.paths });
+  if (!c) c = await J.intent({ op_id: cid, ticket: key, kind: 'call', op: CORRECT_OP, gen: `h${H}`, deviation: devId, diagnosis_op: cur.op_id, paths: shape.paths, brief });
   try {
     const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
     await J.move(cid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null, node: shape.node } });

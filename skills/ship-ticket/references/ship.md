@@ -230,7 +230,7 @@ check is a previously declared degradation, not a check to poll forever.
   capture stays beside the validation or merge op; a run-configuration code such as
   `range_unbound` never hides a red, a closed PR or moved head is never routed). A red whose
   jobs ran no step on no runner has exactly those runs re-requested ONCE per head (`ci.rerun`,
-  each re-read right before its own POST), never a re-run of a job that executed; still red, it
+  each run and its jobs re-read right before its own POST), never a re-run of a job that executed; still red, it
   is diagnosed. One read-only diagnosis per captured failure (`ci.diagnose`, the RCA's strong
   route; new evidence on the same head is diagnosed again) classifies it implementation, test,
   transient or external from the failing checks, annotations and failed log tails. External
@@ -243,7 +243,11 @@ check is a previously declared degradation, not a check to poll forever.
   updated to the new evidence (never a second PR), and its CI is validated again (pending CI of
   a corrected head is re-read, paced, never handed over). Recurrence follows BRD 12.8-12.12 on
   the failure's identity (failing checks and failed steps), never the model's wording: the 3rd
-  occurrence needs a root-cause analysis with a changed approach. Refused (that ticket alone is
+  occurrence needs a root-cause analysis with a changed approach (given every earlier
+  correction's brief), which rides in the deviation, so its fresh original owes the existing
+  `rca_verdict` (carried out, approach changed; false never PASSes). After a root-cause
+  correction the diagnosis says, with evidence, whether a recurrence on those checks is the same
+  finding (Blocked) or a different one (fixed, with its own RCA). Refused (that ticket alone is
   Blocked): a CI definition outside the approved write set (any letter case), an existing file
   outside it (only new files are added), a RED spec on a run that cannot re-establish RED, a
   correction spanning nodes, and no progress (the same head red again, an RCA naming no changed
