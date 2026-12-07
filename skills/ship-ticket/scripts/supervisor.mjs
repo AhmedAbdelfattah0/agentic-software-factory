@@ -105,7 +105,8 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
-import { rcaCandidates, reviewRecordsOf, earlierFixFindings } from './gate.mjs';
+import { GATE_FIELDS } from './engine-dag.mjs';
+import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
@@ -117,7 +118,6 @@ import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
-import { GATE_FIELDS } from './engine-dag.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
@@ -928,17 +928,20 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
 
 const LEGS = ['primary', 'second', 'reconcile'];
 
-function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null) {
+function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
   const consumedLine = facts.units_consumed ? ` This final review consumes the verified unit evidence ${JSON.stringify(facts.units_consumed)}.` : '';
   return [`# ship-ticket ${kind} review, leg ${leg}`, `ticket ${t.key}, run ${t.run_id}, review_execution ${rx}, candidate ${facts.candidate_id}.${unitLine}${consumedLine}`,
     `Excluded reviewer identities (builders): ${JSON.stringify(facts.excluded_reviewers ?? [])}.`,
     leg === 'reconcile'
-      ? `Reconcile the two artifacts below. Reply with ONLY the JSON input of run-engine.mjs gate ${facts.unit ? 'unit-review' : 'review'} (kind ${kind}, review_execution ${rx}), whose primary and second_opinion are these artifacts unchanged.`
-        + (kind === 'original' ? ` On every disposition row "fix" give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect). A repeated finding ALSO says "same_approach": true|false: is your planned repair the SAME approach as the earlier repair(s) of that finding listed above (a rewording of the same fix is the same), or a materially different one? Give the reason in "evidence".` : '')
-        + `\n${JSON.stringify(artifacts)}`
-      : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.`
+      // ASTF-140: a targeted exchange. Only the disputed findings are decided here; the agreed ones already carry their deterministic disposition.
+      ? `Decide ONLY the disputed findings below (BRD 12.4, 12.5), from source-code evidence, the approved requirements, existing behaviour, tests or reproduction; the other findings are settled and must not be repeated. Reply with ONLY JSON { "reconciliation": { "dispositions": [one row per disputed finding: { "finding_id", "source" ("primary" or the second opinion's route), "disposition" ("fix" | "reject — factually wrong" | "reject — out of scope" | "not applicable"), "evidence" (required for every disposition but fix; the file, line or test that settles it) }], "summary": "<one line>" } }.`
+        + (kind === 'original' ? ` On every "fix" row give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect). The same underlying defect as an earlier one says "repeats" even when the code moved to another path. An earlier finding with no approach is a reopened rejection that was never repaired. A repeated finding ALSO says "same_approach": true|false: is your planned repair the SAME approach as the earlier repair(s) of that finding listed above (a rewording of the same fix is the same), or a materially different one? Give the reason in "evidence".` : '')
+        + `\nDisputed findings: ${JSON.stringify((asm?.disputed ?? []).map((x) => ({ ...x.finding, source: x.source })))}`
+        + `\nEach reviewer's coverage of the disputed places (outcome, reviewed_paths, reasoned_exclusions): ${JSON.stringify(Object.fromEntries(Object.entries(artifacts ?? {}).map(([k, a]) => [k, { reviewer: a.reviewer_identity, outcome: a.outcome, reviewed_paths: a.reviewed_paths ?? null, reasoned_exclusions: a.reasoned_exclusions ?? null }])))}`
+      : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
+        + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
@@ -1058,7 +1061,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     try { agentPlan(ctx, { route: routeOf(S, c), requested: requestedOf(c), nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
     catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
   }
-  if (!light && !soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route') };
+  if (!light && !soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route: this task now owes two reviews (a recorded risk raise, BRD 4.1), but its wave manifest names none. Routes are owner-approved configuration the Factory never invents; name `--second-opinion` when the plan is written (wave.mjs one), also for a task recorded light') };
   const why = (c) => (builders.includes(`${canonicalProvider(routeId(c))}:provider-default`) ? `a builder ran on ${canonicalProvider(routeId(c))}:provider-default` : built(c) ? 'built this run' : 'no distinct second reviewer');
   const exhausted = (list) => list.map((c) => `${routeId(c)}: ${why(c)}`).join('; ');
   const primaries = strong.filter((c) => !built(c));
@@ -1090,7 +1093,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (!P.o) {
     if (P.wait) return P.wait;
     started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
-      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote) }));
+      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
@@ -1140,32 +1143,62 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const rows = !unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {};
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
+  const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
+    ...(Array.isArray(pArt.repair_ownership) && pArt.repair_ownership.every((x) => typeof x === 'string') && GATE_FIELDS[unit ? 'unit-review' : 'review'].includes('repair_ownership') ? { repair_ownership: pArt.repair_ownership } : {}) }; // units_consumed is the engine's (uc); a confirmation reads none of these
   const provenance = light ? { second_opinion: null, same_provider: null, second_opinion_op: null }
     : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === p.route.provider, second_opinion_op: so.op.op_id };
   const uc = !unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}; // a final review on unit reviews names each unit's current evidence (engine-gates consumedRefusal)
   const ub = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {};
-  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...ub, ...uc, ...artifacts }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
-  // one reviewer: nothing to reconcile between reviewers. A clean PASS carries an empty reconciliation; findings keep the existing
-  // disposition leg (the same reconcile op, over the one artifact), never a debate (BRD 12.4-12.7)
-  if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...ub, ...uc, primary: artifacts.primary, reconciliation: { dispositions: [] }, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's rows, as on the reconciled path
+  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
+  // ASTF-140 (BRD 12.4, 20.4): the agreement of the two reviewers is assembled deterministically from their immutable artifacts. A model is
+  // launched ONLY for a finding the reviewers do not agree on (one targeted, evidence-based exchange), never to echo records or to
+  // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
+  const asm = assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
+  // the gate-level fields only the primary reviewer can know ride on its own artifact; the reconciler can no longer supply (or invent) them
+  const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
+  if (!asm.disputed.length) {
+    const summary = asm.dispositions.length ? `deterministic: ${asm.dispositions.length} finding(s) agreed by both reviewers` : 'deterministic: no findings';
+    return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, reconciliation: { dispositions: asm.dispositions, summary }, ...gen, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's deviation rows, as on the exchange path
+  }
   const R = pickPrimary('reconcile', [P.route, ...primaries.filter((c) => routeId(c) !== routeId(P.route))]), r = R.o;
   if (!r) {
     if (R.wait) return R.wait;
     return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: routeOf(S, R.route), nodeId: `${prefix}-reconcile`,
-      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S))) })] };
+      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
   if (R.failed.length && isObj(input)) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: r.op_id, attempts_failed: R.failed.length });
-  // the reconciler may add the reconciliation, never replace what the reviewers wrote
-  if (!isObj(input) || input.kind !== kind || input.review_execution !== rx
-    || JSON.stringify(input.primary) !== JSON.stringify(artifacts.primary) || JSON.stringify(input.second_opinion) !== JSON.stringify(artifacts.second_opinion))
+  // the reconciler may add dispositions, never replace what the reviewers wrote: whatever it echoes is compared as CONTENT (key order is not content)
+  const echoed = (k, v) => input?.[k] === undefined || sameContent(input[k], v);
+  const said = isObj(input) ? (input.reconciliation?.dispositions ?? input.dispositions) : null;
+  if (!isObj(input) || (input.kind !== undefined && input.kind !== kind) || (input.review_execution !== undefined && input.review_execution !== rx)
+    || !echoed('primary', artifacts.primary) || !echoed('second_opinion', artifacts.second_opinion) || !Array.isArray(said))
     return { blocked: await J.block(t.key, 'review_input_invalid', 'the reconciled gate input is missing, of another execution, or altered a reviewer artifact', { op_id: r.op_id }) };
-  // only the review gate's own input fields reach it (an unknown key is the gate's bad_input usage error)
-  const gateFields = unit ? GATE_FIELDS['unit-review'] : GATE_FIELDS.review;
-  const bound = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {}; // the binding is the engine's (next), never the reconciler's
-  const fields = { ...Object.fromEntries(Object.entries(input).filter(([k]) => gateFields.includes(k) && k !== 'repair_prompt_file')), ...bound, ...(!unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}), ...(generation ? { generation } : {}) };
+  // exactly the disputed findings are the exchange's to decide; a row on an agreed finding is ignored (the deterministic one stands)
+  const decided = said.filter((d) => isObj(d) && asm.disputed.some((x) => x.finding.id === d.finding_id && x.source === d.source)); // the stamped source and the finding id are the exact key
+  const missing = asm.disputed.filter((x) => !decided.some((d) => d.finding_id === x.finding.id && d.source === x.source));
+  if (missing.length) return { blocked: await J.block(t.key, 'review_input_invalid', `the targeted exchange left a disputed finding without a disposition: ${missing.map((x) => `${x.source}:${x.finding.id}`).join(', ')}`, { op_id: r.op_id }) };
+  // only what the exchange decided reaches the gate: the dispositions (and its one-line summary); the artifacts are the stamped originals
+  const fields = { kind, review_execution: rx, ...artifacts, reconciliation: { ...(typeof input.reconciliation?.summary === 'string' ? { summary: input.reconciliation.summary } : {}), dispositions: [...asm.dispositions, ...decided] }, ...gen };
   return collect(J, ctx, t, { prefix, kind, rx, input: { ...fields, ...rows }, provenance, unit, opx });
+}
+
+/**
+ * ASTF-140: the rejected findings the confirmation re-assesses, each with what its rejection rested on: the evidence of its disposition row, read from the
+ * original review's own collected input (the immutable record of what was decided; the review chain keeps no free text).
+ */
+function rejectionsRested(J, repo, t, S, rx, unit) {
+  const owed = rejectionsToRevalidate((unit ? S?.unit_reviews?.[unit]?.chain : S?.review_chain) ?? [], rx);
+  if (!owed.length) return owed;
+  // the evidence is read from the original review's collected gate input (its op generation may be derived, so it is found by content)
+  const head = `${repo}:${t.key}:${unit ? `ureview.${unit}` : 'review'}:`;
+  let rows = [], claims = [];
+  for (const o of opsOf(J, t.key)) {
+    if (!o.op_id.startsWith(head) || o.result?.outcome !== 'collected') continue;
+    try { const i = JSON.parse(readFileSync(o.files.input, 'utf8')); if (i.review_execution === rx) { rows = i.reconciliation?.dispositions ?? rows; claims = [['primary', i.primary], [i.second_opinion?.route, i.second_opinion]].flatMap(([source, a]) => (a?.findings ?? []).map((f) => ({ source, f }))); } } catch { /* the fallback text below says so */ }
+  }
+  return owed.map((o) => ({ ...o, claim: claims.find((c) => c.source === o.source && c.f?.id === o.id)?.f ?? null, rested_on: String(rows.find((d) => isObj(d) && d.finding_id === o.id && d.source === o.source)?.evidence ?? '').slice(0, 400) || '(the original review input holds no evidence for it)' }));
 }
 
 /** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */

@@ -30,12 +30,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import * as DAG from './engine-dag.mjs';
+import * as BRIEF from './brief.mjs';
 // The one cutoff constant (never a copy of its value here: it is finalized at merge).
 const SECURITY_POLICY_CUTOFF = DAG.SECURITY_POLICY_CUTOFF;
 const ENGINE_SECURITY_CODES = DAG.ENGINE_SECURITY_CODES ?? [];
@@ -879,6 +881,49 @@ test('ASTF-139: a plan that owes a planning debate cannot start without VALID de
   assert.match(initErr({ cx: 'high', policyLine: MARK }), /debate_attestation_(missing|invalid)/, 'debate_policy: 2 with no attestation');
   assert.match(initErr({ cx: 'high', policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'a placeholder attestation hash is refused: the marker alone is no evidence');
   assert.match(initErr({ policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
+});
+
+/**
+ * ASTF-140 (the ASTF-139 residual): rewrite a lightFx plan so it carries a planning debate that brief.mjs's own verifier accepts: a SKIPPED debate with the
+ * frozen owner exception (the smallest verifiable evidence: no relay rounds), its attestation line in the run-state block, the START naming that line's hash,
+ * and (retain) the bundle retained under the repository's git common dir, exactly what `start-check` and engine init look for.
+ */
+function withDebate(t, fx, { retain = true } = {}) {
+  const id = 'debate-T-1-20261205T0000Z';
+  const plan = readFileSync(fx.planFile, 'utf8');
+  const disp = BRIEF.serializeDispositions({ v: 1, debate_id: id, outcome: 'SKIPPED', carrier_degraded: false, degradation_ack: null,
+    exception: { kind: 'SKIPPED', reason: 'a verified fixture debate', scope: 'this ticket', ack: BRIEF.SKIP_ACK }, dispositions: [] });
+  const narrative = `${plan.slice(0, plan.indexOf(BEGIN))}\n## 7. Cross-model planning debate\n\n${disp}\n\n`;
+  const D = BRIEF.planDigest(`${narrative}${BEGIN}\n${END}\n`);
+  const att = { v: 1, debate_id: id, ticket: 'T-1', policy: 2, outcome: 'SKIPPED', plan_version: 'v1', plan_digest: D, workdir: realpathSync(fx.repo), workdir_kind: 'repo',
+    host: { agent: 'claude', identity: 'claude:opus-5-5' }, carrier: { agent: 'codex', kind: 'codex_relay', identity: 'codex:gpt-5.5', degraded: false },
+    metrics: { rounds: 0, calls: 0, minutes: 0, started_at: null, ended_at: null, tokens: null }, contract_recheck: 'not_applicable', findings: [], rounds: [], final: null, limit: null, incomplete_review: false };
+  const line = BRIEF.serializeAttestation(att);
+  const hash = 'sha256:' + createHash('sha256').update(line).digest('hex');
+  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: D, debate_attestation_sha256: hash };
+  const text = `${narrative}${BEGIN}\n${J(start)}\n${line}\n${END}\n`;
+  writeFileSync(fx.planFile, text);
+  if (retain) {
+    const common = resolve(fx.repo, spawnSync('git', ['-C', fx.repo, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).stdout.trim());
+    const from = mkdtempSync(join(tmpdir(), 'dbg-bundle-')); t.after(() => rmSync(from, { recursive: true, force: true }));
+    const r = BRIEF.retainBundle(text, { from, to: BRIEF.debateLocator(common, 'T-1', id), root: common, repo: fx.repo });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+  }
+  return fx;
+}
+
+test('ASTF-140 (ASTF-139 residual): a plan that owes a debate and carries VALID, retained debate evidence starts through the real engine init and is credited with it; the same plan without the retained bundle is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = withDebate(t, lightFx(t, { cx: 'high', policyLine: 'debate_policy: 2\n' }));
+  ok(fx.cli('init', { dag: fx.dagFile }), 'init with verified debate evidence');
+  const S = fx.readState();
+  assert.equal(S.classification.complexity, 'high');
+  assert.equal(S.classification.debate_attested, true, 'the verified evidence is what credits the debate (never the policy marker)');
+  const sr = fx.cli('gate ship-ready', {});
+  assert.ok(!/planning_debate_missing/.test(sr.stdout + sr.stderr), 'ship-ready no longer owes the debate: ' + sr.stdout);
+  const bare = withDebate(t, lightFx(t, { cx: 'high', policyLine: 'debate_policy: 2\n' }), { retain: false });
+  const r = bare.cli('init', { dag: bare.dagFile });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /debate_evidence_\w+/, 'no retained bundle: refused, not trusted');
 });
 
 const oneReviewSec = (fx, rx) => { const r = secReview(fx, rx); delete r.second_opinion; return r; };
