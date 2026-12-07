@@ -67,6 +67,8 @@ const pinned = (S) => pinnedBaseOn(S) || Object.hasOwn(S ?? {}, 'base');
 export const onBase = (S, fn) => (pinned(S) ? underHardenedGit(fn) : fn());
 /** The candidate id measured from the run's base (baseRef). */
 export const baseCandidate = (root, S, exclusions) => onBase(S, () => io.candidateId(root, baseRef(S), exclusions));
+/** ASTF-159: the candidate id of a TREE object (what a checkout of it writes), measured from the run's base like baseCandidate. */
+export const baseTreeCandidate = (root, S, exclusions, tree) => onBase(S, () => io.candidateId(root, baseRef(S), exclusions, tree));
 /** The run's base commit (baseRef resolved). */
 export const baseCommit = (root, S) => onBase(S, () => io.resolveCommit(root, baseRef(S)));
 

@@ -125,7 +125,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 4. After the one approval the Factory, without asking again, reads the APPROVED
    unified file back from disk (not the scratchpad draft) and records its path
    and digest as the plan's own record. Per ticket it then does the following: create
-   the worktree and branch, extract the ticket's section byte for byte from the
+   the worktree and branch by code (`scripts/workspace.mjs prepare --repo <caller checkout> --worktree <abs path> --branch <branch> --base <remote/base> [--require <merge sha>]... [--fetch]`: native `git worktree add` on the base, or the task's existing workspace adopted as it is; the caller's checkout, uncommitted and ignored files, existing branches and other workspaces are never touched, and a refusal names why), extract the ticket's section byte for byte from the
    approved file to `.specs/plans/<KEY>.md`, check that `brief.mjs plan-digest` of
    the extract equals both the digest table and the retained staged draft, run
    `debate-retain` (only for a plan that carries `debate_policy: 2`), append START (below) and run `start-check` (for every plan). No new script is

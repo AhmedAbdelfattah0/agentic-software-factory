@@ -7,7 +7,7 @@
  *
  *   commit  CREATE-OR-ADOPT (ASTF-153). The SHIP commit is the one commit of ship.md "One commit". When HEAD is still the recorded
  *           merge base and the work tree's candidate IS the reviewed X (and the live run state still proves it), the child makes the
- *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; no hook, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, has ONE parent equal to the
+ *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; the repository's own commit hooks run, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, has ONE parent equal to the
  *           recorded merge base, the work tree has no delta outside S.pinned_exclusions, AND the engine's candidate id of that
  *           content (bindContent: baseCandidate) equals X; a different content is refused `publish_candidate_mismatch`. A work
  *           tree that is not X is `parked` (bounded waits): never committed.
@@ -64,7 +64,7 @@ import { authGit } from './engine-base.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
-import { baseCandidate } from './engine-base-read.mjs';
+import { baseCandidate, baseTreeCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
@@ -795,13 +795,17 @@ function healIndex(s, h) {
 }
 
 /**
- * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: no hook, filter-free message path or
- * branch switch can change what is committed or where. ONLY when HEAD is still the recorded merge base on the ticket branch, the
+ * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
+ * here (ASTF-159, below) and nothing but the reviewed candidate can be committed or moved. ONLY when HEAD is still the recorded merge base on the ticket branch, the
  * live run state still proves SHIP_READY for X (B59, the same check as the push), and the work tree's candidate (the engine's
  * own helper) IS the reviewed X, checked before AND after the tree is built. The tree is built in a TEMPORARY index (the real
  * index is never half-written), so every pinned exclusion (the plan, the session log) rides in it, as ship.md lists. The branch
  * moves only by a compare-and-swap `update-ref <new> <merge base>` (a moved or switched branch refuses it). Never an amend, a
- * force or another branch. Repo hooks are not run here: the repository's own gates ran in PROVE on this candidate. No act marker
+ * force or another branch. ASTF-159: the repository's MANDATORY commit hooks run like `git commit` runs them (pre-commit against the temporary index,
+ * prepare-commit-msg and commit-msg on the message, post-commit after the ref moved) through native `git hook run`, so a hook is never
+ * bypassed; a failing hook parks `commit_hook_failed` (its output named), and a hook (or a clean filter, or a concurrent write) that makes the TREE
+ * differ from the reviewed candidate parks `commit_tree_mismatch`: the id of the written tree (what a checkout of it yields, smudge
+ * filters applied) must equal X before the ref moves. No act marker
  * is needed: a crash after the ref moved leaves HEAD on its one child of the merge base, which the next run ADOPTS; a crash before
  * leaves only a temporary file.
  * -> null (nothing to create: adopt-or-park) | a parked / not_applied verdict | undefined (created; bind it)
@@ -813,6 +817,22 @@ function liveRefusal(s) {
   if (!live) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone: nothing is committed' };
   const why = actRefusal(live, s.candidate);
   return why ? { outcome: 'waiting', code: 'publish_proof_not_holding', reason: `${why} (B59): nothing is committed` } : null;
+}
+
+/**
+ * Run the repository's hook `name` the way `git commit` does (native `git hook run`: core.hooksPath and every configured hook are
+ * honoured). -> { ok } | { ok: false, output }. A Git without `git hook` that has the hook file cannot run it: that is a failure, never a skip.
+ */
+function runHook(cwd, env, name, args = []) {
+  const r = spawnSync('git', ['-C', cwd, 'hook', 'run', '--ignore-missing', name, '--', ...args], { env, encoding: 'utf8', timeout: 300000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  const tail = (x) => String(x ?? '').trim().slice(-600);
+  if (r.status === 0) return { ok: true };
+  if (/not a git command|unknown option|usage: git hook/i.test(String(r.stderr)) && r.status !== 1) {
+    const p = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-path', `hooks/${name}`], { env, encoding: 'utf8' });
+    const file = p.status === 0 ? resolve(cwd, p.stdout.trim()) : null;
+    return file && existsSync(file) ? { ok: false, output: `this Git cannot run hooks (git hook run), and ${name} exists` } : { ok: true };
+  }
+  return { ok: false, output: tail(r.stderr) || tail(r.stdout) || `${name} exited ${r.status ?? r.signal ?? r.error?.code}` };
 }
 
 function createCommit(s) {
@@ -833,10 +853,24 @@ function createCommit(s) {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
     const g = (args, timeout = 60000) => authGit(s.worktree, args, { timeout, env });
     if (g(['read-tree', s.merge_base]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
+    const pre = runHook(s.worktree, env, 'pre-commit'); // the hook sees the temporary index, as it would the real one in `git commit`
+    if (!pre.ok) return park('commit_hook_failed', `the repository's pre-commit hook failed (nothing is committed): ${pre.output}`);
     const tree = g(['write-tree']);
     if (tree.status !== 0 || !OID.test(tree.stdout.trim())) return park('commit_failed', 'git could not write the tree');
-    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed while the commit was built: nothing is committed');
-    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-m', s.message], { timeout: 60000, env: CHILD_ENV() });
+    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed while the commit was built (a hook or a concurrent write): nothing is committed');
+    // the WRITTEN tree, not only the work tree, must be the reviewed candidate (a clean filter storing other bytes, a hook's `git add`, a write between the checks)
+    const stored = (() => { try { return baseTreeCandidate(s.worktree, s.candidate_state, s.exclusions, tree.stdout.trim()); } catch (e) { return { reason: e.message }; } })();
+    if (!same(stored)) return park('commit_tree_mismatch', `the tree to commit has candidate ${stored?.candidate_id ?? `unreadable (${String(stored?.reason ?? '').slice(0, 200)})`}, the reviewed candidate is ${s.candidate}: nothing is committed`);
+    const msgFile = join(dir, 'COMMIT_EDITMSG');
+    writeFileSync(msgFile, s.message.endsWith('\n') ? s.message : `${s.message}\n`);
+    for (const [name, args] of [['prepare-commit-msg', [msgFile, 'message']], ['commit-msg', [msgFile]]]) {
+      const h = runHook(s.worktree, env, name, args);
+      if (!h.ok) return park('commit_hook_failed', `the repository's ${name} hook failed (nothing is committed): ${h.output}`);
+    }
+    const message = readFileSync(msgFile, 'utf8');
+    if (!message.trim()) return park('commit_hook_failed', 'a commit-message hook left the message empty: nothing is committed');
+    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed during the commit hooks: nothing is committed');
+    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
     const oid = made.stdout.trim();
     if (made.status !== 0 || !OID.test(oid)) return park('commit_failed', `git commit-tree failed: ${String(made.stderr).trim().slice(0, 300)}`);
     // the branch moves by compare-and-swap FIRST (a refused move leaves the real index untouched), then the real index follows the new
@@ -847,6 +881,7 @@ function createCommit(s) {
     const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     if (git(s.worktree, ['reset', '-q'], 60000).status !== 0) return park('commit_failed', 'the commit was made but git could not update the index: the next run retries it');
+    runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
     return undefined;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

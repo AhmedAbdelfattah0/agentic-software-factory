@@ -9,7 +9,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -468,18 +468,76 @@ test('ASTF-153: a work tree that is NOT the reviewed candidate is never committe
   assert.equal(pushes(w.dir).length, 1);
 });
 
-test('ASTF-153: the Engine commits with plumbing: a repository hook never runs and cannot change what is committed; the real index follows HEAD; a moved branch is never overwritten', { skip: SKIP }, async (t) => {
+const hookFile = (w, name) => { const f = join(w.wt, '.git', 'hooks', name); mkdirSync(dirname(f), { recursive: true }); return f; };
+const putHook = (w, name, body) => writeFileSync(hookFile(w, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+const waitCause = (dir) => Object.values(journal(dir).ops).find((o) => o.op === 'commit')?.wait?.cause;
+
+test('ASTF-159: the repository\'s commit hooks run for the Engine\'s commit (pre-commit on the staged tree, commit-msg on the message, post-commit after) and the commit is still the reviewed candidate', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
-  const hook = join(w.wt, '.git', 'hooks', 'pre-commit');
-  mkdirSync(dirname(hook), { recursive: true });
-  writeFileSync(hook, '#!/bin/sh\necho hacked > src/T1.txt\ngit add -A\nexit 1\n', { mode: 0o755 });
+  putHook(w, 'pre-commit', 'git diff --cached --name-only > "$(git rev-parse --git-dir)/pre-commit-saw"');
+  putHook(w, 'commit-msg', 'printf "\\nChecked-by: hook\\n" >> "$1"');
+  putHook(w, 'post-commit', 'git rev-parse HEAD > "$(git rev-parse --git-dir)/post-commit-saw"');
   const J = await settleAll(w.dir);
   assert.deepEqual(J.blocked, {});
-  assert.ok(J.ship_ready.T1.publication, 'published although the hook would refuse and rewrite');
+  const head = sh(w.wt, 'rev-parse', 'HEAD');
+  assert.equal(J.ship_ready.T1.publication.commit, head);
   assert.equal(J.ship_ready.T1.publication.candidate, w.X);
-  assert.equal(readFileSync(join(w.wt, 'src', 'T1.txt'), 'utf8'), 'the candidate of T1\n', 'the hook did not run');
-  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..HEAD`), '1', 'exactly one commit');
-  assert.equal(sh(w.wt, 'status', '--porcelain'), '', 'the real index and the work tree match the new HEAD');
+  assert.match(readFileSync(join(w.wt, '.git', 'pre-commit-saw'), 'utf8'), /src\/T1\.txt/, 'pre-commit ran against the staged tree');
+  assert.match(sh(w.wt, 'log', '-1', '--format=%B'), /Checked-by: hook/, 'the commit-msg hook\'s edit is the message');
+  assert.equal(readFileSync(join(w.wt, '.git', 'post-commit-saw'), 'utf8').trim(), head, 'post-commit ran after the ref moved');
+  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..HEAD`), '1');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+});
+
+test('ASTF-159: a failing mandatory hook stops the commit (parked, named, nothing committed or pushed); once it passes the Engine commits and publishes', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  putHook(w, 'pre-commit', 'echo "lint: no" >&2\nexit 1');
+  const J = await runTicks(w.dir, 4);
+  assert.deepEqual(J.blocked, {});
+  assert.equal(waitCause(w.dir), 'commit_hook_failed');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base, 'nothing was committed');
+  assert.equal(pushes(w.dir).length, 0);
+  assert.match(JSON.stringify(journal(w.dir).ops), /lint: no/, 'the hook\'s own output is named');
+  rmSync(hookFile(w, 'pre-commit'));
+  const later = new Date(Date.now() + 5000); utimesSync(join(w.wt, 'src', 'T1.txt'), later, later); // the park holds until the work tree moves (a re-save of the same bytes)
+  const J2 = await settleAll(w.dir);
+  assert.equal(J2.ship_ready.T1.publication.commit, sh(w.wt, 'rev-parse', 'HEAD'));
+  assert.equal(pushes(w.dir).length, 1);
+});
+
+test('ASTF-159: a hook that changes what would be committed (the index or the work tree) never gets the commit: the written tree must be the reviewed candidate', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  // the index only: the work tree still IS the candidate, so only the tree check can see it
+  putHook(w, 'pre-commit', 'o=$(echo hacked | git hash-object -w --stdin)\ngit update-index --add --cacheinfo 100644,$o,src/T1.txt');
+  await runTicks(w.dir, 4);
+  assert.equal(waitCause(w.dir), 'commit_tree_mismatch');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
+  assert.equal(pushes(w.dir).length, 0);
+  // the work tree: a formatter rewriting a file in place
+  const f = pubWorld(t, { commit: false });
+  putHook(f, 'pre-commit', 'echo hacked > src/T1.txt\ngit add -A');
+  await runTicks(f.dir, 4);
+  assert.equal(waitCause(f.dir), 'awaiting_commit');
+  assert.equal(sh(f.wt, 'rev-parse', 'HEAD'), f.base);
+  assert.equal(pushes(f.dir).length, 0);
+});
+
+test('ASTF-159: a Git clean filter that stores other bytes than the work tree held is never committed (the tree is measured as a checkout of it would write it); one that round-trips is', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+  const lossy = pubWorld(t, { commit: false });
+  writeFileSync(join(lossy.wt, '.git', 'info', 'attributes'), '*.txt filter=up\n');
+  sh(lossy.wt, 'config', 'filter.up.clean', 'tr a-z A-Z');
+  await runTicks(lossy.dir, 4);
+  assert.equal(waitCause(lossy.dir), 'commit_tree_mismatch', 'an uppercasing clean filter would commit text nobody reviewed');
+  assert.equal(sh(lossy.wt, 'rev-parse', 'HEAD'), lossy.base);
+  assert.equal(pushes(lossy.dir).length, 0);
+  const sound = pubWorld(t, { commit: false });
+  writeFileSync(join(sound.wt, '.git', 'info', 'attributes'), '*.txt filter=b64\n');
+  sh(sound.wt, 'config', 'filter.b64.clean', 'base64'); sh(sound.wt, 'config', 'filter.b64.smudge', 'base64 -d'); sh(sound.wt, 'config', 'filter.b64.required', 'true');
+  const J = await settleAll(sound.dir);
+  assert.deepEqual(J.blocked, {});
+  assert.equal(J.ship_ready.T1.publication.candidate, sound.X, 'the committed tree checks out to exactly the reviewed bytes');
+  assert.notEqual(sh(sound.wt, 'cat-file', '-p', 'HEAD:src/T1.txt'), 'the candidate of T1', 'the stored blob is the filtered form');
+  assert.equal(pushes(sound.dir).length, 1);
 });
 
 test('ASTF-153: a crash after the branch moved but before the index followed is healed: the lagging index is reset (work tree == HEAD), the commit adopted and published once', { skip: SKIP }, async (t) => {

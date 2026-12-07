@@ -169,8 +169,8 @@ export function resolveCommit(repoRoot, ref) {
 const CANDIDATE_CLI = fileURLToPath(new URL('./candidate-id.mjs', import.meta.url));
 
 /** Candidate id of the work tree via candidate-id.mjs: `{ candidate_id }` or `{ reason }`; never throws. */
-export function candidateId(repoRoot, base, excludes) {
-  const args = [CANDIDATE_CLI, '--repo', repoRoot, '--base', base, ...[...new Set(excludes)].flatMap(e => ['--exclude', e])];
+export function candidateId(repoRoot, base, excludes, tree = null) {
+  const args = [CANDIDATE_CLI, '--repo', repoRoot, '--base', base, ...(tree ? ['--tree', tree] : []), ...[...new Set(excludes)].flatMap(e => ['--exclude', e])];
   const r = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
   try { if (r.status === 0) { const j = JSON.parse(r.stdout); return { candidate_id: j.candidate_id, paths: (j.paths ?? []).map(p => p.path) }; } } catch { /* reported below */ }
   return { reason: (r.stderr || r.error?.message || 'candidate-id failed').trim() };

@@ -97,3 +97,16 @@ test('--entries is additive and read-only: the candidate_id and paths are identi
     { path: 'src.txt', kind: 'file', mode: '100644', size: 4, sha256: sha('code') },
   ]);
 });
+
+test('ASTF-159: --tree measures a written tree exactly as the work tree it came from: same id, a deletion, a mode and a symlink included; a changed mode differs', (t) => {
+  const dir = repo(t);
+  const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });
+  writeFileSync(join(dir, 'b.txt'), 'b'); writeFileSync(join(dir, 'x.sh'), '#!/bin/sh\n', { mode: 0o755 }); symlinkSync('b.txt', join(dir, 'ln'));
+  unlinkSync(join(dir, 'a.txt'));
+  const env = { GIT_INDEX_FILE: join(dir, '.git', 'tmp-index') };
+  g(env, 'read-tree', 'HEAD'); g(env, 'add', '-A');
+  const tree = g(env, 'write-tree').stdout.trim();
+  assert.equal(run(dir, '--tree', tree).candidate_id, run(dir).candidate_id);
+  g(env, 'update-index', '--chmod=-x', 'x.sh');
+  assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id, 'a mode change is seen');
+});
