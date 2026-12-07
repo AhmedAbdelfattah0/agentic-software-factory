@@ -4,6 +4,7 @@
  * is the real one on lib/durable-io, and crashes are real SIGKILLs of a real tick process. No launchd, network or Docker.
  * NOT covered here (real-host work, H3/H4): launchd's own non-overlap, detached-child survival under launchd, credentials.
  */
+import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
@@ -373,7 +374,15 @@ test('ASTF-153: a batch on the one driver: the dependent is brought onto the own
   writeFileSync(join(seed, 'README.md'), 'base\n'); sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'base'); sh(seed, 'push', '-q', bare, 'main');
   const baseSha = sh(seed, 'rev-parse', 'HEAD');
   rmSync(bwt, { recursive: true, force: true });
-  sh(dir, 'clone', '-q', bare, bwt); ident(bwt); sh(bwt, 'checkout', '-q', '-b', 'feat/B');
+  // ASTF-159: B's workspace is created by code from the caller's checkout (which keeps untracked and ignored work of the user's), on the base
+  sh(seed, 'remote', 'add', 'origin', bare); sh(seed, 'fetch', '-q', 'origin');
+  writeFileSync(join(seed, '.gitignore'), 'secret.env\n'); sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'ignore'); sh(seed, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(seed, 'secret.env'), 'KEY=1\n'); writeFileSync(join(seed, 'notes.txt'), 'the user\'s\n');
+  const baseSha2 = sh(seed, 'rev-parse', 'HEAD');
+  const made = prepareWorkspace({ repo: seed, worktree: bwt, branch: 'feat/B', base: 'origin/main' });
+  assert.equal(made.ok, true, JSON.stringify(made)); assert.equal(made.action, 'created');
+  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), baseSha2);
+  const other = join(dir, 'other'); sh(dir, 'clone', '-q', bare, other); ident(other); // the owner's merge is made elsewhere, never in the caller's checkout
   const over = { stackedDeps: realStackedDeps, syncBase: realSyncBase, publishIdentity: () => ({ ok: true, identity: 'acme/widget' }), readTicket: (t) => ({ state: 'pending', reason: t.key === 'B' ? 'not_started' : 'resumable' }) };
   const until = async (pred, what) => {
     for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
@@ -384,15 +393,17 @@ test('ASTF-153: a batch on the one driver: the dependent is brought onto the own
   assert.equal(first.out.decisions.B, 'blocked_dep', 'P is SHIPPED, not merged: nothing starts B');
   assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
   // the owner merges P: its commit lands on the remote base and the journal records the merge result
-  writeFileSync(join(seed, 'p.txt'), 'dependency P\n'); sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'P (merged)'); sh(seed, 'push', '-q', bare, 'main');
-  const merge = sh(seed, 'rev-parse', 'HEAD');
+  writeFileSync(join(other, 'p.txt'), 'dependency P\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'P (merged)'); sh(other, 'push', '-q', 'origin', 'main');
+  const merge = sh(other, 'rev-parse', 'HEAD');
   recordOwnerMerge(dir, 'P', merge);
   const Jm = journal(dir);
   Jm.ship_ready.P.publication = { pushed: { remote: 'origin' }, pr: { repo: 'acme/widget', base: 'main', number: 1 } };
   writeFileSync(journalFile(dir), JSON.stringify(Jm));
-  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), baseSha, 'B starts on the old base');
+  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), baseSha2, 'B starts on the old base');
   const J = await until((x) => Object.values(x.ops).some((o) => o.ticket === 'B' && o.pid), 'B dispatched');
   assert.equal(sh(bwt, 'rev-parse', 'HEAD'), merge, 'the supervisor fast-forwarded B onto the merge result: no one rebased it by hand');
+  assert.equal(readFileSync(join(seed, 'secret.env'), 'utf8'), 'KEY=1\n', 'the caller\'s ignored file is untouched');
+  assert.equal(readFileSync(join(seed, 'notes.txt'), 'utf8'), 'the user\'s\n', 'the caller\'s untracked file is untouched');
   const launches = (k) => Object.values(journal(dir).ops).filter((o) => o.ticket === k && o.op === 'drive').length;
   assert.equal(launches('B'), 1, 'B launched exactly once');
   // independent work continued while Q is parked at an owner stop; the parked ticket holds only itself

@@ -7,7 +7,7 @@
  *
  *   commit  CREATE-OR-ADOPT (ASTF-153). The SHIP commit is the one commit of ship.md "One commit". When HEAD is still the recorded
  *           merge base and the work tree's candidate IS the reviewed X (and the live run state still proves it), the child makes the
- *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; no hook, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, has ONE parent equal to the
+ *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; the repository's own commit hooks run, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, has ONE parent equal to the
  *           recorded merge base, the work tree has no delta outside S.pinned_exclusions, AND the engine's candidate id of that
  *           content (bindContent: baseCandidate) equals X; a different content is refused `publish_candidate_mismatch`. A work
  *           tree that is not X is `parked` (bounded waits): never committed.
@@ -64,7 +64,7 @@ import { authGit } from './engine-base.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { groupIdentity } from './engine-quiesce.mjs';
-import { baseCandidate } from './engine-base-read.mjs';
+import { baseCandidate, baseTreeCandidate } from './engine-base-read.mjs';
 import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
@@ -392,6 +392,13 @@ export function bindContent(s, { oid = null } = {}) {
   try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
   if (typeof c?.candidate_id !== 'string') return { ok: false, outcome: 'not_applied', code: 'candidate_unreadable', reason: String(c?.reason ?? 'unknown') };
   if (c.candidate_id !== s.candidate) return { ok: false, outcome: 'refused', code: 'publish_candidate_mismatch', reason: `the commit ${h.head} has candidate ${c.candidate_id}, the reviewed candidate is ${s.candidate}: unreviewed content is never published` };
+  // ASTF-159: the work tree being the candidate is not enough: the STORED tree must check out to it (a clean filter can store other bytes
+  // while `git status` stays clean), whoever made the commit
+  let ts;
+  try { ts = baseTreeCandidate(s.worktree, s.candidate_state, s.exclusions, h.tree); } catch (e) { ts = { reason: e.message }; }
+  if (ts?.candidate_id !== s.candidate) return { ok: false, outcome: 'refused', code: 'publish_candidate_mismatch', reason: `the tree of commit ${h.head} checks out to candidate ${ts?.candidate_id ?? `unreadable (${String(ts?.reason ?? '').slice(0, 200)})`}, the reviewed candidate is ${s.candidate}: a clean filter or attribute stores other bytes than were reviewed` };
+  const drift = attributeDrift(s, h.tree); // an unchanged file's checkout is not in the candidate: checked for a commit made by anyone
+  if (drift) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_tree_mismatch', reason: drift, facts };
   return { ok: true, facts: { commit: h.head, tree: h.tree, parent: h.parents[0], candidate: c.candidate_id } };
 }
 
@@ -773,35 +780,51 @@ function approvedPlan(t, S) {
 }
 
 /**
- * A crash (or a failed `reset`) after the branch moved to the Engine's commit leaves the real index at the merge base, which `git status`
- * reads as staged changes against the new HEAD. Healed ONLY when HEAD is one commit on the merge base AND the work tree already equals
- * that HEAD (staged into a temporary index it writes HEAD's tree): a mixed `reset -q` then touches nothing but the index. Anything else is never reset.
+ * The real index follows the branch by Git's own two-tree merge (`read-tree -i -m <merge base> <commit>`): Git takes and releases its
+ * index lock, entries nobody staged move to the commit, other staged work is kept, and a staged entry that conflicts refuses the whole
+ * update with nothing written. The work tree is never touched. `dry` only asks whether it would succeed.
  */
+const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
+
+/**
+ * The record that an index update is PENDING: the commit's id and what the index staged then, in this work tree's Git directory, written
+ * before the branch moves and removed once the index has followed. Only an index still exactly as recorded is the Engine's to bring
+ * forward; an index that differs is somebody's staging.
+ */
+function pendingIndex(s) {
+  const r = git(s.worktree, ['rev-parse', '--path-format=absolute', '--git-path', 'ship-index-pending'], 30000);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+/** What the index stages (entries, modes, flags; not Git's stat cache). */
+function stagedDigest(s) {
+  const r = spawnSync('git', ['-C', s.worktree, 'ls-files', '-s', '-v', '-z'], { env: CHILD_ENV(), timeout: 60000, maxBuffer: 1024 * 1024 * 1024 }); // a large repository's whole listing
+  return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
+}
+/** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. */
 function healIndex(s, h) {
-  if (h.head === s.merge_base || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
-  const g = (args) => git(s.worktree, args, 60000);
-  if (g(['diff-index', '--quiet', '--cached', 'HEAD']).status === 0) return; // the index already is HEAD
-  if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0) return; // the index is not exactly the interrupted commit's pre-write state: staged work of someone else, never reset
-  // the work tree must BE HEAD's content: staged into a temporary index it writes exactly HEAD's tree (untracked files included)
-  const dir = mkdtempSync(join(tmpdir(), 'ship-heal-'));
-  try {
-    const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
-    const t = (args) => authGit(s.worktree, args, { timeout: 60000, env });
-    if (t(['read-tree', 'HEAD']).status !== 0 || t(['add', '-A']).status !== 0) return;
-    const tree = t(['write-tree']), head = g(['rev-parse', '--verify', '--quiet', 'HEAD^{tree}']);
-    if (tree.status !== 0 || head.status !== 0 || tree.stdout.trim() !== head.stdout.trim()) return; // real, unreviewed changes: never reset
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-  g(['reset', '-q']);
+  const marker = pendingIndex(s);
+  let oid, staged;
+  try { [oid, staged] = readFileSync(marker, 'utf8').trim().split(' '); } catch { return; }
+  if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
+  const now = stagedDigest(s);
+  if (!now) return; // unreadable: nothing is known, the record stays
+  if (now !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
+  if (git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000).stdout.trim() !== `refs/heads/${s.branch}`) return;
+  if (syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
 }
 
 /**
- * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: no hook, filter-free message path or
- * branch switch can change what is committed or where. ONLY when HEAD is still the recorded merge base on the ticket branch, the
+ * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
+ * here (ASTF-159, below) and nothing but the reviewed candidate can be committed or moved. ONLY when HEAD is still the recorded merge base on the ticket branch, the
  * live run state still proves SHIP_READY for X (B59, the same check as the push), and the work tree's candidate (the engine's
  * own helper) IS the reviewed X, checked before AND after the tree is built. The tree is built in a TEMPORARY index (the real
  * index is never half-written), so every pinned exclusion (the plan, the session log) rides in it, as ship.md lists. The branch
  * moves only by a compare-and-swap `update-ref <new> <merge base>` (a moved or switched branch refuses it). Never an amend, a
- * force or another branch. Repo hooks are not run here: the repository's own gates ran in PROVE on this candidate. No act marker
+ * force or another branch. ASTF-159: the repository's MANDATORY commit hooks run like `git commit` runs them (pre-commit against the temporary index,
+ * prepare-commit-msg and commit-msg on the message, post-commit after the ref moved) through native `git hook run`, so a hook is never
+ * bypassed; a failing hook parks `commit_hook_failed` (its output named), and a hook (or a clean filter, or a concurrent write) that makes the TREE
+ * differ from the reviewed candidate parks `commit_tree_mismatch`: the id of the written tree (what a checkout of it yields, smudge
+ * filters applied) must equal X before the ref moves. No act marker
  * is needed: a crash after the ref moved leaves HEAD on its one child of the merge base, which the next run ADOPTS; a crash before
  * leaves only a temporary file.
  * -> null (nothing to create: adopt-or-park) | a parked / not_applied verdict | undefined (created; bind it)
@@ -813,6 +836,106 @@ function liveRefusal(s) {
   if (!live) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone: nothing is committed' };
   const why = actRefusal(live, s.candidate);
   return why ? { outcome: 'waiting', code: 'publish_proof_not_holding', reason: `${why} (B59): nothing is committed` } : null;
+}
+
+/**
+ * Run the repository's hook `name` the way `git commit` does (native `git hook run`: core.hooksPath and every configured hook are
+ * honoured). -> { ok } | { ok: false, output }. Anything but exit 0 is a failure, a Git without `git hook` (older than 2.36) included:
+ * a hook is never skipped.
+ */
+function runHook(cwd, env, name, args = []) {
+  // no per-hook timeout: a mandatory hook is the repository's own work (it may run a test suite); only the child's own bound applies (D10)
+  const r = spawnSync('git', ['-C', cwd, 'hook', 'run', '--ignore-missing', name, '--', ...args], { env: { ...env, GIT_EDITOR: ':' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }); // GIT_EDITOR=: as `git commit -m` sets it
+  const tail = (x) => String(x ?? '').trim().slice(-600);
+  if (r.status === 0) return { ok: true };
+  return { ok: false, output: tail(r.stderr) || tail(r.stdout) || `${name} exited ${r.status ?? r.signal ?? r.error?.code}` };
+}
+
+const CONVERTING = ['filter', 'ident', 'eol', 'text', 'crlf', 'working-tree-encoding'];
+
+/**
+ * The tree is written and measured under every attribute file of this checkout, but a fresh checkout has only the committed ones. For
+ * each changed regular file, a conversion must come from rules the commit carries: where the file is STORED differently from its
+ * work-tree bytes, or the committed rules convert it, its attributes here (ignored, `info/attributes`, global and system files
+ * included) must equal what the tree alone resolves, asked of Git in an empty repository over the same objects. -> a reason, or null.
+ */
+function outsideConversion(s, tree, changed) {
+  const dir = mkdtempSync(join(tmpdir(), 'ship-attr-'));
+  try {
+    const run = (args, env = CHILD_ENV(), input) => spawnSync('git', ['-C', s.worktree, ...args], { env, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+    const unreadable = 'the attribute rules behind the stored files could not be read: nothing is committed';
+    const wanted = new Set(changed);
+    const listed = run(['ls-tree', '-r', '-z', tree]);
+    if (listed.status !== 0) return unreadable;
+    const stored = new Map();
+    for (const line of listed.stdout.split('\0')) {
+      const tab = line.indexOf('\t'), path = line.slice(tab + 1), [mode, , oid] = line.slice(0, tab).split(' ');
+      if (tab >= 0 && wanted.has(path) && mode.startsWith('100')) stored.set(path, oid);
+    }
+    if (!stored.size) return null;
+    const objects = run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']);
+    const format = run(['rev-parse', '--show-object-format']);
+    const bare = join(dir, 'bare');
+    const index = join(dir, 'index');
+    const indexed = { ...CHILD_ENV(), GIT_INDEX_FILE: index };
+    if (objects.status !== 0 || format.status !== 0 || run(['init', '-q', '--bare', '--template=', `--object-format=${format.stdout.trim()}`, bare]).status !== 0
+      || run(['read-tree', tree], indexed).status !== 0) return unreadable;
+    const input = [...stored.keys()].map((p) => `${p}\0`).join('');
+    const here = run(['check-attr', '-z', '--stdin', ...CONVERTING], indexed, input);
+    const co = join(dir, 'co'); // the empty repository's own work tree
+    mkdirSync(co);
+    const empty = (args, opts) => spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${co}`, '--literal-pathspecs', ...args],
+      { cwd: co, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts });
+    const alone = empty(['check-attr', '--cached', '-z', '--stdin', ...CONVERTING], { encoding: 'utf8', input });
+    if (here.status !== 0 || alone.status !== 0) return unreadable;
+    const byPath = (out) => {
+      const m = new Map(), f = out.split('\0');
+      for (let i = 0; i + 2 < f.length; i += 3) m.set(f[i], { ...m.get(f[i]), [f[i + 1]]: f[i + 2] });
+      return m;
+    };
+    const live = byPath(here.stdout), committed = byPath(alone.stdout), hidden = [];
+    for (const [path, oid] of stored) {
+      const a = live.get(path), b = committed.get(path);
+      if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
+      // Harmless only when, under the committed rules alone, the blob checks out as these bytes and they store it again. A differing filter
+      // may be configured only here, which that check cannot see: then the file must also be stored raw, with nothing committed converting it.
+      const same = () => empty(['checkout-index', '--', path], {}).status === 0 && readFileSync(join(co, path)).equals(readFileSync(join(s.worktree, path)))
+        && empty(['add', '--renormalize', '--', path], {}).status === 0 && empty(['ls-files', '-s', '-z', '--', path], { encoding: 'utf8' }).stdout.split(' ')[1] === oid;
+      const raw = () => run(['hash-object', '--no-filters', '--', path]).stdout.trim() === oid
+        && CONVERTING.every((k) => b?.[k] === 'unspecified' || b?.[k] === 'unset'); // `-attr` converts nothing
+      if (!((a?.filter === b?.filter || raw()) && same())) hidden.push(path);
+    }
+    return hidden.length ? `${hidden.slice(0, 5).join(', ')} is converted differently here than by the attribute rules the commit carries (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed` : null;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/**
+ * A changed `.gitattributes` can change how UNCHANGED files check out (a smudge filter, eol, text, ident), which the candidate (the changed
+ * paths only) does not cover. Compared from the trees themselves (`git check-attr --source`): -> a reason when any path outside the
+ * delta resolves different checkout attributes in `tree` than at the merge base, or when that cannot be established; null otherwise.
+ */
+function attributeDrift(s, tree) {
+  const g = (args, input) => spawnSync('git', ['-C', s.worktree, ...args], { env: CHILD_ENV(), encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+  const diff = g(['diff-tree', '-r', '--name-only', '-z', '--no-renames', s.merge_base, tree]);
+  if (diff.status !== 0) return 'the changed paths of the tree could not be read: nothing is committed';
+  const changed = diff.stdout.split('\0').filter(Boolean), isChanged = new Set(changed);
+  const hidden = outsideConversion(s, tree, changed);
+  if (hidden) return hidden;
+  if (!changed.some((p) => p === '.gitattributes' || p.endsWith('/.gitattributes'))) return null;
+  const all = g(['ls-tree', '-r', '-z', '--name-only', tree]);
+  if (all.status !== 0) return 'the tree could not be listed: nothing is committed';
+  const input = all.stdout;
+  const attrs = (src) => {
+    const r = g(['check-attr', `--source=${src}`, '-z', '--stdin', ...CONVERTING], input);
+    if (r.status !== 0) return null;
+    const m = new Map(), f = r.stdout.split('\0');
+    for (let i = 0; i + 2 < f.length; i += 3) m.set(f[i], `${m.get(f[i]) ?? ''}${f[i + 1]}=${f[i + 2]};`);
+    return m;
+  };
+  const before = attrs(s.merge_base), after = attrs(tree);
+  if (!before || !after) return 'a .gitattributes change cannot be compared with the base on this Git (git check-attr --source): nothing is committed';
+  const moved = [...after.keys()].filter((p) => !isChanged.has(p) && before.get(p) !== after.get(p));
+  return moved.length ? `the .gitattributes change alters how unchanged files check out (${moved.slice(0, 5).join(', ')}): a checkout of the commit would not give the reviewed bytes, nothing is committed` : null;
 }
 
 function createCommit(s) {
@@ -833,20 +956,59 @@ function createCommit(s) {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
     const g = (args, timeout = 60000) => authGit(s.worktree, args, { timeout, env });
     if (g(['read-tree', s.merge_base]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
+    // core.fileMode=false: the exec bit lives only in the index (`update-index --chmod`), so the real index's modes are the reviewed ones
+    if (git(s.worktree, ['config', '--bool', 'core.fileMode'], 30000).stdout.trim() === 'false') {
+      const modes = (r) => new Map(r.stdout.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, 6)]));
+      const real = modes(git(s.worktree, ['ls-files', '-s', '-z'], 60000));
+      for (const [p, mode] of modes(g(['ls-files', '-s', '-z']))) {
+        const want = real.get(p);
+        if (want && want !== mode && /^100(644|755)$/.test(want) && /^100/.test(mode) && g(['update-index', `--chmod=${want === '100755' ? '+' : '-'}x`, '--', p]).status !== 0) return park('commit_failed', `git could not set the mode of ${p}`);
+      }
+    }
+    const pre = runHook(s.worktree, env, 'pre-commit'); // the hook sees the temporary index, as it would the real one in `git commit`
+    if (!pre.ok) return park('commit_hook_failed', `the repository's pre-commit hook failed (nothing is committed; fix the cause, then change a candidate file or the run to retry): ${pre.output}`);
     const tree = g(['write-tree']);
     if (tree.status !== 0 || !OID.test(tree.stdout.trim())) return park('commit_failed', 'git could not write the tree');
-    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed while the commit was built: nothing is committed');
-    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-m', s.message], { timeout: 60000, env: CHILD_ENV() });
+    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed while the commit was built (a hook or a concurrent write): nothing is committed');
+    // the WRITTEN tree, not only the work tree, must be the reviewed candidate (a clean filter storing other bytes, a hook's `git add`, a write between the checks)
+    const stored = (() => { try { return baseTreeCandidate(s.worktree, s.candidate_state, s.exclusions, tree.stdout.trim()); } catch (e) { return { reason: e.message }; } })();
+    if (!same(stored)) return park('commit_tree_mismatch', `the tree to commit has candidate ${stored?.candidate_id ?? `unreadable (${String(stored?.reason ?? '').slice(0, 200)})`}, the reviewed candidate is ${s.candidate}: nothing is committed (a clean filter, line-ending conversion or hook changed the stored bytes: normalise the file the way the repository's attributes store it, then review it again)`);
+    const drift = attributeDrift(s, tree.stdout.trim());
+    if (drift) return park('commit_tree_mismatch', drift);
+    const msgFile = join(dir, 'COMMIT_EDITMSG');
+    writeFileSync(msgFile, s.message.endsWith('\n') ? s.message : `${s.message}\n`);
+    for (const [name, args] of [['prepare-commit-msg', [msgFile, 'message']], ['commit-msg', [msgFile]]]) {
+      const h = runHook(s.worktree, env, name, args);
+      if (!h.ok) return park('commit_hook_failed', `the repository's ${name} hook failed (nothing is committed): ${h.output}`);
+    }
+    const after = g(['write-tree']); // the temporary index becomes the real one: a message hook must not have staged anything
+    if (after.status !== 0 || after.stdout.trim() !== tree.stdout.trim()) return park('commit_tree_mismatch', 'a commit-message hook changed what is staged: nothing is committed');
+    const message = readFileSync(msgFile, 'utf8');
+    if (!message.trim()) return park('commit_hook_failed', 'a commit-message hook left the message empty: nothing is committed');
+    if (!same(candidate())) return park('awaiting_commit', 'the work tree changed during the commit hooks: nothing is committed');
+    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
     const oid = made.stdout.trim();
     if (made.status !== 0 || !OID.test(oid)) return park('commit_failed', `git commit-tree failed: ${String(made.stderr).trim().slice(0, 300)}`);
-    // the branch moves by compare-and-swap FIRST (a refused move leaves the real index untouched), then the real index follows the new
-    // HEAD (the work tree already IS that content). A crash or failure between them leaves an index that lags HEAD, which the next run
-    // heals (healIndex) before it binds the content
+    // HEAD must still be this branch and the index must accept the commit BEFORE the ref moves (a held index lock, or staged content that
+    // conflicts, stops here). The branch moves by compare-and-swap (a moved branch refuses it), then the index follows (syncIndex).
+    const sym = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000);
+    if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
+    const fits = syncIndex(s, oid, true);
+    if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
+    const marker = pendingIndex(s);
+    const before = stagedDigest(s);
+    if (!before) return park('commit_failed', 'the index could not be read: nothing is committed');
+    try { writeFileSync(marker, `${oid} ${before}\n`, { flush: true }); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
     const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
-    if (git(s.worktree, ['reset', '-q'], 60000).status !== 0) return park('commit_failed', 'the commit was made but git could not update the index: the next run retries it');
+    const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
+    if (on.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the commit was made, but the work tree left ${s.branch}: its index is not written`);
+    const synced = syncIndex(s, oid);
+    if (synced.status !== 0) return park('commit_failed', `the commit was made but the index could not follow (the next run retries it): ${String(synced.stderr).trim().slice(0, 200)}`);
+    rmSync(marker, { force: true });
+    runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
     return undefined;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

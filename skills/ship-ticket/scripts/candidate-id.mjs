@@ -32,19 +32,21 @@ function parseArgs(argv) {
   let base;
   const excludes = new Set();
   let listEntries = false;
+  let tree = null;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--repo') repo = argv[++index];
     else if (arg === '--base') base = argv[++index];
     else if (arg === '--exclude') excludes.add(argv[++index]);
+    else if (arg === '--tree') tree = argv[++index]; // ASTF-159: measure a TREE object (what a checkout of it yields) instead of the work tree
     else if (arg === '--entries') listEntries = true; // additive, read-only: also list the entries the hash covers
     else fail(`unknown or incomplete argument: ${arg}`);
   }
 
-  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>] [--entries]');
+  if (!base) fail('usage: candidate-id.mjs --repo <path> --base <ref> [--exclude <repo-relative-path>] [--entries] [--tree <oid>]');
   if ([repo, base, ...excludes].some((value) => value === undefined)) fail('an option is missing its value');
-  return { repo: resolve(repo), base, excludes, listEntries };
+  return { repo: resolve(repo), base, excludes, listEntries, tree };
 }
 
 /** Split a NUL-delimited git output Buffer into non-empty Buffers. */
@@ -68,7 +70,7 @@ function toRepoPath(root, input) {
   return rel.split(sep).join('/');
 }
 
-const { repo, base, excludes: rawExcludes, listEntries } = parseArgs(process.argv.slice(2));
+const { repo, base, excludes: rawExcludes, listEntries, tree } = parseArgs(process.argv.slice(2));
 const root = git(repo, ['rev-parse', '--show-toplevel']).trim();
 const mergeBase = git(root, ['merge-base', 'HEAD', base]).trim();
 const excludes = new Set([...rawExcludes].map((item) => {
@@ -84,10 +86,10 @@ const excludes = new Set([...rawExcludes].map((item) => {
  */
 const isExcluded = (repoPath) => [...excludes].some((e) => repoPath === e || repoPath.startsWith(e.replace(/\/$/, '') + '/'));
 
-const tracked = splitNul(git(root, [
-  'diff', '--name-only', '-z', '--no-renames', mergeBase, '--',
-], null));
-const untracked = splitNul(git(root, [
+const tracked = splitNul(git(root, tree
+  ? ['diff-tree', '-r', '--name-only', '-z', '--no-renames', mergeBase, tree, '--']
+  : ['diff', '--name-only', '-z', '--no-renames', mergeBase, '--'], null));
+const untracked = tree ? [] : splitNul(git(root, [
   'ls-files', '--others', '--exclude-standard', '-z', '--',
 ], null));
 
@@ -99,6 +101,7 @@ for (const pathBuffer of [...tracked, ...untracked]) {
 
 const entries = [...pathMap.entries()]
   .sort((left, right) => Buffer.compare(left[1], right[1]));
+const fileModeHonoured = spawnSync('git', ['-C', root, 'config', '--bool', 'core.fileMode'], { encoding: 'utf8' }).stdout.trim() !== 'false';
 const hash = createHash('sha256');
 hash.update('ship-ticket-candidate-v1\0');
 
@@ -110,7 +113,18 @@ for (const [repoPath, pathBuffer] of entries) {
   let mode = '0';
   let content = Buffer.from('tombstone');
 
-  try {
+  if (tree) {
+    // ASTF-159: the content a checkout of the tree would write (smudge filters applied), so a clean filter that stores other
+    // bytes than the work tree held is seen: the id equals the work tree's only when the stored object round-trips to it
+    const line = git(root, ['ls-tree', '-z', tree, '--', repoPath], null);
+    if (line.length) {
+      const [meta] = line.toString('utf8').split('\t', 1);
+      const [m, type, oid] = meta.split(' ');
+      if (type === 'commit') { kind = 'submodule'; mode = '160000'; content = Buffer.from(oid); }
+      else if (m === '120000') { kind = 'symlink'; mode = '120000'; content = git(root, ['cat-file', 'blob', oid], null); }
+      else { kind = 'file'; mode = m === '100755' ? '100755' : '100644'; content = git(root, ['cat-file', '--filters', `--path=${repoPath}`, oid], null); }
+    }
+  } else try {
     const stat = lstatSync(absolute);
     if (stat.isSymbolicLink()) {
       kind = 'symlink';
@@ -119,6 +133,13 @@ for (const [repoPath, pathBuffer] of entries) {
     } else if (stat.isFile()) {
       kind = 'file';
       mode = (stat.mode & 0o111) === 0 ? '100644' : '100755';
+      // core.fileMode=false (Windows, some mounts): Git ignores the file system's exec bit and keeps the recorded mode, so the id uses
+      // the mode Git will record: the index's (`update-index --chmod` sets it there), else the merge base's, else 100644
+      if (!fileModeHonoured) {
+        const staged = git(root, ['--literal-pathspecs', 'ls-files', '-s', '-z', '--', repoPath], null).toString('utf8').split(' ', 1)[0];
+        const known = staged || git(root, ['ls-tree', '-z', mergeBase, '--', repoPath], null).toString('utf8').split(' ', 1)[0];
+        mode = known === '100755' || known === '100644' ? known : '100644';
+      }
       content = readFileSync(absolute);
     } else if (stat.isDirectory()) {
       const submoduleStatus = git(absolute, ['status', '--porcelain']);
