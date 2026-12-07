@@ -787,20 +787,28 @@ function approvedPlan(t, S) {
 const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
 
 /**
- * The record that an index update is PENDING: the commit's id in this work tree's Git directory, written before the branch moves and
- * removed once the index has followed. Only then is a lagging index the Engine's to bring forward; at any other time an index that
- * differs from HEAD is somebody's staging.
+ * The record that an index update is PENDING: the commit's id and what the index staged then, in this work tree's Git directory, written
+ * before the branch moves and removed once the index has followed. Only an index still exactly as recorded is the Engine's to bring
+ * forward; an index that differs is somebody's staging.
  */
 function pendingIndex(s) {
   const r = git(s.worktree, ['rev-parse', '--path-format=absolute', '--git-path', 'ship-index-pending'], 30000);
   return r.status === 0 ? r.stdout.trim() : null;
 }
+/** What the index stages (entries, modes, flags; not Git's stat cache). */
+function stagedDigest(s) {
+  const r = git(s.worktree, ['ls-files', '-s', '-v', '-z'], 60000);
+  return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
+}
 /** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. */
 function healIndex(s, h) {
   const marker = pendingIndex(s);
-  let oid = null;
-  try { oid = readFileSync(marker, 'utf8').trim(); } catch { return; }
-  if (oid === h.head && h.parents.length === 1 && h.parents[0] === s.merge_base && syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
+  let oid, staged;
+  try { [oid, staged] = readFileSync(marker, 'utf8').trim().split(' '); } catch { return; }
+  if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
+  if (stagedDigest(s) !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
+  if (git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000).stdout.trim() !== `refs/heads/${s.branch}`) return;
+  if (syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
 }
 
 /**
@@ -885,7 +893,7 @@ function outsideConversion(s, tree, changed) {
       const a = live.get(path), b = committed.get(path);
       if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
       const raw = run(['hash-object', '--no-filters', '--', path]);
-      if (raw.status !== 0 || raw.stdout.trim() !== oid || CONVERTING.some((k) => b?.[k] !== 'unspecified')) hidden.push(path);
+      if (raw.status !== 0 || raw.stdout.trim() !== oid || CONVERTING.some((k) => b?.[k] !== 'unspecified' && b?.[k] !== 'unset')) hidden.push(path); // `-attr` converts nothing
     }
     return hidden.length ? `${hidden.slice(0, 5).join(', ')} is converted differently here than by the attribute rules the commit carries (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed` : null;
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -980,7 +988,7 @@ function createCommit(s) {
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
     const marker = pendingIndex(s);
-    try { writeFileSync(marker, `${oid}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
+    try { writeFileSync(marker, `${oid} ${stagedDigest(s)}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
     const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write

@@ -10,6 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync, realpathSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -470,6 +471,7 @@ test('ASTF-153: a work tree that is NOT the reviewed candidate is never committe
 });
 
 const hookFile = (w, name) => { const f = join(w.wt, '.git', 'hooks', name); mkdirSync(dirname(f), { recursive: true }); return f; };
+const stagedDigest = (wt) => createHash('sha256').update(spawnSync('git', ['-C', wt, 'ls-files', '-s', '-v', '-z'], { encoding: 'utf8' }).stdout).digest('hex');
 const putHook = (w, name, body) => writeFileSync(hookFile(w, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
 const waitCause = (dir) => Object.values(journal(dir).ops).find((o) => o.op === 'commit')?.wait?.cause;
 
@@ -602,7 +604,7 @@ test('ASTF-153: a crash after the branch moved but before the index followed is 
   const newTree = sh(w.wt, 'write-tree');
   const oid = sh(w.wt, 'commit-tree', newTree, '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); // back to an index at the merge base, work tree untouched
-  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid}\n`); // the Engine recorded the pending index update
+  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid} ${stagedDigest(w.wt)}\n`); // the Engine recorded the pending index update
   sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
   assert.notEqual(sh(w.wt, 'status', '--porcelain'), '', 'the index lags HEAD');
   const J = await settleAll(w.dir);
@@ -618,7 +620,7 @@ test('ASTF-159: a crash after the branch moved with part of the work already sta
   sh(w.wt, 'add', '-A');
   const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); sh(w.wt, 'add', 'src/T1.txt');
-  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid}\n`); // the Engine recorded the pending index update
+  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid} ${stagedDigest(w.wt)}\n`); // the Engine recorded the pending index update
   sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
   const J = await settleAll(w.dir);
   assert.equal(J.ship_ready.T1.publication.commit, oid);
@@ -629,6 +631,20 @@ test('ASTF-159: with no index update pending, a staged revert is left as the use
   const w = pubWorld(t, { commit: false });
   sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: Widget: add a');
   sh(w.wt, 'rm', '-q', '--cached', 'src/T1.txt');
+  const staged = sh(w.wt, 'ls-files', '--stage');
+  await runTicks(w.dir, 3);
+  assert.equal(sh(w.wt, 'ls-files', '--stage'), staged);
+  assert.equal(pushes(w.dir).length, 0);
+});
+
+test('ASTF-159: a pending record left behind never writes over staging done since', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '-A');
+  const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
+  sh(w.wt, 'reset', '-q');
+  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid} ${stagedDigest(w.wt)}\n`);
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
+  sh(w.wt, 'read-tree', 'HEAD'); sh(w.wt, 'rm', '-q', '--cached', 'src/T1.txt'); // followed, then the user staged a removal
   const staged = sh(w.wt, 'ls-files', '--stage');
   await runTicks(w.dir, 3);
   assert.equal(sh(w.wt, 'ls-files', '--stage'), staged);
