@@ -114,7 +114,9 @@ test('verify:mutation selects exactly what mutationTest() requires of a title (t
 test('the verify:mutation shards are the definition plus a shard flag, and CI runs all three', () => {
   const root = join(import.meta.dirname, '..', '..', '..', '..');
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
+  assert.ok(scripts['verify:mutation'].includes('--env-file=scripts/verify-mutation.env') && scripts['verify:mutation'].includes(' "skills/'), 'the definition carries its env file and its globs');
   for (const i of [1, 2, 3]) assert.equal(scripts[`verify:mutation:shard${i}`], scripts['verify:mutation'].replace('"skills/', `--test-shard=${i}/3 "skills/`), `shard ${i}`);
+  for (const i of [1, 2, 3]) assert.ok(scripts[`verify:mutation:shard${i}`].includes(`--test-shard=${i}/3 "skills/`) && scripts[`verify:mutation:shard${i}`] !== scripts['verify:mutation'], `shard ${i} really carries its flag`);
   const yml = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
   const job = yml.slice(yml.indexOf('\n  mutation:'), yml.indexOf('\n  exhaustive:'));
   assert.ok(job.includes('npm run verify:mutation:shard${{ matrix.shard }}') && job.includes("shard: ['1', '2', '3']"), 'CI runs every mutation shard');
