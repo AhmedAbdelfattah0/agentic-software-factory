@@ -603,7 +603,7 @@ process.stdin.on('end', () => {
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED',
     security_outcome: 'PASS', findings: [], overflow: false, outcome: 'PASS',
-    ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: 'PASS', evidence: 'necessary technical work for the approved objective' })) } : {}) };
+    ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: require('fs').existsSync(require('path').join(__dirname, 'fail-rows')) ? 'FAIL' : 'PASS', evidence: 'the purpose judged against the approved objective' })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
   else if (leg === 'reconcile') {
     const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
@@ -1131,6 +1131,118 @@ test('Codex-2: the supervisor launches gate prove on a supervised earlyChecks ru
     for (const o of ops()) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000));
   }
   assert.ok(ops().some(o => o.op === 'gate.prove'), `the supervisor launched gate prove: ${J(ops().map(o => [o.op, o.state, o.result?.outcome]))}`);
-  for (let i = 0; i < 3; i++) { await sup.tick(so, deps); for (const o of ops()) if (o.pgid) await waitUntil(() => groupGone(o.pgid), 60000); }
+  let last;
+  for (let i = 0; i < 3; i++) { last = await sup.tick(so, deps); for (const o of ops()) if (o.pgid) await waitUntil(() => groupGone(o.pgid), 60000); }
   assert.ok(!ops().some(o => o.op.startsWith('review.')), `no reviewer leg after a failing prove: ${J(ops().map(o => o.op))}`);
+  const p = ops().find(o => o.op === 'gate.prove');
+  assert.equal(p.result?.outcome === 'ran' && p.result?.code === 'proved', false, `the prove op recorded its failure: ${J(p.result)}`);
+  assert.ok(last.out.tickets['T-1']?.parked, `the ticket parks visibly: ${J(last.out.tickets)}`);
+});
+
+
+// ------------------------------------------------------------------ delta review 3 (D1-D5, Codex 2-5)
+
+test('D1: a prove refusal is scoped to the proof it rejected: after a later passing prove on changed work, a deviation\'s next names gate prove again', { skip: WIN_SKIP }, (t) => {
+  const fx = earlyRun(t, { a: { write: { 'src/a.txt': 'SECRET-abc' } }, late: { write: { 'src/late.txt': 'x' } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('prove', {}).status, 2, 'the declared secrets check fails');
+  fx.behave({ a: { write: { 'src/a.txt': 'clean' } }, late: { write: { 'src/late.txt': 'x' } } });
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'changed'); // the work changes: node a drifts and re-runs clean
+  ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(deviate(fx, { id: 'dev-d1', node: 'a', paths: ['src/late.txt'], brief: prompt(fx, 'late') }));
+  const n = driveNext(fx).next;
+  assert.equal(n.command?.cmd, 'gate prove', `the old refusal of another proof does not latch: ${J(n)}`);
+});
+
+test('D4: on an earlyChecks run next schedules gate prove before a generation\'s fresh review (generation precedence kept)', { skip: WIN_SKIP }, async (t) => {
+  const fx = earlyRun(t, { a: { write: { 'src/a.txt': 'a1' } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  const last = join(fx.root, 'drive-d4.json');
+  writeFileSync(last, fx.cli('drive').stdout);
+  const st = fx.cli('status').out;
+  writeFileSync(join(fx.repo, 'src', 'b-new.txt'), 'the generation\'s change'); // the candidate the prove has not seen
+  fx.editState((S) => { S.succession = { g: 1, generations: [{ g: 1, kind: 'correction', review_required: true, renewed: {} }] }; });
+  const { readRun, nextStep } = await fx.runModule('engine-accepted.mjs');
+  const n = nextStep(await readRun({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1', lastFile: last, statusFn: async () => st }));
+  assert.equal(n.command?.cmd, 'gate prove', J(n));
+});
+
+test('Codex-4: a resolved deviation refusal never masks a newer refusal of the same gate', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } } },
+    config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', 'process.exit(require("node:fs").existsSync(process.env.PROOF_FLAG ?? "") ? 1 : 0)'] } } } });
+  fx.env.PROOF_FLAG = join(fx.root, 'proof-fails');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(deviate(fx, { id: 'dev-m', node: 'a', paths: ['src/m.txt'] }));
+  refused(fx.gate('ship-ready', {}), 'deviation_unreviewed');
+  refused(fx.gate('ship-ready', {}), 'deviation_unreviewed'); // a no-progress pair of the now-resolved cause
+  ok(fx.gate('review', review(fx, 'rx-dev-dev-m', ['dev-m'])));
+  writeFileSync(fx.env.PROOF_FLAG, '');
+  const newer = fx.gate('ship-ready', {});
+  assert.equal(newer.status, 2);
+  const n = driveNext(fx).next;
+  assert.deepEqual([n.action, n.facts?.key?.code], ['stop', newer.out.code], `the newer refusal is the one named: ${J(n)}`);
+});
+
+test('D2: a deviation path equal to another node\'s declared write is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/gen'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/gen/x.txt': 'b' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const r = refused(deviate(fx, { id: 'dev-gen', node: 'a', paths: ['src/gen'] }), 'deviation_invalid');
+  assert.match(r.out.reasons.join(' '), /node b/);
+});
+
+test('D3: "already owned" uses the runtime predicate and the paths a deviation actually added', { skip: WIN_SKIP }, (t) => {
+  // an exact deviation path never owns a descendant: a report for one is a request
+  const sub = extraFile(t, { a: { write: { 'src/a.txt': 'a1' }, report: { needs_outside_ownership: ['src/newdir/x.txt'] } } });
+  ok(sub.cli('init', { dag: sub.dagFile }));
+  ok(deviate(sub, { id: 'dev-nd', node: 'a', paths: ['src/newdir'] }));
+  sub.cli('drive');
+  assert.deepEqual(sub.readState().nodes.a.deviation_request, { paths: ['src/newdir/x.txt'], cause: 'needs_outside_ownership' });
+  // a deviation that only listed an approved path added nothing: a first report of that path is no repeat
+  const own = extraFile(t, { a: { write: { 'src/a.txt': 'a1' } }, w: { write: { 'src/a.txt': 'w' } } });
+  ok(own.cli('init', { dag: own.dagFile }));
+  ok(deviate(own, { id: 'dev-own', node: 'a', paths: ['src/a.txt'], brief: prompt(own, 'w') }));
+  own.behave({ a: { write: { 'src/a.txt': 'a1' }, report: { needs_outside_ownership: ['src/a.txt'] } }, w: { write: { 'src/a.txt': 'w' } } });
+  own.cli('drive');
+  assert.equal(own.readState().nodes.a.deviation_request, undefined);
+});
+
+test('Codex-2: on a supervised run a FAIL row hands the ticket to the owner (authority Block releases the marker); the owner\'s RETRY on changed work then opens the original; no reviewer is re-run for the refused execution', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
+    nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/extra.txt': 'helper' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  assert.equal(fx.cli('drive').status, 2);
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  writeFileSync(join(fx.root, 'fail-rows'), ''); // the primary judges the deviation outside the objective
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '7'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
+  const Jd = () => { try { return JSON.parse(readFileSync(join(so.stateDir, SUP_WAVE, 'journal.json'), 'utf8')); } catch { return null; } };
+  const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  for (let i = 0; i < 20 && !Jd()?.blocked?.['T-1']; i++) { await sup.tick(so, deps); for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000)); }
+  const b = Jd()?.blocked?.['T-1'];
+  assert.deepEqual([b?.code, b?.needs], ['authority_required', 'RETRY'], J(Jd()?.blocked));
+  const S = fx.readState(), failed = S.review_chain.findLast(r => r.kind === 'original');
+  assert.deepEqual(failed.deviation_failed, [S.deviations[0].id]);
+  // the refused execution's reviewers are never re-run (the cached artifacts are the only submission)
+  assert.equal(Object.values(Jd().ops).filter(o => o.op === 'review.primary').length, 1);
+  // the owner: changed work, a RETRY, the review (the Block released the supervision marker)
+  writeFileSync(join(fx.repo, 'src', 'extra.txt'), 'the owner-approved helper');
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-owner', predecessor: failed.review_execution, authorized_by: 'owner' });
+  ok(fx.gate('review', review(fx, 'rx-owner', [S.deviations[0].id])));
 });
