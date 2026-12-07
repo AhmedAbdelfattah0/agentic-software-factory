@@ -44,15 +44,16 @@ const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e)
 
 // The git shim is /bin/sh so that only push and ls-remote (the first non-dash argument) pay for a node process; every other
 // git call, candidate identity's included, execs the real git. exec keeps the pid and the parent the node part signals.
+const shWord = (s) => `'${s.replaceAll("'", `'\\''`)}'`; // one shell word, whatever the temp path holds
 const GIT_SHIM = (realGit, node, log) => `#!/bin/sh
 for a in "$@"; do
   case "$a" in
     -*) ;;
-    push|ls-remote) exec '${node}' '${log}' "$@" ;;
+    push|ls-remote) exec ${shWord(node)} ${shWord(log)} "$@" ;;
     *) break ;;
   esac
 done
-exec '${realGit}' "$@"
+exec ${shWord(realGit)} "$@"
 `;
 // Its node part: every push/ls-remote ATTEMPT is logged; `pub.kill_after` = { push: n, 'ls-remote': n } SIGKILLs the parent
 // (the publication child) right after the n-th such REAL command completed: the effect happened, its response is lost.
@@ -752,17 +753,17 @@ function verdict(w, J, label) {
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
 }
-// The representative hits, chosen BY OPERATION: [hit, the newest journal op when that kill lands]. Early hits reach only
-// the commit and a push that is still waiting out the fake outage; the push and the PR create act at later launches.
+// The representative hits, [hit, the newest journal op when that kill lands]: the first two hits of every boundary (the
+// commit, and the first push) PLUS the later hits where the push and the PR create act, which the first two never reach.
 const REPRESENTATIVE = {
-  'after-tick-start': [[4, 'push'], [5, 'pr']], // the push / the PR create happened and nothing recorded it
-  'after-intent': [[2, 'push'], [3, 'pr']],
+  'after-tick-start': [[1, undefined], [2, 'commit'], [4, 'push'], [5, 'pr']], // 4, 5: the effect happened, nothing recorded it
+  'after-intent': [[1, 'commit'], [2, 'push'], [3, 'pr']],
   'after-commit-record': [[1, 'commit']],
   'after-wait-record': [[1, 'push']],
-  'after-receipt': [[1, 'commit'], [3, 'push']],
-  'after-pid': [[1, 'commit'], [3, 'push']],
-  'after-release': [[3, 'push'], [4, 'pr']], // the effectful child is running
-  'after-acted': [[3, 'push'], [4, 'pr']],
+  'after-receipt': [[1, 'commit'], [2, 'push']],
+  'after-pid': [[1, 'commit'], [2, 'push']],
+  'after-release': [[1, 'commit'], [2, 'push'], [3, 'push'], [4, 'pr']], // the effectful child is running
+  'after-acted': [[1, 'commit'], [2, 'push'], [3, 'push'], [4, 'pr']],
 };
 const newestOp = (dir) => Object.values(journal(dir)?.ops ?? {}).at(-1)?.op;
 /** Kill the supervisor at the representative hits (every hit of every boundary when `every`), and the publication child at every kill point. */
@@ -799,8 +800,8 @@ async function crashMatrix(t, every) {
   for (const b of SUP_BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`supervisor kills per boundary: ${JSON.stringify(landed)}; ends: ${JSON.stringify(ends)}`);
 }
-// Representative (every OS): kills around the commit, the acting push and the PR create, and every child kill point.
-test('kill -9 at representative commit, push and PR hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, false));
+// Representative (every OS): the first two hits, the acting push and PR create, and every child kill point.
+test('kill -9 at the first two hits and the acting push and PR hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, false));
 // Exhaustive (Linux, when the publication code changes): every hit of every boundary.
 exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, true));
 

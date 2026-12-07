@@ -47,7 +47,8 @@ async function killWorld(dir) {
   // the killed launchers' groups must be gone before their directory is removed. A killed leader stays a zombie until
   // this process's event loop reaps it, so the wait must yield (a synchronous sleep loop always ran out its 5 s).
   const ops = (() => { try { return Object.values(journal(dir)?.ops ?? {}); } catch { return []; } })();
-  for (const o of ops) if (o.pgid) await waitFor(() => !alive(o.pgid), `group ${o.pgid} gone`, { ms: 5000 }).catch(() => {});
+  const until = Date.now() + 5000; // one bound for the whole world
+  await waitFor(() => !ops.some((o) => o.pgid && alive(o.pgid)), 'killed groups gone', { ms: until - Date.now() }).catch(() => {});
 }
 const count = (dir, pred) => effects(dir).filter(pred).length;
 const ticks = async (dir, n, over = {}) => { let r; for (let i = 0; i < n; i++) r = await tick(opts(dir), worldDeps(dir, over)); return r; };
@@ -201,8 +202,8 @@ const BOUNDARIES = ['after-tick-start', 'after-intent', 'after-receipt', 'after-
 /** A wave whose run reaches every op kind: T1 drive -> review (FAIL) -> repair drive -> confirmation (FAIL) -> RCA -> gate rca; T2 the PASS path to gate ship-ready. */
 const FULL = () => [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: RCA_REPLY } }, { key: 'T2' }];
 const tally = (dir) => { const m = {}; for (const e of effects(dir)) { const k = `${e.ticket}:${kindOf(e)}`; m[k] = (m[k] ?? 0) + 1; } return m; };
-/** Kill the supervisor at hit 1..maxHit of every act boundary of a full wave (every hit when maxHit is Infinity). */
-async function actBoundarySweep(t, maxHit) {
+/** Kill the supervisor at hit 1..maxHit of every act boundary of a full wave (every hit when maxHit is Infinity); `also` adds {boundary: [hit, op]}. */
+async function actBoundarySweep(t, maxHit, also = {}) {
   const base = world(t, FULL());
   const B = await settleAll(base);
   const baseline = tally(base);
@@ -213,8 +214,9 @@ async function actBoundarySweep(t, maxHit) {
     assert.ok(kinds.has(k), `the wave reaches op ${k}`);
   const landed = {};
   for (const b of BOUNDARIES) {
+    const [extra, op] = also[b] ?? [];
     for (let n = 1; ; n++) {
-      if (n > maxHit) { landed[b] = n - 1; break; }
+      if (n > maxHit && n !== extra) { if (!(extra > n)) { landed[b] ??= maxHit; break; } continue; }
       const dir = world(t, FULL());
       let killed = false;
       for (let i = 0; i < 30 && !killed; i++) {
@@ -224,7 +226,9 @@ async function actBoundarySweep(t, maxHit) {
         assert.ok(killed || r.status === 0, `${b}:${n} tick ${i}: ${r.status} ${r.stderr}`);
         if (!killed && journal(dir) && (() => { const J = journal(dir); return J.ship_ready.T2 && J.blocked.T1 && !Object.values(J.ops).some(live); })()) break;
       }
+      assert.ok(killed || n !== extra, `${b}:${n} (${op}) is never reached`);
       if (!killed) { assert.ok(n > 1, `${b} is never reached`); landed[b] = n - 1; rmSync(dir, { recursive: true, force: true }); break; }
+      if (n === extra) assert.ok(Object.values(journal(dir).ops).some((o) => o.op === op && live(o)), `${b}:${n} must kill while ${op} is live`);
       const J = await settleAll(dir);
       const got = tally(dir);
       for (const [k, c] of Object.entries(got)) assert.ok(c <= (baseline[k] ?? 0), `${b}:${n}: ${k} ran ${c} times, ${baseline[k] ?? 0} without a crash`);
@@ -234,6 +238,7 @@ async function actBoundarySweep(t, maxHit) {
         assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
         assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
       }
+      if (n === extra) landed[`${b}:${op}`] = n;
       await killWorld(dir); rmSync(dir, { recursive: true, force: true });
     }
   }
@@ -241,8 +246,8 @@ async function actBoundarySweep(t, maxHit) {
   for (const b of BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`kills landed per boundary: ${JSON.stringify(landed)}`);
 }
-// Representative (every OS): the first two hits of every act boundary.
-test('kill -9 at the first two hits of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, 2));
+// Representative (every OS): the first two hits of every act boundary (both drives), plus a running and an acted review.
+test('kill -9 at the first two hits of every act boundary and a live review across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, 2, { 'after-release': [3, 'review.primary'], 'after-acted': [3, 'review.primary'] }));
 // Exhaustive (Linux, when the supervisor code changes): every hit of every act boundary.
 exhaustiveTest('exhaustive: kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, Infinity));
 
