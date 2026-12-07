@@ -1925,6 +1925,10 @@ test('ASTF-158 (recovery): through ONE run, a run cancelled before it deployed i
   const e = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { ...DEPLOY_WORLD, dispatch_conclusion: 'cancelled', dispatch_deployment: { environment: 'production', state: 'in_progress' } } });
   const re = await go(e.dir);
   assert.equal(posts(e.dir).length, 1, JSON.stringify(re.out));
+  // nor when its record of this revision was superseded (inactive): it was deployed or tried
+  const i = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { ...DEPLOY_WORLD, dispatch_conclusion: 'cancelled', dispatch_deployment: { environment: 'production', state: 'inactive' } } });
+  const ri = await go(i.dir);
+  assert.deepEqual([posts(i.dir).length, journal(i.dir).ship_ready.T1.deployment.state], [1, 'failed'], JSON.stringify(ri.out));
   // a later release of the same unit that succeeded at a revision containing the merge recovers the earlier failure; nothing is sent
   const c = await merged(t, [{ key: 'T1' }], { deployment: WF, world: { dispatch_conclusion: 'failure' } });
   await go(c.dir);

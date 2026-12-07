@@ -300,7 +300,12 @@ export async function observeDeployment(J, ctx, t) {
       const blocker = unit.find((x) => BLOCKING.has(x.state));
       if (blocker) { Object.assign(e, blocker.state === 'ambiguous' ? { state: 'needs_owner', reason: 'an earlier trigger of this environment is unresolved' } : { reason: 'trigger_waiting' }, { trigger: blocker.id }); continue; }
       const now = verifyDeployments({ gh, repo: pub.repo, sha, obligations: [env] }); // read again AFTER the run's end: a record may have appeared meanwhile
-      if (!now.unreadable && now.environments[env].reason !== 'awaiting_deployment') { Object.assign(e, now.environments[env], { trigger: tr.id }); continue; } // the record decides
+      if (!now.unreadable && (now.environments[env].reason !== 'awaiting_deployment' || now.environments[env].of_revision)) {
+        // the record decides; a superseded (inactive) record of the revision means it was deployed or tried: never re-sent
+        if (now.environments[env].of_revision && now.environments[env].reason === 'awaiting_deployment') Object.assign(e, { state: 'failed', reason: tr.reason ?? 'trigger failed', trigger: tr.id });
+        else Object.assign(e, now.environments[env], { trigger: tr.id });
+        continue;
+      }
       const again = now.unreadable ? null : await startTrigger(J, ctx, gh, t, { pub, env, decl });
       if (!again) { Object.assign(e, { reason: 'retry_waiting', trigger: tr.id }); continue; } // still owed a re-send: not the owner's yet
       tr = again;

@@ -1015,6 +1015,7 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
   const environments = {};
   for (const env of obligations) {
     let found = { state: 'pending', reason: 'awaiting_deployment' };
+    let ofRevision = false; // a record of this revision exists, whatever its state (an inactive one too): something was deployed or tried
     let records = 0; // the project's own deployment records of this environment (any revision): present means the project has a verification mechanism
     // this environment's own newest deployments (never a window shared with other environments)
     const list = readValidated(gh, 'deployments', `${R}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOY_LIST_MAX}`);
@@ -1024,6 +1025,7 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
       if (d.environment !== env || (d.task !== undefined && d.task !== 'deploy')) continue;
       records++;
       const c = contains(d);
+      if (c === true) ofRevision = true;
       if (c === null) { found = { state: 'pending', reason: 'unreadable' }; break; }
       if (!c) { // a newer deployment of another revision that is live means the merge is not what runs (a rollback that left the older one active)
         const o = readValidated(gh, 'deployment_statuses', `${R}/deployments/${d.id}/statuses?per_page=1`);
@@ -1038,7 +1040,7 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
       found = { state: st === 'success' ? 'verified' : st === 'failure' || st === 'error' ? 'failed' : 'pending', ...(st === 'success' ? {} : { reason: st ?? 'no_status' }), deployment_id: d.id, sha: d.sha };
       break;
     }
-    environments[env] = { ...found, ...(records ? { records } : {}) };
+    environments[env] = { ...found, ...(records ? { records } : {}), ...(ofRevision ? { of_revision: true } : {}) };
   }
   const all = Object.values(environments);
   return { state: all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending', revision: sha, environments };
