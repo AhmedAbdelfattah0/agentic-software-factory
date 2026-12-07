@@ -590,6 +590,13 @@ test('[D5] a ui run: another ticket parity file (.specs/design-parity/OTHER-1.md
   assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
 });
 
+test('[D5] a ui run: a file below the artifact path as a directory is still out-of-plan-path (REAPPROVAL)', { skip: WIN_SKIP }, (t) => {
+  const fx = parityRun(t, `${PARITY}/inner.md`, ['ui']);
+  const re = refused(fx.gate('reassess', {}), 'security_reapproval');
+  assert.match(J(re.out), /out-of-plan-path/);
+  assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
+});
+
 test('[D5] requiredArtifacts: ui => its exact artifact, otherwise none; accepts an array or a Set', () => {
   assert.deepEqual(requiredArtifacts(['ui'], 'T-1'), [PARITY]);
   assert.deepEqual(requiredArtifacts(new Set(['api', 'ui']), 'T-1'), [PARITY]);

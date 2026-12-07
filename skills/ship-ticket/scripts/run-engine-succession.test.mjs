@@ -209,6 +209,17 @@ test('P4-5 a corrected spec after BUILD: a correction generation and RED renewed
   assert.equal(stateOf(fx).gates.red.r.spec_digests['spec/red.test.mjs'], digestOf(readFileSync(join(fx.repo, 'spec', 'red.test.mjs'))));
 });
 
+test('P4-7 overlay rules: a candidate-changed helper is refused', { skip: SKIP }, (t) => {
+  const helperSpec = spec().replace("import { value } from '../src/impl.mjs';", "import { value } from '../src/impl.mjs';\nimport { rows as _r } from '../test/helpers/h.mjs';");
+  const { fx } = run(t, { base: { 'src/impl.mjs': IMPL_V1, 'test/helpers/h.mjs': 'export const rows = 1;\n' },
+    nodes: [{ id: 'other', writes: ['test/helpers'] }, { id: 'r', deps: ['other'], writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+      { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }],
+    behaviour: { other: { write: { 'test/helpers/h.mjs': 'export const rows = 2;\n' } }, r: { write: { 'spec/red.test.mjs': helperSpec } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive')); ok(fx.cli('drive'));
+  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_helper_dependency');
+});
+
 test('P4-7b a spec importing a file the implementation adds: Blocked without redBaseline, accepted with a designed harness', { skip: SKIP }, (t) => {
   const clientSpec = spec().replace('../src/impl.mjs', '../src/new-client.mjs');
   for (const harness of [false, true]) {
@@ -1225,35 +1236,15 @@ test('RC-TABLE the same file in four spellings reaches every overlay consumer wi
 
 // ------------------------------------------------------------------ one reader of candidate bytes (canon round 1 repair)
 
-/** A tiny git repo for direct redOverlay rows: `base` is committed, `work` is written on top; returns { repo, commit }. */
-function overlayRepo(t, base, work) {
-  const repo = tmpDir('pr4b-direct-');
-  t.after(() => rmSync(repo, { recursive: true, force: true }));
-  const git = (...a) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@e', ...a], { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-  const put = (files) => { for (const [p, c] of Object.entries(files)) { mkdirSync(join(repo, dirname(p)), { recursive: true }); writeFileSync(join(repo, p), c); } };
-  git('init', '-q'); put(base); git('add', '-A'); git('commit', '-q', '-m', 'base');
-  const commit = git('rev-parse', 'HEAD'); put(work);
-  return { repo, commit };
-}
-
-test('P4-7 overlay rules: a candidate-changed helper is refused', { skip: FS_SKIP }, async (t) => {
-  const { redOverlay } = await import('./engine-succession.mjs');
-  const helperSpec = spec().replace("import { value } from '../src/impl.mjs';", "import { value } from '../src/impl.mjs';\nimport { rows as _r } from '../test/helpers/h.mjs';");
-  const { repo, commit } = overlayRepo(t, { 'src/impl.mjs': IMPL_V1, 'test/helpers/h.mjs': 'export const rows = 1;\n' },
-    { 'test/helpers/h.mjs': 'export const rows = 2;\n', 'spec/red.test.mjs': helperSpec });
-  const S = { nodes: { other: { id: 'other', writes: ['test/helpers'], deps: [] }, r: { id: 'r', writes: ['spec/red.test.mjs'], deps: ['other'] }, impl: { id: 'impl', writes: ['src/impl.mjs'], deps: ['r'] } } };
-  const o = redOverlay(repo, S, 'r', [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }], commit, ['test/helpers/h.mjs', 'spec/red.test.mjs']);
-  assert.equal(o.code, 'red_helper_dependency', JSON.stringify(o));
-});
-
 for (const [tag, specPath, req, writes] of [['ROOT', 'red.test.cjs', './', ['red.test.cjs']], ['UP', 'spec/red.test.cjs', '../', ['spec']]])
-  test(`RD-${tag} a valid import of the repository root directory (require('${req}')) is resolved, not refused`, { skip: FS_SKIP }, async (t) => {
-    const { redOverlay } = await import('./engine-succession.mjs');
-    const { repo, commit } = overlayRepo(t, { 'index.js': 'module.exports = { value: () => 1 };\n' }, { [specPath]: `const { value } = require('${req}');\n` });
-    const S = { nodes: { r: { id: 'r', writes, deps: [] }, impl: { id: 'impl', writes: ['lib'], deps: ['r'] } } };
-    const o = redOverlay(repo, S, 'r', [{ file: specPath, name: 'fails on assertion' }], commit, [specPath]);
-    assert.equal(o.ok, true, JSON.stringify(o));
-    assert.deepEqual(o.overlay.map(x => x.path), [specPath], 'the base index.js is already in the export');
+  test(`RD-${tag} a valid import of the repository root directory (require('${req}')) is resolved, not refused`, { skip: SKIP }, (t) => {
+    const cjs = `const test = require('node:test'); const assert = require('node:assert/strict'); const { value } = require('${req}');\n`
+      + "test('fails on assertion', () => { assert.equal(value(), 2); });\n";
+    const { fx } = run(t, { base: { 'index.js': 'module.exports = { value: () => 1 };\n' }, testCommands: { unit: { ...TAP, args: ['--test', '--test-reporter=tap', specPath] } },
+      nodes: [{ id: 'r', writes, redSpecs: [{ file: specPath, name: 'fails on assertion' }] }, { id: 'impl', deps: ['r'], writes: ['lib'] }],
+      behaviour: { r: { write: { [specPath]: cjs } }, impl: { write: { 'lib/x.js': '1' } } } });
+    ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+    ok(fx.gate('red', { node: 'r', command: 'unit' }), `require('${req}') resolves the base index.js`);
   });
 
 const LSPEC = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\nimport { want } from './lib/h.mjs';\n"

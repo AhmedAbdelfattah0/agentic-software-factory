@@ -703,6 +703,22 @@ test('[I27] [I30] A2-6 the snapshot read: NUL-separated values, every scope, esc
 
 // ------------------------------------------------------------------ reassess with the flag on: S-12's ONE base check, by the snapshot
 
+test('[I28] A2-7 flag-on reassess, TICKET-B topology: a stale local main is base_moved_local before any security work, never the REAPPROVAL latch', { skip: WIN_SKIP }, (t) => {
+  const { fx, o } = secFx(t, { feature: false });
+  const oldMain = o.sha('main');
+  const tip = o.upstream(26);
+  o.fetch();
+  o.git('checkout', '-q', '-b', 'feature', 'origin/main');
+  o.git('branch', '-q', '--set-upstream-to=origin/main', 'feature');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const r = refused(fx.gate('reassess', {}), 'base_moved_local');
+  assert.deepEqual([r.out.expected, r.out.observed, r.out.judgment_point], [tip, oldMain, true]);
+  assert.equal(fx.readState().security?.reapproval, undefined, 'not latched');
+  o.git('branch', '-f', 'main', 'origin/main');
+  assert.equal(fx.gate('reassess', {}).out.code, 'reassessed', 'non-latching: the reset local base reassesses');
+});
+
 test('[I29] A2-8 flag-on reassess: a remote rewound below the pin is base_moved_remote; a merged advanced base is base_moved_local; both non-latching', { skip: WIN_SKIP }, (t) => {
   const a = secFx(t, { feature: false });
   const before = a.o.sha('main');

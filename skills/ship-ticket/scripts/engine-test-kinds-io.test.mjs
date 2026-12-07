@@ -1191,6 +1191,16 @@ test('[P4r-19] I3 (owner 2026-11-19): a moved or renamed marked test credits; a 
   const kv = verdict(kept.r, kb.record);
   assert.equal(kv.status, 'pass', JSON.stringify(kv)); assert.equal('withheld' in kv, false);
   assert.deepEqual(recordUsable(kb.record, cur(kept.r)), { ok: true, evidence: { kinds: ['negative'], items: [], unknown_markers: 0 } });
+  // RELOCATION and a cross-file replacement reach a PASS verdict, not only a credit
+  const NEW = { title: 'n [kind:negative]', status: 'passed', id: 'kind:negative' };
+  for (const [why, cand] of [['relocation', OLD], ['delete one, add one', NEW]]) {
+    const s = scenario(t, [{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/b.test.ts', cand: [cand] }]);
+    const b = build(s.r, s.text);
+    assert.deepEqual(credits(b), ['kind:negative'], why);
+    const v = verdict(s.r, b.record);
+    assert.equal(v.status, 'pass', `${why}: ${JSON.stringify(v)}`); assert.equal('withheld' in v, false, why);
+    assert.deepEqual(recordUsable(b.record, cur(s.r)), { ok: true, evidence: { kinds: ['negative'], items: [], unknown_markers: 0 } }, why);
+  }
   const rv = verdict(r7, null, { entry: { ...ENTRY, cmd: 'node_modules/.bin/jest' } });
   assert.equal(rv.status, 'refused'); assert.equal('withheld' in rv, false);
 });
