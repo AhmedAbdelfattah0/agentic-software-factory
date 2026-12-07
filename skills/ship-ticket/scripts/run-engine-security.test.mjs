@@ -957,6 +957,30 @@ test('ASTF-139: a light plan with no planning debate that the changed paths rais
   assert.ok(ship.out.reasons.includes('planning_debate_missing'), 'the raise owes the debate the plan never had: ' + ship.stdout);
 });
 
+test('ASTF-140: the post-START challenge is verified and recorded by the engine, and only then does ship-ready stop owing the debate; START and the plan are unchanged', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  const dir = mkdtempSync(join(tmpdir(), 'challenge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = (input) => { const f = join(dir, 'c.json'); writeFileSync(f, J(input)); return fx.cli('challenge', { input: f }); };
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const digest = fx.readState().plan_digest, plan = readFileSync(fx.planFile, 'utf8').split(BEGIN)[0];
+  const answer = (over = {}) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [], ...over });
+  const input = (over = {}) => ({ objective: digest, authorized_by: 'factory:supervisor', challenger: 'codex:codex-strong-5', response: answer(), ...over });
+  refused(call(input()), 'challenge_not_owed');
+  ok(fx.cli('drive')); ok(fx.cli('drive')); ok(fx.gate('reassess', {})); ok(fx.gate('review', secReview(fx, 'rx-1')), 'two reviews');
+  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'));
+  refused(call(input({ objective: `sha256:${'0'.repeat(64)}` })), 'objective_mismatch');
+  refused(call(input({ authorized_by: 'builder' })), 'actor_untrusted');
+  refused(call(input({ challenger: fx.readState().builders[0].identity })), 'challenge_not_independent');
+  refused(call(input({ response: answer({ plan_digest: `sha256:${'1'.repeat(64)}` }) })), 'debate_digest_mismatch');
+  refused(call(input({ response: answer({ findings: [{ id: 'C1', status: 'maintained' }] }) })), 'debate_response_invalid');
+  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'), 'no refused call satisfies anything');
+  ok(call(input()), 'recorded');
+  const ship = fx.gate('ship-ready', {});
+  assert.ok(!/planning_debate_missing/.test(ship.stdout), ship.stdout);
+  assert.equal(readFileSync(fx.planFile, 'utf8').split(BEGIN)[0], plan);
+  assert.equal(fx.readState().plan_digest, digest);
+});
+
 test('ASTF-139: a trusted security addendum that adds an effective pair makes a recorded-light run sensitive: two reviewers', { skip: WIN_SKIP }, (t) => {
   const fx = lightFx(t, { extraNodes: [{ id: 'extra', writes: ['spec2'] }], behaviour: { extra: { write: { [ADD_SPEC.file]: addSpecText } } },
     testCommands: { unit: UNIT, unit2: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', ADD_SPEC.file], format: 'tap' } } });

@@ -106,6 +106,7 @@ import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './en
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep } from './engine-accepted.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
+import { challengeOwed, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
@@ -285,17 +286,17 @@ export const DEVIATE_BOUND_MS = 120 * 1000;
  * ASTF-133: record a technical deviation through the engine's own CLI (`run-engine deviate`, idempotent by id). Any refusal
  * throws its engine code, so the step Blocks the ticket alone. -> the recorded deviation's summary.
  */
-export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_BOUND_MS, env = process.env, wave } = {}) {
+export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_BOUND_MS, env = process.env, wave, command = 'deviate' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-deviate-'));
   try {
     const file = join(dir, 'deviation.json');
     writeFileSync(file, JSON.stringify(input), { mode: 0o600 });
-    const r = run(process.execPath, [RUN_ENGINE, 'deviate', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--input', file],
+    const r = run(process.execPath, [RUN_ENGINE, command, '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--input', file],
       { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, env: { ...env, ...(wave ? { [SUPERVISOR_ENV]: wave } : {}) } }); // ASTF-152: the supervisor's own command
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
-    if (r.status === 0 && out?.ok === true) return { code: out.code, deviation: out.deviation };
-    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'deviation_timeout' : 'deviation_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine deviate exited ${r.status}`));
+    if (r.status === 0 && out?.ok === true) return { code: out.code, deviation: out.deviation, verdict: out.verdict };
+    throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'deviation_timeout' : 'deviation_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine ${command} exited ${r.status}`));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -462,6 +463,7 @@ const defaultDeps = () => ({
   succeed: (t) => succeedViaEngine(t),
   rca: (t, record) => rcaViaEngine(t, record),
   deviate: (t, input, opts) => deviateViaEngine(t, input, opts), // ASTF-133
+  challenge: (t, input, opts) => deviateViaEngine(t, input, { ...opts, command: 'challenge' }), // ASTF-140: the same bounded engine call
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -969,6 +971,70 @@ const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'f
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
 /** ASTF-141: the agent route of one configured candidate, on the run's billing. */
 const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }, billing: S?.config?.billing });
+/**
+ * ASTF-140 (BRD 4.1, 4.3, 12.2): the routes a second reviewer may use. The approved `second_opinion` routes; when the wave names none (a task
+ * raised after planning), the other independent models the owner already configured (ASTF-141's strong alternates and the planning challenger).
+ * Independence is still decided per leg (never a builder, never the primary's model); only when none is eligible is the ticket Blocked.
+ */
+function secondPool(ctx, S) {
+  if (ctx.secondRoutes?.length) return ctx.secondRoutes;
+  let strong = [];
+  try { strong = routeCandidates('strong', S?.config ?? {}); } catch { strong = []; }
+  return [...new Map([...strong, ...reviewRoutesOf(ctx.manifest, 'plan_challenger')].map((r) => [routeId(r), { provider: r.provider, model: r.model }])).values()];
+}
+/**
+ * ASTF-140 (BRD 5.7, 7.1): a run whose classification rose after START owes a planning challenge of the approved objective. An independent
+ * configured model challenges it; the engine verifies and records the answer; standing findings become one recorded technical deviation
+ * (corrective work) and are challenged again. No owner step unless no independent model exists or two corrections did not settle it.
+ * -> null when nothing is owed, else the tick's result.
+ */
+async function challengeStep(J, ctx, t, S, facts) {
+  if (!challengeOwed({ S, ctx: { repoRoot: t.worktree } })) return null;
+  const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
+  if (last) {
+    const id = `challenge-fix-${last.round}`;
+    if (!(S.deviations ?? []).some((d) => d.id === id)) {
+      if (rounds.length > 2) return { blocked: await J.block(t.key, 'planning_challenge_unresolved', `the independent challenger still requests changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}`) };
+      const brief = join(ctx.deps.runDir(t), 'supervisor', `${id}.brief.md`);
+      mkdirSync(dirname(brief), { recursive: true });
+      writeFileSync(brief, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, { mode: 0o600 });
+      try {
+        await ctx.deps.deviate(t, { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: Object.keys(S.nodes)[0], brief, reason: `planning challenge round ${last.round} requested changes within the approved objective` }, { wave: ctx.manifest?.wave_id });
+      } catch (e) { return e.code === 'lock_held' || e.code === 'deviation_timeout' || e.code === 'deviation_attempts_live' ? { waiting: e.code } : { blocked: await J.block(t.key, e.code ?? 'deviation_refused', e.message) }; }
+      return { deviated: id };
+    }
+  }
+  const builders = facts.excluded_reviewers ?? [];
+  const pool = [...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...secondPool(ctx, S)].filter((c) => !builtBy(builders, routeId(c)));
+  if (!pool.length) return { blocked: await J.block(t.key, 'planning_challenge_route_missing', 'this run now owes a planning challenge and no configured model is independent of its builders') };
+  const repo = ctx.repo(t);
+  // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts)
+  const answerOf = (o) => { const a = o.result?.outcome === 'ran' ? agentJson(o) : null; return isObj(a) ? JSON.stringify({ v: a.v, request_id: a.request_id, plan_version: a.plan_version, plan_digest: a.plan_digest, verdict: a.verdict,
+    findings: (Array.isArray(a.findings) ? a.findings : []).map((f) => Object.fromEntries(['id', 'status', 'severity', 'note'].filter((x) => f?.[x] !== undefined).map((x) => [x, f[x]]))) }) : null; };
+  let k = 0, o = null;
+  // a failed or unusable attempt stays as evidence and the next generation asks again, paced
+  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && !(answerOf(o) && readAnswer(S, answerOf(o)).ok)) continue; break; }
+  const prior = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k - 1}`));
+  if (!o) {
+    const w = prior ? providerWait(ctx, k, prior.result.at, 'challenge') : null;
+    if (w) return w;
+    const c = pool[(round - 1 + k) % pool.length]; // another configured model after a failure or a standing disagreement
+    const request = { v: 1, request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest };
+    return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge',
+      prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
+        + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
+        + `AGREE only when no blocker or major stands. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}` })] };
+  }
+  if (live(o)) return { waiting: 'planning challenge live' };
+  const stamp = launchStamp(o);
+  if (stamp.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${o.op_id}: ${stamp.mismatch}`, { op_id: o.op_id }) };
+  try {
+    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o) }, { wave: ctx.manifest?.wave_id });
+    return { challenged: r.verdict ?? r.code };
+  } catch (e) {
+    return e.code === 'lock_held' || e.code === 'deviation_timeout' ? { waiting: e.code } : { blocked: await J.block(t.key, e.code ?? 'challenge_refused', e.message) };
+  }
+}
 /** The failures each route has among `ops` (failed leg records), for chooseRoute. */
 const failuresOf = (ops) => (id) => {
   const mine = ops.filter((o) => `${o.route?.provider}:${o.route?.modelMap?.strong}` === id);
@@ -1039,7 +1105,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // BRD 4.4, 12.2 (ASTF-139): the recorded classification, recomputed from the changed paths now (a raise is seen on every tick),
   // decides whether one independent reviewer or two are launched; a failed recompute is the strictest (two).
   const light = unit ? facts.risky !== true : obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; // a unit's second opinion is required only when the unit is risky (engine-unit-review.mjs)
-  const soRoutes = light ? [] : (ctx.secondRoutes ?? []);
+  const soRoutes = light ? [] : secondPool(ctx, S);
   // a generation review is told what the recorded RCA promised (the reviewers judge it; the supervisor judges nothing)
   // (the latest RCA generation at or before this one: a re-recording of the work before the review never drops it)
   const gens = S?.succession?.generations ?? [];
@@ -1047,6 +1113,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const genRca = generation ? gens.filter((g) => g.g <= generation && g.g > reviewedAt && g.rca).at(-1)?.rca ?? null : null;
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
   const rcaSrc = genRca ?? released?.rca ?? null;
+  if (!unit) { const c = await challengeStep(J, ctx, t, S, facts); if (c) return c; } // before any review leg of this execution
   const rcaNote = rcaSrc ? { cause: rcaSrc.cause, remedy: rcaSrc.remedy, verification: rcaSrc.verification, finding_keys: rcaSrc.finding_keys } : null;
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);
@@ -1415,7 +1482,8 @@ async function stepTicket(J, ctx, t) {
     if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id }; // ASTF-148: nor a repeated cancelled stall
     const wait = prior ? null : heldWait(ctx, g);
     if (wait) return cmd === 'init' ? { parked: 'init_refused', cause: g.last?.result?.cause ?? null, retry_after_ms: wait.retry_after_ms } : wait; // parked: the slot is released while it waits
-    const routes = cmd === 'drive' && ctx.secondRoutes?.length ? ['--review-routes', ctx.secondRoutes.map(routeId).join(',')] : [];
+    const pool = cmd === 'drive' ? secondPool(ctx, S) : [];
+    const routes = pool.length > 1 || ctx.secondRoutes?.length ? ['--review-routes', pool.map(routeId).join(',')] : []; // a lone fallback model guards nothing
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
