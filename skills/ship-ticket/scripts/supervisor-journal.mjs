@@ -164,6 +164,25 @@ function journalApi(paths, doc, hooks) {
       if (!list.some((e) => e.op_id === entry.op_id && e.code === entry.code)) { list.push(entry); await J.commit(); }
       return list;
     },
+    /**
+     * ASTF-171: record the Factory fault `d` (factory-defect.mjs: sanitized) met while doing `stage` for `ticket`; `key` makes a
+     * recorded op count once. The FIRST occurrence for a ticket is `suspected` and retried; the same fault again (this ticket or
+     * another) is `confirmed` and `pending` tracking. `defects` is the handoff to issue delivery (ASTF-172), which fills
+     * `issue_url` and moves `tracking`; `fault_seen` (ticket keys) stays local and is never part of a report. Commits.
+     * -> { record, again: this ticket met this fault before } or null when `key` was already counted.
+     */
+    async fault(ticket, d, stage, key = null) {
+      const seen = (doc.fault_seen ??= {})[ticket] ??= [];
+      if (key && seen.some((s) => s.key === key)) return null;
+      const again = seen.some((s) => s.id === d.id);
+      seen.push({ id: d.id, key });
+      const r = (doc.defects ??= {})[d.id] ??= { ...d, stage, occurrences: 0, confidence: 'suspected', recovery: 'retried', tracking: null, issue_url: null };
+      r.occurrences += 1;
+      if (r.occurrences > 1) { r.confidence = 'confirmed'; r.tracking ??= 'pending'; }
+      if (again) r.recovery = 'task_blocked';
+      await J.commit('after-fault');
+      return { record: r, again };
+    },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {
       assertNoAuthority(extra, `block ${ticket}`);

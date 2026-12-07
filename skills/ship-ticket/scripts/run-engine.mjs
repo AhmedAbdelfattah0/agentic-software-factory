@@ -23,6 +23,7 @@
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
  */
+import { faultOf } from './factory-defect.mjs'; // ASTF-171
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readdirSync, renameSync, rmSync, realpathSync, cpSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
@@ -1187,7 +1188,12 @@ export async function main(argv) {
  * cannot succeed unchanged (approval_mismatch, dag_unbound, worktree_mismatch) is told apart from a transient one (lock_held) without
  * parsing stderr. No code (an uncoded failure): stdout stays empty and the supervisor reads it as transient.
  */
-const errorOut = (e) => (typeof e?.code === 'string' && /^[a-z][a-z0-9_]*$/.test(e.code) ? JSON.stringify({ error: true, code: e.code, message: String(e.message) }) + '\n' : '');
+// ASTF-171: a crash in the engine's own code is named as such, with a sanitized diagnostic the supervisor records
+const errorOut = (e) => {
+  const fault = faultOf(e);
+  if (fault) return JSON.stringify({ error: true, code: 'factory_fault', fault }) + '\n';
+  return typeof e?.code === 'string' && /^[a-z][a-z0-9_]*$/.test(e.code) ? JSON.stringify({ error: true, code: e.code, message: String(e.message) }) + '\n' : '';
+};
 
 /**
  * ASTF-131: THE handoff interface between engine versions, frozen: an installed engine of any later version calls the

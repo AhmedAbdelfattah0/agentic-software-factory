@@ -123,6 +123,7 @@ import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunc
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { faultOf, diagnostic, environmental } from './factory-defect.mjs'; // ASTF-171
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 // ---- PR-6b merge (begin) ----
@@ -663,6 +664,28 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
  * a coded `refused` for an agent task (a review leg's route was refused: its caller decides, e.g. the next second-opinion route).
  */
 function classify(ctx, o, env) {
+  const result = classifyOutcome(ctx, o, env);
+  // ASTF-171: an engine command that crashed in the Factory's own code names it on stdout (run-engine cli)
+  const out = o.spec_kind === 'engine' && o.files ? readJsonFile(o.files.out) : null;
+  const fault = out?.code === 'factory_fault' ? diagnostic(out.fault) : null;
+  return fault ? { ...result, fault } : result;
+}
+/** ASTF-171: count a Factory fault for `ticket`; the first is retried by the next tick, the same one again Blocks this ticket alone. */
+async function factoryFault(J, ticket, fault, stage, key = null, extra = {}) {
+  const f = await J.fault(ticket, fault, stage, key);
+  if (!f) return null;
+  return f.again ? { blocked: await J.block(ticket, 'factory_defect', `the Factory failed again at ${fault.frames[0]} (${fault.id}); no project change is needed`, { defect: fault.id, ...extra }) }
+    : { parked: 'factory_fault', defect: fault.id };
+}
+/** ASTF-171: what a thrown error does to one ticket: a Factory fault is recorded and retried, an environmental one is retried, anything else Blocks. */
+async function caught(J, ticket, e, stage, fallback, extra = {}) {
+  const fault = faultOf(e);
+  if (fault) return factoryFault(J, ticket, fault, stage, null, extra);
+  // every effect is a journal op with a fixed id and an ambiguous one is never replayed, so the next tick may simply try again
+  if (environmental(e)) return { parked: 'environment_fault', code: e.code ?? null };
+  return { blocked: await J.block(ticket, e.code ?? fallback, e.message, extra) };
+}
+function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
   if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
@@ -1454,7 +1477,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
-        catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
+        catch (e) { await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }); }
       }
       let cleared = false;
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
@@ -1579,13 +1602,18 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           const released = [];
           for (const o of deferred) {
             try { released.push((await settle(J, ctx, o, { gateChecked: true }))?.state ?? null); }
-            catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }) }; return; }
+            catch (e) { out.tickets[key] = await caught(J, key, e, 'settle', 'settle_failed', { op_id: o.op_id }); return; }
           }
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
+        // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
+        for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
+          const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
+          if (hit?.blocked) { out.tickets[key] = hit; release(key); return; }
+        }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
-        catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        catch (e) { out.tickets[key] = await caught(J, key, e, 'step', 'supervisor_error'); }
         // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
         // (a re-armed op waiting at intent, a merge waiting on another ticket's merge, is no running work: the slot is released and the
         // ticket queues again, so a ticket waiting on another never holds the slot that other needs)
@@ -1651,6 +1679,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       J.doc.tick = null;
       await J.commit();
+      if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
       return { code: 0, out };
     }, { hooks: deps.hooks });
   } catch (e) {
@@ -1790,17 +1819,17 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks } }; // the tracker could not be closed: handed over, never retried in a tight loop
+      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } }; // the tracker could not be closed: handed over, never retried in a tight loop
     }
-    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks } };
+    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks } };
+    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }
