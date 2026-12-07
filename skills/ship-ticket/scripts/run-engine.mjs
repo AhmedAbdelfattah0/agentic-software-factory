@@ -1056,7 +1056,9 @@ export async function gate(ctx) {
   // ASTF-133: `deviation_rows` (gate review) exists only on a run with recorded deviations; every other run refuses it with the
   // frozen unknown-field message (the same strip-then-validate as `generation`)
   const rowsGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'deviation_rows');
-  const raw = rowsGiven ? (({ deviation_rows: _r, ...r }) => r)(ctx.input) : ctx.input;
+  // ASTF-134: `security_rows` (gate review) exists only on a classed policy-2 run; elsewhere the same frozen unknown-field refusal
+  const secRowsGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'security_rows');
+  const raw = (rowsGiven || secRowsGiven) ? (({ deviation_rows: _r, security_rows: _s, ...r }) => r)(ctx.input) : ctx.input;
   const generation = ctx.gate === 'review' && isObj(raw) && Object.hasOwn(raw, 'generation');
   const input = generation ? (() => { const { generation: g, ...rest } = raw; try { return { ...gateInput(ctx.gate, rest), generation: g }; } catch { return gateInput(ctx.gate, raw); } })()
     : gateInput(ctx.gate, raw);
@@ -1064,6 +1066,7 @@ export async function gate(ctx) {
     return await locked(ctx, async (E) => {
       if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
       if (rowsGiven && !E.S.deviations?.length) gateInput(ctx.gate, ctx.input); // ASTF-133: the same frozen bad_input
+      if (secRowsGiven && !(securityOn(E.S) && classedAuthority(E.S))) gateInput(ctx.gate, ctx.input); // ASTF-134
       const unbound = verifyBinding(E);
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
@@ -1076,6 +1079,7 @@ export async function gate(ctx) {
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
       const evBefore = E.S.events?.length ?? 0;
+      E.securityRows = secRowsGiven ? ctx.input.security_rows : undefined; // ASTF-134: judged inside the review gate
       E.deviationRows = rowsGiven ? ctx.input.deviation_rows : undefined; // ASTF-133: judged inside the review gate (engine-gates.mjs reviewGate)
       const devNo = deviationGateRefusal(E.S, ctx.gate, input, rowsGiven ? ctx.input.deviation_rows : undefined); // ASTF-133
       const decided = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })

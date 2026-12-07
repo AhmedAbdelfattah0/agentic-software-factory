@@ -306,3 +306,12 @@ test('--out refuses a hard link to an input file and leaves the input intact', (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ASTF-134: the security-declaration worker rule appears only in a security-policy-2 run\'s brief', () => {
+  const PLAN = '# Plan\n\n| ID | Owner | Step | Files touched | Depends on |\n|---|---|---|---|---|\n| `api` | builder 1 | Add the route | `src/api.js` | none |\n\n<!-- RUN-STATE:BEGIN -->\n{"event":"START"}\n<!-- RUN-STATE:END -->\n';
+  const dag = (config) => ({ ...(config ? { config } : {}), nodes: [{ id: 'api', deps: [], writes: ['src/api.js'] }] });
+  const rule = /declare it in your report under "security"/;
+  assert.match(buildBrief({ dag: dag({ securityPolicy: 2 }), nodeId: 'api', planText: PLAN }), rule);
+  assert.doesNotMatch(buildBrief({ dag: dag(null), nodeId: 'api', planText: PLAN }), rule);
+  assert.doesNotMatch(buildBrief({ dag: dag({ securityPolicy: 1 }), nodeId: 'api', planText: PLAN }), rule);
+});

@@ -1,0 +1,254 @@
+/**
+ * ASTF-134 (BRD 5.5, 7.2, 7.4, 14.6, 14.8-14.10; Product Owner decision, option (a)): security declarations of a supervised or
+ * orchestrated classed policy-2 run. Node built-ins only. Contract: run-engine-security-supervised.test.mjs.
+ *
+ * - A builder's done attempt may carry a `security` declaration in its ship-ticket-report (worker-report.mjs validates it): new
+ *   surfaces, classifications of detected signals, and the control specs it wrote. It is recorded once per attempt in
+ *   S.security.declarations (add-only) and fed into gate reassess (declaredInputs). It only ADDS: a declared surface that
+ *   redefines an approved or earlier boundary is ignored, reassess itself never lets a classification close a surface signal off
+ *   every approved surface, a signal whose classification the review rejected is never closed by a declaration again (however it
+ *   is reworded), and EVERY review, original or confirmation, judges on its own candidate every declared surface and declared
+ *   classification the current reassessment uses, the code itself for boundaries nobody declared (`omissions`) and each
+ *   still-open omission (`omission:<id>`, closed only by such a PASS once a later declared surface at its paths has controls).
+ *   Ship-ready relies only on what the latest review judged.
+ * - What reassess still owes is recorded (S.security.pending; the recorded reassessment is dropped with it, so nothing reads a
+ *   clean reassessment while work is owed) so the supervisor can route it through the existing deviation channel
+ *   (securityRequest): an unclassified signal -> corrective work that lists the signals; ADD_CONTROLS -> spec-writing work, then a
+ *   deviation carrying `controls` (an addendum applied by the same add-only securityEvents loop, bound to the candidate the
+ *   reassessment owed it on) and the implementation brief, one owner's boundaries per round; an open omission no declared surface
+ *   covers -> corrective work that declares the boundary. Finished work makes both stale. The same request after a reassessment that saw its
+ *   work is no progress: the ticket is Blocked with evidence.
+ */
+import { createHash } from 'node:crypto';
+import { finalMessage, parseWorkerReport } from './worker-report.mjs';
+import { note, isObj, under, securityOn } from './engine-dag.mjs';
+import { classedAuthority, securityEvents } from './engine-authority.mjs';
+
+const h = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
+const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+const OUTCOMES = ['PASS', 'FAIL'];
+/** Whether run `S` takes declarations (a classed policy-2 run). */
+export const declarationsOn = (S) => classedAuthority(S) && securityOn(S);
+const decls = (S) => S?.security?.declarations ?? [];
+
+/**
+ * A DONE attempt `a` of `item`: the tree changed, so what reassess owed and the recorded reassessment are stale; its declaration
+ * (if any) is recorded once. Whatever work declared it, the next review (original or confirmation) judges it on its candidate.
+ */
+export function recordDeclaration(S, a, item, out) {
+  if (!declarationsOn(S)) return;
+  if (S.security) { delete S.security.pending; delete S.security.reassessed; }
+  if (typeof out !== 'string') return;
+  const r = parseWorkerReport(finalMessage(a.provider, out).text);
+  if (r.status !== 'structured' || !isObj(r.report.security)) return;
+  const id = `decl-${a.attempt_id}`;
+  if (decls(S).some(d => d.id === id)) return;
+  const sec = r.report.security;
+  const dev = (S.deviations ?? []).find(d => d.work === item.id);
+  const node = a.kind === 'node' ? a.node : dev?.node ?? null;
+  S.security ??= {};
+  (S.security.declarations ??= []).push({ id, source: item.id, kind: a.kind, node, writes: [...(item.writes ?? [])], seq: S.seq ?? 0,
+    surfaces: sec.surfaces ?? [], classifications: sec.classifications ?? [], controls: sec.controls ?? [] });
+  note(S, 'SECURITY_DECLARED', { id, source: item.id });
+}
+
+/**
+ * The declared reassess inputs: surfaces not redefining an approved or earlier boundary (an identical one is that surface), and
+ * classifications of signals the input does not classify, never of a signal the review rejected and never one only a
+ * confirmation would see. `dropped` (keys from droppedKey) are left out. -> { surfaces, classifications }
+ */
+export function declaredInputs(S, { approved = [], input = {}, dropped = new Set() } = {}) {
+  const bound = new Map([...approved, ...(input.surfaces ?? [])].map(s => [s.boundary_id, JSON.stringify(s)]));
+  const surfaces = [];
+  for (const s of decls(S).flatMap(d => d.surfaces)) {
+    const k = JSON.stringify({ boundary_id: s.boundary_id, kind: s.kind, path: s.path, principals: s.principals });
+    if (bound.has(s.boundary_id) || dropped.has(droppedKey('surface', s))) continue; // an approved or earlier boundary is never redefined
+    bound.set(s.boundary_id, k);
+    surfaces.push(JSON.parse(k));
+  }
+  const rejected = new Set(S?.security?.rejected ?? []);
+  const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
+  const classifications = [];
+  for (const c of decls(S).flatMap(d => d.classifications)) {
+    if (taken.has(c.signal_id) || rejected.has(c.signal_id) || dropped.has(droppedKey('classification', c))) continue;
+    taken.add(c.signal_id);
+    classifications.push(c);
+  }
+  return { surfaces, classifications };
+}
+/** The identity of a declared item reassess could not read (S.security.dropped). */
+export const droppedKey = (type, x) => `${type}:${type === 'surface' ? x.boundary_id : x.signal_id}:${h(x)}`;
+
+/** gate reassess: what is still owed (pending; the recorded reassessment is dropped with it) or nothing (cleared). */
+export function recordPending(S, candidate, owed) {
+  S.security ??= {};
+  if (!owed) { delete S.security.pending; return; }
+  delete S.security.reassessed;
+  S.security.pending = { ...owed, candidate_id: candidate, seq: S.seq ?? 0 };
+}
+
+// ---- the review: security_rows ----------------------------------------------------------------------------------------
+
+/**
+ * The subjects every review (original or confirmation) judges on the current candidate (null when the rows do not apply): each
+ * declared surface and classification the current reassessment uses, `omissions` (the code itself, for boundaries nobody
+ * declared), and each still-open earlier omission (`omission:<id>`).
+ */
+export function securitySubjects(S, kind = 'original') {
+  if (!declarationsOn(S) || !['original', 'confirmation'].includes(kind)) return null;
+  const r = S.security?.reassessed;
+  const surf = r?.declared?.surfaces ?? [], cls = r?.declared?.classifications ?? [];
+  return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
+}
+
+const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p)
+  && !/[\\*?[\]{}\u0000-\u001f\u007f]/.test(p) && !p.split('/').some(x => x === '..' || x === '.' || !x);
+const no = (code, reasons) => ({ ok: false, code, judgment_point: false, reasons });
+const SHAPE = '[{ subject, outcome: "PASS" | "FAIL", evidence, paths? }]';
+
+/** A review's security_rows, shape and coverage (null when acceptable or not applicable). */
+export function securityRowsRefusal(S, input, rows) {
+  const want = securitySubjects(S, input?.kind);
+  if (!want) return null;
+  if (!Array.isArray(rows) || rows.some(r => !isObj(r) || !nonEmpty(r.subject) || !OUTCOMES.includes(r.outcome) || !nonEmpty(r.evidence)
+    || (r.paths !== undefined && !(Array.isArray(r.paths) && r.paths.every(exactRel)))))
+    return no('security_rows_missing', [`the ${input.kind} review must carry security_rows ${SHAPE}: the reviewer's own judgment of each declared surface and classification and of the implementation for omitted boundaries (${want.join(', ')})`]);
+  const got = rows.map(r => r.subject);
+  const missing = want.filter(s => !got.includes(s)), unknown = got.filter(s => !want.includes(s)), dup = got.filter((s, i) => got.indexOf(s) !== i);
+  if (missing.length || unknown.length || dup.length) return no('security_rows_missing', [`security_rows must name each subject exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
+  const omitted = rows.find(r => r.subject === 'omissions' && r.outcome === 'FAIL' && !(r.paths ?? []).length);
+  if (omitted) return no('security_rows_missing', ['a FAIL omissions row names the undeclared boundary paths (paths)']);
+  if (input.kind === 'confirmation') { // a FAILed classification or omission is routed (applySecurityRows, securityRequest); a FAILed surface has no route but the verdict
+    const bad = rows.filter(r => r.outcome === 'FAIL' && r.subject.startsWith('surface:'));
+    return bad.length && input.primary?.outcome !== 'FAIL' ? no('security_rows_unbacked', [`security row(s) ${bad.map(r => r.subject).join(', ')} FAIL: the confirmation must FAIL`]) : null;
+  }
+  const failed = rows.filter(r => r.outcome === 'FAIL');
+  const fixes = (input.reconciliation?.dispositions ?? []).filter(d => d?.disposition === 'fix');
+  if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
+    return no('security_rows_unbacked', [`security row(s) ${failed.map(r => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix, so the control is added, implemented and proven before delivery`]);
+  return null;
+}
+
+/**
+ * After the review is accepted (add-only): record the rows; a FAILed classification rejects its signal (a confirmation's also
+ * drops the reassessment, so the signal is reassessed and routed); a FAIL `omissions` row opens an omission; an open omission
+ * closes only by this review's PASS row once it is covered (coveredOmission), and its FAIL row reopens it as a new omission.
+ */
+export function applySecurityRows(S, input, rows, record) {
+  if (!securitySubjects(S, input?.kind) || !Array.isArray(rows)) return;
+  record.security_rows = rows.map(r => ({ subject: r.subject, outcome: r.outcome, evidence: r.evidence, ...(r.paths ? { paths: [...r.paths] } : {}) }));
+  S.security ??= {};
+  const open = (paths, seq = S.seq ?? 0) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq }; list.push(o); return o; };
+  let stale = false; // applied after the loop: closing an omission reads the reassessment, whatever the row order
+  for (const r of rows) {
+    const om = r.subject.startsWith('omission:') ? (S.security.omissions ?? []).find(o => `omission:${o.id}` === r.subject) : null;
+    if (om && r.outcome === 'PASS' && coveredOmission(S, om)) om.closed = { review_execution: input.review_execution, kind: input.kind, seq: S.seq ?? 0 };
+    else if (om && r.outcome === 'FAIL') om.closed = { superseded_by: open(om.paths, om.seq).id, seq: S.seq ?? 0 };
+    else if (r.outcome !== 'FAIL') continue;
+    else if (r.subject.startsWith('classification:')) {
+      S.security.rejected = [...new Set([...(S.security.rejected ?? []), r.subject.slice('classification:'.length)])];
+      if (input.kind === 'confirmation') stale = true;
+    } else if (r.subject === 'omissions') open(r.paths);
+    // a FAILed declared surface stays declared: a surface only adds controls, so judging it wrong never removes one
+  }
+  if (stale) delete S.security.reassessed;
+}
+
+/** Omissions no review has closed. */
+export function openOmissions(S) {
+  return (S?.security?.omissions ?? []).filter(o => !o.closed);
+}
+
+/**
+ * The necessary condition for closing an omission (never sufficient: a review's PASS row closes it): every path has a surface of
+ * a boundary FIRST declared after the omission, used by the current reassessment, with an effective control pair.
+ */
+export function coveredOmission(S, o) {
+  const used = new Set(S?.security?.reassessed?.declared?.surfaces ?? []);
+  const effective = new Set(securityEvents(S).pairs.map(p => p.boundary));
+  // the declaration reassess uses of a boundary is its first readable one (declaredInputs): a repeat is neither new nor effective
+  const dropped = new Set((S?.security?.dropped ?? []).map(x => x.key)), first = new Map();
+  for (const d of decls(S)) for (const x of d.surfaces) if (!first.has(x.boundary_id) && !dropped.has(droppedKey('surface', x))) first.set(x.boundary_id, { path: x.path, seq: d.seq });
+  return o.paths.every(p => [...first].some(([id, x]) => x.path === p && x.seq > o.seq && used.has(id) && effective.has(id)));
+}
+
+/** Ship-ready: an omission stays open until an independent review PASSed it on a candidate that declares and controls its boundary. */
+export function omissionRefusal(S) {
+  const open = openOmissions(S);
+  return open.length ? no('security_omission_open', open.map(o => `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: a builder declares the surface, its controls are added, implemented and proven, and the next review judges it`)) : null;
+}
+
+/** Ship-ready (fails closed): the latest review must have judged every declared surface and classification the current reassessment uses (PASS). */
+export function unjudgedRefusal(S) {
+  const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
+  const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
+  const r = S?.security?.reassessed?.declared;
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`)].filter(k => row(k)?.outcome !== 'PASS');
+  return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
+}
+
+// ---- the supervisor's read: what to record next ------------------------------------------------------------------------
+
+const ownerOf = (S, path) => Object.entries(S.nodes ?? {}).find(([, n]) => under(path, n.writes ?? []))?.[0] ?? null;
+const workDone = (S, d) => !d.work || ['done', 'replaced'].includes((S.repairs ?? []).find(r => r.id === d.work)?.state);
+
+/**
+ * The next security deviation a supervisor records for this run, or null: { id, node, brief_text, controls?, reason } or
+ * { blocked: reason } when the same request already ran and a later reassessment still asks for it (no progress).
+ */
+export function securityRequest(S) {
+  if (!declarationsOn(S)) return null;
+  if ((S.repairs ?? []).some(r => ['pending', 'running'].includes(r.state))) return null; // owed work first (drive)
+  const devOf = (id) => (S.deviations ?? []).find(d => d.id === id);
+  const ask = (seq, what, id, req) => {
+    const d = devOf(id);
+    if (!d) return { id, ...req };
+    if (!workDone(S, d) || seq <= d.seq) return null; // its work, then a fresh reassessment, come first
+    return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
+  };
+  const p = S.security?.pending;
+  if (!p) return omissionRequest(S, ask);
+  if (p.kind === 'unclassified') {
+    const paths = [...new Set(p.paths)];
+    const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
+    return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
+      brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
+        `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
+        'Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.', ''].join('\n') });
+  }
+  if (p.kind === 'add_controls') {
+    // one owner's boundaries per round (its writes are the brief's); the next reassessment returns the rest
+    const ownerOfPair = (k) => ownerOf(S, p.boundary_paths?.[k.slice(0, k.lastIndexOf(':'))] ?? '') ?? Object.keys(S.nodes).at(-1);
+    const all = [...p.delta_pairs].sort();
+    const node = ownerOfPair(all[0]);
+    const delta = all.filter(k => ownerOfPair(k) === node);
+    const tag = delta[0].slice(0, delta[0].lastIndexOf(':'));
+    // the specs: a declaration (of any later attempt) naming a spec for every delta pair
+    const specOf = new Map();
+    for (const d of decls(S).filter(x => x.node)) for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs }); // a node-less declaration names no spec owner
+    if (!delta.every(k => specOf.has(k))) {
+      const specNode = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];
+      return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-spec-${tag}-${h(delta)}`, { node: specNode, reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
+        brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
+          `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write one failing test per pair, named exactly the pair id, in a spec file under your write set. Do NOT implement the controls.`,
+          'Declare them in your ship-ticket-report under "security": { "controls": [{ "boundary", "control", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
+    }
+    return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-add-${tag}-${h(delta)}`, { node, controls: delta.map(k => ({ boundary: k.slice(0, k.lastIndexOf(':')), control: k.slice(k.lastIndexOf(':') + 1), node: specOf.get(k).node, specs: specOf.get(k).specs })),
+      reason: `ADD_CONTROLS: the new pairs ${delta.join(', ')} are added (add-only) and implemented`,
+      brief_text: [`NODE=sec-implement-${tag}`, '# ship-ticket security controls',
+        `Implement the controls of these pairs so their specs pass: ${JSON.stringify(delta.map(k => ({ pair: k, specs: specOf.get(k).specs })))}. Never edit, skip or weaken a spec.`, ''].join('\n') });
+  }
+  return null;
+}
+
+/** An open omission a reassessment of the reviewed tree (or a later one) leaves uncovered: corrective work declares the boundary (a covered one waits for the next review). */
+function omissionRequest(S, ask) {
+  const r = S.security?.reassessed;
+  const o = r ? openOmissions(S).find(x => (r.seq > x.seq || r.candidate_id === x.candidate_id) && !coveredOmission(S, x)) : null;
+  if (!o) return null;
+  const node = ownerOf(S, o.paths[0]) ?? Object.keys(S.nodes).at(-1);
+  return ask(r.seq, `a declared boundary at ${o.paths.join(', ')} (review ${o.review_execution})`, `sec-declare-${node}-${h(o.paths)}`, { node, reason: `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: the builder declares the surface so its controls are added`,
+    brief_text: [`NODE=sec-declare-${node}`, '# ship-ticket security declaration',
+      `An independent reviewer found trust boundaries nobody declared at: ${JSON.stringify(o.paths)}.`,
+      'Declare each as a surface (boundary_id, kind, path, principals) in your ship-ticket-report under "security": { "surfaces": [...] }; its controls are then added, implemented and proven. Do not change unrelated code.', ''].join('\n') });
+}

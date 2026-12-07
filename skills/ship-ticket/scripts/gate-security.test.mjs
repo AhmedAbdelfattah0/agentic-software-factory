@@ -148,7 +148,7 @@ test('C1 net: every security-looking code literal in the engine modules is liste
   const files = ['harness.mjs', 'engine-dag.mjs', 'engine-gates.mjs', 'engine-authority.mjs', 'gate.mjs', 'run-state.mjs', 'run-engine.mjs'];
   const RE = /['"`]((?:security|catalog|control|waiver|addendum|reassess)_[a-z_]+)['"`]/g;
   // shape keys of records and events (not refusal codes)
-  const KEYS = new Set(['control_pairs', 'security_coverage', 'catalog_digest', 'addendum_set', 'security_outcome', 'addendum_id', 'reassess_id']);
+  const KEYS = new Set(['control_pairs', 'security_coverage', 'catalog_digest', 'addendum_set', 'security_outcome', 'addendum_id', 'reassess_id', 'security_rows']); // security_rows: the review input field (ASTF-134)
   const found = new Set();
   for (const f of files) for (const m of readFileSync(join(HERE, f), 'utf8').matchAll(RE)) if (!KEYS.has(m[1]) && !PLAN_CODES.includes(m[1])) found.add(m[1]); // security-plan.mjs codes the engine maps
   const stray = [...found].filter(c => !D.ENGINE_SECURITY_CODES.includes(c));

@@ -396,6 +396,22 @@ test('reassess: a new in-contract surface is ADD_CONTROLS with an addendum; that
   assert.notEqual(again.effective_addendum_digest, r.effective_addendum_digest);
 });
 
+test('ASTF-134: an addendum without the owner proceeds (no actor is read here); an addendum never removes or downgrades an approved pair', () => {
+  const sel = approvedSyn();
+  const inventory = { candidate_id: 'cand-2', surfaces: [surf('A', 'request-handler', 'src/a.ts'), surf('B', 'rendering-sink', 'web/b.ts')] };
+  const changed = { contract_paths: ['src/a.ts', 'web/**'], files: [{ path: 'web/b.ts', added: ['render(view)'] }] };
+  const add = ok(rea(sel, { inventory, changed })).addendum;
+  // the Factory's addendum (no owner field anywhere in it) settles ADD_CONTROLS
+  assert.equal(ok(rea(sel, { inventory, changed, addenda: [{ ...add, authorized_by: 'factory' }] })).outcome, 'UNCHANGED');
+  const blk = SP.parsePlanSecurityBlock(planWith(sel));
+  const approved = SP.effectiveSet(blk, []);
+  // removal: an addendum that names none of the approved pairs, or asks to drop one, leaves every approved pair effective
+  assert.deepEqual(SP.effectiveSet(blk, [{ pairs: [], remove: approved }]), approved);
+  assert.ok(approved.every((p) => SP.effectiveSet(blk, [{ pairs: ['C:VAPT-API-01'], remove: [p] }]).includes(p)));
+  // a removal-only document (no pairs to add) is refused outright
+  assert.throws(() => SP.effectiveSet(blk, [{ remove: approved }]), TypeError);
+});
+
 test('reassess: an out-of-contract path forces REAPPROVAL; the same path inside the contract does not', () => {
   const sel = approvedSyn();
   const files = [{ path: 'src/a.ts' }, { path: 'src/other.ts' }];
