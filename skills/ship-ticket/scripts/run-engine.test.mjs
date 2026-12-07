@@ -728,6 +728,7 @@ test('ASTF-148 a node whose retry on the stronger tier stalls too FAILS visibly 
   const retry = attemptsOf(fx).at(-1);
   assert.equal(retry.model, STRONG);
   t.after(() => { try { process.kill(-retry.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(await waitUntil(() => fx.runs('a').length === 2, HANDSHAKE_BOUND_MS), 'the retried worker started'); // else the kill can beat its start record
   process.kill(-retry.pgid, 'SIGKILL'); // the supervisor ended the retry's tree as well
   assert.ok(await waitUntil(() => groupGone(retry.pgid), HANDSHAKE_BOUND_MS));
   const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set([retry.attempt_id]) }));
