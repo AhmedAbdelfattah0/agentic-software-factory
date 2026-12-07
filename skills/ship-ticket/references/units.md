@@ -223,7 +223,7 @@ opinion and the same repair and confirmation policy; a RETRY of the final review
 changes: it is risk-focused and consumes the verified unit evidence (Final review
 on unit evidence, below). The engine never dispatches a
 reviewer: the orchestrator relays each unit review, and the engine validates and
-records it.
+records it. Under the supervisor (ASTF-137) `next` names each unit review as `gate unit-review` (the original, the targeted confirmation after the unit repair, and the one release review of a terminal unit whose RCA remedy was carried out), and the supervisor dispatches and collects it exactly like the final review (one extra command, no second lifecycle); a terminal unit with no remedy is the RETRY authority request, as for the final review.
 
 - **When.** A unit is ready once `status.units.<u>.state` is `verified` (its
   checks passed) and nothing is live. `status.unit_reviews_pending` lists the

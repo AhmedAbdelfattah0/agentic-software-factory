@@ -443,7 +443,7 @@ export const failReview = (rx, candidate, path, promptFile, row = { distinct: tr
   primary: primaryReview(candidate, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path }],
     acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: path }] }),
   second_opinion: secondOpinion(candidate),
-  reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', ...row }] },
+  reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', ...(row.repeats !== undefined && row.same_approach === undefined ? { same_approach: true } : {}), ...row }] }, // a repeat also judges the approach (default: the same one)
   repair_prompt_file: promptFile });
 
 /** A targeted confirmation of `rx` on the repaired candidate. */

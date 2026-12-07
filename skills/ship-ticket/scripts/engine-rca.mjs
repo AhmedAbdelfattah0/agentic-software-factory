@@ -9,7 +9,8 @@
  *     writes. Whether the approach really changed is shown by the successor's review, which is told what the RCA promised, never by a similarity score.
  *   - The record is bound by a digest to ONE repair of kind `rca` (id `rca-<digest8>`, the existing S.repairs entry is the state:
  *     no other store), whose brief is written from the record. A finding whose earlier occurrences an RCA already answered
- *     (a repeat) routes its remedy at high complexity (the existing routing), never the same tier again.
+ *     (a repeat) is diagnosed by the strong tier (the supervisor routes its RCA agent there); its remedy is NOT routed to the review tier, because the model that builds
+ *     can no longer review (BRD 12.3): escalating the builder to the reviewer's tier would leave the changed work unreviewable (alternate routes: ASTF-141).
  *   - The generation that follows (`succeed`) reads the DONE repair, copies the RCA and its digest into the generation, and answers
  *     exactly the failed records the RCA named (`rca_answered`); the failure history stays in the review chain.
  */
@@ -48,8 +49,8 @@ export function rcaGate(E, input, candidate) {
   if (S.freeze && !successionOn(S)) return no('rca_needs_succession', ['the review froze the candidate and the run has no config.succession: the remedy could not be recorded as a generation']);
   const open = openRemedy(S);
   // a remedy that failed (the carrier, an infra failure, no change) is superseded by a new RCA that knows it failed, routed one tier up (BRD 12.12, 17.3)
+  if (open?.outside) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): an out-of-scope write is the owner's (the standing ownership judgment), never superseded`]);
   if (open && open.state !== 'failed') return no('rca_pending', [`remedy ${open.id} (${open.state}) is not yet consumed: one remedy at a time`]);
-  if (open?.edited) return no('rca_remedy_edited', [`remedy ${open.id} failed AFTER changing the work: partial edits are the owner's to judge (revert them or complete the remedy by hand), the engine does not build on them`]);
   // ONE RCA answers every finding now owed one (a partial RCA would leave the generation refused and no way to record the rest)
   const chosen = due;
   const names = input.finding_keys;
@@ -88,7 +89,7 @@ export function rcaGate(E, input, candidate) {
   writeFileSync(brief, [`# Root-cause remedy ${id}`, '', `Findings: ${rca.finding_keys.join(', ')}`, '', `## Cause`, rca.cause, '', `## Remedy (a changed approach: do NOT repeat the earlier repair)`, rca.remedy, '',
     `## Verification`, rca.verification, '', `## Evidence`, ...rca.evidence.map((e) => `- ${e}`), '', `## Earlier approaches (do not repeat)`, ...[...before].map((b) => `- ${b}`), '',
     `Change only: ${rca.paths.join(', ')}. Do not commit.`, ''].join('\n'));
-  S.repairs.push({ id, kind: 'rca', writes: [...rca.paths], promptFile: brief, state: 'pending', old_candidate: candidate, ...(repeat ? { complexity: 'high' } : {}),
+  S.repairs.push({ id, kind: 'rca', writes: [...rca.paths], promptFile: brief, state: 'pending', old_candidate: candidate,
     rca: { ...rca, digest, record_ids, answered, ...(text(input.ref) ? { ref: input.ref } : {}) } });
   note(S, 'RCA_RECORDED', { repair: id, digest, finding_keys: rca.finding_keys, repeat });
   return { ok: true, code: 'rca_recorded', judgment_point: false, reasons: [], record: { id, digest, finding_keys: rca.finding_keys, record_ids, repeat } };
