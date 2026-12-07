@@ -108,7 +108,8 @@ async function file(gh, d, key, hooks) {
     return made.number;
   }
   const mark = evidenceMark(d.id, key, d.occurrences);
-  const posted = [found, ...pages(gh, `repos/${FACTORY_REPO}/issues/${found.number}/comments?per_page=100`)].some((c) => String(c.body ?? '').includes(mark));
+  const carries = (c) => String(c.body ?? '').includes(mark);
+  const posted = carries(found) || pages(gh, `repos/${FACTORY_REPO}/issues/${found.number}/comments?per_page=100`, carries).some(carries);
   if (!posted) api(gh, ['--method', 'POST', `repos/${FACTORY_REPO}/issues/${found.number}/comments`, '-f', `body=${[mark, 'This defect occurred again.', '', evidence(d)].join('\n')}`]);
   return found.number;
 }
