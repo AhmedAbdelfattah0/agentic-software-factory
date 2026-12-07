@@ -689,13 +689,14 @@ test('C7 supervised: a review refused twice Blocks with the evidence and never s
   assert.ok(!shipped(fx));
 });
 
-test('C8 supervised: a FAIL row of a refused review is not reviewed away by the fresh reviewer; it never ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('C8 supervised: a refused review that found something is never replaced by another; it Blocks and never ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [] });
   writeFileSync(join(fx.root, 'unbacked-once'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
   assert.equal(Jd().blocked['T-1'].code, 'review_refused', trail());
+  assert.ok(!existsSync(join(fx.root, 'told-refused')), 'no fresh reviewer was launched');
   assert.ok(!shipped(fx));
 });
 
