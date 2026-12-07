@@ -7,7 +7,7 @@
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync , chmodSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -761,6 +761,53 @@ test('ASTF-137 e2e (real engine): a remedy that FAILED after editing is recovere
   await w.run(() => true, 1);
 });
 
+test('ASTF-141 e2e (real engine): an unavailable diagnosis route falls back to the configured alternate, and the RCA is recorded once', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } }, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
+  await w.run(() => Boolean(w.evidence()), 12);
+  const fail = stampedFail(w.evidence());
+  w.art('primary-original', fail.primary);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: fail.stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', distinct: true, approach: 'patch the writer' }] } });
+  w.art('rca-rca', { cause: 'the writer patched the symptom: the fixture seeds stale data', evidence: ['urx-u1-1:F1 failed its unit review and its confirmation: the patch to the writer did not hold'],
+    remedy: 'reseed the fixture where the value is produced instead of patching the writer', verification: 'the unit check passes after the reseed', paths: ['src/a.txt'], path: 'succession' });
+  await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: w.evidence(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
+  await w.run(() => w.chain().some((r) => r.kind === 'confirmation'), 24);
+  w.down('claude-strong-x');
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'rcarec' && o.state === 'recorded'), 30);
+  assert.deepEqual(w.launches().filter((l) => l.startsWith('rca')), ['rca rca claude:claude-strong-x', 'rca rca claude:claude-strong-y']);
+  assert.equal(w.S().repairs.filter((r) => r.kind === 'rca').length, 1, 'one remedy');
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): every writer route down -> the ticket waits (not stalled, not Blocked) and the run builds once the route is back', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => now;
+  writeFileSync(join(w.fx.root, 'down.json'), JSON.stringify(['claude-build-5']));
+  const r = await w.run((J, x) => x.out.tickets['T-1']?.parked === 'route_unavailable', 12);
+  assert.ok(r.out.tickets['T-1'].retry_after_ms > 0);
+  assert.equal(w.J().blocked['T-1'], undefined);
+  // the `run` entry keeps waiting on it: a cooling route is never reported as a stall
+  let sleeps = 0; const sleep = async () => { if (++sleeps > 8) throw new Error('STILL_WAITING'); };
+  const SUPERVISOR = await w.fx.runModule('supervisor.mjs');
+  await assert.rejects(SUPERVISOR.run(w.o, { ...w.deps, sleep, runPaceMs: 0 }), /STILL_WAITING/);
+  writeFileSync(join(w.fx.root, 'down.json'), '[]');
+  now += 2 * 60 * 60 * 1000;
+  w.fx.editState((S) => { for (const a of S.attempts) a.unavailable_at -= 60 * 60 * 1000; });
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.equal(readFileSync(join(w.fx.root, 'launches.log'), 'utf8').trim().split('\n').length, 2, 'one launch while down, one after');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): the builder of a risky unit takes the strong route that still leaves a cross-provider review pair', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { riskLabels: ['shared-contract'], modelMap: { strong: ['claude-strong-x', { provider: 'codex', model: 'codex-b' }], inherit: 'claude-build-5' } }, { complexity: 'high' });
+  const codex = join(w.fx.root, 'bin', 'codex');
+  writeFileSync(codex, `#!/bin/sh\nif [ "$1" = "login" ]; then echo "Logged in using ChatGPT"; exit 0; fi\ncat >/dev/null\nmkdir -p src && printf a1 > src/a.txt\necho '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'\n`);
+  chmodSync(codex, 0o755);
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.deepEqual(w.S().builders.map((b) => b.identity), ['codex:codex-b'], 'building on claude-strong-x would have left no cross-provider pair');
+});
+
 test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a second opinion on another provider (both dispatched by the supervisor, reconciled, gated by gate unit-review)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, { riskLabels: ['shared-contract'] }); // a ticket-level label: the unit is risky without routing its builder to the review tier
   await w.run(() => Boolean(w.evidence()), 12);
@@ -776,12 +823,52 @@ test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a 
   await w.run(() => true, 1);
 });
 
-test('ASTF-137: a node-risky unit whose builder is routed to the review tier is stopped BEFORE any reviewer runs (no independent route until ASTF-141); the run is not wasted', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-141: a node-risky unit built on the review tier with no second strong route is reported exhausted BEFORE any reviewer runs, naming the route', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, {}, { risk: ['shared-contract'] });
   await w.run((J) => Boolean(J.blocked['T-1']), 12);
   assert.equal(w.J().blocked['T-1'].code, 'reviewer_is_builder');
-  assert.match(w.J().blocked['T-1'].reason, /ASTF-141/);
+  assert.match(w.J().blocked['T-1'].reason, /claude:claude-strong-x: built this run/);
   assert.equal(Object.values(w.J().ops).filter((o) => /ureview/.test(o.op_id)).length, 0, 'no reviewer agent was launched');
+});
+
+test('ASTF-141 e2e (real engine): a HIGH-RISK node is built on one strong route and its unit AND final review run on the other, with a distinct second opinion', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, { risk: ['shared-contract'] });
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.deepEqual(w.S().builders.map((b) => b.identity), ['claude:claude-strong-x'], 'the risky builder keeps the strong tier');
+  const second = (id) => ({ ...secondOpinion(id), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' });
+  const stamp = (a) => ({ ...a, reviewer_identity: 'claude:claude-strong-y' });
+  const id = w.evidence();
+  w.art('primary-original', unitPrimary(id)); w.art('second-original', secondOpinion(id));
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: stamp(unitPrimary(id)), second_opinion: second(id), reconciliation: { dispositions: [] } });
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 24);
+  const cand = w.fx.candidate();
+  w.art('primary-original', primaryReview(cand)); w.art('second-original', secondOpinion(cand));
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: stamp(primaryReview(cand)), second_opinion: second(cand), reconciliation: { dispositions: [] } });
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.outcome, r.reviewer_identity, r.second_opinion_identity]), [['PASS', 'claude:claude-strong-y', 'codex:codex-strong-5']]);
+  assert.deepEqual(w.S().review_chain.map((r) => [r.outcome, r.reviewer_identity]), [['PASS', 'claude:claude-strong-y']]);
+  assert.deepEqual(w.launches().sort(), ['primary original claude:claude-strong-y', 'primary original claude:claude-strong-y', 'reconcile original claude:claude-strong-y', 'reconcile original claude:claude-strong-y', 'second original codex:codex-strong-5', 'second original codex:codex-strong-5'], 'no builder reviewed, and nothing launched twice');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): an unavailable preferred reviewer falls back to the configured alternate; with every route down the review waits (no Block) and resumes on the preferred one, with no duplicate effect', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
+  let now = Date.now(); w.deps.now = () => now;
+  await w.run(() => Boolean(w.evidence()), 12);
+  const id = w.evidence();
+  w.down('claude-strong-x', 'claude-strong-y');
+  w.art('primary-original', unitPrimary(id));
+  await w.run((J, r) => r.out.tickets['T-1']?.parked === 'provider_failed', 12);
+  assert.deepEqual(w.launches(), ['primary original claude:claude-strong-x', 'primary original claude:claude-strong-y'], 'preferred, then the alternate, then wait');
+  await w.run(() => true, 1);
+  assert.equal(w.launches().length, 2, 'no launch while every route cools');
+  assert.equal(w.J().blocked['T-1'], undefined);
+  w.down(); now += 3 * 60 * 1000; // the provider is back
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
+  assert.deepEqual(w.launches().slice(2), ['primary original claude:claude-strong-x'], 'the preferred route is used again');
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome]), [['original', 'PASS']]);
+  await w.run(() => true, 1);
 });
 
 test('ASTF-137: a long ticket and unit name never exceed a file name limit (the journal keeps the full op id)', () => {
@@ -1613,12 +1700,16 @@ function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { or
     const leg = /leg (\\w+)/.exec(p)?.[1] || 'rca', kind = /# ship-ticket (\\w+) review/.exec(p)?.[1] || 'rca';
     const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
     const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
+    const model = process.argv[3];
+    fs.appendFileSync(${JSON.stringify(arts)} + '/launches.log', leg + ' ' + kind + ' ' + process.argv[2] + ':' + model + '\\n');
+    let down = []; try { down = JSON.parse(fs.readFileSync(${JSON.stringify(arts)} + '/down.json', 'utf8')); } catch {}
+    if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\\n'); process.exit(3); }
     // each provider's final-message shape (the second opinion runs on the manifest's codex route)
     process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
       : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
-    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false }) };
+    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider, plan.model], shell: false }) };
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
   const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
@@ -1634,7 +1725,9 @@ function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { or
     }
     throw new Error(`not reached: ${JSON.stringify({ gates: S().events.filter((e) => e.type === 'GATE'), chain: S().review_chain, blocked: J().blocked, last: lastOut, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result, x.last_probe]) })}`);
   };
-  return { fx, deps, o, J, S, art, run };
+  const launches = () => { try { return readFileSync(join(arts, 'launches.log'), 'utf8').trim().split('\n'); } catch { return []; } };
+  const down = (...models) => art('down', models);
+  return { fx, deps, o, J, S, art, run, launches, down, manifest };
 }
 const lockOf = (fx) => acquireLock({ lockFile: fx.lockFile(), runId: 'run-1', repoRoot: fx.repo, ticket: 'T-1' });
 
@@ -2106,16 +2199,30 @@ test('provenance: a reported model name the telemetry sanitizer would drop is a 
   }
 });
 
+test('ASTF-141: a usable second opinion never pins the review to an unavailable primary; another independent pair finishes it', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { fail_primary: 'once' } }], { routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-b' }, FABLE_ROUTE] });
+  const S = readState(dir, 'T1'); S.config.modelMap.strong = ['claude-strong-x', { provider: 'codex', model: 'codex-b' }]; writeState(dir, 'T1', S);
+  const now = 1e12;
+  assert.ok((await settleAll(dir, { now: () => now })).ship_ready.T1, 'finished while the preferred primary still cools');
+  const legs = effects(dir).filter((e) => e.kind === 'agent' && e.leg !== 'reconcile').map((e) => `${e.leg} ${e.provider}`);
+  assert.deepEqual(legs.sort(), ['primary claude', 'primary codex', 'second claude', 'second codex']);
+});
+
 test('an unmapped builder tier (provider-default) of a reviewer provider Blocks the ticket before any review leg, naming the fix', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2', phase: 'review_owed' }, { key: 'T3' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   for (const [k, b] of [['T1', 'claude:provider-default'], ['T2', 'codex:provider-default']]) { const S = readState(dir, k); S.builders = [b]; writeState(dir, k, S); }
   const J = await settleAll(dir);
-  for (const k of ['T1', 'T2']) {
-    assert.equal(J.blocked[k]?.code, 'reviewer_independence_unmapped_builder', k);
-    assert.match(J.blocked[k].reason, /modelMap/);
-    assert.equal(count(dir, (e) => e.ticket === k && e.kind === 'agent'), 0, `${k}: no review leg ran`);
-  }
+  assert.equal(J.blocked.T1?.code, 'reviewer_independence_unmapped_builder');
+  assert.match(J.blocked.T1.reason, /modelMap/);
+  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent'), 0, 'T1: no review leg ran');
+  // ASTF-141: an eligible configured alternate takes the ineligible first route's place
+  assert.ok(J.ship_ready.T2, 'T2 is reviewed by the eligible alternate');
+  assert.equal(count(dir, (e) => e.ticket === 'T2' && e.kind === 'agent' && e.provider === 'codex'), 0);
   assert.ok(J.ship_ready.T3);
+  const only = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE] });
+  const So = readState(only, 'T1'); So.builders = ['codex:provider-default']; writeState(only, 'T1', So);
+  assert.equal((await settleAll(only)).blocked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
+  assert.equal(count(only, (e) => e.kind === 'agent'), 0);
   // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
   const S2 = readState(dir2, 'T1'); S2.builders = ['codex:provider-default']; writeState(dir2, 'T1', S2);
@@ -2202,6 +2309,7 @@ test('ASTF-144: an approved run with no engine state is initialized by the tick,
   assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'the initialized run proceeds to its BUILD drive');
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'still one init');
   assert.deepEqual(J().blocked, {});
+  await waitOps(); // that tick launched the reviews; teardown must not race their writes
 });
 
 test('ASTF-144: a crash at the init boundary and a restart still yield exactly one initialized run', { skip: SKIP, timeout: 300000 }, async (t) => {

@@ -8,16 +8,17 @@
 import { mkdirSync, writeFileSync, lstatSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { schedule } from './harness.mjs';
-import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
+import { schedule, routeModel } from './harness.mjs';
+import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend, routeCandidates, routeId, chooseRoute, unavailableSignal, verifySubscription } from './carrier.mjs';
+import { recompute, obligations as classObligations } from './engine-classification.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, zombieOnly, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { redOwed } from './gate.mjs';
+import { redOwed, builtBy, reviewPair } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
-import { unitChain, unitRepairCurrent, recordUnitRepair } from './engine-unit-review.mjs';
+import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
 import { neededPaths, openDeviations, exactPaths } from './engine-deviation.mjs'; // ASTF-133
@@ -216,6 +217,7 @@ function recordOutcome(E, a, item, env) {
     const blockers = workerBlockers(a.provider, out); // Q-F2: checked after ownership so a blocker never hides a violation
     if (blockers.length) { // a node is re-run with `mark failed->pending`; a repair fails closed like any failed repair
       item.state = 'failed'; item.reason = 'worker reported it did not finish: ' + blockers.join('; ');
+      item.unsuccessful = true;
       const report = parseWorkerReport(finalMessage(a.provider, out).text); // ASTF-133: the exact paths it needs, when it named paths
       const asked = report.status === 'structured' ? neededPaths(report.report.needs_outside_ownership) : [];
       const needs = asked.filter(p => !owns(S, p, item.writes)); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
@@ -230,6 +232,18 @@ function recordOutcome(E, a, item, env) {
     else completeRepair(E, item, a, changed.length ? changed : item.writes);
     return;
   }
+  // ASTF-141 (BRD 17.5, 17.7): a provider that says "not now" is no failed attempt of the work: the route cools and the node goes to an eligible one. Writes
+  // inside its ownership stay in the tree for the next builder; a repair that already wrote keeps its existing failure path.
+  if ((!changed.length || (a.kind === 'node' && changed.every(p => owns(S, p, a.allowed)))) && !env.spawn_error && unavailableSignal(providerError(a.provider, out))) {
+    a.status = 'unavailable'; a.unavailable_at = Date.now(); item.state = 'pending';
+    item.reason = `route ${a.provider}:${a.model} unavailable`;
+    note(S, 'ROUTE_UNAVAILABLE', { node: a.node, attempt_id: a.attempt_id, route: `${a.provider}:${a.model}` });
+    // a call the provider refused before any write built nothing: it must not cost the review that route (the attempt stays as history)
+    if (!changed.length && !S.attempts.some(b => b !== a && b.node === a.node && b.status !== 'unavailable' && b.provider === a.provider && b.model === a.model))
+      S.builders = S.builders.filter(b => !(b.node === a.node && b.identity === `${a.provider}:${a.model}`));
+    return;
+  }
+  if (!env.spawn_error) item.unsuccessful = true; // ASTF-141 (BRD 17.6): the model's attempt failed: any further attempt is routed up
   if (!changed.length && (item.retries ?? 0) < MAX_RETRIES) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
     item.reason = `automatic retry after ${env.spawn_error ?? 'provider error'}`;
@@ -238,6 +252,65 @@ function recordOutcome(E, a, item, env) {
   }
   item.state = 'failed';
   item.reason = out === null ? 'worker left no output file' : env.spawn_error ? `spawn error ${env.spawn_error}` : `provider error (exit ${env.exit_code})`;
+}
+
+/** The provider's OWN error message of a failed call (claude's error result, codex's error events), never the worker's output or a command it ran. */
+function providerError(provider, out) {
+  const parse = (l) => { try { return [JSON.parse(l)]; } catch { return []; } };
+  const whole = provider === 'codex' ? [] : parse(String(out ?? '')); // claude prints one document; codex one event per line
+  const rows = whole.length ? whole : String(out ?? '').split(/\r?\n/).flatMap(parse);
+  return rows.flatMap((e) => (provider === 'codex' ? (e?.type === 'error' || e?.type === 'turn.failed' ? [e.message ?? e.error?.message] : [])
+    : (e?.is_error === true ? [e.result ?? e.error?.message] : e?.type === 'error' ? [e.message ?? e.error?.message] : []))).filter((x) => typeof x === 'string').join('\n');
+}
+
+/** The unavailability a route has shown since it last did anything else, from the engine's own attempts. */
+const routeFailures = (S) => (id) => {
+  let n = 0, at = null;
+  for (const a of S.attempts) if (`${a.provider}:${a.model}` === id) { if (a.status === 'unavailable') { n += 1; at = a.unavailable_at; } else { n = 0; at = null; } }
+  return { n, at };
+};
+
+/**
+ * ASTF-141: the routes that leave an independent review routable once they join the builders: a primary of the strong tier that built nothing and, when
+ * two reviews are owed and the supervisor named its second-opinion routes (`--review-routes`), one of those that built nothing and pairs with it
+ * (a run with a risky reviewed unit: of another provider).
+ */
+function reviewable(E, routes) {
+  const { S, ctx } = E;
+  const two = Boolean(ctx.reviewRoutes?.length) && classObligations(recompute(E).cls, S).reviewers > 1;
+  const cross = unitReviewOn(S) && Object.keys(S.unit_reviews).some(u => riskOf(S, u).risky);
+  const strong = routeCandidates('strong', S.config);
+  return routes.filter((route) => {
+    const builders = [...(S.builders ?? []).map(b => b.identity), routeId(route)];
+    const primaries = strong.filter(c => !builtBy(builders, routeId(c)));
+    return two ? primaries.some(p => ctx.reviewRoutes.some(s => !builtBy(builders, s) && reviewPair(routeId(p), s, cross))) : primaries.length > 0;
+  });
+}
+
+/** Whether `provider`'s subscription is proven (asked once per engine process); api billing needs none. */
+export function subscribed(E, provider) {
+  if (E.S.config.billing !== 'subscription') return true;
+  E.subscriptions ??= new Map();
+  if (!E.subscriptions.has(provider)) E.subscriptions.set(provider, (E.ctx.verifySubscription ?? verifySubscription)(provider, childEnv(provider, 'subscription', E.ctx.env ?? process.env)) === true);
+  return E.subscriptions.get(provider);
+}
+
+/**
+ * The route of one writer attempt (BRD 4.3, 17.6-17.8): the node's own tier, or the strong tier first when its work already failed (`escalate`),
+ * each with its configured alternates; only routes that leave the candidate reviewable when any does; of those, one whose subscription is proven and
+ * that is not cooling.
+ */
+function writerRoute(E, job, tierOf, own, escalate) {
+  const cfg = E.S.config;
+  const complexities = escalate && own !== 'high' ? ['high', own] : [own];
+  let all = complexities.flatMap(complexity => routeCandidates(tierOf(complexity), cfg).map(c => ({ ...c, complexity })));
+  if (!all.length) return { refused: complexities.at(-1) };
+  all = all.filter((c, i) => all.findIndex(d => routeId(d) === routeId(c)) === i);
+  const good = reviewable(E, all);
+  const pool = good.length ? good : all;
+  if (escalate && own !== 'high' && !pool.some(c => c.complexity === 'high')) note(E.S, 'ESCALATION_UNAVAILABLE', { node: job.item.id, reason: 'no stronger route that leaves the candidate independently reviewable' });
+  const usable = pool.filter(c => subscribed(E, c.provider));
+  return usable.length ? chooseRoute(usable, routeFailures(E.S), Date.now()) : { route: null, unproven: [...new Set(pool.map(c => c.provider))] };
 }
 
 /** Re-bind the fingerprints of the nodes a repair's paths touch (the engine's own authorized edits are no drift). -> the closure's node ids. */
@@ -508,19 +581,38 @@ async function runAttempt(E, job) {
     job = { ...job, promptFile: briefCopy };
   }
   let plan;
-  const dispatch = (complexity) => prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-    ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
-    promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
-    complexity, severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+  const risk = job.risk ?? item.risk ?? [], severity = S.classification?.severity;
   const own = S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium');
+  const tierOf = (complexity) => routeModel(job.phase, { risk, complexity, model: item.modelTier, severity });
+  // ASTF-148/141 (BRD 17.6): escalate a worker whose work stopped progressing: a stalled node, an RCA's remedy, a second PROVE batch. Never elapsed time.
+  const escalate = (item.stalls ?? 0) > 0 || item.unsuccessful === true || item.kind === 'rca' || job.escalate === true;
+  const drop = () => { if (briefCopy) rmSync(briefCopy, { force: true }); };
+  const unavailable = [];
+  let route;
   try {
-    // ASTF-148 (BRD 17.6): the retry of a node whose worker stalled is routed UP by the existing routing (high complexity -> the strong tier), never the same
-    // tier again; when no stronger route resolves (no modelMap.strong) it runs on its own route, and that is recorded
-    if ((item.stalls ?? 0) > 0 && own !== 'high') {
-      try { plan = dispatch('high'); } catch (e) { note(S, 'ESCALATION_UNAVAILABLE', { node: item.id, reason: String(e.message).slice(0, 200) }); plan = dispatch(own); }
-    } else plan = dispatch(own);
-  } catch (e) { if (briefCopy) rmSync(briefCopy, { force: true }); item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; } // N9
-  const env = childEnv(cfg.provider, plan.billing, ctx.env ?? process.env);
+    const picked = writerRoute(E, job, tierOf, own, escalate);
+    if (picked.unproven) { // not a wait: nothing ends it by itself
+      drop(); item.state = 'pending';
+      job.transient?.push(judgment('billing_unverified', item.id, `subscription login not proven for ${picked.unproven.join(', ')}; refusing to risk API billing`));
+      job.onWait?.(); await E.commit(); return false;
+    }
+    if (picked.refused === undefined && !picked.route) { drop(); item.state = 'pending'; unavailable.push(picked.retry_after_ms); }
+    else {
+      route = picked.route ?? { provider: cfg.provider, model: null, tier: tierOf(picked.refused), complexity: picked.refused }; // no mapped route at all: the carrier's own refusal
+      plan = prepareDispatch({ phase: job.phase, provider: route.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
+        ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+        promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: route.model ? { [route.tier]: route.model } : {}, risk,
+        complexity: route.complexity, severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+    }
+  } catch (e) { drop(); item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; } // N9
+  if (unavailable.length) { // every eligible route is cooling: the work waits, nothing else of the run or the batch is touched
+    job.transient?.push(judgment('route_unavailable', item.id, `every eligible route is unavailable; retry_after_ms=${unavailable[0]}`));
+    item.reason = 'every eligible route is unavailable';
+    job.onWait?.();
+    await E.commit();
+    return false;
+  }
+  const env = childEnv(route.provider, plan.billing, ctx.env ?? process.env);
   const spec = spawnSpec(plan.executable, plan.args, platform, env);
   mkdirSync(P.attempts, { recursive: true });
   const id = 'att-' + randomUUID();
@@ -528,7 +620,7 @@ async function runAttempt(E, job) {
   const planBefore = io.readIfExists(P.plan);
   const planBeforeFile = join(P.attempts, id + '.plan-before');
   if (planBefore !== null) writeFileSync(planBeforeFile, planBefore, { mode: 0o600 });
-  const a = { attempt_id: id, kind: job.kind, node: item.id, phase: job.phase, provider: cfg.provider, model: plan.model, role: plan.role,
+  const a = { attempt_id: id, kind: job.kind, node: item.id, phase: job.phase, provider: route.provider, model: plan.model, role: plan.role,
     status: 'intent', resources: [...(job.resources ?? [])], pre_snapshot: pre, pre_snapshot_digest: io.sha(JSON.stringify(pre)),
     plan_before_file: planBefore === null ? null : planBeforeFile, allowed: job.allowed, excluded: [...job.othersOwned],
     envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString(), ...(briefCopy ? { brief_copy: briefCopy } : {}) };
@@ -536,8 +628,8 @@ async function runAttempt(E, job) {
   E.live.set(id, Object.assign(a, { writes: job.writes }));
   S.attempts.push(a);
   for (const r of a.resources) S.locks[r] = id;
-  const identity = `${cfg.provider}:${plan.model}`;
-  if (!S.builders.some(b => b.identity === identity && b.node === item.id)) S.builders.push({ provider: cfg.provider, model: plan.model, node: item.id, identity });
+  const identity = `${route.provider}:${plan.model}`;
+  if (!S.builders.some(b => b.identity === identity && b.node === item.id)) S.builders.push({ provider: route.provider, model: plan.model, node: item.id, identity });
   item.attempts = (item.attempts ?? 0) + 1;
   job.onLaunch?.();
   note(S, 'DISPATCH', { node: item.id, attempt_id: id });
@@ -598,17 +690,18 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   const { S } = E;
   const limit = scope(S, E.ctx.until);
   const running = new Map();
+  const waiting = new Set(); // ASTF-141: a node whose routes are all unavailable waits for a later drive, never spins in this one
   let failure = null;
   try {
     for (;;) {
       if (!failure && !S.judgments.length && !hold?.()) {
         const states = stateMemo(E);
-        const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id)
+        const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id) && !waiting.has(n.id)
           && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
           running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: n.writes, othersOwned: n.othersOwned,
-            allowed: n.writes, promptFile: n.promptFile, resources: n.resources })
+            allowed: n.writes, promptFile: n.promptFile, resources: n.resources, transient, onWait: () => waiting.add(n.id) })
             .catch(e => { failure ??= e; }).finally(() => running.delete(n.id)));
         }
       }
@@ -648,7 +741,7 @@ function authorize(S, r, batchOpen) {
     return { allowed: r.writes, phase: 'BUILD' };
   }
   if (r.kind === 'prove') {
-    if (S.rounds.prove_repair_batches >= MAX_PROVE_BATCHES && !batchOpen) return { code: 'round_limit', reason: 'two PROVE repair batches already used' };
+    if (S.rounds.prove_repair_batches >= MAX_PROVE_BATCHES && !batchOpen && r.batch === undefined) return { code: 'round_limit', reason: 'two PROVE repair batches already used' };
     return { allowed: r.writes, phase: 'PROVE' };
   }
   return { code: 'repair_unauthorized', reason: `unknown repair kind ${r.kind}` };
@@ -695,13 +788,18 @@ export async function runRepairs(E, transient) {
         if (!r.round_held) rounds[r.review_execution] = (rounds[r.review_execution] ?? 0) + 1;
         r.round_held = true;
       } else if (r.kind === 'rca') { r.round_held = true; // no review round and no PROVE batch is spent
-      } else if (r.kind === 'prove' && !batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; } // ASTF-133: deviation work spends no PROVE budget
+      } else if (r.kind === 'prove' && r.batch === undefined) { // ASTF-133: deviation work spends no PROVE budget
+        if (!batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; }
+        // ASTF-141: the batch is charged once for all its repairs, so one that waits out an outage resumes in it
+        for (const x of S.repairs) if (x.kind === 'prove' && x.batch === undefined && (x === r || x.state === 'pending')) x.batch = S.rounds.prove_repair_batches;
+      }
     };
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
     const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; 
     await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
-      promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity }); // an rca remedy names its own id (carrier: the round being repaired)
+      promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity, transient,
+      escalate: r.kind === 'prove' && (r.batch ?? S.rounds.prove_repair_batches + (batchOpen ? 0 : 1)) >= 2 }); // a SECOND batch: the first did not fix it // an rca remedy names its own id (carrier: the round being repaired)
   }
 }

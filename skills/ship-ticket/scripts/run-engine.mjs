@@ -31,12 +31,11 @@ import { randomUUID } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
 import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
-import { childEnv, verifySubscription as cliSubscription } from './carrier.mjs';
 import * as io from './engine-io.mjs';
 import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
-import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent } from './engine-attempts.mjs';
+import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, subscribed } from './engine-attempts.mjs';
 import { GATES, gateNo, refreshRed, redInvalidJudgments, securityPlan, catalogOptions, securityJudgments, designContract, testKindsModules, testKindsOn, testKindsStatus } from './engine-gates.mjs';
 import { observeAuthority, trustedEvents, malformedRunState, classedAuthority } from './engine-authority.mjs';
 import { unretired, LIVE } from './engine-quiesce.mjs';
@@ -86,6 +85,7 @@ const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 const CTX_KEYS = new Set(['repoRoot', 'ticket', 'runId', 'dagFile', 'env', 'verifySubscription', 'handleSignals', 'spawn',
   'pid', 'host', 'processInfo', 'groupAlive', 'platform', 'fs', 'hooks', 'allowApiBilling', 'until', 'policy', 'catalogFile', 'now']);
 CTX_KEYS.add('deadlineClock'); // S1: the in-process test clock of the sweep's duration record (never set by the CLI)
+CTX_KEYS.add('reviewRoutes'); // ASTF-141: `drive --review-routes`: the approved second-opinion routes, so no builder dispatch leaves the review unroutable
 CTX_KEYS.add('authorize'); // PR-2: the CLI's synchronous host-claim authorization of the locked snapshot (hostClaimAuthorizer)
 const RUNNER_KINDS = ['gate-red', 'proof', 'unit-check', 'evidence'];
 const MARKS = { 'failed->pending': ['failed', 'pending'], 'pending->cancelled': ['pending', 'cancelled'] };
@@ -746,9 +746,9 @@ export async function drive(ctx) {
     if (!live && !transient.length && !E.S.judgments.length && (work || (successionOn(E.S) && E.S.repairs.some(r => r.state === 'done')))) await refreshRed(E, transient); // may replace E.S
     const S = E.S;
     if (!live && !transient.length && !S.judgments.length && work) {
-      const auth = S.config.billing === 'subscription'
-        ? (ctx.verifySubscription ?? cliSubscription)(S.config.provider, childEnv(S.config.provider, 'subscription', ctx.env ?? process.env)) : true;
-      if (auth !== true) transient.push(judgment('billing_unverified', null, 'subscription login not proven; refusing to risk API billing'));
+      // ASTF-141: one proven provider among the run's configured ones is enough to start; each writer route is then checked on its own
+      const providers = [...new Set([S.config.provider, ...Object.values(S.config.modelMap ?? {}).flat().map(e => e?.provider).filter(Boolean)])];
+      if (!providers.some(p => subscribed(E, p))) transient.push(judgment('billing_unverified', null, 'subscription login not proven; refusing to risk API billing'));
       else {
         try { await dispatchNodes(E, transient, hasUnits(E.S) ? { onIdle: () => runUnitChecks(E, transient), hold: () => unitWork(E) } : {}); } finally { await E.commit(); }
         if (!bindingHeld(transient)) await runRepairs(E, transient); // a unit check drifted the binding: dispatch nothing more
@@ -1149,11 +1149,12 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall'];
+  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall', 'review-routes'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}),
+    ...(flags['review-routes'] && cmd === 'drive' ? { reviewRoutes: String(flags['review-routes']).split(',').filter(Boolean) } : {}),
     ...(flags['after-stall'] && cmd === 'drive' ? { afterStall: new Set(String(flags['after-stall']).split(',').filter(Boolean)) } : {}) }; // ASTF-148: the supervisor cancelled this run's last drive as a confirmed stall
   // ASTF-152: a state-changing command of a run a supervisor manages is refused unless the supervisor issued it (typed, names the holder)
   const held = supervisedRefusal({ repoRoot: ctx.repoRoot, ticket: ctx.ticket, runId: ctx.runId, cmd });

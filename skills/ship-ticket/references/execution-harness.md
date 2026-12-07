@@ -175,6 +175,16 @@ node <SHIP_TICKET_SKILL>/scripts/carrier.mjs run /abs/dispatch.json       # exit
 
 What it enforces:
 
+- **Model routes are configuration** (BRD 4.3, 17.6-17.8). `modelMap.<tier>` is one model id of the run's provider, or an
+  ordered list of model ids and `{ "provider", "model" }` entries (`claude` or `codex`), preferred first.
+  - **Unavailable** (quota, rate or usage limit, overload, a model not served): the route cools on the provider pacing and
+    the next configured one is used; afterwards the preferred one is tried again. No retry is spent. With every route
+    cooling, only that work waits (`route_unavailable`, `provider_failed`).
+  - **Escalation:** a stalled node, an RCA remedy and a second PROVE batch try the strong routes first. Elapsed time never
+    escalates.
+  - **Independence:** a builder takes a route that leaves a strong primary and (when two reviews are owed) a distinct
+    approved second opinion that built nothing. Reviewers are chosen the same way. A high-risk task therefore needs at
+    least two strong routes; with one, the review is Blocked (`reviewer_is_builder`) naming each route and why.
 - **Phase:** BUILD, PROVE, SHIP and REPAIR only; PLAN and REVIEW are refused.
   `REPAIR` (a review repair writer) routes like BUILD, is recorded as
   `phase: "REPAIR"` in results and usage, and requires `reviewExecution` (the

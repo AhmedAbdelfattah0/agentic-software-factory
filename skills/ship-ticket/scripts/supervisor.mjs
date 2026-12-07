@@ -95,7 +95,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { sameReviewer } from './gate.mjs';
+import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,7 +108,7 @@ import { readRun, nextStep } from './engine-accepted.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
-import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider } from './carrier.mjs';
+import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
@@ -195,6 +195,8 @@ const afterStall = (J, t, op) => { const r = op === 'drive' ? opsOf(J, t.key).fi
 /** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
 export const HOLD_RETRY_BASE_MS = 60 * 1000;
 export const HOLD_RETRY_MAX_MS = 30 * 60 * 1000;
+/** ASTF-141: an unavailable route cools on the same pacing as every provider retry. */
+const ROUTE_PACING = Object.freeze({ base: HOLD_RETRY_BASE_MS, max: HOLD_RETRY_MAX_MS });
 export const HOLD_LONG_MS = 24 * 60 * 60 * 1000;
 /** PR-5b: tick and sweep start at decorrelated offsets (launchd starts both at load), so lock collisions do not repeat in lockstep. */
 export const START_JITTER_MS = Object.freeze({ tick: Object.freeze({ base: 0, spread: 15000 }), sweep: Object.freeze({ base: 20000, spread: 20000 }) });
@@ -514,6 +516,12 @@ const inChain = (S, c) => (c.unit ? (S?.unit_reviews?.[c.unit]?.chain ?? []) : (
 function readJsonFile(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
 /** A drive output whose judgments are all obsolete token codes (D9 usage.mjs withoutObsoleteTokenJudgments). */
 const tokenOnly = (file) => { const d = readJsonFile(file); return isObj(d) && d.outcome === 'judgment' && Array.isArray(d.judgments) && d.judgments.length > 0 && withoutObsoleteTokenJudgments(d.judgments).length === 0; };
+/** ASTF-141: the wait of a drive output whose judgments are all `route_unavailable` (the shortest), else null. */
+const waitOf = (file) => {
+  const d = readJsonFile(file);
+  if (!isObj(d) || !Array.isArray(d.judgments) || !d.judgments.length || !d.judgments.every((j) => j.code === 'route_unavailable')) return null;
+  return Math.min(...d.judgments.map((j) => Number(/retry_after_ms=(\d+)/.exec(String(j.reason))?.[1] ?? 60000)));
+};
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
 /** The op's files in its ticket's run directory (deterministic from the op id). */
@@ -535,7 +543,7 @@ function launchGen(J, repo, key, op, base) {
     const o = J.op(opId(repo, key, op, gen));
     const out = o?.result?.outcome;
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
-    if (out === 'ran' && op === 'drive' && tokenOnly(o.result.out)) { prev = last; last = o; continue; }
+    if (out === 'ran' && op === 'drive' && (tokenOnly(o.result.out) || waitOf(o.result.out) !== null)) { prev = last; last = o; continue; } // (ASTF-141: a route wait did nothing; its pacing is checked before)
     if (!RETRYABLE.has(out)) return { gen, last, prev, held, firstHeld, nothing };
     if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
     prev = last; last = o;
@@ -916,6 +924,13 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
 const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
+/** ASTF-141: the agent route of one configured candidate, on the run's billing. */
+const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }, billing: S?.config?.billing });
+/** The failures each route has among `ops` (failed leg records), for chooseRoute. */
+const failuresOf = (ops) => (id) => {
+  const mine = ops.filter((o) => `${o.route?.provider}:${o.route?.modelMap?.strong}` === id);
+  return { n: mine.length, at: mine.at(-1)?.result?.at };
+};
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
   const text = readText(o.files.out);
@@ -978,8 +993,6 @@ function secondVerdict(o) {
 async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // ASTF-137: a UNIT review is this same dispatch over the unit's verified evidence (gate unit-review); only its names, its chain and its risk differ
   const repo = ctx.repo(t), prefix = (unit ? `u${kind === 'original' ? 'review' : 'confirmation'}.${unit}` : kind === 'original' ? 'review' : 'confirmation');
-  const primaryRoute = { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing };
-  const primaryRequested = { provider: primaryRoute.provider, model: primaryRoute.modelMap.strong }; // REVIEW is always the strong tier
   // BRD 4.4, 12.2 (ASTF-139): the recorded classification, recomputed from the changed paths now (a raise is seen on every tick),
   // decides whether one independent reviewer or two are launched; a failed recompute is the strictest (two).
   const light = unit ? facts.risky !== true : obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; // a unit's second opinion is required only when the unit is risky (engine-unit-review.mjs)
@@ -993,7 +1006,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const rcaSrc = genRca ?? released?.rca ?? null;
   const rcaNote = rcaSrc ? { cause: rcaSrc.cause, remedy: rcaSrc.remedy, verification: rcaSrc.verification, finding_keys: rcaSrc.finding_keys } : null;
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
-  const soRoute = (r) => ({ provider: r.provider, modelMap: { strong: r.model }, billing: S?.config?.billing });
+  const soRoute = (r) => routeOf(S, r);
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
   // the op generation binds the evidence the reviewers were shown: a unit (or a final review on unit evidence) whose evidence moved before collection gets fresh legs, never the old ones
   // (hashed: a long unit name must stay within the journal's id bound)
@@ -1003,46 +1016,58 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
   // paced like a hold, never a journal Block: the failed op stays as evidence, and the first retry that runs is recorded as an unblock.
-  const legAt = (name) => { let k = 0, last = null; for (;; k++) { const o = leg(name, k); if (legRetryable(o)) { last = o; continue; } return { o, k, last }; } };
-  // every leg's route is resolved (tier -> modelMap, the carrier's own refusals, second-opinion provenance) before any leg is launched
-  const checks = [['primary', primaryRoute, primaryRequested], ...(kind === 'original' ? [['reconcile', primaryRoute, null]] : []),
-    ...soRoutes.map((r, i) => [soName(i), soRoute(r), requestedOf(r)])];
-  let primaryPlan = null;
-  for (const [name, route, requested] of checks) {
-    let plan;
-    try { plan = agentPlan(ctx, { route, requested, nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
+  // ASTF-141 (BRD 4.3, 12.3, 17.7): the primary is one of the configured strong routes and the second opinion one of the approved routes, chosen TOGETHER
+  // against the builders of this run: neither built anything, they are distinct (a risky unit: of another provider), by the gate's own identity rules.
+  const builders = facts.excluded_reviewers ?? [];
+  const built = (c) => builtBy(builders, routeId(c));
+  const pairs = (p, s) => reviewPair(routeId(p), routeId(s), Boolean(unit) && facts.risky === true);
+  let strong;
+  try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `primary: ${e.message}`) }; }
+  if (!strong.length) return { blocked: await J.block(t.key, 'review_route_refused', 'primary: strong tier requires modelMap.strong on a verified adapter; refusing an unresolved model') };
+  // every leg's route is resolved (the carrier's own refusals, second-opinion provenance) before any leg is launched
+  for (const [name, c] of [...strong.map((r) => ['primary', r]), ...soRoutes.map((r, i) => [soName(i), r])]) {
+    try { agentPlan(ctx, { route: routeOf(S, c), requested: requestedOf(c), nodeId: `${prefix}-${name}`, workdir: t.worktree, promptFile: fileURLToPath(import.meta.url) }); }
     catch (e) { return { blocked: await J.block(t.key, e.code === PROVENANCE_MISMATCH ? PROVENANCE_MISMATCH : 'review_route_refused', `${name}: ${e.message}`) }; }
-    if (name === 'primary') primaryPlan = plan;
-    else if (requested && sameReviewer(`${plan.provider}:${plan.model}`, `${primaryPlan.provider}:${primaryPlan.model}`))
-      return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `${name}: route ${plan.provider}:${plan.model} is the primary reviewer's own route`) };
   }
   if (!light && !soRoutes.length) return { blocked: await J.block(t.key, 'second_opinion_route_missing', 'no approved second_opinion route') };
-  // a builder on a reviewer provider's unresolved default model makes every reviewer of that provider non-independent
-  // (gate.mjs builderOf). Checked only for the reviewers ACTUALLY about to launch: the primary and the first route here,
-  // a fallback route only when it is about to launch (round 2: an unused route never Blocks).
-  const defaultBuilt = (pv) => (facts.excluded_reviewers ?? []).includes(`${pv}:provider-default`);
-  const unmappedWhy = (who, pv) => `${who} runs on ${pv}, and a builder ran on ${pv}:provider-default: no ${pv} reviewer can be shown independent; map every builder tier in the DAG modelMap`;
-  if (!leg('primary') && defaultBuilt(primaryPlan.provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy('the primary reviewer', primaryPlan.provider)) };
-  if (!light && !leg(soName(0)) && defaultBuilt(soRoutes[0].provider)) return { blocked: await J.block(t.key, 'reviewer_independence_unmapped_builder', unmappedWhy(`second-opinion route ${soRoutes[0].provider}:${soRoutes[0].model}`, soRoutes[0].provider)) };
-  // the primary reviewer is the strong tier of the run's provider; a builder routed to that same model (a risky node, high complexity) can never be its independent reviewer
-  // (gate.mjs builderOf). Said BEFORE any agent runs; an alternate route is ASTF-141's (eligible alternatives), never invented here.
-  const primaryId = `${primaryPlan.provider}:${primaryPlan.model}`;
-  if (!leg('primary') && (facts.excluded_reviewers ?? []).some((b) => sameReviewer(b, primaryId)))
-    return { blocked: await J.block(t.key, 'reviewer_is_builder', `the primary reviewer route ${primaryId} is also a builder of this run: no independent reviewer is routable until an alternate route exists (ASTF-141)`) };
+  const why = (c) => (builders.includes(`${canonicalProvider(routeId(c))}:provider-default`) ? `a builder ran on ${canonicalProvider(routeId(c))}:provider-default` : built(c) ? 'built this run' : 'no distinct second reviewer');
+  const exhausted = (list) => list.map((c) => `${routeId(c)}: ${why(c)}`).join('; ');
+  const primaries = strong.filter((c) => !built(c));
+  const blockedBy = (list) => (list.every((c) => /provider-default/.test(why(c))) ? 'reviewer_independence_unmapped_builder' : 'reviewer_is_builder');
+  const mapAll = ' (map every builder tier in the DAG modelMap, or configure an eligible alternate)';
   const started = [];
-  const P = legAt('primary');
+  // the primary attempt that is live or usable stands; otherwise the next eligible configured route (a failed one cools, then is preferred again)
+  const attemptsOf = (name) => { const failed = []; for (let k = 0; ; k++) { const o = leg(name, k); if (!legRetryable(o)) return { o, k, failed }; failed.push(o); } };
+  const pickPrimary = (name, pool) => {
+    const { o, k, failed } = attemptsOf(name);
+    if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
+    const c = chooseRoute(pool, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
+    return { o: null, k, failed, route: c.route, wait: c.route ? null : { parked: 'provider_failed', leg: name, attempts: failed.length, retry_after_ms: c.retry_after_ms } };
+  };
+  const secondEligible = (p) => soRoutes.map((r, i) => i).filter((i) => !built(soRoutes[i]) && (!p || pairs(p, soRoutes[i])));
+  // a second opinion already usable stands, and the primary is chosen beside it
+  const spent = (o) => { if (o?.state !== 'recorded') return false; const v = secondVerdict(o); return !v.usable && !v.mismatch && (o.result?.outcome !== 'refused' || RETRYABLE_REFUSALS.has(o.result.code)); };
+  const taken = soRoutes.flatMap((r, i) => { for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return []; if (o.state !== 'recorded' || secondVerdict(o).usable) return [r]; } });
+  const beside = (p) => taken.every((s) => pairs(p, s));
+  const pool = primaries.filter((p) => light || secondEligible(p).length).sort((a, b) => Number(beside(b)) - Number(beside(a)));
+  if (!leg('primary') && !pool.length) {
+    if (!primaries.length) return { blocked: await J.block(t.key, blockedBy(strong), `no eligible primary reviewer route: ${exhausted(strong)}${mapAll}`) };
+    const open = soRoutes.filter((r) => !built(r));
+    if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
+    return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
+  }
+  const P = pickPrimary('primary', pool);
+  const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
-    const w = P.last ? providerWait(ctx, P.k, P.last.result.at, 'primary') : null;
-    if (w) return w;
-    started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: primaryRequested, nodeId: `${prefix}-primary`,
+    if (P.wait) return P.wait;
+    started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
       prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote) }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
   // A route a builder's default model makes ineligible never gets an attempt: it is spent from the start. A route the carrier refuses for a
   // permanent reason is never spent: the round stays, and the ticket is Blocked below.
-  const eligible = soRoutes.map((r, i) => i).filter((i) => !defaultBuilt(soRoutes[i].provider));
-  const spent = (o) => { if (o?.state !== 'recorded') return false; const v = secondVerdict(o); return !v.usable && !v.mismatch && (o.result?.outcome !== 'refused' || RETRYABLE_REFUSALS.has(o.result.code)); };
+  const eligible = secondEligible(P.route);
   let soRound = 0;
   for (; eligible.length; soRound++) if (!eligible.every((i) => spent(leg(soName(i), soRound)))) break;
   if (soRound > 0 && eligible.every((i) => !leg(soName(i), soRound))) {
@@ -1054,11 +1079,12 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const attempts = [];
   for (let i = 0; i < soRoutes.length && so === null; i++) {
     const o = leg(soName(i), soRound);
+    // an ineligible route (it built, or it is the primary reviewer itself) is never launched, and an artifact it already left never counts
+    if (!eligible.includes(i) && !(o && !live(o) && secondVerdict(o).mismatch)) {
+      attempts.push({ op_id: o?.op_id ?? null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${P.route ? routeId(P.route) : '(none)'}` });
+      continue;
+    }
     if (!o) {
-      if (defaultBuilt(soRoutes[i].provider)) { // an ineligible fallback: the approved routes are spent
-        attempts.push({ op_id: null, outcome: 'ineligible', why: `reviewer_independence_unmapped_builder: ${unmappedWhy(`route ${soRoutes[i].provider}:${soRoutes[i].model}`, soRoutes[i].provider)}` });
-        continue;
-      }
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
         nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
       so = 'started';
@@ -1076,7 +1102,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (live(p) || so === 'live') return { waiting: 'review legs live' };
   if (p.result?.outcome !== 'ran') return { blocked: await J.block(t.key, 'review_leg_failed', `${p.op_id} ended ${p.result?.outcome}`, { op_id: p.op_id }) };
   if (soRound > 0) await J.unblocked(t.key, { code: 'second_opinion_unavailable', op_id: so.op.op_id, rounds_failed: soRound });
-  if (P.k > 0) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: p.op_id, attempts_failed: P.k });
+  if (P.failed.length) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: p.op_id, attempts_failed: P.failed.length });
   const pst = launchStamp(p);
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pRaw = agentJson(p);
@@ -1086,23 +1112,22 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const provenance = light ? { second_opinion: null, same_provider: null, second_opinion_op: null }
-    : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === primaryPlan.provider, second_opinion_op: so.op.op_id };
+    : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === p.route.provider, second_opinion_op: so.op.op_id };
   const uc = !unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}; // a final review on unit reviews names each unit's current evidence (engine-gates consumedRefusal)
   const ub = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {};
   if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...ub, ...uc, ...artifacts }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
   // one reviewer: nothing to reconcile between reviewers. A clean PASS carries an empty reconciliation; findings keep the existing
   // disposition leg (the same reconcile op, over the one artifact), never a debate (BRD 12.4-12.7)
   if (light && !(pArt.findings ?? []).length) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...ub, ...uc, primary: artifacts.primary, reconciliation: { dispositions: [] }, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's rows, as on the reconciled path
-  const R = legAt('reconcile'), r = R.o;
+  const R = pickPrimary('reconcile', [P.route, ...primaries.filter((c) => routeId(c) !== routeId(P.route))]), r = R.o;
   if (!r) {
-    const w = R.last ? providerWait(ctx, R.k, R.last.result.at, 'reconcile') : null;
-    if (w) return w;
-    return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: primaryRoute, nodeId: `${prefix}-reconcile`,
+    if (R.wait) return R.wait;
+    return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: routeOf(S, R.route), nodeId: `${prefix}-reconcile`,
       prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S))) })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
-  if (R.k > 0 && isObj(input)) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: r.op_id, attempts_failed: R.k });
+  if (R.failed.length && isObj(input)) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: r.op_id, attempts_failed: R.failed.length });
   // the reconciler may add the reconciliation, never replace what the reviewers wrote
   if (!isObj(input) || input.kind !== kind || input.review_execution !== rx
     || JSON.stringify(input.primary) !== JSON.stringify(artifacts.primary) || JSON.stringify(input.second_opinion) !== JSON.stringify(artifacts.second_opinion))
@@ -1188,9 +1213,20 @@ async function recover(J, ctx, t, S) {
   let refusal = null;
   for (const attempt of [1, 2]) {
     const rx = attempt === 1 ? rx0 : `${rx0}.a2`;
-    const id = opId(ctx.repo(t), t.key, 'rca', rx), rid = opId(ctx.repo(t), t.key, 'rcarec', rx);
-    const o = J.op(id), r = J.op(rid);
+    const rid = opId(ctx.repo(t), t.key, 'rcarec', rx), r = J.op(rid);
+    // ASTF-141 (BRD 17.7, 17.8): a FAILED diagnosis call (the provider or its process) goes to the next configured strong route, paced; never a Block
+    const failed_ = [];
+    let k = 0, id, o;
+    for (;; k++) {
+      id = opId(ctx.repo(t), t.key, 'rca', k ? `${rx}.r${k}` : rx); o = J.op(id);
+      if (r || !legRetryable(o)) break;
+      failed_.push(o);
+    }
     if (!o) {
+      let strong;
+      try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `rca: ${e.message}`) }; }
+      const pick = strong.length ? chooseRoute(strong, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
+      if (strong.length && !pick.route) return { parked: 'provider_failed', leg: 'rca', attempts: failed_.length, retry_after_ms: pick.retry_after_ms };
       const failed = reviewRecordsOf(S).filter((x) => x.outcome === 'FAIL').map((x) => ({ kind: x.kind, review_execution: x.review_execution, fix_findings: x.fix_findings ?? [], findings: (x.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => ({ id: f.id, paths: f.paths, approach: f.approach ?? null })) }));
       const findings = work.map(({ key, occurrences, since_rca, approaches, record_ids }) => ({ key, occurrences, since_rca, approaches, record_ids }));
       const prompt = [`# ship-ticket root-cause analysis: ${t.key} ${t.run_id}`,
@@ -1200,17 +1236,17 @@ async function recover(J, ctx, t, S) {
         ...(refusal ? [`Your previous RCA was refused by the engine: ${refusal}. Fix exactly that.`] : []),
         'Find why the earlier attempts failed (symptom or cause, misunderstood requirement, wrong approach, insufficient verification, model capability) and name a CHANGED approach: restating the earlier repair in other words is not a change.',
         'Reply with ONLY JSON { "cause": string (why the earlier attempts failed), "evidence": [string] (cite EACH finding you answer by its key above, e.g. "rx-1:F1 failed twice because ..."; a record id or a path alone is no evidence), "remedy": string (what now changes, concretely), "verification": string (how the change is verified), "paths": [string] (the files the remedy may change), "finding_keys": [string] (optional: when given, exactly the keys above; one RCA answers them all), "path": "succession" | "blocked" }.', ''].join('\n\n');
-      return { rca: await launch(J, ctx, t, { op: 'rca', gen: rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
+      return { rca: await launch(J, ctx, t, { op: 'rca', gen: k ? `${rx}.r${k}` : rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
         // BRD 12.12, 17.3: the diagnosis of a repeat runs on the strong tier (a reviewer-class role: it builds nothing, so no builder identity is created)
-        route: { provider: S?.config?.provider, modelMap: S?.config?.modelMap ?? {}, billing: S?.config?.billing },
-        ...(S?.config?.modelMap?.strong ? { requested: { provider: S.config.provider, model: S.config.modelMap.strong } } : {}) }) };
+        route: pick.route ? routeOf(S, pick.route) : { provider: S?.config?.provider, modelMap: {}, billing: S?.config?.billing },
+        ...(pick.route ? { requested: { provider: pick.route.provider, model: pick.route.model } } : {}) }) };
     }
     if (live(o)) return { waiting: 'rca live' };
     if (r?.state === 'recorded') {
       if (r.result?.outcome === 'recorded') return { rca_recorded: r.result };
       refusal = `${r.result?.code ?? 'refused'}: ${r.result?.reason ?? ''}`;
       if (attempt === 1) continue; // one more try with the engine's reasons
-      return { blocked: await J.block(t.key, r.result?.code ?? 'rca_failed', refusal, { op_id: id }) };
+      return { blocked: await J.block(t.key, r.result?.code ?? 'rca_failed', refusal, { op_id: r.rca_op ?? id }) };
     }
     if (r) return { waiting: 'rca record unsettled' }; // an interrupted call: settle() reads the engine's own state (committed: recorded) or leaves it ambiguous (bounded)
     const rca = o.result?.outcome === 'ran' ? agentJson(o) : null;
@@ -1278,7 +1314,13 @@ async function stepTicket(J, ctx, t) {
   if (ask) return deviateStep(J, ctx, t, S, ask);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
   for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
-  const lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen))[0];
+  const endedAt = (o) => o.result.at ?? statSync(o.result.out).mtimeMs; // (a completed drive records no time: its output's own)
+  let lastDrive = ops.filter((o) => o.op === 'drive' && o.result?.out && existsSync(o.result.out)).sort((a, b) => genSeq(b.gen) - genSeq(a.gen) || endedAt(b) - endedAt(a))[0];
+  // ASTF-141 (BRD 17.8, 17.9): a drive that ended only because every route of its work was unavailable holds this ticket alone until the wait ends, then runs again
+  const routeWait = lastDrive ? waitOf(lastDrive.result.out) : null;
+  const until = routeWait === null ? 0 : endedAt(lastDrive) + routeWait;
+  if (until > deps.now()) return { parked: 'route_unavailable', retry_after_ms: Math.ceil(until - deps.now()) };
+  if (routeWait !== null) lastDrive = undefined;
   const n = await deps.next(t, lastDrive?.result.out);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
   const engineRun = async (cmd, input, extra = []) => {
@@ -1297,7 +1339,8 @@ async function stepTicket(J, ctx, t) {
     if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id }; // ASTF-148: nor a repeated cancelled stall
     const wait = prior ? null : heldWait(ctx, g);
     if (wait) return cmd === 'init' ? { parked: 'init_refused', cause: g.last?.result?.cause ?? null, retry_after_ms: wait.retry_after_ms } : wait; // parked: the slot is released while it waits
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, afterStall(J, t, op) ? [...extra, '--after-stall', afterStall(J, t, op)] : extra), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
+    const routes = cmd === 'drive' && ctx.secondRoutes?.length ? ['--review-routes', ctx.secondRoutes.map(routeId).join(',')] : [];
+    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
@@ -1725,14 +1768,15 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || parkedOf(k) === 'provider_failed';
+    const selfEnding = (p) => p === 'provider_failed' || p === 'route_unavailable'; // ASTF-141: a cooling writer route ends by itself too
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k));
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : dl(k) ? dl(k).why ?? null
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: parkedOf(k) === 'provider_failed' ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,
