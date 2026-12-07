@@ -124,7 +124,9 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
       return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
     const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).includes(p)); // D2: never another node's declared write
     if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
-    const taken = (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/'))); // N5: never re-claims or widens over another deviation's paths
+    // N5: never re-claims or widens over another deviation's paths; ASTF-156: corrective work (a brief) naming a path its node already
+    // writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
+    const taken = !(d.brief !== undefined && n.writes.includes(p)) && (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/')));
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
   const replacesNode = d.replaces.includes(d.node);

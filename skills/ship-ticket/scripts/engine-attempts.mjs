@@ -229,7 +229,10 @@ function recordOutcome(E, a, item, env) {
     }
     item.state = 'done'; item.reason = null;
     if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
-    else completeRepair(E, item, a, changed.length ? changed : item.writes);
+    else {
+      if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
+      completeRepair(E, item, a, changed.length ? changed : item.writes);
+    }
     return;
   }
   // ASTF-141 (BRD 17.5, 17.7): a provider that says "not now" is no failed attempt of the work: the route cools and the node goes to an eligible one. Writes

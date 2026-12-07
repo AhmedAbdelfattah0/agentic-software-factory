@@ -441,7 +441,8 @@ function leafRedRefusal(E) {
   const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
   // ASTF-156: a deviation's corrective work (a CI correction after SHIP_READY) is no reviewer-requested strengthening: a RED spec it
   // wrote is re-judged here on every run, a node with a done dependent too, so a test-defect correction never ships weakened RED evidence
-  const deviated = (n) => (S.repairs ?? []).some(r => r.kind === 'deviation' && r.state === 'done' && (n.redSpecs ?? []).some(sp => (r.writes ?? []).some(p => overlap(sp.file, p))));
+  // the paths the work ACTUALLY changed (recorded at completion); a record from before that has only its allowed writes
+  const deviated = (n) => (S.repairs ?? []).some(r => r.kind === 'deviation' && r.state === 'done' && (n.redSpecs ?? []).some(sp => (Array.isArray(r.changed) ? r.changed : r.writes ?? []).some(p => overlap(sp.file, p))));
   for (const [d, n] of Object.entries(S.nodes)) {
     if (n.state !== 'done' || (consumed.has(d) && !deviated(n)) || !(n.redSpecs ?? []).length) continue;
     const ev = S.gates?.red?.[d];

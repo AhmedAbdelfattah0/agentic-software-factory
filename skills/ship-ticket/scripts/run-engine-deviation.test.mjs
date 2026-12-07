@@ -31,7 +31,7 @@ import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, failReview, primaryReview, runStateEvents, waitUntil, delay, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, waitUntil, delay, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
 import { contractFor, checkScope } from './check-pr-scope.mjs';
 import { publishBody } from './publish-ops.mjs';
 import * as SP from './security-plan.mjs';
@@ -1437,4 +1437,53 @@ test('ASTF-156 supervised (real engine): after SHIP_READY of a publishing wave, 
   assert.deepEqual(S.review_chain.filter((r) => r.kind === 'original').map((r) => r.review_execution), ['rx-1', 'rx-dev-ci-0123456789ab']);
   assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
   assert.deepEqual(Jd().blocked, {});
+});
+
+test('ASTF-156: a CI correction names exact paths: its work may write only them (another file of the same node is refused), and a later correction may name a file an earlier one already named', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/a.txt', 'src/b.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/b.txt': 'b1' } }, fix: { write: { 'src/a.txt': 'a2' } }, fix2: { write: { 'src/a.txt': 'a3' } }, wide: { write: { 'src/a.txt': 'a4', 'src/b.txt': 'b4' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-111111111111', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix') }));
+  assert.deepEqual(fx.readState().repairs.find((r) => r.id === 'deviation-ci-111111111111').writes, ['src/a.txt'], 'the work is scoped to the exact paths');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-111111111111', ['ci-111111111111'])));
+  ok(fx.gate('ship-ready', {}));
+  // the next correction of the same failure names the same file: no claim over another deviation (the node already writes it)
+  const again = deviate(fx, { id: 'ci-222222222222', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix2') });
+  ok(again, 'a second correction of the same file is recorded');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-222222222222', ['ci-111111111111', 'ci-222222222222'])));
+  ok(fx.gate('ship-ready', {}));
+  // a correction whose work writes a file of its node it did not name is refused (never the node's whole set)
+  ok(deviate(fx, { id: 'ci-333333333333', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'wide') }));
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-333333333333').state, 'failed');
+  assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings' && /src\/b\.txt/.test(j.reason)), J(S.judgments));
+});
+
+test('ASTF-156: ship-ready re-judges only the RED specs a correction ACTUALLY changed: a correction that may write the spec but changes only the implementation never re-opens a spec a reviewed repair strengthened earlier', { skip: WIN_SKIP }, (t) => {
+  const F2 = UNTIL_IMPL + `test('leaf2', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
+  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', LEAF_SPEC], format: 'tap' } } },
+    nodes: [{ id: 'api', writes: [LEAF_SPEC, 'src/api.txt'], redSpecs: [{ file: LEAF_SPEC, name: 'leaf' }] }, { id: 'impl', deps: ['api'], writes: ['src/impl.txt'] }],
+    behaviour: { api: { write: { [LEAF_SPEC]: UNTIL_IMPL } }, impl: { write: { 'src/impl.txt': 'done' } }, strengthen: { write: { [LEAF_SPEC]: F2 } }, tweak: { write: { 'src/api.txt': 'tweaked' } } } });
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('review', failReview('rx-1', fx.candidate(), LEAF_SPEC, fx.prompt('strengthen'))).out?.ok, true, 'a reviewed repair strengthens the spec');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', confirmReview('rx-1', fx.candidate())));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-tweak', authorized_by: 'factory:supervisor', node: 'api', brief: prompt(fx, 'tweak') })); // may write the spec, changes src/api.txt only
+  ok(fx.cli('drive'));
+  assert.deepEqual(fx.readState().repairs.find((r) => r.id === 'deviation-ci-tweak').changed, ['src/api.txt'], 'what the work actually changed is recorded');
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-tweak', ['ci-tweak'])));
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', J(r.out));
 });
