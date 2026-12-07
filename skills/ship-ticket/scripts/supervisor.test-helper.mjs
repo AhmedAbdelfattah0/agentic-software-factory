@@ -95,8 +95,10 @@ const next = { build: 'review_owed', repair_owed: 'confirmation_owed', ship_owed
 if (sub === 'gate ship-ready' && S.next_candidate) {
   const X = S.next_candidate; delete S.next_candidate; delete S.dev_review;
   const last = S.review_chain[S.review_chain.length - 1];
-  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', ...(S.no_verdict ? {} : { second_opinion_outcome: 'PASS' }), deviations_reviewed: (S.deviations || []).map((d) => d.id) });
-  S.freeze = { candidate: X }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }] };
+  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS', deviations_reviewed: (S.deviations || []).map((d) => d.id) });
+  // as the real engine: the proof of the corrected candidate runs against the same named base (merge-base(HEAD, config.base) is still the
+  // fork point after the follow-up commit), so the proof inputs the run recorded stay
+  S.freeze = { candidate: X }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }], ...(S.local_proof?.inputs ? { inputs: S.local_proof.inputs } : {}) };
   S.ship_ready = { ...(S.ship_ready || {}), candidate_id: X };
 }
 if (sub === 'drive' && S.phase === 'repair_owed') S.review_chain.push({ review_execution: 'rx-1', kind: 'repair' });

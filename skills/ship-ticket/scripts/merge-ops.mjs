@@ -34,7 +34,8 @@
  *                   reviewed candidate digest is the head COMMIT's content, not a tree digest alone); the last review record
  *                   is a PASS on that candidate with an explicit second-opinion PASS (`second_opinion_outcome`).
  *   final gates     local_proof and ship_ready name the candidate, every proof command passed; C4(a): the recorded range
- *                   (pinned base: ref, tip, merge-base) equals the live PR base and merge-base, so no gate row of another
+ *                   (pinned base: ref, tip, merge-base; ASTF-156, an unpinned run: the publication's base branch with the local
+ *                   proof's merge base as both tip and merge-base) equals the live PR base and merge-base, so no gate row of another
  *                   range is reused (a same-content candidate on a moved base is refused).
  *   CI              a snapshot of the PR head (ci-snapshot.mjs) that is snapshot_valid and classifies `no_failure_observed`.
  *                   billing_blocked is NOT green (AC2 inactive: no qualified CI equivalent counts).
@@ -144,10 +145,6 @@ export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
 export { RERUN_OP }; // ASTF-156: the one re-request of a red head whose runner never started (ci-recovery.mjs owns the name)
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
-/** ASTF-156: hard codes every head of the run carries alike (its configuration, not this head): they never hide a CI red from recovery. */
-const RUN_CONFIG = new Set(['range_unbound', 'second_opinion_pass_unproven']);
-/** Only an ABSENT second-opinion verdict is run configuration (a run that records no verdicts); a recorded non-PASS verdict is a real refusal. */
-const runConfig = (f) => RUN_CONFIG.has(f?.code) && (f.code !== 'second_opinion_pass_unproven' || /second_opinion_outcome null$/.test(String(f.detail ?? '')));
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP, RERUN_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
@@ -217,11 +214,19 @@ const hard = (code, detail = null) => ({ code, kind: 'hard', detail });
 const pending = (code, detail = null) => ({ code, kind: 'pending', detail });
 const authority = (code, detail = null) => ({ code, kind: 'authority', detail });
 
-/** The recorded range of the run: the freeze base of record (identity stage), else the pinned base. */
-export const recordedBase = (S) => [S?.ship_ready?.base, S?.freeze?.base, S?.base].find((b) => isObj(b) && SHA40.test(b.sha ?? '') && SHA40.test(b.merge_base ?? '') && typeof b.ref === 'string') ?? null;
+/**
+ * The recorded range of the run: the freeze base of record (identity stage), else the pinned base. ASTF-156: a run with NO pinned base
+ * (no S.base: config.pinnedBase absent, the default) has the range its proof was taken on: the publication's base branch `baseRef`
+ * and the merge base the local proof of record ran against (S.local_proof.inputs.merge_base), as both the merge base AND the tip of
+ * record. So such a head is mergeable only while the live base tip and the live merge base both equal the reviewed merge base: a base
+ * that advanced, or a branch that absorbed commits the proof never saw (a local base ref moved), fails closed (base_moved, range_moved).
+ */
+export const recordedBase = (S, baseRef = null) => [S?.ship_ready?.base, S?.freeze?.base, S?.base].find((b) => isObj(b) && SHA40.test(b.sha ?? '') && SHA40.test(b.merge_base ?? '') && typeof b.ref === 'string')
+  ?? (S?.base == null && typeof baseRef === 'string' && baseRef && SHA40.test(S?.local_proof?.inputs?.merge_base ?? '')
+    ? { ref: baseRef, sha: S.local_proof.inputs.merge_base, merge_base: S.local_proof.inputs.merge_base } : null);
 
-/** Conditions read from the engine state alone, for candidate X. */
-export function engineFailures(S, X) {
+/** Conditions read from the engine state alone, for candidate X (`baseRef`: the publication's base branch, recordedBase). */
+export function engineFailures(S, X, baseRef = null) {
   const f = [];
   if (typeof X !== 'string' || !X) return [hard('candidate_unknown')];
   const last = (S?.review_chain ?? []).at(-1);
@@ -237,7 +242,7 @@ export function engineFailures(S, X) {
   if (!isObj(lp) || lp.candidate_id !== X) f.push(hard('local_gates_not_on_final_head', `local_proof ${lp?.candidate_id ?? null}`));
   else if (!Array.isArray(lp.commands) || !lp.commands.length || !lp.commands.every((c) => c?.result === 'pass' && c.exit_code === 0)) f.push(hard('local_gates_not_green'));
   if (S?.ship_ready?.candidate_id !== X) f.push(hard('ship_ready_not_on_final_head'));
-  if (!recordedBase(S)) f.push(hard('range_unbound', 'no recorded base (ref, tip, merge-base): the gates cannot be bound to the final range'));
+  if (!recordedBase(S, baseRef)) f.push(hard('range_unbound', 'no recorded base (ref, tip, merge-base): the gates cannot be bound to the final range'));
   const st = S?.stage;
   if (st !== undefined) {
     const stages = Array.isArray(st?.stages) ? st.stages : null;
@@ -266,7 +271,7 @@ export function prFailures(pr, cmp, input, S) {
     else if (!['clean', 'has_hooks', 'unstable'].includes(pr.mergeable_state)) f.push(pending(`mergeable_state:${pr.mergeable_state ?? 'unknown'}`));
   }
   if (pr.head?.sha !== input.head_sha) f.push(hard('head_moved', `PR head ${pr.head?.sha}, evaluated ${input.head_sha}`));
-  const B = recordedBase(S);
+  const B = recordedBase(S, input.base);
   if (B) {
     if (pr.base?.ref !== B.ref.replace(/^refs\/heads\//, '')) f.push(hard('base_ref_mismatch', `${pr.base?.ref} vs ${B.ref}`)); // the pinned ref is a remote branch name
     if (pr.base?.sha !== B.sha) f.push(hard('base_moved', `base tip ${pr.base?.sha}, recorded ${B.sha}: a moved base needs revalidation (successor generation)`));
@@ -713,27 +718,35 @@ const LOG_JOBS_MAX = 5, LOG_TAIL_BYTES = 16 * 1024;
  * captured into `<dir>/logs/<job id>.txt` (a read; unreadable is named, never a failure). -> { failed, not_started, runs, jobs, logs }.
  */
 export function ciEvidence(gh, repo, dir, ci) {
-  const all = [];
+  const all = [], captured = new Set(); // every job record, and the run attempts whose job list was captured (`run-<id>-<attempt>.jsonl`)
   try {
-    for (const f of readdirSync(join(dir, 'jobs'))) for (const line of readFileSync(join(dir, 'jobs', f), 'utf8').split('\n')) {
-      let j; try { j = JSON.parse(line); } catch { continue; }
-      if (isObj(j) && Number.isSafeInteger(j.id) && Array.isArray(j.steps)) all.push(j);
+    for (const f of readdirSync(join(dir, 'jobs'))) {
+      const m = /^run-(\d+)-(\d+)\.jsonl$/.exec(f);
+      if (m) captured.add(`${Number(m[1])}-${Number(m[2])}`);
+      for (const line of readFileSync(join(dir, 'jobs', f), 'utf8').split('\n')) {
+        let j; try { j = JSON.parse(line); } catch { continue; }
+        if (isObj(j) && Number.isSafeInteger(j.id) && j.total_count === undefined) all.push(j); // a job, its steps read or not
+      }
     }
   } catch { /* no jobs captured: nothing is evidence of a runner that never started */ }
+  const attemptOf = (x) => (Number.isSafeInteger(x?.run_attempt) ? x.run_attempt : 1);
   // the LATEST attempt of each run decides (an earlier attempt's jobs are superseded by a re-run)
   const lastAttempt = new Map();
   for (const j of all) lastAttempt.set(j.run_id, Math.max(lastAttempt.get(j.run_id) ?? 0, Number(j.run_attempt) || 1));
   const jobs = all.filter((j) => (Number(j.run_attempt) || 1) === lastAttempt.get(j.run_id));
-  const executed = (j) => j.steps.filter((s) => s?.conclusion !== 'skipped').length;
+  // steps executed (a step that is not `skipped`); null when the job's steps were not read: UNKNOWN, never "none"
+  const executed = (j) => (Array.isArray(j.steps) ? j.steps.filter((s) => s?.conclusion !== 'skipped').length : null);
   const silent = (js) => js.length > 0 && js.every((j) => executed(j) === 0 && !j.runner_name);
   const ofCheck = (c) => jobs.filter((j) => j.id === c.id || (typeof j.check_run_url === 'string' && j.check_run_url.endsWith(`/check-runs/${c.id}`)));
-  const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })), ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: jobs.filter((j) => j.run_id === r.id), run: r }))];
-  // a red run with no job at all (an invalid workflow file, a startup_failure) never started either
-  const notStarted = items.length > 0 && items.every((x) => (x.run && !x.jobs.length) || silent(x.jobs));
+  const items = [...ci.red.checks.map((c) => ({ name: c.name, jobs: ofCheck(c) })),
+    ...ci.red.runs.map((r) => ({ name: `workflow:${r.name ?? r.id}`, jobs: all.filter((j) => j.run_id === r.id && (Number(j.run_attempt) || 1) === attemptOf(r)), run: r }))];
+  // a red run whose CAPTURED job list for its latest attempt is empty (an invalid workflow file, a startup_failure) never started either
+  const noJobs = (x) => x.run && !x.jobs.length && captured.has(`${x.run.id}-${attemptOf(x.run)}`);
+  const notStarted = items.length > 0 && items.every((x) => noJobs(x) || silent(x.jobs));
   const failedJobs = jobs.filter((j) => RED_CONCLUSIONS.includes(j.conclusion));
   const logs = [];
   mkdirSync(join(dir, 'logs'), { recursive: true });
-  for (const j of failedJobs.filter((x) => executed(x) > 0).slice(0, LOG_JOBS_MAX)) {
+  for (const j of failedJobs.filter((x) => executed(x) !== 0).slice(0, LOG_JOBS_MAX)) {
     const r = gh(['api', `repos/${repo}/actions/jobs/${j.id}/logs`]);
     const text = r.status === 0 ? String(r.stdout ?? '') : `(log unreadable: ${String(r.stderr ?? '').trim().split('\n')[0].slice(0, 200) || `exit ${r.status}`})`;
     const file = join(dir, 'logs', `${j.id}.txt`);
@@ -749,7 +762,7 @@ export function ciEvidence(gh, repo, dir, ci) {
   }
   return { failed: ci.failed, not_started: notStarted, runs: runIds, rerun_targets: [...targets].map(([id, attempt]) => ({ id, attempt })).sort((a, b) => a.id - b.id),
     checks: ci.red.checks.map((c) => ({ name: c.name, id: c.id })), run_attempts: ci.red.runs.map((r) => ({ id: r.id, attempt: Number.isSafeInteger(r.run_attempt) ? r.run_attempt : 1 })),
-    jobs: failedJobs.map((j) => ({ id: j.id, name: j.name ?? null, run_id: j.run_id ?? null, conclusion: j.conclusion, steps_executed: executed(j), failed_steps: j.steps.filter((s) => RED_CONCLUSIONS.includes(s?.conclusion)).map((s) => s.name ?? null) })),
+    jobs: failedJobs.map((j) => ({ id: j.id, name: j.name ?? null, run_id: j.run_id ?? null, conclusion: j.conclusion, steps_executed: executed(j), failed_steps: (Array.isArray(j.steps) ? j.steps : []).filter((s) => RED_CONCLUSIONS.includes(s?.conclusion)).map((s) => s.name ?? null) })),
     logs };
 }
 
@@ -885,7 +898,7 @@ export async function runMerge(input, inputFile, io = {}) {
   if (failures.some((f) => f.code === 'engine_state_moved')) return out({ acted: false, outcome: 'held', failures: [...failures] });
   // ASTF-131: a pinned run is merged only by its pinned copy (the supervisor of that copy wrote this input); nothing is acted on
   if (S) try { checkRuntime(S, import.meta.url); } catch (e) { return out({ acted: false, outcome: 'held', failures: [pending(e.code ?? 'runtime_unavailable', e.message)] }); }
-  if (S) failures.push(...engineFailures(S, input.candidate_id));
+  if (S) failures.push(...engineFailures(S, input.candidate_id, input.base));
   failures.push(...migrationFailures(input));
   const tree = worktreeFailures(git, input.ticket.worktree, input.head_sha, S?.pinned_exclusions ?? []);
   failures.push(...tree);
@@ -898,7 +911,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const prR = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);
   const pr = prR.ok ? prR.value : null;
   if (pr?.merged === true) { // never a second merge: an already merged PR on the evaluated head is recorded, nothing is invoked
-    const B0 = S ? recordedBase(S) : null;
+    const B0 = S ? recordedBase(S, input.base) : null;
     if (pr.head?.sha === input.head_sha && MERGE_SHA.test(pr.merge_commit_sha ?? '')) {
       // it counts (migration order, the ticket's merge) only onto the RECORDED base branch
       if (!B0) return out({ acted: false, outcome: 'held', failures: failures.length ? failures : [pending('range_unbound')] });
@@ -918,7 +931,7 @@ export async function runMerge(input, inputFile, io = {}) {
   const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}), ...(ciRead ? { ci_evidence: ciRead } : {}) });
   if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
-  const B1 = S ? recordedBase(S) : null;
+  const B1 = S ? recordedBase(S, input.base) : null;
   // the LIVE base branch tip (the PR record's base.sha can lag a push to the base) against the recorded base
   if (req && B1) {
     if (req.tip === null) failures.push(pending('base_tip_unreadable', req.protection.branch));
@@ -940,7 +953,7 @@ export async function runMerge(input, inputFile, io = {}) {
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req?.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
   // ASTF-156: a hard red of this head carries its evidence (the capture stays beside the input): CI recovery reads it, never GitHub
   if (ci.ok && failures.some((f) => f.code === 'ci_failed')) ciRead = ciEvidence(gh, input.repo, `${inputFile}.ci`, ci);
-  const B = S ? recordedBase(S) : null;
+  const B = S ? recordedBase(S, input.base) : null;
   if (pr && B) {
     const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))]);
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
@@ -1026,11 +1039,12 @@ export async function runRerun(input, inputFile, io = {}) {
       sent.push({ run: id, outcome: 'skipped', reason: run ? `run ${id} is now ${run.status}/${run.conclusion} attempt ${run.run_attempt ?? 1}, not the red attempt ${attempt}` : `run ${id} unreadable: ${now.reason}` });
       continue;
     }
-    // ... and only while none of that attempt's jobs EXECUTED a step and failed (a test failure is never re-run blindly)
+    // ... and only on POSITIVE evidence, re-read now, that that attempt never started: every job's steps were read and none executed, on
+    // no runner (a job whose steps are missing or unreadable proves nothing; a test failure is never re-run blindly)
     const jobs = readValidated(gh, 'jobs', `repos/${input.repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
-    const ran = jobs.ok ? jobs.items.filter((j) => RED_CONCLUSIONS.includes(j.conclusion) && (Array.isArray(j.steps) ? j.steps : []).some((x) => x?.conclusion !== 'skipped')) : null;
+    const ran = jobs.ok ? jobs.items.filter((j) => !isObj(j) || !Array.isArray(j.steps) || j.steps.some((x) => x?.conclusion !== 'skipped') || j.runner_name) : null;
     if (!ran || ran.length) {
-      sent.push({ run: id, outcome: 'skipped', reason: ran ? `run ${id} has job(s) that executed and failed: ${ran.map((j) => j.name ?? j.id).join(', ')}` : `run ${id} jobs unreadable: ${jobs.reason}` });
+      sent.push({ run: id, outcome: 'skipped', reason: ran ? `run ${id} has job(s) not proven never started (steps executed, unread, or a runner): ${ran.map((j) => j?.name ?? j?.id).join(', ')}` : `run ${id} jobs unreadable: ${jobs.reason}` });
       continue;
     }
     writeMarker(rerunMarker(inputFile, id));
@@ -1214,10 +1228,9 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     input: childInput(ctx, J, t, S, pub, mode) });
   // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
   // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
-  // a closed PR, a moved head or any other hard refusal is not CI's to correct; a head-independent RUN-CONFIGURATION code (no recorded range,
-  // an unrecorded second-opinion verdict: every head of a default run has them) never hides a red, nor (Manual) a precondition of the owner's merge
+  // a closed PR, a moved head or any other hard refusal is not CI's to correct; (Manual) a precondition of the owner's merge never hides a red
   const hardRed = (failures, manual = false) => {
-    const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !runConfig(f) && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
+    const h = (Array.isArray(failures) ? failures : []).filter((f) => f?.kind === 'hard' && !(manual && OWNER_MERGE_PRECONDITIONS.has(f.code)));
     return h.length > 0 && h.every((f) => f.code === 'ci_failed');
   };
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
@@ -1234,6 +1247,11 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     const v = vOps.at(-1) ?? null;
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
     const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
+    const handoff = () => write({ merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
+      validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`, ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
+    // ASTF-156: a TERMINAL refusal (a closed PR, a moved head, a moved base: any hard failure that is neither CI's red nor the owner's
+    // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
+    if (v.state === 'recorded' && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
     if (v.state !== 'recorded') return { validating: v.op_id };
@@ -1252,11 +1270,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    const terminal = (failures ?? []).some((f) => f?.kind === 'hard' && !runConfig(f) && !OWNER_MERGE_PRECONDITIONS.has(f.code)); // a closed PR, a moved head: the hand-off, never a wait
-    if (corrected && unsettled.length && !terminal) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
-    const ciPassed = failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code));
-    return write({ merge: 'awaiting_owner_merge', shipped: ciPassed, validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`,
-      ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
+    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
+    return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);
   if (!cov.ok) return write({ merge: 'needs-owner-authority', reasons: cov.reasons }); // parked; the run's strategy is unchanged

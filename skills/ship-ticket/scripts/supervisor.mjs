@@ -912,7 +912,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + (kind === 'original' ? ` On every disposition row "fix" give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect). A repeated finding ALSO says "same_approach": true|false: is your planned repair the SAME approach as the earlier repair(s) of that finding listed above (a rewording of the same fix is the same), or a materially different one? Give the reason in "evidence".` : '')
         + `\n${JSON.stringify(artifacts)}`
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.`
-        + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
+        + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     ''].join('\n\n');
@@ -940,6 +940,28 @@ function strongRoute(S, failed, now) {
   if (!strong.length) return { route: { provider: S?.config?.provider, modelMap: {}, billing: S?.config?.billing } };
   const pick = chooseRoute(strong, failuresOf(failed), now, ROUTE_PACING);
   return pick.route ? { route: routeOf(S, pick.route), requested: { provider: pick.route.provider, model: pick.route.model } } : { retry_after_ms: pick.retry_after_ms };
+}
+/**
+ * ASTF-156: whether a recorded agent op's PROVIDER failed: its process failed or never ran, or it printed an error envelope (or none)
+ * with exit 0. Distinct from a reply that is readable but does not answer the contract (agentJson null on a good envelope).
+ */
+function agentFailed(o) {
+  if (o?.result?.outcome !== 'ran') return true;
+  const text = readText(o.files.out);
+  if (text === null) return true;
+  const msg = finalMessage(o.route.provider, text);
+  return msg.is_error === true || typeof msg.text !== 'string';
+}
+/**
+ * The root-cause remedies a review must judge (rca_verdict): `rca` (a generation's or a released unit's) and, on an original final
+ * review, the RCA an open deviation carries (ASTF-156: a CI correction of a recurring failure), a successor generation's review
+ * included: the gate owes the verdict for either (engine-gates rcaReviewOwed). -> null | one remedy | [every remedy].
+ */
+export function owedRemedies(S, { unit = null, kind, rca = null }) {
+  const devRca = !unit && kind === 'original' ? openDeviations(S ?? {}).filter((d) => d.rca).at(-1)?.rca ?? null : null;
+  const note = (r) => ({ cause: r.cause, remedy: r.remedy, verification: r.verification, finding_keys: r.finding_keys });
+  const remedies = [rca, devRca].filter(Boolean).map(note);
+  return remedies.length > 1 ? remedies : remedies[0] ?? null;
 }
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
@@ -1013,10 +1035,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const reviewedAt = gens.filter((g) => g.g < generation && g.renewed?.review).at(-1)?.g ?? 0; // a generation whose review already ran closes every RCA before it
   const genRca = generation ? gens.filter((g) => g.g <= generation && g.g > reviewedAt && g.rca).at(-1)?.rca ?? null : null;
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
-  // ASTF-156: a deviation carrying an RCA (a CI correction of a recurring failure) is judged for that remedy by its fresh original
-  const devRca = !unit && kind === 'original' && !generation ? openDeviations(S ?? {}).filter((d) => d.rca).at(-1)?.rca ?? null : null;
-  const rcaSrc = genRca ?? released?.rca ?? devRca;
-  const rcaNote = rcaSrc ? { cause: rcaSrc.cause, remedy: rcaSrc.remedy, verification: rcaSrc.verification, finding_keys: rcaSrc.finding_keys } : null;
+  const rcaNote = owedRemedies(S, { unit, kind, rca: genRca ?? released?.rca ?? null });
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
@@ -1441,7 +1460,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
-    agentJson, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
+    agentJson, agentFailed, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it

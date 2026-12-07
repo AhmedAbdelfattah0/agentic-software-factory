@@ -1515,3 +1515,20 @@ test('ASTF-156: corrective work naming only paths its node already writes adds n
   assert.deepEqual([S.nodes.a.state, J(S.judgments)], ['failed', judgments], 'no reset, no judgment cleared');
   assert.deepEqual(S.deviations.at(-1).added, []);
 });
+
+test('ASTF-156: whether a deviation widens a failed node is the engine\'s OWNERSHIP rule, not literal membership: a file under a directory the node writes adds nothing (no reset); a path outside the node\'s ownership is new scope (reset)', { skip: WIN_SKIP }, (t) => {
+  // node a writes the directory src/lib and fails for writing src/extra.txt outside it
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/lib'] }],
+    behaviour: { a: { write: { 'src/lib/a.txt': 'a1', 'src/extra.txt': 'needed helper' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.cli('drive');
+  assert.equal(fx.readState().nodes.a.state, 'failed');
+  const judgments = J(fx.readState().judgments);
+  ok(deviate(fx, { id: 'ci-covered', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/lib/b.txt'], brief: prompt(fx, 'a') }));
+  let S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, J(S.judgments), S.deviations.at(-1).added, S.nodes.a.writes], ['failed', judgments, [], ['src/lib']], 'a file the node\'s directory already owns: no reset, no write-set growth');
+  // a path the node does not own widens the scope
+  ok(deviate(fx, { id: 'gen-exact', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/gen'] }));
+  S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, S.deviations.at(-1).added], ['pending', ['src/gen']], 'new scope: the failed node is reset');
+});

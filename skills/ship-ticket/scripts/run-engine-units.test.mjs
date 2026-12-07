@@ -114,6 +114,15 @@ function dropProofInputs(state) {
   return state;
 }
 
+/** ASTF-156: every accepted original records the second opinion's verdict (the merge step reads it); the golden predates the key, so it
+ * is asserted on the chain and the gate's printed record, then removed before the comparison (the only other intentional addition). */
+function dropVerdict(record) {
+  const originals = [...record.state.review_chain, ...record.outputs.map((o) => o.out?.record).filter(Boolean)].filter((x) => x.kind === 'original');
+  assert.equal(originals.length, 2);
+  for (const r of originals) { assert.equal(r.second_opinion_outcome, 'PASS', 'the original records the verdict'); delete r.second_opinion_outcome; }
+  return record;
+}
+
 /** A fixed v1 run with no unit fields: build, stale rebuild, FAIL review, repair, confirmation, ship-ready, resume. */
 function goldenRun(t, { legacy = false } = {}) {
   const fx = fixture(t, { commit: true,
@@ -149,6 +158,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.equal(record.state.authority_model, 2, 'ASTF-133: init records classed authority'); delete record.state.authority_model;
   record.state = withoutRunVersion(record.state); // ASTF-131: the runtime pin postdates the golden too
   dropProofInputs(record.state);
+  dropVerdict(record);
   const got = normalizer(fx.root)(record);
   assert.equal(got.outputs.find(o => o.name === 'ship-ready').status, 0, J(got.outputs.at(-3)));
   if (process.env.UPDATE_GOLDEN === '1') { writeFileSync(GOLDEN, J(got, null, 1) + '\n'); return; }
@@ -165,6 +175,7 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   assert.equal(Object.hasOwn(record.state, 'runtime'), false, 'runtime is not back-filled');
   assert.equal(Object.hasOwn(record.state, 'authority_model'), false, 'ASTF-133: authority_model is not back-filled (a legacy run keeps its rule)');
   dropProofInputs(record.state); // ASTF-125's proof inputs only: the legacy run must otherwise equal the golden as it stands
+  dropVerdict(record); // and ASTF-156's verdict key
   const got = normalizer(fx.root)(record);
   const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
   assert.equal(J(got, null, 1), J(want, null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');

@@ -21,7 +21,7 @@ import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
-import { neededPaths, openDeviations, exactPaths } from './engine-deviation.mjs'; // ASTF-133
+import { neededPaths, openDeviations, owns } from './engine-deviation.mjs'; // ASTF-133
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 
 const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
@@ -178,11 +178,6 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
  * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy is superseded by a new RCA
  * (`gate rca`), also when it CHANGED the work (`edited`, with the paths in `changed`): the partial edits stay in the work tree and the new RCA builds on what is valid.
  */
-/** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
-function owns(S, p, allowed) {
-  const exact = exactPaths(S);
-  return allowed.some(w => (exact.has(w) ? p === w : under(p, [w])));
-}
 function record(E, a, item, env) {
   recordOutcome(E, a, item, env);
   if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; if (item.edited) { item.changed = changes(E, a) ?? item.changed ?? null; if (item.changed && item.changed.every(p => under(p, a.allowed))) rebindFps(E, item.changed); } } // (a candidate that cannot be read is no proof the work is untouched; the remedy's own authorized edits are no drift, finished or not: the next RCA builds on them)

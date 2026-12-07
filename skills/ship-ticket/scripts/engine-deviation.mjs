@@ -128,7 +128,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
     // N5: never re-claims or widens over another deviation's paths; ASTF-156: corrective work (a brief) naming a path its node already
     // writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
-    const taken = !(d.brief !== undefined && n.writes.includes(p)) && (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/')));
+    const taken = !(d.brief !== undefined && owns(S, p, n.writes)) && (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/')));
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
   const replacesNode = d.replaces.includes(d.node);
@@ -144,8 +144,10 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     for (const j of S.judgments.filter(x => x.node === id)) retained.push({ judgment: j });
     S.judgments = S.judgments.filter(x => x.node !== id);
   };
-  const added = d.paths.filter(p => !n.writes.includes(p)); // the paths the approved write set did not have
-  n.writes = uniq([...n.writes, ...d.paths]);
+  // the paths the node's write set does not already OWN (the engine's ownership rule: a directory covers its files, a deviation-added
+  // path only itself), decided before the set grows; only they widen it (ASTF-156: a covered path adds nothing and resets nothing)
+  const added = d.paths.filter(p => !owns(S, p, n.writes));
+  n.writes = uniq([...n.writes, ...added]);
   if (replacesNode) {
     retained.push({ node: d.node, state: n.state, reason: n.reason ?? null, fps: n.fps ?? null, promptFile: n.promptFile, attempts: n.attempts ?? 0,
       ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
@@ -344,6 +346,11 @@ export function deviationLatchHolds(S, code, candidate) {
 
 /** Every deviation-added path: owned EXACTLY (never as a subtree) at the runtime ownership check and in the scope record (Codex-5). */
 export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.added ?? []));
+/** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
+export function owns(S, p, allowed) {
+  const exact = exactPaths(S);
+  return allowed.some(w => (exact.has(w) ? p === w : under(p, [w])));
+}
 
 /**
  * The supervisor's read: the first failed node of a classed run whose builder recorded what it needs outside its write set

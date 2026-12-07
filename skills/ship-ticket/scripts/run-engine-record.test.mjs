@@ -201,13 +201,29 @@ const BASE_UNIT_CHAINS = {
   cli: [{"review_execution":"urx-cli","kind":"original","outcome":"PASS","candidate_id":"cli@4","reviewer_identity":"opus:review","second_opinion_route":null,"graded_artifacts":{},"fix_findings":[],"findings":[],"write_set":[],"overflow":false,"unit":"cli","evidence_id":"cli@4","tree_candidate":"<sha#1>","base_commit":"<hex#1>","approved_plan_digest":"<sha#2>","dag_digest":"<sha#3>","risky":false,"risk_labels":[],"primary_provider":"opus","primary_model":"review","second_opinion_provider":null,"second_opinion_model":null,"second_opinion_identity":null,"repair_opened":false,"seq":4}],
 };
 
-/** The [R1] scenarios with the switch absent or false must reproduce the baselines exactly. */
+/**
+ * ASTF-156 (stated update of the pinned shape): every accepted ORIGINAL now records the second opinion's verdict
+ * (`second_opinion_outcome`, null without one) right after its pre-W3-record keys, with the switch absent or false too (the merge
+ * step reads it: merge-ops engineFailures). It decides nothing. So the switch-off expectations are the baselines above with that one
+ * key inserted; with the switch on, the W3-record order is unchanged (the key is one of its appended verdicts, NEW_ORIGINAL).
+ */
+const SO_KEY = 'second_opinion_outcome';
+function with156(rec, so) {
+  if (rec.kind !== 'original') return rec;
+  const out = {};
+  for (const [k, v] of Object.entries(rec)) { out[k] = v; if (k === 'overflow') out[SO_KEY] = so; }
+  return out;
+}
+const OFF_FINAL_CHAIN = BASE_FINAL_CHAIN.map((r) => with156(r, 'PASS'));
+const OFF_UNIT_CHAINS = { api: BASE_UNIT_CHAINS.api.map((r) => with156(r, 'PASS')), cli: BASE_UNIT_CHAINS.cli.map((r) => with156(r, null)) };
+
+/** The [R1] scenarios with the switch absent or false must reproduce the baselines exactly (plus the ASTF-156 key). */
 function assertBaselineFinal(run, label) {
   assert.equal(run.refusedPassFix.out?.code, 'outcome_inconsistent', `${label}: ${run.refusedPassFix.stdout}`);
   ok(run.original, label);
   ok(run.confirmation, label);
   ok(run.shipReady, label);
-  assert.equal(J(run.chain), J(BASE_FINAL_CHAIN), `${label}: final review chain byte-identical to the pre-W3-record engine`);
+  assert.equal(J(run.chain), J(OFF_FINAL_CHAIN), `${label}: final review chain byte-identical to the pre-W3-record engine (plus the ASTF-156 verdict)`);
 }
 
 // Function-level fixtures (gate.mjs gateReview), the shapes of review-wording.test.mjs.
@@ -253,6 +269,9 @@ const BASE_RESULTS = [
   '{"ok":true,"code":"review_accepted","reasons":[],"record":{"review_execution":"rx-1","kind":"confirmation","outcome":"FAIL","candidate_id":"sha256:c2","reviewer_identity":"claude-opus:review-1","checked_findings":["F1"],"second_opinion_route":"codex","second_opinion_identity":"codex:gpt","second_opinion_outcome":"FAIL"}}',
 ];
 
+/** BASE_RESULTS with the ASTF-156 key: what the switch-off gate returns now. */
+const OFF_RESULTS = BASE_RESULTS.map((txt, i) => { const r = JSON.parse(txt), so = CASES[i][1].second_opinion; return J({ ...r, record: with156(r.record, so ? so.outcome : null) }); });
+
 /** The added keys of a switch-on record, in order, for a case. */
 const addedKeys = (input) => (input.kind === 'original' ? NEW_ORIGINAL : ['primary_outcome']);
 
@@ -270,9 +289,9 @@ test('[R1] DAG: config.auditRecord is an optional boolean, never defaulted', () 
 
 test('[R1] gateReview without recordVerdicts (absent, false, a truthy non-true value, or set by the input) returns the pre-W3-record bytes', () => {
   CASES.forEach(([name, input, policy], i) => {
-    assert.equal(J(gateReview(structuredClone(input), policy)), BASE_RESULTS[i], `${name}: no policy key`);
-    for (const rv of [false, 'yes', 1]) assert.equal(J(gateReview(structuredClone(input), { ...policy, recordVerdicts: rv })), BASE_RESULTS[i], `${name}: recordVerdicts ${J(rv)}`);
-    assert.equal(J(gateReview({ ...structuredClone(input), recordVerdicts: true }, policy)), BASE_RESULTS[i], `${name}: an input key is never policy`);
+    assert.equal(J(gateReview(structuredClone(input), policy)), OFF_RESULTS[i], `${name}: no policy key`);
+    for (const rv of [false, 'yes', 1]) assert.equal(J(gateReview(structuredClone(input), { ...policy, recordVerdicts: rv })), OFF_RESULTS[i], `${name}: recordVerdicts ${J(rv)}`);
+    assert.equal(J(gateReview({ ...structuredClone(input), recordVerdicts: true }, policy)), OFF_RESULTS[i], `${name}: an input key is never policy`);
   });
 });
 
@@ -285,8 +304,8 @@ test('[R1] unit review chains: with config.auditRecord absent or false, every re
     const run = await unitRun(t, mode);
     for (const r of [run.cliOriginal, run.apiOriginal, run.apiConfirmation]) ok(r, `auditRecord ${mode}`);
     assert.deepEqual([run.cliOriginal.out.code, run.apiOriginal.out.code, run.apiConfirmation.out.code], ['unit_review_accepted', 'unit_review_accepted', 'unit_review_accepted']);
-    assert.equal(J(run.chains.api), J(BASE_UNIT_CHAINS.api), `auditRecord ${mode}: unit api chain`);
-    assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), `auditRecord ${mode}: unit cli chain`);
+    assert.equal(J(run.chains.api), J(OFF_UNIT_CHAINS.api), `auditRecord ${mode}: unit api chain`);
+    assert.equal(J(run.chains.cli), J(OFF_UNIT_CHAINS.cli), `auditRecord ${mode}: unit cli chain`);
   }
 });
 
@@ -296,16 +315,16 @@ test('[R1] unit review chains: with config.auditRecord absent or false, every re
 test('[R1] the unit chain scenario no longer depends on the host: no admission refusal, the baseline chains with no probe', { skip: WIN_SKIP }, async (t) => {
   const run = await unitRun(t, 'absent');
   assert.ok(!run.fx.readState().events.some(e => e.type === 'ADMISSION_REFUSED'), 'no admission refusal is ever recorded');
-  assert.equal(J(run.chains.api), J(BASE_UNIT_CHAINS.api), 'unit api chain');
-  assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), 'unit cli chain');
+  assert.equal(J(run.chains.api), J(OFF_UNIT_CHAINS.api), 'unit api chain');
+  assert.equal(J(run.chains.cli), J(OFF_UNIT_CHAINS.cli), 'unit cli chain');
 });
 
 test('[R1] unit review chains stay byte-identical while the host reports memory pressure (macOS: a low-memory vm_stat first on PATH)', { skip: LOW_MEMORY_SKIP }, async (t) => {
   shadowLowMemoryVmStat(t);
   assert.ok(lowMemoryVisible(), 'the injection is live: the host memory reading sees the low-memory vm_stat'); // positive signal: a green run is not vacuous
   const run = await unitRun(t, 'absent');
-  assert.equal(J(run.chains.api), J(BASE_UNIT_CHAINS.api), 'unit api chain under host memory pressure');
-  assert.equal(J(run.chains.cli), J(BASE_UNIT_CHAINS.cli), 'unit cli chain under host memory pressure');
+  assert.equal(J(run.chains.api), J(OFF_UNIT_CHAINS.api), 'unit api chain under host memory pressure');
+  assert.equal(J(run.chains.cli), J(OFF_UNIT_CHAINS.cli), 'unit cli chain under host memory pressure');
 });
 
 /** ASTF-125 (B02): every proof records the inputs it ran with (base, merge base, environment, commands); the golden predates the
@@ -348,6 +367,10 @@ function goldenRun(t, config) {
   delete state.policy_version; delete state.skill_commit;
   assert.equal(state.authority_model, 2, 'ASTF-133: init records classed authority'); delete state.authority_model; // the golden predates it
   dropProofInputs(state);
+  // ASTF-156: every original records the second opinion's verdict; the golden predates it (asserted here, then dropped)
+  const originals = [...state.review_chain, ...outs.map((o) => o.out?.record).filter(Boolean)].filter((x) => x.kind === 'original'); // the chain and the gate's printed record
+  assert.equal(originals.length, 2);
+  for (const r of originals) { assert.ok(Object.hasOwn(r, SO_KEY), 'the original records the verdict'); delete r[SO_KEY]; }
   return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 
@@ -393,7 +416,8 @@ test('[R2] reconciliation.summary is normalized at the recording boundary, never
       const off = gateReview(input());
       const before = input();
       const on = gateReview(before, { recordVerdicts: true });
-      assert.equal(J({ ...on, record: without(on.record, NEW_ORIGINAL) }), J(off), `${name} ${J(summary)?.slice(0, 20)}: same decision, reasons, repair and record`);
+      assert.equal(J({ ...on, record: without(on.record, NEW_ORIGINAL) }), J({ ...off, record: without(off.record, [SO_KEY]) }), `${name} ${J(summary)?.slice(0, 20)}: same decision, reasons, repair and record`);
+      assert.equal(on.record[SO_KEY], off.record[SO_KEY], 'the same verdict on and off');
       assert.equal(on.ok, true, `${name}: accepted`);
       assert.equal(on.record.reconciliation, want, `${name} ${J(summary)?.slice(0, 20)}: recorded summary`);
       assert.deepEqual(before.reconciliation.summary, summary === undefined ? undefined : summary, 'the input is never mutated');

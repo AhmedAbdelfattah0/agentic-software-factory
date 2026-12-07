@@ -298,8 +298,8 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   const rv = chain.filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'PASS' && r.candidate_id === X).at(-1);
   const rounds = chain.filter((r) => ['original', 'confirmation'].includes(r?.kind) && r.outcome === 'FAIL').length;
   out.push('## Review', '', rv ? `${rv.kind} review PASS (${String(rv.review_execution ?? 'execution not recorded')}) of this candidate; earlier failed rounds: ${rounds}.` : `Review PASS of this candidate: ${NR}.`);
-  // the original review record carries the second opinion's route (the review gate refuses a review without one); its verdict
-  // only under recordVerdicts. The findings of every recorded round, by disposition, with nothing claimed beyond the record.
+  // the original review record carries the second opinion's route (the review gate refuses a review without one) and its verdict
+  // (ASTF-156; a record from before that has none). The findings of every recorded round, by disposition, with nothing claimed beyond the record.
   out.push(`Independent second opinion: ${rv?.second_opinion_route ? `route ${String(rv.second_opinion_route)}${rv.second_opinion_outcome ? `, ${String(rv.second_opinion_outcome)}` : ' (required by the review gate; verdict not recorded)'}` : NR}.`);
   const findings = chain.flatMap((r) => (Array.isArray(r?.findings) ? r.findings : []));
   if (findings.length) {
