@@ -157,7 +157,7 @@ function sh(cwd, ...args) {
  */
 function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strategy, commit = true, drift = false, title = 'Widget: add a', pub = {}, prs = [], state = {}, slots, extra = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pub-')));
-  t.after(() => { killWorld(dir); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { killWorld(dir); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }); // a killed group may still be writing
   makeWorld(dir, keys.map((key) => ({ key, phase: 'published' })), { publication: publication ?? undefined, merge_strategy, slots });
   const bare = join(dir, 'remote.git');
   sh(dir, 'init', '-q', '--bare', '-b', 'main', bare);
