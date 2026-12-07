@@ -186,6 +186,12 @@ function journalApi(paths, doc, hooks) {
       await J.commit('after-fault');
       return { record: r, again };
     },
+    /** ASTF-171: forget the intent of an engine CALL (no launch) that crashed, so it is made again. Commits. */
+    async drop(id) {
+      if (doc.ops[id]?.kind !== 'call' || doc.ops[id].state !== 'intent') throw coded('op_move_refused', `${id} is not an open engine call`);
+      delete doc.ops[id];
+      await J.commit();
+    },
     /** Block `ticket` alone (the first cause is kept). Commits. */
     async block(ticket, code, reason, extra = {}) {
       assertNoAuthority(extra, `block ${ticket}`);

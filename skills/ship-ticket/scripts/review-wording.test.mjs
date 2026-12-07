@@ -210,7 +210,7 @@ test('RC-1 release and stop rules are pinned where they are executed: ship.md bl
   assert.ok(skill.includes('Chat text, an `AskUserQuestion` answer and a typed "approve" are not plan approval'));
 });
 
-test('S3c: no manual-flow fallback stop exists (ASTF-182), and an internal plan defect recovers inside Plan Mode', () => {
+test('S3c: no manual-flow fallback stop exists (ASTF-182), and a Factory defect never goes to Plan Mode (ASTF-171)', () => {
   const flat = (text) => text.replace(/\s+/g, ' ');
   const skill = flat(load(fileURLToPath(new URL('../SKILL.md', import.meta.url))));
   const stops = skill.slice(skill.indexOf('## When execution may yield'), skill.indexOf('Use **FAIL** for:'));
@@ -218,12 +218,10 @@ test('S3c: no manual-flow fallback stop exists (ASTF-182), and an internal plan 
   const resume = skill.slice(skill.indexOf('## Resume'), skill.indexOf('## Scope boundary'));
   assert.ok(assurance.length > 300 && resume.length > 500, 'the stop category and Resume sections were found');
   assert.ok(!assurance.includes('manual flow'));
-  // Internal Factory plan defect recovery, in Resume.
-  assert.ok(resume.includes('Approved plan that fails the Factory\'s own prerequisites'));
-  assert.ok(resume.includes('and `init` has not run: this bullet takes precedence over the one above.'));
-  assert.ok(resume.includes('(native approval, never typed; accepting it records the new START, which the orchestrator then appends) and record the evidence in the plan\'s RUN-STATE.'));
-  assert.ok(resume.includes('Renewed approval of the substance is needed only if the pairs, DAG, surfaces or review profile change; even a deterministic completion goes through `ExitPlanMode`, and derived sections are never auto-approved.'));
-  assert.ok(resume.includes('After `init`, any narrative change needs a new approved START/run'));
+  // ASTF-171: a Factory defect never goes to Plan Mode; a plan `init` refuses is still the owner's changed plan.
+  assert.ok(resume.includes('A Factory defect (the Factory\'s own code fails) is never a plan change and never goes to Plan Mode or the owner for approval.'));
+  assert.ok(resume.includes('it is a changed plan, the bullet above, and derived sections are never auto-approved. After `init`, any narrative change needs a new approved START/run.'));
+  assert.ok(!resume.includes('fails the Factory\'s own prerequisites'));
 });
 
 // S4: the restored reciprocal Planning Debate. The superseded scope and cap instructions are REPLACED, not appended to,

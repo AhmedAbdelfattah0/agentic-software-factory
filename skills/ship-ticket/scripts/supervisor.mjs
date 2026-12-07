@@ -1294,7 +1294,7 @@ async function recover(J, ctx, t, S) {
       await J.move(rid, 'recorded', { result: { outcome: 'recorded', ...(isObj(result) ? { detail: result } : {}) } });
       return { rca_recorded: J.op(rid).result };
     } catch (e) {
-      if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
+      if (e.fault) { await J.drop(rid); throw e; } // ASTF-171: as succeedStep: a crashed call is made again, never left unsettled
       if (/_timeout$/.test(e.code ?? '')) return { waiting: 'rca call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
       await J.move(rid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'rca_failed', reason: e.message } });
       if (attempt === 2 || !RCA_RETRYABLE.has(e.code)) return { blocked: await J.block(t.key, e.code ?? 'rca_failed', e.message, { op_id: id, rca: record }) };
@@ -1318,7 +1318,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
-    if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
+    if (e.fault) { await J.drop(sid); throw e; } // ASTF-171: the engine crashed, it refused nothing; the engine state records any effect, so the call is made again
     if (/_timeout$/.test(e.code ?? '')) return { waiting: 'succession call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: sid }) };
@@ -1823,7 +1823,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
     const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && !groupAlive(o))) : true; // a Blocked ticket's finished, unsettled op moves nothing
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && (depsIn.isAlive ?? groupAlive)(o.pgid) !== true)) : true; // a Blocked ticket's finished, unsettled op moves nothing
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];

@@ -995,7 +995,8 @@ message look like completion.
   defects). Never edit the installed Factory source while running a project's task.
   An approved plan that `init` refuses (a missing or wrong section, such as the
   security-plan block, that preflight should have caught) is not a Factory defect:
-  it is a changed plan, the bullet above.
+  it is a changed plan, the bullet above, and derived sections are never
+  auto-approved. After `init`, any narrative change needs a new approved START/run.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.
