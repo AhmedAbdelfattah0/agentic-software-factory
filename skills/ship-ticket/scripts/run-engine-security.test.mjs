@@ -27,6 +27,7 @@
  * Legacy runs: no new key, event or output (C3).
  * ======================================================================================
  */
+import { checkMissingRefusal, checkUnprovenRefusal } from './engine-security-decl.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
@@ -808,6 +809,13 @@ const C1_ROWS = {
   security_na_disputed: [() => disputedRefusal({ ...pureS(), security: { disputed_na: ['POST /b:VAPT-API-02'] } }, pureSec(pureS())),
     () => disputedRefusal({ ...pureS({ trusted: [PADD()] }), security: { disputed_na: ['POST /b:VAPT-API-02'] } }, pureSec(pureS({ trusted: [PADD()] })))],
 };
+// ASTF-165: one field: the secrets source (missing) / its command's result (unproven)
+const checkS = (securityChecks) => ({ authority_model: 2, security_checks: 1, config: { securityPolicy: 2, securityChecks } });
+const ALL_CHECKS = { sca: { notApplicable: 'n' }, secrets: { command: 'scan' }, sast: { notApplicable: 'n' } };
+Object.assign(C1_ROWS, {
+  security_check_missing: [() => checkMissingRefusal(checkS({ sca: ALL_CHECKS.sca, sast: ALL_CHECKS.sast }), []), () => checkMissingRefusal(checkS(ALL_CHECKS), [])],
+  security_check_unproven: [() => checkUnprovenRefusal(checkS(ALL_CHECKS), { commands: [{ name: 'scan', result: 'fail' }] }), () => checkUnprovenRefusal(checkS(ALL_CHECKS), { commands: [{ name: 'scan', result: 'pass' }] })],
+});
 const shipS = () => ({ ticket: 'AIS-1', pinned_exclusions: ['.specs/plans/AIS-1.md', 'session-log.md'], review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c1' }],
   local_proof: { candidate_id: 'c1', commands: [{ cmd: 'node', result: 'pass' }] } });
 const shipC = (proven) => ({ candidate_id: 'c1', exclusions: ['.specs/plans/AIS-1.md', 'session-log.md'], artifact_digests: {}, control_pairs: [{ boundary: 'GET /a/:id', control: 'VAPT-API-01', proven }] });

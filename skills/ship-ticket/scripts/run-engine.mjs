@@ -650,6 +650,7 @@ async function initLocked(ctx, placement) {
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
+      ...(dag.config.securityPolicy === 2 ? { security_checks: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),

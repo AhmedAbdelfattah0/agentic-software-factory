@@ -650,8 +650,7 @@ Load [references/prove.md](references/prove.md) and, for UI,
 PROVE is task-specific and risk-based. It proves this ticket: its acceptance
 checks, its RED/GREEN evidence, the checks whose inputs the change touches, and the
 security evidence for its attack surface. Project-wide verification (whole-project
-lint, typecheck, build, regression and database suites, static analysis, range
-secret scans) belongs to the project's own CI, which the Factory requires green on
+lint, typecheck, build, regression and database suites) belongs to the project's own CI, which the Factory requires green on
 the committed candidate before delivery and does not copy into PROVE. A check
 enters PROVE only when the ticket needs it (a database test for a ticket that
 changes the schema or access rules, not for a styling change). A project-wide
@@ -659,6 +658,10 @@ command that already runs a whole-project check is not repeated in PROVE; this n
 removes the ticket's acceptance, RED/GREEN, abuse-case or named control specs, which
 stay in PROVE even when the project's CI also runs them
 ([references/prove.md](references/prove.md)).
+
+The mandatory security checks (composition, secret scanning, static analysis) are verified in
+PROVE under security policy 2, never assumed from a CI job
+([references/security-risk.md](references/security-risk.md) 7b).
 
 Build the PROVE ready set from command inputs and resource locks. Run independent
 repository commands and read-only static-security, test-quality, docs,

@@ -104,7 +104,7 @@ import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
-import { readRun, nextStep } from './engine-accepted.mjs';
+import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
 import { GATE_FIELDS } from './engine-dag.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
@@ -127,7 +127,7 @@ import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mj
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
-import { securityRequest, securitySubjects } from './engine-security-decl.mjs'; // ASTF-134
+import { securityRequest, securitySubjects, checkResults } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -1041,11 +1041,12 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
+    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}): return a complete, consistent artifact. These rows it marked FAIL stay FAIL; make your verdict and findings consistent with them: ${JSON.stringify(facts.refused.failed_rows)}`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
-    ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest?), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
-      `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`] : []),
+    ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest?), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
+      `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
     ''].join('\n\n');
 }
 
@@ -1144,7 +1145,14 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // the op generation binds the evidence the reviewers were shown: a unit (or a final review on unit evidence) whose evidence moved before collection gets fresh legs, never the old ones
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
-  const opx = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
+  const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
+  // ASTF-165 (BRD 17.3, 17.4): a gate refusal of the REVIEWERS' artifact is recoverable: fresh legs once, told what was refused and
+  // which rows the refused review failed. Those rows STAY failed whatever the fresh reviewer says (no FAIL is lost or reviewed away,
+  // ASTF-137 residual); a second refusal Blocks with the evidence.
+  const refused = refusedReviews(J, repo, t, prefix, opx0);
+  if (refused.length > 1) return { blocked: await J.block(t.key, 'review_refused', `the gate refused two reviews of ${rx}: ${refused.map((o) => o.result.code).join(', ')}`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
+  const opx = refused.length ? `${opx0}.f1` : opx0;
+  if (refused.length) facts = { ...facts, refused: { code: refused[0].result.code, failed_rows: failedRowsOf(refused[0]) } };
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
@@ -1240,7 +1248,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pRaw = agentJson(p);
   if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
-  const { deviation_rows: devRows, security_rows: secRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
+  const { deviation_rows: devRows0, security_rows: secRows0, ...pArt } = pRaw;
+  const devRows = keepFailed(devRows0, facts.refused?.failed_rows.deviation_rows, 'id'), secRows = keepFailed(secRows0, facts.refused?.failed_rows.security_rows, 'subject'); // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
   const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
     ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
@@ -1285,6 +1294,18 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const fields = { kind, review_execution: rx, ...artifacts, reconciliation: { ...(typeof input.reconciliation?.summary === 'string' ? { summary: input.reconciliation.summary } : {}), dispositions: [...asm.dispositions, ...decided] }, ...gen };
   return collect(J, ctx, t, { prefix, kind, rx, input: { ...fields, ...rows }, provenance, unit, opx });
 }
+
+const refusedReviews = (J, repo, t, prefix, opx) => {
+  const head = opId(repo, t.key, prefix, opx);
+  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.f1)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
+    && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
+};
+const failedRowsOf = (o) => {
+  try { const i = JSON.parse(readFileSync(o.files.input, 'utf8')); return { security_rows: (i.security_rows ?? []).filter((r) => r?.outcome === 'FAIL'), deviation_rows: (i.deviation_rows ?? []).filter((r) => r?.outcome === 'FAIL') }; }
+  catch { return { security_rows: [], deviation_rows: [] }; }
+};
+/** The refused review's FAIL rows replace the fresh reviewer's row of the same subject or deviation. */
+const keepFailed = (rows, failed, key) => (Array.isArray(rows) ? rows.map((r) => failed?.find((f) => f[key] === r?.[key]) ?? r) : rows);
 
 /**
  * ASTF-140: the rejected findings the confirmation re-assesses, each with what its rejection rested on: the evidence of its disposition row, read from the
@@ -1534,7 +1555,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [] }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

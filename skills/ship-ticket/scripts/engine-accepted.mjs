@@ -313,6 +313,9 @@ function shipReady({ S, X, at }, rev) {
 
 // ---------------------------------------------------------------------------- refusals since the gate's last acceptance
 
+/** ASTF-165: review refusals of the REVIEWERS' artifact (not of the run): fresh reviewers can answer them. */
+export const ARTIFACT_REFUSALS = new Set(['security_rows_missing', 'security_rows_unbacked', 'security_row_escape', 'security_outcome_escape', 'incomplete_contract']);
+
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */
 function refusalOf(S, gate, ix, X = null) {
   const events = S.events ?? [];
@@ -321,9 +324,14 @@ function refusalOf(S, gate, ix, X = null) {
   const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
     || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
-    || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete'].includes(e.code)
+    || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type))));
-  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e));
+  // ASTF-165 (BRD 17.3, 17.4): up to two artifact refusals of a classed run's review leave the review dispatchable (the supervisor
+  // collects it again once, then Blocks with the evidence); a third latches like any refusal
+  const since = events.slice(events.findLastIndex(e => e.type === 'GATE' && e.gate === gate && e.ok === true) + 1)
+    .filter(e => e.type === 'GATE' && e.gate === gate && e.ok === false && ARTIFACT_REFUSALS.has(e.code));
+  const recollect = gate === 'review' && classedAuthority(S) && since.length <= 2 ? new Set(since) : new Set();
+  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e) && !recollect.has(e));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);
   if (!refusals.length) return null;

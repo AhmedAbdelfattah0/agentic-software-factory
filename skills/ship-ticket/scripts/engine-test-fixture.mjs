@@ -168,7 +168,10 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     schema: 'ship-ticket-engine-dag-v1',
     config: { provider: 'claude', modelMap: {}, permissionMode: 'acceptEdits', billing: 'subscription', width: 2,
       memoryBudgetMb: 4096, timeoutMs: 10000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'],
-      testCommands: {}, base: commit ? 'HEAD' : 'main', ...config },
+      testCommands: {}, base: commit ? 'HEAD' : 'main', ...config,
+      // ASTF-165: a policy-2 fixture answers the mandatory checks with its first command unless the test states its own
+      ...(config.securityPolicy === 2 && !('securityChecks' in config) && Object.keys(config.testCommands ?? {}).some(n => !config.testCommands[n].evidence)
+        ? { securityChecks: { sca: { command: Object.keys(config.testCommands).find(n => !config.testCommands[n].evidence) }, secrets: { command: Object.keys(config.testCommands).find(n => !config.testCommands[n].evidence) }, sast: { notApplicable: 'fixture: no source' } } } : {}) },
     nodes: nodes.map(n => ({ deps: [], reads: [], writes: [], othersOwned: [], resources: [], risk: [], complexity: 'low',
       modelTier: 'inherit', estimatedMemoryMb: 64, promptFile: promptFor(n.id), phase: 'BUILD', role: 'builder',
       evidence: [], redSpecs: [], ...n })),
@@ -193,13 +196,20 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   }
 
   let inputSeq = 0;
-  /** ASTF-134: a review of a classed policy-2 run owes the reviewer's own omissions row: an object input with none gets a PASS row (a string input is sent as is). */
+  /**
+   * ASTF-134/165: a review of a classed policy-2 run owes the reviewer's own omissions and check rows: an object input gets a PASS
+   * row for each it does not name (a string input is sent as is).
+   */
   const withOmissionsRow = (kind, input) => {
-    if (kind !== 'review' || input === null || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'security_rows') || !['original', 'confirmation'].includes(input.kind)) return input;
+    if (kind !== 'review' || input === null || typeof input !== 'object' || Array.isArray(input) || !['original', 'confirmation'].includes(input.kind)) return input;
     let S = null;
     try { S = fx.readState(); } catch { return input; }
-    return S?.authority_model === 2 && S.config?.securityPolicy === 2
-      ? { ...input, security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'fixture: the reviewer examined the diff for undeclared trust boundaries' }] } : input;
+    if (!(S?.authority_model === 2 && S.config?.securityPolicy === 2)) return input;
+    const given = input.security_rows;
+    if (given !== undefined && !Array.isArray(given)) return input;
+    const want = [...(given === undefined ? ['omissions'] : []), ...(S.security_checks === 1 ? ['check:sca', 'check:secrets', 'check:sast'] : [])]
+      .filter(s => !(given ?? []).some(r => r?.subject === s));
+    return { ...input, security_rows: [...(given ?? []), ...want.map(subject => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the diff and the verification' }))] };
   };
   const fx = {
     root, repo, dagFile, dagDigest, planFile, env, warmedUp,
