@@ -34,7 +34,7 @@ test('an unavailable preferred builder uses the configured alternate in the same
   assert.deepEqual(launches(fx), ['a m-one', 'a m-two']);
   const S = fx.readState();
   assert.deepEqual([S.nodes.a.state, S.nodes.a.retries ?? 0], ['done', 0]);
-  assert.deepEqual(S.builders.map((b) => b.identity), ['claude:m-one', 'claude:m-two'], 'every launched identity is a builder');
+  assert.deepEqual(S.builders.map((b) => b.identity), ['claude:m-two'], 'a call refused before any write built nothing');
 });
 
 test('every route unavailable: the node waits without spinning or failing, and resumes on the preferred route once its wait ends', { skip: SKIP }, (t) => {
@@ -71,7 +71,7 @@ test('a cross-provider alternate launches that provider and is recorded under it
   init(fx); down(fx, 'm-one');
   ok(fx.cli('drive'));
   assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral -s workspace-write -m x-one -/);
-  assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['claude:m-one', 'codex:x-one']);
+  assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['codex:x-one']);
 });
 
 test('a failed attempt whose OWN output mentions 429 is not an outage: it takes the ordinary retry (routed up), then fails', { skip: SKIP }, (t) => {
@@ -97,6 +97,27 @@ test('a PROVE repair whose writer was unavailable keeps the batch it opened: it 
   assert.ok(!r.out.judgments.some((j) => j.code === 'round_limit'), r.stdout);
   assert.deepEqual([fx.readState().repairs[0].state, fx.readState().rounds.prove_repair_batches], ['done', 2]);
   assert.equal(launches(fx).at(-1), 'fix m-s1', 'a second batch is routed up, and returns to its preferred route');
+});
+
+test('a sibling repair that waited out an outage resumes in the batch its sibling opened', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: 'm-build', strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+  init(fx); ok(fx.cli('drive'));
+  const promptFile = fx.prompt('fix');
+  fx.editState((S) => { for (const id of ['repair-p1', 'repair-p2']) S.repairs.push({ id, kind: 'prove', state: 'pending', writes: ['src/a.txt'], promptFile, reads: [], resources: [], risk: [] }); });
+  down(fx, 'm-build', 'm-s1', 'm-s2');
+  fx.cli('drive');
+  down(fx);
+  fx.editState((S) => { for (const a of S.attempts) if (a.unavailable_at) a.unavailable_at -= 60 * 60 * 1000; });
+  fx.cli('drive'); fx.cli('drive');
+  assert.deepEqual([fx.readState().rounds.prove_repair_batches, fx.readState().repairs.map((r) => r.batch)], [1, [1, 1]]);
+});
+
+test('a missing subscription login is reported as that, never as a wait for a route', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: { provider: 'codex', model: 'x-one' }, strong: 'm-strong' } } });
+  writeFileSync(join(fx.root, 'bin', 'codex'), '#!/bin/sh\nexit 1\n'); chmodSync(join(fx.root, 'bin', 'codex'), 0o755);
+  init(fx);
+  const r = fx.cli('drive');
+  assert.deepEqual(r.out.judgments.map((j) => j.code), ['billing_unverified'], r.stdout);
 });
 
 // ---- delegated planning: the real PLAN carrier probe over a fake relay

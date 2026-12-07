@@ -56,8 +56,9 @@ node <skill>/scripts/brief.mjs plan-route --manifest <wave.json> --role plan_cha
 
 It probes each eligible route through its relay and prints the first that dispatches, whether it is `degraded`, and why the
 others were passed over. A route that fails mid-debate is named in `--exclude <provider:model>` and the command run again.
-Use it at PLAN start for each configured role. After a mid-debate failure, keep the transcript and findings and hand them
-to the replacement. The host's own model is never its challenger. `no_eligible_route` leaves the debate requirement as it is
+Use it at PLAN start for each configured role, in place of the single-carrier `debate-probe` below; it accepts a route only
+with a fresh answer to its own request. After a mid-debate failure, write a new attestation for the replacement carrier (one
+attestation holds one carrier's rounds) and put the earlier transcript and findings in its brief to be re-verified. The host's own model is never its challenger. `no_eligible_route` leaves the debate requirement as it is
 (`WAIT_FOR_USER` or an owner exception). With no configured route, the table above applies. This covers **delegated**
 participants only: if the host model itself is unavailable the session cannot run, and nothing here replaces it.
 
