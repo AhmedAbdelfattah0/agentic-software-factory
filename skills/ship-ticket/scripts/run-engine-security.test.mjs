@@ -974,17 +974,34 @@ test('ASTF-140: the post-START challenge is verified and recorded by the engine,
   refused(call(input({ response: answer({ plan_digest: `sha256:${'1'.repeat(64)}` }) })), 'debate_digest_mismatch');
   refused(call(input({ response: answer({ findings: [{ id: 'C1', status: 'maintained' }] }) })), 'debate_response_invalid');
   assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'), 'no refused call satisfies anything');
-  ok(call(input({ response: answer({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) })), 'round 1 recorded');
-  assert.equal(fx.readState().classification.severity, 'ELEVATED', 'the raise is persisted with the round');
-  const second = (findings) => input({ response: answer({ request_id: 'post-start-2', plan_version: 'v2', findings }) });
-  refused(call(second([])), 'debate_open_finding');
-  refused(call(second([{ id: 'C1', status: 'new', severity: 'minor' }])), 'debate_open_finding'); // never relabelled away
-  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'));
-  ok(call(second([{ id: 'C1', status: 'conceded' }])), 'recorded');
+  ok(call(input()), 'recorded');
   const ship = fx.gate('ship-ready', {});
   assert.ok(!/planning_debate_missing/.test(ship.stdout), ship.stdout);
   assert.equal(readFileSync(fx.planFile, 'utf8').split(BEGIN)[0], plan);
   assert.equal(fx.readState().plan_digest, digest);
+});
+
+test('ASTF-140: requested changes persist the raise, need a recorded and carried-out correction before the next round, and cannot be dropped or relabelled by the AGREE', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  const dir = mkdtempSync(join(tmpdir(), 'challenge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = (input) => { const f = join(dir, 'c.json'); writeFileSync(f, J(input)); return fx.cli('challenge', { input: f }); };
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.cli('drive'));
+  const digest = fx.readState().plan_digest;
+  const answer = (over = {}) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [], ...over });
+  const input = (over = {}) => ({ objective: digest, authorized_by: 'factory:supervisor', challenger: 'codex:codex-strong-5', response: answer(), ...over });
+  ok(call(input({ response: answer({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) })), 'round 1 recorded');
+  assert.equal(fx.readState().classification.severity, 'ELEVATED', 'the raise is persisted with the round');
+  const second = (findings) => input({ response: answer({ request_id: 'post-start-2', plan_version: 'v2', findings }) });
+  refused(call(second([])), 'challenge_correction_open'); // no round before the correction is recorded
+  const brief = join(dir, 'fix.md'); writeFileSync(brief, 'NODE=impl\n');
+  const dev = join(dir, 'dev.json'); writeFileSync(dev, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', brief, reason: 'challenge round 1' }));
+  ok(fx.cli('deviate', { input: dev }));
+  refused(call(second([])), 'challenge_correction_open'); // recorded, not yet carried out
+  ok(fx.cli('drive'));
+  refused(call(second([])), 'debate_open_finding');
+  refused(call(second([{ id: 'C1', status: 'new', severity: 'minor' }])), 'debate_open_finding'); // never relabelled away
+  ok(call(second([{ id: 'C1', status: 'conceded' }])), 'recorded');
+  assert.equal(fx.readState().challenges.at(-1).verdict, 'AGREE');
 });
 
 test('ASTF-139: a trusted security addendum that adds an effective pair makes a recorded-light run sensitive: two reviewers', { skip: WIN_SKIP }, (t) => {

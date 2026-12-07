@@ -34,7 +34,7 @@ export function readAnswer(S, response) {
   if (!parsed.ok || parsed.obj.verdict !== 'AGREE') return parsed;
   const open = new Set();
   for (const c of S.challenges ?? []) for (const f of c.findings) {
-    if (f.status === 'new' && f.severity !== 'minor') open.add(f.id);
+    if ((f.status === 'new' && f.severity !== 'minor') || f.status === 'maintained') open.add(f.id);
     if (f.status === 'conceded' || f.status === 'confirmed') open.delete(f.id);
   }
   const unsettled = [...open].filter((id) => !parsed.obj.findings.some((f) => f.id === id && (f.status === 'conceded' || f.status === 'confirmed'))); // never relabelled away
@@ -54,12 +54,17 @@ export function recordChallenge(E, input, { binding, candidate }) {
   if (typeof input.challenger !== 'string' || !/^[^:\s]+:\S+$/.test(input.challenger)) return no('challenge_invalid', 'challenger must be provider:model');
   if (builtBy((S.builders ?? []).map((b) => b.identity), input.challenger)) return no('challenge_not_independent', `${input.challenger} built this run`);
   const round = (S.challenges?.length ?? 0) + 1;
-  const unfinished = (S.repairs ?? []).find((r) => r.kind === 'deviation' && String(r.deviation).startsWith('challenge-fix-') && !['done', 'replaced'].includes(r.state));
-  if (unfinished) return no('challenge_correction_open', `the correction ${unfinished.id} is ${unfinished.state}: the next round follows it`);
+  const last = S.challenges?.at(-1);
+  // a round after requested changes judges their correction: it must be recorded, and no repair (a replacement included) may still be open
+  if (last && !(S.deviations ?? []).some((d) => d.id === `challenge-fix-${last.round}`)) return no('challenge_correction_open', `round ${last.round} requested changes and no correction challenge-fix-${last.round} is recorded`);
+  const unfinished = last && (S.repairs ?? []).find((r) => ['pending', 'running', 'failed'].includes(r.state));
+  if (unfinished) return no('challenge_correction_open', `repair ${unfinished.id} is ${unfinished.state}: the next round follows it`);
   const read = readAnswer(S, input.response);
   if (!read.ok) return no(read.code, read.why);
   const { verdict, findings } = read.obj;
   const raised = recompute(E);
+  const was = S.classification;
+  if (!raised.failed && raised.cls && was && (raised.cls.complexity !== was.complexity || raised.cls.severity !== was.severity)) note(S, 'CLASSIFICATION_RAISED', { point: 'challenge', from: { complexity: was.complexity, severity: was.severity }, to: { complexity: raised.cls.complexity, severity: raised.cls.severity }, signals: raised.signals });
   if (!raised.failed && raised.cls) S.classification = raised.cls; // the raise that owes this challenge is persisted (raise-only), never only recomputed
   note(S, 'PLANNING_CHALLENGE_RECORDED', { round, challenger: input.challenger, verdict, actor, candidate_id: candidate });
   (S.challenges ??= []).push({ round, seq: S.seq, objective: S.plan_digest, authorized_by: input.authorized_by, challenger: input.challenger, verdict, findings, response_sha256, candidate_id: candidate,

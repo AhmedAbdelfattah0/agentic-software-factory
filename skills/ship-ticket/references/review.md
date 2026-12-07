@@ -485,7 +485,7 @@ parity must be included in the targeted confirmation even when no bytes change
 START and the plan stay as approved. Before the review legs, an independent configured model (never a builder) challenges the approved plan; the engine
 verifies the `counterpart-response-v1` answer and records it (`run-engine.mjs challenge --repo --ticket --run-id --input`, with `objective`,
 `authorized_by`, `challenger`, `response`; request id `post-start-<round>`, version `v<round>`). `CHANGES_REQUESTED` becomes one recorded technical
-deviation (corrective work) and another round. The owner is asked only when no independent model is configured, or two corrections did not settle it.
+deviation (corrective work) and another round. The same challenger defends or concedes; another configured model is asked after two corrections did not settle it, and the owner is asked only when no independent model is configured or the third correction did not settle it either.
 
 A wave that names no `second_opinion` route uses the other independent models the owner already configured (the strong-tier alternates and the
 plan challenger); it is Blocked only when none is eligible.

@@ -977,17 +977,20 @@ const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }
  * Independence is still decided per leg (never a builder, never the primary's model); only when none is eligible is the ticket Blocked.
  */
 function secondPool(ctx, S) {
-  return ctx.secondRoutes?.length ? ctx.secondRoutes : distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...strongOf(S)]); // cross-provider challenger first
+  if (ctx.secondRoutes?.length) return ctx.secondRoutes;
+  const other = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...strongOf(S)]); // cross-provider challenger first
+  return other.length > 1 ? other : []; // one model is the primary itself: there is no second reviewer to route
 }
 const strongOf = (S) => { try { return routeCandidates('strong', S?.config ?? {}); } catch { return []; } };
 const distinctRoutes = (list) => [...new Map(list.map((r) => [routeId(r), { provider: r.provider, model: r.model }])).values()];
+const ROUTE_WAIT_MS = 60_000;
 /** ASTF-140: corrective work recorded through the existing technical-deviation authority (ASTF-133). */
 async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
   const brief = join(ctx.deps.runDir(t), 'supervisor', `${id}.brief.md`);
   mkdirSync(dirname(brief), { recursive: true });
   writeFileSync(brief, text, { mode: 0o600 });
   try { await ctx.deps.deviate(t, { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node, brief, reason }, { wave: ctx.manifest?.wave_id }); }
-  catch (e) { return ['lock_held', 'deviation_timeout', 'deviation_attempts_live'].includes(e.code) ? { waiting: e.code } : { blocked: await J.block(t.key, e.code ?? 'deviation_refused', e.message) }; }
+  catch (e) { return ['lock_held', 'deviation_timeout', 'deviation_attempts_live'].includes(e.code) ? { parked: e.code, retry_after_ms: ROUTE_WAIT_MS } : { blocked: await J.block(t.key, e.code ?? 'deviation_refused', e.message) }; }
   return { deviated: id };
 }
 /**
@@ -995,12 +998,15 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
  * authorizes one fresh original review of the same objective (the existing ASTF-133 route), so ship-ready is never refused for good.
  */
 async function raisedReviewStep(J, ctx, t, S, facts) {
+  const r = recompute({ S, ctx: { repoRoot: t.worktree } });
+  // a failed recomputation is transient and means nothing: neither a raise is recorded nor ship-ready dispatched (its strict refusal would latch)
+  if (r.failed) return { parked: 'classification_unreadable', retry_after_ms: ROUTE_WAIT_MS };
   const owed = await challengeStep(J, ctx, t, S, facts);
   if (owed) return owed;
   const last = (S.review_chain ?? []).at(-1);
   if (!last || last.outcome !== 'PASS' || (S.deviations ?? []).some((d) => d.id === 'raise-review')) return null;
   const original = S.review_chain.find((r) => r.review_execution === last.review_execution && r.kind === 'original');
-  if (!original || original.second_opinion_route || obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers !== 2) return null;
+  if (!original || original.second_opinion_route !== null || !r.cls || obligations(r.cls, S).reviewers !== 2) return null; // null: the accepted record says one reviewer
   return factoryDeviation(J, ctx, t, S, 'raise-review', Object.keys(S.nodes)[0], `The task's risk rose after its one-reviewer review was accepted. Check the work against the approved plan (${t.plan}) and correct only a real defect; changing nothing is a valid result.\n`,
     'the classification rose after a one-reviewer review: the combined candidate takes a fresh two-reviewer review');
 }
@@ -1015,7 +1021,9 @@ async function challengeStep(J, ctx, t, S, facts) {
   const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
   if (last) {
     // one correction per node the findings name (a deviation's work writes its node's files); the first node when they name none
-    const named = Object.keys(S.nodes).filter((id) => (S.nodes[id].writes ?? []).some((w) => last.findings.some((f) => f.note?.includes(w))));
+    const standing = new Set(last.findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
+    const mentions = (text, w) => text.split(/[^A-Za-z0-9._\/-]+/).some((x) => x.replace(/[.]+$/, '') === w || x.startsWith(`${w}/`));
+    const named = Object.keys(S.nodes).filter((id) => (S.nodes[id].writes ?? []).some((w) => notes.some((n) => mentions(n, w.replace(/\/$/, '')))));
     for (const [i, node] of (named.length ? named : Object.keys(S.nodes).slice(0, 1)).entries()) {
       const id = `challenge-fix-${last.round}${i ? `-${i + 1}` : ''}`;
       if ((S.deviations ?? []).some((d) => d.id === id)) continue;
@@ -1026,7 +1034,7 @@ async function challengeStep(J, ctx, t, S, facts) {
   const builders = facts.excluded_reviewers ?? [];
   const pool = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
   // the challenger that raised the findings defends or concedes them; another configured model only after a failure, or after two corrections did not settle them
-  const at = Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0);
+  const at = Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
   if (!pool.length) return { blocked: await J.block(t.key, 'planning_challenge_route_missing', 'this run now owes a planning challenge and no configured model is independent of its builders') };
   const repo = ctx.repo(t);
   // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts); nothing else is repaired
@@ -1053,7 +1061,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readText(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
     return { challenged: r.verdict ?? r.code };
   } catch (e) {
-    return ['lock_held', 'deviation_timeout', 'challenge_not_owed', 'challenge_correction_open'].includes(e.code) ? { waiting: e.code } : { blocked: await J.block(t.key, e.code ?? 'challenge_refused', e.message) };
+    return ['lock_held', 'deviation_timeout', 'challenge_not_owed', 'challenge_correction_open'].includes(e.code) ? { parked: e.code, retry_after_ms: ROUTE_WAIT_MS } : { blocked: await J.block(t.key, e.code ?? 'challenge_refused', e.message) };
   }
 }
 /** The failures each route has among `ops` (failed leg records), for chooseRoute. */
