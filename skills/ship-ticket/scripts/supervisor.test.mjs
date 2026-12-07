@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findingRecurrence } from './gate.mjs';
-import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS } from './supervisor.mjs';
+import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS, operatorView, syncBase as realSyncBase } from './supervisor.mjs';
+import { stackedDeps as realStackedDeps } from './wave.mjs';
 import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PROBES } from './supervisor-journal.mjs';
 import { AUTHORITY_EVENTS, HONOURED_AUTHORITY_EVENTS, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 /** A retired waiver (ASTF-133): honoured by nothing, still refused everywhere the supervisor could write it. */
@@ -309,7 +310,7 @@ test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and i
   const dir = world(t, [{ key: 'A', wave: 'W1', behaviour: { drive: 'hang' } }, { key: 'C', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['C'] }]);
   writeFileSync(join(dir, 'unstacked-B'), '');
   // every ticket is initialized (resumable), B's `init` run EARLY, before it was stacked: the gate still holds B until its first dispatch
-  const over = { readTicket: () => ({ state: 'pending', reason: 'resumable' }) };
+  const over = { publishIdentity: () => ({ ok: true, identity: 'acme/widget' }), readTicket: (t) => ({ state: 'pending', reason: t.key === 'B' ? 'not_started' : 'resumable' }) };
   const until = async (pred, what) => { // tick until pred(journal) (A's drive never ends, so settleAll's wait-for-quiet cannot be used)
     for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
     assert.fail(`never reached: ${what}`);
@@ -319,24 +320,92 @@ test('ASTF-142: one approved batch: B (wave W2) waits only for C (wave W1) and i
   assert.equal(unmerged.out.decisions.B, 'blocked_dep', 'C is SHIPPED, awaiting the owner\'s merge: no code dependency holds yet');
   assert.equal(unmerged.out.stack_needed, undefined, 'nothing to stack on before the merge');
   recordOwnerMerge(dir, 'C');
+  writeFileSync(join(dir, 'nosync-B'), ''); // the supervisor cannot bring B onto C's merge result (its branch diverged)
   const held = await tick(opts(dir), worldDeps(dir, over));
   assert.equal(held.out.decisions.B, 'blocked_dep', 'B is held only by C\'s merge result missing from its base');
-  assert.deepEqual(held.out.stack_needed, { B: ['C'] }, 'the tick names the rebase B needs');
+  assert.deepEqual(held.out.stack_needed, { B: ['C'] }, 'the tick names the sync B still needs');
+  assert.equal(held.out.tickets.B.parked, 'base_sync_failed', 'the refusal is named on B alone');
   assert.equal(count(dir, (e) => e.ticket === 'B'), 0, 'B never starts on a base without C\'s merge result');
-  rmSync(join(dir, 'unstacked-B'));
+  rmSync(join(dir, 'nosync-B'));
+  // ASTF-153: nobody rebases B by hand: the supervisor brings it onto the merge result and launches it, once, in the same tick it can
   await until((x) => Object.values(x.ops).some((o) => o.ticket === 'B' && o.pid), 'B dispatched');
+  assert.equal(count(dir, (e) => e.kind === 'sync_base' && e.ticket === 'B'), 1, 'the supervisor synchronized B once');
+
   // a STARTED dependent is never re-gated: its base check failing again (here: reported unstacked) does not freeze B's run mid-flight
   writeFileSync(join(dir, 'unstacked-B'), '');
   const moved = await tick(opts(dir), worldDeps(dir, over));
   assert.equal(moved.out.stack_needed, undefined);
   assert.notEqual(moved.out.decisions.B, 'blocked_dep', 'B keeps running on the base it started from');
-  rmSync(join(dir, 'unstacked-B'));
+  rmSync(join(dir, 'unstacked-B'), { force: true });
   const J = await until((x) => x.ship_ready.B, 'B ship_ready');
   assert.equal(J.ship_ready.A, undefined, 'B finished while slow A (wave W1) is still running');
   assert.equal(count(dir, (e) => e.ticket === 'A' && e.kind === 'drive'), 1, 'A was launched once and is still live: never re-run');
   const before = effects(dir).length;
   await ticks(dir, 2, over); // restarted ticks: nothing re-runs
   assert.equal(effects(dir).length, before, 'a restarted tick re-runs nothing');
+});
+
+test('ASTF-153: a batch on the one driver: the dependent is brought onto the owner-merged dependency by the supervisor itself and launched ONCE from that merged base; a parked peer stops only itself; a restart reuses everything', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'P', wave: 'W1' }, { key: 'B', wave: 'W2', deps: ['P'] }, { key: 'R', wave: 'W3' }, { key: 'Q', wave: 'W1', phase: 'owner_stop' }]);
+  // B's work tree is a REAL clone on its branch, created before the dependency P was merged into the remote base
+  const sh = (cwd, ...a) => { const r = spawnSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
+  const ident = (cwd) => { for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false']]) sh(cwd, 'config', k, v); };
+  const bare = join(dir, 'remote.git'), seed = join(dir, 'seed'), bwt = join(dir, 'wt', 'B');
+  sh(dir, 'init', '-q', '--bare', '-b', 'main', bare);
+  sh(dir, 'init', '-q', '-b', 'main', seed); ident(seed);
+  writeFileSync(join(seed, 'README.md'), 'base\n'); sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'base'); sh(seed, 'push', '-q', bare, 'main');
+  const baseSha = sh(seed, 'rev-parse', 'HEAD');
+  rmSync(bwt, { recursive: true, force: true });
+  sh(dir, 'clone', '-q', bare, bwt); ident(bwt); sh(bwt, 'checkout', '-q', '-b', 'feat/B');
+  const over = { stackedDeps: realStackedDeps, syncBase: realSyncBase, publishIdentity: () => ({ ok: true, identity: 'acme/widget' }), readTicket: (t) => ({ state: 'pending', reason: t.key === 'B' ? 'not_started' : 'resumable' }) };
+  const until = async (pred, what) => {
+    for (let i = 0; i < 80; i++) { await tick(opts(dir), worldDeps(dir, over)); if (pred(journal(dir))) return journal(dir); await new Promise((r) => setTimeout(r, 100)); }
+    assert.fail(`never reached: ${what}`);
+  };
+  await until((J) => J.ship_ready.P, 'P ship_ready');
+  const first = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(first.out.decisions.B, 'blocked_dep', 'P is SHIPPED, not merged: nothing starts B');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
+  // the owner merges P: its commit lands on the remote base and the journal records the merge result
+  writeFileSync(join(seed, 'p.txt'), 'dependency P\n'); sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'P (merged)'); sh(seed, 'push', '-q', bare, 'main');
+  const merge = sh(seed, 'rev-parse', 'HEAD');
+  recordOwnerMerge(dir, 'P', merge);
+  const Jm = journal(dir);
+  Jm.ship_ready.P.publication = { pushed: { remote: 'origin' }, pr: { repo: 'acme/widget', base: 'main', number: 1 } };
+  writeFileSync(journalFile(dir), JSON.stringify(Jm));
+  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), baseSha, 'B starts on the old base');
+  const J = await until((x) => Object.values(x.ops).some((o) => o.ticket === 'B' && o.pid), 'B dispatched');
+  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), merge, 'the supervisor fast-forwarded B onto the merge result: no one rebased it by hand');
+  const launches = (k) => Object.values(journal(dir).ops).filter((o) => o.ticket === k && o.op === 'drive').length;
+  assert.equal(launches('B'), 1, 'B launched exactly once');
+  // independent work continued while Q is parked at an owner stop; the parked ticket holds only itself
+  assert.ok(Object.values(J.ops).some((o) => o.ticket === 'R'), 'the independent ticket R of another wave ran');
+  assert.equal(count(dir, (e) => e.ticket === 'Q' && e.kind === 'drive'), 0, 'the parked ticket launched nothing');
+  // a restart (new ticks, fresh process state) repeats nothing: no second drive of B, the branch stays on the merge result
+  await ticks(dir, 3, over);
+  assert.equal(launches('B'), 1, 'still exactly one launch of B');
+  assert.equal(sh(bwt, 'rev-parse', 'HEAD'), merge);
+  // the operator view is derived from the same journal
+  const view = operatorView(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), journal(dir));
+  assert.equal(view.tickets.P.state, 'merged');
+  assert.notEqual(view.tickets.B.state, 'pending');
+  assert.equal(view.tickets.Q.state, 'pending');
+});
+
+test('ASTF-153: a dependent whose Engine run was initialized on the old base is never moved by the supervisor: held, named base_sync_failed in the tick and in the operator view, never launched', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'C', phase: 'published' }, { key: 'B', deps: ['C'] }]);
+  await tick(opts(dir), worldDeps(dir)); // C: ship-ready record
+  recordOwnerMerge(dir, 'C');
+  writeFileSync(join(dir, 'unstacked-B'), '');
+  const over = { readTicket: (x) => ({ state: 'pending', reason: x.key === 'B' ? 'initialized' : 'resumable' }) };
+  const r = await tick(opts(dir), worldDeps(dir, over));
+  assert.equal(r.out.decisions.B, 'blocked_dep');
+  assert.equal(r.out.tickets.B.parked, 'base_sync_failed');
+  assert.match(r.out.tickets.B.reason, /initialized on the old base/);
+  assert.equal(count(dir, (e) => e.kind === 'sync_base'), 0, 'no synchronization was attempted');
+  assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
+  const view = operatorView(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), journal(dir));
+  assert.equal(view.tickets.B.state, 'waiting:base_sync_failed', 'the operator view names it from the journal alone');
 });
 
 test('ASTF-142: a first dispatch interrupted before its release is re-released only after the stacked-base gate admits it', { skip: SKIP }, async (t) => {
@@ -349,11 +418,12 @@ test('ASTF-142: a first dispatch interrupted before its release is re-released o
   const pending = Object.values(journal(dir).ops).find((o) => o.ticket === 'B' && o.op === 'drive');
   assert.equal(pending.state, 'intent'); assert.equal(pending.pid ?? null, null);
   writeFileSync(join(dir, 'unstacked-B'), ''); // meanwhile B's base no longer carries C's merge result
+  writeFileSync(join(dir, 'nosync-B'), ''); // and the supervisor cannot bring it onto it (ASTF-153: it would otherwise synchronize it)
   const held = await tick(opts(dir), worldDeps(dir));
   assert.deepEqual(held.out.stack_needed, { B: ['C'] });
   assert.equal(journal(dir).ops[pending.op_id].pid ?? null, null, 'the interrupted first dispatch is not re-released past the gate');
   assert.equal(count(dir, (e) => e.ticket === 'B'), 0);
-  rmSync(join(dir, 'unstacked-B'));
+  rmSync(join(dir, 'unstacked-B')); rmSync(join(dir, 'nosync-B'));
   const go = await tick(opts(dir), worldDeps(dir));
   assert.ok(go.out.tickets.B?.released, JSON.stringify(go.out.tickets.B));
   await waitLive(dir);

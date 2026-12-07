@@ -326,7 +326,7 @@ export async function cleanupPass(J, manifest, deps, out) {
 }
 
 const defaultDeps = () => ({
-  verifyWave, readTicket, stackedDeps,
+  verifyWave, readTicket, stackedDeps, syncBase,
   readManifest: (file) => parseManifest(readRegular(file, { follow: true })),
   readStateRaw: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? readFileSync(P.state) : null; } catch { return null; } }, // ASTF-155: a Buffer (exact bytes)
   readState: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? JSON.parse(readFileSync(P.state, 'utf8')) : null; } catch { return null; } },
@@ -1294,17 +1294,43 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
-      const nodes = w.manifest.tickets.map((t) => {
+      const buildNodes = () => w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
         if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: t.owns ?? [], stacked };
       });
-      const { decisions, ready } = evaluateReadiness(nodes);
+      const stackOf = (decisions) => Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
+      let nodes = buildNodes();
+      let { decisions, ready } = evaluateReadiness(nodes);
+      // ASTF-153 (ASTF-142/157 residual): a not-started dependent whose base lacks its merged dependency's merge result is brought onto
+      // it by the supervisor itself (a fast-forward of its own branch to the recorded merge commit, never a model's rebase), then its
+      // readiness is decided again in this tick: B launches once, from the merged base, with no one's coordination
+      const syncFailed = {};
+      for (const [k, ids] of stackOf(decisions)) {
+        const dep = byKey.get(k);
+        if (nodeStates[k].reason !== 'not_started') { // an Engine run initialized on the old base pinned it: only the owner's RETRY can move that pin
+          syncFailed[k] = { code: 'base_sync_failed', reason: `the Engine run of ${k} was initialized on the old base: it cannot be moved onto the merged dependency by the supervisor (an owner RETRY re-pins it)` };
+          continue;
+        }
+        for (const d of ids) {
+          const rec = J.doc.ship_ready[d], pub = rec?.publication;
+          // the remote is the dependency's own repository: its name resolves here to the same github.com repository it was published to
+          let idr = { ok: false, reason: `the dependency ${d} records no repository it was published to: nothing is fetched` };
+          if (typeof pub?.pr?.repo === 'string') { idr = deps.publishIdentity(dep.worktree, pub?.pushed?.remote); if (idr.ok && idr.identity.toLowerCase() !== pub.pr.repo.toLowerCase()) idr = { ok: false, reason: `remote ${pub.pushed.remote} names ${idr.identity}, the dependency was published to ${pub.pr.repo}` }; }
+          const r = idr.ok ? deps.syncBase(dep, { merge: rec?.merge_commit_sha, remote: pub?.pushed?.remote, base: pub?.pr?.base }) : { ok: false, code: 'base_sync_failed', reason: idr.reason };
+          if (!r.ok) { syncFailed[k] = { code: r.code, reason: r.reason }; break; }
+        }
+      }
+      const syncSeen = JSON.stringify(J.doc.base_sync ?? {});
+      J.doc.base_sync = syncFailed; // what could not be synchronized this tick (the operator view reads it); cleared when it holds
+      if (JSON.stringify(syncFailed) !== syncSeen) await J.commit();
+      if (stackOf(decisions).length) { nodes = buildNodes(); ({ decisions, ready } = evaluateReadiness(nodes)); }
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
-      // ASTF-142: a not-started dependent whose base lacks its merged dependency's merge result: rebase it onto that commit
-      const stack = Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
+      // what the supervisor could not bring onto its merged dependency stays named (a ticket whose branch diverged is the owner's)
+      const stack = stackOf(decisions);
       if (stack.length) out.stack_needed = Object.fromEntries(stack);
+      for (const [k, f] of Object.entries(syncFailed)) (out.tickets[k] ??= {}).parked = f.code, out.tickets[k].reason = f.reason;
       // PR-6a: a ticket the ENGINE already reports ship_ready (its SHIP_READY reached the plan's RUN-STATE; no dependent counts
       // it as done before its merge) is still stepped for publication when the wave authorizes it, until the journal records
       // it ship-ready (published) or Blocked. Without publication this pass is empty: the PR-5 behaviour is unchanged.
@@ -1537,9 +1563,42 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     same = !liveOps && !keys.some(waits) && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= RUN_STALLED_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause (e.g. create the one SHIP commit) and run again (state and evidence are kept)' } };
+    if (same >= RUN_STALLED_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause (e.g. make the work tree the reviewed candidate) and run again (state and evidence are kept)' } };
     await sleep(pace);
   }
+}
+
+/**
+ * ASTF-153 (BRD 6.3, 21.1): the OPERATOR VIEW of a batch, derived ONLY from what is already recorded (the manifest and the wave
+ * journal): no queue file, no second store, no engine call and no effect. One row per ticket: its wave label, its dependencies and
+ * one state: shipped | merged | owner (published, awaiting the owner's merge or validation) | blocked | running:<op> |
+ * waiting:<cause> | ambiguous | pending; plus its PR and the slots in use. A batch of one and a batch of N have the same shape.
+ */
+export function operatorView(manifest, doc) {
+  const ops = Object.values(doc?.ops ?? {});
+  const rows = Object.fromEntries((manifest.tickets ?? []).map((t) => {
+    const rec = doc?.ship_ready?.[t.key], bl = doc?.blocked?.[t.key], mine = ops.filter((o) => o.ticket === t.key && !o.probe_of);
+    const live = mine.find((o) => o.state === 'acted' || (o.state === 'intent' && o.pid));
+    const waiting = mine.find((o) => o.wait?.cause);
+    const unmet = (t.deps ?? []).filter((d) => doc?.ship_ready?.[d]?.merge !== 'merged');
+    const state = bl ? 'blocked' : rec ? (rec.merge === 'merged' ? 'merged' : rec.shipped === true ? 'shipped' : 'owner')
+      : mine.some((o) => o.state === 'ambiguous') ? 'ambiguous' : live ? `running:${live.op}` : waiting && waiting.state !== 'recorded' ? `waiting:${waiting.wait.cause}`
+        : doc?.base_sync?.[t.key] ? `waiting:${doc.base_sync[t.key].code}` : unmet.length ? `waiting:dependency:${unmet.join(',')}` : 'pending';
+    return [t.key, { wave: t.wave ?? null, deps: t.deps ?? [], state, pr: rec?.publication?.pr?.number ?? null, merge: rec?.merge ?? null,
+      ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}) }];
+  }));
+  return { schema: SUPERVISOR_SCHEMA, wave_id: manifest.wave_id, publication: manifest.publication ?? null, slots: manifest.heavy_slots ?? null,
+    in_slots: Array.isArray(doc?.slots) ? doc.slots.length : 0, tickets: rows };
+}
+
+/** `status`: the operator view of the wave journal as it stands (a lock-free read: it never starts, signals or records anything). */
+export function status({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
+  const deps = withDefaults(depsIn);
+  const p = deps.readManifest(manifestPath);
+  if (!p.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: p.problems[0]?.code ?? 'wave_manifest_unreadable', problems: p.problems } };
+  let doc;
+  try { doc = readJournal(journalPaths(stateDir, p.manifest.wave_id), p.manifest.wave_id); } catch (e) { return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: e.code ?? 'journal_invalid', problems: [{ detail: e.message }] } }; }
+  return { code: 0, out: { outcome: 'status', ...operatorView(p.manifest, doc) } };
 }
 
 // ---------------------------------------------------------------------------------------------------- launchd (LaunchAgents)
@@ -1699,6 +1758,60 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
 }
 
 /**
+ * ASTF-153: bring a NOT-STARTED dependent's branch onto its dependency's recorded merge commit, the one base synchronization the
+ * dependency gate waits for (`dep_not_stacked`). Only a fast-forward of the dependent's OWN checked-out branch: no history is
+ * rewritten, nothing is stashed, reset or forced, and an own commit, a dirty overlap or a moved branch refuses (the ticket parks
+ * `base_sync_failed`; the owner's decision, nothing lost). The merge commit is fetched from the dependency's remote base only when
+ * it is not already local (bounded like every remote read under the lock). Idempotent: already contained is ok.
+ * -> { ok: true } | { ok: false, code, reason }
+ */
+export function syncBase(t, { merge, remote, base }) {
+  const no = (reason) => ({ ok: false, code: 'base_sync_failed', reason });
+  const g = (args) => spawnSync('git', ['-C', t.worktree, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS,
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } }); // no GIT_DIR/GIT_INDEX_FILE/... override
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(merge ?? '')) return no('the dependency has no recorded merge commit');
+  if (!BRANCH_RE.test(String(t.branch)) || !REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base))) return no('the merge target is not a valid remote and branch');
+  const on = g(['symbolic-ref', '-q', 'HEAD']);
+  if (on.status !== 0 || on.stdout.trim() !== `refs/heads/${t.branch}`) return no(`the work tree is not on ${t.branch}`);
+  const has = () => g(['cat-file', '-e', `${merge}^{commit}`]).status === 0;
+  if (!has()) {
+    const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${base}`]);
+    if (f.status !== 0 || !has()) return no(`the merge commit ${merge} is not available from ${remote}/${base} (fetch exit ${f.status ?? f.error?.code})`);
+  }
+  // the Engine compares the run's pinned base with the LOCAL base branch too (base_moved_local): a local `<base>` behind the merge
+  // commit is brought forward FIRST (fast-forward only), so a failure leaves the dependent unmoved and never dispatchable. A local
+  // `<base>` that already holds the merge commit (equal or ahead: the owner pulled) needs nothing. One checked out in ANOTHER work
+  // tree is advanced there only as `git pull --ff-only` would: clean, on that branch, no merge/rebase/cherry-pick/bisect in progress,
+  // never overwriting an ignored file; anything else is named and left alone.
+  const local = g(['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]);
+  if (local.status === 0 && g(['merge-base', '--is-ancestor', merge, local.stdout.trim()]).status !== 0) {
+    const old = local.stdout.trim();
+    if (g(['merge-base', '--is-ancestor', old, merge]).status !== 0) return no(`the local ${base} (${old}) has diverged from the merge commit ${merge}: it carries local-only commits, the owner decides`);
+    const holder = g(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b2) => ({ path: /^worktree (.+)$/m.exec(b2)?.[1], branch: /^branch (.+)$/m.exec(b2)?.[1] }))
+      .find((w) => w.branch === `refs/heads/${base}`);
+    if (holder) {
+      const h = (args) => spawnSync('git', ['-C', holder.path, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } });
+      const busy = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_LOG', 'sequencer', 'rebase-merge', 'rebase-apply'].find((n) => {
+        const p = h(['rev-parse', '--git-path', n]); return p.status !== 0 || existsSync(resolve(holder.path, p.stdout.trim())); // an unreadable state counts as busy: fail closed
+      });
+      if (busy) return no(`the local ${base} is checked out in ${holder.path} with a ${busy} operation in progress: finish it, then ${base} can follow the merge commit ${merge}`);
+      const st = h(['status', '--porcelain', '--untracked-files=no']);
+      if (st.status !== 0) return no(`the status of ${holder.path} could not be read: nothing was written to it`);
+      if (st.stdout.trim() !== '') return no(`the local ${base} is checked out in ${holder.path} with uncommitted changes and is behind the merge commit ${merge}: update it there (git -C ${holder.path} merge --ff-only ${merge})`);
+      const onBase = h(['symbolic-ref', '-q', 'HEAD']); // the checkout may have been switched since the listing: the write names its branch again
+      if (onBase.status !== 0 || onBase.stdout.trim() !== `refs/heads/${base}`) return no(`the checkout ${holder.path} is no longer on ${base}: nothing was written to it`);
+      const ffh = h(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
+      if (ffh.status !== 0) return no(`the local ${base} checked out in ${holder.path} could not be fast-forwarded to ${merge}: ${String(ffh.stderr).trim().split('\n')[0].slice(0, 200)}`);
+    } else if (g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status !== 0) return no(`the local ${base} could not be advanced to ${merge}`);
+  }
+  if (g(['merge-base', '--is-ancestor', merge, `refs/heads/${t.branch}`]).status !== 0) {
+    const ff = g(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
+    if (ff.status !== 0) return no(`${t.branch} cannot be fast-forwarded to ${merge} (own commits or local files the merge would overwrite): ${String(ff.stderr).trim().split('\n')[0].slice(0, 200)}`);
+  }
+  return { ok: true };
+}
+
+/**
  * ASTF-152 (BRD 9.1: a single task is a group of one): the publication target of a ticket whose run has NO pinned repository
  * identity (the default config), resolved ONCE from its work tree and bound in the wave journal (`doc.publish_targets`), for a
  * batch of one and a batch of N alike. It carries over the guarantees of the retired single-ticket entry (ASTF-155): the ticket
@@ -1782,8 +1895,8 @@ export async function main(argv, deps = {}) {
     flags[k] = rest[i + 1];
   }
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
-  if (!['run', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
-    throw Object.assign(new Error('usage: supervisor.mjs run|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
+  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
@@ -1792,6 +1905,7 @@ export async function main(argv, deps = {}) {
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
   if (cmd === 'run') return run({ manifestPath, stateDir }, deps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
+  if (cmd === 'status') return status({ manifestPath, stateDir }, deps); // ASTF-153: the operator view, read-only
   if (cmd === 'tick') return tick({ manifestPath, stateDir }, deps); // D10: no in-process time bound
   if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);

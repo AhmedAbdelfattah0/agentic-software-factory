@@ -19,7 +19,7 @@
  * CLI (the crash tests): node supervisor.test-helper.mjs tick|sweep <worldDir> [<boundary>:<n> kill|hang]
  *   kill: SIGKILL itself at the n-th hit of that boundary; hang: never resolve there (the journal lock stays held).
  */
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { groupAlive } from './engine-io.mjs';
@@ -200,6 +200,14 @@ export function worldDeps(dir, over = {}) {
     // ASTF-142: the fake worktrees are not repositories; the world stacks every dependent on its merged dependencies unless a
     // test removes that (`unstacked-<key>`: the dependent's branch does not yet hold its dependencies' recorded merge results)
     stackedDeps: (t) => (existsSync(join(dir, `unstacked-${t.key}`)) ? [] : t.deps),
+    // ASTF-153: the supervisor itself brings the dependent onto its merged dependency (a fast-forward; the real one is tested on real
+    // repositories). Here it removes the `unstacked-<key>` marker and records one effect; `nosync-<key>` makes it refuse
+    syncBase: (t, from) => {
+      if (existsSync(join(dir, `nosync-${t.key}`))) return { ok: false, code: 'base_sync_failed', reason: 'diverged' };
+      rmSync(join(dir, `unstacked-${t.key}`), { force: true });
+      appendFileSync(join(dir, 'effects.jsonl'), JSON.stringify({ kind: 'sync_base', ticket: t.key, merge: from.merge }) + '\n');
+      return { ok: true };
+    },
     readState: (t) => readState(dir, t.key),
     runDir: (t) => join(dir, 'runs', t.key),
     repoOf: () => 'rtest',
@@ -227,7 +235,7 @@ export const journal = (dir) => (existsSync(journalFile(dir)) ? JSON.parse(readF
 export function recordOwnerMerge(dir, key, sha = 'c'.repeat(40)) {
   const J = journal(dir);
   if (!J?.ship_ready?.[key]) throw new Error(`no ship-ready record of ${key} to merge`);
-  J.ship_ready[key] = { ...J.ship_ready[key], merge: 'merged', merge_commit_sha: sha };
+  J.ship_ready[key] = { publication: { pushed: { remote: 'origin' }, pr: { repo: 'acme/widget', base: 'main' } }, ...J.ship_ready[key], merge: 'merged', merge_commit_sha: sha };
   writeFileSync(journalFile(dir), JSON.stringify(J));
 }
 

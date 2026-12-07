@@ -98,9 +98,9 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    single approval, with its START written like the others. Write its plan at the
    level of the dependency's CONTRACT (interfaces, tables and files the contract
    names); workers read the merged dependency's actual code at BUILD time, so no
-   plan edit is needed. Its queue state is `waiting` until the dependency holds
-   for its `dep_mode` (merged into the required base, with its branch rebased onto
-   it; SHIP_READY or an unmerged SHIPPED never satisfies it), then it runs automatically with the approved plan as is: `waiting` is an
+   plan edit is needed. Its state is `waiting` until the dependency holds
+   for its `dep_mode` (merged into the required base, with its branch brought onto
+   it by the supervisor; SHIP_READY or an unmerged SHIPPED never satisfies it), then it runs automatically with the approved plan as is: `waiting` is an
    execution state, not an approval state. If, after the dependency merges, the
    approved plan can no longer be executed as written (a material change to
    requirements, scope, contract or security), the ticket returns to the owner
@@ -124,7 +124,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    optional `config.budget` token estimate (see the template).
 4. After the one approval the Factory, without asking again, reads the APPROVED
    unified file back from disk (not the scratchpad draft) and records its path
-   and digest in the queue header. Per ticket it then does the following: create
+   and digest as the plan's own record. Per ticket it then does the following: create
    the worktree and branch, extract the ticket's section byte for byte from the
    approved file to `.specs/plans/<KEY>.md`, check that `brief.mjs plan-digest` of
    the extract equals both the digest table and the retained staged draft, run
@@ -141,7 +141,7 @@ presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktre
 --second-opinion <provider:model>[,...] [--merge owner|automatic]`: it prints the one-ticket manifest, its file name and the
 `wave: <id> sha256:<digest>` line. Save the manifest beside the plan as `.specs/plans/<wave id>.wave.json` and put that line in
 the plan narrative, so the one approval binds the manifest exactly as for a batch; the run id is chosen now and START uses it.
-See [sprint.md](sprint.md) for the sprint queue.
+See [sprint.md](sprint.md) for a sprint or an explicit ticket list; the batch runs through the same supervisor as one ticket.
 
 Remain in Plan Mode while drafting and throughout the host/counterpart debate.
 Reconcile its result there. For a policy-2 plan with an execution DAG, run

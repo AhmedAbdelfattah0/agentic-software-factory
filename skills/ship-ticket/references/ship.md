@@ -119,8 +119,9 @@ concurrently, then join once:
 - no unrelated user changes would enter the commit.
 
 Re-run `base-drift.mjs check` (brief.md) before SHIP. After
-SHIP_READY is appended and before the commit, run `ship-ready-check.mjs check
---run-state <plan> --engine-log <log> --run-id <ID> --require-event`; nonzero stops (`WAIT_FOR_USER`). A nonzero result is a gate failure; SHIP has no degraded route.
+SHIP_READY is appended, `ship-ready-check.mjs check
+--run-state <plan> --engine-log <log> --run-id <ID> --require-event` verifies it against the engine log; the supervisor creates the
+commit only for a SHIP_READY the Engine itself accepted, and nonzero stops (`WAIT_FOR_USER`). A nonzero result is a gate failure; SHIP has no degraded route.
 
 **Reuse valid evidence** (before REVIEW freezes the candidate). After a green run, a docs-only or otherwise unaffected delta
 re-runs only the gates whose inputs it changes; unchanged evidence is reused. A run
@@ -149,36 +150,34 @@ The commit contains:
 - documentation changes;
 - the ticket-keyed session-log entry.
 
-Create one commit, then publish it once ("Open and link the PR"). Do not create a
-WIP commit or amend later merely to record external results.
+The supervisor creates this one commit itself (`publishStep`'s commit op), not the model: only when HEAD is still the recorded
+merge base on the ticket branch and the work tree's candidate id, computed with the engine's own helper, IS the reviewed candidate.
+It stages the whole work tree (so the pinned exclusions, the plan and the session log, ride in it), commits once with the approved
+plan's title (closing keywords defused) and checks the content again right after (`bindContent`). A work tree that is not the
+reviewed candidate is never committed: the ticket parks `awaiting_commit` naming it. It never amends, never forces and never
+touches another branch. It then publishes the commit once ("Open and link the PR"). Do not create a WIP commit or amend later
+merely to record external results.
+
+A task is one branch, one commit and one PR. A batch of N tasks is N of each, through the same supervisor, with a declared dependency
+(`dep_mode: merged`) where one task needs another's merged code; nothing is stacked on a shared branch.
 
 Commit, push, PR, CI and tracker results do not exist before the commit. Report
 them to the user and tracker as an external completion projection keyed by run ID
 and candidate ID; do not write another repository commit to backfill them.
 
-## Multi-ticket stack
+## Supported delivery boundary
 
-Only the waiting-sibling stack in REVIEW may ship more than one ticket at once.
-It keeps one branch, one final commit and one PR, with these additions:
-
-- **Branch:** one branch named for the stack's tickets in key order, e.g.
-  `feat/<KEY-1>-<KEY-2>-<slug>`.
-- **Per-ticket records:** each ticket key keeps its own approved plan
-  (`.specs/plans/<KEY>.md`) with its own execution events, and its own UI parity
-  artifact when UI is in scope for that ticket. Shared review and gate results
-  may be recorded once and referenced from each plan.
-- **Commit and PR body:** list every ticket key with a non-closing link
-  ("Complete the tracker item"); the PR never closes a ticket.
-- **Tracker:** apply each ticket's own permitted tracker action ("Complete the
-  tracker item"). The run, commit and PR evidence is shared; each ticket records its
-  own tracker action and outcome.
+The Engine's publication, merge observation and deployment evidence support **GitHub (github.com) remotes only**, one branch, one commit and
+one PR per task, for one task and for N alike. A remote that is not a github.com repository parks that task (`publish_target_unbound`) as
+its named blocker with its state and evidence kept: there is no hand route and no other host in this release. Extending delivery to
+another host is a separate owner decision, not a fallback.
 
 ## Open and link the PR
 
 On GitHub the supervisor publishes every task, a batch of one or of N, through the Factory's one publication path
 (`publishStep` and its classifier, run by `supervisor.mjs run`); nobody runs a hand-written `git push` and `gh pr create`,
-and there is no separate single-ticket publication command. The one SHIP commit is yours to create; until it exists the
-supervisor parks the ticket (the stalled entry names it) and you run the entry again.
+and there is no separate single-ticket publication command. The one SHIP commit is the supervisor's too (above); a work tree that is not the
+reviewed candidate parks the ticket (the stalled entry names it) and nothing is committed.
 
 It acts only when the engine accepts SHIP_READY for the current candidate. Authority comes from the run, never the caller:
 the plan is `.specs/plans/<KEY>.md` and is rendered only when its digest is the approved one; the pushed branch is the
@@ -188,7 +187,7 @@ evidence kept). On a run without a pinned repository identity, the remote's gith
 in the wave journal at the first publication, the recorded merge base must be in that remote branch (`publish_base_unverified`
 parks it: fetch the base, or fix the branch), and a re-pointed remote parks it (`publish_target_changed`). A remote that is
 not a github.com repository parks it `publish_target_unbound`: the Engine publishes to GitHub only, and another host is a named
-blocker for that task, not a hand route. It adopts the one SHIP commit (never creates or amends one; a dirty work tree, or a
+blocker for that task, not a hand route. It creates (or adopts, after a crash) the one SHIP commit (never an amend; a dirty work tree outside the reviewed candidate, or a
 commit message carrying a closing reference or a Smart Commit command, parks it and nothing is touched), pushes that exact
 commit without force and opens one PR. The PR body is built from the approved plan and the engine's records: objective,
 changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are
@@ -318,7 +317,7 @@ removal catches a file changed meanwhile; any failure keeps the work tree. If th
 recorded merge, or the host's own record (`gh pr view`: MERGED with this exact head), shows the
 work is merged. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
 
-Each ticket has exactly one closer. The PR links every ticket with a non-closing
+Each ticket has exactly one closer. Its own PR links the ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
 a merge never closes an item by itself. Under Automatic Merge with no required
 deployment, or whose required deployment the supervisor records `verified`, the closer
