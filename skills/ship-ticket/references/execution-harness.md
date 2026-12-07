@@ -338,9 +338,13 @@ change restarts the window, an unreadable signal is never a stall, and a gap bet
 restarts it too; the observation persists on the attempt or op. A cancelled worker is `no_progress`, its locks released, and it takes the node's
 existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op also cancels the groups its
 members started, then is reconciled from the engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing
-exponential pacing; an agent leg: `failed`, retried on the provider pacing). A second consecutive cancelled stall of the same engine command with an
-unchanged input state parks the ticket (`no_progress`) until that state changes, so an equivalent unsuccessful launch is never repeated and no count
-ceiling exists. Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
+exponential pacing; an agent leg: `failed`, retried on the provider pacing). A cancelled engine op records the node(s) its live workers were running (the engine's own record). The next drive carries
+`--after-stall true`: the engine counts the worker the cancel left behind as a stall of THAT node (`stalls`, never another node's), and the node's retry is routed up
+by the existing routing (high complexity, the strong tier; with no `modelMap.strong` it runs on its own route and `ESCALATION_UNAVAILABLE` is recorded); a repeat at the
+top tier fails the node (`node_failed`, the existing retry cap), so the supervisor never parks a worker-node stall. A second consecutive cancelled stall with NO attributable worker (the engine
+itself, a RED or proof runner, `init`) on an unchanged input state parks the ticket (`no_progress`, with the evidence) until that state changes: no different route exists, and
+no count ceiling exists. A group that survives the cancel (a process that cannot be signalled) is never recorded cancelled; a zombie (a dead process awaiting its parent) is not a survivor.
+A descendant detached and reparented to init before the scan is attributable only by the engine's record of its attempt, never by guesswork. Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends

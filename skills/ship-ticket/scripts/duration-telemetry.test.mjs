@@ -321,7 +321,7 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.match(run, /armAttempt\(S, a, estimate,/, 'the estimate is recorded');
   assert.doesNotMatch(run, /setTimeout|killGroup|taskkill|timedOut/);
   const settle = body(attempts, 'export async function settle(');
-  assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false \} = \{\}\)/, 'settle takes no timeout or deadline flag');
+  assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false, afterStall = null \} = \{\}\)/, 'settle takes no timeout or deadline flag (afterStall is the supervisor\'s cancel declaration, not a limit)');
   assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, \(\) => completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
   assert.match(settle, /workerResult\(a, how\)/, 'settle obtains the worker result only through workerResult');

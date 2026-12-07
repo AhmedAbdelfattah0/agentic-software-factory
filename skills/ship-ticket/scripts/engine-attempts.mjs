@@ -12,7 +12,7 @@ import { schedule } from './harness.mjs';
 import { prepareDispatch, childEnv, spawnSpec, workerRunStateAppend } from './carrier.mjs';
 import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
-import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
+import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, groupIdentity, groupCpu, zombieOnly, observeProgress, STALL_QUIET_MS } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { redOwed } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
@@ -381,7 +381,7 @@ function confirmedStall(E, a) {
  * `leftover_process`, releases its locks and the result is recorded); quiescent with no relevant
  * writes (or never released) -> re-queued.
  */
-export async function settle(E, a, { wait = 0, owned = false, bootEnded = false } = {}) {
+export async function settle(E, a, { wait = 0, owned = false, bootEnded = false, afterStall = null } = {}) {
   const { S } = E;
   const item = itemOf(S, a);
   // S1: `owned` is the launcher's own process (runAttempt); every other settle is recovery and, in a durable run, signals
@@ -396,12 +396,16 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     return;
   }
   if (!env) {
-    let alive = bootEnded ? false : E.alive(a.pgid); // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
+    let alive = bootEnded ? false : E.alive(a.pgid);
+    if (alive === true && !owned && zombieOnly(a.pgid)) alive = false; // a dead leader awaiting its parent's wait() holds no work: the supervisor's cancel judges it the same way // after a reboot the group's pgid may be anyone's: never probed (boot identity proves the attempt gone)
     for (const until = Date.now() + wait; alive === true && Date.now() < until && !env; alive = E.alive(a.pgid)) { await io.delay(50); ({ raw, env } = workerResult(a, how)); }
     if (!env) ({ raw, env } = workerResult(a, how));
     // a live group, or a launcher still running beside an on-disk envelope: never signalled, except a CONFIRMED stall of a verified group
     // (ASTF-148: no progress signal moved for the quiet window; below it is retired like a crashed worker, its locks released)
     if (!env && alive === true) { if (owned || raw || !confirmedStall(E, a)) return 'live'; stalled = true; }
+    // ASTF-148: the supervisor cancelled this run's last drive as a confirmed stall (`drive --after-stall true`) and ended its whole tree, so a
+    // worker it left with no envelope and no group is that stall: counted against the node like one this engine cancelled itself (below)
+    else if (!env && !raw && afterStall?.has(a.attempt_id) && !owned && alive === false) stalled = true;
     if (!env && raw) { a.status = 'unknown'; return unquiet(S, a, item); } // an envelope that is not this launcher's valid result: strict, locks kept
   }
   if (stalled) { // a confirmed stall is retired strictly (a verified group, proven gone), then the launcher's own result is read AGAIN: a valid one that arrived meanwhile wins
@@ -433,7 +437,9 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
   // ASTF-148: a cancelled stall is a failed attempt like a provider error: the existing one retry per node (MAX_RETRIES), then the node FAILS
   // with its cause (recovered by the ordinary failure path), never an endless cancel-and-relaunch of an equivalent hung worker
   a.status = 'no_progress'; note(S, 'NO_PROGRESS', { node: a.node, attempt_id: a.attempt_id });
-  if ((item.retries ?? 0) < MAX_RETRIES) { item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_progress' }); }
+  item.stalls = (item.stalls ?? 0) + 1; // per node: a stall of one node is never counted against another (the retry below is routed up for THIS node)
+  // the FIRST stall of a node always gets its escalated retry, even when an earlier provider error spent the ordinary one (BRD 17.6); a second stall fails it
+  if ((item.retries ?? 0) < MAX_RETRIES || item.stalls === 1) { item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'no_progress' }); }
   else { item.state = 'failed'; item.reason = 'no progress: the worker was cancelled after its group showed no CPU, output or path change; retried once already'; }
 }
 
@@ -464,7 +470,7 @@ export function clearSpent(S) {
 }
 
 /** Settle every unfinished attempt left by an earlier engine or gate process (workers and runners). */
-export async function reconcile(E, wait) {
+export async function reconcile(E, wait, { afterStall = null } = {}) {
   let live = false;
   for (const a of E.S.attempts) {
     if (E.live.has(a.attempt_id)) continue;
@@ -474,7 +480,7 @@ export async function reconcile(E, wait) {
     // locks and blocks dispatch, so a node marked failed->pending never runs beside it.
     if (!runner && a.status === 'unknown') { if (!(await retire(E.S, a, E.alive, 'abandoned'))) live = true; continue; }
     if (!(runner ? ['intent', 'running', 'unknown'] : UNSETTLED).includes(a.status)) continue;
-    if ((runner ? await settleRunner(E, a) : await settle(E, a, { wait })) === 'live') live = true;
+    if ((runner ? await settleRunner(E, a) : await settle(E, a, { wait, afterStall })) === 'live') live = true;
   }
   return live;
 }
@@ -502,11 +508,17 @@ async function runAttempt(E, job) {
     job = { ...job, promptFile: briefCopy };
   }
   let plan;
+  const dispatch = (complexity) => prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
+    ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
+    promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
+    complexity, severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+  const own = S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium');
   try {
-    plan = prepareDispatch({ phase: job.phase, provider: cfg.provider, nodeId: item.id, workdir: ctx.repoRoot, repoRoot: ctx.repoRoot,
-      ownership: { writes: job.writes, othersOwned: job.othersOwned }, ...(estimate ? { timeoutMs: estimate } : {}), billing: cfg.billing, allowApiBilling: ctx.allowApiBilling === true,
-      promptFile: job.promptFile, permissionMode: cfg.permissionMode, modelMap: cfg.modelMap, risk: job.risk ?? item.risk ?? [],
-      complexity: S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium'), severity: S.classification?.severity, modelTier: item.modelTier, reviewExecution: job.reviewExecution, role: item.role });
+    // ASTF-148 (BRD 17.6): the retry of a node whose worker stalled is routed UP by the existing routing (high complexity -> the strong tier), never the same
+    // tier again; when no stronger route resolves (no modelMap.strong) it runs on its own route, and that is recorded
+    if ((item.stalls ?? 0) > 0 && own !== 'high') {
+      try { plan = dispatch('high'); } catch (e) { note(S, 'ESCALATION_UNAVAILABLE', { node: item.id, reason: String(e.message).slice(0, 200) }); plan = dispatch(own); }
+    } else plan = dispatch(own);
   } catch (e) { if (briefCopy) rmSync(briefCopy, { force: true }); item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; } // N9
   const env = childEnv(cfg.provider, plan.billing, ctx.env ?? process.env);
   const spec = spawnSpec(plan.executable, plan.args, platform, env);
