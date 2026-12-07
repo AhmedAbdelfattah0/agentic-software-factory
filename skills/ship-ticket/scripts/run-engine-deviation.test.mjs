@@ -606,9 +606,9 @@ process.stdin.on('end', () => {
     security_outcome: 'PASS', findings: flag('fail-primary') ? [{ id: 'F1', severity: 'major', path: 'src/a.txt' }] : [], overflow: false, outcome: flag('fail-primary') ? 'FAIL' : 'PASS',
     ...(devs.length ? { deviation_rows: flag('object-rows') ? { bad: true } : devs.map((id) => ({ id, outcome: flag('fail-rows') ? 'FAIL' : 'PASS', evidence: 'the purpose judged against the approved objective' })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
-  else if (leg === 'reconcile') {
-    const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
-    out = { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions: (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix' })) } };
+  else if (leg === 'reconcile') { // ASTF-140: the targeted exchange names the disputed findings and decides exactly those
+    const disputed = JSON.parse(/Disputed findings: (.*)/.exec(prompt)[1]);
+    out = { reconciliation: { dispositions: disputed.map((f) => ({ finding_id: f.id, source: f.source, disposition: 'fix' })) } };
   }
   process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
     : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out) }));

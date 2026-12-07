@@ -138,7 +138,7 @@ ticket keeps its own tests, independent review and gates. Every approved task, o
 supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one);
 `scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are helpers. For ONE task, before the plan is
 presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --dag <repo-relative DAG>
---second-opinion <provider:model>[,...] [--merge owner|automatic]`: it prints the one-ticket manifest, its file name and the
+--second-opinion <provider:model>[,...] [--merge owner|automatic]`: name the second-opinion route for EVERY task, also one recorded light (a light task never launches it, but a risk raise after START, BRD 4.1, then owes two reviews, and the Factory never invents a route: without one that task is Blocked `second_opinion_route_missing`). It prints the one-ticket manifest, its file name and the
 `wave: <id> sha256:<digest>` line. Save the manifest beside the plan as `.specs/plans/<wave id>.wave.json` and put that line in
 the plan narrative, so the one approval binds the manifest exactly as for a batch; the run id is chosen now and START uses it.
 See [sprint.md](sprint.md) for a sprint or an explicit ticket list; the batch runs through the same supervisor as one ticket.
