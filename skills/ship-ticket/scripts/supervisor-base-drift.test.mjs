@@ -488,7 +488,7 @@ test('ASTF-135 round 2 #7: a wave WITHOUT publication re-validates SHIP_READY be
   passingReview(w, 'original', 'rx-g1', { cand }); // the unrelated move keeps the candidate: the fresh review is dispatched in the tick that follows the base
   const tip = w.land({ 'docs/late.md': 'x\n' });
   await w.run((J) => synced(J));
-  assert.equal(syncs(w.J())[0].why, 'handoff');
+  assert.equal(syncs(w.J())[0].why, 'publication', 'the move ran in the ticket\'s own step (the hand-off check only found it)');
   assert.equal(w.S().ship_ready, undefined, 'the stale SHIP_READY no longer stands');
   await w.run(() => Boolean(w.S().ship_ready), 40);
   assert.deepEqual([w.S().local_proof.base_commit, w.S().review_chain.at(-1).review_execution], [tip, 'rx-g1']);
@@ -586,4 +586,54 @@ test('ASTF-135 round 3 B: a real conflict-marker-size attribute: a leftover mark
   await w.run((J) => Boolean(J.blocked['T-1']));
   assert.equal(w.J().blocked['T-1'].code, 'base_conflict_unresolved');
   assert.equal(reviewOp(w.J()), undefined);
+});
+
+// ---- review round 4 (ASTF-135): every base move goes through a claimed, fault-handled ticket path ----
+
+/** An engine crash in the Factory's own code (ASTF-171 shape): the engine refused nothing. */
+const crash = () => Object.assign(new Error('test: the engine crashed'), { code: 'factory_fault', fault: { error: 'TypeError', frames: ['supervisor.mjs:10'], node: process.versions.node, platform: process.platform } });
+
+test('ASTF-135 round 4 (a): a tick killed after the `checked` phase of a move found at the hand-off (no publication) is resumed by the next ticks', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  const cand = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  if (w.J().handed_off?.['T-1']) return t.skip('handed over in the SHIP_READY tick itself: nothing to interrupt');
+  passingReview(w, 'original', 'rx-g1', { cand });
+  const tip = w.land({ 'docs/late.md': 'x\n' });
+  assert.equal(await w.killTick('base-sync-engine-prepare'), true, 'killed right after the checked phase, its prepare done');
+  assert.equal(syncs(w.J())[0].phase, 'checked');
+  await w.run((J) => Boolean(J.handed_off?.['T-1']), 40);
+  assert.deepEqual([w.S().base.merge_base, syncs(w.J()).filter((x) => x.result?.outcome === 'synced').length, w.J().blocked['T-1']], [tip, 1, undefined]);
+});
+
+test('ASTF-135 round 4 (b): an engine FAULT in a move found at the hand-off or for a dependent never fails the tick: recorded on that ticket and retried', { skip: SKIP, timeout: 600000 }, async (t) => {
+  // the hand-off check found the drift; the ticket's own step runs the move and its fault handling records the crash
+  const w = driftWave(t);
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  if (!w.J().handed_off?.['T-1']) {
+    w.land({ 'docs/late.md': 'x\n' });
+    const sup = await w.fx.runModule('supervisor.mjs');
+    const r = await sup.tick(w.opts, { ...w.deps, syncSuccession: async () => { throw crash(); } });
+    assert.equal(r.code, 0, JSON.stringify(r.out));
+    assert.equal(r.out.tickets['T-1']?.parked, 'factory_fault', JSON.stringify(r.out.tickets));
+  }
+  // a dependent's move: the same handling, through the same claimed path
+  const d = driftWave(t, { dependency: true });
+  await (await d.fx.runModule('supervisor.mjs')).tick(d.opts, d.deps);
+  const tip = d.land({ 'docs/from-T-0.md': 'the merged dependency\n' }, 'T-0 merged');
+  const file = join(d.opts.stateDir, 'W-D', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
+  doc.ship_ready['T-0'] = { at_seq: 1, merge: 'merged', shipped: true, merge_commit_sha: tip, observed: 'owner_merge' };
+  writeFileSync(file, JSON.stringify(doc));
+  const sup = await d.fx.runModule('supervisor.mjs');
+  const r1 = await sup.tick(d.opts, { ...d.deps, syncSuccession: async () => { throw crash(); } });
+  assert.equal(r1.code, 0, JSON.stringify(r1.out));
+  assert.equal(r1.out.tickets['T-1']?.parked, 'factory_fault', JSON.stringify(r1.out.tickets));
+  // (c) a retryable remote wait of the dependent's move is reported as the typed wait run() treats as self-ending, never a failure
+  let calls = 0;
+  const r2 = await sup.tick(d.opts, { ...d.deps, syncSuccession: async (tk, step) => { if (step === 'base' && calls++ < 2) throw Object.assign(new Error('late'), { code: 'base_remote_unavailable' }); return sup.syncSuccessionViaEngine(tk, step); } });
+  assert.equal(r2.out.tickets['T-1']?.waiting, 'base_sync_generation', JSON.stringify(r2.out.tickets));
+  assert.equal(d.J().base_sync?.['T-1'], undefined, 'not named a base sync failure');
+  await d.run((J) => synced(J));
+  assert.equal(d.S().base.merge_base, tip);
 });

@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, realpathS
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { planSync, applySync } from './base-recovery.mjs';
+import { planSync, applySync, markerLines } from './base-recovery.mjs';
 
 function repo(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'base-recovery-')));
@@ -95,4 +95,17 @@ test('ASTF-135 round 3 B: conflicts are classified from Git\'s own metadata: onl
   const md = plan(incoming({}, ['md.txt']), { 'md.txt': 'm2\n>>>>>>> a literal line\n' });
   assert.deepEqual([md.code, md.paths], ['base_conflict_unsupported', ['md.txt']], JSON.stringify(md));
   assert.equal(readFileSync(join(dir, 'md.txt'), 'utf8'), 'm2\n>>>>>>> a literal line\n', 'nothing written');
+});
+
+test('ASTF-135 round 4 (e): an add/add text conflict is recoverable (git writes its markers); (d) a leftover separator or diff3 base line at the recorded width is a marker', (t) => {
+  const { dir, g, w } = repo(t);
+  w('x.txt', 'x\n'); g('add', '-A'); g('commit', '-q', '-m', 'base');
+  const old = g('rev-parse', 'HEAD');
+  g('checkout', '-q', '-b', 'up'); w('new.txt', 'theirs\n'); g('add', '-A'); g('commit', '-q', '-m', 'incoming');
+  const tip = g('rev-parse', 'HEAD');
+  g('checkout', '-q', '-b', 'feature/T-1', old); w('new.txt', 'ours\n');
+  const p = planSync(dir, { branch: 'feature/T-1', oldBase: old, newBase: tip, writes: ['new.txt'] });
+  assert.deepEqual([p.ok, p.conflicts], [true, ['new.txt']], JSON.stringify(p));
+  for (const left of ['=======', '||||||| base', '<<<<<<< ours', '>>>>>>> theirs']) assert.deepEqual(markerLines(`kept\n${left}\n`, 7), [left], left);
+  assert.deepEqual(markerLines('======== (eight: not a marker of width 7)\n|||||||| x\n', 7), []);
 });

@@ -498,7 +498,9 @@ with exactly its tree, `publish_parent_unrecognized` otherwise), the push is a p
 the ticket opened is reused, its body renewed (`gh pr edit`, never another PR); every publication child (any run) reads the base
 again right before its remote write and waits (`base_moved` / `base_unreadable`, no effect) when it moved; once a move is recorded,
 the predecessor generation's publication or merge ops still waiting are recorded `superseded`. A wave without publication
-re-validates SHIP_READY the same way before the hand-off. The Git step needs git 2.40 or later (`merge-tree --merge-base`;
+re-validates SHIP_READY the same way before the hand-off: behind the supervision claim, a fresh base check is required, the
+hand-off is recorded in the journal (`handed_off`) and the run is then the owner's (a regressed engine state is the supervisor's
+again); a drift it finds is followed by the ticket's own step. Every base move runs through a claimed, fault-handled ticket path. The Git step needs git 2.40 or later (`merge-tree --merge-base`;
 `base_sync_git_unsupported` otherwise). A merge prevented by `base_moved` (with, at most, `pr_not_mergeable` of the old head) is
 not terminal on a succession run. A run without `config.succession`
 cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at `owner_publish` a moved

@@ -98,11 +98,11 @@ function mergeTrees(g, base, ours, theirs) {
 }
 
 /**
- * Whether Git reported `p` as a plain TEXT content conflict: all three stages (base, ours, theirs) and no conflict type but
+ * Whether Git reported `p` as a plain TEXT content conflict: both sides' stages (ours, theirs; the base's too unless both added it) and no conflict type but
  * `CONFLICT (contents)` (a binary file is also `CONFLICT (binary)`; modify/delete, rename and type conflicts have their own types and
  * lack a stage). Only such a conflict is routine corrective work: git wrote it with markers and kept both sides.
  */
-const textConflict = (m, p) => [1, 2, 3].every((s) => m.stages.get(p)?.has(s)) && [...(m.types.get(p) ?? [])].filter((x) => /^CONFLICT/.test(x)).every((x) => x === 'CONFLICT (contents)')
+const textConflict = (m, p) => [2, 3].every((s) => m.stages.get(p)?.has(s)) && [...(m.types.get(p) ?? [])].filter((x) => /^CONFLICT/.test(x)).every((x) => x === 'CONFLICT (contents)') // add/add (no stage 1) is text too
   && (m.types.get(p)?.has('CONFLICT (contents)') ?? false);
 
 /** The conflict marker width Git uses for `path` in `tree` (its `conflict-marker-size` attribute, else 7). */
@@ -151,7 +151,7 @@ function stagedOnly(g, worktree) {
 }
 
 /** Git conflict marker lines (`<<<<<<<` / `>>>>>>>`, seven or more: the `conflict-marker-size` attribute widens them) in `text`. */
-export const markerLines = (text, width = 7) => String(text ?? '').match(new RegExp(`^(<{${width}}(?!<)|>{${width}}(?!>))( .*)?$`, 'gm')) ?? [];
+export const markerLines = (text, width = 7) => String(text ?? '').match(new RegExp(`^(<{${width}}(?!<)( .*)?|>{${width}}(?!>)( .*)?|\\|{${width}}(?!\\|)( .*)?|={${width}})$`, 'gm')) ?? []; // every marker kind git writes at that width (diff3's ||||||| included)
 
 /** The identity of a commit the step makes: the repository's own, else a neutral one (never a person's). */
 function identity(g) {
