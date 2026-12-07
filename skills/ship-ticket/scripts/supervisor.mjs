@@ -123,8 +123,10 @@ import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunc
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
+import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
+import { securityRequest, securitySubjects } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -266,6 +268,7 @@ function engineJson(run, args, timeout, what) {
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
   if (r.status === 0 && out?.ok === true) return out;
+  if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', `run-engine ${what} crashed`), { fault: out.fault });
   throw coded(out?.code ?? `${what}_failed`, out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine ${what} exited ${r.status}`));
 }
 /** ASTF-137: record the RCA of the findings now due with the engine (`gate rca`), which checks its substance and enqueues its remedy repair. */
@@ -295,6 +298,7 @@ export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
     if (r.status === 0 && out?.ok === true) return { code: out.code, deviation: out.deviation };
+    if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', 'run-engine deviate crashed'), { fault: out.fault });
     throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'deviation_timeout' : 'deviation_failed'), out?.reasons?.join('; ') ?? (String(r.stderr ?? '').trim() || `run-engine deviate exited ${r.status}`));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -328,6 +332,7 @@ async function deviateStep(J, ctx, t, S, ask) {
     ctx.addOwns?.(t.key, ask.paths);
     return { deviated: id };
   } catch (e) {
+    if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing: recorded and retried like any Factory fault
     // a held lock or a timeout is transient: reconciled by the deviation id (it may have taken effect), else paced and made again
     if (DEVIATE_TRANSIENT.has(e.code)) {
       let now = null;
@@ -340,6 +345,43 @@ async function deviateStep(J, ctx, t, S, ask) {
     return { blocked: await J.block(t.key, e.code ?? 'deviation_failed', e.message, { op_id: sid }) };
   }
 }
+/**
+ * ASTF-134 (BRD 7.2, 14.8-14.10): what gate reassess still owes on a classed policy-2 run (engine-security-decl.mjs securityRequest):
+ * corrective classification work, the new pairs' spec work, or the controls (an add-only addendum) with their implementation. Each is
+ * a factory deviation through the same engine command, idempotent by its id; its brief is written once. The same request after a
+ * reassessment that saw its work is no progress: this ticket alone is Blocked, with the evidence (never a routine owner line).
+ */
+async function securityStep(J, ctx, t, req, S) {
+  if (req.blocked) return { blocked: await J.block(t.key, 'security_no_progress', req.blocked, { deviation: req.deviation }) };
+  const repo = ctx.repo(t), gen = (k) => (k ? `${req.id}.r${k}` : req.id), opOf = (k) => J.op(opId(repo, t.key, 'deviate', gen(k)));
+  let k = 0, last = null;
+  for (;; k++) { const o = opOf(k); if (o?.state === 'recorded' && o.result?.outcome === 'transient') { last = o; continue; } break; }
+  const o = opOf(k), sid = opId(repo, t.key, 'deviate', gen(k));
+  if (o?.state === 'recorded') return { blocked: await J.block(t.key, o.result?.code ?? 'deviation_refused', `security deviation ${req.id} was ${o.result?.outcome ?? 'refused'}`, { op_id: sid }) };
+  if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; }
+  if (!o) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'deviate', gen: gen(k) });
+  const brief = join(ctx.deps.runDir(t), 'security', `${req.id}.md`);
+  mkdirSync(dirname(brief), { recursive: true });
+  if (!existsSync(brief)) writeFileSync(brief, req.brief_text, { mode: 0o600 });
+  const input = { id: req.id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: req.node, reason: req.reason, brief, ...(req.controls ? { controls: req.controls } : {}) };
+  try {
+    const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
+    await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null } });
+    return { deviated: req.id };
+  } catch (e) {
+    if (e.fault) throw e; // ASTF-171: as deviateStep
+    if (DEVIATE_TRANSIENT.has(e.code)) {
+      let now = null;
+      try { now = ctx.deps.readState(t); } catch { now = null; }
+      if ((now?.deviations ?? []).some((d) => d.id === req.id)) { await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: 'deviation_reconciled' } }); return { deviated: req.id }; }
+      await J.move(sid, 'recorded', { result: { outcome: 'transient', code: e.code, at: ctx.deps.now() } });
+      return { parked: 'deviation_transient', code: e.code };
+    }
+    await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'deviation_failed' } });
+    return { blocked: await J.block(t.key, e.code ?? 'deviation_failed', e.message, { op_id: sid }) };
+  }
+}
+
 /** ASTF-133: the deviate refusals a later call may not share (a held run lock, a bounded call that timed out). */
 const DEVIATE_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'deviation_timeout']);
 
@@ -601,9 +643,11 @@ async function act(J, ctx, o) {
   if (!child.pid) return sameOpRetry(o) ? publishLaunchFailed(J, o, 'spawn_failed', 'the launcher did not start') // PR-6a R3: the SAME op, consecutive count
     : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: 'spawn_failed', reason: 'the launcher did not start' } }) });
   const pgid = process.platform === 'win32' ? null : child.pid;
-  await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
+  // ASTF-171: a failed journal write leaves the launcher unreleased; closing its input ends it, and the next tick starts over
+  try { await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
-    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid');
+    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
+  catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; try { await J.commit(); } catch { /* the first error is the one reported */ } throw e; }
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
   child.unref();
@@ -664,6 +708,29 @@ async function launch(J, ctx, t, { op, gen, argv, bound, prompt, route, requeste
  * a coded `refused` for an agent task (a review leg's route was refused: its caller decides, e.g. the next second-opinion route).
  */
 function classify(ctx, o, env) {
+  const result = classifyOutcome(ctx, o, env);
+  // ASTF-171: an engine command that crashed in the Factory's own code names it on stdout (run-engine cli)
+  const out = o.spec_kind === 'engine' && o.files ? readJsonFile(o.files.out) : null;
+  const fault = out?.code === 'factory_fault' ? diagnostic(out.fault) : null;
+  return fault ? { ...result, fault } : result;
+}
+/** ASTF-171: count a Factory fault for `ticket`; the first is retried by the next tick, the same one again Blocks this ticket alone. */
+async function factoryFault(J, ticket, fault, stage, key = null, extra = {}) {
+  if (J.doc.blocked[ticket]) return { blocked: J.doc.blocked[ticket] }; // already stopped: a later settle of its ops counts nothing more
+  const f = await J.fault(ticket, fault, stageOf(stage), key, { code: 'factory_defect', reason: `the Factory failed again at ${fault.frames[0]} (${fault.id}); no project change is needed`, defect: fault.id, ...extra });
+  if (!f) return null;
+  return f.again ? { blocked: J.doc.blocked[ticket] }
+    : { parked: 'factory_fault', defect: fault.id };
+}
+/** ASTF-171: what a thrown error does to one ticket: a Factory fault is recorded and retried, an environmental one is retried, anything else Blocks. */
+async function caught(J, ticket, e, stage, fallback, extra = {}) {
+  const fault = faultOf(e) ?? diagnostic(e?.fault);
+  if (fault) return factoryFault(J, ticket, fault, stage, null, extra);
+  // every effect is a journal op with a fixed id and an ambiguous one is never replayed, so the next tick may simply try again
+  if (environmental(e)) return { parked: 'environment_fault', cause: e.code ?? null };
+  return { blocked: await J.block(ticket, e.code ?? fallback, e.message, extra) };
+}
+function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
   if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
@@ -918,6 +985,9 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
+    // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
+    ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest?), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
+      `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`] : []),
     ''].join('\n\n');
 }
 
@@ -1141,8 +1211,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pRaw = agentJson(p);
   if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
-  const { deviation_rows: devRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
-  const rows = !unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {};
+  const { deviation_rows: devRows, security_rows: secRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
+  const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
+    ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
@@ -1151,7 +1222,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === p.route.provider, second_opinion_op: so.op.op_id };
   const uc = !unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}; // a final review on unit reviews names each unit's current evidence (engine-gates consumedRefusal)
   const ub = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {};
-  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
+  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc, ...rows }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
   // ASTF-140 (BRD 12.4, 20.4): the agreement of the two reviewers is assembled deterministically from their immutable artifacts. A model is
   // launched ONLY for a finding the reviewers do not agree on (one targeted, evidence-based exchange), never to echo records or to
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
@@ -1329,6 +1400,7 @@ async function recover(J, ctx, t, S) {
       await J.move(rid, 'recorded', { result: { outcome: 'recorded', ...(isObj(result) ? { detail: result } : {}) } });
       return { rca_recorded: J.op(rid).result };
     } catch (e) {
+      if (e.fault) { J.drop(rid); throw e; } // ASTF-171: as succeedStep: a crashed call is made again, never left unsettled
       if (/_timeout$/.test(e.code ?? '')) return { waiting: 'rca call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
       await J.move(rid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'rca_failed', reason: e.message } });
       if (attempt === 2 || !RCA_RETRYABLE.has(e.code)) return { blocked: await J.block(t.key, e.code ?? 'rca_failed', e.message, { op_id: id, rca: record }) };
@@ -1352,6 +1424,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
     await J.move(sid, 'recorded', { result: { outcome: 'succeeded', ...(isObj(result) ? { detail: result } : {}) } });
     return { succeeded: J.op(sid).result };
   } catch (e) {
+    if (e.fault) { J.drop(sid); throw e; } // ASTF-171: the engine crashed, it refused nothing; the engine state records any effect, so the call is made again
     if (/_timeout$/.test(e.code ?? '')) return { waiting: 'succession call timed out: settle() reads the engine state (it may have committed)' }; // an unknown outcome is never recorded as a refusal
     await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'succession_failed' } });
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message, { op_id: sid }) };
@@ -1376,6 +1449,8 @@ async function stepTicket(J, ctx, t) {
   if (!(remedy?.outside && (S?.judgments ?? []).some((j) => j.node === remedy.id)) && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
   if (ask) return deviateStep(J, ctx, t, S, ask);
+  const secAsk = S ? securityRequest(S) : null; // ASTF-134: what reassess still owes, through the same deviation channel
+  if (secAsk) return securityStep(J, ctx, t, secAsk, S);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
   for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
   const endedAt = (o) => o.result.at ?? statSync(o.result.out).mtimeMs; // (a completed drive records no time: its output's own)
@@ -1427,7 +1502,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id) }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
@@ -1519,7 +1594,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
         try { const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null }); }
-        catch (e) { await J.block(o.ticket, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }); }
+        catch (e) { await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }); }
       }
       let cleared = false;
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
@@ -1551,13 +1626,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
+      const readinessFaults = new Map(); // ASTF-171: a Factory fault in readiness would otherwise only read as "not stacked"
       const buildNodes = () => w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
-        if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch { stacked = []; } }
+        if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch (e) { stacked = []; const fault = faultOf(e); if (fault) readinessFaults.set(t.key, fault); } }
         return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
           owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
-      const stackOf = (decisions) => Object.entries(decisions).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
+      const stackOf = (decisions) => Object.entries(decisions).filter(([k]) => !readinessFaults.has(k)).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
       let nodes = buildNodes();
       let { decisions, ready } = evaluateReadiness(nodes);
       // ASTF-153 (ASTF-142/157 residual): a not-started dependent whose base lacks its merged dependency's merge result is brought onto
@@ -1584,6 +1660,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (JSON.stringify(syncFailed) !== syncSeen) await J.commit();
       if (stackOf(decisions).length) { nodes = buildNodes(); ({ decisions, ready } = evaluateReadiness(nodes)); }
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
+      for (const [k, fault] of readinessFaults) out.tickets[k] = await factoryFault(J, k, fault, 'readiness');
       // what the supervisor could not bring onto its merged dependency stays named (a ticket whose branch diverged is the owner's)
       const stack = stackOf(decisions);
       if (stack.length) out.stack_needed = Object.fromEntries(stack);
@@ -1644,13 +1721,18 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           const released = [];
           for (const o of deferred) {
             try { released.push((await settle(J, ctx, o, { gateChecked: true }))?.state ?? null); }
-            catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'settle_failed', e.message, { op_id: o.op_id }) }; return; }
+            catch (e) { out.tickets[key] = await caught(J, key, e, 'settle', 'settle_failed', { op_id: o.op_id }); return; }
           }
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
+        // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
+        for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
+          const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
+          if (hit?.blocked) { out.tickets[key] = hit; release(key); return; }
+        }
         try { out.tickets[key] = await stepTicket(J, ctx, byKey.get(key)); }
-        catch (e) { out.tickets[key] = { blocked: await J.block(key, e.code ?? 'supervisor_error', e.message) }; }
+        catch (e) { out.tickets[key] = await caught(J, key, e, 'step', 'supervisor_error'); }
         // stopped at a park with nothing of it in flight or running: the slot goes to the next ready ticket now
         // (a re-armed op waiting at intent, a merge waiting on another ticket's merge, is no running work: the slot is released and the
         // ticket queues again, so a ticket waiting on another never holds the slot that other needs)
@@ -1716,6 +1798,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       J.doc.tick = null;
       await J.commit();
+      if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
       return { code: 0, out };
     }, { hooks: deps.hooks });
   } catch (e) {
@@ -1849,23 +1932,23 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
     const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
-    const liveOps = doc ? Object.values(doc.ops ?? {}).some(running) : true;
+    const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(doc.blocked?.[o.ticket] && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks } }; // the tracker could not be closed: handed over, never retried in a tight loop
+      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } }; // the tracker could not be closed: handed over, never retried in a tight loop
     }
-    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks } };
+    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks } };
+    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }

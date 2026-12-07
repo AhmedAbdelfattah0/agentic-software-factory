@@ -401,7 +401,9 @@ test('E6 a lexical-signal deviation (a new dependency) is not an owner stop: rea
   const cand = fx.candidate();
   const rule = [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...fx.ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SEC_SPEC }))];
   refused(fx.gate('review', passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: rule }) })), 'deviation_review_missing');
-  ok(fx.gate('review', { ...passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: rule }) }), deviation_rows: rows('dev-dep') }));
+  // ASTF-134: a reassessment that saw a signal owes the reviewer's own omissions row
+  ok(fx.gate('review', { ...passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: rule }) }), deviation_rows: rows('dev-dep'),
+    security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'examined the diff: the dependency adds no boundary' }] }));
 });
 
 // ------------------------------------------------------------------ E7 RETRY and cancellation never drop an obligation

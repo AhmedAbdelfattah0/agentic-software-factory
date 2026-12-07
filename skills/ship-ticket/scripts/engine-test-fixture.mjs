@@ -193,6 +193,14 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   }
 
   let inputSeq = 0;
+  /** ASTF-134: a review of a classed policy-2 run owes the reviewer's own omissions row: an object input with none gets a PASS row (a string input is sent as is). */
+  const withOmissionsRow = (kind, input) => {
+    if (kind !== 'review' || input === null || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'security_rows') || !['original', 'confirmation'].includes(input.kind)) return input;
+    let S = null;
+    try { S = fx.readState(); } catch { return input; }
+    return S?.authority_model === 2 && S.config?.securityPolicy === 2
+      ? { ...input, security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'fixture: the reviewer examined the diff for undeclared trust boundaries' }] } : input;
+  };
   const fx = {
     root, repo, dagFile, dagDigest, planFile, env, warmedUp,
     ctx: (extra = {}) => ({ repoRoot: repo, ticket: 'T-1', runId: 'run-1', dagFile, env, verifySubscription: () => true,
@@ -230,7 +238,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     /** `run-engine.mjs gate <kind> --input <file>` with `input` written to a temp file. */
     gate: (kind, input, opts) => {
       const file = join(root, `gate-input-${++inputSeq}.json`);
-      writeFileSync(file, typeof input === 'string' ? input : JSON.stringify(input));
+      writeFileSync(file, typeof input === 'string' ? input : JSON.stringify(withOmissionsRow(kind, input)));
       return fx.cli(`gate ${kind}`, { input: file }, opts);
     },
     /** Spawn the engine CLI asynchronously (for crash tests); resolves nothing, returns the child. */

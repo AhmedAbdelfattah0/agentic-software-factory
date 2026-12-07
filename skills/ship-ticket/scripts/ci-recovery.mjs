@@ -346,6 +346,7 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
     ctx.addOwns?.(key, shape.paths);
     return { ci_corrected: devId, node: shape.node, occurrence };
   } catch (err) {
+    if (err.fault) throw err; // ASTF-171: the engine crashed, it refused nothing: the unsettled call is made again
     if (DEVIATE_TRANSIENT.has(err.code)) { // a held lock or a timeout: it may have taken effect; the engine state decides next time
       await J.update(cid, { transient: (c.transient ?? 0) + 1, last_at: ctx.deps.now(), last_code: err.code });
       return { parked: 'ci_correction_transient', code: err.code };

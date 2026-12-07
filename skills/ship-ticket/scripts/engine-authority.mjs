@@ -124,7 +124,11 @@ export function securityEvents(S) {
   const effective = new Set(pairs.map(pairKey)), specs = new Set(pairs.flatMap(p => p.specs.map(specKey)));
   const addenda = [], conflicts = [], outside = [], unclassed = [], seen = new Map();
   const mine = (e) => e.run_id === S.run_id;
-  for (const line of S.authority?.trusted ?? []) {
+  // ASTF-134: a recorded deviation's `controls` (engine state, bound to the objective, an actor class and the candidate at record
+  // time) is an addendum of its own (addendum_id = the deviation id), judged by exactly the same add-only rules below
+  const fromDeviations = classedAuthority(S) ? (S.deviations ?? []).filter(d => Array.isArray(d.controls) && d.controls.length)
+    .map(d => JSON.stringify({ run_id: S.run_id, event: 'SECURITY_ADDENDUM', addendum_id: d.id, authorized_by: d.authorized_by, reason: d.reason, pairs: d.controls, via: 'deviation' })) : [];
+  for (const line of [...(S.authority?.trusted ?? []), ...fromDeviations]) {
     const e = JSON.parse(line);
     if (e.event !== 'SECURITY_ADDENDUM' || !mine(e)) continue;
     const id = e.addendum_id;
