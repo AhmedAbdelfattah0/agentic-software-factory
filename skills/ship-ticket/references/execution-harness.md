@@ -485,8 +485,12 @@ state (the Git step merges what the work tree holds with R over T, so a half-app
 complete; anything else in the way refuses). Publication after a base generation is keyed by the generation (`c<X>.g<g>`: an
 unrelated move keeps the candidate id), the SHIP commit may sit on the generation's merge commit (a descendant of the merge base
 with exactly its tree, `publish_parent_unrecognized` otherwise), the push is a plain fast-forward and the PR an earlier generation of
-the ticket opened is reused, its body renewed (`gh pr edit`, never another PR); on a succession run each publication child reads
-the base again right before its remote write and waits (`base_moved`, no effect) when it moved. A run without `config.succession`
+the ticket opened is reused, its body renewed (`gh pr edit`, never another PR); every publication child (any run) reads the base
+again right before its remote write and waits (`base_moved` / `base_unreadable`, no effect) when it moved; once a move is recorded,
+the predecessor generation's publication or merge ops still waiting are recorded `superseded`. A wave without publication
+re-validates SHIP_READY the same way before the hand-off. The Git step needs git 2.40 or later (`merge-tree --merge-base`;
+`base_sync_git_unsupported` otherwise). A merge prevented by `base_moved` (with, at most, `pr_not_mergeable` of the old head) is
+not terminal on a succession run. A run without `config.succession`
 cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at `owner_publish` a moved
 base parks it `base_drift_needs_succession` (never handed over, published or merged stale; the owner rebases and RETRYs). A ticket
 already handed over under Owner Merge is the owner's (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).

@@ -21,12 +21,38 @@ const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch 
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 /** A succession run on a real origin, supervised by a one-ticket wave on its own ticket branch. */
-export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false } = {}) {
+/**
+ * A fake `gh` for the supervised publication tests (first on fx.env's PATH): `pr list` answers the stored PRs with their head read from
+ * the bare origin (as GitHub does after a push), `pr create` and `pr edit` store; anything else (the Owner Merge validation's `api`) fails.
+ */
+const FAKE_GH = (store, bare, git) => `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const a = process.argv.slice(2), flag = (k) => { const i = a.indexOf('--' + k); if (i >= 0) return a[i + 1]; const e = a.find((x) => x.startsWith('--' + k + '=')); return e ? e.slice(k.length + 3) : undefined; };
+const st = fs.existsSync(${JSON.stringify(store)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(store)}, 'utf8')) : { prs: [], next: 100, calls: [] };
+st.calls.push(a.slice(0, 2).join(' '));
+const save = () => fs.writeFileSync(${JSON.stringify(store)}, JSON.stringify(st));
+const head = (b) => (spawnSync(${JSON.stringify(git)}, ['--git-dir', ${JSON.stringify(bare)}, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + b], { encoding: 'utf8' }).stdout || '').trim();
+if (a[0] === 'pr' && a[1] === 'list') { for (const p of st.prs) if (p.state === 'OPEN') p.headRefOid = head(p.headRefName) || p.headRefOid; save(); process.stdout.write(JSON.stringify(st.prs)); process.exit(0); }
+if (a[0] === 'pr' && a[1] === 'create') {
+  const [owner, name] = flag('repo').split('/').slice(-2), n = st.next++;
+  st.prs.push({ number: n, state: 'OPEN', headRefName: flag('head'), headRefOid: head(flag('head')), baseRefName: flag('base'), headRepository: { name }, headRepositoryOwner: { login: owner },
+    isCrossRepository: false, url: 'https://github.com/' + owner + '/' + name + '/pull/' + n, body: fs.readFileSync(flag('body-file'), 'utf8') });
+  save(); process.stdout.write('https://github.com/' + owner + '/' + name + '/pull/' + n + '\\n'); process.exit(0);
+}
+if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number === Number(a[2])); p.body = fs.readFileSync(flag('body-file'), 'utf8'); save(); process.exit(0); }
+save(); process.stderr.write('fake gh: not served'); process.exit(1);
+`;
+
+export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false, github = null } = {}) {
   const fx = fixture(t, { commit: true, nodes, behaviour, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
     pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
   for (const [p, c] of Object.entries(base)) { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); }
-  const o = withOrigin(fx);
+  const o = withOrigin(fx, github ? { github } : {});
   o.feature('HEAD', BRANCH);
+  if (github) {
+    const git = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(join(fx.root, 'bin', 'gh'), FAKE_GH(join(fx.root, 'gh.json'), o.origin, git), { mode: 0o755 });
+  }
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-D', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE], ...(publication ? { publication } : {}),
@@ -457,4 +483,31 @@ test('ASTF-135 round 2 #7: a wave WITHOUT publication re-validates SHIP_READY be
   assert.equal(w.S().ship_ready, undefined, 'the stale SHIP_READY no longer stands');
   await w.run(() => Boolean(w.S().ship_ready), 40);
   assert.deepEqual([w.S().local_proof.base_commit, w.S().review_chain.at(-1).review_execution], [tip, 'rx-g1']);
+});
+
+test('ASTF-135 round 2 #8 + coverage: drift between the push and the PR, through supervisor.tick: the PR child waits, the run follows the base, the waiting op is superseded and the next generation publishes (merge commit, fast-forward push, one PR)', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = driftWave(t, { publication: 'pull_request', github: 'acme/widget' });
+  const cand = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  const pub = (op, outcome = 'published') => Object.values(w.J().ops).filter((x) => x.op === op && x.spec_kind === 'publish' && (!outcome || x.result?.outcome === outcome));
+  await w.run(() => pub('push', null).length === 1, 40); // the push ran (its record is settled by the next tick, which then starts the PR)
+  const C = pub('commit')[0].result.commit;
+  // the base moves; this tick the supervisor cannot read it (the remote answers late), so only the PR child, reading it right before
+  // its write, sees it: a no-effect wait
+  const tip = w.land({ 'docs/late.md': 'x\n' });
+  passingReview(w, 'original', 'rx-g1', { cand }); // the unrelated move keeps the candidate
+  w.deps.baseTip = () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: late' });
+  await w.run(() => pub('pr', null).some((x) => x.wait?.cause === 'base_moved'), 6);
+  assert.equal(JSON.parse(readFileSync(join(w.fx.root, 'gh.json'), 'utf8')).prs.length, 0, 'no PR on the stale base');
+  delete w.deps.baseTip;
+  await w.run(() => pub('pr').length === 1, 60);
+  const J = w.J(), S = w.S();
+  assert.deepEqual(J.blocked, {});
+  assert.ok(Object.values(J.ops).some((x) => x.op === 'pr' && x.result?.outcome === 'superseded'), 'the waiting PR op of the old generation is superseded, not left live');
+  assert.deepEqual(S.succession.generations.map((g) => [g.kind, g.new.base]), [['base', tip]]);
+  const S2 = pub('commit').at(-1).result.commit, N = w.o.sha(`${S2}^`);
+  assert.deepEqual([w.o.sha(`${N}^1`), w.o.sha(`${N}^2`), w.o.sha(`${N}^{tree}`)], [C, tip, w.o.sha(`${tip}^{tree}`)], 'the SHIP commit sits on the generation merge commit of the pushed head and the new base');
+  assert.equal(w.o.gitRaw('--git-dir', w.o.origin, 'rev-parse', 'refs/heads/feature/T-1').stdout.trim(), S2, 'pushed as a fast-forward (no force exists in the path)');
+  const gh = JSON.parse(readFileSync(join(w.fx.root, 'gh.json'), 'utf8'));
+  assert.deepEqual(gh.prs.map((x) => [x.number, x.headRefOid]), [[100, S2]], 'one PR, on the new head');
+  assert.deepEqual(S.review_chain.map((r) => r.review_execution), ['rx-1', 'rx-g1']);
 });
