@@ -238,3 +238,16 @@ test('two commands of one ticket that both fail to settle each reach the hold; n
   for (let i = 0; i < 4; i++) { await ticks(w, 2, over); w.later(); }
   assert.deepEqual(Object.values(J().environment).map((r) => r.count), [3, 3]);
 });
+
+test('a command that cannot be launched is held after the same few attempts, not retried every tick', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = world(t, [{ key: 'T1' }]);
+  let launches = 0;
+  const over = { startLauncher: () => { launches += 1; throw Object.assign(new Error('x'), { code: 'EAGAIN', syscall: 'spawn' }); } };
+  let out;
+  for (let i = 0; i < 6; i++) { out = await ticks(w, 2, over); w.later(); }
+  assert.equal(out.tickets.T1.parked, 'environment_unresolved');
+  const settledAt = launches;
+  await ticks(w, 3, over);
+  assert.equal(launches, settledAt);
+  assert.ok(settledAt <= 4, `${settledAt} launches`);
+});

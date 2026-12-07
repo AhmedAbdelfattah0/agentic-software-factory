@@ -769,6 +769,12 @@ async function environmentHold(J, ctx, key) {
   await J.commit();
   return null;
 }
+/** Drop a command's settle hold only when the command ADVANCED: a call that merely returned (an unreleased intent) shows nothing. */
+async function environmentRecovered(J, opId, o) {
+  if (!J.doc.environment?.[opId] || !o || (o.state === 'intent' && !o.pid)) return;
+  delete J.doc.environment[opId];
+  await J.commit();
+}
 /** ASTF-171: what a thrown error does to one ticket: a Factory fault is recorded and retried, an environmental one is retried, anything else Blocks. */
 async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
   const fault = faultOf(e) ?? diagnostic(e?.fault);
@@ -1622,8 +1628,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
         try {
           const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null });
-          // only the command that failed settling shows it recovered
-          if (J.doc.environment?.[o.op_id]) { delete J.doc.environment[o.op_id]; await J.commit(); }
+          await environmentRecovered(J, o.op_id, s);
         }
         catch (e) { const r = await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); if (r?.parked?.startsWith('environment_')) out.tickets[o.ticket] = r; }
       }
@@ -1755,7 +1760,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           if (gated) { out.tickets[key] = gated; return; }
           const released = [];
           for (const o of deferred) {
-            try { released.push((await settle(J, ctx, o, { gateChecked: true }))?.state ?? null); }
+            try { const s = await settle(J, ctx, o, { gateChecked: true }); await environmentRecovered(J, o.op_id, s); released.push(s?.state ?? null); }
             catch (e) { out.tickets[key] = await caught(J, key, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); return; }
           }
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };

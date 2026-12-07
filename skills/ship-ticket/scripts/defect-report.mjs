@@ -85,21 +85,21 @@ const guarded = (gh, home) => {
   };
 };
 /** Every item of a list, one bounded call per page: a growing repository never outruns a single call's time limit. */
-function pages(gh, path) {
+function pages(gh, path, enough = () => false) {
   const all = [];
   for (let page = 1; ; page += 1) {
     const items = api(gh, [`${path}&page=${page}`]);
     if (!Array.isArray(items)) throw unavailable();
     all.push(...items);
-    if (items.length < 100) return all;
+    if (items.length < 100 || items.some(enough)) return all;
   }
 }
 
 /** Create or update the one issue of `d`; returns its number. */
 async function file(gh, d, key, hooks) {
-  const found = pages(gh, `repos/${FACTORY_REPO}/issues?state=all&per_page=100`)
-    .filter((i) => !i.pull_request && Number.isSafeInteger(i.number) && String(i.body ?? '').includes(issueMark(d.id)))
-    .sort((a, b) => a.number - b.number)[0];
+  const marked = (i) => !i.pull_request && Number.isSafeInteger(i.number) && String(i.body ?? '').includes(issueMark(d.id));
+  // oldest first, ending at the first match: the earliest issue of a defect is the one kept
+  const found = pages(gh, `repos/${FACTORY_REPO}/issues?state=all&sort=created&direction=asc&per_page=100`, marked).find(marked);
   if (!found) {
     const { title, body } = issueOf(d, key);
     const made = api(gh, ['--method', 'POST', `repos/${FACTORY_REPO}/issues`, '-f', `title=${title}`, '-f', `body=${body}`]);
