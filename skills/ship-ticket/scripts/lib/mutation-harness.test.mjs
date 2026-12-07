@@ -111,6 +111,16 @@ test('verify:mutation selects exactly what mutationTest() requires of a title (t
   assert.ok(scripts['verify:mutation'].includes(`--test-name-pattern="${MUTATION_NAME.source}"`), scripts['verify:mutation']);
 });
 
+test('the verify:mutation shards are the definition plus a shard flag, and CI runs all three', () => {
+  const root = join(import.meta.dirname, '..', '..', '..', '..');
+  const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
+  for (const i of [1, 2, 3]) assert.equal(scripts[`verify:mutation:shard${i}`], scripts['verify:mutation'].replace('"skills/', `--test-shard=${i}/3 "skills/`), `shard ${i}`);
+  const yml = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
+  const job = yml.slice(yml.indexOf('\n  mutation:'), yml.indexOf('\n  exhaustive:'));
+  assert.ok(job.includes('npm run verify:mutation:shard${{ matrix.shard }}') && job.includes("shard: ['1', '2', '3']"), 'CI runs every mutation shard');
+  assert.ok(!/^\s+(exclude|include):/m.test(job), 'no matrix exclude/include can drop a shard');
+});
+
 test('verify:exhaustive selects exactly the titles exhaustiveTest() requires, with the env that unskips them', () => {
   const root = join(import.meta.dirname, '..', '..', '..', '..');
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
