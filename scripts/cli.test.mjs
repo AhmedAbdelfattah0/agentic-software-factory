@@ -1829,3 +1829,16 @@ test('a pull killed mid-checkout while the updater lives: the update refuses aft
   assert.match(r.out, /index\.lock exists .* Nothing synced/);
   assert.equal(read(w.claudeDir('alpha', 'SKILL.md')), installed, 'nothing synced from the torn tree');
 });
+
+test('ASTF-172: only `install --report-defects` authorizes public defect reporting, for the pinned repository, and it can be revoked', async (t) => {
+  const { reportingAuthorized } = await import('../skills/ship-ticket/scripts/defect-report.mjs');
+  const w = world(t);
+  assert.match(w.run(['install']).stdout, /stay on this machine/);
+  assert.equal(reportingAuthorized(w.home), false);
+  const alone = w.run(['install', '--report-defects']);
+  assert.equal(alone.status, 0);
+  assert.doesNotMatch(alone.out, /alpha/, 'the flag on its own installs nothing');
+  assert.equal(reportingAuthorized(w.home), true);
+  w.run(['install', '--no-report-defects']);
+  assert.equal(reportingAuthorized(w.home), false);
+});

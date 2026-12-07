@@ -172,8 +172,9 @@ export function headPaths(worktree, head, paths) {
   if (!paths.length) return new Set();
   const r = spawnSync('git', ['-C', worktree, 'ls-tree', '-r', '-z', '--name-only', head], { encoding: 'utf8', timeout: 30000, maxBuffer: 256 * 1024 * 1024 });
   if (r.status !== 0 || r.error) return null;
-  const tree = new Set(r.stdout.split('\0').filter(Boolean).map((p) => p.toLowerCase()));
-  return new Set(paths.filter((p) => tree.has(String(p).toLowerCase())));
+  const fold = (p) => String(p).normalize('NFC').toUpperCase().toLowerCase(); // upper first: ς and σ are one letter to a case-folding checkout
+  const tree = new Set(r.stdout.split('\0').filter(Boolean).map(fold));
+  return new Set(paths.filter((p) => tree.has(fold(p))));
 }
 
 function readLines(file, max) {
@@ -183,10 +184,10 @@ function readLines(file, max) {
 /**
  * ASTF-156 (BRD 12.8-12.11): this ticket's earlier CORRECTED attempts (diagnosis ops of other heads whose correction was recorded), by
  * identity in journal order: { groups: Map<identity, { identity, attempts, run, rca_done }>, candidates: [group] }. `run` counts the
- * trailing attempts of one approach as gate.mjs findingRecurrence does (`same_approach: false` starts a new run); `candidates` are the
- * identities one of whose attempts failed a check this failure (`failing`) also fails.
+ * trailing attempts of one approach as gate.mjs findingRecurrence does (`same_approach: false` starts a new run); `candidates` are all of
+ * those identities.
  */
-export function recurrenceOf(ops, key, H, failing) {
+export function recurrenceOf(ops, key, H) {
   const corrected = new Set(ops.filter((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded').map((o) => o.diagnosis_op));
   const groups = new Map();
   for (const o of ops) {
@@ -198,8 +199,7 @@ export function recurrenceOf(ops, key, H, failing) {
     g.rca_done ||= Boolean(o.diagnosis.rca);
     groups.set(id, g);
   }
-  const hit = new Set(failing);
-  return { groups, candidates: [...groups.values()].filter((g) => g.attempts.some((o) => (o.failing ?? []).some((f) => hit.has(f)))) };
+  return { groups, candidates: [...groups.values()] }; // any earlier identity may be repeated: one defect can surface through another check
 }
 
 /** The diagnosis prompt: the failure evidence of this head and the candidate identities it may repeat. */

@@ -249,9 +249,9 @@ check is a previously declared degradation, not a check to poll forever.
   candidate, then a follow-up commit on the published head pushed fast-forward to the SAME PR, whose
   body is updated to the new evidence (never a second PR), and its CI is validated again (pending CI
   of a corrected head is re-read, paced, never handed over). Recurrence follows BRD 12.8-12.12 with
-  the engine's review identity convention (`repeats`/`distinct`): the candidates are the earlier
-  corrected attempts whose failing checks intersect this failure's, shown to the diagnosis with
-  their causes and approaches; a correction answers `repeats: "<identity>"` with `same_approach`,
+  the engine's review identity convention (`repeats`/`distinct`): the candidates are all earlier
+  corrected attempts of the ticket (one defect can surface through another check), shown to the
+  diagnosis with their causes and approaches; a correction answers `repeats: "<identity>"` with `same_approach`,
   or `distinct: true`, and a missing or unknown answer is an unreadable reply. Identity is the
   repeated one's, else the attempt's own (`ci-<head>`), so rewording never resets a count and a
   distinct failure starts at 1. The run of one approach counts as the engine's does (a changed
@@ -266,7 +266,8 @@ check is a previously declared degradation, not a check to poll forever.
   seeded fake-provider tests only, not live-qualified; the follow-up commit itself waits on
   ASTF-135's parent rule. Delivery on the default config (no `config.pinnedBase`, no
   `config.auditRecord`): every original review records the second opinion's verdict, and the review
-  freeze records the merge base it reviewed. A second opinion that said FAIL does not by itself refuse delivery:
+  freeze records the merge base it reviewed (the supervisor binds each review leg to the merge base it
+  was launched on: a base that moved before collection gets fresh reviewers). A second opinion that said FAIL does not by itself refuse delivery:
   the review gate's final disposition decides when the accepted original passed, nothing overflowed
   and every one of its findings was refuted with evidence (BRD 12.4, 12.5); the verdict stays
   recorded. The range of record is the PR's base branch with that

@@ -91,6 +91,8 @@ test('headPaths: existence is read from the head COMMIT\'s tree (an ignored or u
   writeFileSync(join(dir, 'ignored.js'), 'i'); writeFileSync(join(dir, 'untracked.js'), 'u');
   assert.deepEqual([...headPaths(dir, H, ['src/a.js', 'ignored.js', 'untracked.js', 'src/new.js', '*.js'])], ['src/a.js'], 'a pathspec is literal: * matches nothing');
   assert.deepEqual([...headPaths(dir, H, ['SRC/A.js', 'src/A.JS'])], ['SRC/A.js', 'src/A.JS'], 'a path differing only in letter case from a file of the head is that file, never new (read from the object store, whatever the file system)');
+  writeFileSync(join(dir, 'src', 'Σ.js'), 's'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'y');
+  assert.deepEqual([...headPaths(dir, g('rev-parse', 'HEAD'), ['src/ς.js'])], ['src/ς.js'], 'letters one case-folding checkout treats as the same');
   assert.equal(headPaths(dir, 'f'.repeat(40), ['src/a.js']), null);
   assert.equal(headPaths(join(dir, 'nope'), H, ['src/a.js']), null);
 });
@@ -194,6 +196,14 @@ test('ciRecover: a correction whose path another ticket holds is parked (reserva
   const S = { plan_digest: 'sha256:x', nodes: { a: { writes: ['src/a.js'] } } };
   const pub = { head_sha: H, repo: 'o/r', number: 1, base: 'main' };
   const t1 = { key: 'T1', run_id: 'run-1', worktree: dir };
+  // ASTF-171: an engine CRASH on the deviate is not a refusal: it surfaces as a Factory fault, the call stays unsettled, nothing is Blocked
+  holder = null;
+  const real = ctx.deps.deviate;
+  ctx.deps.deviate = async () => { throw Object.assign(new Error('boom'), { fault: true }); };
+  await assert.rejects(ciRecover(J, ctx, t1, S, pub, ev, { recheck: async () => ({}), rerun: async () => ({}) }), /boom/);
+  assert.deepEqual([Object.values(doc.ops).find((o) => o.op === CORRECT_OP)?.state, doc.blocked.T1], ['intent', undefined]);
+  delete doc.ops[opId('r', 'T1', CORRECT_OP, `h${H}`)];
+  ctx.deps.deviate = real; holder = 'T2';
   const held = await ciRecover(J, ctx, t1, S, pub, ev, { recheck: async () => ({}), rerun: async () => ({}) });
   assert.deepEqual([held.parked, held.by, deviated.length, Object.values(doc.ops).some((o) => o.op === CORRECT_OP)], ['held_reservation', 'T2', 0, false]);
   holder = null;
@@ -271,13 +281,10 @@ test('recurrence by identity (the engine\'s repeats/distinct convention): the ca
   await w.correct(H(2), LOG, rep('ci-111111111111', true));
   const f = await w.correct(H(3), LOG, rep('ci-111111111111', false));
   assert.deepEqual([f.diag.occurrence, f.diag.run, f.out.ci_corrected, w.deviated[2].rca], [3, 1, 'ci-333333333333', undefined]);
-  // a failure of OTHER checks never sees the earlier identities: nothing to repeat (a claimed repeat is unreadable)
-  const g1 = w.red(H(4), 'TypeError: header is undefined\n', ['lint']);
-  await w.step(H(4), g1);
-  assert.deepEqual(w.live().candidates, []);
-  w.answer(rep('ci-111111111111', true));
-  await w.step(H(4), g1);
-  assert.equal(Object.values(w.doc.ops).filter((o) => o.op === DIAGNOSE_OP).at(-2).unreadable_code, 'identity');
+  // the same defect surfacing through ANOTHER check is still offered and counted: its third occurrence of one approach owes the RCA
+  await w.correct(H(4), LOG, rep('ci-111111111111', true));
+  const g = await w.correct(H(5), 'TypeError: header is undefined\n', rep('ci-111111111111', true, { rca: RCA }), ['lint']);
+  assert.deepEqual([g.diag.identity, g.diag.occurrence, g.diag.run, w.deviated.at(-1).rca?.remedy], ['ci-111111111111', 5, 3, RCA.changed_approach]);
 });
 
 test('diagnosis replies: a provider error envelope (exit 0) is a provider failure (the route cools, an alternate is launched), never an unreadable reply; an unreadable reply is retried; the same FIELD defect twice Blocks whatever its wording, different fields keep being retried; replies without a recorded field code never compare equal', async (t) => {

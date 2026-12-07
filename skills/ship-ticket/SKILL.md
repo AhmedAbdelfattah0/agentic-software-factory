@@ -244,8 +244,10 @@ table, and an in-flight worker is not one of them.
   not approval.
 - Branch before the first repository write, including the plan artifact. Never
   implement on the default branch.
-- The approved Design Contract names every file that may change. Needing another
-  path is a material divergence and requires the owner's re-approval: re-enter Plan Mode and present the revised plan with `ExitPlanMode` (Resume, changed plan).
+- The approved Design Contract names the files expected to change. Another path that
+  is necessary technical work inside the approved objective is a recorded deviation
+  (`run-engine.mjs deviate`), not a re-approval. Only a change of the approved
+  business objective requires it: re-enter Plan Mode and present the revised plan with `ExitPlanMode` (Resume, changed plan).
 - Apply repository and code-quality rules while writing. REVIEW verifies work; it
   is not where routine engineering begins.
 - Never ship a feature switched off. A flag, env var or rollout fence that gates
@@ -424,7 +426,8 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   in-scope post-freeze drift `RETRY` is already the Factory's (`factory:bounded-retry`, probe P4).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
-Contract expansion is never counted as a repair; it is **WAIT_FOR_USER** for the
+Contract expansion is never counted as a repair: inside the approved objective it is
+a recorded deviation; a change of the objective is **WAIT_FOR_USER** for the
 re-approval through `ExitPlanMode` (Resume, changed plan).
 
 These limits apply per ticket and REVIEW execution, including multi-ticket
