@@ -387,6 +387,55 @@ export function deployCoupling({ environments, workflowTexts, rules }) {
   return { determined: unknown.length === 0, obligations: [...coupled].sort(), unknown };
 }
 
+/**
+ * ASTF-158 (BRD 16.4): the events a workflow file runs on, as plain names -> string[] | null. Only the plain forms are read (a scalar, a flow
+ * list, a block list, a block mapping of plain keys); anything else (a quoted key, a flow mapping, an anchor, no `on`) is null: unknown.
+ */
+export function workflowEvents(text) {
+  const lines = String(text).split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, '$1').replace(/\s+$/, ''));
+  const i0 = lines.findIndex((l) => /^on\s*:/.test(l));
+  if (i0 < 0) return null;
+  const rest = lines[i0].replace(/^on\s*:/, '').trim();
+  const plain = /^[A-Za-z_]+$/;
+  if (rest) { const v = /^\[(.*)\]$/.test(rest) ? rest.slice(1, -1).split(',').map((x) => x.trim()) : [rest]; return v.length && v.every((x) => plain.test(x)) ? v : null; }
+  const body = [];
+  for (let i = i0 + 1; i < lines.length && (lines[i] === '' || /^\s/.test(lines[i]) || /^-\s/.test(lines[i])); i++) if (lines[i] !== '') body.push(lines[i]);
+  if (!body.length) return null;
+  const ind = (l) => l.match(/^\s*/)[0].length, top = Math.min(...body.map(ind));
+  const out = [];
+  for (const l of body.filter((x) => ind(x) === top)) {
+    const m = /^\s*(?:-\s+)?([A-Za-z_]+)\s*:?\s*$/.exec(l) ?? /^\s*([A-Za-z_]+)\s*:\s*\S.*$/.exec(l);
+    if (!m) return null;
+    out.push(m[1]);
+  }
+  return out;
+}
+/** A workflow only a person starts (`workflow_dispatch` and nothing else, read with confidence): the project's manual / per-release strategy. */
+export const manualOnly = (text) => { const e = workflowEvents(text); return Array.isArray(e) && e.length > 0 && e.every((x) => x === 'workflow_dispatch'); };
+/**
+ * ASTF-158 (BRD 16.2, 16.4): which of the coupling `candidates` a merge OWES. Dropped only on positive evidence: the approved plan does not
+ * declare it AND (every workflow naming it is manual-only, i.e. the project deploys it by hand: its own release strategy; or no workflow names it and
+ * the project has no deployment record of it at all, `history(env) === false`). Everything else, and anything unreadable, stays required.
+ * -> { required, dropped: { env: reason }, named: [envs a workflow names] }
+ */
+export function requiredEnvironments({ candidates, workflowTexts, declared = [], history }) {
+  const named = {};
+  for (const text of Object.values(workflowTexts)) for (const e of workflowCoupling(text).environments) (named[e] ??= []).push(text);
+  const required = [], dropped = {};
+  for (const env of candidates) {
+    if (declared.includes(env)) required.push(env);
+    else if (named[env]) { if (named[env].every(manualOnly)) dropped[env] = 'manual_workflow_only'; else required.push(env); }
+    else if (history(env) === false) dropped[env] = 'never_deployed';
+    else required.push(env);
+  }
+  return { required, dropped, named: Object.keys(named).sort() };
+}
+/** Does the project hold ANY deployment record of `env` (whatever its ref or task)? true | false (an empty list) | null (unreadable). */
+export function readEnvironmentHistory(gh, repo, env) {
+  const r = readValidated(gh, 'deployments', `repos/${repo}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOY_LIST_MAX}`);
+  return r.ok ? r.value.length > 0 : null;
+}
+
 // ------------------------------------------------------------------------------------------------- gh client
 
 /** The default `gh` runner of a child: argv only (no shell), bounded, non-interactive. */
@@ -480,7 +529,7 @@ export const PROVIDER_READS = Object.freeze({
   // a token without push access reads these as null: repo_settings_unreadable, a visible wait (Opus round 4 MINOR-2)
   repo: { body: V.obj({ allow_merge_commit: V.bool, allow_squash_merge: V.bool }) },
   // ASTF-158: the project's deployments (ONE page, newest first: never the whole history), a deployment's newest status, and the relation of a revision to the merge
-  deployments: { body: V.arr(V.obj({ id: V.int, sha: V.sha, environment: V.nstr, 'task?': V.str })) },
+  deployments: { body: V.arr(V.obj({ id: V.int, sha: V.sha, environment: V.nstr, 'task?': V.str, 'ref?': V.nstr })) },
   deployment_statuses: { body: V.arr(V.obj({ state: V.nstr, 'environment?': V.str })) },
   deployment_compare: { body: V.obj({ status: V.oneOf('ahead', 'behind', 'identical', 'diverged') }) },
   // ASTF-158: a triggered workflow's runs (the dispatch returns no run id), one run, and a merge commit's tree (the coupling read at the merge)
@@ -681,6 +730,11 @@ export function requiredChecks(gh, repo, ref) {
  * is already the caller's `rules_unreadable` wait.
  */
 export function readCoupling(gh, repo, rules, trees) {
+  const inp = readCouplingInputs(gh, repo, trees);
+  return inp.unreadable ? inp : deployCoupling({ environments: inp.environments, workflowTexts: inp.workflowTexts, rules: rules ?? [] });
+}
+/** The repository's environments and the workflow files of each tree (the reads under readCoupling), every body checked by shape -> { environments, workflowTexts } | { unreadable }. */
+export function readCouplingInputs(gh, repo, trees) {
   // every body is checked by SHAPE (Codex round 3): a malformed page, list or entry is unreadable (fail closed), never "none"
   const str = (v) => typeof v === 'string' && v !== '';
   const env = readValidated(gh, 'environments', `repos/${repo}/environments?per_page=100`);
@@ -699,7 +753,7 @@ export function readCoupling(gh, repo, rules, trees) {
       workflowTexts[`${sha.slice(0, 12)}:${e.path}`] = bytes.toString('utf8');
     }
   }
-  return deployCoupling({ environments: env.items.map((x) => x.name), workflowTexts, rules: rules ?? [] });
+  return { environments: env.items.map((x) => x.name), workflowTexts };
 }
 
 // ------------------------------------------------------------------------------------------------- the child: run
@@ -961,13 +1015,17 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
   const environments = {};
   for (const env of obligations) {
     let found = { state: 'pending', reason: 'awaiting_deployment' };
+    let ofRevision = false; // a record of this revision exists, whatever its state (an inactive one too): something was deployed or tried
+    let records = 0; // the project's own deployment records of this environment (any revision): present means the project has a verification mechanism
     // this environment's own newest deployments (never a window shared with other environments)
     const list = readValidated(gh, 'deployments', `${R}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOY_LIST_MAX}`);
     if (!list.ok) return { unreadable: list.reason };
     for (const d of list.value) {
       // only the project's own `deploy` task counts (not a migration or another task), on the environment asked for
       if (d.environment !== env || (d.task !== undefined && d.task !== 'deploy')) continue;
+      records++;
       const c = contains(d);
+      if (c === true) ofRevision = true;
       if (c === null) { found = { state: 'pending', reason: 'unreadable' }; break; }
       if (!c) { // a newer deployment of another revision that is live means the merge is not what runs (a rollback that left the older one active)
         const o = readValidated(gh, 'deployment_statuses', `${R}/deployments/${d.id}/statuses?per_page=1`);
@@ -982,7 +1040,7 @@ export function verifyDeployments({ gh, repo, sha, obligations }) {
       found = { state: st === 'success' ? 'verified' : st === 'failure' || st === 'error' ? 'failed' : 'pending', ...(st === 'success' ? {} : { reason: st ?? 'no_status' }), deployment_id: d.id, sha: d.sha };
       break;
     }
-    environments[env] = found;
+    environments[env] = { ...found, ...(records ? { records } : {}), ...(ofRevision ? { of_revision: true } : {}) };
   }
   const all = Object.values(environments);
   return { state: all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending', revision: sha, environments };

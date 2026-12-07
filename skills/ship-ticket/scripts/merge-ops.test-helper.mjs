@@ -43,6 +43,8 @@ export function greenWorld(over = {}) {
     compare_merge_base: MB, repo_settings: { allow_merge_commit: true, allow_squash_merge: true },
     check_runs: [check], runs: [{ id: 900, run_attempt: 1, status: 'completed' }], branch: { name: 'main', protected: false, commit: { sha: BASE } }, status: { state: 'success', statuses: [] }, jobs: { '900-1': [job] }, annotations: {},
     environments: [], rules: [{ type: 'pull_request' }, STRICT_RULE],
+    // the project has deployed `production` before (an older, superseded revision): the environment is one it really deploys to
+    deployments: [{ id: 1, sha: '9'.repeat(40), environment: 'production', ref: 'main' }], deployment_statuses: { 1: [{ state: 'inactive' }] },
     trees: { [BASE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }], [HEAD]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }] },
     blobs: { w1: 'name: ci\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n' },
     fail: {}, merge: 'apply', ...over };
@@ -108,7 +110,7 @@ export function fakeGh(worldFile) {
       return ok(W.pr);
     }
     // ASTF-158: the project's GitHub deployments (newest first), each one's statuses (newest first) and `compare` between revisions
-    if (path.startsWith(`${R}/deployments?`)) { const e = /[?&]environment=([^&]+)/.exec(path)?.[1]; return ok((W.deployments ?? []).filter((d) => !e || d.environment === decodeURIComponent(e))); }
+    if (path.startsWith(`${R}/deployments?`)) { const e = /[?&]environment=([^&]+)/.exec(path)?.[1], rf = /[?&]ref=([^&]+)/.exec(path)?.[1]; return ok((W.deployments ?? []).filter((d) => (!e || d.environment === decodeURIComponent(e)) && (!rf || d.ref === undefined || d.ref === decodeURIComponent(rf)))); }
     m = /\/deployments\/(\d+)\/statuses/.exec(path);
     if (m) return ok(W.deployment_statuses?.[m[1]] ?? []);
     if (path.startsWith(`${R}/compare/`)) return ok({ merge_base_commit: { sha: W.compare_merge_base }, status: W.compare_status?.[path.slice(`${R}/compare/`.length)] ?? 'diverged' });
@@ -121,14 +123,20 @@ export function fakeGh(worldFile) {
       if (mode === 'rate') return fail(1, 'gh: API rate limit exceeded (HTTP 429)');
       if (mode === 'down') return fail(1, 'gh: Bad Gateway (HTTP 502)');
       W.dispatches = [...(W.dispatches ?? []), { workflow: decodeURIComponent(wf), ref }];
-      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: W.dispatch_conclusion ?? 'success' }, ...(W.dispatch_runs ?? [])];
+      const concl = W.dispatch_conclusions?.length ? W.dispatch_conclusions.shift() : (W.dispatch_conclusion ?? 'success'); // a queue lets a first run end cancelled and the next succeed
+      if (mode !== 'ghost') W.dispatch_runs = [{ id: 900 + W.dispatches.length, head_sha: W.dispatch_head ?? MERGED, head_branch: ref, created_at: new Date().toISOString(), status: W.dispatch_status ?? 'completed', conclusion: concl }, ...(W.dispatch_runs ?? [])];
+      if (mode !== 'ghost' && W.dispatch_deployment) { // a workflow whose job uses a GitHub environment leaves a deployment record behind
+        const id = 700 + W.dispatches.length;
+        W.deployments = [{ id, sha: W.dispatch_head ?? MERGED, environment: W.dispatch_deployment.environment, ref }, ...(W.deployments ?? [])];
+        W.deployment_statuses = { ...(W.deployment_statuses ?? {}), [id]: [{ state: W.dispatch_deployment.state ?? 'success' }] };
+      }
       save();
       return mode === 'applied_lost' ? fail(1, 'gh: Bad Gateway (HTTP 502)') : { status: 0, stdout: '', stderr: '' };
     }
     if (/\/actions\/workflows\/[^/]+\/runs\?/.test(path)) return ok({ workflow_runs: W.dispatch_runs ?? [] });
     m = /\/actions\/runs\/(\d+)$/.exec(path);
     if (m && (W.dispatch_runs ?? []).some((r) => r.id === Number(m[1]))) return ok(W.dispatch_runs.find((r) => r.id === Number(m[1])));
-    if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? 'e'.repeat(40) } } });
+    if (/\/commits\/[0-9a-f]+$/.test(path)) return ok({ commit: { tree: { sha: W.commit_tree ?? BASE } } });
     if (path.startsWith(`${R}/commits/`) && path.includes('/check-runs')) return ok(page(W.check_runs, 'check_runs'));
     if (path.startsWith(`${R}/commits/`) && /\/status(\?|$)/.test(path)) return ok(W.status);
     // a fixture run names its head and conclusion like GitHub's (documented fields; an explicit value wins)

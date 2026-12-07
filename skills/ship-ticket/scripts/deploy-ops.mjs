@@ -30,7 +30,7 @@ import { groupIdentity } from './engine-quiesce.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { commonGitDir, groupAlive } from './engine-io.mjs';
 import { opId } from './supervisor-journal.mjs';
-import { publicationOf, verifyDeployments, deploymentOwed, compareContains, readCommitTree, readCoupling, readDispatchedRuns, readRun, dispatchWorkflow, ghRunner } from './merge-ops.mjs';
+import { publicationOf, verifyDeployments, deploymentOwed, compareContains, readCommitTree, readCoupling, readCouplingInputs, deployCoupling, requiredEnvironments, readEnvironmentHistory, readDispatchedRuns, readRun, dispatchWorkflow, ghRunner } from './merge-ops.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const DEPLOY_OPS_SCRIPT = join(HERE, 'deploy-ops.mjs');
@@ -40,6 +40,8 @@ export const DEPLOY_RESULT = 'ship-ticket-deploy-result-v1';
 const MERGE_SHA = /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/;
 const ABSENT_MAX = { intent: 3, dispatched: 10 }; // reads without the dispatched run before the owner is asked (an unsent or unseen dispatch is never repeated)
 const ACTIVE = new Set(['launching', 'dispatched', 'running']);
+const TRANSIENT_RUN = new Set(['cancelled', 'startup_failure']); // a run that ended before it could deploy; a timed-out run or a killed command may have deployed part: never repeated
+const RETRY_MAX = 2; // sends of a trigger per merge and environment when the first one never started deploying (one re-send; 17.4: a repeat without new evidence is the owner's)
 const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
 const nowIso = () => new Date().toISOString();
 
@@ -181,12 +183,13 @@ async function advance(J, ctx, gh, tr) {
     else if (tr.kind === 'workflow' && r.outcome === 'unconfirmed') { tr.state = 'dispatched'; tr.unconfirmed = true; }
     else if (r.outcome === 'not_sent') { if ((tr.sends ?? 1) >= 5 || !t) { tr.state = 'refused'; tr.reason = r.reason ?? 'not sent'; } else { await sendTrigger(J, ctx, t, tr, (tr.sends ?? 1) + 1); return; } }
     else if (r.outcome === 'refused') { tr.state = 'refused'; tr.reason = r.reason ?? 'refused'; }
-    else if (r.outcome === 'ran') { tr.state = r.exit_code === 0 ? 'succeeded' : 'failed'; tr.revision = r.revision; tr.reason = r.exit_code === 0 ? undefined : `exit ${r.exit_code ?? r.signal ?? r.spawn_error}`; }
+    else if (r.outcome === 'ran') { tr.state = r.exit_code === 0 ? 'succeeded' : 'failed'; tr.revision = r.revision; tr.reason = r.exit_code === 0 ? undefined : `exit ${r.exit_code ?? r.signal ?? r.spawn_error}`; if (tr.state === 'failed' && r.spawn_error && !r.signal) tr.transient = true; }
     else { tr.state = 'ambiguous'; tr.reason = r.outcome ?? 'no outcome'; }
     await J.commit();
   }
   if (tr.state === 'dispatched') { // adopt the run the dispatch started (no run id is returned): the one run that was not there before it
     const l = readDispatchedRuns(gh, tr.repo, declared(ctx, tr.env, tr.repo)?.workflow, tr.base);
+    tr.unread = !l.ok;
     const fresh = l.ok ? l.runs.filter((x) => !tr.known.includes(x.id)) : [];
     if (fresh.length === 1) { tr.state = 'running'; tr.run_id = fresh[0].id; }
     else if (fresh.length > 1) { tr.state = 'ambiguous'; tr.reason = 'several new runs of the workflow appeared: ours cannot be told apart'; }
@@ -195,7 +198,8 @@ async function advance(J, ctx, gh, tr) {
   }
   if (tr.state === 'running') {
     const r = readRun(gh, tr.repo, tr.run_id);
-    if (r.ok && r.run.status === 'completed') { tr.state = r.run.conclusion === 'success' ? 'succeeded' : 'failed'; tr.revision = r.run.head_sha; if (tr.state === 'failed') tr.reason = `run ${r.run.conclusion}`; await J.commit(); }
+    tr.unread = !r.ok;
+    if (r.ok && r.run.status === 'completed') { tr.state = r.run.conclusion === 'success' ? 'succeeded' : 'failed'; tr.revision = r.run.head_sha; if (tr.state === 'failed') { tr.reason = `run ${r.run.conclusion}`; if (TRANSIENT_RUN.has(r.run.conclusion)) tr.transient = true; } await J.commit(); }
     else if (!r.ok) { tr.read_fail = (tr.read_fail ?? 0) + 1; if (tr.read_fail >= 10) { tr.state = 'ambiguous'; tr.reason = 'the run could not be read'; } await J.commit(); }
   }
   reap(J, tr);
@@ -219,6 +223,34 @@ async function recoverObligations(J, gh, key, rec, pub) {
 }
 
 /**
+ * BRD 16.2, 16.4: the environments this merge OWES are those the approved plan declares and those the project's own delivery strategy reaches,
+ * not every repository environment (merge-ops requiredEnvironments). The candidates are the merge's record plus what the merge tree couples; only
+ * an environment positively shown not to be owed is dropped (manual-dispatch-only workflows, or no workflow and no deployment record of any kind),
+ * recorded with its reason. An undeterminable coupling or an unreadable read narrows nothing (retried next tick): unknown is never "not required".
+ */
+async function narrowObligations(J, gh, ctx, rec, pub) {
+  if (rec.obligations_narrowed || !Array.isArray(rec.deploy_obligations) || !rec.deploy_obligations.length) return;
+  const tree = readCommitTree(gh, pub.repo, rec.merge_commit_sha);
+  if (!tree) return;
+  const inp = readCouplingInputs(gh, pub.repo, [tree]);
+  if (inp.unreadable) return;
+  if (!deployCoupling({ environments: inp.environments, workflowTexts: inp.workflowTexts, rules: [] }).determined) { rec.obligations_narrowed = 'undetermined'; await J.commit(); return; }
+  let unread = false;
+  const declaredEnvs = (ctx.manifest?.deployment ?? []).filter((d) => d.repo === undefined || d.repo.toLowerCase() === pub.repo.toLowerCase()).map((d) => d.environment);
+  // the candidates are what the merge recorded plus everything the merge tree itself couples (an environment the merge introduced)
+  const candidates = [...new Set([...rec.deploy_obligations, ...deployCoupling({ environments: inp.environments, workflowTexts: inp.workflowTexts, rules: [] }).obligations])].sort();
+  const r = requiredEnvironments({ candidates, workflowTexts: inp.workflowTexts, declared: declaredEnvs,
+    history: (env) => { const h = readEnvironmentHistory(gh, pub.repo, env); if (h === null) unread = true; return h; } });
+  if (unread) return;
+  rec.deploy_candidates = candidates;
+  rec.deploy_obligations = r.required;
+  rec.deploy_named = r.named; // the environments a project workflow names: where it does, the project's own deployment records are the verification
+  if (Object.keys(r.dropped).length) rec.deploy_dropped = r.dropped;
+  rec.obligations_narrowed = true;
+  await J.commit();
+}
+
+/**
  * ASTF-158: observe, and where authorized execute, the deployments one merged ticket owes. Records `deployment` on its ship-ready record:
  * { state: verified | failed | pending | needs_owner, revision, environments: { <env>: { state, reason?, deployment_id?, sha?, via?, trigger? } } }.
  */
@@ -233,7 +265,9 @@ export async function observeDeployment(J, ctx, t) {
     if (rec.observed === 'owner_merge' || !(await recoverObligations(J, gh, key, rec, pub))) return { skipped: 'obligations_unknown' };
     rec = J.doc.ship_ready[key];
   }
+  await narrowObligations(J, gh, ctx, rec, pub);
   const sha = rec.merge_commit_sha, obligations = rec.deploy_obligations;
+  if (!obligations.length) return { skipped: 'no_obligation' };
   const v = verifyDeployments({ gh, repo: pub.repo, sha, obligations });
   if (v.unreadable) return { observed: 'unreadable' };
   const triggers = triggersOf(J);
@@ -244,11 +278,11 @@ export async function observeDeployment(J, ctx, t) {
     const decl = declared(ctx, env, pub.repo);
     if (!decl) continue; // adopt only
     const unit = Object.values(triggers).filter((x) => sameUnit(x, pub.repo, env, pub.base));
-    let tr = unit.find((x) => x.covers[key] === sha), unreadable = false;
-    if (!tr) { // a trigger that already ran at a revision containing this merge covers it (a later merge of the same release unit): no second deployment
+    let tr = unit.findLast((x) => x.covers[key] === sha), unreadable = false; // the latest trigger that covers this merge
+    if (!tr || tr.state === 'failed') { // a trigger that already ran at a revision containing this merge covers it (a later merge of the same release unit): no second deployment
       for (const x of unit.filter((y) => y.state === 'succeeded')) {
         const c = compareContains(gh, pub.repo, sha, x.revision);
-        if (c === true) { x.covers[key] = sha; tr = x; reap(J, x); await J.commit(); break; }
+        if (c === true) { x.covers[key] = sha; tr = x; reap(J, x); await J.commit(); break; } // a later release that succeeded also recovers a failed one
         if (c === null) { unreadable = true; break; } // whether a release already holds this merge is unknown: never send another
       }
       if (unreadable) { Object.assign(e, { state: 'pending', reason: 'unreadable' }); continue; }
@@ -260,13 +294,33 @@ export async function observeDeployment(J, ctx, t) {
       tr = await startTrigger(J, ctx, gh, t, { pub, env, decl });
       if (!tr) continue;
     } else await advance(J, ctx, gh, tr);
+    if (tr.state === 'failed' && tr.transient && e.state === 'pending' && e.reason === 'awaiting_deployment' && unit.filter((x) => x.covers[key] === sha && x.state === 'failed' && x.transient).length < RETRY_MAX) {
+      // 17.3: a run that ended before it could deploy (cancelled, failed to start) or a command that never started, with NO deployment record of this revision
+      // (so nothing was deployed: the evidence), is re-sent once, in this same tick; a failure of the deployment itself is never repeated without new evidence
+      const blocker = unit.find((x) => BLOCKING.has(x.state));
+      if (blocker) { Object.assign(e, blocker.state === 'ambiguous' ? { state: 'needs_owner', reason: 'an earlier trigger of this environment is unresolved' } : { reason: 'trigger_waiting' }, { trigger: blocker.id }); continue; }
+      const now = verifyDeployments({ gh, repo: pub.repo, sha, obligations: [env] }); // read again AFTER the run's end: a record may have appeared meanwhile
+      if (!now.unreadable && (now.environments[env].reason !== 'awaiting_deployment' || now.environments[env].of_revision)) {
+        // the record decides; a superseded (inactive) record of the revision means it was deployed or tried: never re-sent
+        if (now.environments[env].of_revision && now.environments[env].reason === 'awaiting_deployment') Object.assign(e, { state: 'failed', reason: tr.reason ?? 'trigger failed', trigger: tr.id });
+        else Object.assign(e, now.environments[env], { trigger: tr.id });
+        continue;
+      }
+      const again = now.unreadable ? null : await startTrigger(J, ctx, gh, t, { pub, env, decl });
+      if (!again) { Object.assign(e, { reason: 'retry_waiting', trigger: tr.id }); continue; } // still owed a re-send: not the owner's yet
+      tr = again;
+    }
     e.trigger = tr.id;
     if (tr.state === 'succeeded') {
-      const c = compareContains(gh, pub.repo, sha, tr.revision);
-      Object.assign(e, c === true ? { state: 'verified', via: tr.kind, sha: tr.revision } : { state: 'pending', reason: c === false ? 'trigger_revision_not_containing' : 'unreadable' });
+      if (e.records || rec.obligations_narrowed !== true || (rec.deploy_named ?? []).includes(env)) { // BRD 16.5: where the project keeps (or, by its workflow, will create) deployment records, THEY verify; a run that exited 0 never overrides a failed, in-progress or other-revision record, nor one that has not appeared yet
+        if (e.reason === 'awaiting_deployment') e.reason = 'awaiting_deployment_record';
+      } else { // the project keeps no record of this environment: the revision the trigger ran at is the only evidence there is
+        const c = compareContains(gh, pub.repo, sha, tr.revision);
+        Object.assign(e, c === true ? { state: 'verified', via: tr.kind, sha: tr.revision } : { state: 'pending', reason: c === false ? 'trigger_revision_not_containing' : 'unreadable' });
+      }
     } else if (tr.state === 'failed') Object.assign(e, { state: 'failed', reason: tr.reason ?? 'trigger failed' });
     else if (tr.state === 'refused' || tr.state === 'ambiguous') Object.assign(e, { state: 'needs_owner', reason: tr.reason ?? tr.state });
-    else Object.assign(e, { state: 'pending', reason: 'trigger_in_progress' });
+    else Object.assign(e, { state: 'pending', reason: tr.unread ? 'unreadable' : 'trigger_in_progress' }); // a run that cannot be read is not shown as in flight
   }
   const all = Object.values(v.environments);
   const state = all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'needs_owner') ? 'needs_owner' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending';
