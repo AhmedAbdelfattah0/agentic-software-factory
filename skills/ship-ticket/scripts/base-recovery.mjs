@@ -227,6 +227,9 @@ export function unpin(worktree, prefix, keys = ['t', 'r', 'n']) {
   for (const k of keys) g(['update-ref', '-d', `${prefix}/${k}`]);
 }
 
+/** Whether commit `a` is an ancestor of commit `b` (false when either is unknown). */
+export const isAncestor = (worktree, a, b) => OID.test(a ?? '') && OID.test(b ?? '') && runner(worktree)(['merge-base', '--is-ancestor', a, b]).status === 0;
+
 /** The content of `path` at `tree` -> its blob id, or null when the tree has none. */
 export function blobAt(worktree, tree, path) {
   const r = runner(worktree)(['rev-parse', '--verify', '--quiet', `${tree}:${path}`]);

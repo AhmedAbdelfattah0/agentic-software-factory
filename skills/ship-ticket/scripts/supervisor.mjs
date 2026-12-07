@@ -131,7 +131,7 @@ import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
-import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, hasMarkers } from './base-recovery.mjs'; // ASTF-135
+import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, hasMarkers, isAncestor } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1330,7 +1330,9 @@ function staleBase(J, ctx, t, S) {
   const mb = S?.ship_ready?.base?.merge_base ?? S?.freeze?.base?.merge_base ?? S?.local_proof?.inputs?.merge_base ?? S?.base?.merge_base;
   if (!ref || !OID_RE.test(String(mb))) return null;
   const tip = ctx.deps.baseTip(t.worktree, remote, ref);
-  if (!tip.ok || tip.tip === mb) return null;
+  // only a real ADVANCE (the recorded merge base below the tip) is drift; anything else is left to the existing publication checks
+  // (a merge base outside the remote base is `publish_base_unverified`)
+  if (!tip.ok || tip.tip === mb || !isAncestor(t.worktree, mb, tip.tip)) return null;
   return { parked: 'base_drift_needs_succession', reason: `${remote}/${ref} moved to ${tip.tip}; this run was reviewed and proved on ${mb} and has no config.succession, so it cannot follow the base in-run: never published or merged stale (rebase, then an owner RETRY, or a succession run)` };
 }
 
