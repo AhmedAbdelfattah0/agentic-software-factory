@@ -1984,3 +1984,14 @@ test('ASTF-158: deliveryOf names where an Automatic merge stands after SHIPPED, 
   assert.equal(deliveryOf({ ...done, tracker: 'closed' }).wait, 'cleanup');
   assert.deepEqual(deliveryOf({ ...done, tracker: 'closed', cleanup: { outcome: 'cleaned' } }), { end: 'shipped' });
 });
+
+test('ASTF-158: a dispatched run that cannot be read is not reported as in flight (the run can then end instead of waiting for ever), and nothing is sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await merged(t, [{ key: 'T1' }], { deployment: WF });
+  await deployTicks(dir, 1);
+  await quiet(dir);
+  setWorld(dir, 'T1', { fail: { [`repos/${REPO}/actions/workflows/`]: true } });
+  await deployTicks(dir, 3);
+  const rec = journal(dir).ship_ready.T1;
+  assert.deepEqual([rec.deployment.state, rec.deployment.environments.production.reason, posts(dir).length], ['pending', 'unreadable', 1]);
+  assert.equal(deliveryOf(rec, { deployment: 'pending' }).moving, false);
+});

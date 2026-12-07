@@ -189,6 +189,7 @@ async function advance(J, ctx, gh, tr) {
   }
   if (tr.state === 'dispatched') { // adopt the run the dispatch started (no run id is returned): the one run that was not there before it
     const l = readDispatchedRuns(gh, tr.repo, declared(ctx, tr.env, tr.repo)?.workflow, tr.base);
+    tr.unread = !l.ok;
     const fresh = l.ok ? l.runs.filter((x) => !tr.known.includes(x.id)) : [];
     if (fresh.length === 1) { tr.state = 'running'; tr.run_id = fresh[0].id; }
     else if (fresh.length > 1) { tr.state = 'ambiguous'; tr.reason = 'several new runs of the workflow appeared: ours cannot be told apart'; }
@@ -197,6 +198,7 @@ async function advance(J, ctx, gh, tr) {
   }
   if (tr.state === 'running') {
     const r = readRun(gh, tr.repo, tr.run_id);
+    tr.unread = !r.ok;
     if (r.ok && r.run.status === 'completed') { tr.state = r.run.conclusion === 'success' ? 'succeeded' : 'failed'; tr.revision = r.run.head_sha; if (tr.state === 'failed') { tr.reason = `run ${r.run.conclusion}`; if (TRANSIENT_RUN.has(r.run.conclusion)) tr.transient = true; } await J.commit(); }
     else if (!r.ok) { tr.read_fail = (tr.read_fail ?? 0) + 1; if (tr.read_fail >= 10) { tr.state = 'ambiguous'; tr.reason = 'the run could not be read'; } await J.commit(); }
   }
@@ -292,12 +294,16 @@ export async function observeDeployment(J, ctx, t) {
       tr = await startTrigger(J, ctx, gh, t, { pub, env, decl });
       if (!tr) continue;
     } else await advance(J, ctx, gh, tr);
-    if (tr.state === 'failed' && tr.transient && ['awaiting_deployment', 'other_revision_live'].includes(e.reason) && e.state === 'pending'
-      && unit.filter((x) => x.covers[key] === sha && x.state === 'failed' && x.transient).length < RETRY_MAX && !unit.some((x) => BLOCKING.has(x.state))) {
+    if (tr.state === 'failed' && tr.transient && e.state === 'pending' && e.reason === 'awaiting_deployment' && unit.filter((x) => x.covers[key] === sha && x.state === 'failed' && x.transient).length < RETRY_MAX) {
       // 17.3: a run that ended before it could deploy (cancelled, failed to start) or a command that never started, with NO deployment record of this revision
       // (so nothing was deployed: the evidence), is re-sent once, in this same tick; a failure of the deployment itself is never repeated without new evidence
-      const again = await startTrigger(J, ctx, gh, t, { pub, env, decl });
-      if (again) tr = again;
+      const blocker = unit.find((x) => BLOCKING.has(x.state));
+      if (blocker) { Object.assign(e, blocker.state === 'ambiguous' ? { state: 'needs_owner', reason: 'an earlier trigger of this environment is unresolved' } : { reason: 'trigger_waiting' }, { trigger: blocker.id }); continue; }
+      const now = verifyDeployments({ gh, repo: pub.repo, sha, obligations: [env] }); // read again AFTER the run's end: a record may have appeared meanwhile
+      if (!now.unreadable && now.environments[env].reason !== 'awaiting_deployment') { Object.assign(e, now.environments[env], { trigger: tr.id }); continue; } // the record decides
+      const again = now.unreadable ? null : await startTrigger(J, ctx, gh, t, { pub, env, decl });
+      if (!again) { Object.assign(e, { reason: 'retry_waiting', trigger: tr.id }); continue; } // still owed a re-send: not the owner's yet
+      tr = again;
     }
     e.trigger = tr.id;
     if (tr.state === 'succeeded') {
@@ -309,7 +315,7 @@ export async function observeDeployment(J, ctx, t) {
       }
     } else if (tr.state === 'failed') Object.assign(e, { state: 'failed', reason: tr.reason ?? 'trigger failed' });
     else if (tr.state === 'refused' || tr.state === 'ambiguous') Object.assign(e, { state: 'needs_owner', reason: tr.reason ?? tr.state });
-    else Object.assign(e, { state: 'pending', reason: 'trigger_in_progress' });
+    else Object.assign(e, { state: 'pending', reason: tr.unread ? 'unreadable' : 'trigger_in_progress' }); // a run that cannot be read is not shown as in flight
   }
   const all = Object.values(v.environments);
   const state = all.every((e) => e.state === 'verified') ? 'verified' : all.some((e) => e.state === 'needs_owner') ? 'needs_owner' : all.some((e) => e.state === 'failed') ? 'failed' : 'pending';
