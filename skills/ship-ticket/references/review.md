@@ -392,7 +392,8 @@ dispatches it with its deviation rows. A further original needs a `RETRY`.
 **Security rows (ASTF-134; mandatory on every original review and every confirmation of a classed policy-2
 run, with or without a detector signal or a declaration).** The original review input carries `security_rows[]: subject · outcome (PASS |
 FAIL) · evidence · paths?`, exactly one row per subject the engine names: `surface:<boundary_id>` per declared surface,
-`classification:<signal_id>` per declared classification the reassessment used, and `omissions`. The reviewer judges
+`classification:<signal_id>` per declared classification the reassessment used, `check:sca`, `check:secrets`, `check:sast`
+([security-risk.md](security-risk.md) 7b), and `omissions`. The reviewer judges
 the implementation itself (the diff), never only the builder's declaration: a declared classification that does not
 hold, or a boundary nobody declared (`omissions` FAIL, its `paths` listed), is a FAIL row. The engine refuses an
 original without the rows (`security_rows_missing`) and a FAIL row without a primary FAIL and a finding to fix
@@ -407,6 +408,12 @@ classification rejects its signal: no declared classification of it, however wor
 relies only on what the latest review judged on the current candidate (`security_unjudged` otherwise). The
 supervisor's primary-reviewer prompt names the subjects.
 
+A supervised review the gate refuses for its artifact (`security_rows_missing`, `security_rows_unbacked`,
+`security_row_escape`, `security_outcome_escape`, `incomplete_contract`) is collected again by fresh reviewers, told the code
+and the gate's reasons. Every finding, FAIL row and FAIL verdict of the refused review(s) is carried into the new submission
+by the supervisor, so a later reviewer can only add to it; a carried finding is disposed of by reconciliation, with evidence.
+Repeated refusals are paced, never counted into a Block. Only a refused input that cannot be carried Blocks (`review_refused`).
+
 The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
 label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can
 run the engine as this user can write either), so the mandatory row in this independent review, not the
@@ -416,9 +423,8 @@ and the engine keeps it with the review execution; a FAIL row records that origi
 repair (decided inside the review gate). That judgment stands until an original opened by the owner's
 `RETRY` passes on changed work: neither a factory `RETRY` nor a later deviation opens one (BRD 7.3).
 Accepted boundary: a review the gate refuses for a later prerequisite (a stale `units_consumed`, missing
-security rows, a citation) records nothing, the FAIL row included; nothing is lost, because the same
-execution's artifacts are what is resubmitted (the supervisor never re-runs its reviewers), so they record
-the FAIL once the prerequisite holds, never a PASS.
+security rows, a citation) records nothing, the FAIL row included; nothing is lost: the same execution's
+artifacts are what is resubmitted, and an artifact refusal carries it into the fresh submission (above). It never becomes a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
 not reopen the repository or restart review. A still-unusable primary result is

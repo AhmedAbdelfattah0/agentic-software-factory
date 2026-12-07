@@ -486,6 +486,32 @@ implementation brief; an open omission no declared surface covers gets correctiv
 request after a reassessment that saw its work is no progress: the ticket is Blocked with the evidence
 (`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
 
+### 7b. Mandatory checks beyond the control pairs (ASTF-165)
+
+The control pairs carry behavioural and adversarial verification. Composition (`sca`), secret scanning (`secrets`) and
+static analysis (`sast`) are named in the plan's DAG as `config.securityChecks`, one entry per category:
+`{ "command": "<testCommands name>" }` (the project's own tool, run in the proof) or
+`{ "notApplicable": "<reason>" }`. `secrets` cannot be not-applicable. A project CI job is not a source.
+
+A run initialized with this rule (policy 2) owes a source for all three:
+
+- A category with no source is `security_check_missing` at `gate reassess`. So is a not-applicable `sca` once a dependency
+  manifest changed. The supervisor records a factory deviation: the builder writes a test that runs the project's tool and
+  declares it as `security.checks: [{ category, specs: [{ file, name }] }]`. A formatted test command must run that file.
+  A correction that adds nothing Blocks the ticket (`security_no_progress`). No owner line is needed.
+- Every review judges `check:sca`, `check:secrets` and `check:sast`: does what runs really perform that verification, or is
+  the reason true? A rejected source never answers again.
+- `gate ship-ready` refuses `security_check_unproven` unless each category is `verified` in the candidate's own proof or
+  `not_applicable`; the others are `failed`, `skipped` and `missing`. The three results are recorded on `SHIP_READY`.
+
+A skipped or missing result at ship-ready is routed the same way: the builder makes the verification run.
+
+Without a formatted runner nothing can report an added verification: the ticket Blocks at once with that reason. A plan that
+leaves a category open is refused at `init` unless it has one.
+
+Limit: a command source is judged by its exit status, the tool's own contract; a wrapper must exit non-zero when it did not scan. A tool that exits 0 without scanning is caught by the reviewer's
+`check:` row, not by the engine.
+
 ## 8. Freshness
 
 The recorded reassessment must match the tuple **candidate_id + approved plan
