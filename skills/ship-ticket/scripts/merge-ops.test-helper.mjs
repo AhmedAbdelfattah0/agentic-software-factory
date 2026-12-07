@@ -9,13 +9,14 @@
  *          compare_status: { '<a>...<b>': 'ahead' | 'identical' | 'behind' | 'diverged' }, trees: { <sha>: [{ path, type, sha }] }, blobs: { <sha>: text },
  *          fail: { <path prefix>: true (HTTP 500) | 403 | 404 | 429 | '403-rate' (a secondary rate limit) (the real `gh api` stderr) | 'timeout' },
  *          raw: { <path prefix>: body } (that body verbatim, as a 200),
- *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only),
+ *          kill_at_branch_read: n (SIGKILLs the merge child at its n-th `branches/` read, executable only; records killed_at_branch_read and,
+ *          with claims_dir: <dir>, the claims held at that moment as claims_at_kill),
  *          branch_seq: [sha, ...] (the tip of the 1st, 2nd, ... `branches/` read), shared_base: <file> (one base tip shared by
  *          several worlds: read on every call, advanced by an applied merge),
  *          merge: 'apply' | 'lost' (applies, exit 1, then the next pulls read fails once) | 'queue' (exit 0, nothing merged) |
  *                 'refuse_moved' (exit 1, nothing merged; the PR head has moved) | 'kill_parent' (SIGKILLs the merge child) }
  */
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -150,7 +151,11 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/branches/`)) {
       W.branch_reads = (W.branch_reads ?? 0) + 1; save();
       // a crash of the merge child at its n-th branch read (the 2nd is the re-read under the act claim, before the marker)
-      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') { W.killed_at_branch_read = W.branch_reads; save(); process.kill(process.ppid, 'SIGKILL'); }
+      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') {
+        W.killed_at_branch_read = W.branch_reads;
+        if (W.claims_dir) W.claims_at_kill = existsSync(W.claims_dir) ? readdirSync(W.claims_dir).filter((n) => n.endsWith('.claim')).map((n) => JSON.parse(readFileSync(join(W.claims_dir, n), 'utf8'))) : [];
+        save(); process.kill(process.ppid, 'SIGKILL');
+      }
       if (Array.isArray(W.branch_seq) && W.branch_seq.length) { W.branch.commit.sha = W.branch_seq.shift(); save(); }
       return ok(W.branch);
     }

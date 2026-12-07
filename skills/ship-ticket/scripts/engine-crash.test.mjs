@@ -240,6 +240,7 @@ test('SIGKILL at after-release of a unit repair, resume while the worker runs: n
     const fresh = await d.apply({ kind: 'upass', unit: 'uA' });
     assert.equal(fresh.out.code, 'unit_review_accepted', 'the fresh original review the refusal asks for is accepted');
   } else { // the only other allowed end: equivalent to the same cycle never interrupted (D5 fixed)
+    assert.equal(got.reviews.uA, 'verified/pass', `an equivalent end is a completed review: ${J(got)}`);
     const clean = await killBase(t, 'drive');
     assert.deepEqual(got, await recoverAndFinish(clean, null), 'neither D5 nor equivalent to the uninterrupted run');
   }
