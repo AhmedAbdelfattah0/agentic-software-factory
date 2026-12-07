@@ -65,8 +65,9 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
     return null;
   };
   const listed = git(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b) => ({ path: /^worktree (.+)$/m.exec(b)?.[1], branch: /^branch (.+)$/m.exec(b)?.[1] })).filter((w) => w.path);
-  // a path that no longer exists is compared by its real parent directory, as Git lists it (macOS /var is /private/var)
-  const real = (p) => { try { return realpathSync(p); } catch { try { return join(realpathSync(dirname(resolve(p))), basename(p)); } catch { return resolve(p); } } };
+  // a path that no longer exists is compared by its real parent directory, as Git lists it (macOS /var is /private/var).
+  // realpathSync.native expands Windows 8.3 short names (RUNNER~1), which Git reports in their long form
+  const real = (p) => { try { return realpathSync.native(p); } catch { try { return join(realpathSync.native(dirname(resolve(p))), basename(p)); } catch { return resolve(p); } } };
   const branchRef = `refs/heads/${branch}`;
   const tipOf = out(git(['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`]));
 

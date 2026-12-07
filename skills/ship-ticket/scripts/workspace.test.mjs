@@ -19,7 +19,7 @@ function world(t) {
   const bare = join(dir, 'remote.git'), caller = join(dir, 'caller');
   sh(dir, 'init', '-q', '--bare', '-b', 'main', bare);
   sh(dir, 'init', '-q', '-b', 'main', caller);
-  for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false']]) sh(caller, 'config', k, v);
+  for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) sh(caller, 'config', k, v);
   writeFileSync(join(caller, '.gitignore'), 'secret.env\n');
   writeFileSync(join(caller, 'shared.txt'), 'base\n');
   sh(caller, 'add', '-A'); sh(caller, 'commit', '-q', '-m', 'base');
@@ -86,7 +86,7 @@ test('an existing workspace of the task is adopted as it is: dirty, untracked an
   writeFileSync(join(wt, 'shared.txt'), 'task edit\n'); writeFileSync(join(wt, 'secret.env'), 'KEY=2\n'); writeFileSync(join(wt, 'new.txt'), 'n\n');
   const head = sh(wt, 'rev-parse', 'HEAD');
   const again = prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/A', base: 'origin/main' });
-  assert.equal(again.ok, true); assert.equal(again.action, 'adopted'); assert.equal(again.dirty, true);
+  assert.equal(again.ok, true, `${JSON.stringify(again)}\n${sh(w.caller, 'worktree', 'list', '--porcelain')}`); assert.equal(again.action, 'adopted'); assert.equal(again.dirty, true);
   assert.equal(sh(wt, 'rev-parse', 'HEAD'), head);
   assert.equal(readFileSync(join(wt, 'shared.txt'), 'utf8'), 'task edit\n');
   assert.equal(readFileSync(join(wt, 'secret.env'), 'utf8'), 'KEY=2\n');
@@ -151,7 +151,8 @@ test('a registered workspace whose directory is gone is named stale, not reporte
   const w = world(t), wt = join(w.dir, 'wt', 'G');
   assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' }).ok, true);
   rmSync(wt, { recursive: true, force: true });
-  assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' }).code, 'worktree_registration_stale');
+  const gone = prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' });
+  assert.equal(gone.code, 'worktree_registration_stale', `${JSON.stringify(gone)}\n${sh(w.caller, 'worktree', 'list', '--porcelain')}`);
 });
 
 test('the CLI prints one JSON line: exit 0 when prepared, 2 when refused, 1 on usage', (t) => {
