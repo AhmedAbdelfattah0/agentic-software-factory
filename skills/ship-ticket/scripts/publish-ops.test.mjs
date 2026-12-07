@@ -608,6 +608,33 @@ test('ASTF-153: a crash after the branch moved but before the index followed is 
   assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [1, 1]);
 });
 
+test('ASTF-159: killed after the branch moved, the Engine\'s own index.lock (HEAD\'s index) is finished, not mistaken for another writer', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const index = join(w.wt, '.git', 'index'), atBase = readFileSync(index);
+  sh(w.wt, 'add', '-A');
+  const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
+  writeFileSync(`${index}.lock`, readFileSync(index)); writeFileSync(index, atBase); // the lock was filled, the rename never happened
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
+  const J = await settleAll(w.dir);
+  assert.equal(J.ship_ready.T1.publication.commit, oid);
+  assert.equal(existsSync(`${index}.lock`), false);
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+});
+
+test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  putHook(w, 'commit-msg', 'o=$(echo z | git hash-object -w --stdin)\ngit update-index --add --cacheinfo 100644,$o,zz.txt');
+  await runTicks(w.dir, 3);
+  assert.equal(waitCause(w.dir), 'commit_tree_mismatch');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
+  const a = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.md filter=up\n' } });
+  sh(a.wt, 'config', 'filter.up.clean', 'cat'); sh(a.wt, 'config', 'filter.up.smudge', 'tr a-z A-Z');
+  sh(a.wt, 'add', '-A'); sh(a.wt, 'commit', '-q', '-m', 'T1: made by someone else');
+  await runTicks(a.dir, 4);
+  assert.equal(waitCause(a.dir), 'commit_tree_mismatch');
+  assert.equal(pushes(a.dir).length, 0);
+});
+
 test('ASTF-153: a ticket branch that is no longer at the merge base is never written over: nothing is committed or pushed', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   const other = sh(w.wt, 'commit-tree', `${w.base}^{tree}`, '-p', w.base, '-m', 'someone else');

@@ -132,6 +132,21 @@ test('an existing branch or workspace is used only on its prerequisite revision:
   assert.equal(behind.code, 'worktree_behind_base'); assert.equal(sh(wt, 'rev-parse', 'HEAD'), w.base);
 });
 
+test('a workspace with uncommitted work is resumed after the base moved; a fetch writes only the remote-tracking ref, whatever the configured mapping', (t) => {
+  const w = world(t), wt = join(w.dir, 'wt', 'R');
+  assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/R', base: 'origin/main' }).ok, true);
+  writeFileSync(join(wt, 'wip.txt'), 'the task\'s work so far\n');
+  const other = join(w.dir, 'other'); sh(w.dir, 'clone', '-q', w.bare, other);
+  for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false']]) sh(other, 'config', k, v);
+  writeFileSync(join(other, 'dep.txt'), 'merged\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'merged'); sh(other, 'push', '-q', 'origin', 'main');
+  sh(w.caller, 'branch', 'mirror', w.base);
+  sh(w.caller, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/main:refs/heads/mirror');
+  const r = prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/R', base: 'origin/main', fetch: true });
+  assert.deepEqual([r.ok, r.action, r.dirty], [true, 'adopted', true]);
+  assert.equal(r.base_oid, sh(other, 'rev-parse', 'HEAD'), 'the base is the freshly fetched one');
+  assert.equal(sh(w.caller, 'rev-parse', 'mirror'), w.base, 'no local branch moved');
+});
+
 test('a registered workspace whose directory is gone is named stale, not reported as a branch in use', (t) => {
   const w = world(t), wt = join(w.dir, 'wt', 'G');
   assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' }).ok, true);

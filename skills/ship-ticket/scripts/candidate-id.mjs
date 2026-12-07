@@ -134,9 +134,10 @@ for (const [repoPath, pathBuffer] of entries) {
       kind = 'file';
       mode = (stat.mode & 0o111) === 0 ? '100644' : '100755';
       // core.fileMode=false (Windows, some mounts): Git ignores the file system's exec bit and keeps the recorded mode, so the id uses
-      // the mode Git will record (the merge base's for a tracked path, else 100644), as the --tree measure does
+      // the mode Git will record: the index's (`update-index --chmod` sets it there), else the merge base's, else 100644
       if (!fileModeHonoured) {
-        const known = git(root, ['ls-tree', '-z', mergeBase, '--', repoPath], null).toString('utf8').split(' ', 1)[0];
+        const staged = git(root, ['--literal-pathspecs', 'ls-files', '-s', '-z', '--', repoPath], null).toString('utf8').split(' ', 1)[0];
+        const known = staged || git(root, ['ls-tree', '-z', mergeBase, '--', repoPath], null).toString('utf8').split(' ', 1)[0];
         mode = known === '100755' || known === '100644' ? known : '100644';
       }
       content = readFileSync(absolute);

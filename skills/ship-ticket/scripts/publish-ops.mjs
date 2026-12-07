@@ -397,6 +397,8 @@ export function bindContent(s, { oid = null } = {}) {
   let ts;
   try { ts = baseTreeCandidate(s.worktree, s.candidate_state, s.exclusions, h.tree); } catch (e) { ts = { reason: e.message }; }
   if (ts?.candidate_id !== s.candidate) return { ok: false, outcome: 'refused', code: 'publish_candidate_mismatch', reason: `the tree of commit ${h.head} checks out to candidate ${ts?.candidate_id ?? `unreadable (${String(ts?.reason ?? '').slice(0, 200)})`}, the reviewed candidate is ${s.candidate}: a clean filter or attribute stores other bytes than were reviewed` };
+  const drift = attributeDrift(s, h.tree); // an unchanged file's checkout is not in the candidate: checked for a commit made by anyone
+  if (drift) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_tree_mismatch', reason: drift, facts };
   return { ok: true, facts: { commit: h.head, tree: h.tree, parent: h.parents[0], candidate: c.candidate_id } };
 }
 
@@ -788,14 +790,14 @@ function lockIndex(s) {
   const file = r.stdout.trim();
   try { return { fd: openSync(`${file}.lock`, 'wx'), file }; } catch { return null; }
 }
-const unlockIndex = (L) => { try { closeSync(L.fd); } catch { /* closed */ } try { unlinkSync(`${L.file}.lock`); } catch { /* installed */ } };
-/** Write `temp` (a complete index) into the held lock and rename it over the index; throws on failure (the lock is then released). */
-function installIndex(L, temp) {
-  try { writeSync(L.fd, readFileSync(temp)); fsyncSync(L.fd); closeSync(L.fd); renameSync(`${L.file}.lock`, L.file); } catch (e) { unlockIndex(L); throw e; }
-}
-/** A fingerprint of the real index file (null when unreadable): a change between two reads means another writer staged something. */
+const unlockIndex = (L) => { try { closeSync(L.fd); } catch { /* closed */ } try { unlinkSync(`${L.file}.lock`); } catch { /* gone */ } };
+/** Write `temp` (a complete index) into the held lock; `installIndex` then renames it over the index. The caller releases a failed lock. */
+function fillIndex(L, temp) { writeFileSync(L.fd, readFileSync(temp)); fsyncSync(L.fd); closeSync(L.fd); }
+const installIndex = (L) => renameSync(`${L.file}.lock`, L.file);
+/** A fingerprint of what the real index STAGES (entries, modes, flags; not Git's stat cache, which a plain `git diff` rewrites). */
 function indexHash(s) {
-  try { const r = git(s.worktree, ['rev-parse', '--path-format=absolute', '--git-path', 'index'], 30000); return createHash('sha256').update(readFileSync(r.stdout.trim())).digest('hex'); } catch { return null; }
+  const r = git(s.worktree, ['ls-files', '-s', '-v', '-z'], 60000);
+  return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
 }
 
 /**
@@ -811,6 +813,18 @@ function healIndex(s, h) {
   if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0) return; // the index is not exactly the interrupted commit's pre-write state: staged work of someone else
   const dir = mkdtempSync(join(tmpdir(), 'ship-heal-'));
   try {
+    // killed between the ref move and the rename: OUR `index.lock` is left, holding the complete index of HEAD. Recognised by that content
+    // only (any other lock is another process's and stays), and finished by the same rename.
+    const at = g(['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+    const lock = at.status === 0 ? `${at.stdout.trim()}.lock` : null;
+    if (lock && existsSync(lock)) {
+      const copy = join(dir, 'locked');
+      try { writeFileSync(copy, readFileSync(lock)); } catch { return; }
+      const held = authGit(s.worktree, ['write-tree'], { timeout: 60000, env: { ...CHILD_ENV(), GIT_INDEX_FILE: copy } });
+      const want = g(['rev-parse', '--verify', '--quiet', 'HEAD^{tree}']);
+      if (held.status === 0 && want.status === 0 && held.stdout.trim() === want.stdout.trim()) { try { renameSync(lock, at.stdout.trim()); } catch { /* the next run retries */ } }
+      return;
+    }
     const temp = join(dir, 'index');
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: temp };
     const t = (args) => authGit(s.worktree, args, { timeout: 60000, env });
@@ -819,8 +833,9 @@ function healIndex(s, h) {
     if (tree.status !== 0 || head.status !== 0 || tree.stdout.trim() !== head.stdout.trim()) return; // real, unreviewed changes: never reset
     const L = lockIndex(s);
     if (!L) return;
-    if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0) { unlockIndex(L); return; } // staged under us meanwhile
-    try { installIndex(L, temp); } catch { /* the next run retries */ }
+    // staged, or HEAD moved, under us meanwhile
+    if (g(['diff-index', '--quiet', '--cached', s.merge_base]).status !== 0 || g(['rev-parse', 'HEAD']).stdout.trim() !== h.head) { unlockIndex(L); return; }
+    try { fillIndex(L, temp); installIndex(L); } catch { unlockIndex(L); /* the next run retries */ }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -851,18 +866,14 @@ function liveRefusal(s) {
 
 /**
  * Run the repository's hook `name` the way `git commit` does (native `git hook run`: core.hooksPath and every configured hook are
- * honoured). -> { ok } | { ok: false, output }. A Git without `git hook` that has the hook file cannot run it: that is a failure, never a skip.
+ * honoured). -> { ok } | { ok: false, output }. Anything but exit 0 is a failure, a Git without `git hook` (older than 2.36) included:
+ * a hook is never skipped.
  */
 function runHook(cwd, env, name, args = []) {
   // no per-hook timeout: a mandatory hook is the repository's own work (it may run a test suite); only the child's own bound applies (D10)
   const r = spawnSync('git', ['-C', cwd, 'hook', 'run', '--ignore-missing', name, '--', ...args], { env: { ...env, GIT_EDITOR: ':' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }); // GIT_EDITOR=: as `git commit -m` sets it
   const tail = (x) => String(x ?? '').trim().slice(-600);
   if (r.status === 0) return { ok: true };
-  if (/not a git command|usage: git hook/i.test(String(r.stderr))) {
-    const p = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-path', `hooks/${name}`], { env, encoding: 'utf8' });
-    const file = p.status === 0 ? resolve(cwd, p.stdout.trim()) : null;
-    return file && existsSync(file) ? { ok: false, output: `this Git cannot run hooks (git hook run), and ${name} exists` } : { ok: true };
-  }
   return { ok: false, output: tail(r.stderr) || tail(r.stdout) || `${name} exited ${r.status ?? r.signal ?? r.error?.code}` };
 }
 
@@ -875,13 +886,13 @@ function attributeDrift(s, tree) {
   const g = (args, input) => spawnSync('git', ['-C', s.worktree, ...args], { env: CHILD_ENV(), encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
   const diff = g(['diff-tree', '-r', '--name-only', '-z', '--no-renames', s.merge_base, tree]);
   if (diff.status !== 0) return 'the changed paths of the tree could not be read: nothing is committed';
-  const changed = diff.stdout.split('\0').filter(Boolean);
+  const changed = diff.stdout.split('\0').filter(Boolean), isChanged = new Set(changed);
   if (!changed.some((p) => p === '.gitattributes' || p.endsWith('/.gitattributes'))) return null;
   const all = g(['ls-tree', '-r', '-z', '--name-only', tree]);
   if (all.status !== 0) return 'the tree could not be listed: nothing is committed';
   const input = all.stdout;
   const attrs = (src) => {
-    const r = g(['check-attr', `--source=${src}`, '-z', '--stdin', 'filter', 'ident', 'eol', 'text', 'working-tree-encoding'], input);
+    const r = g(['check-attr', `--source=${src}`, '-z', '--stdin', 'filter', 'ident', 'eol', 'text', 'crlf', 'working-tree-encoding'], input);
     if (r.status !== 0) return null;
     const m = new Map(), f = r.stdout.split('\0');
     for (let i = 0; i + 2 < f.length; i += 3) m.set(f[i], `${m.get(f[i]) ?? ''}${f[i + 1]}=${f[i + 2]};`);
@@ -889,7 +900,7 @@ function attributeDrift(s, tree) {
   };
   const before = attrs(s.merge_base), after = attrs(tree);
   if (!before || !after) return 'a .gitattributes change cannot be compared with the base on this Git (git check-attr --source): nothing is committed';
-  const moved = [...after.keys()].filter((p) => !changed.includes(p) && before.get(p) !== after.get(p));
+  const moved = [...after.keys()].filter((p) => !isChanged.has(p) && before.get(p) !== after.get(p));
   return moved.length ? `the .gitattributes change alters how unchanged files check out (${moved.slice(0, 5).join(', ')}): a checkout of the commit would not give the reviewed bytes, nothing is committed` : null;
 }
 
@@ -912,6 +923,15 @@ function createCommit(s) {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
     const g = (args, timeout = 60000) => authGit(s.worktree, args, { timeout, env });
     if (g(['read-tree', s.merge_base]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
+    // core.fileMode=false: the exec bit lives only in the index (`update-index --chmod`), so the real index's modes are the reviewed ones
+    if (git(s.worktree, ['config', '--bool', 'core.fileMode'], 30000).stdout.trim() === 'false') {
+      const modes = (r) => new Map(r.stdout.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, 6)]));
+      const real = modes(git(s.worktree, ['ls-files', '-s', '-z'], 60000));
+      for (const [p, mode] of modes(g(['ls-files', '-s', '-z']))) {
+        const want = real.get(p);
+        if (want && want !== mode && /^100(644|755)$/.test(want) && /^100/.test(mode) && g(['update-index', `--chmod=${want === '100755' ? '+' : '-'}x`, '--', p]).status !== 0) return park('commit_failed', `git could not set the mode of ${p}`);
+      }
+    }
     const pre = runHook(s.worktree, env, 'pre-commit'); // the hook sees the temporary index, as it would the real one in `git commit`
     if (!pre.ok) return park('commit_hook_failed', `the repository's pre-commit hook failed (nothing is committed; fix the cause, then change a candidate file or the run to retry): ${pre.output}`);
     const tree = g(['write-tree']);
@@ -928,6 +948,8 @@ function createCommit(s) {
       const h = runHook(s.worktree, env, name, args);
       if (!h.ok) return park('commit_hook_failed', `the repository's ${name} hook failed (nothing is committed): ${h.output}`);
     }
+    const after = g(['write-tree']); // the temporary index becomes the real one: a message hook must not have staged anything
+    if (after.status !== 0 || after.stdout.trim() !== tree.stdout.trim()) return park('commit_tree_mismatch', 'a commit-message hook changed what is staged: nothing is committed');
     const message = readFileSync(msgFile, 'utf8');
     if (!message.trim()) return park('commit_hook_failed', 'a commit-message hook left the message empty: nothing is committed');
     if (!same(candidate())) return park('awaiting_commit', 'the work tree changed during the commit hooks: nothing is committed');
@@ -937,7 +959,7 @@ function createCommit(s) {
     // The ref and the real index move together under the index lock (Git's own protocol): a concurrent `git add`, `checkout` or commit of
     // another process fails to start or was seen in the fingerprint, so its work is never overwritten; HEAD must still be this branch. The
     // branch moves by compare-and-swap (a moved branch refuses it), then the complete temporary index (the new HEAD's tree) replaces the
-    // real one. A crash between the two leaves an index lagging HEAD, which the next run heals (healIndex) before it binds the content.
+    // real one. The lock holds that index BEFORE the ref moves, so a crash between the two is finished by the next run (healIndex).
     const L = lockIndex(s);
     if (!L) return park('awaiting_commit', 'the index is locked by another Git process (a concurrent add, checkout or commit): nothing is committed');
     let installed = false;
@@ -947,9 +969,11 @@ function createCommit(s) {
       if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
       const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
       if (again) return again;
+      try { fillIndex(L, join(dir, 'index')); } catch { return park('commit_failed', 'git could not write the index: nothing is committed'); }
       const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
       if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
-      try { installIndex(L, join(dir, 'index')); installed = true; } catch { return park('commit_failed', 'the commit was made but git could not update the index: the next run retries it'); }
+      installed = true; // from here the lock holds HEAD's index: a failed rename (or a crash) is finished by healIndex, never discarded
+      try { installIndex(L); } catch { return park('commit_failed', 'the commit was made but git could not update the index: the next run finishes it'); }
     } finally { if (!installed) unlockIndex(L); }
     runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
     return undefined;

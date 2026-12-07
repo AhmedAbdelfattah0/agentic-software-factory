@@ -43,23 +43,25 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
   if (typeof base !== 'string' || !base || base.startsWith('-')) return no('bad_input', 'the base is not a ref');
   if (!require.every((r) => OID.test(r))) return no('bad_input', 'a required commit is not a full object id');
   if (git(['rev-parse', '--git-dir']).status !== 0) return no('not_a_repo', `${repo} is not a Git repository`);
+  // a `remote/branch` base is read from its remote-tracking ref; the fetch writes only that ref (`--refmap=` ignores the configured mapping)
+  const m = /^([^/]+)\/(.+)$/.exec(base);
+  const tracking = m && out(git(['remote', 'get-url', m[1]])) ? `refs/remotes/${base}` : null;
   if (fetch) {
-    const m = /^([^/]+)\/(.+)$/.exec(base);
-    if (m && out(git(['remote', 'get-url', m[1]]))) {
-      const f = git(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', m[1], `refs/heads/${m[2]}`]);
+    if (tracking) {
+      const f = git(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--refmap=', m[1], `+refs/heads/${m[2]}:${tracking}`]);
       if (f.status !== 0) return no('base_unfetchable', `fetching ${base} failed (exit ${f.status ?? f.error?.code}): the base is not known to be current`);
     }
   }
-  const baseOid = out(git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`]));
+  const baseOid = out(git(['rev-parse', '--verify', '--quiet', `${tracking ?? base}^{commit}`]));
   if (!baseOid) return no('base_unreachable', `the base ${base} names no commit`);
   const has = (tip, sha) => git(['merge-base', '--is-ancestor', sha, tip]).status === 0;
   const missing = (tip) => require.filter((r) => git(['cat-file', '-e', `${r}^{commit}`]).status !== 0 || !has(tip, r));
   // an existing branch or workspace is used only where it already is on its prerequisite revision: it holds every required commit and is not
   // strictly behind the base (a branch with work of its own that drifted is base recovery, ASTF-135's); it is never moved here
-  const prerequisites = (tip, what) => {
+  const prerequisites = (tip, what, working = false) => {
     if (missing(baseOid).length) return no('base_missing_prerequisite', `the base ${base} does not contain ${missing(baseOid).join(', ')}: the dependency is not merged there yet`);
     if (missing(tip).length) return no(`${what}_missing_prerequisite`, `the ${what} does not contain ${missing(tip).join(', ')} (its work is kept as it is; bringing it onto the base is a deliberate step, or base recovery, ASTF-135): nothing was changed`);
-    if (tip !== baseOid && has(baseOid, tip)) return no(`${what}_behind_base`, `the ${what} has no work of its own and is behind ${base}: it is left as it is (fast-forward it deliberately, or use a new branch)`);
+    if (!working && tip !== baseOid && has(baseOid, tip)) return no(`${what}_behind_base`, `the ${what} has no work of its own and is behind ${base}: it is left as it is (fast-forward it deliberately, or use a new branch)`);
     return null;
   };
   const listed = git(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b) => ({ path: /^worktree (.+)$/m.exec(b)?.[1], branch: /^branch (.+)$/m.exec(b)?.[1] })).filter((w) => w.path);
@@ -73,10 +75,11 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
     if (!entry) return no('path_not_a_worktree', `${worktree} exists and is not a worktree of this repository: it is left as it is`);
     if (entry.branch !== branchRef) return no('worktree_wrong_branch', `${worktree} is on ${entry.branch ?? 'a detached HEAD'}, not ${branch}: it is left as it is`);
     const head = out(git(['rev-parse', 'HEAD'], worktree));
-    const bad = head && prerequisites(head, 'worktree');
+    const st = git(['status', '--porcelain'], worktree);
+    const dirty = st.status !== 0 || st.stdout.trim() !== '';
+    const bad = head && prerequisites(head, 'worktree', dirty); // uncommitted work is work: an in-progress workspace is resumed
     if (bad) return bad;
-    const st = git(['status', '--porcelain', '--untracked-files=no'], worktree);
-    return { ok: true, action: 'adopted', base_oid: baseOid, head, dirty: st.status !== 0 || st.stdout.trim() !== '' };
+    return { ok: true, action: 'adopted', base_oid: baseOid, head, dirty };
   }
   if (listed.some((w) => real(w.path) === real(worktree))) return no('worktree_registration_stale', `${worktree} is registered but missing: restore or prune it deliberately`);
   const holder = listed.find((w) => w.branch === branchRef);

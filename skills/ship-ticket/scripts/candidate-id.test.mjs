@@ -123,4 +123,8 @@ test('ASTF-159: with core.fileMode=false the work tree and the written tree stil
   const tree = g(env, 'write-tree').stdout.trim();
   assert.match(g(env, 'ls-tree', tree, 'x.sh').stdout, /^100755 /);
   assert.equal(run(dir, '--tree', tree).candidate_id, run(dir).candidate_id);
+  // an exec bit set deliberately in the index (`update-index --chmod`) is the mode Git records
+  g({}, 'add', 'new.sh'); g({}, 'update-index', '--chmod=+x', 'new.sh');
+  g(env, 'update-index', '--add', '--chmod=+x', 'new.sh');
+  assert.equal(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id);
 });
