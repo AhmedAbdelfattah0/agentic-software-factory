@@ -276,11 +276,12 @@ each supervisor tick, and so the one `run` command, which keeps ticking (no slot
   revision GitHub reports as containing the merge commit, covers every obligation environment.
   A command's exit status alone never verifies, and where the project keeps deployment records for the
   environment (GitHub deployments) THEY verify: a green workflow exit never overrides a failed,
-  in-progress or other-revision record. Only where the project keeps none is the revision the trigger
-  ran at the evidence. `failed` when a deployment or run of the revision failed (a later deployment, or
+  in-progress, other-revision or not-yet-visible record, and a workflow that names the environment
+  is taken to keep one. Only where the project keeps none is the revision the trigger ran at the evidence. `failed` when a deployment or run of the revision failed (a later deployment, or
   a later release of the same unit that succeeded at a revision containing it, recovers it; a run the
-  infrastructure ended (cancelled, timed out, the runner killed) is re-sent up to two times, a failure
-  of the deployment itself is not repeated without new evidence),
+  infrastructure ended before it could deploy (cancelled, failed to start), or a command that never
+  started, with no deployment record of the revision, is re-sent once in the same pass; a failure,
+  timeout or kill of a deployment that may have run is never repeated without new evidence),
   `pending` otherwise (in progress, a release still to come, unreadable), `needs_owner` when
   the owner must act: the trigger was refused (permission, no dispatch trigger, no such
   workflow), an interrupted command or an unconfirmed dispatch whose run never appeared
@@ -293,15 +294,15 @@ each supervisor tick, and so the one `run` command, which keeps ticking (no slot
   own recorded state, different from `pending` and from `unknown`; the tick output reports
   `delivery`: `complete_no_deployment`, `complete_verified` or `deployment_open`.
 
-**Required environments (BRD 16.4).** The merge records the coupling candidates (every repository
+**Required environments (BRD 16.2, 16.4).** The merge records the coupling candidates (every repository
 environment and every environment a workflow names). After the merge the Factory narrows them, only on
-positive evidence and recording each dropped one with its reason (`deploy_dropped`; the candidates stay
-as `deploy_candidates`): an environment the manifest `deployment` declares, one a workflow that a push
-to the base branch (or a chained or reusable workflow) deploys to, and one named by no workflow that
-the project has deployed from the base branch before (an integration) are required; one only
-manual, scheduled, release or pull-request workflows deploy to, and one nothing has ever deployed from the
-base branch, are not. A coupling that cannot be determined or a read that fails narrows nothing (retried).
-If nothing is left, the delivery is `not_required`.
+positive evidence, recording each dropped one with its reason (`deploy_dropped`; the candidates stay as
+`deploy_candidates`): environments the merge tree itself introduces join the candidates; one the manifest
+`deployment` declares is required; one named only by manual-dispatch workflows (the project's own
+by-hand release strategy) is not; one no workflow names and the project holds no deployment record of at
+all is not. Everything else (any other trigger, a form that cannot be read with confidence, a record of
+any ref or task, an unreadable read) stays required, and a coupling that cannot be determined narrows
+nothing (retried next tick). If nothing is left, the delivery is `not_required`.
 
 **The run follows the delivery.** `supervisor.mjs run` does not end at SHIPPED for an Automatic merge. It
 goes on reading, triggering where authorized, and verifying, until the deployment is verified, then returns

@@ -9,7 +9,7 @@
  * (PR-6b) is merge-ops.mjs: never under Owner Merge; under the explicit Automatic Merge choice (ASTF-154) only with every
  * §7.2 condition re-read at act time, as a launch op of this same protocol (a detached child, never under the journal lock).
  *
- * CLI (exit 0 done, 2 refused, 1 usage):
+ * CLI (exit 0 done, 2 refused or stalled, 3 `run`: a tracker closure is due, 1 usage):
  *   supervisor.mjs run    --wave <manifest> [--state-dir <dir>]   ASTF-152: THE entry of every approved task (a batch of one or N): `tick` repeated
  *                          (and `sweep` now and then) until every ticket is SHIPPED (an Automatic merge: delivered, ASTF-158), Blocked or the batch stalls; no scheduler install
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
@@ -1531,7 +1531,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       // ASTF-158: an Automatic merge's deployment is observed after SHIPPED (no slot, op or work tree): one bounded read-only pass per tick
       for (const t of w.manifest.tickets) {
-        if (J.doc.blocked[t.key] || stepped.has(t.key) || J.doc.ship_ready[t.key]?.merge !== 'merged') continue;
+        if (J.doc.blocked[t.key] || J.doc.ship_ready[t.key]?.merge !== 'merged') continue; // a ticket merged in this very tick too: its manifest-declared obligation is recorded before cleanup can run
         try {
           if (deploymentOwed(J.doc.ship_ready[t.key])) (out.deployment ??= {})[t.key] = await observeDeployment(J, ctx, t);
           const d = await settleDelivery(J, ctx, t.key); // the delivery the tracker follows: complete (no deployment, or verified) -> closure due
@@ -1605,16 +1605,17 @@ export const RUN_DELIVERY_PATIENCE_TICKS = 20;
 
 /**
  * ASTF-158: where an Automatic merge's delivery stands after SHIPPED, from its recorded state only -> null (not such a record) |
- * { end: 'owner' | 'tracker_due' | 'shipped', why? } (the run is finished with it) | { wait, moving?, why? } (the run goes on).
+ * { end: 'owner' | 'tracker_due' | 'shipped', why? } (the run is finished with it) | { wait, moving?, why? } (the run goes on). `obs` is this tick's
+ * deployment observation: a deployment counts as in flight only when this tick could read it (a read that keeps failing is not progress).
  */
-export function deliveryOf(r) {
+export function deliveryOf(r, obs) {
   if (!(r?.shipped === true && r.merge === 'merged' && r.observed !== 'owner_merge')) return null;
   if (!Array.isArray(r.deploy_obligations)) return (r.recover_tries ?? 0) >= 3 ? { end: 'owner', why: { deployment: 'obligations_unknown' } } : { wait: 'obligations' };
   if (deploymentOwed(r)) {
     const d = r.deployment;
     if (d?.state === 'failed' || d?.state === 'needs_owner') return { end: 'owner', why: { deployment: d.state, environments: Object.fromEntries(Object.entries(d.environments ?? {}).filter(([, e]) => e.state !== 'verified').map(([k, e]) => [k, e.reason ?? e.state])) } };
     const entries = Object.entries(d?.environments ?? {}).filter(([, e]) => e.state !== 'verified'), open = entries.map(([, e]) => e);
-    const moving = !d || open.some((e) => e.reason === 'trigger_in_progress' || e.reason === 'trigger_waiting' || (e.deployment_id !== undefined && e.reason !== 'other_revision_live'));
+    const moving = obs?.deployment !== undefined && open.some((e) => e.reason === 'trigger_in_progress' || e.reason === 'trigger_waiting' || (e.deployment_id !== undefined && e.reason !== 'other_revision_live'));
     return { wait: 'deployment', moving, why: { deployment: d?.state ?? 'pending', environments: Object.fromEntries(entries.map(([k, e]) => [k, e.reason ?? e.state])) } };
   }
   if (r.tracker === 'due') return { end: 'tracker_due', why: { tracker: 'due' } };
@@ -1657,7 +1658,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // a recorded delivery ends the ticket for this entry: SHIPPED, or the owner's hand-off with the recorded reason (merge, validation)
     // without publication the Engine's SHIP_READY is the hand-over (the tick records nothing more: BRD 9.10 Delivery is not authorized)
     const rec = (k) => doc?.ship_ready?.[k];
-    const dl = (k) => deliveryOf(rec(k)); // an Automatic merge's delivery after SHIPPED (null for any other record)
+    const dl = (k) => deliveryOf(rec(k), r.out.deployment?.[k]); // an Automatic merge's delivery after SHIPPED (null for any other record)
     const end = (k) => (doc?.blocked?.[k] ? 'blocked' : rec(k) ? (dl(k) ? dl(k).end ?? null : rec(k).shipped === true ? 'shipped' : 'owner')
       : r.out.publication !== 'pull_request' && r.out.decisions?.[k] === 'ship_ready' ? 'ship_ready' : null);
     // an op whose effect may or may not have happened (a lost response) is probed read-only by every tick and never replayed (D11): it is
@@ -1686,18 +1687,20 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const liveOps = doc ? Object.values(doc.ops ?? {}).some(running) : true;
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
-      for (const k of due) if (await depsIn.closeTracker(k)) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps);
-      continue;
+      const failed = [];
+      for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
+      if (!failed.length) continue;
+      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks } }; // the tracker could not be closed: handed over, never retried in a tight loop
     }
     if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks } };
     const done = keys.length > 0 && keys.every((k) => end(k));
     if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks } };
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
-    const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait);
+    const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (delivering ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker; fix its cause (e.g. make the work tree the reviewed candidate) and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }

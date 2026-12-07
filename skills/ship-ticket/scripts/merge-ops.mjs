@@ -388,85 +388,52 @@ export function deployCoupling({ environments, workflowTexts, rules }) {
 }
 
 /**
- * ASTF-158 (BRD 16.4): the events a workflow file runs on -> [{ name, branches?, ignore?, tagsOnly? }] | null (cannot be read with
- * confidence: the caller then treats the workflow as reachable by a merge). A line scan of the top-level `on` key: a scalar, a
- * flow list or a block of names or mappings; `push` keeps its branch filters.
+ * ASTF-158 (BRD 16.4): the events a workflow file runs on, as plain names -> string[] | null. Only the plain forms are read (a scalar, a flow
+ * list, a block list, a block mapping of plain keys); anything else (a quoted key, a flow mapping, an anchor, no `on`) is null: unknown.
  */
-export function workflowTriggers(text) {
+export function workflowEvents(text) {
   const lines = String(text).split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, '$1').replace(/\s+$/, ''));
-  const i0 = lines.findIndex((l) => /^["']?on["']?\s*:/.test(l));
+  const i0 = lines.findIndex((l) => /^on\s*:/.test(l));
   if (i0 < 0) return null;
-  const strip = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
-  const list = (v) => (/^\[.*\]$/.test(v.trim()) ? v.trim().slice(1, -1).split(',').map(strip).filter(Boolean) : null);
-  const rest = lines[i0].replace(/^["']?on["']?\s*:/, '').trim();
-  if (rest.includes('{') || /[&*!|>]/.test(rest)) return null;
-  if (rest) return (list(rest) ?? [strip(rest)]).map((name) => ({ name }));
+  const rest = lines[i0].replace(/^on\s*:/, '').trim();
+  const plain = /^[A-Za-z_]+$/;
+  if (rest) { const v = /^\[(.*)\]$/.test(rest) ? rest.slice(1, -1).split(',').map((x) => x.trim()) : [rest]; return v.length && v.every((x) => plain.test(x)) ? v : null; }
   const body = [];
   for (let i = i0 + 1; i < lines.length && (lines[i] === '' || /^\s/.test(lines[i]) || /^-\s/.test(lines[i])); i++) if (lines[i] !== '') body.push(lines[i]);
   if (!body.length) return null;
   const ind = (l) => l.match(/^\s*/)[0].length, top = Math.min(...body.map(ind));
   const out = [];
-  for (let i = 0; i < body.length; i++) {
-    if (ind(body[i]) !== top) continue;
-    const seq = /^\s*-\s+(.+)$/.exec(body[i]);
-    if (seq) { out.push({ name: strip(seq[1]) }); continue; }
-    const m = /^\s*["']?([A-Za-z_]+)["']?\s*:\s*(.*)$/.exec(body[i]);
+  for (const l of body.filter((x) => ind(x) === top)) {
+    const m = /^\s*(?:-\s+)?([A-Za-z_]+)\s*:?\s*$/.exec(l) ?? /^\s*([A-Za-z_]+)\s*:\s*\S.*$/.exec(l);
     if (!m) return null;
-    const t = { name: m[1] };
-    const sub = [];
-    for (let j = i + 1; j < body.length && ind(body[j]) > top; j++) sub.push(body[j]);
-    const sublist = (key) => {
-      const k = sub.findIndex((l) => new RegExp(`^\\s*${key}\\s*:`).test(l));
-      if (k < 0) return undefined;
-      const inline = sub[k].replace(new RegExp(`^\\s*${key}\\s*:`), '').trim();
-      if (inline) return list(inline) ?? [strip(inline)];
-      const items = [];
-      for (let j = k + 1; j < sub.length && /^\s*-\s+/.test(sub[j]); j++) items.push(strip(sub[j].replace(/^\s*-\s+/, '')));
-      return items;
-    };
-    if (m[1] === 'push') { t.branches = sublist('branches'); t.ignore = sublist('branches-ignore'); t.tagsOnly = t.branches === undefined && sublist('tags') !== undefined; }
-    out.push(t);
+    out.push(m[1]);
   }
   return out;
 }
-const NOT_A_MERGE = new Set(['workflow_dispatch', 'schedule', 'release', 'repository_dispatch', 'pull_request', 'pull_request_target', 'pull_request_review', 'pull_request_review_comment', 'issue_comment', 'issues']);
-const globRe = (g) => new RegExp(`^${g.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*\*/g, '\u0000').replace(/\*/g, '[^/]*').replace(/\u0000/g, '.*').replace(/\?/g, '[^/]')}$`);
-/** Can a workflow with these triggers run because `base` received a merge? Anything not positively a non-merge event, or not readable, can. */
-export function reachedByMerge(triggers, base) {
-  if (!Array.isArray(triggers)) return true;
-  return triggers.some((t) => {
-    if (t.name !== 'push') return !NOT_A_MERGE.has(t.name);
-    if (t.tagsOnly) return false;
-    if (Array.isArray(t.ignore) && t.ignore.some((g) => !/[*?]/.test(g) && g === base)) return false;
-    if (Array.isArray(t.branches)) return t.branches.some((g) => g.startsWith('!') ? false : globRe(g).test(base));
-    return true;
-  });
-}
+/** A workflow only a person starts (`workflow_dispatch` and nothing else, read with confidence): the project's manual / per-release strategy. */
+export const manualOnly = (text) => { const e = workflowEvents(text); return Array.isArray(e) && e.length > 0 && e.every((x) => x === 'workflow_dispatch'); };
 /**
- * ASTF-158 (BRD 16.2, 16.4): the environments a merge into `base` OWES, out of the over-approximating coupling candidates. An
- * environment is required when the approved plan declares it, or the project's own merge-triggered workflows deploy to it, or (named
- * by no workflow, e.g. an integration deploys it) the project has deployed it from `base` before (`history[env]`). Not required: one
- * only manual, scheduled, release or pull-request workflows deploy to, and a repository environment nothing has ever deployed from
- * `base`. A history that could not be read (`null`) keeps the environment required. -> { required, dropped: { env: reason } }
+ * ASTF-158 (BRD 16.2, 16.4): which of the coupling `candidates` a merge OWES. Dropped only on positive evidence: the approved plan does not
+ * declare it AND (every workflow naming it is manual-only, i.e. the project deploys it by hand: its own release strategy; or no workflow names it and
+ * the project has no deployment record of it at all, `history(env) === false`). Everything else, and anything unreadable, stays required.
+ * -> { required, dropped: { env: reason }, named: [envs a workflow names] }
  */
-export function requiredEnvironments({ candidates, workflowTexts, base, declared = [], history = {} }) {
-  const named = {}; // env -> the workflow files naming it
-  for (const [path, text] of Object.entries(workflowTexts)) for (const e of workflowCoupling(text).environments) (named[e] ??= []).push(text);
+export function requiredEnvironments({ candidates, workflowTexts, declared = [], history }) {
+  const named = {};
+  for (const text of Object.values(workflowTexts)) for (const e of workflowCoupling(text).environments) (named[e] ??= []).push(text);
   const required = [], dropped = {};
   for (const env of candidates) {
-    if (declared.includes(env)) { required.push(env); continue; }
-    if (named[env]) {
-      if (named[env].some((text) => reachedByMerge(workflowTriggers(text), base))) required.push(env);
-      else dropped[env] = 'only_non_merge_workflows';
-    } else if ((typeof history === 'function' ? history(env) : history[env]) === false) dropped[env] = 'never_deployed_from_base';
+    if (declared.includes(env)) required.push(env);
+    else if (named[env]) { if (named[env].every(manualOnly)) dropped[env] = 'manual_workflow_only'; else required.push(env); }
+    else if (history(env) === false) dropped[env] = 'never_deployed';
     else required.push(env);
   }
-  return { required, dropped };
+  return { required, dropped, named: Object.keys(named).sort() };
 }
-/** Has the project deployed `env` from `base` (a GitHub deployment record on that ref)? true | false | null (unreadable). */
-export function readBaseDeployments(gh, repo, env, base) {
-  const r = readValidated(gh, 'deployments', `repos/${repo}/deployments?environment=${encodeURIComponent(env)}&ref=${encodeURIComponent(base)}&per_page=1`);
-  return r.ok ? r.value.some((d) => d.environment === env && (d.task === undefined || d.task === 'deploy')) : null;
+/** Does the project hold ANY deployment record of `env` (whatever its ref or task)? true | false (an empty list) | null (unreadable). */
+export function readEnvironmentHistory(gh, repo, env) {
+  const r = readValidated(gh, 'deployments', `repos/${repo}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOY_LIST_MAX}`);
+  return r.ok ? r.value.length > 0 : null;
 }
 
 // ------------------------------------------------------------------------------------------------- gh client
