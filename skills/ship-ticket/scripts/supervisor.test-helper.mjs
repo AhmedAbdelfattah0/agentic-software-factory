@@ -66,7 +66,7 @@ if (sub === 'gate review') {
   // the real gate's rules that matter here: one record per execution; an accepted FAIL that opens a repair needs its brief
   const input = JSON.parse(fs.readFileSync(flag('input'), 'utf8'));
   const refuse = (code) => { note({ type: 'GATE', gate: 'review', ok: false, code }); save(); process.stdout.write(JSON.stringify({ gate: 'review', ok: false, code })); process.exit(2); };
-  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file'].includes(k));
+  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file', 'reviewed_merge_base'].includes(k));
   if (extra.length) { process.stderr.write('run-engine: bad_input: unknown input field(s) ' + extra.join(',')); process.exit(1); }
   if (S.review_chain.some((r) => r.review_execution === input.review_execution && r.kind === input.kind)) refuse('chain_broken');
   // the real gate refuses a same-provider second opinion when a builder ran on that provider's unresolved default model

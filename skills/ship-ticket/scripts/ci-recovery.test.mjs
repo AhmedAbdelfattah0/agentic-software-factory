@@ -248,11 +248,11 @@ const RCA = { why_earlier_failed: 'both patched the symptom', changed_approach: 
 const LOG = 'not ok 1 - adds the second item\n  AssertionError: expected 2, got 1\n';
 const rep = (identity, same_approach, over = {}) => fix({ repeats: identity, same_approach, ...over });
 
-test('recurrence by identity (the engine\'s repeats/distinct convention): the candidates are earlier CORRECTED attempts whose failing checks intersect; a repeat keeps the identity whatever the log now shows, a distinct answer starts at 1 even on the same log; the 3rd occurrence of one approach needs the RCA; a changed approach starts a new run; a repeat after the RCA correction Blocks', async (t) => {
+test('recurrence by identity (the engine\'s repeats/distinct convention): the candidates are all earlier CORRECTED attempts; a repeat keeps the identity whatever the log now shows, a distinct answer starts at 1 even on the same log; the 3rd occurrence of one approach needs the RCA; a changed approach starts a new run; a repeat after the RCA correction Blocks', async (t) => {
   const u = unit(t);
   const a = await u.correct(H(1), LOG, fix());
   assert.deepEqual([a.diag.identity, a.diag.occurrence, a.diag.run, a.out.ci_corrected], ['ci-111111111111', 1, 1, 'ci-111111111111']);
-  assert.match(a.diag.prompt, /no earlier corrected failure of these checks/);
+  assert.match(a.diag.prompt, /no earlier corrected failure:/);
   // 2nd: the earlier line is GONE from the log (reworded failure output) but the diagnosis says it repeats: still counted
   const b = await u.correct(H(2), 'not ok 1 - add() returned one item\n', rep('ci-111111111111', true, { cause: 'an off-by-one in add(), worded otherwise' }));
   assert.deepEqual([b.diag.identity, b.diag.occurrence, b.diag.run, b.diag.candidates], ['ci-111111111111', 2, 2, ['ci-111111111111']], 'the same identity, never reset by wording');
