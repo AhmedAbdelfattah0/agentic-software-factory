@@ -972,3 +972,13 @@ test('ASTF-149 pure core: next selects the runner that names the pending node\'s
   assert.equal(pureNext(multi).command.input.command, 'both', 'a node with several named specs needs the runner naming all of them');
   assert.equal(pureNext(owed({ ev: { ...R('s1'), evidence: { report: 'fd', covers: ['x'], files: false, config_paths: [] } }, plain: R('s1'), other: R('s2') }, 's1')).command.input.command, 'plain', 'an evidence runner is never a RED choice');
 });
+
+test('ASTF-134 (F9) a reassess refusal answered by a recorded deviation or declaration is filtered only on a classed policy-2 run', () => {
+  const at = (classed) => acceptedView(crafted((i) => {
+    if (classed) { i.S.authority_model = 2; i.S.config.securityPolicy = 2; }
+    refusal(1, 'reassess', 'addendum_required')(i);
+    i.S.events.push({ seq: 2, type: 'SECURITY_DECLARED' });
+  })).gates.reassess;
+  assert.notEqual(at(false), null, 'an unclassed run keeps its latch (it can record neither)');
+  assert.equal(at(true), null);
+});

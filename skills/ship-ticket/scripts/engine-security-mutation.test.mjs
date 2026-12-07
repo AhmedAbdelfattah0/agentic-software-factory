@@ -59,7 +59,7 @@ export const SECURITY_MUTANTS = [
   { tag: 'S13', name: 'C9: init never binds the narrative to the DAG pairs', file: 'run-engine.mjs',
     from: '    await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);\n', to: '' },
   { tag: 'S14', name: 'review: pair rows, NOT_APPLICABLE and NOT_TRIGGERED are not checked', file: 'engine-gates.mjs',
-    from: "?? (input.kind === 'original' ? securityRowsRefusal(input.primary, sec) : null);", to: ';' },
+    from: "?? (input.kind === 'original' ? securityRowsRefusal(input.primary, sec) : null)", to: '' },
   { tag: 'S15', name: 'freshness: a stale reassessment is accepted', file: 'engine-gates.mjs',
     from: 'function reassessRefusal(S, sec) {\n', to: 'function reassessRefusal(S, sec) {\n  return null;\n' },
   { tag: 'S16', name: 'REAPPROVAL does not stop the binding', file: 'run-engine.mjs',

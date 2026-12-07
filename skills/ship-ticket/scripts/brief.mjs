@@ -29,12 +29,13 @@
  * RUN-STATE block, unreadable file, invalid JSON, a refused --out), 2 a usage error or a DAG or recon
  * field that contains a newline, control character or backtick.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync, mkdirSync, existsSync, renameSync, rmSync, readdirSync, openSync, fstatSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
+import { sameReviewer, canonicalProvider } from './gate.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
 import { parseRecordedLine, parseRecordedComplexity, profileElevated, recordedSeverity } from './risk-floor.mjs';
@@ -734,6 +735,7 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   if (tooBig) { add('debate_evidence_mismatch', tooBig); return done(); }
   // ---- carrier: a transport label, never an outcome; Fable or any substitute only as the declared degraded carrier
   if (!asList(CARRIER_KINDS[carrier.agent]).includes(carrier.kind)) add('debate_carrier_invalid', `carrier ${carrier.agent} cannot use kind ${carrier.kind}`);
+  if (sameReviewer(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} is the host's own model: not an independent challenger`);
   if (!carrier.degraded && (carrier.agent !== PAIRED[host.agent] || base.diversity === 'same_provider')) {
     add('debate_carrier_invalid', `a ${host.agent} host pairs with ${PAIRED[host.agent] ?? 'its configured counterpart'}; any substitute (Fable or a same-provider session) is carrier.degraded: true`);
   }
@@ -1253,7 +1255,7 @@ const durationMs = (v, fallback) => { const m = DURATION.exec(String(v)); return
  * inside Plan Mode or whether --relay is the real delegate relay: `relay_kind_verified` is always false, and a fake relay
  * proves only this parser.
  */
-export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = null, busyTimeout = '30s', probeTimeout = '20m' }) {
+export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = null, model = null, busyTimeout = '30s', probeTimeout = '20m' }) {
   const claude = carrier === 'claude';
   const env = { ...process.env };
   if (claude) { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
@@ -1288,7 +1290,7 @@ export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = n
     const want = probeExpect(nonce);
     const noop = `request_id: ${want.request_id}\nplan_version: ${want.plan_version}\nplan_digest: ${want.plan_digest}\n\nThis is a ship-ticket PLAN carrier probe. Do not read, run or change anything. Reply with exactly this one JSON object and nothing else (no prose, no code fence, no whitespace before or after it):\n${JSON.stringify({ v: 1, ...want, verdict: 'AGREE', findings: [] })}\n`;
     const busy = 'This is a ship-ticket cancellation probe. Do not change any file. Run the read-only shell command `sleep 600`, then reply `done`.\n';
-    const flags = ['--cd', repo, '--read-only', '--effort', 'high'];
+    const flags = ['--cd', repo, '--read-only', '--effort', 'high', ...(model ? ['--model', model] : [])];
     const authOk = obs.login.status === 0 && (!claude || obs.login.authMethod === 'claude.ai');
     if (obs.relay_present && obs.cli_version.status === 0 && authOk) {
       obs.dispatch = await relayRun({ relay, repo, env }, [...flags, '--timeout', '5m', '--out-dir', join(outDir, 'dispatch')], noop);
@@ -1309,6 +1311,36 @@ export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = n
     process.off('SIGTERM', onSignal);
     process.off('exit', stopActiveRelays);
   }
+}
+
+/** The roles a delegated planning participant can be configured for (the wave manifest's `review_routes`, owner-approved with the plan). */
+export const PLAN_ROLES = Object.freeze(['planner', 'plan_challenger']);
+
+/**
+ * ASTF-141 (BRD 4.3, 17.7): the route of a DELEGATED planner or planning challenger. The configured routes of `role` are tried in order through the
+ * existing PLAN carrier probe (a real read-only relay dispatch of that provider and model); the first whose dispatch passes is the route. A
+ * challenger is never the host's own model; any route but the paired provider's is a degraded carrier (the frozen acknowledgement still applies).
+ * None -> `no_eligible_route`, each route with its reason: the debate requirement is unchanged. The HOST model's own availability is outside this:
+ * an interactive session whose model is unavailable cannot run at all, and nothing here replaces it. `exclude` names routes that failed mid-debate.
+ */
+export async function planRoute({ routes, role, host, repo, outDir, relays, exclude = [], clis = {}, busyTimeout, probeTimeout, probe = runProbe }) {
+  if (!PLAN_ROLES.includes(role)) throw Object.assign(new Error(`plan-route --role is ${PLAN_ROLES.join(' or ')}`), { usage: true });
+  const hostProvider = canonicalProvider(host), tried = [];
+  const list = routes.filter((r) => r.role === role);
+  for (const [i, r] of list.entries()) {
+    const id = `${r.provider}:${r.model}`;
+    const why = exclude.includes(id) ? 'failed earlier in this planning (excluded)'
+      : role === 'plan_challenger' && sameReviewer(id, host) ? 'the host\'s own model: not an independent challenger'
+        : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
+    if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
+    const res = await probe({ relay: relays[r.provider], repo, outDir: join(outDir, `${role}-${i + 1}-${randomUUID().slice(0, 8)}`), carrier: r.provider, model: r.model, cli: clis[r.provider] ?? null,
+      ...(busyTimeout ? { busyTimeout } : {}), ...(probeTimeout ? { probeTimeout } : {}) });
+    const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
+    if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
+    return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
+      degraded: role === 'plan_challenger' && r.provider !== PAIRED[hostProvider], codex_route: res.codex_route, tried };
+  }
+  return { ok: false, role, code: 'no_eligible_route', tried: list.length ? tried : [{ route: null, outcome: 'ineligible', why: `no configured ${role} route` }] };
 }
 
 // eslint-disable-next-line no-control-regex
@@ -1375,6 +1407,8 @@ const WORKER_RULES = [
   'Run only the test files listed under Required tests, never the whole suite, unless the brief says so.',
   'Never print or store a home directory path, user name or email address in any repository file.',
 ];
+/** ASTF-134: only a security-policy-2 run takes builder declarations (engine-security-decl.mjs); every other brief stays byte-identical. */
+const SECURITY_DECLARATION_RULE = 'If your change introduces or changes a trust boundary (a route, an input, an auth path, a data store), declare it in your report under "security": { "surfaces": [{ "boundary_id", "kind", "path", "principals" }], "classifications": [...], "controls": [...] }. A declaration only adds; an independent reviewer judges it against the code.';
 
 const REPORT_EXAMPLE = [
   '```ship-ticket-report',
@@ -1513,7 +1547,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   section('Reuse inventory', reuseLines(recon));
   section('Acceptance ids', bullets(f.acceptance.map(code), 'none'));
   section('Notes', notes && String(notes).trim() ? quote(normalise(notes).trim()) : ['none']);
-  section('Worker rules', bullets(WORKER_RULES, ''));
+  section('Worker rules', bullets(dag?.config?.securityPolicy === 2 ? [...WORKER_RULES, SECURITY_DECLARATION_RULE] : WORKER_RULES, ''));
   section('Report block', [
     'End your final message with one fenced block like this, with exactly these four keys.',
     'Each test is a command and `pass` or `fail`. List the failing specs you saw in `red_seen`.',
@@ -1721,7 +1755,16 @@ export function main(argv) {
       return runProbe({ relay: resolve(opts.relay), repo: resolve(opts.repo), outDir: resolve(opts['out-dir']), carrier, cli: opts.cli ?? null, busyTimeout: opts['busy-timeout'] ?? '30s', probeTimeout: opts['probe-timeout'] ?? '20m' })
         .then((r) => { process.stdout.write(`${JSON.stringify(r)}\n`); return r.ok ? 0 : 1; });
     }
-    throw Object.assign(new Error('usage: brief.mjs plan-digest --plan <plan.md> | brief.mjs start-check --plan <plan.md> --run-id <id> [--repo <dir>] | brief.mjs debate-check --plan <plan.md> --bundle <dir> --repo <dir> | brief.mjs debate-serialize --attestation <json> | brief.mjs debate-serialize --dispositions <json> | brief.mjs debate-retain --plan <plan.md> --bundle <dir> --repo <dir> | brief.mjs debate-probe --relay <relay.mjs> --repo <dir> --out-dir <dir> [--carrier codex|claude] [--cli <bin>] [--busy-timeout <dur>] [--probe-timeout <dur>] | brief.mjs build --dag <dag.json> --node <id> --plan <plan.md> [--recon <json>] [--notes <file>] [--t0 <repo>/.ship-ticket/t0.json] [--test-kinds <require.json>] --out <file> | brief.mjs lint <brief>'), { usage: true });
+    if (command === 'plan-route') {
+      const { opts, positional } = parseFlags(rest, ['manifest', 'role', 'host', 'repo', 'out-dir', 'codex-relay', 'claude-relay', 'codex-cli', 'claude-cli', 'exclude', 'busy-timeout', 'probe-timeout']);
+      if (!opts.manifest || !opts.role || !opts.host || !opts.repo || !opts['out-dir'] || positional.length) throw Object.assign(new Error('plan-route needs --manifest, --role, --host, --repo and --out-dir'), { usage: true });
+      const routes = readJson(opts.manifest, 'manifest')?.review_routes ?? [];
+      const named = (suffix) => Object.fromEntries(['codex', 'claude'].filter((p) => opts[`${p}-${suffix}`]).map((p) => [p, resolve(opts[`${p}-${suffix}`])]));
+      return planRoute({ routes: Array.isArray(routes) ? routes : [], role: opts.role, host: opts.host, repo: resolve(opts.repo), outDir: resolve(opts['out-dir']), relays: named('relay'), clis: named('cli'),
+        exclude: (opts.exclude ?? '').split(',').filter(Boolean), busyTimeout: opts['busy-timeout'], probeTimeout: opts['probe-timeout'] })
+        .then((r) => { process.stdout.write(`${JSON.stringify(r)}\n`); return r.ok ? 0 : 1; });
+    }
+    throw Object.assign(new Error('usage: brief.mjs plan-digest --plan <plan.md> | brief.mjs start-check --plan <plan.md> --run-id <id> [--repo <dir>] | brief.mjs debate-check --plan <plan.md> --bundle <dir> --repo <dir> | brief.mjs debate-serialize --attestation <json> | brief.mjs debate-serialize --dispositions <json> | brief.mjs debate-retain --plan <plan.md> --bundle <dir> --repo <dir> | brief.mjs debate-probe --relay <relay.mjs> --repo <dir> --out-dir <dir> [--carrier codex|claude] [--cli <bin>] [--busy-timeout <dur>] [--probe-timeout <dur>] | brief.mjs plan-route --manifest <wave.json> --role planner|plan_challenger --host <provider:model> --repo <dir> --out-dir <dir> [--codex-relay <relay.mjs>] [--claude-relay <relay.mjs>] [--exclude <provider:model,..>] | brief.mjs build --dag <dag.json> --node <id> --plan <plan.md> [--recon <json>] [--notes <file>] [--t0 <repo>/.ship-ticket/t0.json] [--test-kinds <require.json>] --out <file> | brief.mjs lint <brief>'), { usage: true });
   } catch (err) {
     if (!err.briefError && !err.usage) throw err;
     if (command === 'start-check' && /^plan_invalid/.test(err.message)) {

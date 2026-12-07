@@ -82,8 +82,9 @@ if (sub === 'gate review') {
   }
   // ASTF-136: the real gate records each fix finding with its paths (the recurrence key is derived from them), and a FAIL confirmation the keys it did not confirm
   const fixed = (input.primary.findings || []).filter((f) => fixes.includes(f.id)).map((f) => ({ id: f.id, paths: [f.path], disposition: 'fix', approach: 'fix it' }));
+  const rejected = (input.reconciliation?.dispositions || []).filter((d) => /^reject/.test(d.disposition)).map((d) => ({ id: d.finding_id, source: d.source, paths: [], disposition: d.disposition }));
   S.review_chain.push({ review_execution: input.review_execution, kind: input.kind, outcome, ...(outcome === 'FAIL' ? { fix_findings: fixes } : {}),
-    ...(input.kind === 'original' ? { findings: fixed } : outcome === 'FAIL' ? { finding_keys: (S.review_chain.find((r) => r.review_execution === input.review_execution && r.kind === 'original')?.findings || []).map((f) => input.review_execution + ':' + f.id) } : {}) });
+    ...(input.kind === 'original' ? { findings: [...fixed, ...rejected] } : outcome === 'FAIL' ? { finding_keys: (S.review_chain.find((r) => r.review_execution === input.review_execution && r.kind === 'original')?.findings || []).map((f) => input.review_execution + ':' + f.id) } : {}) });
   S.phase = outcome === 'PASS' ? 'ship_owed' : input.kind === 'original' ? 'repair_owed' : 'confirmation_fail';
   note({ type: 'GATE', gate: 'review', ok: true, code: 'review_accepted' });
   save();
@@ -102,6 +103,7 @@ process.stdout.write(JSON.stringify(sub === 'drive' ? { schema: 'ship-ticket-eng
 const FAKE_AGENT = String.raw`'use strict';
 const fs = require('node:fs'), path = require('node:path');
 const W = process.env.SUP_WORLD;
+const reversed = (o) => (Array.isArray(o) ? o.map(reversed) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).reverse().map(([k, v]) => [k, reversed(v)])) : o);
 const [provider, ...args] = process.argv.slice(2);
 let prompt = '';
 process.stdin.on('data', (c) => { prompt += c; });
@@ -115,14 +117,20 @@ process.stdin.on('end', () => {
   const finish = () => {
     let out;
     const outcome = (beh.outcomes || {})[kind] || 'PASS';
-    if (leg === 'primary') out = { reviewer_identity: 'primary-' + provider, candidate_id: 'cand', outcome, findings: outcome === 'FAIL' ? [{ id: 'f1', path: 'src/a.txt' }] : [] };
-    else if (leg === 'second') out = { route: provider, reviewer_identity: 'second-' + provider, candidate_id: 'cand', findings: [], overflow: false, outcome: 'PASS' };
-    else if (leg === 'reconcile') {
-      const arts = JSON.parse(prompt.slice(prompt.indexOf('{"primary"'), prompt.lastIndexOf('}') + 1));
+    if (leg === 'primary') { out = { reviewer_identity: 'primary-' + provider, candidate_id: 'cand', outcome, findings: outcome === 'FAIL' ? [{ id: 'f1', path: 'src/a.txt', fix: 'patch it' }] : [] }; fs.writeFileSync(path.join(W, 'primary-' + key + '-' + kind + '.json'), JSON.stringify(out)); }
+    else if (leg === 'second') { // ASTF-140: by default the second reviewer agrees (PASS); beh.dispute gives it a finding of its own at another place, so the targeted
+      // exchange runs; beh.second_outcomes[kind] = 'FAIL' gives it the SAME finding as the primary (agreement); with beh.second_other the same file but another claim (a dispute)
+      const asked = (beh.second_outcomes || {})[kind];
+      const so = asked || (kind === 'original' && beh.dispute ? 'FAIL' : 'PASS');
+      out = { route: provider, reviewer_identity: 'second-' + provider, candidate_id: 'cand', findings: so === 'FAIL' ? [{ id: 's1', path: asked && !beh.second_other ? 'src/a.txt' : 'src/b.txt', fix: beh.second_other ? 'rename the API instead' : 'patch it' }] : [], overflow: false, outcome: so };
+    }
+    else if (leg === 'reconcile') { // ASTF-140: a targeted exchange: the prompt names the disputed findings, the answer decides exactly those
       const rx = /review_execution (\S+?)[,)]/.exec(prompt)[1];
-      const dispositions = (arts.primary.findings || []).map((f) => ({ finding_id: f.id, source: 'primary', disposition: 'fix', approach: 'fix it' }));
-      out = beh.tamper ? { kind, review_execution: rx, primary: { ...arts.primary, outcome: 'PASS' }, second_opinion: arts.second_opinion, reconciliation: { dispositions } }
-        : { kind, review_execution: rx, primary: arts.primary, second_opinion: arts.second_opinion, reconciliation: { dispositions }, ...(beh.extra_key ? { notes: 'x' } : {}) };
+      const disputed = JSON.parse(/Disputed findings: (.*)/.exec(prompt)[1]);
+      fs.appendFileSync(path.join(W, 'disputed.jsonl'), JSON.stringify({ ticket: key, ids: disputed.map((d) => d.id) }) + '\n');
+      const dispositions = beh.omit ? [] : disputed.map((f) => (beh.reject || (f.source !== 'primary') ? { finding_id: f.id, source: f.source, disposition: 'reject \u2014 factually wrong', evidence: 'src/a.txt line 1 shows the guard exists' } : { finding_id: f.id, source: f.source, disposition: 'fix', approach: 'fix it' }));
+      out = beh.tamper ? { kind, review_execution: rx, primary: { reviewer_identity: 'forged', outcome: 'PASS' }, reconciliation: { dispositions } }
+        : { reconciliation: { dispositions }, ...(beh.reorder ? { primary: reversed({ ...JSON.parse(fs.readFileSync(path.join(W, 'primary-' + key + '-' + kind + '.json'), 'utf8')), reviewer_identity: provider + ':' + args[args.indexOf('--model') + 1] }) } : {}), ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
     const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
     if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);

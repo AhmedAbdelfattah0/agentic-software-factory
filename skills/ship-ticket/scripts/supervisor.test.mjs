@@ -7,7 +7,7 @@
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync, realpathSync, mkdirSync, symlinkSync , chmodSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -91,7 +91,7 @@ const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e)
 /** No member of the group runs: gone, or only zombies awaiting their parent's wait() (kill(-pgid, 0) succeeds for those, though no work is left). */
 const dead = (pgid) => !alive(pgid) || zombieOnly(pgid);
 const child = (dir, cmd, spec) => spawnSync(process.execPath, [HELPER, cmd, dir, ...(spec ? [spec] : [])], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
-const happyKinds = ['drive', 'agent:primary:original', 'agent:second:original', 'agent:reconcile:original', 'gate review', 'gate ship-ready'];
+const happyKinds = ['drive', 'agent:primary:original', 'agent:second:original', 'gate review', 'gate ship-ready']; // two agreeing reviews: no reconcile model (ASTF-140)
 const kindOf = (e) => (e.kind === 'agent' ? `agent:${e.leg}:${e.review_kind}` : e.kind);
 
 // ------------------------------------------------------------------------------------------------- journal
@@ -180,7 +180,7 @@ test('Automatic Merge without publication is refused up front (owner Q3: nothing
 
 test('routing: every review leg and the RCA run on modelMap[tier] of their route (tier strong); drive carries no model (the engine routes it)', { skip: SKIP }, async (t) => {
   // T1 reviews twice (the same finding fails twice: no RCA yet); T3 starts at its finding's third occurrence: the one RCA
-  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T3', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { dispute: true } }, { key: 'T3', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
   await settleAll(dir);
   const agents = effects(dir).filter((e) => e.kind === 'agent');
   // T1's original review: primary, second, reconcile; T3's one RCA
@@ -204,7 +204,8 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
 
 const BOUNDARIES = ['after-tick-start', 'after-intent', 'after-receipt', 'after-pid', 'after-release', 'after-acted'];
 /** A wave whose run reaches every op kind: T1 drive -> review (FAIL) -> repair drive -> confirmation (FAIL) -> RCA -> gate rca; T2 the PASS path to gate ship-ready. */
-const FULL = () => [{ key: 'T1', behaviour: { outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: RCA_REPLY } }, { key: 'T2' }];
+// T1 has a disputed finding (the targeted exchange runs, ASTF-140); T2's reviewers agree (no reconcile model)
+const FULL = () => [{ key: 'T1', behaviour: { dispute: true, outcomes: { original: 'FAIL', confirmation: 'FAIL' }, rca: RCA_REPLY } }, { key: 'T2' }];
 const tally = (dir) => { const m = {}; for (const e of effects(dir)) { const k = `${e.ticket}:${kindOf(e)}`; m[k] = (m[k] ?? 0) + 1; } return m; };
 /** Kill the supervisor at hit 1..maxHit of every act boundary of a full wave (every hit when maxHit is Infinity); `also` adds {boundary: [hit, op]}. */
 async function actBoundarySweep(t, maxHit, also = {}) {
@@ -278,9 +279,9 @@ test('a review in flight at session loss is collected exactly once from its rece
   const mid = await tick(opts(dir), worldDeps(dir));
   assert.equal(mid.out.tickets.T1?.skipped, 'op_live', 'no new effect while the review is live');
   // later sessions: the one that releases the collect (`gate review`, a detached launch) dies before recording it.
-  // only these hooked sessions count release hits: the reconcile leg's release is hit 1, the collect's hit 2.
+  // only these hooked sessions count release hits: with no reconcile model (two agreeing reviews, ASTF-140) the collect's release is hit 1.
   let killed = false;
-  for (let i = 0; i < 10 && !killed; i++) { await waitLive(dir); killed = child(dir, 'tick', 'after-release:2 kill').signal === 'SIGKILL'; }
+  for (let i = 0; i < 10 && !killed; i++) { await waitLive(dir); killed = child(dir, 'tick', 'after-release:1 kill').signal === 'SIGKILL'; }
   assert.ok(killed, 'a session died between releasing gate review and its record');
   const c = journal(dir).ops['rtest:T1:review:rx-1'];
   assert.equal(c.state, 'intent', 'released, pid persisted, never recorded');
@@ -685,6 +686,27 @@ test('ASTF-137 e2e (real engine): a unit FAIL -> its finding-bound repair (drive
   await w.run(() => true, 1);
 });
 
+test('ASTF-140 on ASTF-137 (real engine): a finding rejected by a UNIT review is re-assessed by the unit confirmation, which is told what the rejection rested on', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } });
+  await w.run(() => Boolean(w.evidence()), 12);
+  const primary = primaryReview(w.evidence(), { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }, { id: 'F2', severity: 'minor', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
+  w.art('primary-original', primary);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: w.stamp(primary), reconciliation: { dispositions: [
+    { finding_id: 'F1', source: 'primary', disposition: 'fix', distinct: true, evidence: 'no earlier finding here', approach: 'patch the writer' },
+    { finding_id: 'F2', source: 'primary', disposition: 'reject \u2014 factually wrong', evidence: 'the seed on line 1 already covers it' }] } });
+  await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: w.evidence(), checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed',
+    revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: true, evidence: 'the seed is unchanged' }] });
+  await w.run(() => w.chain().some((r) => r.kind === 'confirmation'), 20);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'PASS']]);
+  assert.deepEqual(w.chain().at(-1).revalidated_rejections, [{ key: 'primary:F2', holds: true }]);
+  const leg = Object.values(w.J().ops).find((o) => /:uconfirmation\.u1\.primary:/.test(o.op_id));
+  assert.match(readFileSync(leg.files.prompt, 'utf8'), /"rested_on":"the seed on line 1 already covers it"/);
+  assert.match(readFileSync(leg.files.prompt, 'utf8'), /"claim":\{"id":"F2","severity":"minor","path":"src\/a\.txt"\}/, 'what the rejected finding claimed');
+  await w.run(() => true, 1);
+});
+
 // the unit's RCA -> remedy -> release, through the supervisor (a unit-only run: no review has frozen the work, so no generation is recorded)
 async function unitRca(t) {
   const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } }, remedy: { write: { 'src/a.txt': 'the different approach' } }, halfway: { write: { 'src/a.txt': 'half of the remedy' }, exit: 1 } }); // halfway: writes, then the provider fails
@@ -761,6 +783,53 @@ test('ASTF-137 e2e (real engine): a remedy that FAILED after editing is recovere
   await w.run(() => true, 1);
 });
 
+test('ASTF-141 e2e (real engine): an unavailable diagnosis route falls back to the configured alternate, and the RCA is recorded once', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } }, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
+  await w.run(() => Boolean(w.evidence()), 12);
+  const fail = stampedFail(w.evidence());
+  w.art('primary-original', fail.primary);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'urx-u1-1', primary: fail.stamped, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'the reconciler\'s reason', distinct: true, approach: 'patch the writer' }] } });
+  w.art('rca-rca', { cause: 'the writer patched the symptom: the fixture seeds stale data', evidence: ['urx-u1-1:F1 failed its unit review and its confirmation: the patch to the writer did not hold'],
+    remedy: 'reseed the fixture where the value is produced instead of patching the writer', verification: 'the unit check passes after the reseed', paths: ['src/a.txt'], path: 'succession' });
+  await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: w.evidence(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
+  await w.run(() => w.chain().some((r) => r.kind === 'confirmation'), 24);
+  w.down('claude-strong-x');
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'rcarec' && o.state === 'recorded'), 30);
+  assert.deepEqual(w.launches().filter((l) => l.startsWith('rca')), ['rca rca claude:claude-strong-x', 'rca rca claude:claude-strong-y']);
+  assert.equal(w.S().repairs.filter((r) => r.kind === 'rca').length, 1, 'one remedy');
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): every writer route down -> the ticket waits (not stalled, not Blocked) and the run builds once the route is back', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => now;
+  writeFileSync(join(w.fx.root, 'down.json'), JSON.stringify(['claude-build-5']));
+  const r = await w.run((J, x) => x.out.tickets['T-1']?.parked === 'route_unavailable', 12);
+  assert.ok(r.out.tickets['T-1'].retry_after_ms > 0);
+  assert.equal(w.J().blocked['T-1'], undefined);
+  // the `run` entry keeps waiting on it: a cooling route is never reported as a stall
+  let sleeps = 0; const sleep = async () => { if (++sleeps > 8) throw new Error('STILL_WAITING'); };
+  const SUPERVISOR = await w.fx.runModule('supervisor.mjs');
+  await assert.rejects(SUPERVISOR.run(w.o, { ...w.deps, sleep, runPaceMs: 0 }), /STILL_WAITING/);
+  writeFileSync(join(w.fx.root, 'down.json'), '[]');
+  now += 2 * 60 * 60 * 1000;
+  w.fx.editState((S) => { for (const a of S.attempts) a.unavailable_at -= 60 * 60 * 1000; });
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.equal(readFileSync(join(w.fx.root, 'launches.log'), 'utf8').trim().split('\n').length, 2, 'one launch while down, one after');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): the builder of a risky unit takes the strong route that still leaves a cross-provider review pair', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { riskLabels: ['shared-contract'], modelMap: { strong: ['claude-strong-x', { provider: 'codex', model: 'codex-b' }], inherit: 'claude-build-5' } }, { complexity: 'high' });
+  const codex = join(w.fx.root, 'bin', 'codex');
+  writeFileSync(codex, `#!/bin/sh\nif [ "$1" = "login" ]; then echo "Logged in using ChatGPT"; exit 0; fi\ncat >/dev/null\nmkdir -p src && printf a1 > src/a.txt\necho '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'\n`);
+  chmodSync(codex, 0o755);
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.deepEqual(w.S().builders.map((b) => b.identity), ['codex:codex-b'], 'building on claude-strong-x would have left no cross-provider pair');
+});
+
 test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a second opinion on another provider (both dispatched by the supervisor, reconciled, gated by gate unit-review)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, { riskLabels: ['shared-contract'] }); // a ticket-level label: the unit is risky without routing its builder to the review tier
   await w.run(() => Boolean(w.evidence()), 12);
@@ -776,12 +845,49 @@ test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a 
   await w.run(() => true, 1);
 });
 
-test('ASTF-137: a node-risky unit whose builder is routed to the review tier is stopped BEFORE any reviewer runs (no independent route until ASTF-141); the run is not wasted', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-141: a node-risky unit built on the review tier with no second strong route is reported exhausted BEFORE any reviewer runs, naming the route', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, {}, { risk: ['shared-contract'] });
   await w.run((J) => Boolean(J.blocked['T-1']), 12);
   assert.equal(w.J().blocked['T-1'].code, 'reviewer_is_builder');
-  assert.match(w.J().blocked['T-1'].reason, /ASTF-141/);
+  assert.match(w.J().blocked['T-1'].reason, /claude:claude-strong-x: built this run/);
   assert.equal(Object.values(w.J().ops).filter((o) => /ureview/.test(o.op_id)).length, 0, 'no reviewer agent was launched');
+});
+
+test('ASTF-141 e2e (real engine): a HIGH-RISK node is built on one strong route and its unit AND final review run on the other, with a distinct second opinion', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, { risk: ['shared-contract'] });
+  await w.run(() => Boolean(w.evidence()), 12);
+  assert.deepEqual(w.S().builders.map((b) => b.identity), ['claude:claude-strong-x'], 'the risky builder keeps the strong tier');
+  const second = (id) => ({ ...secondOpinion(id), route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' });
+  const id = w.evidence();
+  w.art('primary-original', unitPrimary(id)); w.art('second-original', secondOpinion(id));
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 24);
+  const cand = w.fx.candidate();
+  w.art('primary-original', primaryReview(cand)); w.art('second-original', secondOpinion(cand));
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 24);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.chain().map((r) => [r.outcome, r.reviewer_identity, r.second_opinion_identity]), [['PASS', 'claude:claude-strong-y', 'codex:codex-strong-5']]);
+  assert.deepEqual(w.S().review_chain.map((r) => [r.outcome, r.reviewer_identity]), [['PASS', 'claude:claude-strong-y']]);
+  assert.deepEqual(w.launches().sort(), ['primary original claude:claude-strong-y', 'primary original claude:claude-strong-y', 'second original codex:codex-strong-5', 'second original codex:codex-strong-5'], 'no builder reviewed, and nothing launched twice');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-141 e2e (real engine): an unavailable preferred reviewer falls back to the configured alternate; with every route down the review waits (no Block) and resumes on the preferred one, with no duplicate effect', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t, {}, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
+  let now = Date.now(); w.deps.now = () => now;
+  await w.run(() => Boolean(w.evidence()), 12);
+  const id = w.evidence();
+  w.down('claude-strong-x', 'claude-strong-y');
+  w.art('primary-original', unitPrimary(id));
+  await w.run((J, r) => r.out.tickets['T-1']?.parked === 'provider_failed', 12);
+  assert.deepEqual(w.launches(), ['primary original claude:claude-strong-x', 'primary original claude:claude-strong-y'], 'preferred, then the alternate, then wait');
+  await w.run(() => true, 1);
+  assert.equal(w.launches().length, 2, 'no launch while every route cools');
+  assert.equal(w.J().blocked['T-1'], undefined);
+  w.down(); now += 3 * 60 * 1000; // the provider is back
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
+  assert.deepEqual(w.launches().slice(2), ['primary original claude:claude-strong-x'], 'the preferred route is used again');
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome]), [['original', 'PASS']]);
+  await w.run(() => true, 1);
 });
 
 test('ASTF-137: a long ticket and unit name never exceed a file name limit (the journal keeps the full op id)', () => {
@@ -1613,12 +1719,16 @@ function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { or
     const leg = /leg (\\w+)/.exec(p)?.[1] || 'rca', kind = /# ship-ticket (\\w+) review/.exec(p)?.[1] || 'rca';
     const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
     const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
+    const model = process.argv[3];
+    fs.appendFileSync(${JSON.stringify(arts)} + '/launches.log', leg + ' ' + kind + ' ' + process.argv[2] + ':' + model + '\\n');
+    let down = []; try { down = JSON.parse(fs.readFileSync(${JSON.stringify(arts)} + '/down.json', 'utf8')); } catch {}
+    if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\\n'); process.exit(3); }
     // each provider's final-message shape (the second opinion runs on the manifest's codex route)
     process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
       : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
-    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false }) };
+    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider, plan.model], shell: false }) };
   const o = { manifestPath: join(fx.root, 'W-R.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(o.stateDir, 'W-R', 'journal.json'), 'utf8'));
   const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
@@ -1634,7 +1744,9 @@ function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { or
     }
     throw new Error(`not reached: ${JSON.stringify({ gates: S().events.filter((e) => e.type === 'GATE'), chain: S().review_chain, blocked: J().blocked, last: lastOut, ops: Object.values(J().ops).map((x) => [x.op_id, x.state, x.result, x.last_probe]) })}`);
   };
-  return { fx, deps, o, J, S, art, run };
+  const launches = () => { try { return readFileSync(join(arts, 'launches.log'), 'utf8').trim().split('\n'); } catch { return []; } };
+  const down = (...models) => art('down', models);
+  return { fx, deps, o, J, S, art, run, launches, down, manifest };
 }
 const lockOf = (fx) => acquireLock({ lockFile: fx.lockFile(), runId: 'run-1', repoRoot: fx.repo, ticket: 'T-1' });
 
@@ -1840,7 +1952,7 @@ test('second opinion provenance: a launched model that differs from the requeste
 });
 
 test('ASTF-128: the primary reviewer identity is stamped from its launch, never its own text; a served-model mismatch refuses before the gate; initial prompts carry no peer findings', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]);
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { dispute: true } }]);
   const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
   const prim = J.ops['rtest:T1:review.primary:rx-1'];
@@ -2005,7 +2117,7 @@ test('ASTF-147 (BRD 17.9, 21.5): a slot holder whose worktree vanishes (its ops 
 });
 
 test('ASTF-147 U-30: a reconciler that fails once is retried, reaches SHIP_READY, and the recovery is recorded', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { fail_reconcile: 'once' } }]);
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { dispute: true, fail_reconcile: 'once' } }]);
   let now = 1e12; const over = { now: () => now };
   const first = await settleAll(dir, over);
   assert.equal(first.blocked.T1, undefined);
@@ -2106,16 +2218,30 @@ test('provenance: a reported model name the telemetry sanitizer would drop is a 
   }
 });
 
+test('ASTF-141: a usable second opinion never pins the review to an unavailable primary; another independent pair finishes it', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { fail_primary: 'once' } }], { routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-b' }, FABLE_ROUTE] });
+  const S = readState(dir, 'T1'); S.config.modelMap.strong = ['claude-strong-x', { provider: 'codex', model: 'codex-b' }]; writeState(dir, 'T1', S);
+  const now = 1e12;
+  assert.ok((await settleAll(dir, { now: () => now })).ship_ready.T1, 'finished while the preferred primary still cools');
+  const legs = effects(dir).filter((e) => e.kind === 'agent' && e.leg !== 'reconcile').map((e) => `${e.leg} ${e.provider}`);
+  assert.deepEqual(legs.sort(), ['primary claude', 'primary codex', 'second claude', 'second codex']);
+});
+
 test('an unmapped builder tier (provider-default) of a reviewer provider Blocks the ticket before any review leg, naming the fix', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2', phase: 'review_owed' }, { key: 'T3' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   for (const [k, b] of [['T1', 'claude:provider-default'], ['T2', 'codex:provider-default']]) { const S = readState(dir, k); S.builders = [b]; writeState(dir, k, S); }
   const J = await settleAll(dir);
-  for (const k of ['T1', 'T2']) {
-    assert.equal(J.blocked[k]?.code, 'reviewer_independence_unmapped_builder', k);
-    assert.match(J.blocked[k].reason, /modelMap/);
-    assert.equal(count(dir, (e) => e.ticket === k && e.kind === 'agent'), 0, `${k}: no review leg ran`);
-  }
+  assert.equal(J.blocked.T1?.code, 'reviewer_independence_unmapped_builder');
+  assert.match(J.blocked.T1.reason, /modelMap/);
+  assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent'), 0, 'T1: no review leg ran');
+  // ASTF-141: an eligible configured alternate takes the ineligible first route's place
+  assert.ok(J.ship_ready.T2, 'T2 is reviewed by the eligible alternate');
+  assert.equal(count(dir, (e) => e.ticket === 'T2' && e.kind === 'agent' && e.provider === 'codex'), 0);
   assert.ok(J.ship_ready.T3);
+  const only = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE] });
+  const So = readState(only, 'T1'); So.builders = ['codex:provider-default']; writeState(only, 'T1', So);
+  assert.equal((await settleAll(only)).blocked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
+  assert.equal(count(only, (e) => e.kind === 'agent'), 0);
   // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
   const S2 = readState(dir2, 'T1'); S2.builders = ['codex:provider-default']; writeState(dir2, 'T1', S2);
@@ -2203,6 +2329,7 @@ test('ASTF-144: an approved run with no engine state is initialized by the tick,
   assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'the initialized run proceeds to its BUILD drive');
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'still one init');
   assert.deepEqual(J().blocked, {});
+  await waitOps(); // that tick launched the reviews; teardown must not race their writes
 });
 
 test('ASTF-144: a crash at the init boundary and a restart still yield exactly one initialized run', { skip: SKIP, timeout: 300000 }, async (t) => {
@@ -2408,31 +2535,31 @@ test('ASTF-139 supervised: an explicit low + STANDARD task launches ONE reviewer
   assert.equal(J.ops['rtest:T1:review.second:rx-1'], undefined);
 });
 
-test('ASTF-139 supervised: anything not explicitly low + STANDARD launches both reviewers and a reconcile leg (no classification, medium, ELEVATED)', { skip: SKIP }, async (t) => {
+test('ASTF-139 supervised: anything not explicitly low + STANDARD launches both reviewers (no classification, medium, ELEVATED); a clean agreement launches no reconcile model (ASTF-140)', { skip: SKIP }, async (t) => {
   for (const o of [{ cx: 'medium' }, { severity: 'ELEVATED' }, { cx: 'high' }]) {
     const { dir } = classedWorld(t, o);
     const J = await settleAll(dir);
     assert.ok(J.ship_ready.T1, JSON.stringify(o) + JSON.stringify(J.blocked));
-    assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original'], JSON.stringify(o));
+    assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original'], JSON.stringify(o));
   }
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }]); // a run with no recorded classification: the full treatment
   assert.ok((await settleAll(dir)).ship_ready.T1);
-  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
 });
 
 test('ASTF-139 supervised: a change that reclassifies the task up before review launches both reviewers (the raise updates the obligations)', { skip: SKIP }, async (t) => {
-  const { dir, wt } = classedWorld(t, { decl: true });
+  const { dir, wt } = classedWorld(t, { decl: true, });
   mkdirSync(join(wt, 'src/auth'), { recursive: true }); writeFileSync(join(wt, 'src/auth/guard.txt'), 'g'); // a declared sensitive path changed
   const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
-  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
 });
 
 test('ASTF-139 supervised: a sensitivity fact the engine holds (a risk label) keeps the second reviewer even when the plan records low', { skip: SKIP }, async (t) => {
-  const { dir } = classedWorld(t);
+  const { dir } = classedWorld(t, { });
   writeState(dir, 'T1', { ...readState(dir, 'T1'), risk_labels: ['auth'] });
   assert.ok((await settleAll(dir)).ship_ready.T1);
-  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
 });
 
 test('ASTF-139 supervised: a duplicate reviewer model is refused before ANY launch when two reviews are owed, and is moot for one', { skip: SKIP }, async (t) => {
@@ -2534,4 +2661,108 @@ test('ASTF-148: a descendant group that exits between the scan that found it and
   await tickUntilRecorded(dir, clock, over, a1.op_id, 'the cancel completed despite the vanished descendant group');
   assert.ok(dead(a1.pgid));
   assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
+});
+
+test('ASTF-171: a crashed RCA call is made again; a repeat is a recorded Factory defect, never an unresolved op', { skip: SKIP }, async (t) => {
+  const crash = () => Object.assign(new Error('factory_fault: crashed'), { code: 'factory_fault', fault: { error: 'TypeError', frames: ['gate.mjs:1'] } });
+  const make = () => world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  let calls = 0;
+  const J = await settleAll(make(), { rca: async () => { calls += 1; if (calls === 1) throw crash(); return { repair: 'rca-x' }; } });
+  assert.equal(calls, 2);
+  assert.equal(J.blocked.T1, undefined);
+  const J2 = await settleAll(make(), { rca: async () => { throw crash(); } });
+  assert.equal(J2.blocked.T1.code, 'factory_defect');
+  assert.deepEqual(Object.values(J2.defects).map((d) => [d.confidence, d.tracking, d.occurrences]), [['confirmed', 'pending', 2]]);
+});
+
+// ------------------------------------------------------------------------------------------------- ASTF-140: deterministic agreement, targeted debate only for disputes
+
+const disputedIds = (dir) => { try { return readFileSync(join(dir, 'disputed.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l).ids); } catch { return []; } };
+const cls140 = (t, behaviour) => classedWorld(t, { cx: 'medium', behaviour });
+
+test('ASTF-140: two clean reviews launch NO reconcile model (two launches, never three) and the review is accepted', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, {});
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
+  assert.equal(J.ops['rtest:T1:review.reconcile:rx-1'], undefined, 'no reconcile op was ever created');
+  assert.deepEqual(disputedIds(dir), []);
+});
+
+test('ASTF-140: a finding both reviewers raise identically is AGREED deterministically (no model), keeps both reviewers\' evidence and the reviewers\' own fix as its approach, and is repaired and confirmed', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { outcomes: { original: 'FAIL', confirmation: 'PASS' }, second_outcomes: { original: 'FAIL' } });
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.ok(!agentLegs(dir).includes('reconcile:original'), JSON.stringify(agentLegs(dir)));
+  const input = JSON.parse(readFileSync(J.ops['rtest:T1:review:rx-1'].files.input, 'utf8'));
+  assert.deepEqual(input.reconciliation.dispositions.map((d) => [d.finding_id, d.source, d.disposition]).sort(), [['f1', 'primary', 'fix'], ['s1', 'codex:codex-strong-5', 'fix']]);
+  assert.equal(input.primary.findings[0].id, 'f1', 'the original findings are carried unchanged');
+  assert.equal(input.second_opinion.findings[0].id, 's1');
+  assert.ok(agentLegs(dir).includes('primary:confirmation'), 'the agreed fix went through the existing repair and confirmation');
+});
+
+test('ASTF-140: a material disagreement gets ONE targeted exchange that decides exactly the disputed findings, with evidence', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { dispute: true }); // the second reviewer raises s1 elsewhere, the primary passes
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original'], 'exactly one exchange');
+  assert.deepEqual(disputedIds(dir), [['s1']]);
+  const prompt = readFileSync(J.ops['rtest:T1:review.reconcile:rx-1'].files.prompt, 'utf8');
+  assert.match(prompt, /Decide ONLY the disputed findings/);
+  assert.doesNotMatch(prompt, /reviewed_paths":null,"reasoned_exclusions":null.*"findings"/, 'the reviews are not repeated');
+  const input = JSON.parse(readFileSync(J.ops['rtest:T1:review:rx-1'].files.input, 'utf8'));
+  const row = input.reconciliation.dispositions.find((d) => d.finding_id === 's1');
+  assert.match(row.disposition, /^reject/);
+  assert.ok(row.evidence, 'a rejection carries its evidence');
+});
+
+test('ASTF-140: an exchange that leaves a disputed finding undecided is refused (the ticket alone is Blocked); nothing reaches the gate', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { dispute: true, omit: true });
+  const J = await settleAll(dir);
+  assert.equal(J.blocked.T1?.code, 'review_input_invalid', JSON.stringify(J.blocked));
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 0);
+});
+
+test('ASTF-140 (ASTF-127 residual): the confirmation names every finding the repaired review rejected, with what the rejection rested on, and none when nothing was rejected', { skip: SKIP }, async (t) => {
+  const chain = [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', fix_findings: ['f1'], write_set: ['src/a.txt'],
+    findings: [{ id: 'f1', source: 'primary', paths: ['src/a.txt'], disposition: 'fix' },
+      { id: 'r1', source: 'primary', paths: ['src/a.txt'], disposition: 'reject — factually wrong' },
+      { id: 'r2', source: 'primary', paths: ['docs/elsewhere.md'], disposition: 'reject — out of scope' }] }, { review_execution: 'rx-1', kind: 'repair' }];
+  const dir = world(t, [{ key: 'T1', phase: 'confirmation_owed', chain }]);
+  const J = await settleAll(dir);
+  const prompt = readFileSync(J.ops['rtest:T1:confirmation.primary:rx-1'].files.prompt, 'utf8');
+  assert.match(prompt, /revalidated_rejections/);
+  assert.match(prompt, /"primary:r1"/);
+  assert.match(prompt, /"primary:r2"/, 'every rejection of the repaired review is re-assessed: one can rest on code the repair never wrote');
+  const clean = world(t, [{ key: 'T1', phase: 'confirmation_owed', chain: [{ ...chain[0], findings: [chain[0].findings[0]] }, chain[1]] }]);
+  const Jc = await settleAll(clean);
+  assert.doesNotMatch(readFileSync(Jc.ops['rtest:T1:confirmation.primary:rx-1'].files.prompt, 'utf8'), /revalidated_rejections/);
+});
+
+test('ASTF-140 key-order probe: a reconciler that echoes the primary artifact with its object keys in another order is accepted (content, not serialized text); a changed value is still refused', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { dispute: true, reorder: true });
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original', 'reconcile:original']);
+  const forged = cls140(t, { dispute: true, tamper: true }); // tamper: the echoed primary is a different artifact
+  const Jf = await settleAll(forged.dir);
+  assert.equal(Jf.blocked.T1?.code, 'review_input_invalid', JSON.stringify(Jf.blocked));
+});
+
+test('ASTF-140: two findings with different claims are NOT agreement: they go to the one targeted exchange (never an automatic repair); the same-file case is the gate unit test', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { outcomes: { original: 'FAIL', confirmation: 'PASS' }, second_outcomes: { original: 'FAIL' }, second_other: true, dispute: true });
+  // second_other puts s1 elsewhere with another claim; the primary's f1 stays at src/a.txt: both disputed
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  assert.deepEqual(agentLegs(dir).slice(0, 3), ['primary:original', 'second:original', 'reconcile:original']);
+  assert.deepEqual(disputedIds(dir)[0].sort(), ['f1', 's1']);
+});
+
+test('ASTF-140: a rejection decided in the exchange reaches the confirmation with what it rested on', { skip: SKIP }, async (t) => {
+  const { dir } = cls140(t, { dispute: true, outcomes: { original: 'FAIL', confirmation: 'PASS' } });
+  const J = await settleAll(dir);
+  assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
+  const prompt = readFileSync(J.ops['rtest:T1:confirmation.primary:rx-1'].files.prompt, 'utf8');
+  assert.match(prompt, /revalidated_rejections/);
+  assert.match(prompt, /"rested_on":"src\/a\.txt line 1 shows the guard exists"/, 'the rejection and the evidence it rested on');
 });

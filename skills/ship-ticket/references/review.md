@@ -389,6 +389,24 @@ review (`deviation_unreviewed` at ship-ready and confirmation) needs a fresh ori
 combined candidate (BRD 12.7). The deviation itself authorizes that ONE original, with no `RETRY`
 written (as a succession generation does), once its work is done and nothing is owed; the supervisor
 dispatches it with its deviation rows. A further original needs a `RETRY`.
+**Security rows (ASTF-134; mandatory on every original review and every confirmation of a classed policy-2
+run, with or without a detector signal or a declaration).** The original review input carries `security_rows[]: subject · outcome (PASS |
+FAIL) · evidence · paths?`, exactly one row per subject the engine names: `surface:<boundary_id>` per declared surface,
+`classification:<signal_id>` per declared classification the reassessment used, and `omissions`. The reviewer judges
+the implementation itself (the diff), never only the builder's declaration: a declared classification that does not
+hold, or a boundary nobody declared (`omissions` FAIL, its `paths` listed), is a FAIL row. The engine refuses an
+original without the rows (`security_rows_missing`) and a FAIL row without a primary FAIL and a finding to fix
+(`security_rows_unbacked`). A confirmation carries the same subjects, judged on its own candidate, and one that FAILs a declared surface must itself FAIL: the reviewer reads
+the code, never only the declarations, including a second, distinct boundary in a file that already has a declared
+surface. A confirmation's FAIL rows are recorded and routed and leave the confirmation the reviewer's. Every still-open
+omission is a subject of its own (`omission:<id>`) on every later review: it closes only by that independent PASS,
+and only once a surface declared after it at each of its paths is used by the current reassessment and has an
+effective control pair; its FAIL reopens it. While it is open, ship-ready refuses (`security_omission_open`) and, when
+no declared surface covers it, the supervisor records corrective work that declares the boundary. A FAILed
+classification rejects its signal: no declared classification of it, however worded, closes it again. Ship-ready
+relies only on what the latest review judged on the current candidate (`security_unjudged` otherwise). The
+supervisor's primary-reviewer prompt names the subjects.
+
 The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
 label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can
 run the engine as this user can write either), so the mandatory row in this independent review, not the
@@ -420,6 +438,21 @@ is never cleared by repair and confirmation (`security_na_disputed`).
 
 ## Reconcile once
 
+**Agreement is assembled by the engine's own code, never by a model (BRD 12.4, 20.4).** `gate.mjs assembleDispositions`
+reads the two immutable reviewer artifacts and nothing else:
+
+- no findings at all: the reconciliation is empty and **no reconciliation model is launched**;
+- both reviewers FAIL and each raised the **same finding**, content for content (everything but its id), with a path and a
+  stated fix: it is **agreed** and takes the disposition `fix`, the reviewers' own fix as its `approach` (BRD 12.6: confirmed
+  actionable findings are repaired without a question). Sharing a file is not agreement: identity is never a heuristic over paths;
+- anything else is **disputed**: a finding the other reviewer did not raise identically, one the other reviewer passed, one with no path or fix, or
+  any finding once the run has an earlier fix finding (it may owe the `repeats`/`distinct` judgment below). Only the disputed findings go to ONE targeted, evidence-based exchange
+  (the reconcile leg: it decides exactly those, from code, requirements, behaviour, tests or reproduction, and never repeats
+  either review). A single reviewer's findings are all its own, so they take that same disposition step with nothing to debate.
+
+Reviewer artifacts are compared as content, never as serialized text: object-key order is not content (`canonicalJson`).
+The reconciler may add dispositions and may never change a reviewer's artifact (`review_input_invalid`). Gate-level fields only the primary can know (`graded_artifacts` when parity is triggered, `repair_ownership`) ride on the primary's own artifact.
+
 Give every finding one disposition:
 
 | Disposition | When | Evidence required |
@@ -448,6 +481,12 @@ record per review: wall, tokens by role, findings by severity, repairs and confi
 A rejected finding that could affect correctness, security or
 parity must be included in the targeted confirmation even when no bytes change
 (with no repair pending, the primary's outcome re-judgment above is that re-look).
+**A rejection is re-assessed after the repair (BRD 11.5, 12.7).** A rejection can rest on code the repair never wrote, so every
+finding the repaired review rejected is re-assessed by the confirming primary, which is shown what each rejection rested on (the
+`reason` the record keeps). It adds `revalidated_rejections: [{ finding_id, source, holds: true|false, evidence }]` to its confirmation
+artifact, exactly one row per rejection; the gate refuses a confirmation without them (`incomplete_contract`). `holds: true` keeps
+the rejection with fresh evidence; `holds: false` means the finding now stands, and the confirmation FAILS (recorded
+`reopened_rejections`, counted against that finding's own identity), which the existing failure counting, RCA and retry path handle. The evidence's quality remains the independent reviewer's judgment; nothing scores it.
 **An in-scope minor is `fix`, not a follow-up.** A minor inside a Design Contract
 path that can be repaired without changing behavior (a false or stale comment, a
 formatting or escaping slip, a wrong count) goes into the one repair batch.
@@ -602,9 +641,10 @@ only) a carried-out remedy releases the unit it answered once, without a generat
 
 Owner approval is required when two consecutive rounds
 show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
-scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), for any security
-review, a stale or disputed security review or any FAIL carrying a security finding, on any ticket tier, and for a
-`RETRY` that serves a moved base (the security and base cases move to the Factory in ASTF-134/ASTF-135). A path outside the
+scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), and for a
+`RETRY` that serves a moved base (until ASTF-135). In-scope security remediation is the Factory's (ASTF-134): a FAIL
+carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work under
+a factory `RETRY`; a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
 approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work, then a factory RETRY. An
 in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133). For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
@@ -669,7 +709,7 @@ as every model of that provider: a reviewer of that provider is `reviewer_is_bui
 finding-bound repair, records it, and the confirmation reviews the repaired candidate.
 Any other accepted FAIL (an overflow FAIL, or one with no finding to fix) opens no
 repair. A new original review after a FAIL needs
-a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; the owner's for security or a moved base until ASTF-134/ASTF-135) naming its predecessor execution, appended while nothing
+a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; in-scope security remediation included; the owner's for a moved base until ASTF-135) naming its predecessor execution, appended while nothing
 dispatched is live (a line that appears while a worker or runner could run is never honoured). Details: [execution-harness.md](execution-harness.md).
 
 - Clean primary PASS, with a usable second opinion whose findings are all

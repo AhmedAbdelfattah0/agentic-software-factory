@@ -26,12 +26,13 @@ import { isAbsolute, posix, join } from 'node:path';
 import { findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
 import { createHash } from 'node:crypto';
 import { note, judgment, under, overlap, isObj, normDigest } from './engine-dag.mjs';
-import { actorClass, classedAuthority } from './engine-authority.mjs';
+import { actorClass, classedAuthority, securityEvents } from './engine-authority.mjs';
+import { securityOn } from './engine-dag.mjs';
 import { LIVE, groupIdentity } from './engine-quiesce.mjs';
 import { restoreCheckFailed } from './engine-units.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces'];
+const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces', 'controls'];
 const PLAN_ROOTS = ['.specs', '.spec'];
 const OUTCOMES = ['PASS', 'FAIL'];
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
@@ -44,7 +45,8 @@ const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512
 /** The deviation's canonical content (idempotency: the same id with other content is a conflict). */
 function canonical(d) {
   return JSON.stringify({ objective: normDigest(d.objective), authorized_by: d.authorized_by, reason: d.reason, node: d.node,
-    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])] });
+    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])],
+    ...(d.controls ? { controls: d.controls } : {}) });
 }
 /** The digest of a brief's bytes (bound at record time; dispatch verifies it, engine-attempts.mjs runAttempt). */
 export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -84,7 +86,10 @@ function shape(input) {
   if (d.replaces.length && d.brief === undefined) return no('deviation_invalid', ['a replacement needs the brief of the replacing approach']);
   if (d.brief !== undefined) d.brief_digest = briefDigest(d.brief);
   if (d.replaces.includes(d.node) && d.replaces.length > 1) return no('deviation_invalid', ['a deviation replaces either its node or pending or failed repairs, never both: each obligation needs its own successor']);
-  if (!d.paths.length && d.brief === undefined) return no('deviation_invalid', ['a deviation adds paths, corrective work (brief) or both']);
+  // ASTF-134: `controls` [{ boundary, control, node, specs: [{ file, name }] }] adds control pairs (an addendum, add-only)
+  if (d.controls !== undefined && !(Array.isArray(d.controls) && d.controls.length && d.controls.every(c => isObj(c) && Object.keys(c).every(k => ['boundary', 'control', 'node', 'specs'].includes(k)))))
+    return no('deviation_invalid', ['controls must be a non-empty array of { boundary, control, node, specs: [{ file, name }] }']);
+  if (!d.paths.length && d.brief === undefined && d.controls === undefined) return no('deviation_invalid', ['a deviation adds paths, corrective work (brief), controls or a combination']);
   d.paths = uniq(d.paths);
   return { ok: true, d };
 }
@@ -126,6 +131,20 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
     const taken = (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/'))); // N5: never re-claims or widens over another deviation's paths
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
+  }
+  // ASTF-134: controls are judged by THE add-only addendum rules (securityEvents), on the state this deviation would leave
+  if (d.controls !== undefined) {
+    if (!securityOn(S)) return no('deviation_invalid', ['controls need a security policy 2 run']);
+    const T = structuredClone(S);
+    T.nodes[d.node].writes = uniq([...T.nodes[d.node].writes, ...d.paths]);
+    (T.deviations ??= []).push({ id: d.id, authorized_by: d.authorized_by, reason: d.reason, controls: d.controls });
+    const ev = securityEvents(T), mine = (x) => x.addendum_id === d.id;
+    const c = ev.conflicts.find(mine) ?? ev.outside.find(mine);
+    if (c) return no(ev.conflicts.includes(c) ? 'addendum_conflict' : 'addendum_outside_contract', [c.reason], { judgment_point: false });
+    // bound to the candidate the reassessment owed them on, and only pairs it owed: a changed tree is reassessed first
+    const p = S.security?.pending, keys = d.controls.map(x => `${x.boundary}:${x.control}`);
+    if (!(p?.kind === 'add_controls' && p.candidate_id === candidate && keys.every(k => p.delta_pairs.includes(k))))
+      return no('addendum_not_owed', [`controls ${keys.join(', ')} are not owed by a reassessment of the current candidate ${candidate} (${p?.kind === 'add_controls' ? `owed on ${p.candidate_id}: ${p.delta_pairs.join(', ')}` : 'none owed'}): run gate reassess first`], { judgment_point: false });
   }
   const replacesNode = d.replaces.includes(d.node);
   const repairs = d.replaces.filter(x => x !== d.node).map(id => ({ id, r: S.repairs.find(r => r.id === id) }));
@@ -187,7 +206,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   const rec = { id: d.id, seq: S.seq, objective: S.plan_digest, authorized_by: d.authorized_by, actor, reason: d.reason, node: d.node,
     paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}),
     // the candidate a fresh original review of this deviation must name: now (paths only), else its work's output (completeRepair)
-    replaces: d.replaces, work, retained, candidate_id: candidate, bound: work ? null : { candidate, seq: S.seq }, frozen_candidate: S.freeze?.candidate ?? null, content: canonical(d),
+    replaces: d.replaces, ...(d.controls ? { controls: structuredClone(d.controls) } : {}), work, retained, candidate_id: candidate, bound: work ? null : { candidate, seq: S.seq }, frozen_candidate: S.freeze?.candidate ?? null, content: canonical(d),
     recorded_at: new Date().toISOString() };
   (S.deviations ??= []).push(rec);
   return { ok: true, code: 'deviation_recorded', judgment_point: false, reasons: [], deviation: summary(rec) };
