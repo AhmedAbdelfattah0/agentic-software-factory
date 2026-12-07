@@ -899,8 +899,8 @@ function outsideConversion(s, tree, changed) {
       if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
       // Harmless only when, under the committed rules alone, the blob checks out as these bytes and they store it again. A differing filter
       // may be configured only here, which that check cannot see: then the file must also be stored raw, with nothing committed converting it.
-      const same = () => empty(['checkout-index', '-f', '--', path], {}).status === 0 && readFileSync(join(co, path)).equals(readFileSync(join(s.worktree, path)))
-        && empty(['add', '--renormalize', '-f', '--', path], {}).status === 0 && empty(['ls-files', '-s', '-z', '--', path], { encoding: 'utf8' }).stdout.split(' ')[1] === oid;
+      const same = () => empty(['checkout-index', '--', path], {}).status === 0 && readFileSync(join(co, path)).equals(readFileSync(join(s.worktree, path)))
+        && empty(['add', '--renormalize', '--', path], {}).status === 0 && empty(['ls-files', '-s', '-z', '--', path], { encoding: 'utf8' }).stdout.split(' ')[1] === oid;
       const raw = () => run(['hash-object', '--no-filters', '--', path]).stdout.trim() === oid
         && CONVERTING.every((k) => b?.[k] === 'unspecified' || b?.[k] === 'unset'); // `-attr` converts nothing
       if (!((a?.filter === b?.filter || raw()) && same())) hidden.push(path);
