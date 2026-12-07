@@ -622,6 +622,7 @@ test('R17 every tracked test file runs in the one verification definition (the v
   const yml = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
   assert.ok(yml.includes('npm run verify:behaviour:shard${{ matrix.shard }}'), 'CI runs the shard scripts');
   assert.ok(yml.includes("shard: ['1', '2', '3']"), 'CI runs every shard');
+  assert.ok(!/^\s+(exclude|include):/m.test(yml.slice(yml.indexOf('behaviour:'), yml.indexOf('scope:'))), 'no matrix exclude/include can drop a shard');
   // a test file the globs cannot reach (another extension, another directory) would never run and never fail
   const tracked = spawnSync('git', ['ls-files', '--', '*.test.mjs', '*.test.cjs', '*.test.js'], { cwd: root, encoding: 'utf8' });
   assert.equal(tracked.status, 0, tracked.stderr);
