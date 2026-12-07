@@ -101,6 +101,7 @@ for (const pathBuffer of [...tracked, ...untracked]) {
 
 const entries = [...pathMap.entries()]
   .sort((left, right) => Buffer.compare(left[1], right[1]));
+const fileModeHonoured = spawnSync('git', ['-C', root, 'config', '--bool', 'core.fileMode'], { encoding: 'utf8' }).stdout.trim() !== 'false';
 const hash = createHash('sha256');
 hash.update('ship-ticket-candidate-v1\0');
 
@@ -132,6 +133,12 @@ for (const [repoPath, pathBuffer] of entries) {
     } else if (stat.isFile()) {
       kind = 'file';
       mode = (stat.mode & 0o111) === 0 ? '100644' : '100755';
+      // core.fileMode=false (Windows, some mounts): Git ignores the file system's exec bit and keeps the recorded mode, so the id uses
+      // the mode Git will record (the merge base's for a tracked path, else 100644), as the --tree measure does
+      if (!fileModeHonoured) {
+        const known = git(root, ['ls-tree', '-z', mergeBase, '--', repoPath], null).toString('utf8').split(' ', 1)[0];
+        mode = known === '100755' || known === '100644' ? known : '100644';
+      }
       content = readFileSync(absolute);
     } else if (stat.isDirectory()) {
       const submoduleStatus = git(absolute, ['status', '--porcelain']);

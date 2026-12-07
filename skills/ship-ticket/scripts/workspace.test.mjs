@@ -115,6 +115,30 @@ test('a path or branch that belongs to something else is refused with nothing wr
   const after = userWork(w); assert.deepEqual(after, before);
 });
 
+test('an existing branch or workspace is used only on its prerequisite revision: one strictly behind the base, or lacking a required commit, is refused and left as it is', (t) => {
+  const w = world(t);
+  const other = join(w.dir, 'other'); sh(w.dir, 'clone', '-q', w.bare, other);
+  for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false']]) sh(other, 'config', k, v);
+  writeFileSync(join(other, 'dep.txt'), 'dependency\n'); sh(other, 'add', '-A'); sh(other, 'commit', '-q', '-m', 'merged'); sh(other, 'push', '-q', 'origin', 'main');
+  const merge = sh(other, 'rev-parse', 'HEAD');
+  const wt = join(w.dir, 'wt', 'A'); assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/A', base: 'origin/main' }).action, 'created'); // before the base moved here
+  sh(w.caller, 'branch', 'feat/L', w.base); // an old branch with no work of its own
+  const lag = prepareWorkspace({ repo: w.caller, worktree: join(w.dir, 'wt', 'L'), branch: 'feat/L', base: 'origin/main', fetch: true });
+  assert.equal(lag.code, 'branch_behind_base'); assert.equal(sh(w.caller, 'rev-parse', 'feat/L'), w.base, 'the branch did not move'); assert.equal(existsSync(join(w.dir, 'wt', 'L')), false);
+  const req = prepareWorkspace({ repo: w.caller, worktree: join(w.dir, 'wt', 'L'), branch: 'feat/L', base: 'origin/main', require: [merge], fetch: true });
+  assert.equal(req.code, 'branch_missing_prerequisite');
+  // an adopted workspace is judged the same way
+  const behind = prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/A', base: 'origin/main', fetch: true });
+  assert.equal(behind.code, 'worktree_behind_base'); assert.equal(sh(wt, 'rev-parse', 'HEAD'), w.base);
+});
+
+test('a registered workspace whose directory is gone is named stale, not reported as a branch in use', (t) => {
+  const w = world(t), wt = join(w.dir, 'wt', 'G');
+  assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' }).ok, true);
+  rmSync(wt, { recursive: true, force: true });
+  assert.equal(prepareWorkspace({ repo: w.caller, worktree: wt, branch: 'feat/G', base: 'origin/main' }).code, 'worktree_registration_stale');
+});
+
 test('the CLI prints one JSON line: exit 0 when prepared, 2 when refused, 1 on usage', (t) => {
   const w = world(t);
   const run = (...a) => spawnSync(process.execPath, [CLI, ...a], { encoding: 'utf8' });

@@ -154,7 +154,7 @@ function sh(cwd, ...args) {
  * `commit: false`). The reviewed candidate X is the ENGINE'S candidate id (baseCandidate) of that content. `drift: true` then
  * commits DIFFERENT content after X was taken (a concurrent amend). Returns T1's { wt, commit, X } at top level plus `tickets`.
  */
-function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strategy, commit = true, drift = false, title = 'Widget: add a', pub = {}, prs = [], state = {}, slots } = {}) {
+function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strategy, commit = true, drift = false, title = 'Widget: add a', pub = {}, prs = [], state = {}, slots, extra = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pub-')));
   t.after(() => { killWorld(dir); rmSync(dir, { recursive: true, force: true }); });
   makeWorld(dir, keys.map((key) => ({ key, phase: 'published' })), { publication: publication ?? undefined, merge_strategy, slots });
@@ -177,6 +177,7 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
     mkdirSync(join(wt, 'src'), { recursive: true });
     mkdirSync(join(wt, '.specs', 'plans'), { recursive: true });
     writeFileSync(join(wt, 'src', `${key}.txt`), `the candidate of ${key}\n`);
+    for (const [f, c] of Object.entries(extra)) writeFileSync(join(wt, f), c); // more reviewed content (in X)
     // an APPROVED plan: a RUN-STATE block and the run's plan_digest (ASTF-155 renders only the approved plan's text)
     const planText = `# ${title}\n\nthe plan\n\n<!-- RUN-STATE:BEGIN -->\n<!-- RUN-STATE:END -->\n`;
     writeFileSync(join(wt, '.specs', 'plans', `${key}.md`), planText);
@@ -475,6 +476,7 @@ const waitCause = (dir) => Object.values(journal(dir).ops).find((o) => o.op === 
 test('ASTF-159: the repository\'s commit hooks run for the Engine\'s commit (pre-commit on the staged tree, commit-msg on the message, post-commit after) and the commit is still the reviewed candidate', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   putHook(w, 'pre-commit', 'git diff --cached --name-only > "$(git rev-parse --git-dir)/pre-commit-saw"');
+  putHook(w, 'prepare-commit-msg', 'printf "\\nPrepared-by: hook\\n" >> "$1"');
   putHook(w, 'commit-msg', 'printf "\\nChecked-by: hook\\n" >> "$1"');
   putHook(w, 'post-commit', 'git rev-parse HEAD > "$(git rev-parse --git-dir)/post-commit-saw"');
   const J = await settleAll(w.dir);
@@ -483,7 +485,7 @@ test('ASTF-159: the repository\'s commit hooks run for the Engine\'s commit (pre
   assert.equal(J.ship_ready.T1.publication.commit, head);
   assert.equal(J.ship_ready.T1.publication.candidate, w.X);
   assert.match(readFileSync(join(w.wt, '.git', 'pre-commit-saw'), 'utf8'), /src\/T1\.txt/, 'pre-commit ran against the staged tree');
-  assert.match(sh(w.wt, 'log', '-1', '--format=%B'), /Checked-by: hook/, 'the commit-msg hook\'s edit is the message');
+  assert.match(sh(w.wt, 'log', '-1', '--format=%B'), /Prepared-by: hook[\s\S]*Checked-by: hook/, 'the message hooks\' edits are the message, in order');
   assert.equal(readFileSync(join(w.wt, '.git', 'post-commit-saw'), 'utf8').trim(), head, 'post-commit ran after the ref moved');
   assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..HEAD`), '1');
   assert.equal(sh(w.wt, 'status', '--porcelain'), '');
@@ -539,6 +541,55 @@ test('ASTF-159: a Git clean filter that stores other bytes than the work tree he
   assert.notEqual(sh(sound.wt, 'cat-file', '-p', 'HEAD:src/T1.txt'), 'the candidate of T1', 'the stored blob is the filtered form');
   assert.equal(pushes(sound.dir).length, 1);
 });
+
+test('ASTF-159: a commit that already exists on the branch is not adopted when its STORED tree is not the reviewed candidate (a clean filter keeps `git status` clean)', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, '.git', 'info', 'attributes'), '*.txt filter=up\n');
+  sh(w.wt, 'config', 'filter.up.clean', 'tr a-z A-Z');
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: made by someone else'); // stores the uppercased text
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '', 'git sees nothing wrong');
+  await runTicks(w.dir, 4);
+  assert.equal(pushes(w.dir).length, 0, 'nothing is pushed');
+  assert.match(JSON.stringify(journal(w.dir)), /publish_candidate_mismatch/);
+});
+
+test('ASTF-159: a .gitattributes change that alters how an UNCHANGED file checks out is never committed (the candidate covers changed paths only)', { skip: SKIP || process.platform === 'win32' }, async (t) => {
+  const w = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.md filter=up\n' } });
+  sh(w.wt, 'config', 'filter.up.clean', 'cat'); sh(w.wt, 'config', 'filter.up.smudge', 'tr a-z A-Z'); // README.md is unchanged but would check out in capitals
+  await runTicks(w.dir, 4);
+  assert.equal(waitCause(w.dir), 'commit_tree_mismatch');
+  assert.match(JSON.stringify(journal(w.dir).ops), /README\.md/, 'the path is named');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base);
+  assert.equal(pushes(w.dir).length, 0);
+  // the same change with no effect on any unchanged file is committed
+  const ok = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.nothing text\n' } });
+  const J = await settleAll(ok.dir);
+  assert.equal(J.ship_ready.T1.publication.candidate, ok.X);
+});
+
+test('ASTF-159: the real index is replaced only under Git\'s own index lock: a lock held by another process stops the commit; staging by another writer while the commit is built is never overwritten', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const lock = join(w.wt, '.git', 'index.lock');
+  writeFileSync(lock, '');
+  await runTicks(w.dir, 3);
+  assert.equal(waitCause(w.dir), 'awaiting_commit');
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), w.base, 'nothing moved while another process held the index');
+  assert.equal(existsSync(lock), true, 'the other process\'s lock is not ours to remove');
+  rmSync(lock);
+  const later = new Date(Date.now() + 5000); utimesSync(join(w.wt, 'src', 'T1.txt'), later, later); // the park holds until the work tree moves
+  const J = await settleAll(w.dir);
+  assert.ok(J.ship_ready.T1.publication, 'once the lock is gone the Engine commits');
+  // another writer stages something (straight into the real index) while the commit is being built
+  const c = pubWorld(t, { commit: false });
+  putHook(c, 'pre-commit', 'unset GIT_INDEX_FILE\no=$(echo z | git hash-object -w --stdin)\ngit update-index --add --cacheinfo 100644,$o,zz-$$.txt');
+  await runTicks(c.dir, 4); // every attempt meets a writer that stages again
+  const op = Object.values(journal(c.dir).ops).find((o) => o.op === 'commit');
+  assert.equal(op.wait?.cause, 'awaiting_commit');
+  assert.match(op.wait.reason, /index changed while the commit was built/);
+  assert.equal(sh(c.wt, 'rev-parse', 'HEAD'), c.base, 'the ref did not move');
+  assert.match(sh(c.wt, 'ls-files', '--stage'), /zz-\d+\.txt/, 'the other writer\'s staged entry is still in the real index');
+});
+
 
 test('ASTF-153: a crash after the branch moved but before the index followed is healed: the lagging index is reset (work tree == HEAD), the commit adopted and published once', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });

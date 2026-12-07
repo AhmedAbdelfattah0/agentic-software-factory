@@ -11,26 +11,28 @@
  *
  *   -> { ok:true, action:'created'|'adopted', base_oid, head, dirty }   or   { ok:false, code, reason }
  *
+ * (the base is fetched by default on the CLI; `--no-fetch` uses the ref as it is)
  * created   the path is absent and the branch is new: `git worktree add -b <branch> <path> <base oid>`; or the path is absent and the
  *           branch exists (not checked out anywhere else): `git worktree add <path> <branch>` — the branch is never moved.
  * adopted   the path is already a registered worktree of THIS repository, on <branch>: used as it is. Uncommitted and ignored files
  *           in it are the user's and stay untouched (`dirty` reports it).
  * A path that exists and is not such a worktree, a branch checked out elsewhere, a branch or worktree that does not hold the required
- * commits and has work of its own, and an unreachable base are refused with a named code and nothing written. A branch or worktree
- * with NO work of its own that merely lags the base is accepted: the supervisor fast-forwards a not-started dependent onto its
- * dependency's merge commit (syncBase) before it first launches. Recovering a drifted base or a conflict is ASTF-135's, not this file's.
+ * commits and has work of its own, and an unreachable base are refused with a named code and nothing written. An existing branch or workspace is used only where it is already on its prerequisite revision (it holds every required commit and
+ * is not strictly behind the base). Recovering a drifted base or a conflict is ASTF-135's, not this file's.
  *
- * CLI: workspace.mjs prepare --repo <dir> --worktree <abs path> --branch <name> --base <ref> [--require <sha>]... [--fetch]
+ * CLI: workspace.mjs prepare --repo <dir> --worktree <abs path> --branch <name> --base <ref> [--require <sha>]... [--no-fetch]
  *      exit 0 with one JSON line when ok, 2 when refused, 1 on usage.
  */
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isEntrypoint } from './harness.mjs';
 
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const TIMEOUT = 60000;
-const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' }); // no GIT_DIR/GIT_INDEX_FILE override
+// the repository-selecting variables never reach Git (no GIT_DIR/GIT_INDEX_FILE override); transport settings (GIT_SSH_COMMAND, GIT_CONFIG_*) stay
+const SELECTING = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|GRAFT_FILE|SHALLOW_FILE)$/;
+const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !SELECTING.test(k))), GIT_TERMINAL_PROMPT: '0' });
 
 export function prepareWorkspace({ repo, worktree, branch, base, require = [], fetch = false }) {
   const no = (code, reason) => ({ ok: false, code, reason });
@@ -52,14 +54,17 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
   if (!baseOid) return no('base_unreachable', `the base ${base} names no commit`);
   const has = (tip, sha) => git(['merge-base', '--is-ancestor', sha, tip]).status === 0;
   const missing = (tip) => require.filter((r) => git(['cat-file', '-e', `${r}^{commit}`]).status !== 0 || !has(tip, r));
-  // a tip that lacks a required commit is acceptable only when it has no work of its own (it is an ancestor of the base, which holds them)
+  // an existing branch or workspace is used only where it already is on its prerequisite revision: it holds every required commit and is not
+  // strictly behind the base (a branch with work of its own that drifted is base recovery, ASTF-135's); it is never moved here
   const prerequisites = (tip, what) => {
     if (missing(baseOid).length) return no('base_missing_prerequisite', `the base ${base} does not contain ${missing(baseOid).join(', ')}: the dependency is not merged there yet`);
-    if (!missing(tip).length || has(baseOid, tip)) return null;
-    return no(`${what}_missing_prerequisite`, `the ${what} has work of its own and does not contain ${missing(tip).join(', ')}: its base needs recovery (ASTF-135), nothing was changed`);
+    if (missing(tip).length) return no(`${what}_missing_prerequisite`, `the ${what} does not contain ${missing(tip).join(', ')} (its work is kept as it is; bringing it onto the base is a deliberate step, or base recovery, ASTF-135): nothing was changed`);
+    if (tip !== baseOid && has(baseOid, tip)) return no(`${what}_behind_base`, `the ${what} has no work of its own and is behind ${base}: it is left as it is (fast-forward it deliberately, or use a new branch)`);
+    return null;
   };
   const listed = git(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b) => ({ path: /^worktree (.+)$/m.exec(b)?.[1], branch: /^branch (.+)$/m.exec(b)?.[1] })).filter((w) => w.path);
-  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  // a path that no longer exists is compared by its real parent directory, as Git lists it (macOS /var is /private/var)
+  const real = (p) => { try { return realpathSync(p); } catch { try { return join(realpathSync(dirname(resolve(p))), basename(p)); } catch { return resolve(p); } } };
   const branchRef = `refs/heads/${branch}`;
   const tipOf = out(git(['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`]));
 
@@ -73,9 +78,9 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
     const st = git(['status', '--porcelain', '--untracked-files=no'], worktree);
     return { ok: true, action: 'adopted', base_oid: baseOid, head, dirty: st.status !== 0 || st.stdout.trim() !== '' };
   }
+  if (listed.some((w) => real(w.path) === real(worktree))) return no('worktree_registration_stale', `${worktree} is registered but missing: restore or prune it deliberately`);
   const holder = listed.find((w) => w.branch === branchRef);
   if (holder) return no('branch_in_use', `${branch} is checked out in ${holder.path}: one branch has one workspace`);
-  if (listed.some((w) => real(w.path) === real(worktree))) return no('worktree_registration_stale', `${worktree} is registered but missing: restore or prune it deliberately`);
   if (tipOf) {
     const bad = prerequisites(tipOf, 'branch');
     if (bad) return bad;
@@ -92,14 +97,15 @@ export function prepareWorkspace({ repo, worktree, branch, base, require = [], f
 
 if (isEntrypoint(import.meta.url)) {
   const a = process.argv.slice(2);
-  const o = { require: [], fetch: false };
+  const o = { require: [], fetch: true };
   for (let i = 1; i < a.length; i++) {
-    if (a[i] === '--fetch') o.fetch = true;
+    if (a[i] === '--no-fetch') o.fetch = false;
+    else if (a[i] === '--fetch') o.fetch = true;
     else if (a[i] === '--require') o.require.push(a[++i]);
     else if (['--repo', '--worktree', '--branch', '--base'].includes(a[i])) o[a[i].slice(2)] = a[++i];
     else { console.error(`workspace: unknown argument ${a[i]}`); process.exit(1); }
   }
-  if (a[0] !== 'prepare' || !o.repo || !o.worktree || !o.branch || !o.base) { console.error('usage: workspace.mjs prepare --repo <dir> --worktree <abs path> --branch <name> --base <ref> [--require <sha>]... [--fetch]'); process.exit(1); }
+  if (a[0] !== 'prepare' || !o.repo || !o.worktree || !o.branch || !o.base) { console.error('usage: workspace.mjs prepare --repo <dir> --worktree <abs path> --branch <name> --base <ref> [--require <sha>]... [--no-fetch]'); process.exit(1); }
   const r = prepareWorkspace(o);
   process.stdout.write(`${JSON.stringify(r)}\n`);
   process.exit(r.ok ? 0 : 2);
