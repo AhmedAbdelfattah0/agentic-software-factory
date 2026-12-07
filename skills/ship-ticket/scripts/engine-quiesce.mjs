@@ -116,7 +116,7 @@ function unverifiedLeader(a) {
  */
 export function groupTree(pgid, run = spawnSync) {
   if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return null;
-  const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,cputime=,args='], { encoding: 'utf8', timeout: 5000 });
+  const r = run('ps', ['-axo', 'pid=,ppid=,pgid=,cputime=,args='], { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024 * 1024 }); // a large host's table exceeds the 1 MiB default: unreadable would silently disable stall detection
   if (r.status !== 0 || typeof r.stdout !== 'string') return null;
   const rows = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 5 && [0, 1, 2].every((k) => Number.isInteger(Number(c[k]))))
     .map((c) => ({ pid: Number(c[0]), ppid: Number(c[1]), pgid: Number(c[2]), cpu: c[3], args: c.slice(4).join(' ') }));
@@ -133,6 +133,17 @@ export function groupTree(pgid, run = spawnSync) {
   const overhead = (x) => /(^|\/)ps( |$)/.test(x.args) || (/(^| )-e /.test(x.args) && x.args.includes('envelopeFile')) || x.args.includes('host-admit.mjs');
   const work = members.filter((x) => !overhead(x));
   return { groups: [...groups].filter((g) => g !== pgid), cpu: work.map((x) => `${x.pid}:${x.cpu}`).sort().join(',') };
+}
+/**
+ * Whether every member still reported for group `pgid` is a zombie (a dead process only awaiting its parent's wait()): kill(-pgid, 0) succeeds for it,
+ * though no work is left. False when any member runs or the table is unreadable (unknown is never "gone").
+ */
+export function zombieOnly(pgid, run = spawnSync) {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return false;
+  const r = run('ps', ['-axo', 'pgid=,stat='], { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0 || typeof r.stdout !== 'string') return false;
+  const mine = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((c) => Number(c[0]) === pgid);
+  return mine.length > 0 && mine.every((c) => /^Z/.test(c[1] ?? ''));
 }
 /** Progress evidence of a live group: the CPU time of its tree's work (see groupTree). */
 export const groupCpu = (pgid, run = spawnSync) => groupTree(pgid, run)?.cpu ?? null;
@@ -157,18 +168,20 @@ export function observeProgress(prev, sig, now, quietMs = STALL_QUIET_MS) {
 
 /** SIGTERM then SIGKILL the group, waiting for it to go; returns the final liveness (null when unknowable). */
 export async function killGroup(pgid, isAlive) {
+  const final = () => { const v = isAlive(pgid); return v === true && zombieOnly(pgid) ? false : v; }; // only zombies left after the wait: no work, nothing to signal
   for (const sig of ['SIGTERM', 'SIGKILL']) {
     if (isAlive(pgid) !== true) return isAlive(pgid);
     try { process.kill(-pgid, sig); } catch { /* gone */ }
     const until = Date.now() + 3000;
-    while (Date.now() < until && isAlive(pgid) === true) await delay(50);
+    while (Date.now() < until && isAlive(pgid) === true) await delay(50); // a dead leader is given the chance to be reaped first
+    if (final() === false) return false;
   }
-  return isAlive(pgid);
+  return final();
 }
 
 /**
  * Whole-group quiescence: SIGTERM/SIGKILL any surviving member of `pgid` and wait. Returns false
- * (proven gone), true (still alive) or null (unknowable: Windows, no pgid).
+ * (proven gone, or only zombies awaiting their parent's wait()), true (still alive) or null (unknowable: Windows, no pgid).
  */
 export async function quiesce(pgid, isAlive) {
   const alive = isAlive(pgid);

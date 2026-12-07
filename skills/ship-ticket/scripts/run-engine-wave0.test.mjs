@@ -27,6 +27,7 @@
  *   drain, even when a descendant keeps stdout open; the engine then retires the whole group.
  * =========================================================================================
  */
+import { zombieOnly } from './engine-quiesce.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, readFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
@@ -262,6 +263,9 @@ test('pgid reuse: an unknown attempt whose recorded leader pid now belongs to an
   const old = fx.readState().attempts.find(a => a.node === 'a');
   assert.equal(old.status, 'unknown');
   assert.equal(typeof old.leader_start, 'string', 'the leader start time is recorded at launch');
+  // the precondition is "ANOTHER process holds the pid", told apart by its start time, which `ps lstart` reports in whole seconds: the decoy
+  // must start in a later second than the recorded leader (a fast drive otherwise spawns it within the same one)
+  await new Promise((r) => setTimeout(r, 1100));
   const decoy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
   t.after(() => { try { process.kill(-decoy.pid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(await waitUntil(() => groupAlive(decoy.pid) === true, 5000));
@@ -269,7 +273,7 @@ test('pgid reuse: an unknown attempt whose recorded leader pid now belongs to an
   ok(fx.cli('mark', { node: 'a', transition: 'failed->pending', reason: 'operator retry' }));
   const r = fx.cli('drive');
   assert.equal(r.out?.outcome, 'waiting', r.stdout + r.stderr);
-  assert.ok(pidAlive(decoy.pid), 'the unrelated group was not signalled');
+  assert.ok(pidAlive(decoy.pid) && !zombieOnly(decoy.pid), 'the unrelated group was not signalled (running, not a killed child awaiting this blocked test\'s wait())');
   assert.equal(fx.readState().attempts.find(a => a.attempt_id === old.attempt_id).status, 'unknown');
 });
 
