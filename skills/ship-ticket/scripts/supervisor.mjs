@@ -1348,6 +1348,15 @@ const carryFindings = (fresh, old) => {
   return out;
 };
 /**
+ * The fixes one confirmation artifact says failed (gate.mjs confirm): its list; a FAIL naming none means every one it checked,
+ * except an explicit empty list beside a reopened rejection, which says the fixes held.
+ */
+const failedBy = (a) => {
+  const named = list(a?.failed_findings);
+  if (named.length || a?.outcome !== 'FAIL' || (Array.isArray(a.failed_findings) && list(a.revalidated_rejections).some((r) => r?.holds === false))) return named;
+  return list(a.checked_findings);
+};
+/**
  * ONE rule for every field of a review: the join is never less negative than either side, and never less well formed than the
  * fresh one. A FAIL or a negative flag of the refused value wins; findings and negative rows are added or joined, never replaced;
  * evidence and paths are united; anything else is the fresh reviewer's (the refused one's only where the fresh one says nothing).
@@ -1373,8 +1382,8 @@ const notLess = (fresh, old, k) => {
     if (!negative(old, k) && fresh !== undefined && k !== undefined) return fresh;
     const out = { ...(isObj(fresh) ? fresh : {}) };
     for (const [key, v] of Object.entries(old)) { const j = notLess(out[key], v, key); if (j !== undefined) out[key] = j; }
-    // a FAILed confirmation naming no finding failed every one it checked: naming some on the other side never narrows it
-    if ([old, fresh].some((a) => a?.outcome === 'FAIL' && a.checked_findings !== undefined && !list(a.failed_findings).length)) delete out.failed_findings;
+    // a confirmation: the failed fixes are what each side failed, spelled out as the gate reads it, then united
+    if ([old, fresh].some((a) => a?.checked_findings !== undefined && a.outcome === 'FAIL')) out.failed_findings = union(failedBy(fresh), failedBy(old));
     if (out.overflow === true) out.outcome = 'FAIL';
     return out;
   }

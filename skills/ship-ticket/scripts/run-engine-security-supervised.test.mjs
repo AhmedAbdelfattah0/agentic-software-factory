@@ -763,9 +763,14 @@ test('C11 what a refused review found is only added to the fresh one: id clashes
   assert.deepEqual(got.primary.rule_rows, [{ subject_id: 'r1', outcome: 'FAIL', evidence: 'src/a.ts:1' }]);
   for (const k of ['parity_outcome', 'attack_review_outcome', 'security_outcome'])
     assert.equal(preserve({ primary: { [k]: 'PASS' } }, { primary: { [k]: 'FAIL' } }).primary[k], 'FAIL', k);
-  assert.equal(preserve({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], failed_findings: ['F1'] } }, { primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'] } }).primary.failed_findings, undefined, 'every checked fix stays failed');
+  const conf = (extra) => ({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], ...extra } });
+  const failed = (fresh, was) => [...preserve(conf(fresh), conf(was)).primary.failed_findings].sort();
+  assert.deepEqual(failed({ failed_findings: ['F1'] }, {}), ['F1', 'F2'], 'a refused all-failed verdict is not narrowed');
+  assert.deepEqual(failed({}, { failed_findings: ['F1'] }), ['F1', 'F2'], 'a fresh all-failed verdict is not narrowed');
+  assert.deepEqual(failed({}, { failed_findings: ['NEW'] }), ['F1', 'F2', 'NEW'], 'a reported regression is not dropped');
+  const reopened = { revalidated_rejections: [{ finding_id: 'R1', source: 'primary', holds: false }] };
+  assert.deepEqual(failed({ failed_findings: [], ...reopened }, { failed_findings: ['F1'], ...reopened }), ['F1'], 'a fix that held is not counted as failed');
   assert.equal(preserve({ primary: { outcome: 'PASS' } }, { primary: { overflow: true } }).primary.outcome, 'FAIL');
-  assert.equal(preserve({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'] } }, { primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], failed_findings: ['F1'] } }).primary.failed_findings, undefined, 'a fresh all-failed verdict is not narrowed');
   for (const bad of ['./src/a.ts', 'src/*.ts', 'src//a.ts', 'src\\a.ts', 'C:/x'])
     assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: ['src/a.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: [bad] }] }).security_rows[0].paths, ['src/a.ts'], `a path the gate refuses is not carried: ${bad}`);
   assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'two', paths: ['src/a.ts', 'src/b.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'one', paths: ['src/a.ts'] }] }).security_rows[0].paths, ['src/a.ts', 'src/b.ts']);
