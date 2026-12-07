@@ -396,7 +396,7 @@ FAIL) · evidence · paths?`, exactly one row per subject the engine names: `sur
 the implementation itself (the diff), never only the builder's declaration: a declared classification that does not
 hold, or a boundary nobody declared (`omissions` FAIL, its `paths` listed), is a FAIL row. The engine refuses an
 original without the rows (`security_rows_missing`) and a FAIL row without a primary FAIL and a finding to fix
-(`security_rows_unbacked`). A confirmation carries the same subjects, judged on its own candidate: the reviewer reads
+(`security_rows_unbacked`). A confirmation carries the same subjects, judged on its own candidate, and one that FAILs a declared surface must itself FAIL: the reviewer reads
 the code, never only the declarations, including a second, distinct boundary in a file that already has a declared
 surface. A confirmation's FAIL rows are recorded and routed and leave the confirmation the reviewer's. Every still-open
 omission is a subject of its own (`omission:<id>`) on every later review: it closes only by that independent PASS,

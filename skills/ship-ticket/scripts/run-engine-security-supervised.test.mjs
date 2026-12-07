@@ -391,6 +391,28 @@ test('V4 a node-less declaration (review repair or RCA remedy) never shadows a l
 // ------------------------------------------------------------------ supervised end to end
 
 const SUP_WAVE = 'W-S';
+test('W1 a confirmation that FAILs a declared surface cannot PASS', { skip: WIN_SKIP }, async () => {
+  const { securityRowsRefusal } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, security: { reassessed: { declared: { surfaces: ['admin-api'], classifications: [] } } } };
+  const rows = [{ subject: 'surface:admin-api', outcome: 'FAIL', evidence: 'wrong kind' }, omissionsPass];
+  const at = (outcome) => securityRowsRefusal(S, { kind: 'confirmation', primary: { outcome } }, rows);
+  assert.equal(at('PASS')?.code, 'security_rows_unbacked');
+  assert.equal(at('FAIL'), null);
+});
+
+test('W2 and W3 an omission closes whatever the row order, and never through a repeat of a boundary declared before it', async () => {
+  const { applySecurityRows, coveredOmission } = await import('./engine-security-decl.mjs');
+  const surface = { boundary_id: 'orders-api', kind: 'server-input', path: 'a.ts', principals: ['user'] };
+  const fresh = (earlier) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [{ boundary: 'orders-api', control: 'VAPT-API-01', node: 'impl', specs: [{ file: 'a.test.js', name: 'x' }] }] }, nodes: {}, seq: 9,
+    security: { reassessed: { declared: { surfaces: ['orders-api'], classifications: ['s1'] } }, omissions: [{ id: 'om-1', paths: ['a.ts'], seq: 5 }],
+      declarations: [...(earlier ? [{ seq: 1, surfaces: [surface], classifications: [], controls: [] }] : []), { seq: 7, surfaces: [surface], classifications: [], controls: [] }] } });
+  assert.equal(coveredOmission(fresh(true), fresh(true).security.omissions[0]), false);
+  const S = fresh(false);
+  applySecurityRows(S, { kind: 'confirmation', review_execution: 'rx' }, [{ subject: 'classification:s1', outcome: 'FAIL', evidence: 'e' }, { subject: 'omission:om-1', outcome: 'PASS', evidence: 'e' }], {});
+  assert.ok(S.security.omissions[0].closed, JSON.stringify(S.security));
+  assert.equal(S.security.reassessed, undefined);
+});
+
 const FAKE_REVIEWER = String.raw`'use strict';
 const fs = require('fs'), path = require('path');
 const [provider, stateFile, root] = process.argv.slice(2);

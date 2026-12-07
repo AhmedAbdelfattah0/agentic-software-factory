@@ -118,7 +118,10 @@ export function securityRowsRefusal(S, input, rows) {
   if (missing.length || unknown.length || dup.length) return no('security_rows_missing', [`security_rows must name each subject exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
   const omitted = rows.find(r => r.subject === 'omissions' && r.outcome === 'FAIL' && !(r.paths ?? []).length);
   if (omitted) return no('security_rows_missing', ['a FAIL omissions row names the undeclared boundary paths (paths)']);
-  if (input.kind === 'confirmation') return null; // what it FAILs is recorded and routed (applySecurityRows, securityRequest); the confirmation stays the reviewer's
+  if (input.kind === 'confirmation') { // a FAILed classification or omission is routed (applySecurityRows, securityRequest); a FAILed surface has no route but the verdict
+    const bad = rows.filter(r => r.outcome === 'FAIL' && r.subject.startsWith('surface:'));
+    return bad.length && input.primary?.outcome !== 'FAIL' ? no('security_rows_unbacked', [`security row(s) ${bad.map(r => r.subject).join(', ')} FAIL: the confirmation must FAIL`]) : null;
+  }
   const failed = rows.filter(r => r.outcome === 'FAIL');
   const fixes = (input.reconciliation?.dispositions ?? []).filter(d => d?.disposition === 'fix');
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
@@ -136,6 +139,7 @@ export function applySecurityRows(S, input, rows, record) {
   record.security_rows = rows.map(r => ({ subject: r.subject, outcome: r.outcome, evidence: r.evidence, ...(r.paths ? { paths: [...r.paths] } : {}) }));
   S.security ??= {};
   const open = (paths) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq: S.seq ?? 0 }; list.push(o); return o; };
+  let stale = false; // applied after the loop: closing an omission reads the reassessment, whatever the row order
   for (const r of rows) {
     const om = r.subject.startsWith('omission:') ? (S.security.omissions ?? []).find(o => `omission:${o.id}` === r.subject) : null;
     if (om && r.outcome === 'PASS' && coveredOmission(S, om)) om.closed = { review_execution: input.review_execution, kind: input.kind, seq: S.seq ?? 0 };
@@ -143,10 +147,11 @@ export function applySecurityRows(S, input, rows, record) {
     else if (r.outcome !== 'FAIL') continue;
     else if (r.subject.startsWith('classification:')) {
       S.security.rejected = [...new Set([...(S.security.rejected ?? []), r.subject.slice('classification:'.length)])];
-      if (input.kind === 'confirmation') delete S.security.reassessed;
+      if (input.kind === 'confirmation') stale = true;
     } else if (r.subject === 'omissions') open(r.paths);
     // a FAILed declared surface stays declared: a surface only adds controls, so judging it wrong never removes one
   }
+  if (stale) delete S.security.reassessed;
 }
 
 /** Omissions no review has closed. */
@@ -155,13 +160,14 @@ export function openOmissions(S) {
 }
 
 /**
- * The necessary condition for closing an omission (never sufficient: a review's PASS row closes it): every path has a surface
- * declared after the omission that the current reassessment used, whose boundary has an effective control pair.
+ * The necessary condition for closing an omission (never sufficient: a review's PASS row closes it): every path has a surface of
+ * a boundary FIRST declared after the omission, used by the current reassessment, with an effective control pair.
  */
 export function coveredOmission(S, o) {
   const used = new Set(S?.security?.reassessed?.declared?.surfaces ?? []);
   const effective = new Set(securityEvents(S).pairs.map(p => p.boundary));
-  return o.paths.every(p => decls(S).some(d => d.seq > o.seq && d.surfaces.some(x => x.path === p && used.has(x.boundary_id) && effective.has(x.boundary_id))));
+  const known = new Set(decls(S).filter(d => d.seq <= o.seq).flatMap(d => d.surfaces.map(x => x.boundary_id))); // a repeat is not new
+  return o.paths.every(p => decls(S).some(d => d.seq > o.seq && d.surfaces.some(x => x.path === p && !known.has(x.boundary_id) && used.has(x.boundary_id) && effective.has(x.boundary_id))));
 }
 
 /** Ship-ready: an omission stays open until an independent review PASSed it on a candidate that declares and controls its boundary. */
@@ -170,12 +176,12 @@ export function omissionRefusal(S) {
   return open.length ? no('security_omission_open', open.map(o => `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: a builder declares the surface, its controls are added, implemented and proven, and the next review judges it`)) : null;
 }
 
-/** Ship-ready (fails closed): the latest review must have judged every declared surface and classification the current reassessment uses (a classification PASS). */
+/** Ship-ready (fails closed): the latest review must have judged every declared surface and classification the current reassessment uses (PASS). */
 export function unjudgedRefusal(S) {
   const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
   const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
   const r = S?.security?.reassessed?.declared;
-  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`).filter(k => !row(k)), ...(r?.classifications ?? []).map(id => `classification:${id}`).filter(k => row(k)?.outcome !== 'PASS')];
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`)].filter(k => row(k)?.outcome !== 'PASS');
   return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
 }
 
