@@ -80,13 +80,36 @@ function treeDiff(g, a, b) {
 
 /** A three-way tree merge -> { tree, conflicts } | null (git failed). */
 function mergeTrees(g, base, ours, theirs) {
-  const m = g(['merge-tree', '--write-tree', '-z', '--name-only', `--merge-base=${base}`, ours, theirs]);
+  const m = g(['merge-tree', '--write-tree', '-z', `--merge-base=${base}`, ours, theirs]);
   if (m.status !== 0 && m.status !== 1) return null;
   const t = m.stdout.split('\0'), tree = t[0]?.trim();
   if (!OID.test(tree ?? '')) return null;
-  const conflicts = [];
-  for (let i = 1; i < t.length && t[i] !== ''; i++) conflicts.push(t[i]);
-  return { tree, conflicts: [...new Set(conflicts)].sort() };
+  // Git's own conflict metadata: the index stages of each conflicted path (`<mode> <oid> <stage>\t<path>`), then the informational
+  // messages (`<n>`, n paths, `<type>`, `<message>`), whose types name the conflict (CONFLICT (contents), (binary), (modify/delete), ...)
+  const stages = new Map(), types = new Map();
+  let i = 1;
+  for (; i < t.length && t[i] !== ''; i++) { const x = /^\d{6} [0-9a-f]+ ([123])\t([\s\S]+)$/.exec(t[i]); if (x) (stages.get(x[2]) ?? stages.set(x[2], new Set()).get(x[2])).add(Number(x[1])); }
+  for (i++; i < t.length && /^\d+$/.test(t[i]);) {
+    const n = Number(t[i]), paths = t.slice(i + 1, i + 1 + n), type = t[i + 1 + n];
+    for (const p of paths) (types.get(p) ?? types.set(p, new Set()).get(p)).add(type);
+    i += n + 3;
+  }
+  return { tree, conflicts: [...stages.keys()].sort(), stages, types };
+}
+
+/**
+ * Whether Git reported `p` as a plain TEXT content conflict: all three stages (base, ours, theirs) and no conflict type but
+ * `CONFLICT (contents)` (a binary file is also `CONFLICT (binary)`; modify/delete, rename and type conflicts have their own types and
+ * lack a stage). Only such a conflict is routine corrective work: git wrote it with markers and kept both sides.
+ */
+const textConflict = (m, p) => [1, 2, 3].every((s) => m.stages.get(p)?.has(s)) && [...(m.types.get(p) ?? [])].filter((x) => /^CONFLICT/.test(x)).every((x) => x === 'CONFLICT (contents)')
+  && (m.types.get(p)?.has('CONFLICT (contents)') ?? false);
+
+/** The conflict marker width Git uses for `path` in `tree` (its `conflict-marker-size` attribute, else 7). */
+function markerWidth(g, tree, path) {
+  const r = g(['check-attr', `--source=${tree}`, 'conflict-marker-size', '--', path]);
+  const v = Number(/: conflict-marker-size: (\d+)\s*$/.exec(r.stdout ?? '')?.[1]);
+  return Number.isSafeInteger(v) && v > 0 ? v : 7;
 }
 
 /** A failed `git merge-tree`: named `base_sync_git_unsupported` when this git has no `--merge-base` (it needs git 2.40 or later). */
@@ -128,10 +151,7 @@ function stagedOnly(g, worktree) {
 }
 
 /** Git conflict marker lines (`<<<<<<<` / `>>>>>>>`, seven or more: the `conflict-marker-size` attribute widens them) in `text`. */
-const MARKER = /^(<{7,}|>{7,})( .*)?$/gm;
-export const markerLines = (text) => String(text ?? '').match(MARKER) ?? [];
-export const hasMarkers = (text) => markerLines(text).length > 0;
-const blobText = (g, oid) => { const r = g(['cat-file', 'blob', oid]); return r.status === 0 ? r.stdout : null; };
+export const markerLines = (text, width = 7) => String(text ?? '').match(new RegExp(`^(<{${width}}(?!<)|>{${width}}(?!>))( .*)?$`, 'gm')) ?? [];
 
 /** The identity of a commit the step makes: the repository's own, else a neutral one (never a person's). */
 function identity(g) {
@@ -171,13 +191,14 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   if (outside.length) return no('base_conflict_outside_scope', `the incoming base change conflicts outside the approved writes: ${outside.join(', ')}: not recoverable by the task's writers`, { paths: outside });
   // only a CONTENT conflict that git wrote with its markers is routine corrective work; a binary, modify/delete, rename or type conflict
   // leaves no marker (git keeps one side silently), so it is the owner's, refused before anything moves
-  const unsupported = m.conflicts.filter((p) => { const b = blobAt(worktree, m.tree, p); return b === null || !hasMarkers(blobText(g, b)); });
-  if (unsupported.length) return no('base_conflict_unsupported', `the incoming base change conflicts with the task in ${unsupported.join(', ')} without conflict markers (a binary, delete/modify, rename or type conflict): not routine, nothing was moved; the owner decides`, { paths: unsupported });
+  const unsupported = m.conflicts.filter((p) => !textConflict(m, p));
+  if (unsupported.length) return no('base_conflict_unsupported', `the incoming base change conflicts with the task in ${unsupported.join(', ')} in a way git does not merge as text (${unsupported.map((p) => [...(m.types.get(p) ?? [])].filter((x) => /^CONFLICT/.test(x)).join('+') || 'stages ' + [...(m.stages.get(p) ?? [])].join('')).join('; ')}): not routine, nothing was moved; the owner decides`, { paths: unsupported });
+  const widths = Object.fromEntries(m.conflicts.map((p) => [p, markerWidth(g, m.tree, p)]));
   const moves = treeDiff(g, T, m.tree);
   if (!moves) return no('base_sync_failed', 'the move could not be listed');
   const over = wouldOverwrite(worktree, moves);
   if (over.length) return no('base_sync_would_overwrite', `the incoming base change adds ${over.join(', ')}, which exist untracked or ignored in the work tree: never overwritten`, { paths: over });
-  const out = { ok: true, head, T, R: m.tree, conflicts: m.conflicts, incoming: inc };
+  const out = { ok: true, head, T, R: m.tree, conflicts: m.conflicts, widths, incoming: inc };
   if (!makeHead) return out;
   if (g(['merge-base', '--is-ancestor', head, newBase]).status === 0) return { ...out, N: newBase };
   // committed work on the branch (a SHIP commit, maybe pushed): a merge commit with the new base's tree keeps the branch a fast-forward

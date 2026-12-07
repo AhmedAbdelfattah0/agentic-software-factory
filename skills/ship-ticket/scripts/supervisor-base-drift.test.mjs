@@ -9,6 +9,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fixture, primaryReview, secondOpinion, withOrigin } from './engine-test-fixture.mjs';
+import { enginePaths } from './lib/run-placement.mjs';
+import { markerPath } from './engine-supervised.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
 import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
@@ -19,6 +21,9 @@ const BRANCH = 'feature/T-1';
 const PASS_CMD = { cmd: process.execPath, args: ['-e', ''] };
 const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/** Bounded: a promise that rejects after `ms` (a test never waits without a limit). */
+const within = (ms, p, what) => Promise.race([p, new Promise((_, no) => { const h = setTimeout(() => no(new Error(`${what}: not done within ${ms} ms`)), ms); h.unref(); })]);
 
 /** A succession run on a real origin, supervised by a one-ticket wave on its own ticket branch. */
 /**
@@ -50,6 +55,8 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
   const o = withOrigin(fx, github ? { github } : {});
   o.feature('HEAD', BRANCH);
   if (github) {
+    // the SHIP commit is made with the repository's own identity (as `git commit` would be): a CI runner has no global one
+    o.git('config', 'user.name', 't'); o.git('config', 'user.email', 't@example.com');
     const git = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
     writeFileSync(join(fx.root, 'bin', 'gh'), FAKE_GH(join(fx.root, 'gh.json'), o.origin, git), { mode: 0o755 });
   }
@@ -73,6 +80,8 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
     agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false }) };
   const opts = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
   const J = () => JSON.parse(readFileSync(join(opts.stateDir, 'W-D', 'journal.json'), 'utf8'));
+  // teardown (registered after the fixture's removal hook, so it runs first): no launched group outlives the test
+  t.after(() => { try { for (const x of Object.values(J().ops)) if (x.pgid) try { process.kill(-x.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* no journal */ } });
   const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
   const art = (name, v) => writeFileSync(join(arts, `${name}.json`), JSON.stringify(v));
   const ops = () => Object.values(J().ops);
@@ -347,7 +356,7 @@ function unmoved(w, head, pinned, what) {
 test('ASTF-135 review #2: a conflict git leaves WITHOUT markers (binary, modify/delete) is refused before anything moves; a resolution that leaves a marker line is never reviewed', { skip: SKIP, timeout: 600000 }, async (t) => {
   for (const [what, base, task, incoming] of [
     ['a binary conflict', { 'src/a.txt': Buffer.from([0, 1, 2, 3, 0]) }, Buffer.from([0, 9, 9, 9, 0]).toString('latin1'), { 'src/a.txt': Buffer.from([0, 7, 7, 7, 0]) }],
-    ['a modify/delete conflict', { 'src/a.txt': 'one\n' }, 'one (task)\n', { 'src/a.txt': null }],
+    ['a modify/delete conflict (the task file even holds a literal marker line)', { 'src/a.txt': 'one\n' }, 'one (task)\n>>>>>>> a literal line\n', { 'src/a.txt': null }],
   ]) {
     const w = driftWave(t, { base, publication: 'pull_request', behaviour: { a: { write: { 'src/a.txt': task } } } });
     const pinned = w.S().base.merge_base, head = w.o.sha('HEAD');
@@ -364,7 +373,7 @@ test('ASTF-135 review #2: a conflict git leaves WITHOUT markers (binary, modify/
   const w = driftWave(t, { base: { 'src/a.txt': 'value = 1\n' }, behaviour: { a: { write: { 'src/a.txt': 'value = 2 (task)\n' } } } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // the build ran on the pinned base; the change lands before the next tick
   const tip = w.land({ 'src/a.txt': 'value = 3 (main)\n' });
-  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': 'value = 3 (main)\n>>>>>>>>>> left over (a wider marker, as conflict-marker-size writes)\n' } } });
+  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': 'value = 3 (main)\n>>>>>>> left over\n' } } });
   await w.run((J) => Boolean(J.blocked['T-1']));
   assert.equal(w.J().blocked['T-1'].code, 'base_conflict_unresolved');
   assert.equal(reviewOp(w.J()), undefined, 'never reviewed');
@@ -510,4 +519,71 @@ test('ASTF-135 round 2 #8 + coverage: drift between the push and the PR, through
   const gh = JSON.parse(readFileSync(join(w.fx.root, 'gh.json'), 'utf8'));
   assert.deepEqual(gh.prs.map((x) => [x.number, x.headRefOid]), [[100, S2]], 'one PR, on the new head');
   assert.deepEqual(S.review_chain.map((r) => r.review_execution), ['rx-1', 'rx-g1']);
+});
+
+// ---- review round 3 (ASTF-135) ----
+
+test('ASTF-135 round 3 A1: a hand-off (no publication) is recorded in the journal; a later base move never touches the handed-over run', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run((J) => Boolean(J.handed_off?.['T-1']), 40);
+  const rec = w.J().handed_off['T-1'], head = w.o.sha('HEAD'), pinned = w.S().base.merge_base;
+  assert.deepEqual([rec.candidate, rec.base], [w.S().ship_ready.candidate_id, pinned], 'the hand-off names the candidate and the base it was checked on');
+  w.land({ 'docs/after.md': 'after the hand-off\n' });
+  for (let i = 0; i < 3; i++) await w.run(() => true, 1);
+  assert.deepEqual([syncs(w.J()).length, w.o.sha('HEAD'), w.S().base.merge_base, w.S().succession?.g ?? 0], [0, head, pinned, 0], 'the owner holds it: nothing moved');
+});
+
+test('ASTF-135 round 3 A2: the hand-off check runs behind the supervision claim: a run another journal manages is never moved by this one', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'gate.ship-ready'), 40); // SHIP_READY ran; the next tick would hand over
+  const other = join(w.fx.root, 'other-journal.json');
+  writeFileSync(other, JSON.stringify({ wave_id: 'W-OTHER', ops: {}, blocked: {}, ship_ready: {} }));
+  writeFileSync(markerPath(enginePaths(w.fx.repo, 'T-1').dir, 'T-1'), JSON.stringify({ wave_id: 'W-OTHER', ticket: 'T-1', run_id: 'run-1', journal: other }));
+  const head = w.o.sha('HEAD');
+  w.land({ 'docs/x.md': 'x\n' });
+  const out = await w.run(() => true, 1);
+  assert.equal(out.tickets['T-1']?.parked, 'run_supervised_elsewhere', JSON.stringify(out.tickets));
+  assert.deepEqual([syncs(w.J()).length, w.o.sha('HEAD'), w.J().handed_off?.['T-1']], [0, head, undefined]);
+});
+
+test('ASTF-135 round 3 A3: run() reports a hand-off only after a successful base check (never without succession on an unreadable base)', { skip: SKIP, timeout: 900000 }, async (t) => {
+  // A3: no succession and an unreadable base: never reported as handed over
+  const d = driftWave(t, { config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  passingReview(d, 'original', 'rx-1', { cand: predicted(d, { 'src/a.txt': 'a1\n' }) });
+  const sup = await d.fx.runModule('supervisor.mjs'), fast = { sleep: (ms) => new Promise((r) => setTimeout(r, ms)), runPaceMs: 500 };
+  const r1 = await within(240000, sup.run(d.opts, { ...d.deps, ...fast, baseTip: () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: unreadable' }) }), 'run() with an unreadable base');
+  assert.equal(r1.out.outcome, 'stalled', JSON.stringify(r1.out));
+  assert.equal(r1.out.tickets['T-1'], 'parked:handoff_unverified');
+  assert.equal(d.J().handed_off?.['T-1'], undefined);
+  const r2 = await within(240000, sup.run(d.opts, { ...d.deps, ...fast }), 'run() with a readable base'); // the base reads, and it did not move: handed over
+  assert.deepEqual([r2.out.outcome, r2.out.tickets['T-1']], ['settled', 'ship_ready'], JSON.stringify(r2.out));
+});
+
+test('ASTF-135 round 3 C: an in-flight base move waiting on the remote for longer than the stall limit is never a run() stall', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const fast = { sleep: (ms) => new Promise((r) => setTimeout(r, ms)), runPaceMs: 500 };
+  const w = driftWave(t);
+  w.land({ 'docs/x.md': 'x\n' }); // found at the first BUILD dispatch
+  const S2 = await w.fx.runModule('supervisor.mjs');
+  let fails = 0;
+  const flaky = async (tk, step) => { if (step === 'base' && fails++ < S2.RUN_STALLED_TICKS + 2) throw Object.assign(new Error('test: the remote answers late'), { code: 'base_remote_unavailable' }); return S2.syncSuccessionViaEngine(tk, step); };
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  const r3 = await within(300000, S2.run(w.opts, { ...w.deps, ...fast, syncSuccession: flaky }), 'run() through a waiting base move');
+  assert.deepEqual([r3.out.outcome, r3.out.tickets['T-1']], ['settled', 'ship_ready'], JSON.stringify(r3.out));
+  assert.ok(fails > S2.RUN_STALLED_TICKS, `the wait outlasted the stall limit (${fails} failed reads)`);
+  assert.equal(w.S().succession.generations.length, 1);
+});
+
+test('ASTF-135 round 3 B: a real conflict-marker-size attribute: a leftover marker of THAT width is never reviewed', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { base: { 'src/a.txt': 'value = 1\n', '.gitattributes': 'src/a.txt conflict-marker-size=12\n' }, behaviour: { a: { write: { 'src/a.txt': 'value = 2 (task)\n' } } } });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // the build ran on the pinned base; the change lands before the next tick
+  const tip = w.land({ 'src/a.txt': 'value = 3 (main)\n' });
+  w.fx.behave({ a: { write: { 'src/a.txt': 'value = 2 (task)\n' } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': 'value = 3 (main) + 2 (task)\n>>>>>>>>>>>> left over\n' } } });
+  await w.run((J) => syncs(J).some((x) => x.phase === 'deviated') || Boolean(J.blocked['T-1']));
+  assert.match(w.read('src/a.txt'), /^<{12} /m, 'git wrote 12-wide markers (the attribute)');
+  assert.equal(syncs(w.J())[0].widths['src/a.txt'], 12, 'the width git used is recorded with the move');
+  await w.run((J) => Boolean(J.blocked['T-1']));
+  assert.equal(w.J().blocked['T-1'].code, 'base_conflict_unresolved');
+  assert.equal(reviewOp(w.J()), undefined);
 });

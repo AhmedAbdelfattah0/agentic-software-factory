@@ -78,3 +78,21 @@ test('ASTF-135 review #9: a branch moved under a planned move refuses before the
   assert.equal(existsSync(join(dir, 'b.txt')), false, 'the work tree did not move');
   assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'task\n');
 });
+
+test('ASTF-135 round 3 B: conflicts are classified from Git\'s own metadata: only a text content conflict is admitted (with the marker width git used); binary and modify/delete (even holding a literal marker line) are refused before any write', (t) => {
+  const { dir, g, w } = repo(t);
+  w('text.txt', 'v1\n'); w('wide.txt', 'w1\n'); w('.gitattributes', 'wide.txt conflict-marker-size=12\n'); writeFileSync(join(dir, 'bin.dat'), Buffer.from([0, 1, 2])); w('md.txt', 'm1\n');
+  g('add', '-A'); g('commit', '-q', '-m', 'base');
+  const old = g('rev-parse', 'HEAD');
+  const incoming = (files, rm = []) => { g('checkout', '-q', '-B', 'up', old); for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, f), c); for (const f of rm) g('rm', '-q', f); g('add', '-A'); g('commit', '-q', '-m', 'incoming'); return g('rev-parse', 'HEAD'); };
+  const plan = (tip, task) => { g('checkout', '-q', '-B', 'feature/T-1', old); for (const [f, c] of Object.entries(task)) writeFileSync(join(dir, f), c); return planSync(dir, { branch: 'feature/T-1', oldBase: old, newBase: tip, writes: ['text.txt', 'wide.txt', 'bin.dat', 'md.txt'] }); };
+  const text = plan(incoming({ 'text.txt': 'v3\n', 'wide.txt': 'w3\n' }), { 'text.txt': 'v2\n', 'wide.txt': 'w2\n' });
+  assert.deepEqual([text.ok, text.conflicts, text.widths], [true, ['text.txt', 'wide.txt'], { 'text.txt': 7, 'wide.txt': 12 }], JSON.stringify(text));
+  g('checkout', '-q', '--', '.'); g('clean', '-qfd');
+  const bin = plan(incoming({ 'bin.dat': Buffer.from([0, 3, 3]) }), { 'bin.dat': Buffer.from([0, 2, 2]) });
+  assert.deepEqual([bin.code, bin.paths], ['base_conflict_unsupported', ['bin.dat']], JSON.stringify(bin));
+  g('checkout', '-q', '--', '.'); g('clean', '-qfd');
+  const md = plan(incoming({}, ['md.txt']), { 'md.txt': 'm2\n>>>>>>> a literal line\n' });
+  assert.deepEqual([md.code, md.paths], ['base_conflict_unsupported', ['md.txt']], JSON.stringify(md));
+  assert.equal(readFileSync(join(dir, 'md.txt'), 'utf8'), 'm2\n>>>>>>> a literal line\n', 'nothing written');
+});

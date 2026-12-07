@@ -1309,6 +1309,8 @@ async function succeedStep(J, ctx, t, S, remedy) {
  * reach review or publication, after a restart too.
  */
 const SYNC_OP = 'basesync';
+/** The waits of a base move in flight that a later tick ends by itself (run() never counts them as a stall). */
+const SYNC_RETRY_WAITS = new Set(['base_sync_generation', 'base_conflict_deviation']);
 /** The engine gates that read the pinned base (RED on the base, the reassess diff, the proof, ship-ready): drift is recovered before them. */
 const BASE_GATES = Object.freeze(['gate red', 'gate reassess', 'gate prove', 'gate ship-ready']);
 const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout', 'base_remote_unavailable']); // a remote read that failed once is retried, never a Block
@@ -1325,15 +1327,54 @@ const syncable = (S) => S?.config?.succession !== undefined && isObj(S?.base) &&
  * it (rebase and an owner RETRY, or a new run). An unreadable remote or base leaves the existing publication checks in charge.
  */
 function staleBase(J, ctx, t, S) {
-  const ref = S?.base?.ref ?? (typeof S?.config?.base === 'string' && S.config.base !== 'HEAD' ? S.config.base : null);
-  const remote = S?.base?.remote ?? J.doc.publish_targets?.[t.key]?.remote ?? S?.config?.pinnedBase?.remote ?? 'origin';
-  const mb = S?.ship_ready?.base?.merge_base ?? S?.freeze?.base?.merge_base ?? S?.local_proof?.inputs?.merge_base ?? S?.base?.merge_base;
-  if (!ref || !OID_RE.test(String(mb))) return null;
+  const b = baseOf(J, t, S);
+  if (!b) return null;
+  const { remote, ref, mb } = b;
   const tip = ctx.deps.baseTip(t.worktree, remote, ref);
   // only a real ADVANCE (the recorded merge base below the tip) is drift; anything else is left to the existing publication checks
   // (a merge base outside the remote base is `publish_base_unverified`)
   if (!tip.ok || tip.tip === mb || !isAncestor(t.worktree, mb, tip.tip)) return null;
   return { parked: 'base_drift_needs_succession', reason: `${remote}/${ref} moved to ${tip.tip}; this run was reviewed and proved on ${mb} and has no config.succession, so it cannot follow the base in-run: never published or merged stale (rebase, then an owner RETRY, or a succession run)` };
+}
+
+/**
+ * ASTF-135 (BRD 15.4, 15.5): the hand-off of a SHIP_READY ticket in a wave WITHOUT publication, a ticket step like any other: the
+ * supervision claim and the run binding first (one journal moves one run), then SHIP_READY re-validated against the current base. Only a
+ * SUCCESSFUL freshness check hands over: the hand-off is recorded in the journal (`handed_off`) and the marker released, and the ticket
+ * is never read or moved by the supervisor again. A run that names no remote base has nothing to be stale against. -> { handed_off } |
+ * { renew } (a succession run follows the base, or its SHIP_READY was renewed: driven again) | { parked, reason }.
+ */
+async function handoffStep(J, ctx, t, paths, waveId) {
+  const { deps } = ctx;
+  try {
+    const claim = writeMarker(dirname(deps.runDir(t)), { ticket: t.key, runId: t.run_id, waveId, journal: paths.file });
+    if (claim?.conflict) return { parked: 'run_supervised_elsewhere', reason: `wave ${claim.conflict.wave_id} (journal ${claim.conflict.journal}) manages this run` };
+  } catch (e) { return { parked: 'supervision_marker_unwritable', reason: e.message }; }
+  let S = null;
+  try { S = deps.readState(t); } catch { S = null; }
+  if (!S || (typeof t.run_id === 'string' && S.run_id !== t.run_id)) return { parked: 'handoff_run_mismatch', reason: `the engine state is run ${JSON.stringify(S?.run_id ?? null)}, the ticket is run ${t.run_id}` };
+  if (!S.ship_ready) return { renew: 'generation_renewal', parked: 'generation_renewal', reason: 'SHIP_READY was invalidated (a successor generation): renewed before any hand-off' };
+  const base = baseOf(J, t, S);
+  if (base) {
+    const tip = deps.baseTip(t.worktree, base.remote, base.ref);
+    if (!tip.ok) return { parked: 'handoff_unverified', reason: `the base ${base.remote}/${base.ref} could not be read (${tip.reason}): SHIP_READY is not handed over unverified` };
+    if (tip.tip !== base.mb) {
+      if (syncable(S)) { const r = await baseSyncStep(J, ctx, t, S, 'handoff'); return r ? { renew: 'base_synced', ...r } : { parked: 'handoff_unverified', reason: 'the base moved and was not followed' }; }
+      const stale = staleBase(J, ctx, t, S);
+      return stale ?? { parked: 'handoff_unverified', reason: `${base.remote}/${base.ref} is at ${tip.tip}, not the recorded ${base.mb}, and not an advance of it: the owner's` };
+    }
+  }
+  (J.doc.handed_off ??= {})[t.key] = { at_seq: seqOf(S), candidate: S.ship_ready.candidate_id ?? null, base: base?.mb ?? null };
+  await J.commit('after-handoff');
+  try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* the hand-off is recorded; the marker is released next tick at the latest */ }
+  return { handed_off: true };
+}
+/** The run's remote base and the merge base it was reviewed and proved on, or null when it names no remote base. */
+function baseOf(J, t, S) {
+  const ref = S?.base?.ref ?? (typeof S?.config?.base === 'string' && S.config.base !== 'HEAD' ? S.config.base : null);
+  const remote = S?.base?.remote ?? J.doc.publish_targets?.[t.key]?.remote ?? S?.config?.pinnedBase?.remote ?? 'origin';
+  const mb = S?.ship_ready?.base?.merge_base ?? S?.freeze?.base?.merge_base ?? S?.local_proof?.inputs?.merge_base ?? S?.base?.merge_base;
+  return ref && OID_RE.test(String(mb)) ? { remote, ref, mb } : null;
 }
 
 /** The brief of a base conflict's corrective work (durable: the engine verifies its digest at dispatch). */
@@ -1401,7 +1442,7 @@ async function baseSyncStep(J, ctx, t, S, why) {
     const p = deps.planSync(t.worktree, { branch: o.branch, oldBase: o.old_base, newBase: o.new_base, writes: approvedWrites(S), head: true });
     if (!p.ok) return blockSync(p.code, p.reason, p.paths ? { paths: p.paths } : {});
     if (!pin(t.worktree, refs, { t: p.T, r: p.R, n: p.N })) return blockSync('base_sync_failed', 'the move\'s objects could not be kept reachable');
-    o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts });
+    o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts, widths: p.widths });
   }
   if (o.phase === 'staged') {
     // the local base branch first (a fast-forward, checked before the op was recorded): its failure leaves the work tree and the branch unmoved
@@ -1458,8 +1499,9 @@ async function baseSyncStep(J, ctx, t, S, why) {
     // a marker-like line the file already had before the merge (in the old base, the incoming base or the task) is content, not a leftover
     const marked = o.conflicts.filter((p) => {
       let now;
-      try { now = markerLines(readFileSync(join(t.worktree, p), 'utf8')); } catch { return false; }
-      const had = new Set([o.old_base, o.new_base, o.T].flatMap((tree) => { const b = blobAt(t.worktree, tree, p); return b ? markerLines(blobContent(t.worktree, b)) : []; }));
+      const w = o.widths?.[p] ?? 7; // the marker width git used for this path (its conflict-marker-size attribute)
+      try { now = markerLines(readFileSync(join(t.worktree, p), 'utf8'), w); } catch { return false; }
+      const had = new Set([o.old_base, o.new_base, o.T].flatMap((tree) => { const b = blobAt(t.worktree, tree, p); return b ? markerLines(blobContent(t.worktree, b), w) : []; }));
       return now.some((l) => !had.has(l));
     });
     if (marked.length) return blockSync('base_conflict_unresolved', `the corrective work left conflict marker lines in ${marked.join(', ')}: never reviewed or published`);
@@ -1684,6 +1726,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         if (J.doc.blocked[t.key]) state = 'failed';
         else if (orphans.has(t.key)) { state = 'waiting_owner'; reason = 'version_unknown'; } // ASTF-148: parked, never stepped; its ops stay as they are
         else if (J.doc.ship_ready[t.key]) state = nodeStateOf(J.doc.ship_ready[t.key]); // PR-6b: merged | waiting_owner (needs-owner-authority) | ship_ready
+        else if (J.doc.handed_off?.[t.key]) state = 'ship_ready'; // ASTF-135: handed over to the owner (no publication): never read or touched again
         else if (w.unbound[t.key]) state = 'waiting_owner'; // its plan binding fails now (ticket-local): parked, others continue
         else if (read) ({ state, reason } = read);
         else state = 'corrupt';
@@ -1691,16 +1734,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // a wave without publication hands the ticket over at the Engine's SHIP_READY (nothing more is recorded): the supervisor is done with it
-      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded')) {
-        // ASTF-135: SHIP_READY is re-validated against the current base before the hand-off: a succession run follows a moved base (the
-        // generation invalidates SHIP_READY and the ticket is driven again); a run without succession is never handed over stale
-        let Sh = null;
-        try { Sh = deps.readState(t); } catch { Sh = null; }
-        // a generation invalidated SHIP_READY (the RUN-STATE event of the earlier one remains): the ticket is driven again, never handed over
-        if (syncable(Sh) && !Sh.ship_ready) { nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: 'generation_renewal' }; continue; }
-        const moved = syncable(Sh) ? await baseSyncStep(J, ctx, t, Sh, 'handoff') : Sh ? staleBase(J, ctx, t, Sh) : null;
-        if (moved) { (out.tickets[t.key] ??= {}).handoff = moved; if (syncable(Sh)) nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: 'base_synced' }; continue; }
-        try { releaseMarker(dirname(deps.runDir(t)), t.key, paths.file); } catch { /* never blocks the tick */ }
+      if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !J.doc.handed_off?.[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded')) {
+        const h = await handoffStep(J, ctx, t, paths, w.manifest.wave_id);
+        if (h.renew) nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: h.renew }; // driven again (a generation renews SHIP_READY)
+        if (!h.handed_off) out.tickets[t.key] = h;
       }
       // ASTF-142: the readiness graph is the whole approved batch (wave labels are presentation); a dependent is ready only once
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
@@ -1990,7 +2027,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const rec = (k) => doc?.ship_ready?.[k];
     const dl = (k) => deliveryOf(rec(k), r.out.deployment?.[k]); // an Automatic merge's delivery after SHIPPED (null for any other record)
     const end = (k) => (doc?.blocked?.[k] ? 'blocked' : rec(k) ? (dl(k) ? dl(k).end ?? null : rec(k).shipped === true ? 'shipped' : 'owner')
-      : r.out.publication !== 'pull_request' && r.out.decisions?.[k] === 'ship_ready' ? 'ship_ready' : null);
+      : r.out.publication !== 'pull_request' && doc?.handed_off?.[k] ? 'ship_ready' : null); // ASTF-135: only a RECORDED hand-off (its base re-validated) ends it
     // an op whose effect may or may not have happened (a lost response) is probed read-only by every tick and never replayed (D11): it is
     // reported as such, not as work in progress
     const unsure = (k) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.state === 'ambiguous');
@@ -1999,7 +2036,8 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || parkedOf(k) === 'provider_failed';
+    // ASTF-135: a base move in flight waiting on the remote (a retried read) or on its own engine call is a self-ending wait too
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || parkedOf(k) === 'provider_failed' || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
