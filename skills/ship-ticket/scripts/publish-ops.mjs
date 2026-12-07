@@ -787,15 +787,21 @@ function approvedPlan(t, S) {
 const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
 
 /**
- * A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. Only for the
- * Engine's OWN ref move, which Git's reflog records: on a commit made by anyone else, an index at the merge base is their staging.
+ * The record that an index update is PENDING: the commit's id in this work tree's Git directory, written before the branch moves and
+ * removed once the index has followed. Only then is a lagging index the Engine's to bring forward; at any other time an index that
+ * differs from HEAD is somebody's staging.
  */
-function healIndex(s, h) {
-  if (h.head === s.merge_base || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
-  const last = git(s.worktree, ['log', '-g', '-1', '--format=%gs', `refs/heads/${s.branch}`], 30000);
-  if (last.status === 0 && last.stdout.trim() === SHIP_REFLOG) syncIndex(s, h.head);
+function pendingIndex(s) {
+  const r = git(s.worktree, ['rev-parse', '--path-format=absolute', '--git-path', 'ship-index-pending'], 30000);
+  return r.status === 0 ? r.stdout.trim() : null;
 }
-const SHIP_REFLOG = 'ship commit';
+/** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. */
+function healIndex(s, h) {
+  const marker = pendingIndex(s);
+  let oid = null;
+  try { oid = readFileSync(marker, 'utf8').trim(); } catch { return; }
+  if (oid === h.head && h.parents.length === 1 && h.parents[0] === s.merge_base && syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
+}
 
 /**
  * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
@@ -838,10 +844,10 @@ function runHook(cwd, env, name, args = []) {
 const CONVERTING = ['filter', 'ident', 'eol', 'text', 'crlf', 'working-tree-encoding'];
 
 /**
- * The tree is written and measured under every attribute file of this checkout, but a fresh checkout has only the committed ones. A
- * changed file STORED differently from its work-tree bytes must owe that conversion to rules the commit carries: its attributes here
- * (ignored, `info/attributes`, global and system files included) must equal what the tree alone resolves, asked of Git in an empty
- * repository over the same objects. -> a reason, or null.
+ * The tree is written and measured under every attribute file of this checkout, but a fresh checkout has only the committed ones. For
+ * each changed regular file, a conversion must come from rules the commit carries: where the file is STORED differently from its
+ * work-tree bytes, or the committed rules convert it, its attributes here (ignored, `info/attributes`, global and system files
+ * included) must equal what the tree alone resolves, asked of Git in an empty repository over the same objects. -> a reason, or null.
  */
 function outsideConversion(s, tree, changed) {
   const dir = mkdtempSync(join(tmpdir(), 'ship-attr-'));
@@ -851,25 +857,37 @@ function outsideConversion(s, tree, changed) {
     const wanted = new Set(changed);
     const listed = run(['ls-tree', '-r', '-z', tree]);
     if (listed.status !== 0) return unreadable;
-    const converted = [];
+    const stored = new Map();
     for (const line of listed.stdout.split('\0')) {
       const tab = line.indexOf('\t'), path = line.slice(tab + 1), [mode, , oid] = line.slice(0, tab).split(' ');
-      if (tab < 0 || !wanted.has(path) || !mode.startsWith('100')) continue;
-      const raw = run(['hash-object', '--no-filters', '--', path]);
-      if (raw.status !== 0 || raw.stdout.trim() !== oid) converted.push(path);
+      if (tab >= 0 && wanted.has(path) && mode.startsWith('100')) stored.set(path, oid);
     }
-    if (!converted.length) return null;
+    if (!stored.size) return null;
     const objects = run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']);
+    const format = run(['rev-parse', '--show-object-format']);
     const bare = join(dir, 'bare');
     const index = join(dir, 'index');
-    if (objects.status !== 0 || run(['init', '-q', '--bare', '--template=', bare]).status !== 0 || run(['read-tree', tree], { ...CHILD_ENV(), GIT_INDEX_FILE: index }).status !== 0) return unreadable;
-    const input = converted.map((p) => `${p}\0`).join('');
-    const here = run(['check-attr', '-z', '--stdin', ...CONVERTING], CHILD_ENV(), input);
+    const indexed = { ...CHILD_ENV(), GIT_INDEX_FILE: index };
+    if (objects.status !== 0 || format.status !== 0 || run(['init', '-q', '--bare', '--template=', `--object-format=${format.stdout.trim()}`, bare]).status !== 0
+      || run(['read-tree', tree], indexed).status !== 0) return unreadable;
+    const input = [...stored.keys()].map((p) => `${p}\0`).join('');
+    const here = run(['check-attr', '-z', '--stdin', ...CONVERTING], indexed, input);
     const alone = spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${dir}`, 'check-attr', '--cached', '-z', '--stdin', ...CONVERTING],
-      { cwd: dir, env: { ...CHILD_ENV(), GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+      { cwd: dir, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, encoding: 'utf8', input, timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
     if (here.status !== 0 || alone.status !== 0) return unreadable;
-    if (here.stdout === alone.stdout) return null;
-    return `${converted.slice(0, 5).join(', ')} is stored converted by an attribute rule the commit does not carry (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed`;
+    const byPath = (out) => {
+      const m = new Map(), f = out.split('\0');
+      for (let i = 0; i + 2 < f.length; i += 3) m.set(f[i], { ...m.get(f[i]), [f[i + 1]]: f[i + 2] });
+      return m;
+    };
+    const live = byPath(here.stdout), committed = byPath(alone.stdout), hidden = [];
+    for (const [path, oid] of stored) {
+      const a = live.get(path), b = committed.get(path);
+      if (CONVERTING.every((k) => a?.[k] === b?.[k])) continue;
+      const raw = run(['hash-object', '--no-filters', '--', path]);
+      if (raw.status !== 0 || raw.stdout.trim() !== oid || CONVERTING.some((k) => b?.[k] !== 'unspecified')) hidden.push(path);
+    }
+    return hidden.length ? `${hidden.slice(0, 5).join(', ')} is converted differently here than by the attribute rules the commit carries (an ignored, info/attributes or global attributes file): a fresh checkout would differ, commit the rule or remove it; nothing is committed` : null;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -961,10 +979,15 @@ function createCommit(s) {
     if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
-    const moved = git(s.worktree, ['update-ref', '--create-reflog', '-m', SHIP_REFLOG, `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
+    const marker = pendingIndex(s);
+    try { writeFileSync(marker, `${oid}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
+    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
+    const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
+    if (on.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the commit was made, but the work tree left ${s.branch}: its index is not written`);
     const synced = syncIndex(s, oid);
     if (synced.status !== 0) return park('commit_failed', `the commit was made but the index could not follow (the next run retries it): ${String(synced.stderr).trim().slice(0, 200)}`);
+    rmSync(marker, { force: true });
     runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
     return undefined;
   } finally { rmSync(dir, { recursive: true, force: true }); }

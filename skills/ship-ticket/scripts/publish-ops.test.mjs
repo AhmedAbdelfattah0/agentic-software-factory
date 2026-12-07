@@ -591,6 +591,7 @@ test('ASTF-159: the real index is written only by Git, under its own index lock:
   sh(c.wt, 'reset', '-q');
   const later2 = new Date(Date.now() + 10000); utimesSync(join(c.wt, 'src', 'T1.txt'), later2, later2);
   assert.ok((await settleAll(c.dir)).ship_ready.T1.publication, 'once unstaged, the commit already made is adopted and published');
+  assert.equal(existsSync(join(c.wt, '.git', 'ship-index-pending')), false, 'a followed index leaves no pending record');
 });
 
 
@@ -601,7 +602,8 @@ test('ASTF-153: a crash after the branch moved but before the index followed is 
   const newTree = sh(w.wt, 'write-tree');
   const oid = sh(w.wt, 'commit-tree', newTree, '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); // back to an index at the merge base, work tree untouched
-  sh(w.wt, 'update-ref', '-m', 'ship commit', 'refs/heads/feat/T1', oid, w.base);
+  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid}\n`); // the Engine recorded the pending index update
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
   assert.notEqual(sh(w.wt, 'status', '--porcelain'), '', 'the index lags HEAD');
   const J = await settleAll(w.dir);
   assert.deepEqual(J.blocked, {});
@@ -616,13 +618,14 @@ test('ASTF-159: a crash after the branch moved with part of the work already sta
   sh(w.wt, 'add', '-A');
   const oid = sh(w.wt, 'commit-tree', sh(w.wt, 'write-tree'), '-p', w.base, '-m', 'T1: Widget: add a');
   sh(w.wt, 'reset', '-q'); sh(w.wt, 'add', 'src/T1.txt');
-  sh(w.wt, 'update-ref', '-m', 'ship commit', 'refs/heads/feat/T1', oid, w.base);
+  writeFileSync(join(w.wt, '.git', 'ship-index-pending'), `${oid}\n`); // the Engine recorded the pending index update
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', oid, w.base);
   const J = await settleAll(w.dir);
   assert.equal(J.ship_ready.T1.publication.commit, oid);
   assert.equal(sh(w.wt, 'status', '--porcelain'), '');
 });
 
-test('ASTF-159: on a commit the Engine did not make, a staged revert is left as the user staged it', { skip: SKIP }, async (t) => {
+test('ASTF-159: with no index update pending, a staged revert is left as the user staged it', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { commit: false });
   sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-q', '-m', 'T1: Widget: add a');
   sh(w.wt, 'rm', '-q', '--cached', 'src/T1.txt');
@@ -657,6 +660,13 @@ test('ASTF-159: a rule the commit does not carry (ignored .gitattributes, info/a
   await runTicks(i.dir, 3);
   assert.equal(waitCause(i.dir), 'commit_tree_mismatch');
   assert.equal(sh(i.wt, 'rev-parse', 'HEAD'), i.base);
+  // a local override that switches a COMMITTED conversion off hides it just the same
+  const o = pubWorld(t, { commit: false, extra: { '.gitattributes': '*.txt filter=up\n' } });
+  writeFileSync(join(o.wt, '.git', 'info', 'attributes'), '*.txt -filter\n');
+  sh(o.wt, 'config', 'filter.up.clean', 'cat'); sh(o.wt, 'config', 'filter.up.smudge', 'tr a-z A-Z');
+  await runTicks(o.dir, 3);
+  assert.equal(waitCause(o.dir), 'commit_tree_mismatch');
+  assert.equal(sh(o.wt, 'rev-parse', 'HEAD'), o.base);
 });
 
 test('ASTF-159: a message hook that stages something never gets the commit; an existing commit whose .gitattributes changes unchanged files is not adopted', { skip: SKIP || process.platform === 'win32' }, async (t) => {
