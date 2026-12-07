@@ -212,7 +212,7 @@ async function actBoundarySweep(t, maxHit, also = {}) {
   const kinds = new Set(Object.values(B.ops).map((o) => o.op));
   for (const k of ['drive', 'review.primary', 'review.second', 'review.reconcile', 'review', 'confirmation.primary', 'confirmation.second', 'confirmation', 'rca', 'rcarec', 'gate.ship-ready'])
     assert.ok(kinds.has(k), `the wave reaches op ${k}`);
-  const landed = {};
+  const landed = {}, ambiguous = [];
   for (const b of BOUNDARIES) {
     const [extra, op] = also[b] ?? [];
     for (let n = 1; ; n++) {
@@ -236,7 +236,13 @@ async function actBoundarySweep(t, maxHit, also = {}) {
         const same = key === 'T2' ? Boolean(J.ship_ready.T2) : ['rca_failed', 'not_a_repo'].includes(J.blocked[key]?.code);
         if (same) continue;
         assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
-        assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
+        const op = J.ops[J.blocked[key].op_id];
+        assert.equal(op.state, 'ambiguous', 'the uncertain op is preserved, never replayed');
+        // where an effect can be uncertain at all: a launch between its pid and release records, or a direct call (rcarec,
+        // succeed) interrupted after its intent. A launch killed before its pid record never ran: re-released, never ambiguous.
+        // After the release the launcher's envelope settles it.
+        assert.ok(b === 'after-pid' || (b === 'after-intent' && op.kind === 'call'), `${b}:${n} ${key}: ${op.op_id} (${op.kind}) may not end ambiguous at this boundary`);
+        ambiguous.push(`${b}:${n}:${key}:${op.op}`);
       }
       if (n === extra) landed[`${b}:${op}`] = n;
       await killWorld(dir); rmSync(dir, { recursive: true, force: true });
@@ -244,7 +250,7 @@ async function actBoundarySweep(t, maxHit, also = {}) {
   }
   // every boundary was killed at least once, at every one of its hits
   for (const b of BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
-  t.diagnostic(`kills landed per boundary: ${JSON.stringify(landed)}`);
+  t.diagnostic(`kills landed per boundary: ${JSON.stringify(landed)}; ambiguous ends: ${JSON.stringify(ambiguous)}`);
 }
 // Representative (every OS): the first two hits of every act boundary (both drives), plus a running and an acted review.
 test('kill -9 at the first two hits of every act boundary and a live review across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, 2, { 'after-release': [3, 'review.primary'], 'after-acted': [3, 'review.primary'] }));
@@ -506,6 +512,12 @@ test('ASTF-137: a gate rca call that TIMED OUT is an unknown outcome, never reco
   assert.ok(rec, 'the call was intended');
   assert.notEqual(rec.result?.outcome, 'refused', 'a timeout is no refusal');
   assert.equal(journal(dir).blocked.T1, undefined, 'and no Block');
+  assert.deepEqual([rec.state, rec.result ?? null], ['intent', null], 'the unknown outcome is left unsettled, with no result');
+  // the next tick settles it from the engine state: nothing committed there, so it is preserved ambiguous and never re-called
+  let calls = 0;
+  await tick(opts(dir), worldDeps(dir, { rca: async () => { calls += 1; } }));
+  const after = journal(dir).ops[rec.op_id];
+  assert.deepEqual([after.state, after.why, after.result ?? null, calls], ['ambiguous', 'interrupted between the call and its record', null, 0], JSON.stringify(after));
 });
 
 test('ASTF-137: a gate rca / succeed call the supervisor was interrupted in, which the engine DID commit, is recorded from the engine\'s own state (never re-run, never a Block)', { skip: SKIP }, async (t) => {

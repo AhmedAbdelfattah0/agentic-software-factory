@@ -245,12 +245,27 @@ test('[S11] C11 a pair spec whose bytes changed since RED never proves the pair'
 });
 
 test('C11 (CLI) rewriting the spec file after RED is refused', { skip: WIN_SKIP }, (t) => {
+  // a real rewrite of the pair spec that no freeze or candidate check pre-empts: an authorized repair, confirmed twice, so
+  // only the RED binding (C11) is left to refuse the rewritten bytes
+  const ids = secFx(t).ids;
+  const fx = built(secFx(t, { behaviour: { fix: { write: { [SPEC_FILE]: specText(ids).replace("'not implemented'", "'placeholder'") } } } }));
+  const review = secReview(fx, 'rx-1', { primary: { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: SPEC_FILE }] } });
+  ok(fx.gate('review', { ...review, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'fix it' }] },
+    repair_prompt_file: fx.prompt('fix') }), 'FAIL accepted');
+  ok(fx.cli('drive'), 'the repair rewrites the spec');
+  ok(fx.gate('reassess', {}), 'reassess the repaired candidate');
+  const repaired = fx.candidate();
+  ok(fx.gate('review', { ...confirmReview('rx-1', repaired), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: repaired,
+    checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } }), 'confirmation');
+  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
+  assert.equal(r.out.missing.length, fx.ids.length, r.stdout);
+});
+
+test('C11 (CLI) the spec file rewritten straight after the review is refused by the freeze: post_freeze_drift', { skip: WIN_SKIP }, (t) => {
   const fx = built(secFx(t));
   ok(fx.gate('review', secReview(fx, 'rx-1')));
   writeFileSync(join(fx.repo, SPEC_FILE), specText(fx.ids).replace("'not implemented'", "'placeholder'"));
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.status, 2, r.stdout);
-  assert.ok(['post_freeze_drift', 'control_unproven', 'candidate_mismatch'].includes(r.out.code), r.stdout);
+  refused(fx.gate('ship-ready', {}), 'post_freeze_drift');
 });
 
 test('[S19] a pair spec suppressed at import (process.exit(0)) behind a same-named passing decoy never proves its pair: control_unproven', { skip: WIN_SKIP }, (t) => {
@@ -712,6 +727,20 @@ test('ASTF-133 (a): a legacy waiver line planted while a proof runs changes noth
   const r = fx.gate('ship-ready', {});
   assert.notEqual(r.out?.code, 'waiver_unauthorized', r.stdout);
   ok(r, 'no refusal for an ignored line');
+});
+
+test('ASTF-133 (a): a legacy waiver for an unproven pair, planted while the proof runs, leaves exactly control_unproven with the same missing', { skip: WIN_SKIP }, (t) => {
+  const skipped = secFx(t).ids[3], [boundary, control] = [skipped.slice(0, skipped.lastIndexOf(':')), skipped.slice(skipped.lastIndexOf(':') + 1)];
+  const ev = { run_id: 'run-1', event: LEGACY_WAIVER, boundary, control, candidate: '__CAND__', policy_version: 2, authorized_by: 'owner', reason: 'accepted risk' };
+  const fx = built(secFx(t, { ...extraNode, implWrites: { 'src/skip.txt': skipped }, testCommands: { unit: UNIT, proof: appendingProof(ev) } }));
+  ok(fx.gate('review', secReview(fx, 'rx-1')));
+  const planted = () => runStateEvents(fx.planFile).some(e => e.event === LEGACY_WAIVER);
+  assert.equal(planted(), false, 'not there before the proof');
+  const first = refused(fx.gate('ship-ready', {}), 'control_unproven'); // the proof appends the line while its attempt is live
+  assert.equal(planted(), true, 'appended by the live proof');
+  assert.deepEqual(first.out.missing, [`${skipped}-spec`], first.stdout);
+  const again = refused(fx.gate('ship-ready', {}), 'control_unproven'); // and with the line already in RUN-STATE
+  assert.deepEqual(again.out.missing, first.out.missing, again.stdout);
 });
 
 test('[S10] C5 a worker that appends a SECURITY_ADDENDUM or a retired waiver line is an ownership violation and never honoured', { skip: WIN_SKIP }, (t) => {

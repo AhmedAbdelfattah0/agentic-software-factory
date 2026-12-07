@@ -948,16 +948,21 @@ test('R2-2 (MAJOR-1R, PROBE-E) a base-resident fixture read with readFileSync (n
   vacuousStaysOut(fx, 'spec/fixtures/x.json');
 });
 
-test('R2-3 (m10, PROBE-B) RED left without base_commit (a kill between gateRed\'s commit and the post-assign) is invalidated by a base generation and renews', { skip: SKIP }, (t) => {
-  const { fx, o } = run(t);
+test('R2-3 (m10, PROBE-B) RED left without base_commit (a kill between gateRed\'s commit and the post-assign) is invalidated by a correction generation and renews', { skip: SKIP }, (t) => {
+  // a correction, not a base generation (which invalidates every RED before the binding is read); the same correction with the
+  // binding intact invalidates nothing (P4-15), so only the missing base_commit can invalidate here
+  const { fx } = run(t);
   shipped(fx);
   const f = durableFile(fx), S = JSON.parse(readFileSync(f, 'utf8'));
   delete S.gates.red.r.base_commit; writeFileSync(f, JSON.stringify(S));
-  baseMoves(fx, o, { 'upstream/f1.txt': 'x\n' });
-  const g = succeed(fx, { kind: 'base', reason: 'rebase' });
+  writeFileSync(join(fx.repo, 'src', 'impl.mjs'), IMPL_V2 + 'export const fix = true;\n');
+  const g = succeed(fx, { kind: 'correction', reason: 'a fix outside RED\'s inputs', paths: ['src/impl.mjs'] });
   ok(g);
+  assert.equal(g.out.code, 'generation_recorded', g.stdout);
   assert.deepEqual(g.out.generation.invalidated.red, ['r']);
-  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED renews (no dispatched_before_red dead end)');
+  const red = fx.gate('red', { node: 'r', command: 'unit' });
+  ok(red, 'RED renews (no dispatched_before_red dead end)');
+  assert.equal(red.out.code, 'red_accepted', red.stdout);
 });
 
 test('R2-4 (Codex PATH, m9, PROBE-C) a candidate bin dir on PATH is never used by a bare setup command; HOME and TMPDIR are pinned inside the export root', { skip: SKIP }, (t) => {
@@ -1265,6 +1270,8 @@ test('RD-M2 a tracked directory replaced by a symlink to an ignored directory: R
   writeFileSync(join(fx.repo, '.gitignore'), 'ignored/\nspec/lib\n'); // after init: the tracked helper now lies below an ignored symlinked ancestor
   const red = fx.gate('red', { node: 'r', command: 'unit' });
   assert.notEqual(red.out?.code, 'red_accepted', red.stdout);
+  refused(red, 'red_input_symlink');
+  assert.match(red.out.reasons[0], /^spec\/lib\/h\.mjs is \(or lies below\) a symbolic link/);
 });
 
 test('RD-NFD an NFD spelling of a base-tracked non-ASCII file is the same path as its NFC spelling for every consumer; NUL is refused by code', { skip: FS_SKIP }, async (t) => {
@@ -1408,7 +1415,10 @@ for (const [tag, globallyIgnored] of [['IGN', true], ['NOTIGN', false]])
       { encoding: 'utf8', env: { ...fx.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config') }, timeout: 60000 });
     const out = JSON.parse(r.stdout || '{}');
     if (globallyIgnored) { assert.equal(out.code, 'red_input_not_in_candidate', r.stdout); assert.match(out.reasons[0], /ignored and untracked/); }
-    else assert.notEqual(out.code, 'red_input_not_in_candidate', r.stdout); // untracked, not ignored: the SHIP commit can contain it
+    else { // untracked, not ignored: the SHIP commit can contain it, so RED runs and is accepted
+      assert.notEqual(out.code, 'red_input_not_in_candidate', r.stdout);
+      assert.deepEqual([r.status, out.code], [0, 'red_accepted'], r.stdout + r.stderr);
+    }
   });
 
 // ------------------------------------------------------------------ D-13 / WP-2b: a ui run's own design-parity artifact is a legitimate correction path
@@ -1510,7 +1520,10 @@ test('P4-15 a CI-driven correction after SHIP_READY, the commit and the push: co
   // delivery continues: a follow-up commit on the PR branch, pushed fast-forward (never a force push)
   o.git('add', '-A'); o.git('commit', '-q', '-m', 'fix: CI correction');
   o.git('push', '-q', 'origin', 'HEAD:refs/heads/feat/t-1');
-  assert.equal(o.git('merge-base', '--is-ancestor', pushed, o.sha('HEAD')).toString().trim(), '', 'the first pushed head is an ancestor: a fast-forward');
+  const remote = o.git('ls-remote', 'origin', 'refs/heads/feat/t-1').toString().split('\t')[0];
+  assert.equal(remote, o.sha('HEAD'), 'the follow-up commit is on the PR branch');
+  const ff = spawnSync('git', ['merge-base', '--is-ancestor', pushed, remote], { cwd: fx.repo, encoding: 'utf8' });
+  assert.deepEqual([ff.status, remote !== pushed], [0, true], 'the first pushed head is an ancestor of the new remote head: a fast-forward');
 });
 
 test('P4-15b the limit: a CI fix OUTSIDE every node\'s writes is refused (succession_out_of_scope); the repair of a cause outside the ticket is a separate run, never this generation', { skip: SKIP }, (t) => {

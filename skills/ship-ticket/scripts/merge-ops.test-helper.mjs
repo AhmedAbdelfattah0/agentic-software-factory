@@ -150,7 +150,7 @@ export function fakeGh(worldFile) {
     if (path.startsWith(`${R}/branches/`)) {
       W.branch_reads = (W.branch_reads ?? 0) + 1; save();
       // a crash of the merge child at its n-th branch read (the 2nd is the re-read under the act claim, before the marker)
-      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') process.kill(process.ppid, 'SIGKILL');
+      if (W.kill_at_branch_read === W.branch_reads && process.env.FAKE_GH_EXEC === '1') { W.killed_at_branch_read = W.branch_reads; save(); process.kill(process.ppid, 'SIGKILL'); }
       if (Array.isArray(W.branch_seq) && W.branch_seq.length) { W.branch.commit.sha = W.branch_seq.shift(); save(); }
       return ok(W.branch);
     }
