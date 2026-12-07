@@ -953,7 +953,7 @@ export const SURFACE_SIGNALS = ['new-route', 'auth-or-middleware-change', 'migra
  */
 export function reassessSignals({ paths = [], approvedPairs = [], approvedSurfaces = [], catalog, inventorySurfaces = [], inventoryPairs = [], c5 = false } = {}) {
   const files = asResult(() => { const fs = normFiles(paths); if (c5) dotSegmentRefusal(fs.map((f) => f.path), 'changed path'); return fs; });
-  if (files.ok === false) throw new TypeError(files.reasons.join('; '));
+  if (files.ok === false) throw Object.assign(new TypeError(files.reasons.join('; ')), { code: 'bad_input' });
   const ids = new Set((catalog?.controls ?? []).map((c) => c.id));
   const idOf = (p) => (typeof p === 'string' ? p : p?.pair_id);
   const paired = new Set(approvedPairs.map(idOf));

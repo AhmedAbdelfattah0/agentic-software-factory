@@ -990,18 +990,15 @@ message look like completion.
   file and presenting the revised plan with `ExitPlanMode`; on Codex, the host's
   native plan handoff. A chat reply, an `AskUserQuestion` answer or the gap
   question's answer is never that approval.
-- Approved plan that fails the Factory's own prerequisites (an internal defect,
-  such as a missing security-plan block) and `init` has not run: this bullet takes
-  precedence over the one above. Re-enter Plan Mode (on Codex, the host's native
-  plan handoff), fix only the defective section, re-present with `ExitPlanMode`
-  (native approval, never typed; accepting it records the new START, which the
-  orchestrator then appends) and record the evidence in the plan's RUN-STATE.
-  Renewed approval of the substance is needed only if the pairs, DAG, surfaces or
-  review profile change; even a deterministic completion goes through
-  `ExitPlanMode`, and derived sections are never auto-approved. After `init`, any
-  narrative change needs a new approved START/run (the engine refuses
-  `approval_mismatch`; [execution-harness.md](references/execution-harness.md)),
-  so the bullet above applies.
+- A Factory defect (the Factory's own code fails) is never a plan change and never
+  goes to Plan Mode or the owner for approval. The supervisor retries it once, then
+  Blocks that task alone, records a sanitized `factory_defects` entry and continues
+  independent tasks ([execution-harness.md](references/execution-harness.md), Factory
+  defects). Never edit the installed Factory source while running a project's task.
+  An approved plan that `init` refuses (a missing or wrong section, such as the
+  security-plan block, that preflight should have caught) is not a Factory defect:
+  it is a changed plan, the bullet above, and derived sections are never
+  auto-approved. After `init`, any narrative change needs a new approved START/run.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.

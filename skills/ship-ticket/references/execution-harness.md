@@ -1101,6 +1101,16 @@ agent reads `status` (judgments, node `reason`, counters), decides, and continue
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
 journal Block is the owner's (a new wave journal).
 
+**Factory defects** (BRD 22). The supervisor tells three failures apart:
+
+| Failure | Recognised by | What happens |
+|---|---|---|
+| Factory | a programming error or broken journal invariant raised in the Factory's own code (an engine command prints `factory_fault`) | retried once; the same fault again for that task Blocks it alone (`factory_defect`) |
+| Environment | an operating-system error or timeout the supervisor catches | retried on the next tick; no record |
+| Target project | a gate, test, review or worker outcome, or a coded refusal | the normal gates and recovery; no record |
+
+The wave journal's `defects` map, also printed as `factory_defects` by `tick` and `run`, is the report handoff: one entry per defect `id` with error class, Factory code, Factory source `frames`, `stage`, `factory_version`, `node`, `platform`, `occurrences`, `confidence` (`suspected` after one occurrence, `confirmed` after two), `recovery`, `tracking` (`pending` once confirmed) and `issue_url` (empty until issue delivery fills it). It carries no message, project path, ticket or run id. Reproduction: run the named `stage` on that Factory version; the root cause is not established by the record. The Factory never edits its own source during a project run.
+
 **Judgment points** (`status.judgments[].code`) stop the engine; the supervisor reports each as that task's actual blocker (`supervisor.mjs run` names it) and it goes to the user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 `crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
