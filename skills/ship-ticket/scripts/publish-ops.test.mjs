@@ -42,10 +42,21 @@ const live = (o) => o.state !== 'recorded';
 const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
-// The git shim: every push/ls-remote ATTEMPT is logged; `pub.kill_after` = { push: n, 'ls-remote': n } SIGKILLs the parent
+// The git shim is /bin/sh so that only push and ls-remote (the first non-dash argument) pay for a node process; every other
+// git call, candidate identity's included, execs the real git. exec keeps the pid and the parent the node part signals.
+const GIT_SHIM = (realGit, node, log) => `#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    -*) ;;
+    push|ls-remote) exec '${node}' '${log}' "$@" ;;
+    *) break ;;
+  esac
+done
+exec '${realGit}' "$@"
+`;
+// Its node part: every push/ls-remote ATTEMPT is logged; `pub.kill_after` = { push: n, 'ls-remote': n } SIGKILLs the parent
 // (the publication child) right after the n-th such REAL command completed: the effect happened, its response is lost.
-const GIT_SHIM = (realGit) => `#!${process.execPath}
-'use strict';
+const GIT_LOG = (realGit) => `'use strict';
 const fs = require('node:fs'), path = require('node:path'), { spawnSync } = require('node:child_process');
 const W = process.env.SUP_WORLD, a = process.argv.slice(2);
 const sub = a.find((x) => !x.startsWith('-'));
@@ -191,7 +202,8 @@ function pubWorld(t, { keys = ['T1'], publication = 'pull_request', merge_strate
   }
   const bin = join(dir, 'bin');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'git'), GIT_SHIM(REAL_GIT)); chmodSync(join(bin, 'git'), 0o755);
+  writeFileSync(join(bin, 'git-log.cjs'), GIT_LOG(REAL_GIT));
+  writeFileSync(join(bin, 'git'), GIT_SHIM(REAL_GIT, process.execPath, join(bin, 'git-log.cjs'))); chmodSync(join(bin, 'git'), 0o755);
   writeFileSync(join(bin, 'gh'), FAKE_GH(REAL_GIT)); chmodSync(join(bin, 'gh'), 0o755);
   const head1 = tickets[keys[0]].commit;
   writeFileSync(join(dir, 'gh.json'), JSON.stringify({ prs: prs.map((p) => ({ headRepository: { id: 'R1', name: 'widget' }, headRepositoryOwner: { id: 'O1', login: 'acme' }, isCrossRepository: false, baseRefName: 'main', url: `https://github.com/acme/widget/pull/${p.number}`, ...p, headRefOid: p.headRefOid === 'HEAD' ? head1 : p.headRefOid })), next: 100, hidden: {} }));
@@ -740,12 +752,25 @@ function verdict(w, J, label) {
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
 }
-/** Kill the supervisor at hit 1..maxHit of every boundary (the whole boundary when maxHit is Infinity), and the publication child at every kill point. */
-async function crashMatrix(t, maxHit) {
+// The representative hits, chosen BY OPERATION: [hit, the newest journal op when that kill lands]. Early hits reach only
+// the commit and a push that is still waiting out the fake outage; the push and the PR create act at later launches.
+const REPRESENTATIVE = {
+  'after-tick-start': [[4, 'push'], [5, 'pr']], // the push / the PR create happened and nothing recorded it
+  'after-intent': [[2, 'push'], [3, 'pr']],
+  'after-commit-record': [[1, 'commit']],
+  'after-wait-record': [[1, 'push']],
+  'after-receipt': [[1, 'commit'], [3, 'push']],
+  'after-pid': [[1, 'commit'], [3, 'push']],
+  'after-release': [[3, 'push'], [4, 'pr']], // the effectful child is running
+  'after-acted': [[3, 'push'], [4, 'pr']],
+};
+const newestOp = (dir) => Object.values(journal(dir)?.ops ?? {}).at(-1)?.op;
+/** Kill the supervisor at the representative hits (every hit of every boundary when `every`), and the publication child at every kill point. */
+async function crashMatrix(t, every) {
   const landed = {}, ends = {};
   for (const b of SUP_BOUNDARIES) {
-    for (let n = 1; ; n++) {
-      if (n > maxHit) { landed[b] = n - 1; break; }
+    for (let i = 0; every || i < REPRESENTATIVE[b].length; i++) {
+      const [n, op] = every ? [i + 1] : REPRESENTATIVE[b][i];
       // a transient outage on the first push probe: the wave passes through a wait (after-wait-record) and recovers
       const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 1 } } });
       let killed = false;
@@ -757,7 +782,9 @@ async function crashMatrix(t, maxHit) {
         const J = journal(w.dir);
         if (!killed && J && (J.ship_ready.T1 || J.blocked.T1) && !Object.values(J.ops).some(live)) break;
       }
-      if (!killed) { assert.ok(n > 1, `${b} is never reached`); landed[b] = n - 1; break; }
+      if (!every) assert.ok(killed && newestOp(w.dir) === op, `${b}:${n} must kill at the ${op} operation, got ${killed ? newestOp(w.dir) : 'no kill'}`);
+      if (!killed) { assert.ok(n > 1, `${b} is never reached`); break; }
+      landed[b] = (landed[b] ?? 0) + 1;
       const v = verdict(w, await settleAll(w.dir), `${b}:${n}`);
       ends[v] = (ends[v] ?? 0) + 1;
     }
@@ -772,10 +799,10 @@ async function crashMatrix(t, maxHit) {
   for (const b of SUP_BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`supervisor kills per boundary: ${JSON.stringify(landed)}; ends: ${JSON.stringify(ends)}`);
 }
-// Representative (every OS): the first two hits of every supervisor boundary and every child kill point.
-test('kill -9 at the first two hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, 2));
+// Representative (every OS): kills around the commit, the acting push and the PR create, and every child kill point.
+test('kill -9 at representative commit, push and PR hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, false));
 // Exhaustive (Linux, when the publication code changes): every hit of every boundary.
-exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, Infinity));
+exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, true));
 
 test('two resumers at once cannot both act (one journal lock): exactly one push and one PR', { skip: SKIP, timeout: 120000 }, async (t) => {
   const w = pubWorld(t);

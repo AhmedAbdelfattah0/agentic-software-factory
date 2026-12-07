@@ -37,15 +37,17 @@ const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX 
 
 function world(t, tickets, o) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sup-')));
-  t.after(() => { killWorld(dir); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await killWorld(dir); rmSync(dir, { recursive: true, force: true }); });
   return makeWorld(dir, tickets, o).dir;
 }
 /** Kill every fake process the world started (hung fakes must not outlive the test). */
-function killWorld(dir) {
+async function killWorld(dir) {
   try { for (const e of effects(dir)) if (e.pid) try { process.kill(e.pid, 'SIGKILL'); } catch { /* gone */ } } catch { /* no log */ }
   try { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* no journal */ }
-  const until = Date.now() + 5000; // the killed launchers' groups must be gone before their directory is removed
-  for (const o of Object.values((() => { try { return journal(dir)?.ops ?? {}; } catch { return {}; } })())) while (o.pgid && alive(o.pgid) && Date.now() < until) spawnSync('sleep', ['0.05']);
+  // the killed launchers' groups must be gone before their directory is removed. A killed leader stays a zombie until
+  // this process's event loop reaps it, so the wait must yield (a synchronous sleep loop always ran out its 5 s).
+  const ops = (() => { try { return Object.values(journal(dir)?.ops ?? {}); } catch { return []; } })();
+  for (const o of ops) if (o.pgid) await waitFor(() => !alive(o.pgid), `group ${o.pgid} gone`).catch(() => {});
 }
 const count = (dir, pred) => effects(dir).filter(pred).length;
 const ticks = async (dir, n, over = {}) => { let r; for (let i = 0; i < n; i++) r = await tick(opts(dir), worldDeps(dir, over)); return r; };
@@ -232,7 +234,7 @@ async function actBoundarySweep(t, maxHit) {
         assert.equal(J.blocked[key]?.code, 'ambiguous_unresolved', `${b}:${n} ${key}: ${JSON.stringify(J.blocked[key] ?? J.ship_ready[key])}`);
         assert.equal(J.ops[J.blocked[key].op_id].state, 'ambiguous', 'the uncertain op is preserved, never replayed');
       }
-      killWorld(dir); rmSync(dir, { recursive: true, force: true });
+      await killWorld(dir); rmSync(dir, { recursive: true, force: true });
     }
   }
   // every boundary was killed at least once, at every one of its hits

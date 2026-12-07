@@ -65,6 +65,13 @@ function report(suites, top = {}) {
 }
 const passing = (dir, title = `${TITLE} [kind:negative]`) => report([{ file: join(dir, 'libs/money/new.test.ts'), cases: [{ title }] }]);
 const prov = (text, over = {}) => ({ text, runner_id: 'vitest', runner_version: '2.1.0', attempt_id: 'a1', exit_code: 0, report_sha256: sha(text), report_eof: true, sealed: true, quiesced: true, binding_verified: true, evidence_id_before: null, ...over });
+/** One identity for many build() calls on UNCHANGED repo bytes (take a new one after any write): a stale one is refused as candidate_moved. */
+function held(r) {
+  const before = evidenceIdentity({ repo: r.dir, baseSha: r.base }).evidence_id;
+  return (text, o = {}) => build(r, text, { before, ...o });
+}
+/** For an entry refused before anything reads the repo: no identity is computed, none is compared. */
+const UNREAD = `e1:${'0'.repeat(64)}`;
 /** build() with the identity bracket filled in (the caller's "before" is the identity now, unless overridden). */
 function build(r, text, o = {}) {
   const before = o.before ?? evidenceIdentity({ repo: r.dir, baseSha: r.base, exclusions: o.exclusions }).evidence_id;
@@ -154,7 +161,8 @@ test('[P4r-3] AC1: an exit-0 control stays current when nothing it depends on mo
 test('[P4r-4] AC2 rules 2 and 4: only a PASSED result with the marker in its OWN leaf title counts; skip, todo, fail and load never do', (t) => {
   const r = repo(t);
   const file = join(r.dir, 'libs/money/new.test.ts');
-  const only = (c) => build(r, report([{ file, cases: [c] }]));
+  let at = held(r);
+  const only = (c) => at(report([{ file, cases: [c] }]));
   assert.deepEqual(credits(only({ title: 'p [kind:negative]' })), ['kind:negative']);
   for (const status of ['skipped', 'pending', 'todo', 'disabled']) {
     const b = only({ title: 'p [kind:negative] [plan:Item1] [kind:zz]', status });
@@ -162,33 +170,35 @@ test('[P4r-4] AC2 rules 2 and 4: only a PASSED result with the marker in its OWN
     assert.deepEqual(b.record.files, [{ file: 'libs/money/new.test.ts', outcome: 'counted', credited: [], unknown: 0 }], `${status}: a non-passed title stores no marker at all`);
   }
   // one passed and one skipped result with the same marker: the passed one credits, the skipped one neither credits nor cancels it
-  assert.deepEqual(credits(build(r, report([{ file, cases: [{ title: 'p [kind:negative]' }, { title: 's [kind:negative]', status: 'skipped' }] }]))), ['kind:negative']);
+  assert.deepEqual(credits(at(report([{ file, cases: [{ title: 'p [kind:negative]' }, { title: 's [kind:negative]', status: 'skipped' }] }]))), ['kind:negative']);
   // a marker only in a SUITE title credits nothing (rule 4)
   assert.deepEqual(credits(only({ title: 'plain', ancestors: ['suite [kind:negative]'] })), []);
   // a failing result, in an exit-0 report or an exit-1 report, refuses the whole record (a RED run never satisfies a kind)
   assert.equal(code(only({ title: 'p [kind:negative]', status: 'failed' })), 'evidence_run_failed');
-  assert.equal(code(build(r, passing(r.dir), { prov: { exit_code: 1 } })), 'evidence_run_failed');
+  assert.equal(code(at(passing(r.dir), { prov: { exit_code: 1 } })), 'evidence_run_failed');
   const withFail = report([{ file, cases: [{ title: 'p [kind:negative]' }, { title: 'q', status: 'failed' }] }]);
-  assert.equal(code(build(r, withFail, { prov: { exit_code: 1 } })), 'evidence_run_failed');
+  assert.equal(code(at(withFail, { prov: { exit_code: 1 } })), 'evidence_run_failed');
   // a load error (a failed suite with no assertion results) is a failed run
   const load = JSON.stringify({ success: false, numFailedTestSuites: 1, numFailedTests: 0, testResults: [{ name: file, status: 'failed', message: 'Failed to load', assertionResults: [] }] });
-  assert.equal(code(build(r, load)), 'evidence_run_failed');
+  assert.equal(code(at(load)), 'evidence_run_failed');
   // a forged, self-contradicting report is still a failed run: each whole-run signal alone refuses (Codex m5)
   const doc = (o = {}) => JSON.stringify({ success: true, numFailedTestSuites: 0, numFailedTests: 0, ...o.top, testResults: [{ name: file, status: o.suite ?? 'passed', message: '', assertionResults: [{ ancestorTitles: [], title: 'p [kind:negative]', status: o.case ?? 'passed', failureMessages: [] }] }] });
-  assert.deepEqual(credits(build(r, doc())), ['kind:negative'], 'the control');
-  for (const o of [{ top: { success: false } }, { top: { numFailedTestSuites: 1 } }, { top: { numFailedTests: 1 } }, { suite: 'failed' }, { case: 'failed' }]) assert.equal(code(build(r, doc(o))), 'evidence_run_failed', JSON.stringify(o));
+  assert.deepEqual(credits(at(doc())), ['kind:negative'], 'the control');
+  for (const o of [{ top: { success: false } }, { top: { numFailedTestSuites: 1 } }, { top: { numFailedTests: 1 } }, { suite: 'failed' }, { case: 'failed' }]) assert.equal(code(at(doc(o))), 'evidence_run_failed', JSON.stringify(o));
   // a status outside vitest's six is not evidence; nor is a suite status other than passed/failed (vitest 4 writes only those)
   assert.equal(code(only({ title: 'p [kind:negative]', status: 'passed-ish' })), 'evidence_unavailable');
-  for (const suite of ['skipped', 'pending', 'todo']) assert.equal(code(build(r, doc({ suite }))), 'evidence_unavailable', String(suite));
+  for (const suite of ['skipped', 'pending', 'todo']) assert.equal(code(at(doc({ suite }))), 'evidence_unavailable', String(suite));
   assert.equal(verdict(r, null).code, 'missing_test_kinds');
   // markers: one `[plan:X]` (credited), one unknown kind (counted, never credited), a malformed and an invalid item
   put(r.dir, 'libs/money/new.test.ts', "test('p [plan:Item1] [kind:not-a-kind] [kind:] [plan:9x]', () => {});\n");
+  at = held(r);
   const res = only({ title: 'p [plan:Item1] [kind:not-a-kind] [kind:] [plan:9x]' });
   assert.deepEqual(credits(res), ['plan:Item1']);
   assert.equal(res.record.counts.unknown_markers, 2, 'kind:not-a-kind and plan:9x are unknown, never credited');
   // a title longer than the cap refuses the whole report (I-C: never silently unread; C1), at the cap it is read
   const long = `${'x'.repeat(LIMITS.maxTitleChars)} [kind:negative]`;
   put(r.dir, 'libs/money/new.test.ts', `test('${long}', () => {});\n`);
+  at = held(r);
   assert.equal(code(only({ title: long })), 'evidence_budget_exceeded');
   assert.deepEqual(credits(only({ title: long.slice(-LIMITS.maxTitleChars) })), ['kind:negative']);
 });
@@ -231,8 +241,9 @@ test('[P4r-6] AC2 rule 3: a result file outside the repo, outside P, not regular
     [join(r.dir, 'libs/money/old.test.ts'), 'not_regular'], [join(r.dir, 'libs/money/unchanged.test.ts'), 'not_in_P'], [join(out, 'missing', 'x.test.ts'), 'result_outside_repo'],
     [join(r.dir, 'ext', 'missing.test.ts'), 'result_outside_repo']]; // a MISSING file under a repo symlink to outside: its real ancestor decides
   symlinkSync(out, join(r.dir, 'ext'), 'dir');
+  const at = held(r);
   for (const [file, outcome] of cases) {
-    const b = build(r, report([{ file, cases: [{ title: 'x [kind:negative]' }] }]));
+    const b = at(report([{ file, cases: [{ title: 'x [kind:negative]' }] }]));
     assert.equal(b.ok, true, file);
     assert.deepEqual(b.record.files.map((f) => f.outcome), [outcome], file);
     assert.deepEqual(b.record.files.flatMap((f) => f.credited), [], file);
@@ -315,7 +326,7 @@ test('[P4r-8] AC3 and OD-2 (I2): only the EXACT argv and the repo-local cmd qual
     ['--dangerouslyIgnoreUnhandledErrors'], ['--globalSetup=x.ts'], ['--setupFiles=x.ts'], ['-c', 'x.ts'], ['--config=x.ts'], ['--workspace=w.ts'], ['--project=x'],
     ['--allowOnly'], ['--passWithNoTests'], ['--outputFile.json=/tmp/x'], ['--reporter=default'], ['--bail'], ['--root=/'], ['--dir=..']]) variants.push({ args: [...A, ...extra] });
   for (const v of variants) {
-    assert.equal(code(build(r, text, { entry: { ...ENTRY, ...v } })), 'runner_unsupported', JSON.stringify(v));
+    assert.equal(code(build(r, text, { entry: { ...ENTRY, ...v }, before: UNREAD })), 'runner_unsupported', JSON.stringify(v));
     const out = verdict(r, null, { entry: { ...ENTRY, ...v } });
     assert.equal(out.status, 'refused'); assert.equal(out.code, 'runner_unsupported', JSON.stringify(v));
   }
@@ -327,46 +338,48 @@ test('[P4r-8] AC3 and OD-2 (I2): only the EXACT argv and the repo-local cmd qual
 
 test('[P4r-9] AC3: provenance: every integrity field, the report digest, the exit status and the identity bracket each refuse with their own typed code', (t) => {
   const r = repo(t), text = passing(r.dir);
+  const at = held(r);
   const cases = [
     [{ sealed: false }, 'runner_output_tampered'], [{ binding_verified: false }, 'runner_output_tampered'], [{ report_sha256: sha('forged') }, 'runner_output_tampered'],
     [{ report_eof: false }, 'runner_survivor'], [{ quiesced: false }, 'quiescence_unknown'], [{ exit_code: 1 }, 'evidence_run_failed'], [{ exit_code: null }, 'evidence_run_failed'],
     [{ evidence_id_before: `e1:${'1'.repeat(64)}` }, 'candidate_moved'], [{ attempt_id: '' }, 'test_kinds_error'], [{ runner_version: 5 }, 'test_kinds_error'],
     [{ runner_version: '' }, 'test_kinds_error'], [{ runner_version: 'v 1' }, 'test_kinds_error'], [{ runner_version: '2.1.0;x' }, 'test_kinds_error'], [{ runner_version: 'x'.repeat(65) }, 'test_kinds_error'],
   ];
-  for (const [over, want] of cases) assert.equal(code(build(r, text, { prov: over })), want, JSON.stringify(over));
+  for (const [over, want] of cases) assert.equal(code(at(text, { prov: over })), want, JSON.stringify(over));
   // a report that changed after it was sealed (forged text, original digest)
-  assert.equal(code(build(r, text.replace('passed', 'passed ') /* not equal bytes */, { prov: { report_sha256: sha(text) } })), 'runner_output_tampered');
-  assert.equal(build(r, text, { prov: { runner_version: '4.0.0-beta.3+sha' } }).ok, true, 'a pre-release version is a version');
+  assert.equal(code(at(text.replace('passed', 'passed ') /* not equal bytes */, { prov: { report_sha256: sha(text) } })), 'runner_output_tampered');
+  assert.equal(at(text, { prov: { runner_version: '4.0.0-beta.3+sha' } }).ok, true, 'a pre-release version is a version');
   assert.deepEqual([...REFUSALS].sort(), ['candidate_moved', 'evidence_budget_exceeded', 'evidence_run_failed', 'evidence_unavailable', 'quiescence_unknown', 'runner_config_changed', 'runner_output_tampered', 'runner_survivor', 'runner_unsupported', 'test_kinds_error']);
 });
 
 test('[P4r-10] AC3 budgets (L3): bytes not characters, too many results or marker files, deep JSON and duplicate keys are refused promptly; the verdict refuses too many paths', (t) => {
   const r = repo(t);
   const file = join(r.dir, 'libs/money/new.test.ts');
-  assert.equal(code(build(r, 'x'.repeat(LIMITS.maxReportBytes + 1))), 'evidence_budget_exceeded');
+  const at = held(r);
+  assert.equal(code(at('x'.repeat(LIMITS.maxReportBytes + 1))), 'evidence_budget_exceeded');
   // I8: 17 MiB of a two-byte character is under the cap in UTF-16 units and over it in bytes
   const pad = passing(r.dir).replace('{', `{"pad":"${'é'.repeat(17 * 1024 * 1024)}",`);
   assert.ok(pad.length < LIMITS.maxReportBytes && Buffer.byteLength(pad) > LIMITS.maxReportBytes);
-  assert.equal(code(build(r, pad)), 'evidence_budget_exceeded');
+  assert.equal(code(at(pad)), 'evidence_budget_exceeded');
   const small = passing(r.dir).replace('{', `{"pad":"${'é'.repeat(100)}",`);
-  assert.equal(build(r, small).record.report_len, Buffer.byteLength(small), 'report_len is the byte length');
+  assert.equal(at(small).record.report_len, Buffer.byteLength(small), 'report_len is the byte length');
   const top = { success: true, numFailedTestSuites: 0, numFailedTests: 0 };
   const many = JSON.stringify({ ...top, testResults: [{ name: file, status: 'passed', assertionResults: Array.from({ length: LIMITS.maxResults + 1 }, () => ({ ancestorTitles: [], title: 't', status: 'passed', failureMessages: [] })) }] });
-  assert.equal(code(build(r, many)), 'evidence_budget_exceeded');
+  assert.equal(code(at(many)), 'evidence_budget_exceeded');
   const files = JSON.stringify({ ...top, testResults: Array.from({ length: LIMITS.maxMarkerFiles + 1 }, (_, i) => ({ name: join(r.dir, `libs/f${i}.test.ts`), status: 'passed', assertionResults: [{ ancestorTitles: [], title: 'a [kind:negative]', status: 'passed', failureMessages: [] }] })) });
-  assert.equal(code(build(r, files)), 'evidence_budget_exceeded');
+  assert.equal(code(at(files)), 'evidence_budget_exceeded');
   // deep and duplicate-key documents are not evidence (never a stack overflow, never "last key wins"), escaped keys included
-  assert.equal(code(build(r, '['.repeat(100_000))), 'evidence_unavailable');
-  assert.equal(code(build(r, `{"testResults":${'['.repeat(65)}${']'.repeat(65)}}`)), 'evidence_unavailable');
-  assert.equal(code(build(r, passing(r.dir).replace('"success":true', '"success":true,"success":false'))), 'evidence_unavailable');
-  assert.equal(code(build(r, passing(r.dir).replace('"success":true', '"success":true,"\\u0073uccess":false'))), 'evidence_unavailable');
-  assert.equal(code(build(r, passing(r.dir).replace('"startTime":1', '"startTime":"\\x"'))), 'evidence_unavailable', 'an invalid escape in a value is malformed evidence, not an internal error');
+  assert.equal(code(at('['.repeat(100_000))), 'evidence_unavailable');
+  assert.equal(code(at(`{"testResults":${'['.repeat(65)}${']'.repeat(65)}}`)), 'evidence_unavailable');
+  assert.equal(code(at(passing(r.dir).replace('"success":true', '"success":true,"success":false'))), 'evidence_unavailable');
+  assert.equal(code(at(passing(r.dir).replace('"success":true', '"success":true,"\\u0073uccess":false'))), 'evidence_unavailable');
+  assert.equal(code(at(passing(r.dir).replace('"startTime":1', '"startTime":"\\x"'))), 'evidence_unavailable', 'an invalid escape in a value is malformed evidence, not an internal error');
   for (const bad of ['', '{', 'null', '[]', '{"testResults":5}', '{"testResults":[{"name":5}]}', '{"testResults":[null]}', 'not json', JSON.stringify({ ...top, testResults: [{ name: file, status: 'passed' }] }),
-    JSON.stringify({ testResults: [] }), JSON.stringify({ ...top, success: 'yes', testResults: [] }), JSON.stringify({ ...top, numFailedTests: -1, testResults: [] })]) assert.equal(code(build(r, bad)), 'evidence_unavailable', bad);
+    JSON.stringify({ testResults: [] }), JSON.stringify({ ...top, success: 'yes', testResults: [] }), JSON.stringify({ ...top, numFailedTests: -1, testResults: [] })]) assert.equal(code(at(bad)), 'evidence_unavailable', bad);
   // per-row id caps: more distinct creditable markers in one file than LIMITS.maxIds (skipped titles store none, so they are not capped)
   const ids = Array.from({ length: LIMITS.maxIds + 1 }, (_, i) => `[plan:I${i}]`).join(' ');
-  assert.equal(code(build(r, report([{ file, cases: [{ title: `a ${ids}`.slice(0, LIMITS.maxTitleChars) }, ...Array.from({ length: 4 }, (_, k) => ({ title: Array.from({ length: 140 }, (_, i) => `[plan:J${k}x${i}]`).join('') }))] }]))), 'evidence_budget_exceeded');
-  assert.deepEqual(credits(build(r, report([{ file, cases: Array.from({ length: 4 }, (_, k) => ({ title: Array.from({ length: 140 }, (_, i) => `[plan:S${k}x${i}]`).join(''), status: 'skipped' })) }]))), []);
+  assert.equal(code(at(report([{ file, cases: [{ title: `a ${ids}`.slice(0, LIMITS.maxTitleChars) }, ...Array.from({ length: 4 }, (_, k) => ({ title: Array.from({ length: 140 }, (_, i) => `[plan:J${k}x${i}]`).join('') }))] }]))), 'evidence_budget_exceeded');
+  assert.deepEqual(credits(at(report([{ file, cases: Array.from({ length: 4 }, (_, k) => ({ title: Array.from({ length: 140 }, (_, i) => `[plan:S${k}x${i}]`).join(''), status: 'skipped' })) }]))), []);
 });
 
 test('[P4r-23] AC3 budgets (L3): the identity refuses more changed paths or more bytes than its caps, in the verdict too', (t) => {
@@ -386,14 +399,15 @@ test('[P4r-24] C1 (I-C): a title over the cap is REFUSED, never dropped, whateve
   const r = repo(t);
   const old = join(r.dir, 'libs/money/old.test.ts'), long = `${'x'.repeat(LIMITS.maxTitleChars)} [kind:negative]`;
   put(r.dir, 'libs/money/old.test.ts', `test('old [kind:negative]', () => {});\ntest.skip('${long}', () => {});\n`);
+  const at = held(r);
   // the control: the same skipped result with a short title is read, and the passed one credits
-  assert.deepEqual(credits(build(r, report([{ file: old, cases: [{ title: 'old [kind:negative]' }, { title: 'short [kind:negative]', status: 'skipped' }] }]))), ['kind:negative']);
+  assert.deepEqual(credits(at(report([{ file: old, cases: [{ title: 'old [kind:negative]' }, { title: 'short [kind:negative]', status: 'skipped' }] }]))), ['kind:negative']);
   for (const status of ['skipped', 'todo', 'pending', 'disabled']) {
-    const b = build(r, report([{ file: old, cases: [{ title: 'old [kind:negative]' }, { title: long, status }] }]));
+    const b = at(report([{ file: old, cases: [{ title: 'old [kind:negative]' }, { title: long, status }] }]));
     assert.equal(code(b), 'evidence_budget_exceeded', status);
   }
   // a passing overlong title is refused the same way (no title is ever silently unread)
-  assert.equal(code(build(r, report([{ file: old, cases: [{ title: long }] }]))), 'evidence_budget_exceeded');
+  assert.equal(code(at(report([{ file: old, cases: [{ title: long }] }]))), 'evidence_budget_exceeded');
 });
 
 test('[P4r-25] C2 (I-E), superseded by S3: a hidden index flag inside a submodule, in P or outside it, or a nested one, is refused', (t) => {
@@ -1113,13 +1127,14 @@ test('[P4r-15] AC6: no fixture test title appears in a record, a verdict, a void
   const titles = ['SECRET-TITLE-zq9-pass', 'SECRET-TITLE-zq9-skip [kind:zzzz-skipped] [plan:9zzzz]', 'SECRET-TITLE-zq9-unknown [kind:zzzz-unknown]', 'SECRET-TITLE-zq9-suite'];
   put(r.dir, 'libs/money/new.test.ts', "test('SECRET-TITLE-zq9-pass [kind:negative]', () => {});\ntest('SECRET-TITLE-zq9-unknown [kind:zzzz-unknown]', () => {});\n");
   const file = join(r.dir, 'libs/money/new.test.ts');
+  const at = held(r);
   const text = report([{ file, cases: [{ title: `${titles[0]} [kind:negative]` }, { title: titles[1], status: 'skipped' }, { title: titles[2] }, { title: 'x', ancestors: [titles[3]] }] }]);
-  const b = build(r, text);
+  const b = at(text);
   assert.deepEqual(credits(b), ['kind:negative']);
   assert.equal(b.record.counts.unknown_markers, 1, 'the unknown marker is a count');
   const v = verdict(r, b.record);
   assert.equal(v.counts.unknown_markers, 1, 'the verdict sums the record\'s unknown markers');
-  const dump = JSON.stringify([b, v, verdict(r, null), build(r, text, { prov: { exit_code: 1 } }), build(r, report([{ file: join(r.dir, 'apps/web/ng.test.ts'), cases: [{ title: titles[0] }] }]))]);
+  const dump = JSON.stringify([b, v, verdict(r, null), at(text, { prov: { exit_code: 1 } }), at(report([{ file: join(r.dir, 'apps/web/ng.test.ts'), cases: [{ title: titles[0] }] }]))]);
   assert.ok(dump.includes('kind:negative'), 'the dump is not empty');
   assert.ok(dump.includes('libs/money/new.test.ts'), 'file names are state');
   assert.doesNotMatch(dump, /SECRET-TITLE|zq9|zzzz|forged input/, 'no title, and no non-creditable marker of a skipped title');
