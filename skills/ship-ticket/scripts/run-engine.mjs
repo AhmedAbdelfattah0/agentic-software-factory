@@ -650,7 +650,7 @@ async function initLocked(ctx, placement) {
     // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
     // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
     if (dag.config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => dag.config.securityChecks?.[c])
-      && Object.keys(dag.config.testCommands ?? {}).length && !Object.values(dag.config.testCommands).some(e => e.format))
+      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
       throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
