@@ -448,7 +448,8 @@ process.stdin.on('end', () => {
   if (failNow) fs.rmSync(failFlag);
   const omitConf = kind === 'confirmation' && leg === 'primary' && fs.existsSync(confFlag);
   if (omitConf) fs.rmSync(confFlag);
-  const bad = omit || failNow;
+  const carriedFail = kind === 'original' && leg === 'primary' && prompt.includes('is carried into this review') && prompt.includes('"subject":"check:sast","outcome":"FAIL"');
+  const bad = omit || failNow || carriedFail;
   // ASTF-165: a primary that leaves its security rows out (once, or every time)
   const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always'));
   const dropRows = leg === 'primary' && (dropAlways || fs.existsSync(dropFlag));
@@ -470,7 +471,7 @@ process.stdin.on('end', () => {
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...pairs.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: 'spec' }))],
     parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: bad ? 'FAIL' : 'PASS',
-    findings: omit ? [{ id: 'F-omit', severity: 'major', path: 'src/lib/exporter.ts' }] : failNow ? [{ id: 'F-x', severity: 'major', path: 'src/lib/exporter.ts' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
+    findings: carriedFail ? [{ id: 'F-sast', severity: 'major', path: 'src/impl.txt' }] : omit ? [{ id: 'F-omit', severity: 'major', path: 'src/lib/exporter.ts' }] : failNow ? [{ id: 'F-x', severity: 'major', path: 'src/lib/exporter.ts' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
     ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: 'PASS', evidence: 'serves the approved objective' })) } : {}),
     ...(subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omit
       ? { subject: s, outcome: 'FAIL', evidence: 'src/lib/exporter.ts is an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
@@ -492,7 +493,7 @@ async function supervise(t, fx) {
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '6'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
-    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
     agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root], shell: false }) };
   const so = { manifestPath: join(fx.root, `${SUP_WAVE}.wave.json`), stateDir: join(fx.root, 'journal') };
   const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
@@ -679,25 +680,50 @@ test('C6 supervised: a review the gate refuses is collected again by fresh revie
   assert.deepEqual(Jd().blocked, {});
 });
 
-test('C7 supervised: a review refused twice Blocks with the evidence and never ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('C7 supervised: reviews refused again and again are paced, never a permanent Block, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [] });
   writeFileSync(join(fx.root, 'drop-rows-always'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'review_refused', trail());
+  const { until, tick, Jd, trail } = await supervise(t, fx);
+  const refusedOps = () => Object.values(Jd()?.ops ?? {}).filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length;
+  assert.ok(await until(() => refusedOps() >= 2, 40), `two refusals: ${trail()}`);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(refusedOps(), 2, `the third review waits its pace: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
   assert.ok(!shipped(fx));
+  rmSync(join(fx.root, 'drop-rows-always'));
+  fx.clockOffset = 24 * 3600 * 1000;
+  assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
 });
 
-test('C8 supervised: a refused review that found something is never replaced by another; it Blocks and never ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
-  const fx = secRun(t, quiet, { runners: [] });
+test('C8 supervised: a FAIL row of a refused review is carried into the fresh one and repaired, never reviewed away', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: ['checks'] });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'repair-rx-1': { write: { 'src/impl.txt': 'done, repaired' } },
+    'sec-check-api': { write: { [CHECK_SPEC]: specFor(['check:sast'], 'src/impl.txt') }, ...report({ checks: declaredChecks.filter(c => c.category === 'sast') }) } });
   writeFileSync(join(fx.root, 'unbacked-once'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'review_refused', trail());
-  assert.ok(!existsSync(join(fx.root, 'told-refused')), 'no fresh reviewer was launched');
-  assert.ok(!shipped(fx));
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const first = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(first.outcome, 'FAIL', J(first));
+  assert.ok(first.security_rows.some(r => r.subject === 'check:sast' && r.outcome === 'FAIL'), J(first));
+  assert.ok(fx.readState().security.declarations.some(d => d.checks), 'the rejected check was replaced');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C10 supervised: a finding of a refused review survives a fresh review that does not report it', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), 'repair-rx-1': { write: { 'src/lib/exporter.ts': 'export const repaired = true;\n' } } });
+  writeFileSync(join(fx.root, 'fail-once'), '');
+  writeFileSync(join(fx.root, 'drop-rows-once'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const first = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(first.outcome, 'FAIL', J(first));
+  assert.ok(first.fix_findings.includes('F-x'), J(first));
+  assert.deepEqual(Jd().blocked, {});
 });
 
 test('C9 supervised: a verification that is skipped at ship-ready is repaired by the Factory, never parked', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {

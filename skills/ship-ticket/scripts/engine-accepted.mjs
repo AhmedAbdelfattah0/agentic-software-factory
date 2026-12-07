@@ -327,12 +327,10 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
-  // ASTF-165 (BRD 17.3, 17.4): up to two artifact refusals of a classed run's review leave the review dispatchable (the supervisor
-  // collects it again once, then Blocks with the evidence); a third latches like any refusal
-  const since = events.slice(events.findLastIndex(e => e.type === 'GATE' && e.gate === gate && e.ok === true) + 1)
-    .filter(e => e.type === 'GATE' && e.gate === gate && e.ok === false && ARTIFACT_REFUSALS.has(e.code));
-  const recollect = gate === 'review' && classedAuthority(S) && since.length <= 2 ? new Set(since) : new Set();
-  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e) && !recollect.has(e));
+  // ASTF-165 (BRD 17.3, 17.4): a refusal of the reviewers' artifact on a classed run leaves the review dispatchable: the
+  // supervisor collects it again, carrying what it found, paced
+  const recollect = (e) => gate === 'review' && classedAuthority(S) && ARTIFACT_REFUSALS.has(e.code);
+  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e) && !(e.ok === false && recollect(e)));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);
   if (!refusals.length) return null;

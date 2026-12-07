@@ -409,9 +409,10 @@ relies only on what the latest review judged on the current candidate (`security
 supervisor's primary-reviewer prompt names the subjects.
 
 A supervised review the gate refuses for its artifact (`security_rows_missing`, `security_rows_unbacked`,
-`security_row_escape`, `security_outcome_escape`, `incomplete_contract`) is collected once more by fresh reviewers, told the
-code. Only a clean review (no finding and no FAIL anywhere) is replaced this way: a refused review that found anything
-Blocks the ticket (`review_refused`) with its input kept. A second refusal Blocks the ticket (`review_refused`).
+`security_row_escape`, `security_outcome_escape`, `incomplete_contract`) is collected again by fresh reviewers, told the code
+and the gate's reasons. Every finding, FAIL row and FAIL verdict of the refused review(s) is carried into the new submission
+by the supervisor, so a later reviewer can only add to it; a carried finding is disposed of by reconciliation, with evidence.
+Repeated refusals are paced, never counted into a Block. Only a refused input that cannot be carried Blocks (`review_refused`).
 
 The row is the purpose check of a deviation: the recorded actor class (`factory` or `owner`) is a
 label the caller supplies at the same local trust boundary as a RETRY's `authorized_by` (anyone who can
@@ -423,7 +424,7 @@ repair (decided inside the review gate). That judgment stands until an original 
 `RETRY` passes on changed work: neither a factory `RETRY` nor a later deviation opens one (BRD 7.3).
 Accepted boundary: a review the gate refuses for a later prerequisite (a stale `units_consumed`, missing
 security rows, a citation) records nothing, the FAIL row included; nothing is lost: the same execution's
-artifacts are what is resubmitted, and a review holding a FAIL is never replaced (above). It never becomes a PASS.
+artifacts are what is resubmitted, and an artifact refusal carries it into the fresh submission (above). It never becomes a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
 not reopen the repository or restart review. A still-unusable primary result is

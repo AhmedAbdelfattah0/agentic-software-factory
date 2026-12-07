@@ -1041,7 +1041,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
-    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused}): return a complete, consistent artifact.`] : []),
+    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
@@ -1146,13 +1146,19 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
   const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
-  // ASTF-165 (BRD 12.5, 17.3, 17.4): a gate refusal of a CLEAN review's artifact (incomplete, nothing negative in it) is
-  // recoverable: fresh legs once, told the code. A refused review that found anything is never replaced (nothing is lost or
-  // reviewed away, ASTF-137 residual): that, or a second refusal, Blocks with the evidence.
+  // ASTF-165 (BRD 12.5, 17.3, 17.4): a gate refusal of the reviewers' artifact is recovered by fresh legs, told why. What the
+  // refused review found is carried into the fresh submission by the supervisor (preserve), so a later reviewer only ADDS to it:
+  // nothing is lost or reviewed away, and the gate still judges the whole. Repeats are paced like a provider hold, never counted
+  // into a Block. Only a refused input that cannot be carried (unreadable) Blocks.
   const refused = refusedReviews(J, repo, t, prefix, opx0);
-  if (refused.length > 1 || (refused.length && foundSomething(refused[0]))) return { blocked: await J.block(t.key, 'review_refused', `the gate refused the review(s) of ${rx} (${refused.map((o) => o.result.code).join(', ')}); ${refused.length > 1 ? 'a fresh review was refused too' : 'it had found problems, which no other review may replace'}: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
-  const opx = refused.length ? `${opx0}.f1` : opx0;
-  if (refused.length) facts = { ...facts, refused: refused[0].result.code };
+  const earlier = refused.map(refusedInput);
+  if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
+  const opx = refused.length ? `${opx0}.f${refused.length}` : opx0;
+  if (refused.length) {
+    const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
+    if (wait) return wait;
+    facts = { ...facts, refused: { code: refused.at(-1).result.code, reasons: refusalReasons(refused.at(-1)), carried: earlier.reduce((acc, x) => preserve(acc, x), {}) } };
+  }
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
@@ -1252,6 +1258,12 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
     ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
+  if (facts.refused) { // ASTF-165: what the refused review(s) found goes with the fresh one (rows only for subjects still owed)
+    const was = facts.refused.carried, kept = preserve({ ...artifacts, ...rows }, { ...was, security_rows: list(was.security_rows).filter((r) => (securitySubjects(S, kind) ?? []).includes(r.subject)) });
+    artifacts.primary = kept.primary;
+    if (!light) artifacts.second_opinion = kept.second_opinion;
+    for (const k of ['security_rows', 'deviation_rows']) if (kept[k]) rows[k] = kept[k];
+  }
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
     ...(Array.isArray(pArt.repair_ownership) && pArt.repair_ownership.every((x) => typeof x === 'string') && GATE_FIELDS[unit ? 'unit-review' : 'review'].includes('repair_ownership') ? { repair_ownership: pArt.repair_ownership } : {}) }; // units_consumed is the engine's (uc); a confirmation reads none of these
@@ -1296,19 +1308,58 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
-  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.f1)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
+  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
     && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
 };
-/** Whether anything in a refused review's input is negative: any FAIL, finding, overflow, negative verdict flag (unreadable: yes). */
+const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
+const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 10) : []; };
+/** Anything negative in a review value: a FAIL, a finding, overflow, a negative verdict flag. */
 const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true };
-const foundSomething = (o) => {
-  const neg = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && (!Array.isArray(v) || v.length > 0))
-    || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => neg(x, key))));
-  try {
-    const { primary, second_opinion, security_rows, deviation_rows } = JSON.parse(readFileSync(o.files.input, 'utf8'));
-    return neg({ primary, second_opinion, security_rows, deviation_rows });
-  } catch { return true; }
+const negative = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && v !== undefined && (!Array.isArray(v) || v.length > 0))
+  || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => negative(x, key))));
+const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion'], coverage_partitions: ['identity'], revalidated_rejections: ['finding_id', 'source'], security_rows: ['subject'], deviation_rows: ['id'] };
+/** A refused review's input, or null when what it found cannot be carried (unreadable, or a negative list that is not a list). */
+const refusedInput = (o) => {
+  const i = readJsonFile(o.files.input);
+  if (!isObj(i)) return null;
+  const lists = [i, i.primary ?? {}, i.second_opinion ?? {}].flatMap((a) => [...Object.keys(ROW_KEYS), 'findings', 'failed_findings'].map((k) => [k, a[k]]));
+  return lists.some(([k, v]) => v !== undefined && !Array.isArray(v) && negative(v, k)) ? null : i;
 };
+const list = (v) => (Array.isArray(v) ? v : []);
+/** The negative rows of `old` over `fresh`: a FAILed (or no longer holding) row stands; fields only the fresh row has are kept. */
+const carryRows = (fresh, old, keys) => {
+  const out = [...list(fresh)], same = (a, b) => keys.every((k) => a?.[k] === b?.[k]);
+  for (const r of list(old).filter((x) => negative(x))) { const i = out.findIndex((x) => same(x, r)); if (i < 0) out.push(r); else out[i] = { ...out[i], ...r }; }
+  return out;
+};
+/** Every finding of `old` is in the result: it replaces a fresh one of the same id and path, else it is added under a free id. */
+const carryFindings = (fresh, old) => {
+  const out = [...list(fresh)];
+  for (const f of list(old)) {
+    const i = out.findIndex((x) => x?.id === f?.id && x?.path === f?.path);
+    if (i >= 0) { out[i] = f; continue; }
+    let id = f?.id;
+    while (out.some((x) => x?.id === id)) id = `${id}~prior`;
+    out.push(id === f?.id ? f : { ...f, id });
+  }
+  return out;
+};
+const carryArtifact = (fresh, old) => {
+  if (!isObj(old) || !negative(old)) return fresh;
+  const out = { ...(fresh ?? {}) };
+  if (old.outcome === 'FAIL') out.outcome = 'FAIL';
+  if (old.overflow === true) out.overflow = true;
+  if (list(old.findings).length) out.findings = carryFindings(out.findings, old.findings);
+  if (list(old.failed_findings).length) out.failed_findings = [...new Set([...list(out.failed_findings), ...old.failed_findings])];
+  for (const k of ['rule_rows', 'acceptance_criteria', 'coverage_partitions', 'revalidated_rejections']) if (list(old[k]).some((x) => negative(x))) out[k] = carryRows(out[k], old[k], ROW_KEYS[k]);
+  if (negative(old.rca_verdict)) out.rca_verdict = { ...out.rca_verdict, ...Object.fromEntries(Object.entries(old.rca_verdict).filter(([k, v]) => negative(v, k))), evidence: old.rca_verdict.evidence };
+  return out;
+};
+/** `next` ({ primary, second_opinion, security_rows, deviation_rows }) with everything negative `old` held. */
+const preserve = (next, old) => ({ ...next,
+  ...(old.primary ? { primary: carryArtifact(next.primary, old.primary) } : {}),
+  ...(old.second_opinion ? { second_opinion: carryArtifact(next.second_opinion, old.second_opinion) } : {}),
+  ...Object.fromEntries(['security_rows', 'deviation_rows'].filter((k) => list(old[k]).some((x) => negative(x))).map((k) => [k, carryRows(next[k], old[k], ROW_KEYS[k])])) });
 
 /**
  * ASTF-140: the rejected findings the confirmation re-assesses, each with what its rejection rested on: the evidence of its disposition row, read from the
