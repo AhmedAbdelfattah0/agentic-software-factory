@@ -420,6 +420,21 @@ is never cleared by repair and confirmation (`security_na_disputed`).
 
 ## Reconcile once
 
+**Agreement is assembled by the engine's own code, never by a model (BRD 12.4, 20.4).** `gate.mjs assembleDispositions`
+reads the two immutable reviewer artifacts and nothing else:
+
+- no findings at all: the reconciliation is empty and **no reconciliation model is launched**;
+- both reviewers FAIL and each raised the **same finding**, content for content (everything but its id), with a path and a
+  stated fix: it is **agreed** and takes the disposition `fix`, the reviewers' own fix as its `approach` (BRD 12.6: confirmed
+  actionable findings are repaired without a question). Sharing a file is not agreement: identity is never a heuristic over paths;
+- anything else is **disputed**: a finding the other reviewer did not raise identically, one the other reviewer passed, one with no path or fix, or
+  any finding once the run has an earlier fix finding (it may owe the `repeats`/`distinct` judgment below). Only the disputed findings go to ONE targeted, evidence-based exchange
+  (the reconcile leg: it decides exactly those, from code, requirements, behaviour, tests or reproduction, and never repeats
+  either review). A single reviewer's findings are all its own, so they take that same disposition step with nothing to debate.
+
+Reviewer artifacts are compared as content, never as serialized text: object-key order is not content (`canonicalJson`).
+The reconciler may add dispositions and may never change a reviewer's artifact (`review_input_invalid`). Gate-level fields only the primary can know (`graded_artifacts` when parity is triggered, `repair_ownership`) ride on the primary's own artifact.
+
 Give every finding one disposition:
 
 | Disposition | When | Evidence required |
@@ -448,6 +463,12 @@ record per review: wall, tokens by role, findings by severity, repairs and confi
 A rejected finding that could affect correctness, security or
 parity must be included in the targeted confirmation even when no bytes change
 (with no repair pending, the primary's outcome re-judgment above is that re-look).
+**A rejection is re-assessed after the repair (BRD 11.5, 12.7).** A rejection can rest on code the repair never wrote, so every
+finding the repaired review rejected is re-assessed by the confirming primary, which is shown what each rejection rested on (the
+`reason` the record keeps). It adds `revalidated_rejections: [{ finding_id, source, holds: true|false, evidence }]` to its confirmation
+artifact, exactly one row per rejection; the gate refuses a confirmation without them (`incomplete_contract`). `holds: true` keeps
+the rejection with fresh evidence; `holds: false` means the finding now stands, and the confirmation FAILS (recorded
+`reopened_rejections`, counted against that finding's own identity), which the existing failure counting, RCA and retry path handle. The evidence's quality remains the independent reviewer's judgment; nothing scores it.
 **An in-scope minor is `fix`, not a follow-up.** A minor inside a Design Contract
 path that can be repaired without changing behavior (a false or stale comment, a
 formatting or escaping slip, a wrong count) goes into the one repair batch.

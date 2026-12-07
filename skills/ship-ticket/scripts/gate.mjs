@@ -485,8 +485,61 @@ function reviewJudgment(rows, earlier) {
   }
   return gaps;
 }
+/**
+ * ASTF-140 (BRD 12.4, 20.4): canonical content comparison. Two JSON values are the same when they hold the same content, whatever the
+ * order of their object keys (array order is content and is kept). Replaces comparing serialized text.
+ */
+export function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (isObj(v)) return `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  return JSON.stringify(v) ?? 'null';
+}
+export const sameContent = (a, b) => canonicalJson(a) === canonicalJson(b);
+
+/**
+ * ASTF-140 (BRD 12.4-12.6, 20.4): the deterministic part of reconciling two reviewers' findings. No reviewer finding is dropped or reworded; this
+ * only assigns a disposition where nothing is disputed:
+ *  - no findings at all: nothing to reconcile (empty dispositions), so no model is launched;
+ *  - AGREED: both reviewers FAIL and each raised the SAME finding, content for content (everything but its id), with a path and a stated fix: a
+ *    confirmed actionable finding is `fix` (BRD 12.6), its `approach` the reviewers' own stated fix. Two findings that merely share a file are NOT
+ *    agreement (identity is never a heuristic over paths, ASTF-137);
+ *  - DISPUTED: everything else. Only these go to ONE targeted, evidence-based exchange (the reconciler's judgment, as before).
+ * `second` is null for a single-reviewer review: every finding is then the reviewer's alone and is disputed (a disposition leg, never a debate).
+ * -> { dispositions: [row], disputed: [{ source, finding }] }, sources 'primary' | the second opinion's route.
+ */
+export function assembleDispositions(primary, second, earlier = []) {
+  const sides = [['primary', primary, second], ...(second ? [[second.route, second, primary]] : [])];
+  const bare = (f) => { const { id: _id, ...rest } = f; return rest; };
+  const dispositions = [], disputed = [];
+  for (const [source, mine, other] of sides) {
+    for (const f of mine?.findings ?? []) {
+      const ps = pathsOf(f);
+      const twin = other && mine.outcome === 'FAIL' && other.outcome === 'FAIL' ? (other.findings ?? []).find((g) => sameContent(bare(g), bare(f))) : null;
+      const owes = earlier.length > 0; // a defect can move: once the run has an earlier fix finding, whether this one repeats it is a judgment, never a path comparison
+      const approach = typeof f.fix === 'string' && f.fix.trim() ? f.fix.trim().slice(0, APPROACH_MAX) : null;
+      if (twin && ps.length && ps.every(nonEmpty) && approach && !owes) {
+        dispositions.push({ finding_id: f.id, source, disposition: 'fix', approach, evidence: `agreed: ${twin.id} of ${source === 'primary' ? second.route : 'primary'} is the same finding`, agreed_with: twin.id });
+      } else disputed.push({ source, finding: f });
+    }
+  }
+  return { dispositions, disputed };
+}
+
+/**
+ * ASTF-140 (BRD 11.5, 12.7; the ASTF-127 residual): a finding rejected as factually wrong or out of scope was judged against the code and behaviour
+ * of one candidate, and a repair changes that candidate. After the repair of review `rx`, the confirmation re-assesses every finding that review
+ * rejected (a rejection can rest on code the repair never wrote, so the write set is not the test). -> { key: '<source>:<id>', source, id, disposition, paths }.
+ */
+export function rejectionsToRevalidate(chain, rx) {
+  const original = (chain ?? []).find((r) => r.review_execution === rx && r.kind === 'original' && r.outcome === 'FAIL');
+  return (original?.findings ?? []).filter((f) => typeof f.disposition === 'string' && f.disposition.startsWith('reject'))
+    .map((f) => ({ key: `${f.source}:${f.id}`, source: f.source, id: f.id, disposition: f.disposition, paths: f.paths ?? [] }));
+}
+
 /** Every earlier recorded fix finding of the run's chains, with its identity and paths. */
-export const earlierFixFindings = (records) => records.filter((r) => r?.kind === 'original').flatMap((r) => (r.findings ?? []).filter((f) => f?.disposition === 'fix').map((f) => ({ identity: identityOf(r.review_execution, f), own: idOf(r.review_execution, f), paths: Array.isArray(f.paths) ? f.paths : [], approach: f.approach ?? null })));
+export const earlierFixFindings = (records) => [...records.filter((r) => r?.kind === 'original').flatMap((r) => (r.findings ?? []).filter((f) => f?.disposition === 'fix').map((f) => ({ identity: identityOf(r.review_execution, f), own: idOf(r.review_execution, f), paths: Array.isArray(f.paths) ? f.paths : [], approach: f.approach ?? null }))),
+  // a reopened rejection is a finding a later review may say it repeats (ASTF-140)
+  ...records.filter((r) => r?.kind === 'confirmation').flatMap((r) => (r.reopened_rejections ?? []).map((o) => ({ identity: o.identity, own: o.identity, paths: o.paths ?? [], approach: null })))];
 /**
  * The findings an RCA can be recorded for: those at their third occurrence (`due`: the RCA is REQUIRED) and those whose confirmation just
  * failed a second time (`stalled`: the engine would otherwise wait for a RETRY; the RCA path, a changed remedy and a generation that
@@ -705,6 +758,17 @@ export function gateReview(input, policy = {}) {
     paths: [...pathsOf(f)], disposition: d.disposition, ...(d.disposition === 'fix' && typeof d.repeats === 'string' ? { identity: rootOf(d.repeats) } : {}),
     ...(d.disposition === 'fix' && nonEmpty(d.approach) ? { approach: String(d.approach).slice(0, APPROACH_MAX) } : {}),
     ...(d.disposition === 'fix' && typeof d.repeats === 'string' && typeof d.same_approach === 'boolean' ? { same_approach: d.same_approach } : {}) }; });
+  // ASTF-140: both reviewers' copies of one finding to fix (content for content, id aside) are ONE defect: one identity (the judged repeat from either row, else the
+  // primary's own name) and one approach judgment (any copy judged the same approach counts), so recurrence is never split between two names
+  const claim = ({ id: _id, ...rest }) => rest;
+  all.forEach(([f, pr], i) => {
+    if (pr || findings[i].disposition !== 'fix') return;
+    const j = all.findIndex(([g, gp], k) => gp && findings[k].disposition === 'fix' && sameContent(claim(g), claim(f)));
+    if (j < 0) return;
+    const pair = [findings[j], findings[i]], identity = pair.find((x) => x.identity)?.identity ?? idOf(rx, findings[j]);
+    const judged = pair.map((x) => x.same_approach).filter((v) => typeof v === 'boolean');
+    for (const x of pair) { if (identity !== idOf(rx, x)) x.identity = identity; if (judged.length) x.same_approach = judged.includes(true); }
+  });
   // ASTF-136 (BRD 12.8, 12.9): a finding's third occurrence opens no ordinary repair: the RCA and a changed approach come first
   // policy.rcaFirst = { records, generations }: every review chain of the run (the final review's and each unit's) and its RCA generations
   const rcaFirst = repairable && policy.rcaFirst ? findingRecurrence([...policy.rcaFirst.records, { review_execution: rx, kind: 'original', outcome: 'FAIL', findings }], policy.rcaFirst.generations).needs_rca : [];
@@ -753,6 +817,15 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   const repair = original && mine.find((r) => r.kind === 'repair' && chain.indexOf(r) > chain.indexOf(original));
   if (!original || !repair) return no('chain_broken', [`review_execution ${rx} has no original FAIL followed by a repair`]);
   if (mine.some((r) => r.kind === 'confirmation')) return no('confirmation_spent', [`review_execution ${rx} already has its confirmation`]);
+  // ASTF-140: a rejection whose place the repair changed is re-assessed by the confirming reviewer (rows { finding_id, source, holds, evidence })
+  const owed = rejectionsToRevalidate(chain, rx);
+  const rows = Array.isArray(p.revalidated_rejections) ? p.revalidated_rejections.filter(isObj) : [];
+  const rowOf = (o) => rows.find((r) => r.finding_id === o.id && r.source === o.source);
+  const dupRows = owed.filter((o) => rows.filter((r) => r.finding_id === o.id && r.source === o.source).length > 1);
+  if (dupRows.length) return no('incomplete_contract', dupRows.map((o) => `rejected finding ${o.key} has more than one revalidated_rejections row`));
+  const unrevalidated = owed.filter((o) => !(rowOf(o) && typeof rowOf(o).holds === 'boolean' && /[\p{L}\p{N}]/u.test(visible(rowOf(o).evidence))));
+  if (unrevalidated.length) return no('incomplete_contract', unrevalidated.map((o) => `rejected finding ${o.key} (${o.disposition}) was rejected by the repaired review: revalidated_rejections needs { finding_id: "${o.id}", source: "${o.source}", holds: true|false, evidence }`));
+  const reopened = owed.filter((o) => rowOf(o).holds === false);
   const unchecked = (original.fix_findings ?? []).filter((id) => !p.checked_findings.includes(id));
   if (!p.checked_findings.length || unchecked.length) return no('incomplete_contract', [`confirmation must check every fixed finding: ${unchecked.join(', ') || '(none listed)'}`]);
   const b = builderOf(state, p.reviewer_identity);
@@ -774,21 +847,25 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   }
   const record = { review_execution: rx, kind: 'confirmation', outcome: p.outcome, candidate_id: p.candidate_id,
     reviewer_identity: p.reviewer_identity, checked_findings: [...p.checked_findings] };
-  if (hasSo) Object.assign(record, { outcome: p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
+  if (owed.length) record.revalidated_rejections = owed.map((o) => ({ key: o.key, holds: rowOf(o).holds }));
+  if (reopened.length) { record.outcome = 'FAIL'; record.reopened_rejections = reopened.map((o) => ({ key: o.key, identity: idOf(rx, { id: o.id, source: o.source }), paths: o.paths, evidence: boundedSummary(rowOf(o).evidence) })); } // a rejection that no longer holds is a finding that stands: the confirmation fails
+  if (hasSo) Object.assign(record, { outcome: record.outcome === 'PASS' && p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
     second_opinion_route: so.route, second_opinion_identity: so.reviewer_identity, second_opinion_outcome: so.outcome });
   if (record.outcome === 'FAIL') {
     // ASTF-136: which fixes did not hold. A reviewer names them (failed_findings, among the fixes); naming none means every fix; a failure
     // that is none of the fixes (a new regression) counts against the one shared unattributed key, never against a fix that held.
     const fixIds = original.fix_findings ?? [];
     const failing = [p, ...(hasSo ? [so] : [])].filter((r) => r.outcome === 'FAIL');
-    const named = failing.map((r) => (Array.isArray(r.failed_findings) && r.failed_findings.length ? r.failed_findings : fixIds));
+    const named = failing.map((r) => (Array.isArray(r.failed_findings) && (r.failed_findings.length || (reopened.length && r === p)) ? r.failed_findings : fixIds)); // ASTF-140: an explicit empty list from the primary that reopened a rejection says every fix held; no list still counts them all
     const failedIds = new Set(named.flat().filter((id) => fixIds.includes(id)));
-    const strays = named.flat().some((id) => !fixIds.includes(id)); // a failure that is none of the fixes (a new regression)
+    const strays = named.flat().some((id) => !fixIds.includes(id) && !reopened.some((o) => o.id === id)); // a failure that is none of the fixes and no reopened rejection (a new regression)
     const fixRows = (original.findings ?? []).filter((f) => f.disposition === 'fix');
     const keys = [...new Set(fixRows.filter((f) => failedIds.has(f.id)).map((f) => identityOf(rx, f)))].sort();
     // recorded only when it says more than the record already does (every fix, derived from the original's findings)
     const allKeys = [...new Set(fixRows.map((f) => identityOf(rx, f)))].sort();
-    if (allKeys.length && (strays || !keys.length)) record.finding_keys = [...keys, UNATTRIBUTED];
+    const reopenedKeys = reopened.map((o) => idOf(rx, { id: o.id, source: o.source }));
+    if (reopenedKeys.length) record.finding_keys = [...new Set([...keys, ...reopenedKeys, ...(strays ? [UNATTRIBUTED] : [])])].sort(); // a rejection that no longer holds is a finding that failed review, counted by its own identity
+    else if (allKeys.length && (strays || !keys.length)) record.finding_keys = [...keys, UNATTRIBUTED];
     else if (allKeys.length && keys.join() !== allKeys.join()) record.finding_keys = keys;
   }
   if (recording.recordVerdicts === true) record.primary_outcome = p.outcome;
