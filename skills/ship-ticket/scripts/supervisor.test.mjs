@@ -2309,6 +2309,7 @@ test('ASTF-144: an approved run with no engine state is initialized by the tick,
   assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'the initialized run proceeds to its BUILD drive');
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'still one init');
   assert.deepEqual(J().blocked, {});
+  await waitOps(); // that tick launched the reviews; teardown must not race their writes
 });
 
 test('ASTF-144: a crash at the init boundary and a restart still yield exactly one initialized run', { skip: SKIP, timeout: 300000 }, async (t) => {
