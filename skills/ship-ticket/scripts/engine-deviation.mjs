@@ -122,6 +122,8 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     try { dir = statSync(join(E.ctx.repoRoot, p)).isDirectory(); } catch { dir = false; }
     if (dir || Object.values(S.nodes).some(x => (x.writes ?? []).some(w => w.startsWith(p + '/'))))
       return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
+    const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).includes(p)); // D2: never another node's declared write
+    if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
     const taken = (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/'))); // N5: never re-claims or widens over another deviation's paths
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
@@ -229,8 +231,8 @@ export function deviationReadiness(S) {
 
 /**
  * The review binding of a run with deviations (null otherwise): an original review must carry one purpose-vs-objective row per
- * deviation (`deviation_rows`: [{ id, outcome: PASS|FAIL, evidence }], shape only here: a FAIL row makes the accepted original a
- * recorded FAIL, markReviewed); a confirmation and ship-ready refuse while deviationReadiness does.
+ * deviation (`deviation_rows`: [{ id, outcome: PASS|FAIL, evidence }], shape only here: a FAIL row makes the original a
+ * recorded FAIL, applyDeviationRows in the review gate); a confirmation and ship-ready refuse while deviationReadiness does.
  */
 export function deviationGateRefusal(S, kind, input, rows) {
   const ids = (S.deviations ?? []).map(d => d.id);

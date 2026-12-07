@@ -1104,7 +1104,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, input, provenance }) {
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
-  if (kind === 'original' && input.primary?.outcome === 'FAIL') {
+  if (kind === 'original' && input.primary?.outcome === 'FAIL' && !(input.deviation_rows ?? []).some((r) => r?.outcome === 'FAIL')) { // ASTF-133: a FAIL row opens no repair
     const findings = fixFindings(input);
     if (findings.length) {
       const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, rx)).brief;
@@ -1278,7 +1278,8 @@ async function stepTicket(J, ctx, t) {
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };

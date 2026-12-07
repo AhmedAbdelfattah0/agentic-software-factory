@@ -74,7 +74,7 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Judgments only the binding check emits (run-engine.mjs verifyBinding): approval or security owner-class. */
 const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'run_state_malformed', 'security_policy_required', 'security_reapproval']);
 /** Gate codes that record the gate's own acceptance (review_terminal is ok:true but never one). */
-const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted']);
+const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
 /** Event types that are progress between two refusals; every other type (RESUME, LOCAL_PROOF, ok:false GATE, ...) is not. */
 const PROGRESS = new Set(['DISPATCH', 'REPAIR_RECORDED', 'RED_ACCEPTED', 'RED_RESTORED', 'UNIT_CHECKED', 'UNIT_REVIEWED',
   'UNIT_REPAIR_RECORDED', 'SECURITY_REASSESSED', 'MARK', 'REBIND', 'ADOPTED', 'SHIP_READY']);
@@ -263,9 +263,10 @@ function review({ S, X, at }) {
   if (remedy && ['pending', 'running'].includes(remedy.state)) return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is owed: drive carries it out`, [], { code: 'repair_owed', owed: 'rca_remedy' });
   if (remedy?.state === 'done') return P('REVIEW', 'not_accepted', `the RCA remedy ${remedy.id} is done: record it as a succession generation (succeed)`, [], { code: 'rca_generation_owed', repair: remedy.id });
   const gen = (S.succession?.generations ?? []).at(-1);
-  if (gen?.review_required && !gen.renewed?.review) return P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
-  // Codex-2 (BRD 9.8, 21.5): on an earlyChecks run a review needs a passing pre-review prove of X (the gate's predicate): next names gate prove first
+  // Codex-2 (BRD 9.8, 21.5): on an earlyChecks run a review needs a passing pre-review prove of X (the gate's predicate): next names gate prove
+  // first, before a generation's fresh review too (D4: the generation keeps its precedence over the deviation route)
   const proveFirst = earlyChecksOn(S) && !earlyChecksPassed(S, X) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
+  if (gen?.review_required && !gen.renewed?.review) return proveFirst ?? P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
   if (!last) return proveFirst ?? P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
   // ASTF-133 (BRD 12.7): a deviation recorded after the last original opens ONE fresh original of the combined candidate, named for it;
   // this phase issues it after its prerequisites (the earlier phases: drive, RED, reassess, prove). Its refusal is the stop.
@@ -312,9 +313,13 @@ function shipReady({ S, X, at }, rev) {
 // ---------------------------------------------------------------------------- refusals since the gate's last acceptance
 
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */
-function refusalOf(S, gate, ix) {
+function refusalOf(S, gate, ix, X = null) {
   const events = S.events ?? [];
-  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate);
+  // ASTF-133 (Codex-3/4, D1): a refusal whose cause is gone is filtered BEFORE the latch is selected, so it never masks a newer one: a deviation
+  // refusal whose prerequisite no longer holds (deviationLatchHolds), and a prove refusal of another candidate than X (scoped to the proof it rejected)
+  const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
+    || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X));
+  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);
   if (!refusals.length) return null;
@@ -379,7 +384,7 @@ export function acceptedView(input) {
     freshness: { problems: freshnessProblems(input.freshness) }, blockers,
     phases: phs,
     // Codex-3: a latched refusal of a deviation prerequisite latches only while that prerequisite still holds
-    gates: Object.fromEntries(['red', 'reassess', 'prove', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix)]).map(([g, r]) => [g, r && r.key?.code && !deviationLatchHolds(S, r.key.code, X) ? null : r])),
+    gates: Object.fromEntries(['red', 'reassess', 'prove', 'review', 'ship-ready'].map(g => [g, refusalOf(S, g, ix, X)])),
     facts: { excluded_reviewers: [...new Set((S.builders ?? []).map(x => x.identity))], red_runners: runners, red_runners_by_node: forNode, red_addendum_runners: addRunners, freeze: S.freeze?.candidate ?? null } };
 }
 

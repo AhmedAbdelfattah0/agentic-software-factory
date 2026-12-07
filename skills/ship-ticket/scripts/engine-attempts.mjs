@@ -209,10 +209,10 @@ function recordOutcome(E, a, item, env) {
       item.state = 'failed'; item.reason = 'worker reported it did not finish: ' + blockers.join('; ');
       const report = parseWorkerReport(finalMessage(a.provider, out).text); // ASTF-133: the exact paths it needs, when it named paths
       const asked = report.status === 'structured' ? neededPaths(report.report.needs_outside_ownership) : [];
-      const needs = asked.filter(p => !under(p, item.writes)); // a path it owns is no deviation
+      const needs = asked.filter(p => !owns(S, p, item.writes)); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
       // N7: every path already owned is a no-progress request only when a deviation of this node already added them (a repeat, the supervisor
       // Blocks it); a first such report is no request (the routine re-run stays)
-      const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.paths ?? []).includes(p)));
+      const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.added ?? []).includes(p))); // D3: paths a deviation ADDED
       if (a.kind === 'node' && S.authority_model === 2 && (needs.length || repeat)) item.deviation_request = needs.length ? { paths: needs, cause: 'needs_outside_ownership' } : { paths: asked, cause: 'needs_outside_ownership', owned: true };
       return;
     }
