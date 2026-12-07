@@ -1407,6 +1407,8 @@ const WORKER_RULES = [
   'Run only the test files listed under Required tests, never the whole suite, unless the brief says so.',
   'Never print or store a home directory path, user name or email address in any repository file.',
 ];
+/** ASTF-134: only a security-policy-2 run takes builder declarations (engine-security-decl.mjs); every other brief stays byte-identical. */
+const SECURITY_DECLARATION_RULE = 'If your change introduces or changes a trust boundary (a route, an input, an auth path, a data store), declare it in your report under "security": { "surfaces": [{ "boundary_id", "kind", "path", "principals" }], "classifications": [...], "controls": [...] }. A declaration only adds; an independent reviewer judges it against the code.';
 
 const REPORT_EXAMPLE = [
   '```ship-ticket-report',
@@ -1545,7 +1547,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   section('Reuse inventory', reuseLines(recon));
   section('Acceptance ids', bullets(f.acceptance.map(code), 'none'));
   section('Notes', notes && String(notes).trim() ? quote(normalise(notes).trim()) : ['none']);
-  section('Worker rules', bullets(WORKER_RULES, ''));
+  section('Worker rules', bullets(dag?.config?.securityPolicy === 2 ? [...WORKER_RULES, SECURITY_DECLARATION_RULE] : WORKER_RULES, ''));
   section('Report block', [
     'End your final message with one fenced block like this, with exactly these four keys.',
     'Each test is a command and `pass` or `fail`. List the failing specs you saw in `red_seen`.',

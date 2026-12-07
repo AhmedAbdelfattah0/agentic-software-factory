@@ -126,6 +126,7 @@ import { opResult } from './engine-attempts.mjs';
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
+import { securityRequest, securitySubjects } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -343,6 +344,42 @@ async function deviateStep(J, ctx, t, S, ask) {
     return { blocked: await J.block(t.key, e.code ?? 'deviation_failed', e.message, { op_id: sid }) };
   }
 }
+/**
+ * ASTF-134 (BRD 7.2, 14.8-14.10): what gate reassess still owes on a classed policy-2 run (engine-security-decl.mjs securityRequest):
+ * corrective classification work, the new pairs' spec work, or the controls (an add-only addendum) with their implementation. Each is
+ * a factory deviation through the same engine command, idempotent by its id; its brief is written once. The same request after a
+ * reassessment that saw its work is no progress: this ticket alone is Blocked, with the evidence (never a routine owner line).
+ */
+async function securityStep(J, ctx, t, req, S) {
+  if (req.blocked) return { blocked: await J.block(t.key, 'security_no_progress', req.blocked, { deviation: req.deviation }) };
+  const repo = ctx.repo(t), gen = (k) => (k ? `${req.id}.r${k}` : req.id), opOf = (k) => J.op(opId(repo, t.key, 'deviate', gen(k)));
+  let k = 0, last = null;
+  for (;; k++) { const o = opOf(k); if (o?.state === 'recorded' && o.result?.outcome === 'transient') { last = o; continue; } break; }
+  const o = opOf(k), sid = opId(repo, t.key, 'deviate', gen(k));
+  if (o?.state === 'recorded') return { blocked: await J.block(t.key, o.result?.code ?? 'deviation_refused', `security deviation ${req.id} was ${o.result?.outcome ?? 'refused'}`, { op_id: sid }) };
+  if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; }
+  if (!o) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'deviate', gen: gen(k) });
+  const brief = join(ctx.deps.runDir(t), 'security', `${req.id}.md`);
+  mkdirSync(dirname(brief), { recursive: true });
+  if (!existsSync(brief)) writeFileSync(brief, req.brief_text, { mode: 0o600 });
+  const input = { id: req.id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: req.node, reason: req.reason, brief, ...(req.controls ? { controls: req.controls } : {}) };
+  try {
+    const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
+    await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null } });
+    return { deviated: req.id };
+  } catch (e) {
+    if (DEVIATE_TRANSIENT.has(e.code)) {
+      let now = null;
+      try { now = ctx.deps.readState(t); } catch { now = null; }
+      if ((now?.deviations ?? []).some((d) => d.id === req.id)) { await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: 'deviation_reconciled' } }); return { deviated: req.id }; }
+      await J.move(sid, 'recorded', { result: { outcome: 'transient', code: e.code, at: ctx.deps.now() } });
+      return { parked: 'deviation_transient', code: e.code };
+    }
+    await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'deviation_failed' } });
+    return { blocked: await J.block(t.key, e.code ?? 'deviation_failed', e.message, { op_id: sid }) };
+  }
+}
+
 /** ASTF-133: the deviate refusals a later call may not share (a held run lock, a bounded call that timed out). */
 const DEVIATE_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'deviation_timeout']);
 
@@ -945,6 +982,9 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
+    // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
+    ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest?), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
+      `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`] : []),
     ''].join('\n\n');
 }
 
@@ -1139,8 +1179,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pRaw = agentJson(p);
   if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
-  const { deviation_rows: devRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
-  const rows = !unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {};
+  const { deviation_rows: devRows, security_rows: secRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
+  const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
+    ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
@@ -1149,7 +1190,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     : { second_opinion: so.artifact.route, same_provider: so.op.launched.provider === p.route.provider, second_opinion_op: so.op.op_id };
   const uc = !unit && facts.units_consumed ? { units_consumed: facts.units_consumed } : {}; // a final review on unit reviews names each unit's current evidence (engine-gates consumedRefusal)
   const ub = unit ? { unit, approved_plan_digest: facts.approved_plan_digest, dag_digest: facts.dag_digest, base_commit: facts.base_commit } : {};
-  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
+  if (kind === 'confirmation') return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...ub, ...uc, ...rows }, provenance, unit, opx }); // gate.mjs confirm(): no reconciliation
   // ASTF-140 (BRD 12.4, 20.4): the agreement of the two reviewers is assembled deterministically from their immutable artifacts. A model is
   // launched ONLY for a finding the reviewers do not agree on (one targeted, evidence-based exchange), never to echo records or to
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
@@ -1376,6 +1417,8 @@ async function stepTicket(J, ctx, t) {
   if (!(remedy?.outside && (S?.judgments ?? []).some((j) => j.node === remedy.id)) && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
   if (ask) return deviateStep(J, ctx, t, S, ask);
+  const secAsk = S ? securityRequest(S) : null; // ASTF-134: what reassess still owes, through the same deviation channel
+  if (secAsk) return securityStep(J, ctx, t, secAsk, S);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
   for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
   const endedAt = (o) => o.result.at ?? statSync(o.result.out).mtimeMs; // (a completed drive records no time: its output's own)
@@ -1427,7 +1470,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id) }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

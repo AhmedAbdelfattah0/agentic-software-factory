@@ -415,10 +415,12 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
   (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); no class waives a requirement, BRD 7.4).
-  An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Any security review,
-  a stale or disputed security review, any FAIL carrying a security finding on any ticket tier, and a `RETRY` for a moved
-  base still stop for the owner in this workflow until ASTF-134 (security remediation) and ASTF-135 (base and drift
-  recovery) make them the Factory's (PO 2026-12-03); an
+  An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Since ASTF-134
+  (PO 2026-12-03) in-scope security remediation is the Factory's too: a FAIL carrying a security finding is repaired and
+  confirmed like any other, a failed confirmation of it gets a factory `RETRY` on changed work, and an additional control
+  is an additive `SECURITY_ADDENDUM` (factory class) or, in a supervised run, a factory deviation carrying `controls`
+  (builders declare new boundaries in their report; [references/security-risk.md](references/security-risk.md) section 7a). A waiver or removal of a control is never accepted from anyone
+  (BRD 7.4). A `RETRY` for a moved base still stops for the owner until ASTF-135 (base and drift recovery); an
   in-scope post-freeze drift `RETRY` is already the Factory's (`factory:bounded-retry`, probe P4).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
@@ -697,7 +699,7 @@ by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails: STOP automatic repair and write the root-cause assessment. An in-scope,
 non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work, then a
-factory RETRY). A security finding, a moved base or an ownership conflict still stops for the owner until ASTF-134/ASTF-135; the engine never accepts a factory RETRY of work that
+factory RETRY). An in-scope security finding is the Factory's as well (ASTF-134); a moved base or an ownership conflict still stops for the owner until ASTF-135; the engine never accepts a factory RETRY of work that
 already FAILed. There is
 no third repair cycle inside one review execution (see
 [references/review.md](references/review.md) "Two-cycle limit").
@@ -976,7 +978,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift included; until ASTF-134/ASTF-135 the owner's for security or a moved base) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift and in-scope security remediation included; until ASTF-135 the owner's for a moved base) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay

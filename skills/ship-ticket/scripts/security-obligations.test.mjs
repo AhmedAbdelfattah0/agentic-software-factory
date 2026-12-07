@@ -841,7 +841,7 @@ test('[S79] R3 fixed examples: the six workspace route forms and server/middlewa
     assert.equal(final.ok, false, `${files[0].path}: ${final.code}`);
     assert.ok(['surface_inventory_incomplete', 'classification_missing'].includes(first.code), first.code);
     if (files[0].path.startsWith('server/')) continue; // auth signals are not mechanical in this test catalog (no ABUSE-08)
-    // a surface at the path closes it the way format 2 does: ADD_CONTROLS, then an owner addendum
+    // a surface at the path closes it the way format 2 does: ADD_CONTROLS, then an additive addendum (owner or factory class)
     const listed = ok(SP.reassess({ plan: p3, catalog: GC, inventory: { surfaces: [OB.surf('N', 'request-handler', files[0].path)] }, changed: { contract_paths: ['**'], files }, classifications: [] }));
     assert.equal(listed.outcome, 'ADD_CONTROLS', files[0].path);
   }
@@ -1388,4 +1388,35 @@ test('X1 differential (S1 3977b81, >= 4000 inputs): X1 accepts a subset of S1; e
   if (process.env.X1_CAPTURE) assert.fail(`X1_CAPTURE ${J(got)} broken=${broken}`);
   assert.deepEqual({ ...got, brokenAcceptedByS1: X1_S1.brokenAcceptedByS1 }, X1_S1, 'X1 outputs differ from S1 on inputs that keep the documented rule (or on format 2)');
   assert.ok(keptAccepted >= 1000 && broken >= 1000 && X1_S1.brokenAcceptedByS1 >= 500, J({ keptAccepted, broken, s1: X1_S1.brokenAcceptedByS1 }));
+});
+
+test('ASTF-134 (F5) a format-3 inventory gap after BUILD records the correction it owes (a declared surface), so the supervisor routes it, never parks', { skip: WIN_SKIP }, async (t) => {
+  const fx = obFx(t, { implFiles: { 'src/orders.ts': 'export const bearerOnly = true;\n', 'src/routes/admin.ts': "app.get('/admin', (req, res) => res.send('ok'));\n" } });
+  assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'ok');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const r = fx.gate('reassess', {});
+  assert.equal(r.out?.code, 'surface_inventory_incomplete', r.stdout);
+  const S = fx.readState();
+  assert.deepEqual([S.security?.pending?.kind, S.security?.pending?.paths], ['unclassified', ['src/routes/admin.ts']], J(S.security ?? null));
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  assert.match(securityRequest(S)?.id ?? '', /^sec-classify-impl-/);
+});
+
+test('ASTF-134 (F8, format 3) an unreadable declared classification is dropped alone: the valid declared surface in the same report is still used', { skip: WIN_SKIP }, (t) => {
+  const ROUTE = 'src/routes/admin.ts';
+  const fx = obFx(t, { implFiles: { 'src/orders.ts': 'export const bearerOnly = true;\n', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\n" } });
+  const b = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
+  b.impl.report = { security: { surfaces: [{ boundary_id: 'admin', kind: 'server-input', path: ROUTE, principals: ['staff'] }],
+    classifications: [{ signal_id: `new-route@${ROUTE}`, reason: 'internal', facts: { boundaries: ['server-input'] } }] } };
+  fx.behave(b);
+  assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'ok');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  const r = fx.gate('reassess', {});
+  assert.equal(fx.readState().security.declarations.length, 1, r.stdout);
+  assert.deepEqual(fx.readState().security.dropped?.map((d) => d.type), ['classification'], r.stdout);
+  assert.equal(r.out?.code, 'addendum_required', 'the declared surface closes the inventory gap and adds its controls');
 });
