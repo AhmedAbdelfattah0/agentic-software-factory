@@ -97,3 +97,34 @@ test('--entries is additive and read-only: the candidate_id and paths are identi
     { path: 'src.txt', kind: 'file', mode: '100644', size: 4, sha256: sha('code') },
   ]);
 });
+
+test('ASTF-159: --tree measures a written tree exactly as the work tree it came from: same id, a deletion, a mode and a symlink included; a changed mode differs', (t) => {
+  const dir = repo(t);
+  const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });
+  writeFileSync(join(dir, 'b.txt'), 'b'); writeFileSync(join(dir, 'x.sh'), '#!/bin/sh\n', { mode: 0o755 }); symlinkSync('b.txt', join(dir, 'ln'));
+  unlinkSync(join(dir, 'a.txt'));
+  const env = { GIT_INDEX_FILE: join(dir, '.git', 'tmp-index') };
+  g(env, 'read-tree', 'HEAD'); g(env, 'add', '-A');
+  const tree = g(env, 'write-tree').stdout.trim();
+  assert.equal(run(dir, '--tree', tree).candidate_id, run(dir).candidate_id);
+  g(env, 'update-index', '--chmod=-x', 'x.sh');
+  assert.notEqual(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id, 'a mode change is seen');
+});
+
+test('ASTF-159: with core.fileMode=false the work tree and the written tree still agree on the mode Git records (the base\'s for a tracked path, 100644 for a new one)', (t) => {
+  const dir = repo(t);
+  const g = (env, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, ...env } });
+  writeFileSync(join(dir, 'x.sh'), '#!/bin/sh\n', { mode: 0o755 }); g({}, 'add', '-A'); g({}, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'exec');
+  g({}, 'config', 'core.fileMode', 'false');
+  writeFileSync(join(dir, 'x.sh'), '#!/bin/sh\necho edited\n', { mode: 0o644 }); // the file system shows no exec bit, Git keeps 100755
+  writeFileSync(join(dir, 'new.sh'), 'n\n', { mode: 0o755 }); // a new path: Git records 100644
+  const env = { GIT_INDEX_FILE: join(dir, '.git', 'tmp-index') };
+  g(env, 'read-tree', 'HEAD'); g(env, 'add', '-A');
+  const tree = g(env, 'write-tree').stdout.trim();
+  assert.match(g(env, 'ls-tree', tree, 'x.sh').stdout, /^100755 /);
+  assert.equal(run(dir, '--tree', tree).candidate_id, run(dir).candidate_id);
+  // an exec bit set deliberately in the index (`update-index --chmod`) is the mode Git records
+  g({}, 'add', 'new.sh'); g({}, 'update-index', '--chmod=+x', 'new.sh');
+  g(env, 'update-index', '--add', '--chmod=+x', 'new.sh');
+  assert.equal(run(dir, '--tree', g(env, 'write-tree').stdout.trim()).candidate_id, run(dir).candidate_id);
+});

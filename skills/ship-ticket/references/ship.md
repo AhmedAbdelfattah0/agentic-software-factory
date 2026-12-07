@@ -158,7 +158,12 @@ The supervisor creates this one commit itself (`publishStep`'s commit op), not t
 merge base on the ticket branch and the work tree's candidate id, computed with the engine's own helper, IS the reviewed candidate.
 It stages the whole work tree (so the pinned exclusions, the plan and the session log, ride in it), commits once with the approved
 plan's title (closing keywords defused) and checks the content again right after (`bindContent`). A work tree that is not the
-reviewed candidate is never committed: the ticket parks `awaiting_commit` naming it. It never amends, never forces and never
+reviewed candidate is never committed: the ticket parks `awaiting_commit` naming it. The repository's own commit hooks run as
+`git commit` would run them (`pre-commit` on the staged tree, `prepare-commit-msg` and `commit-msg` on the message, `post-commit`
+after), through native `git hook run`, so a mandatory hook is never bypassed: a failing hook parks `commit_hook_failed` with its
+output. The tree written must itself be the reviewed candidate, measured as a checkout of it would write it (smudge filters
+applied): a hook, a clean filter that stores other bytes, or a concurrent write that changes it parks `commit_tree_mismatch` and
+nothing is committed; a filter that round-trips (LFS-style) is fine. It never amends, never forces and never
 touches another branch. It then publishes the commit once ("Open and link the PR"). Do not create a WIP commit or amend later
 merely to record external results.
 
