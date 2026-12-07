@@ -1663,8 +1663,10 @@ async function baseSyncStep(J, ctx, t, S, why) {
       let now;
       const w = o.widths?.[p] ?? 7; // the marker width git used for this path (its conflict-marker-size attribute)
       try { now = markerLines(readFileSync(join(t.worktree, p), 'utf8'), w); } catch { return false; }
-      const had = new Set([o.old_base, o.new_base, o.T].flatMap((tree) => { const b = blobAt(t.worktree, tree, p); return b ? markerLines(blobContent(t.worktree, b), w) : []; }));
-      return now.some((l) => !had.has(l));
+      // by COUNT: the file may keep as many of a marker-like line as one of its pre-merge versions had; one more is a leftover
+      const counts = (lines) => lines.reduce((m, l) => m.set(l, (m.get(l) ?? 0) + 1), new Map());
+      const before = [o.old_base, o.new_base, o.T].map((tree) => { const b = blobAt(t.worktree, tree, p); return counts(b ? markerLines(blobContent(t.worktree, b), w) : []); });
+      return [...counts(now)].some(([l, n]) => n > Math.max(0, ...before.map((c) => c.get(l) ?? 0)));
     });
     if (marked.length) return blockSync('base_conflict_unresolved', `the corrective work left conflict marker lines in ${marked.join(', ')}: never reviewed or published`);
     // a review already on the chain: the resolution is recorded by succeed again, which authorizes the ONE fresh review of what is now there
@@ -1791,6 +1793,10 @@ async function stepTicket(J, ctx, t) {
     if (drift) return drift;
     const stale = syncable(S) ? null : staleBase(J, ctx, t, S);
     if (stale) return stale;
+    if (ctx.publication !== 'pull_request' && syncable(S)) { // the hand-off record needs a base read NOW that equals the run's merge base
+      const tip = deps.baseTip(t.worktree, S.base.remote, S.base.ref);
+      if (!tip.ok || tip.tip !== S.base.merge_base) return { parked: 'handoff_unverified', reason: tip.ok ? `${S.base.remote}/${S.base.ref} is at ${tip.tip}, the run is on ${S.base.merge_base}: followed first` : `the base could not be read (${tip.reason}): never handed over unverified` };
+    }
     // nextStep is fresh this tick; publishStep reads only the journal until its ops are recorded, then hands over its record
     if (ctx.publication !== 'pull_request') return mergeStep(J, ctx, t, S, null);
     const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
@@ -1906,6 +1912,16 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         nodeStates[t.key] = { state, reason, evidence, ...(typeof adopted === 'string' && OID_RE.test(adopted) ? { head: adopted } : {}), ...(typeof merge === 'string' && OID_RE.test(merge) ? { merge } : {}) };
       }
       // a wave without publication hands the ticket over at the Engine's SHIP_READY (nothing more is recorded): the supervisor is done with it
+      // ASTF-135: a base move journaled by an interrupted tick is resumed FIRST, through the claimed, fault-handled path: a move killed after
+      // the work tree moved can leave the engine reporting post-freeze drift, which readiness would read as the owner's and never step
+      for (const t of w.manifest.tickets) {
+        if (!syncOpen(J, t.key) || J.doc.blocked[t.key] || orphans.has(t.key) || opsOf(J, t.key).some((o) => live(o) && o.op !== SYNC_OP && o.pid)) continue;
+        let Sr = null;
+        try { Sr = deps.readState(t); } catch { Sr = null; }
+        const r = await claimedMove(J, ctx, t, Sr, null, paths, w.manifest.wave_id);
+        if (r) out.tickets[t.key] = { resumed: r };
+        try { const read = deps.readTicket(t); if (read) nodeStates[t.key] = { ...nodeStates[t.key], state: read.state, reason: read.reason }; } catch { /* read again next tick */ }
+      }
       if (ctx.publication !== 'pull_request') for (const t of w.manifest.tickets) if (nodeStates[t.key].state === 'ship_ready' && !J.doc.ship_ready[t.key] && !J.doc.handed_off?.[t.key] && !opsOf(J, t.key).some((o) => o.state !== 'recorded' && o.op !== SYNC_OP)) {
         const h = await handoffStep(J, ctx, t, paths, w.manifest.wave_id);
         if (h.renew) nodeStates[t.key] = { ...nodeStates[t.key], state: 'pending', reason: h.renew }; // driven again (a generation renews SHIP_READY)

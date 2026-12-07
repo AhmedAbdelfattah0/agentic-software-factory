@@ -596,8 +596,12 @@ const crash = () => Object.assign(new Error('test: the engine crashed'), { code:
 test('ASTF-135 round 4 (a): a tick killed after the `checked` phase of a move found at the hand-off (no publication) is resumed by the next ticks', { skip: SKIP, timeout: 600000 }, async (t) => {
   const w = driftWave(t);
   const cand = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  // deterministic: while the base cannot be read the hand-off parks (never handed over), so the scenario below always runs
+  w.deps.baseTip = () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: held' });
   await w.run(() => Boolean(w.S().ship_ready), 40);
-  if (w.J().handed_off?.['T-1']) return t.skip('handed over in the SHIP_READY tick itself: nothing to interrupt');
+  await w.run(() => true, 1);
+  assert.equal(w.J().handed_off?.['T-1'], undefined, 'not handed over while the base is unread');
+  delete w.deps.baseTip;
   passingReview(w, 'original', 'rx-g1', { cand });
   const tip = w.land({ 'docs/late.md': 'x\n' });
   assert.equal(await w.killTick('base-sync-engine-prepare'), true, 'killed right after the checked phase, its prepare done');
@@ -610,13 +614,18 @@ test('ASTF-135 round 4 (b): an engine FAULT in a move found at the hand-off or f
   // the hand-off check found the drift; the ticket's own step runs the move and its fault handling records the crash
   const w = driftWave(t);
   passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  // deterministic: while the base cannot be read the hand-off parks (never handed over), so the scenario below always runs
+  w.deps.baseTip = () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: held' });
   await w.run(() => Boolean(w.S().ship_ready), 40);
-  if (!w.J().handed_off?.['T-1']) {
-    w.land({ 'docs/late.md': 'x\n' });
+  await w.run(() => true, 1);
+  assert.equal(w.J().handed_off?.['T-1'], undefined, 'not handed over while the base is unread');
+  delete w.deps.baseTip;
+  w.land({ 'docs/late.md': 'x\n' });
+  {
     const sup = await w.fx.runModule('supervisor.mjs');
     const r = await sup.tick(w.opts, { ...w.deps, syncSuccession: async () => { throw crash(); } });
     assert.equal(r.code, 0, JSON.stringify(r.out));
-    assert.equal(r.out.tickets['T-1']?.parked, 'factory_fault', JSON.stringify(r.out.tickets));
+    assert.equal(r.out.tickets['T-1']?.parked, 'factory_fault', `the hand-off scenario ran: ${JSON.stringify(r.out.tickets)}`);
   }
   // a dependent's move: the same handling, through the same claimed path
   const d = driftWave(t, { dependency: true });
@@ -636,4 +645,47 @@ test('ASTF-135 round 4 (b): an engine FAULT in a move found at the hand-off or f
   assert.equal(d.J().base_sync?.['T-1'], undefined, 'not named a base sync failure');
   await d.run((J) => synced(J));
   assert.equal(d.S().base.merge_base, tip);
+});
+
+// ---- review round 5 (ASTF-135) ----
+
+test('ASTF-135 round 5 (1): a post-review move killed after it was applied (a fingerprinted task file changed) is resumed before readiness reads the engine drift', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { publication: 'pull_request', base: { 'src/a.txt': 'one\ntwo\nthree\n' }, behaviour: { a: { write: { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' } } } });
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'ONE (task)\ntwo\nthree\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const tip = w.land({ 'src/a.txt': 'one\ntwo\nTHREE (main)\n' });
+  assert.equal(await w.killTick('base-sync-applied'), true);
+  assert.equal(w.read('src/a.txt'), 'ONE (task)\ntwo\nTHREE (main)\n', 'the work tree moved before the kill: the engine sees a changed fingerprinted file');
+  await w.run((J) => synced(J), 6);
+  assert.deepEqual([w.S().base.merge_base, w.S().succession.generations.length, w.J().blocked['T-1']], [tip, 1, undefined]);
+});
+
+test('ASTF-135 round 5 (2): no publication: a SHIP_READY whose base cannot be re-read at the hand-off step is parked, never recorded as handed over', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t);
+  passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  // deterministic: while the base cannot be read the hand-off parks (never handed over), so the scenario below always runs
+  w.deps.baseTip = () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: held' });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  await w.run(() => true, 1);
+  assert.equal(w.J().handed_off?.['T-1'], undefined, 'not handed over while the base is unread');
+  delete w.deps.baseTip;
+  w.land({ 'docs/late.md': 'x\n' });
+  // the hand-off check reads the moved base (and has the ticket stepped); the step's own read then fails, transiently
+  let reads = 0;
+  const sup = await w.fx.runModule('supervisor.mjs');
+  const real = (await import('./base-recovery.mjs')).baseTip;
+  const r = await sup.tick(w.opts, { ...w.deps, baseTip: (...a) => (reads++ === 0 ? real(...a) : { ok: false, code: 'base_tip_unreadable', reason: 'test: transient' }) });
+  assert.ok(reads >= 2, `the step read the base too (${reads})`);
+  assert.equal(r.out.tickets['T-1']?.parked, 'handoff_unverified', JSON.stringify(r.out.tickets));
+  assert.deepEqual([w.J().ship_ready['T-1'], w.J().handed_off?.['T-1'], syncs(w.J()).length], [undefined, undefined, 0], 'nothing recorded on the stale SHIP_READY');
+});
+
+test('ASTF-135 round 5 (3): a literal `=======` the file had once does not hide a generated one: occurrences are counted', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const lit = '=======\n';
+  const w = driftWave(t, { base: { 'src/a.txt': `value = 1\n${lit}` }, behaviour: { a: { write: { 'src/a.txt': `value = 2 (task)\n${lit}` } } } });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
+  const tip = w.land({ 'src/a.txt': `value = 3 (main)\n${lit}` });
+  w.fx.behave({ a: { write: { 'src/a.txt': `value = 2 (task)\n${lit}` } }, [`base-${tip.slice(0, 12)}-a`]: { write: { 'src/a.txt': `value = 3 (main)\n${lit}value = 2 (task)\n${lit}` } } });
+  await w.run((J) => Boolean(J.blocked['T-1']) || synced(J));
+  assert.equal(w.J().blocked['T-1']?.code, 'base_conflict_unresolved', JSON.stringify(w.J().blocked));
 });
