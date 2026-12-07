@@ -820,7 +820,7 @@ test('ASTF-135 by default: declared values win (a declared remote and RED enviro
   assert.deepEqual(defaultsEvent(full.S()).map((e) => e.skipped?.code), ['declared'], 'a DAG declaring succession is used exactly as approved');
 });
 
-test('ASTF-135 by default, policy 2 on a Factory workspace: the caller checkout keeps main checked out BEHIND origin; init pins, reassess passes, drift recovers; the caller checkout is reported as it is', { skip: SKIP, timeout: 600000 }, async (t) => {
+test('ASTF-135 by default, policy 2 on a Factory workspace: the caller checkout keeps main checked out BEHIND the pin, dirty; init pins, reassess passes, the review range is the task alone, drift recovers; the caller checkout is byte-identical', { skip: SKIP, timeout: 600000 }, async (t) => {
   const SP = await import('./security-plan.mjs');
   const cat = SP.loadCatalog();
   const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
@@ -828,25 +828,46 @@ test('ASTF-135 by default, policy 2 on a Factory workspace: the caller checkout 
   assert.equal(sel.ok, true);
   const w = driftWave(t, { workspace: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
     config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined, securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [] } });
-  // origin moves past the caller's local main before the workspace exists? (the workspace was created on the fetched tip; local main stays)
-  const callerHead = w.o.sha('HEAD'), callerStatus = w.o.git('status', '--porcelain');
+  // before init: origin moves on and the ticket branch is on the new tip; the user's own checkout keeps main where it was, with work in it
+  w.land({ 'docs/early.md': 'merged before init\n' });
+  assert.equal(w.wtGit('fetch', '-q', 'origin').status, 0); assert.equal(w.wtGit('merge', '-q', '--ff-only', 'origin/main').status, 0);
+  writeFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'the user edits main\n'); writeFileSync(join(w.fx.repo, 'notes.txt'), 'untracked user notes\n');
+  const caller = () => [w.o.sha('HEAD'), w.o.git('status', '--porcelain'), readFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'utf8'), readFileSync(join(w.fx.repo, 'notes.txt'), 'utf8')];
+  const before = caller();
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive') || Boolean(J.blocked['T-1']));
   const S0 = w.S();
-  assert.deepEqual([S0.config.securityPolicy, S0.config.succession], [2, { version: 1 }], JSON.stringify(defaultsEvent(S0)));
+  assert.deepEqual([S0.config.securityPolicy, S0.config.succession, S0.base.merge_base], [2, { version: 1 }, w.wtSha('origin/main')], JSON.stringify(defaultsEvent(S0)));
+  assert.notEqual(w.o.sha('main'), S0.base.merge_base, 'the local main lags behind the pin');
   const tip = w.land({ 'docs/unrelated.md': 'x\n' });
   await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
   assert.equal(w.S().base.merge_base, tip);
-  t.diagnostic(`caller checkout: HEAD ${callerHead} -> ${w.o.sha('HEAD')}, status ${JSON.stringify(callerStatus)} -> ${JSON.stringify(w.o.git('status', '--porcelain'))}`);
+  // gate reassess measures from the pin (policy 2): no upstream file is the task's, nothing latched
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'gate.reassess' && x.state === 'recorded') || Boolean(J.blocked['T-1']));
+  assert.equal(w.S().security?.reapproval, undefined, 'never latched');
+  assert.ok(w.S().events.some((e) => e.type === 'GATE' && e.gate === 'reassess' && e.ok === true), JSON.stringify(w.S().events.filter((e) => e.type === 'GATE')));
+  // the review range is the verified pin: only the task's change; a range from the lagging local main would carry the base's commits
+  const lines = (r) => r.stdout.trim().split('\n').filter(Boolean);
+  const range = (from) => [...lines(w.wtGit('diff', '--name-only', from)), ...lines(w.wtGit('ls-files', '-o', '--exclude-standard'))]
+    .filter((p) => !['.specs/plans/T-1.md', 'session-log.md'].includes(p)).sort(); // the candidate's paths (its two exclusions aside)
+  assert.deepEqual(range(w.S().base.merge_base), ['src/a.txt'], 'the task alone');
+  assert.ok(range('main').includes('docs/unrelated.md'), 'the lagging local ref would not be');
+  assert.deepEqual(caller(), before, 'the caller checkout: HEAD, status, tracked and untracked user files byte-identical');
 });
 
-test('ASTF-135 by default on a Factory workspace: the caller checkout has main checked out with uncommitted work: the move is refused before anything is written (base_sync_local_base), the user work untouched', { skip: SKIP, timeout: 600000 }, async (t) => {
+test('ASTF-135 by default on a Factory workspace: the caller checkout has main checked out, dirty and behind: the drift recovers without writing to it', { skip: SKIP, timeout: 600000 }, async (t) => {
   const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
-  const wtHead = w.wtSha('HEAD'), callerHead = w.o.sha('HEAD');
   writeFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'the user edits main\n');
-  w.land({ 'docs/unrelated.md': 'x\n' });
+  const callerHead = w.o.sha('HEAD'), callerStatus = w.o.git('status', '--porcelain');
+  const tip = w.land({ 'docs/unrelated.md': 'x\n' });
   await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
-  assert.equal(w.J().blocked['T-1']?.code, 'base_sync_local_base', JSON.stringify(w.J().blocked));
-  assert.deepEqual([readFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'utf8'), w.o.sha('HEAD'), w.wtSha('HEAD'), w.S().succession.g], ['the user edits main\n', callerHead, wtHead, 0], 'nothing moved: the user work, the caller checkout, the ticket branch, the engine');
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual([w.S().base.merge_base, w.wtSha('HEAD'), w.read('src/a.txt')], [tip, tip, 'a1\n'], 'the ticket moved onto the new base, its work kept');
+  assert.deepEqual([w.o.sha('HEAD'), w.o.git('status', '--porcelain'), readFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'utf8')], [callerHead, callerStatus, 'the user edits main\n'], 'the caller checkout is byte-identical');
+  // ...and the run then reviews and reaches SHIP_READY on the new base with the local main still behind
+  passingReview(w, 'original', 'rx-1', { cand: w.candidate() });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  assert.equal(w.S().local_proof.base_commit, tip);
+  assert.equal(w.o.sha('HEAD'), callerHead);
 });

@@ -5,9 +5,9 @@
  *
  * The TICKET-B latch replica: local `main` 26 commits behind origin, the branch made from origin/main, config.base 'main'.
  * Flag off (today's engine) the 26 upstream files enter the candidate and the first `gate reassess` latches
- * `security_reapproval` (R0, the proof that the replica bites). With config.pinnedBase the same topology gives the non-latching
- * `base_moved_local` with the expected (pinned) and observed (local) merge bases (R1): the differential pair R0/R1 is the one
- * intended difference. AC2 (an advanced remote has no effect), AC3 (a real delta still needs REAPPROVAL), the Neg cases
+ * `security_reapproval` (R0, the proof that the replica bites). With config.pinnedBase the same topology reassesses from the pin:
+ * no upstream file counts and nothing latches (R1; ASTF-135: a local base merely behind the pin is accepted, a local base carrying
+ * commits the pin lacks is the non-latching `base_moved_local`, AC3): the differential pair R0/R1 is the one intended difference. AC2 (an advanced remote has no effect), AC3 (a real delta still needs REAPPROVAL), the Neg cases
  * (offline, detached HEAD, an ambiguous remote; a ticket branch with no upstream is pinned), a rewound remote, a mid-run merge base change, one accessor for
  * every base read, and in-flight compatibility (policy versions 5-8, a partial pin) follow.
  */
@@ -80,30 +80,23 @@ const PIN = { pinnedBase: { remote: 'origin' } };
 const noState = (fx) => assert.equal(existsSync(fx.stateFile()), false, 'a refused init writes no state');
 const initFails = (r, code) => { assert.equal(r.status, 1, r.stdout + r.stderr); assert.match(r.stderr, new RegExp(`run-engine: ${code}:`), r.stderr); };
 
-test('[B2] [B4] R1 TICKET-B replica, flag on: base_moved_local with both SHAs, no latch; a reset local main then reassesses', { skip: WIN_SKIP }, (t) => {
+test('R1 TICKET-B replica, flag on: a local main 26 behind origin is ACCEPTED (ASTF-135: every base read uses the pin): no upstream file counts, no latch, no refusal', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = baseFx(t, { config: PIN });
   const oldMain = o.sha('main');
   const tip = staleLocalMain(o);
   ok(fx.cli('init', { dag: fx.dagFile }), 'init');
-  let S = fx.readState();
+  const S = fx.readState();
   assert.deepEqual({ ...S.base, pinned_at_seq: undefined }, { remote: 'origin', identity: null, ref: 'main', sha: tip, merge_base: tip, pinned_at_seq: undefined });
   assert.equal(S.policy_version, 5, 'a pinned run records the pinned-base policy version');
-  assert.ok(S.events.some(e => e.type === 'BASE_LOCAL_DIVERGED' && e.advisory === true && e.expected === tip && e.observed === oldMain), 'init reports the divergence, advisory');
+  assert.equal(S.events.some(e => e.type === 'BASE_LOCAL_DIVERGED'), false, 'a local main merely behind the pin is no divergence');
   ok(fx.cli('drive'), 'drive impl (the run proceeds on the pinned base)');
   const st = fx.cli('status');
-  assert.ok(st.out.base.advisory.some(a => a.code === 'base_moved_local' && a.expected === tip && a.observed === oldMain), st.stdout);
-  assert.ok(!st.out.judgments.length, 'the status advisory is never a judgment');
-  const r = refused(fx.gate('reassess', {}), 'base_moved_local');
-  assert.equal(r.out.expected, tip);
-  assert.equal(r.out.observed, oldMain);
-  assert.equal(r.out.judgment_point, true);
-  S = fx.readState();
-  assert.equal(S.security?.reapproval, undefined, 'never the security_reapproval latch');
-  o.git('branch', '-f', 'main', 'origin/main');
-  const again = fx.gate('reassess', {});
-  ok(again, 'after the local ref is reset the same run reassesses');
-  assert.equal(again.out.code, 'reassessed');
-  assert.equal(fx.readState().security.reapproval, undefined);
+  assert.equal(st.out.base.advisory.some(a => a.code === 'base_moved_local'), false, st.stdout);
+  const r = fx.gate('reassess', {});
+  ok(r, 'reassess measures from the pin');
+  assert.equal(r.out.code, 'reassessed');
+  assert.equal(fx.readState().security?.reapproval, undefined, 'never the security_reapproval latch');
+  assert.equal(o.sha('main'), oldMain, 'the local main was never touched');
 });
 
 test('[B4] AC2 a remote that advanced after init (fetched, local main fast-forwarded) has no effect: unrelated upstream files never count', { skip: WIN_SKIP }, (t) => {
@@ -149,7 +142,7 @@ test('AC3 a real unapproved delta still needs REAPPROVAL on a pinned run: an out
   assert.deepEqual(r.out.reapproval_basis.filter(b => b.kind === 'out-of-plan-path').map(b => b.path), ['ops/deploy.txt'], 'only the branch\'s own file, no upstream one');
 });
 
-test('AC3 local-only commits on the base that the branch contains are the branch\'s delta: REAPPROVAL (config.base unset) or base_moved_local (config.base main)', { skip: WIN_SKIP }, (t) => {
+test('[B2] AC3 local-only commits on the base that the branch contains are the branch\'s delta: REAPPROVAL (config.base unset) or base_moved_local (config.base main)', { skip: WIN_SKIP }, (t) => {
   for (const base of ['HEAD', 'main']) {
     const { fx, o } = baseFx(t, { config: { ...PIN, base } });
     mkdirSync(join(fx.repo, 'ops'), { recursive: true });

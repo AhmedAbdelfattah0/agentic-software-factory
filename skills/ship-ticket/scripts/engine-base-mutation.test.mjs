@@ -28,7 +28,7 @@ export const BASE_MUTANTS = [
   { tag: 'B1', name: 'accessor: baseRef falls back to config.base (the pin is never read)', file: 'ship-ticket/scripts/engine-dag.mjs',
     from: "export const baseRef = (S) => (pinnedBaseOn(S) ? pinnedMergeBase(S) : S?.config?.base ?? 'HEAD');", to: "export const baseRef = (S) => (S?.config?.base ?? 'HEAD');" },
   { tag: 'B2', name: 'reassess: the local base branch comparison is dropped (AC1 silent)', file: 'ship-ticket/scripts/engine-base-read.mjs',
-    from: 'if (local !== undefined && local !== B.merge_base) return moved(local,', to: 'if (false) return moved(local,' },
+    from: '    if (lm) return moved(lm.observed,', to: '    if (false) return moved(lm.observed,' },
   // Both multi-URL guards at once (remoteIdentity, and remoteUrl since Round 1): either alone is an equivalent mutant.
   { tag: 'B3', name: 'several fetch URLs are accepted (the first is taken)', file: 'ship-ticket/scripts/remote-identity.mjs',
     from: "  if (urls.values.length > 1) return no('remote_ambiguous', `remote ${given} has", to: "  if (false) return no('remote_ambiguous', `remote ${given} has",

@@ -411,10 +411,10 @@ function realSelection(cite = 'src/orders.ts:bearerOnly') {
 const SPEC = 'spec/sec.test.mjs';
 const specText = (list) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
   + `for (const id of ${J(list)}) test(id, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
-function obFx(t, { sel = realSelection(), coverage = (c) => c, narrative = (s) => SP.renderSection3a(s), nodes = [], startAt, implFiles = { 'src/orders.ts': 'export const bearerOnly = true;\n' }, fixFiles, fixRemove } = {}) {
+function obFx(t, { sel = realSelection(), coverage = (c) => c, narrative = (s) => SP.renderSection3a(s), nodes = [], startAt, implFiles = { 'src/orders.ts': 'export const bearerOnly = true;\n' }, fixFiles, fixRemove, config = {} } = {}) {
   const cov = coverage(sel.pairs.map((p) => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SPEC, name: p.pair_id }] })));
   const fx = fixture(t, { commit: true, ...(startAt ? { startAt } : {}), narrativeExtra: narrative(sel) + '\n\n',
-    config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' } }, securityPolicy: 2, catalogDigest: REAL.digest, controlCoverage: cov },
+    config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' } }, securityPolicy: 2, catalogDigest: REAL.digest, controlCoverage: cov, ...config },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap((c) => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }, ...nodes],
     behaviour: { api: { write: { [SPEC]: specText(cov.map((c) => `${c.boundary}:${c.control}`)) } }, impl: { write: { 'src/impl.txt': 'done', ...implFiles } }, fix: { write: fixFiles ?? { 'src/impl.txt': 'fixed' }, ...(fixRemove ? { remove: fixRemove } : {}) } } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
@@ -467,6 +467,22 @@ test('init: an engine whose semantics lack version 3 refuses a format-3 run (pol
   // a DAG that writes an unlisted route file: surface_inventory_incomplete (format 3)
   const gap = obFx(t, { nodes: [{ id: 'web', deps: ['impl'], writes: ['lib/routes/admin.ts'] }] });
   await assert.rejects(() => preflight({ repoRoot: gap.repo, ticket: 'T-1', dagFile: gap.dagFile }), (e) => e.code === 'surface_inventory_incomplete');
+});
+
+test('ASTF-135 preflight: a NEW RED-capable plan that names its base and declares no config.redEnvironment is refused with an actionable reason; declaring it passes; init stays lenient for an approved plan', { skip: WIN_SKIP }, async (t) => {
+  const pf = (fx) => preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile });
+  const branchOf = (fx) => spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim();
+  const probe = obFx(t), base = branchOf(probe);
+  const bad = obFx(t, { config: { base } });
+  await assert.rejects(() => pf(bad), (e) => e.code === 'red_environment_required' && e.message.includes('"redEnvironment"') && e.message.includes('"setup": []'));
+  const good = obFx(t, { config: { base, redEnvironment: { setup: [] } } });
+  const r = await pf(good);
+  assert.equal(r.code, 'preflight_ok');
+  assert.notEqual(r.base_drift_recovery.skipped?.code, 'red_environment_undeclared', JSON.stringify(r.base_drift_recovery));
+  assert.equal(r.base_drift_recovery.skipped?.code, 'remote_unresolved', 'this fixture has no origin: init reports why it supplies nothing');
+  // an approved plan of the old shape is never re-approved: init binds it as it is (this file runs the legacy placement: no event)
+  assert.equal(initCode(bad.cli('init', { dag: bad.dagFile })), 'ok');
+  assert.equal(bad.readState().config.succession, undefined);
 });
 
 test('[STAB-410 F-9] preflight on a complete format-3 plan: a read a dependent writes is refused (dag_read_write_dependency); independent and read-after-predecessor DAGs pass; init keeps binding the legacy shape', { skip: WIN_SKIP }, async (t) => {

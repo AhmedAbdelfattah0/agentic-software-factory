@@ -527,9 +527,17 @@ base, a successor generation renews RED, the proof and, after a review, the one 
 RETRY and no new approval ([execution-harness.md](execution-harness.md), Routine base drift). The DAG only
 has to say what cannot be guessed: a run whose nodes pin `redSpecs` (or a policy-2 run with a RED runner)
 declares `config.redEnvironment: { "setup": [...] }` (the steps that prepare a checkout of the approved base
-for RED; `[]` when none are needed). `preflight` prints `base_drift_recovery` with the decision. A run init
-cannot supply it to (no `config.base`, a RED-bearing run without `redEnvironment`, `config.durableRun: false`,
-`config.repoIdentity`, no resolvable remote) keeps the older route: a moved merge base is the owner's (archive
+for RED; `[]` when none are needed), for example:
+
+```json
+"config": { "base": "main", "redEnvironment": { "setup": [ { "cmd": "npm", "args": ["ci"] } ] }, ... }
+```
+
+`preflight` refuses a new plan that names its base but leaves `redEnvironment` out of a RED-capable DAG
+(`red_environment_required`, with the field to add) and prints `base_drift_recovery` with the decision
+otherwise. `init` stays lenient: a plan approved before this rule is never re-approved for it. A run init
+cannot supply recovery to (no `config.base`, an approved RED-bearing run without `redEnvironment`,
+`config.durableRun: false`, `config.repoIdentity`, no resolvable remote) keeps the older route: a moved merge base is the owner's (archive
 and start a new run, or a RETRY), and a base that moved before publication parks the ticket
 `base_drift_needs_succession`, naming the recorded reason (never published stale).
 

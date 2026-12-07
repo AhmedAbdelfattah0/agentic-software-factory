@@ -471,7 +471,8 @@ runner an addendum could use). A declared value always wins. The supplied values
 policy version), never in the DAG bytes, the plan or START, so nothing is re-approved. `init` records `FACTORY_DEFAULTS` with what
 it supplied, or the reason it supplied nothing (`declared`, `legacy_placement`, `repo_identity`, `base_unnamed`,
 `red_environment_undeclared`, `remote_unresolved`). An unreachable remote at `init` refuses it (`base_remote_unavailable`, retried by
-the supervisor); it is never initialized without the pin. `preflight` reports the same decision as `base_drift_recovery` (advisory).
+the supervisor); it is never initialized without the pin. `preflight` reports the same decision as `base_drift_recovery`,
+and refuses a new plan that would be skipped only for want of a RED environment (`red_environment_required`).
 A ticket branch needs no upstream: the pin is the commit the remote's one URL names. A run initialized before this change keeps
 its recorded `S.config` and is never converted: one pinned at `init` (ASTF-131) runs on its pinned runtime copy; one without
 `S.runtime` runs on the installed engine, which reads its recorded config and supplies nothing after `init`. On a
@@ -488,14 +489,15 @@ Blocked, nothing moved, on `base_rewound` (the old base is not an ancestor of th
 `base_drift_protected_change` (an uncommitted change outside the approved writes that the incoming change touches),
 `base_conflict_outside_scope` (a conflict outside the approved writes), `base_conflict_unsupported` (a conflict git leaves without
 markers: binary, modify/delete, rename or type), `base_sync_staged_change` (staging that differs from both HEAD and the work tree,
-which the index reset would lose; re-checked on resume), `base_sync_local_base` (a local base branch that cannot fast-forward,
-checked before anything moves and advanced before the work tree) and `base_sync_would_overwrite` (the move would add a path
+which the index reset would lose; re-checked on resume), `base_sync_local_base` (a local base branch carrying commits the new base
+lacks, checked before anything moves and again before the work tree moves; a local base merely behind it is left as it is) and `base_sync_would_overwrite` (the move would add a path
 over an untracked or ignored file: `read-tree -m -u` overwrites an ignored file silently, so this is checked explicitly). Then
 `succeed --prepare true` retains the current head, T, R and the new head N are journaled and pinned under run-private refs, and the
 Git step applies the move: native two-tree `read-tree -m -u` from what the work tree holds to R, the branch moved by
 compare-and-swap to N (the tip itself when nothing is committed; otherwise a merge commit `commit-tree <tip>^{tree} -p HEAD -p <tip>`,
-so a pushed branch stays a fast-forward), the index set to N (the task delta stays uncommitted) and a lagging local base branch
-fast-forwarded (`base_moved_local`). `succeed` then records the `{ kind: base }` generation: RED, the proof and SHIP_READY are
+so a pushed branch stays a fast-forward), the index set to N (the task delta stays uncommitted). The user's local base branch and checkout are never
+written: every base read of a pinned run uses the pin, so a local base behind it is accepted (`localBaseMoved`), and the review
+is given the verified merge base as its range. `succeed` then records the `{ kind: base }` generation: RED, the proof and SHIP_READY are
 renewed by the normal gates, and a review already on the chain is renewed by the ONE fresh review the generation authorizes, never
 retained. A conflict inside the approved writes is applied with its markers and recorded as corrective work through the existing
 deviation route (`run-engine deviate`, one per owning node, brief under the run's supervisor directory); the supervisor drives it,
@@ -811,15 +813,18 @@ files into the candidate, and the first `gate reassess` recorded a permanent REA
 - `base_remote_unavailable`: offline, no such remote or branch, no default branch, or the remote
   commit not fetched yet.
 
-A local `config.base` branch whose merge base with HEAD differs from the pinned one is reported as an
-advisory `BASE_LOCAL_DIVERGED` event, and the run proceeds.
+A local `config.base` branch that carries commits the pin lacks (local-only or diverged) is reported as an
+advisory `BASE_LOCAL_DIVERGED` event, and the run proceeds. One merely BEHIND the pin (its tip an ancestor of the
+pinned merge base: a checkout not pulled yet) is accepted everywhere (ASTF-135): every base read of the run uses the
+pin, never the local ref.
 
 `gate reassess` re-reads the remote first. None of its refusals latches (`S.security` is not
 written), and each is a judgment point:
 - `base_remote_unavailable`: fetch and retry.
 - `base_moved_remote`: the remote base no longer descends from the pinned commit (a force-push).
 - `base_moved_local` with `expected` (the pinned merge base) and `observed`: either the local base
-  branch disagrees (reset it, or the owner decides, then retry), or the branch merged or rebased
+  branch carries commits the pin lacks (reset it, or the owner decides, then retry; a local base merely behind
+  the pin is not refused), or the branch merged or rebased
   onto another base mid-run. In that case, archive the run and start a new one, which pins again
   (on a `config.succession` run: record a successor generation instead, see Base and candidate succession).
   The pin is never moved silently.

@@ -106,7 +106,7 @@ export function pinBaseRecord(root, config, record) {
     if (!ref.ok) throw coded(ref.code, ref.reasons.join('; '));
     const v = verifyBase(root, { ref: ref.ref, remote: u.url, identity: id.identity });
     if (!v.ok) throw coded(v.code, v.reasons.join('; '));
-    return { base: { remote, identity: v.base.identity, ref: v.base.ref, sha: v.base.sha, merge_base: v.base.merge_base }, local: localMergeBase(root, config) };
+    return { base: { remote, identity: v.base.identity, ref: v.base.ref, sha: v.base.sha, merge_base: v.base.merge_base }, local: localBaseMoved(root, config, v.base.merge_base)?.observed };
   });
 }
 
@@ -122,6 +122,21 @@ export function localMergeBase(root, config) {
   if (ref.status !== 0) return undefined;
   const mb = authGit(root, ['merge-base', 'HEAD', ref.stdout.trim()]);
   return mb.status === 0 ? mb.stdout.trim() : null;
+}
+
+/**
+ * ASTF-135: whether the local config.base branch disagrees with the pinned merge base `pin` in a way that matters. Every base read
+ * of a pinned run uses the pin (baseRef), so a local base branch that is merely BEHIND it (its tip an ancestor of the pin: the user's
+ * checkout not pulled yet, or the pre-move base after a routine base move) holds nothing the run measures and is accepted: recovery
+ * never has to write to the user's checkout. A local base that carries commits the pin lacks (local-only or diverged) still refuses.
+ * -> null | { observed } (merge-base(HEAD, local base), as before). Called under underHardenedGit.
+ */
+export function localBaseMoved(root, config, pin) {
+  const local = localMergeBase(root, config);
+  if (local === undefined || local === pin) return null;
+  const tip = authGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${config.base}^{commit}`]);
+  if (tip.status === 0 && authGit(root, ['merge-base', '--is-ancestor', tip.stdout.trim(), pin]).status === 0) return null; // behind the pin only
+  return { observed: local };
 }
 
 /**
@@ -147,9 +162,9 @@ export function pinnedBaseRefusal(E, record) {
     const moved = (observed, reason) => no('base_moved_local', [reason], { expected: B.merge_base, observed });
     if (v.base.merge_base !== B.merge_base) return moved(v.base.merge_base, `merge-base(HEAD, ${B.remote}/${B.ref}) is ${v.base.merge_base}, not the pinned `
       + `${B.merge_base}: the branch merged or rebased onto another base during the run; ${movedRoute(E.S)}`);
-    const local = localMergeBase(root, E.S.config);
-    if (local !== undefined && local !== B.merge_base) return moved(local, `merge-base(HEAD, local ${E.S.config.base}) is ${local ?? 'none'}, not the pinned `
-      + `${B.merge_base}: the local base branch was not moved with the remote (or carries local-only commits); reset it (git fetch ${B.remote}; `
+    const lm = localBaseMoved(root, E.S.config, B.merge_base); // ASTF-135: a local base merely behind the pin is accepted
+    if (lm) return moved(lm.observed, `merge-base(HEAD, local ${E.S.config.base}) is ${lm.observed ?? 'none'}, not the pinned `
+      + `${B.merge_base}: the local base branch carries commits the pinned base does not (local-only or diverged); reset it (git fetch ${B.remote}; `
       + `git branch -f ${E.S.config.base} ${B.remote}/${B.ref}) or the owner decides, then retry`);
     return null;
   });
@@ -173,8 +188,8 @@ export function baseStatus(E) {
       const code = fwd === 0 ? 'base_advanced' : back === 0 ? 'base_rewound' : fwd === 1 && back === 1 ? 'base_diverged' : 'base_remote_changed';
       advisory.push({ code, pinned: B.sha, remote_now: now });
     }
-    const local = localMergeBase(root, E.S.config);
-    if (local !== undefined && local !== B.merge_base) advisory.push({ code: 'base_moved_local', expected: B.merge_base, observed: local });
+    const lm = localBaseMoved(root, E.S.config, B.merge_base);
+    if (lm) advisory.push({ code: 'base_moved_local', expected: B.merge_base, observed: lm.observed });
     return { ...structuredClone(B), advisory };
   });
 }

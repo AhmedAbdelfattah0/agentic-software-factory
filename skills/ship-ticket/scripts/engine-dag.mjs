@@ -277,6 +277,10 @@ function validateSuccession(nodes, c, bad) {
     if (!(n.redSpecs ?? []).length) bad(`node ${n.id}: redBaseline belongs to a RED-bearing node (redSpecs)`);
   }
 }
+/** ASTF-135: the one actionable reason a new RED-capable plan without a declared RED environment is refused (preflight, wave.mjs one). */
+export const REDENV_ADVICE = 'this run can run RED (a node pins redSpecs, or policy 2 has a RED runner) and the DAG declares no config.redEnvironment: '
+  + 'add "redEnvironment": { "setup": [ { "cmd": ..., "args": [...] } ] } to the DAG config (the steps that prepare a fresh checkout of the approved base '
+  + 'for RED, such as installing dependencies; "setup": [] when none are needed), so routine base drift is recovered by default (plan.md)';
 /** The remote a defaulted pin names when the DAG names none (the remote the Factory's workspaces fetch their base from). */
 export const DEFAULT_PIN_REMOTE = 'origin';
 /**

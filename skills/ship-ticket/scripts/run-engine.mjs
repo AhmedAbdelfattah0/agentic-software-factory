@@ -49,7 +49,7 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj, factoryDefaults, DEFAULT_PIN_REMOTE } from './engine-dag.mjs';
+import { successionOn, isObj, factoryDefaults, DEFAULT_PIN_REMOTE, REDENV_ADVICE } from './engine-dag.mjs';
 import { underHardenedGit } from './engine-base-read.mjs';
 import { remoteUrl } from './remote-identity.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
@@ -497,6 +497,8 @@ async function bindStage(ctx, config, nodes, narrative, text) {
  * format-3 block the obligation matrix and inventory completeness), callable BEFORE approval: no lock, no state, no
  * START and no write. It also refuses a node that reads what a transitive dependent writes (dag_read_write_dependency,
  * STAB-410 F-9), a check init never runs. A DAG without config.securityPolicy is refused (security_policy_required: no START approves it).
+ * ASTF-135: a RED-capable DAG that names its base and declares no config.redEnvironment is refused (red_environment_required), a check
+ * init never runs (an approved plan is never re-approved for it); otherwise base_drift_recovery reports what init will supply.
  * ctx: { repoRoot, ticket, dagFile, planFile?, catalogFile? }. Returns the obligation matrix, or throws a coded refusal.
  */
 export async function preflight(ctx) {
@@ -518,7 +520,10 @@ export async function preflight(ctx) {
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
-  const recovery = recoveryDefaults(ctx, doc, initPlacement(ctx)); // ASTF-135: advisory only, never a refusal
+  const recovery = recoveryDefaults(ctx, doc, initPlacement(ctx)); // ASTF-135: what init will supply
+  // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run can run RED declares how a checkout of its base is prepared for RED, so a moved base
+  // is followed by default; init itself stays lenient (an already-approved plan is never re-approved for it)
+  if (recovery.skipped?.code === 'red_environment_undeclared') throw coded('red_environment_required', REDENV_ADVICE);
   return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}),
     base_drift_recovery: recovery.skipped ? { available: false, skipped: recovery.skipped } : { available: true, supplied: recovery.applied }, block_format: block.policy, effective_pairs: block.pairs.length,
     dropped_pairs: (block.na_pairs ?? []).length, counts: m.counts, matrix_digest: m.matrix_digest, matrix: m.matrix,

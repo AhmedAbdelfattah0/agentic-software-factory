@@ -284,6 +284,21 @@ export function fileBlob(worktree, path) {
 }
 
 /**
+ * ASTF-135: whether the local `<base>` branch carries commits `merge` (the moved base) lacks and does not hold `merge` either (local-only
+ * or diverged commits): the engine refuses such a local base (engine-base-read.mjs localBaseMoved), so a base move is refused before
+ * anything is written. A local base merely BEHIND `merge`, or absent, is fine and is never written to: the user's checkout is not the
+ * Factory's to move. Reads only. -> null | the reason.
+ */
+export function localBaseDiverged(worktree, base, merge) {
+  const g = runner(worktree);
+  const local = g(['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]);
+  if (local.status !== 0) return null;
+  const tip = local.stdout.trim();
+  if (g(['merge-base', '--is-ancestor', tip, merge]).status === 0 || g(['merge-base', '--is-ancestor', merge, tip]).status === 0) return null;
+  return `the local ${base} (${tip}) has diverged from ${merge}: it carries local-only commits, the owner decides`;
+}
+
+/**
  * Bring a local `<base>` branch that lags behind `merge` forward to it (fast-forward only), as `git pull --ff-only` would: the
  * engine compares the run's pin with the LOCAL base branch too (base_moved_local). One checked out in another work tree is advanced
  * there only when it is clean, on that branch, with no merge/rebase/cherry-pick/bisect in progress, never overwriting an ignored

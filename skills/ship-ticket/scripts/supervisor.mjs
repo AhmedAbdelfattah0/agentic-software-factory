@@ -135,7 +135,7 @@ import { securityRequest, securitySubjects } from './engine-security-decl.mjs'; 
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
-import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
+import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, localBaseDiverged, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1062,7 +1062,10 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
   const consumedLine = facts.units_consumed ? ` This final review consumes the verified unit evidence ${JSON.stringify(facts.units_consumed)}.` : '';
-  return [`# ship-ticket ${kind} review, leg ${leg}`, `ticket ${t.key}, run ${t.run_id}, review_execution ${rx}, candidate ${facts.candidate_id}.${unitLine}${consumedLine}`,
+  // ASTF-135: a pinned run's candidate is every change since its VERIFIED merge base; a local base branch may lag behind it (it is never
+  // moved for the run), so the reviewer is given the range and never derives it from a local ref
+  const baseLine = facts.review_base ? ` The candidate is measured from the run's verified merge base ${facts.review_base}: review exactly the changes since it (git diff ${facts.review_base}, plus untracked files), never a range computed from a local base branch.` : '';
+  return [`# ship-ticket ${kind} review, leg ${leg}`, `ticket ${t.key}, run ${t.run_id}, review_execution ${rx}, candidate ${facts.candidate_id}.${unitLine}${consumedLine}${baseLine}`,
     `Excluded reviewer identities (builders): ${JSON.stringify(facts.excluded_reviewers ?? [])}.`,
     leg === 'reconcile'
       // ASTF-140: a targeted exchange. Only the disputed findings are decided here; the agreed ones already carry their deterministic disposition.
@@ -1605,7 +1608,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
  *
  * One journal op per move (`basesync`, gen <old base>-<new tip>, kind call), its phase recorded at each step, resumed by this step
  * after a kill at any point from the actual Git and engine state:
- *   checked -> prepared (succeed --prepare) -> staged (T, R, N journaled and pinned) -> applied (work tree, branch, index, local base)
+ *   checked -> prepared (succeed --prepare) -> staged (T, R, N journaled and pinned) -> applied (work tree, branch, index; the user's local base branch is never written)
  *   -> generation (succeed kind base) [-> deviated (a conflict: corrective work recorded) -> resolved (succeed again)] -> recorded.
  * A refusal Blocks this ticket alone with its named code, and nothing is moved before the phase that refused (planSync writes objects
  * only). The supervisor refuses review dispatch and publication while a conflict's corrective work is open, so conflict markers never
@@ -1735,7 +1738,9 @@ async function baseSyncStep(J, ctx, t, S, why) {
     const writes = approvedWrites(S);
     const p = deps.planSync(t.worktree, { branch: t.branch, oldBase: S.base.merge_base, newBase: tip.tip, writes });
     if (!p.ok) return { blocked: await J.block(t.key, p.code, p.reason, { base: { from: S.base.merge_base, to: tip.tip }, ...(p.paths ? { paths: p.paths } : {}) }) };
-    const lagCheck = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, tip.tip, { dry: true }) : null;
+    // a local base branch that carries commits the new base lacks is refused before anything moves; one merely behind it is left as it
+    // is (every base read of a pinned run uses the pin, engine-base-read.mjs localBaseMoved): the user's checkout is never written
+    const lagCheck = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? localBaseDiverged(t.worktree, S.config.base, tip.tip) : null;
     if (lagCheck) return { blocked: await J.block(t.key, 'base_sync_local_base', lagCheck, { base: { from: S.base.merge_base, to: tip.tip } }) };
     o = await J.intent({ op_id: id, ticket: t.key, kind: 'call', op: SYNC_OP, gen, why, phase: 'checked', branch: t.branch, old_base: S.base.merge_base, new_base: tip.tip, conflicts: p.conflicts });
   }
@@ -1772,8 +1777,8 @@ async function baseSyncStep(J, ctx, t, S, why) {
     o = await at('staged', { head: p.head, T: p.T, R: p.R, N: p.N, conflicts: p.conflicts, widths: p.widths });
   }
   if (o.phase === 'staged') {
-    // the local base branch first (a fast-forward, checked before the op was recorded): its failure leaves the work tree and the branch unmoved
-    const lag = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? advanceLocalBase(t.worktree, S.config.base, o.new_base) : null;
+    // the local base branch is checked again (it may have changed since the op was recorded), never moved: a refusal leaves everything unmoved
+    const lag = typeof S.config?.base === 'string' && S.config.base !== 'HEAD' ? localBaseDiverged(t.worktree, S.config.base, o.new_base) : null;
     if (lag) return blockSync('base_sync_local_base', lag);
     const a = deps.applySync(t.worktree, { branch: o.branch, head: o.head, T: o.T, R: o.R, N: o.N }, { onStep: point });
     if (!a.ok) return blockSync(a.code, a.reason, a.paths ? { paths: a.paths } : {});
@@ -1952,7 +1957,8 @@ async function stepTicket(J, ctx, t) {
     const started = opsOf(J, t.key).some((o) => o.op.startsWith(`${prefix}.`) && (o.gen === rx || String(o.gen).startsWith(`${rx}.`)));
     const drift = unit || started ? null : await baseSyncStep(J, ctx, t, S, 'review');
     if (drift) return drift;
-    return review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null }, generation, unit });
+    return review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null,
+      ...(!unit && OID_RE.test(String(S?.base?.merge_base)) ? { review_base: S.base.merge_base } : {}) }, generation, unit }); // ASTF-135: the verified pin, never a local base branch
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
