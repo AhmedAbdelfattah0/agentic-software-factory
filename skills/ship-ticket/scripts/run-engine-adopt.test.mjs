@@ -139,20 +139,6 @@ test('[D3] [AC2] a different plan narrative refuses the whole adoption (adopt_pl
   assert.equal(digest(fx.stateFile()), before);
 });
 
-test('[D6] [AC3] a corrupt manifest fails safe: adopt_archive_invalid, state bytes unchanged', { skip: WIN_SKIP }, (t) => {
-  const fx = completedRun(t);
-  const dir = retireAndStart(fx);
-  const before = digest(fx.stateFile());
-  const bad = join(dir, '..', 'run-1-7');
-  cpSync(dir, bad, { recursive: true });
-  appendFileSync(join(bad, 'engine.jsonl'), '{"event":"FORGED"}\n');
-  refused(adoptCli(fx, bad), 'adopt_archive_invalid');
-  rmSync(join(bad, 'manifest.json'));
-  refused(adoptCli(fx, bad), 'adopt_archive_invalid');
-  assert.equal(digest(fx.stateFile()), before);
-  ok(adoptCli(fx, dir), 'the intact archive still adopts afterwards');
-});
-
 test('[D4] [Neg] a RED spec edited after RED: adopt_red_unverified (exit 2); drive stops with no RED re-run and no dispatch', { skip: WIN_SKIP }, (t) => {
   const fx = completedRun(t);
   const dir = retireAndStart(fx);
@@ -227,9 +213,16 @@ test('crash: a kill before the atomic rename leaves nothing; a kill after it lea
   refused(adoptCli(fx, dir), 'adoption_window_closed'); // the stale lock of the killed process is recovered first
 });
 
-test('[D11] source refusals through the CLI: a doctored LIVE copy, a path outside the archive root, a missing --from', { skip: WIN_SKIP }, (t) => {
+test('[D6] [D11] source refusals through the CLI: a corrupt or missing manifest, a doctored LIVE copy, a path outside the archive root, a missing --from; state bytes unchanged', { skip: WIN_SKIP }, (t) => {
   const fx = completedRun(t);
   const dir = retireAndStart(fx);
+  const before = digest(fx.stateFile());
+  const bad = join(dir, '..', 'run-1-7');
+  cpSync(dir, bad, { recursive: true });
+  appendFileSync(join(bad, 'engine.jsonl'), '{"event":"FORGED"}\n');
+  refused(adoptCli(fx, bad), 'adopt_archive_invalid');
+  rmSync(join(bad, 'manifest.json'));
+  refused(adoptCli(fx, bad), 'adopt_archive_invalid');
   const live = join(dir, '..', 'run-1-8');
   cpSync(dir, live, { recursive: true });
   const S = archivedState(live);
@@ -246,6 +239,8 @@ test('[D11] source refusals through the CLI: a doctored LIVE copy, a path outsid
   refused(adoptCli(fx, outside), 'adopt_source_outside');
   refused(fx.cli('adopt', {}, R2), 'adopt_refused');
   assert.equal(events(fx, 'ADOPTED').length, 0);
+  assert.equal(digest(fx.stateFile()), before);
+  ok(adoptCli(fx, dir), 'the intact archive still adopts afterwards');
 });
 
 // ------------------------------------------------------------------ archive --retire (OD-1)

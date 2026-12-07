@@ -582,24 +582,20 @@ test('[D5] the same artifact in a run WITHOUT the ui label still raises out-of-p
   assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
 });
 
-for (const [name, path] of [
-  ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
-  ['a file below the artifact path as a directory', `${PARITY}/inner.md`],
-  ['a path differing only by the dot', '.specs/design-parity/T-1xmd'],
-  ['a suffix .md*', `${PARITY}x`],
-  ['a sibling .mdx', '.specs/design-parity/T-1.mdx'],
-  ['a path below the artifact (.md/x)', `${PARITY}/x`],
-  ['a sibling of the artifact (.json)', '.specs/design-parity/T-1.json'],
-  ['another .specs file (the plan file itself is a pinned exclusion, never a candidate path)', '.specs/reviews/T-1.md'],
-  ['an ordinary out-of-contract source file', 'docs/outside.md'],
-]) {
-  test(`[D5] a ui run: ${name} (${path}) is still out-of-plan-path (REAPPROVAL)`, { skip: WIN_SKIP }, (t) => {
-    const fx = parityRun(t, path, ['ui']);
-    const re = refused(fx.gate('reassess', {}), 'security_reapproval');
-    assert.match(J(re.out), /out-of-plan-path/, name);
-    assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
-  });
-}
+// One lookalike through the engine (ticket-id wiring); the other path spellings are a direct SP.reassess table in security-plan.test.mjs.
+test('[D5] a ui run: another ticket parity file (.specs/design-parity/OTHER-1.md) is still out-of-plan-path (REAPPROVAL)', { skip: WIN_SKIP }, (t) => {
+  const fx = parityRun(t, '.specs/design-parity/OTHER-1.md', ['ui']);
+  const re = refused(fx.gate('reassess', {}), 'security_reapproval');
+  assert.match(J(re.out), /out-of-plan-path/);
+  assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
+});
+
+test('[D5] a ui run: a file below the artifact path as a directory is still out-of-plan-path (REAPPROVAL)', { skip: WIN_SKIP }, (t) => {
+  const fx = parityRun(t, `${PARITY}/inner.md`, ['ui']);
+  const re = refused(fx.gate('reassess', {}), 'security_reapproval');
+  assert.match(J(re.out), /out-of-plan-path/);
+  assert.ok(fx.readState().security.reapproval, 'REAPPROVAL latched');
+});
 
 test('[D5] requiredArtifacts: ui => its exact artifact, otherwise none; accepts an array or a Set', () => {
   assert.deepEqual(requiredArtifacts(['ui'], 'T-1'), [PARITY]);

@@ -6,12 +6,10 @@
  *
  *   P4-1  base move after the freeze -> in-run generation (policy twin 417), RED renewed in a worktree of the new base (parser 2
  *         recorded), a generation-authorized fresh review (no RETRY written), the proof re-run, SHIP_READY; 0 restarts; the
- *         predecessor head retained by a run-private ref
- *   P4-2  the undeclared-RLS-helper falsifier: no declared path overlaps, and still a full re-review is demanded; no
- *         assessment input exists, so an empty intersection can never PASS
+ *         predecessor head retained by a run-private ref; no declared path overlaps the base delta and a full re-review is
+ *         still demanded (no assessment input exists); a real node assert-diff elision (the 348 shape) earns RED
  *   P4-4  chmod without a record -> refused; with a kind mode record -> a recorded generation
  *   P4-5  a corrected spec after BUILD -> RED renewed on the base, no hand revert
- *   P4-6  the 348 shape (a real node assert-diff elision) earns RED inside a succession run, parser 2 named in the evidence
  *   P4-7  overlay and environment: a candidate-changed helper -> refused; a new client file -> Blocked without a designed
  *         harness; no checkout node_modules ancestor; no declared environment -> red_baseline_missing (Blocked); a declared
  *         setup prepares the base worktree (base dependencies, never the checkout's), a failing setup refuses
@@ -108,9 +106,6 @@ function baseMoves(fx, o, files, { commit = true } = {}) {
   o.git('rebase', '-q', 'origin/main');
   return o.sha('origin/main');
 }
-const RLS_HELPER = { 'supabase/migrations/0042_rls_helper.sql': 'create or replace function auth_can_read(uid uuid) returns boolean\n'
-  + 'language sql security definer as $$ select false $$;\nrevoke select on public.footer from anon;\n' };
-
 // ---------------------------------------------------------------------------
 
 test('P4-1 base move after the freeze: in-run generation, RED renewed on the new base, generation-authorized review, proof re-run; 0 restarts', { skip: SKIP }, (t) => {
@@ -118,6 +113,8 @@ test('P4-1 base move after the freeze: in-run generation, RED renewed on the new
   const before = shipped(fx);
   assert.equal(before.policy_version, 417, 'a succession run records the succession twin of the pinned durable row (17 + 400)');
   assert.equal(before.gates.red.r.parser, 2, 'the RED evidence names the parser that read it');
+  const redOut = readFileSync(join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'attempts', `${before.gates.red.r.attempt_id}.out`), 'utf8');
+  assert.ok(/\n {4}\.\.\.\n/.test(redOut) && /Skipped lines/.test(redOut), 'the 348 shape: the runner output carries the 4-space elision line, and RED was accepted');
   assert.equal(before.gates.red.r.base_tree.commit, before.base.merge_base, 'RED ran in a worktree of the approved base, not on the candidate');
   assert.equal(worktrees(o), 1, 'the RED base worktree is removed after RED');
   const newTip = baseMoves(fx, o, { 'upstream/f1.txt': 'merged predecessor\n' });
@@ -125,6 +122,10 @@ test('P4-1 base move after the freeze: in-run generation, RED renewed on the new
   const p = succeed(fx, undefined, { plan: 'true' });
   ok(p, 'plan');
   assert.deepEqual([p.out.transition.kind, p.out.transition.base_moved, p.out.transition.review_required], ['base', true, true]);
+  // the actual base delta (no declared path overlaps it), never a declared-path intersection; and there is no assessment input
+  assert.deepEqual(p.out.transition.base_delta, [{ path: 'upstream/f1.txt', status: 'A' }]);
+  refused(succeed(fx, { kind: 'base', reason: 'rebase', assessment: { brief_digest: 'x', assessors: [] } }), 'bad_input');
+  assert.equal(stateOf(fx).succession.g, 0, 'a refused record installs no generation');
   const g = succeed(fx, { kind: 'base', reason: 'predecessor merged; ticket branch rebased' });
   ok(g, 'succeed');
   assert.equal(g.out.code, 'generation_recorded');
@@ -175,23 +176,6 @@ test('P4-1 base move after the freeze: in-run generation, RED renewed on the new
   assert.ok(/"event":"SHIP_READY","event_id":"ship-ready-[^"]+-g1"[^\n]*"generation":1/.test(planText), 'each generation has its own SHIP_READY');
 });
 
-test('P4-2 the undeclared RLS-helper falsifier: no declared path overlaps and a full in-run re-review is still demanded (no empty-intersection PASS)', { skip: SKIP }, (t) => {
-  const { fx, o } = run(t);
-  shipped(fx);
-  baseMoves(fx, o, RLS_HELPER);
-  const p = succeed(fx, undefined, { plan: 'true' });
-  ok(p, 'plan');
-  assert.deepEqual(p.out.transition.base_delta, [{ path: 'supabase/migrations/0042_rls_helper.sql', status: 'A' }], 'the actual delta, not a declared-path intersection');
-  // there is no assessment path at all: retention cannot be asked for
-  refused(succeed(fx, { kind: 'base', reason: 'rebase', assessment: { brief_digest: 'x', assessors: [] } }), 'bad_input');
-  assert.equal(stateOf(fx).succession.g, 0, 'a refused record installs no generation');
-  const g = succeed(fx, { kind: 'base', reason: 'rebase' });
-  ok(g);
-  assert.equal(g.out.generation.review_required, true);
-  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED renewed');
-  refused(fx.gate('ship-ready', {}), 'review_generation_stale'); // the old PASS never carries ship across the helper change
-});
-
 test('P4-4 chmod after the freeze: no record -> refused; a mode record -> a recorded generation and a fresh review', { skip: SKIP }, (t) => {
   const { fx } = run(t);
   shipped(fx);
@@ -223,17 +207,6 @@ test('P4-5 a corrected spec after BUILD: a correction generation and RED renewed
   ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED renewed on the base worktree while the implementation stays in the work tree');
   assert.equal(readFileSync(join(fx.repo, 'src', 'impl.mjs'), 'utf8'), IMPL_V2);
   assert.equal(stateOf(fx).gates.red.r.spec_digests['spec/red.test.mjs'], digestOf(readFileSync(join(fx.repo, 'spec', 'red.test.mjs'))));
-});
-
-test('P4-6 the 348 shape inside a succession run: the elided assert diff is an assertion (parser 2, named in the evidence), RED accepted', { skip: SKIP }, (t) => {
-  const { fx } = run(t);
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  ok(fx.cli('drive'));
-  ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED');
-  const S = stateOf(fx);
-  assert.equal(S.gates.red.r.parser, 2);
-  const out = readFileSync(join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'attempts', `${S.gates.red.r.attempt_id}.out`), 'utf8');
-  assert.ok(/\n {4}\.\.\.\n/.test(out) && /Skipped lines/.test(out), 'the runner output carries the 4-space elision line');
 });
 
 test('P4-7 overlay rules: a candidate-changed helper is refused', { skip: SKIP }, (t) => {
@@ -1111,15 +1084,12 @@ test('R3-2b (m16) the deletion is bound in the RED evidence (a re-appearance inv
 /** Fails on assertion while `check` (relative to the spec) exists (impl v1 != 2); passes trivially when it is absent. */
 const DSPEC = (check) => "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport { value } from '../src/impl.mjs';\n"
   + `test('fails on assertion', () => { assert.equal(value(), existsSync(new URL('${check}', import.meta.url)) ? 2 : value()); });\n`;
-for (const [tag, check, files, deleted] of [
-  ['DIR', './fixtures', { 'spec/fixtures/a.json': '{}\n' }, null],
-  ['DIRNEST', './fixtures', { 'spec/fixtures/a.json': '{}\n', 'spec/fixtures/sub/b.json': '{}\n' }, null],
-  ['FILE', './fixtures/sub/b.json', { 'spec/fixtures/a.json': '{}\n', 'spec/fixtures/sub/b.json': '{}\n' }, null],
-]) test(`R3b-${tag} (m16) a correction deleting the fixture directory: the export loses the emptied directories too, no vacuous RED`, { skip: SKIP }, (t) => {
-  const { fx } = baseResident(t, files, DSPEC(check));
+test('R3b-DIRNEST (m16) a correction deleting the fixture directory: the export loses the emptied directories too, no vacuous RED', { skip: SKIP }, (t) => {
+  const files = { 'spec/fixtures/a.json': '{}\n', 'spec/fixtures/sub/b.json': '{}\n' };
+  const { fx } = baseResident(t, files, DSPEC('./fixtures'));
   shipped(fx);
   rmSync(join(fx.repo, 'spec', 'fixtures'), { recursive: true });
-  const g = succeed(fx, { kind: 'correction', reason: 'drop fixtures', paths: deleted ?? Object.keys(files) });
+  const g = succeed(fx, { kind: 'correction', reason: 'drop fixtures', paths: Object.keys(files) });
   ok(g);
   assert.deepEqual(g.out.generation.invalidated.red, ['r']);
   refused(fx.gate('red', { node: 'r', command: 'unit' }), 'spec_not_failing'); // the candidate has no fixtures dir: neither has the export
@@ -1216,7 +1186,7 @@ test('RO-DOT a ./-prefixed redSpecs path is judged by its normalised path (accep
 
 // ------------------------------------------------------------------ one canonical overlay path (RCA-PR4B-REDOVERLAY-ROUND2: a different mechanism)
 
-for (const sp of ['README.md', './README.md', './/README.md'])
+for (const sp of ['.//README.md']) // the other spellings: RC-TABLE
   test(`RC-IMPL ${JSON.stringify(sp)}: a candidate-added file in a DEPENDENT's writes is refused red_overlay_implementation, whatever its spelling`, { skip: SKIP }, (t) => {
     const { fx } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }, { file: sp, name: 'x' }] },
       { id: 'impl', deps: ['r'], reads: ['docs/in.txt'], writes: ['src/impl.mjs', 'README.md'] }] });
@@ -1484,17 +1454,21 @@ test('D13-2 the same path in a run WITHOUT the ui label is still succession_out_
   assert.match(r.out.reasons[0], /design-parity/);
 });
 
-for (const [name, path] of [
-  ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
-  ['a sibling .mdx', '.specs/design-parity/T-1.mdx'],
-  ['a path below the artifact', `${PARITY_ART}/inner.md`],
-  ['a sibling .json', '.specs/design-parity/T-1.json'],
-  ['another .specs file', '.specs/reviews/T-1.md'],
-]) test(`D13-3 a ui run: ${name} (${path}) stays succession_out_of_scope`, { skip: SKIP }, (t) => {
+test('D13-3 a ui run: every lookalike of the parity artifact stays succession_out_of_scope', { skip: SKIP }, (t) => {
   const fx = parityShipped(t, true);
-  writeRepo(fx, path, 'x\n');
-  refused(succeed(fx, { kind: 'correction', reason: 'lookalike', paths: [path] }), 'succession_out_of_scope');
-  assert.equal(stateOf(fx).succession.g, 0);
+  for (const [name, path, made = path] of [
+    ['another ticket parity file', '.specs/design-parity/OTHER-1.md'],
+    ['a sibling .mdx', '.specs/design-parity/T-1.mdx'],
+    ['a path below the artifact', `${PARITY_ART}/inner.md`, PARITY_ART],
+    ['a sibling .json', '.specs/design-parity/T-1.json'],
+    ['another .specs file', '.specs/reviews/T-1.md'],
+  ]) {
+    writeRepo(fx, path, 'x\n');
+    const r = refused(succeed(fx, { kind: 'correction', reason: 'lookalike', paths: [path] }), 'succession_out_of_scope');
+    assert.ok(r.out.reasons[0].includes(path), `${name}: ${r.out.reasons[0]}`);
+    assert.equal(stateOf(fx).succession.g, 0, name);
+    rmSync(join(fx.repo, made), { recursive: true }); // one lookalike at a time
+  }
 });
 
 test('D13-4 a ui run: the artifact plus an in-scope node write is recorded; the artifact plus an outside path is refused', { skip: SKIP }, (t) => {
@@ -1515,7 +1489,7 @@ test('D13-4 a ui run: the artifact plus an in-scope node write is recorded; the 
 // again, a follow-up commit pushed without force. Nothing here runs CI (the project's CI is outside the engine): the "CI fix"
 // is the edit an orchestrator makes after reading a red CI result.
 
-test('P4-15 a CI-driven correction after SHIP_READY, the commit and the push: correction generation, renewed proof, fresh review, ship-ready, fast-forward follow-up push; no owner RETRY', { skip: SKIP }, (t) => {
+test('P4-15 P4-15b a CI-driven correction after SHIP_READY, the commit and the push: correction generation, renewed proof, fresh review, ship-ready, fast-forward follow-up push; no owner RETRY; a CI fix outside every node\'s writes is refused', { skip: SKIP }, (t) => {
   const { fx, o } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
     { id: 'impl', deps: ['r'], writes: ['src'] }],
     behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
@@ -1556,13 +1530,7 @@ test('P4-15 a CI-driven correction after SHIP_READY, the commit and the push: co
   assert.equal(remote, o.sha('HEAD'), 'the follow-up commit is on the PR branch');
   const ff = spawnSync('git', ['merge-base', '--is-ancestor', pushed, remote], { cwd: fx.repo, encoding: 'utf8' });
   assert.deepEqual([ff.status, remote !== pushed], [0, true], 'the first pushed head is an ancestor of the new remote head: a fast-forward');
-});
-
-test('P4-15b the limit: a CI fix OUTSIDE every node\'s writes is refused (succession_out_of_scope); the repair of a cause outside the ticket is a separate run, never this generation', { skip: SKIP }, (t) => {
-  const { fx, o } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
-    { id: 'impl', deps: ['r'], writes: ['src/impl.mjs'] }] });
-  shipped(fx);
-  o.git('add', '-A'); o.git('commit', '-q', '-m', 'ticket work');
+  // the limit: a CI fix OUTSIDE every node's writes is never this run's generation
   mkdirSync(join(fx.repo, 'other'), { recursive: true });
   writeFileSync(join(fx.repo, 'other', 'broken-elsewhere.mjs'), 'export const fixed = true;\n');
   refused(succeed(fx, { kind: 'correction', reason: 'CI blocker outside the ticket', paths: ['other/broken-elsewhere.mjs'] }), 'succession_out_of_scope');

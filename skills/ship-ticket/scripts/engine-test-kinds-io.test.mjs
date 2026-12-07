@@ -10,7 +10,7 @@
  * Fixtures: real git repositories in a temp dir, a real P2 verdict with the REAL `kindsForClasses` (ASTF-133: no waiver step).
  * Tests tagged [P4r-n] are the ones the mutation check (the last test) runs against each mutant (L1: killed only by an assertion).
  * Owner decision 2026-11-19 (SIMP): the "test is NEW" rule (R-3) and every historical Git comparison are removed; P4r-5, P4r-19,
- * P4r-32 and P4r-36 pin the credit rule that remains (a PASSED marked leaf title in a counted file of P, whatever the test's age).
+ * and P4r-32 pin the credit rule that remains (a PASSED marked leaf title in a counted file of P, whatever the test's age).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -105,6 +105,9 @@ test('[P4r-1] AC1 control: a record built from a sealed passing run reaches a pa
   assert.equal(v.claim, 'L-ran');
   assert.equal(v.evidence_id, rec.evidence_id);
   assert.deepEqual(v.records, { unit: 'current' });
+  // AC6: the record round-trips through JSON (state), has exactly the schema keys, and is still read by the same rule
+  assert.equal(verdict(r, clone(rec)).status, 'pass');
+  assert.deepEqual(Object.keys(clone(rec)).sort(), ['attempt_id', 'base_sha', 'claim', 'command_digest', 'config_digest', 'counts', 'dag_digest', 'entry', 'evidence_id', 'exit_code', 'files', 'integrity', 'report_len', 'report_sha256', 'runner'].sort());
   assert.equal(verdict(r, null).code, 'missing_test_kinds', 'no record: nothing is evidence');
   assert.deepEqual(verdict(r, null).records, { unit: 'absent' });
 });
@@ -410,17 +413,6 @@ test('[P4r-24] C1 (I-C): a title over the cap is REFUSED, never dropped, whateve
   assert.equal(code(at(report([{ file: old, cases: [{ title: long }] }]))), 'evidence_budget_exceeded');
 });
 
-test('[P4r-25] C2 (I-E), superseded by S3: a hidden index flag inside a submodule, in P or outside it, or a nested one, is refused', (t) => {
-  for (const atBase of [false, true]) for (const flag of ['--assume-unchanged', '--skip-worktree']) {
-    const { r, inner } = withSubmodule(t, { atBase });
-    git(inner, 'update-index', flag, 'a.txt'); put(r.dir, 'vendor/s/a.txt', 'two\n');
-    assert.equal(git(inner, 'status', '--porcelain'), '', 'git status really reports the submodule clean');
-    assert.deepEqual(evidenceIdentity({ repo: r.dir, baseSha: r.base }), SUBMODULE, `${flag} atBase=${atBase}`);
-  }
-  const { r } = withSubmodule(t, { nested: true });
-  assert.deepEqual(evidenceIdentity({ repo: r.dir, baseSha: r.base }), SUBMODULE, 'nested');
-});
-
 test('[P4r-26] C3 (I-A): recordUsable refuses runner_config_changed exactly as the verdict does (a config path in the candidate, whatever is excluded)', (t) => {
   const r = repo(t), exclusions = ['vitest.config.ts'];
   const rec = build(r, passing(r.dir), { exclusions });
@@ -497,11 +489,6 @@ test('[P4r-29] C6 (I-F): every declared entry\'s CURRENT command is validated be
   assert.equal(E2({ unit: rec, other: rec }, { unit: { cmd: ENTRY.cmd, args: ARGS } }).code, 'test_kinds_error', 'a record with no current command');
   assert.equal(E2({ unit: rec }, {}).code, 'test_kinds_error', 'the same for the entry that has the record');
   assert.equal(tkVerdict({ ...view(r, rec), entries: [ENTRY, ENTRY] }, 'F1').code, 'test_kinds_error', 'entry names are unique');
-});
-
-test('[P4r-30] C7 (I-B): buildRecord refuses provenance that reuse would reject (an empty runner_version)', (t) => {
-  const r = repo(t);
-  assert.equal(code(build(r, passing(r.dir), { prov: { runner_version: '' } })), 'test_kinds_error');
 });
 
 // ---- I-B: the three interfaces agree, over a corpus that includes the seven Codex inputs ----
@@ -805,31 +792,6 @@ test('[P4r-35] S4 (round 3, D): drive paths, parser-rejected reports and unexpec
     } finally { chmodSync(locked, 0o755); }
     assert.equal(code(b), 'evidence_unavailable');
   }
-});
-
-test('[P4r-36] owner 2026-11-19 (SIMP): the cases R-3 withheld now credit; the verdict and recordUsable carry no withheld field', (t) => {
-  const NEW = { title: 'n [kind:negative]', status: 'passed', id: 'kind:negative' }, OLD = { title: 'o [kind:negative]', status: 'passed', id: 'kind:negative' };
-  const run = (files) => { const { r, text } = scenario(t, files); const b = build(r, text); assert.equal(b.ok, true, JSON.stringify(b)); return { r, b }; };
-  const pass = (r, b, why) => {
-    const v = verdict(r, b.record);
-    assert.equal(v.status, 'pass', `${why}: ${JSON.stringify(v)}`); assert.equal('withheld' in v, false, `${why}: no withheld field`);
-    assert.deepEqual(recordUsable(b.record, cur(r)), { ok: true, evidence: { kinds: ['negative'], items: [], unknown_markers: 0 } }, why);
-  };
-  for (const [why, files] of [['a new test', [{ rel: 'libs/money/a.test.ts', cand: [NEW] }]],
-    ['REPLACEMENT in place, the same marker count', [{ rel: 'libs/money/a.test.ts', base: [OLD], cand: [NEW] }]],
-    ['RELOCATION (the marked test moved to another file)', [{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/b.test.ts', cand: [OLD] }]],
-    ['DELETE ONE, ADD ONE of the same kind', [{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/b.test.ts', cand: [NEW] }]]]) {
-    const { r, b } = run(files);
-    assert.deepEqual(credits(b), ['kind:negative'], why);
-    pass(r, b, why);
-  }
-  // DELETION alone: no passed result carries the marker, so nothing is credited; the verdict misses the kind
-  { const { r, b } = run([{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/c.test.ts', cand: [{ title: 'plain', status: 'passed', id: null }] }]);
-    assert.deepEqual(credits(b), []);
-    const v = verdict(r, b.record); assert.equal(v.code, 'missing_test_kinds'); assert.deepEqual(v.missing_kinds, ['negative']); }
-  // a refused verdict has no withheld field either
-  { const r = repo(t), v = verdict(r, null, { entry: { ...ENTRY, cmd: 'node_modules/.bin/jest' } });
-    assert.equal(v.status, 'refused'); assert.equal('withheld' in v, false); }
 });
 
 // ---- owner 2026-11-19: the conversion checks (rounds 6-9) are removed with R-3. What remains is pinned: a file git's diff does not
@@ -1140,12 +1102,6 @@ test('[P4r-15] AC6: no fixture test title appears in a record, a verdict, a void
   assert.doesNotMatch(dump, /SECRET-TITLE|zq9|zzzz|forged input/, 'no title, and no non-creditable marker of a skipped title');
 });
 
-test('[P4r-16] AC1/AC6: a record round-trips through JSON (state), has exactly the schema keys, and is still read by the same rule', (t) => {
-  const r = repo(t), rec = clone(good(r));
-  assert.equal(verdict(r, rec).status, 'pass');
-  assert.deepEqual(Object.keys(rec).sort(), ['attempt_id', 'base_sha', 'claim', 'command_digest', 'config_digest', 'counts', 'dag_digest', 'entry', 'evidence_id', 'exit_code', 'files', 'integrity', 'report_len', 'report_sha256', 'runner'].sort());
-});
-
 test('[P4r-18] I1: a stored record is checked against its schema and the candidate: the complete schema, void rows never credit, applicability is re-derived', (t) => {
   const r = repo(t), rec = good(r);
   put(r.dir, 'libs/money/helper.ts', '// [kind:race]\n');
@@ -1223,6 +1179,30 @@ test('[P4r-19] I3 (owner 2026-11-19): a moved or renamed marked test credits; a 
   const r7 = repo(t); dropNew(r7);
   put(r7.dir, 'libs/money/old.test.ts', "test('old', () => {});\n// TODO [kind:negative]\n"); put(r7.dir, 'README.md', '<!-- [kind:negative] -->\n'); put(r7.dir, 'libs/money/helper.ts', '// [kind:negative]\n');
   assert.deepEqual(credits(one(r7, 'libs/money/old.test.ts', [{ title: 'old' }])), [], 'a marker the passed title does not carry');
+  // DELETION alone: no passed result carries the marker, so nothing is credited; the verdict misses the kind
+  const OLD = { title: 'o [kind:negative]', status: 'passed', id: 'kind:negative' };
+  const gone = scenario(t, [{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/c.test.ts', cand: [{ title: 'plain', status: 'passed', id: null }] }]);
+  const gb = build(gone.r, gone.text);
+  assert.deepEqual(credits(gb), []);
+  const gv = verdict(gone.r, gb.record); assert.equal(gv.code, 'missing_test_kinds'); assert.deepEqual(gv.missing_kinds, ['negative']);
+  // no `withheld` field (R-3 is removed) on a pass or a refused verdict; recordUsable returns exactly the evidence
+  const kept = scenario(t, [{ rel: 'libs/money/a.test.ts', base: [OLD], cand: [{ title: 'n [kind:negative]', status: 'passed', id: 'kind:negative' }] }]);
+  const kb = build(kept.r, kept.text);
+  const kv = verdict(kept.r, kb.record);
+  assert.equal(kv.status, 'pass', JSON.stringify(kv)); assert.equal('withheld' in kv, false);
+  assert.deepEqual(recordUsable(kb.record, cur(kept.r)), { ok: true, evidence: { kinds: ['negative'], items: [], unknown_markers: 0 } });
+  // RELOCATION and a cross-file replacement reach a PASS verdict, not only a credit
+  const NEW = { title: 'n [kind:negative]', status: 'passed', id: 'kind:negative' };
+  for (const [why, cand] of [['relocation', OLD], ['delete one, add one', NEW]]) {
+    const s = scenario(t, [{ rel: 'libs/money/a.test.ts', base: [OLD] }, { rel: 'libs/money/b.test.ts', cand: [cand] }]);
+    const b = build(s.r, s.text);
+    assert.deepEqual(credits(b), ['kind:negative'], why);
+    const v = verdict(s.r, b.record);
+    assert.equal(v.status, 'pass', `${why}: ${JSON.stringify(v)}`); assert.equal('withheld' in v, false, why);
+    assert.deepEqual(recordUsable(b.record, cur(s.r)), { ok: true, evidence: { kinds: ['negative'], items: [], unknown_markers: 0 } }, why);
+  }
+  const rv = verdict(r7, null, { entry: { ...ENTRY, cmd: 'node_modules/.bin/jest' } });
+  assert.equal(rv.status, 'refused'); assert.equal('withheld' in rv, false);
 });
 
 test('[P4r-20] I4: a symlink target is part of the identity; a submodule, dirty or clean, is refused (V0, P4r-34)', (t) => {
@@ -1394,7 +1374,7 @@ const MUTANTS = [
   { file: IO, tag: 'P4r-18', name: 'schema: the claim is not typed', from: ' && str(copy.claim, 16)', to: '' },
   // the provenance relations (I-D, C5)
   { file: IO, tag: 'P4r-28', name: 'relations: report_len 0 is accepted', from: ' && copy.report_len >= 1 && ', to: ' && ' },
-  { file: IO, tag: 'P4r-30', name: 'I-B: buildRecord does not pass its own output through the schema (C7)', from: "  if (!validRecord(record, ctx)) refuse('test_kinds_error'); // I-B: never emit a record reuse would reject (C7)", to: '' },
+  { file: IO, tag: 'P4r-9', name: 'I-B: buildRecord does not pass its own output through the schema (C7)', from: "  if (!validRecord(record, ctx)) refuse('test_kinds_error'); // I-B: never emit a record reuse would reject (C7)", to: '' },
   // the current context (I-A, I-F), shared by the three interfaces
   { file: IO, tag: 'P4r-8', name: 'context: entries are not validated by readEntry', from: 'arr(own(input, \'entries\'), LIMITS.maxList, plain, ctx).map(readEntry);', to: "arr(own(input, 'entries'), LIMITS.maxList, plain, ctx).map((x) => ({ ...x }));" },
   { file: IO, tag: 'P4r-29', name: 'context: entry names may repeat', from: "if (new Set(entries.map((e) => e.name)).size !== entries.length) refuse('test_kinds_error');", to: '' },
@@ -1574,7 +1554,7 @@ mutationTest('mutation: the control passes every tagged test; every mutant loads
   const live = MUTANTS.filter((m) => !(m.posix && process.platform === 'win32'));
   const control = await runMutant(t, null), mutants = []; // the control alone first: it is the long run, and a failed control stops here
   assert.equal(control.code, 0, `the control passes every tagged test (timed out: ${control.timedOut}):\n${control.tail}`);
-  assert.ok(control.passed >= (process.platform === 'win32' ? 47 : 48), `the control ran the tagged tests (${control.passed}; P4r-12 is skipped on win32)`);
+  assert.ok(control.passed >= (process.platform === 'win32' ? 43 : 44), `the control ran the tagged tests (${control.passed}; P4r-12 is skipped on win32)`);
   for (let i = 0; i < live.length; i += 3) mutants.push(...await Promise.all(live.slice(i, i + 3).map(async (m) => ({ m, ...await runMutant(t, m) }))));
   for (const r of mutants) t.diagnostic(JSON.stringify({ name: r.m.name, invalid: r.invalid, exit: r.code, killed_by: uniq(r.killers ?? []) }));
   assert.deepEqual(mutants.filter((r) => r.invalid).map((r) => r.m.name), [], 'no mutant is INVALID (every patched module loads)');
