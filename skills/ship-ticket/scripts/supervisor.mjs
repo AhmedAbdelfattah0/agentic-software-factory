@@ -1240,7 +1240,7 @@ async function stepTicket(J, ctx, t) {
   // ASTF-137: an RCA is owed (recorded + carried out + generation) before any further review or drive of the same approach; a remedy in flight is driven by `next`
   const { work, remedy } = rcaWork(S);
   // (a remedy that wrote outside its paths is not recovered: `next` stops on the ownership judgment, the owner's)
-  if (!remedy?.outside && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
+  if (!(remedy?.outside && (S?.judgments ?? []).some((j) => j.node === remedy.id)) && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
   if (ask) return deviateStep(J, ctx, t, S, ask);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing

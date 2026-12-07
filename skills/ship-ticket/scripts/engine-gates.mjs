@@ -71,7 +71,9 @@ function finalReviewRefusal(S, input) {
 }
 
 /** ASTF-137: the latest RCA generation has not had its review accepted yet (a base or correction generation recorded in between does not close it). */
-const rcaReviewOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review); };
+const rcaReviewOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
+  // (a RETRY or another route may have run that first review: an accepted original that recorded the verdict closes it too)
+  && !(S.review_chain ?? []).some(r => r.kind === 'original' && r.rca_verdict && (r.generation ?? 0) >= g.g); };
 
 /** `units_consumed_stale` unless `list` names every unit exactly once with its current verified evidence id (else null). */
 function consumedRefusal(S, list, who) {

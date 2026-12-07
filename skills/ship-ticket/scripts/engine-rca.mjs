@@ -37,7 +37,7 @@ export const rcaRepairs = (S) => (S?.repairs ?? []).filter((r) => r.kind === 'rc
 /** The RCA repair an `rca` generation consumed, by id. */
 const consumed = (S) => new Set(generationsOf(S).map((g) => g.rca_repair).filter(Boolean));
 /** The remedy repair not yet consumed (pending, running, failed or done), or null. A remedy is consumed by a generation (`rca_repair`), or on the repair itself (`consumed`: a remedy done before any review froze). */
-export const openRemedy = (S) => rcaRepairs(S).find((r) => !r.consumed && !consumed(S).has(r.id) && r.state !== 'cancelled') ?? null;
+export const openRemedy = (S) => rcaRepairs(S).find((r) => !r.consumed && !consumed(S).has(r.id) && !['cancelled', 'replaced'].includes(r.state)) ?? null; // (`replaced`: a recorded deviation took the failed remedy's place, ASTF-133)
 
 /** `gate rca`: validate the RCA of the findings now due and enqueue its remedy repair. */
 export function rcaGate(E, input, candidate) {
@@ -49,7 +49,7 @@ export function rcaGate(E, input, candidate) {
   if (S.freeze && !successionOn(S)) return no('rca_needs_succession', ['the review froze the candidate and the run has no config.succession: the remedy could not be recorded as a generation']);
   const open = openRemedy(S);
   // a remedy that failed (the carrier, an infra failure, no change) is superseded by a new RCA that knows it failed, routed one tier up (BRD 12.12, 17.3)
-  if (open?.outside) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): an out-of-scope write is the owner's (the standing ownership judgment), never superseded`]);
+  if (open?.outside && S.judgments.some((j) => j.node === open.id)) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): an out-of-scope write is the owner's (the standing ownership judgment), never superseded`]);
   if (open && open.state !== 'failed') return no('rca_pending', [`remedy ${open.id} (${open.state}) is not yet consumed: one remedy at a time`]);
   // ONE RCA answers every finding now owed one (a partial RCA would leave the generation refused and no way to record the rest)
   const chosen = due;

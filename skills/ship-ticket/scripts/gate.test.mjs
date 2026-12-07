@@ -127,6 +127,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseRunnerOutput, gateRed, gateReview, gateShipReady, requiredEvidence, findSpec, specStatus, findingRecurrence, rcaCandidates, unansweredFailedRecords, reviewRecordsOf } from './gate.mjs';
+import { openRemedy } from './engine-rca.mjs';
 
 // ---------------------------------------------------------------------------
 // Fixtures: node --test TAP captured from Node 22 (temp paths replaced by /repo)
@@ -1304,4 +1305,10 @@ test('ASTF-137: a finding that moves between a unit review and the final review 
   const k = findingRecurrence(reviewRecordsOf(S), []).keys.find((x) => x.key === 'urx-1:F1');
   assert.equal(k.run, 3, 'A, then B, then B again twice: the third occurrence of the approach B (the final chain is not read first)');
   assert.deepEqual(findingRecurrence(reviewRecordsOf(S), []).needs_rca.map((x) => x.key), ['urx-1:F1']);
+});
+
+test('ASTF-137: a failed remedy a recorded deviation REPLACED is no longer open (it never blocks a new RCA, a generation or a RETRY forever)', () => {
+  const S = (state) => ({ repairs: [{ id: 'rca-1', kind: 'rca', state, rca: {} }] });
+  assert.equal(openRemedy(S('failed'))?.id, 'rca-1');
+  assert.equal(openRemedy(S('replaced')), null);
 });
