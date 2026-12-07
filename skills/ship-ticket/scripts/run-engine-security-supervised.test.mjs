@@ -661,7 +661,7 @@ test('C4 a check the reviewer rejects (a stub, an untrue not-applicable) never a
 
 test('C5 the plan cannot waive secret scanning, name an unknown command, or point at a project CI job', () => {
   const base = { securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: [], testCommands: { unit: tap(SEC_SPEC) } };
-  const dag = (securityChecks) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', modelMap: {}, billing: 'subscription', permissionMode: 'acceptEdits', width: 1, memoryBudgetMb: 4096, timeoutMs: 10000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'], ...base, securityChecks },
+  const dag = (securityChecks) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', modelMap: {}, billing: 'subscription', permissionMode: 'acceptEdits', width: 1, memoryBudgetMb: 4096, timeoutMs: 3600000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'], ...base, securityChecks },
     nodes: [{ id: 'api', deps: [], reads: [], writes: ['src'], othersOwned: [], resources: [], risk: [], complexity: 'low', modelTier: 'inherit', estimatedMemoryMb: 64, promptFile: 'p', phase: 'BUILD', role: 'builder', evidence: [], redSpecs: [] }] });
   const check = (d) => validateEngineDag(d, { ticket: 'T-1' });
   assert.doesNotThrow(() => check(dag({ secrets: { command: 'unit' } })));
