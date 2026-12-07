@@ -797,7 +797,7 @@ function pendingIndex(s) {
 }
 /** What the index stages (entries, modes, flags; not Git's stat cache). */
 function stagedDigest(s) {
-  const r = git(s.worktree, ['ls-files', '-s', '-v', '-z'], 60000);
+  const r = spawnSync('git', ['-C', s.worktree, 'ls-files', '-s', '-v', '-z'], { env: CHILD_ENV(), timeout: 60000, maxBuffer: 1024 * 1024 * 1024 }); // a large repository's whole listing
   return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
 }
 /** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. */
@@ -806,7 +806,9 @@ function healIndex(s, h) {
   let oid, staged;
   try { [oid, staged] = readFileSync(marker, 'utf8').trim().split(' '); } catch { return; }
   if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
-  if (stagedDigest(s) !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
+  const now = stagedDigest(s);
+  if (!now) return; // unreadable: nothing is known, the record stays
+  if (now !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
   if (git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000).stdout.trim() !== `refs/heads/${s.branch}`) return;
   if (syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
 }
@@ -988,7 +990,9 @@ function createCommit(s) {
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
     const marker = pendingIndex(s);
-    try { writeFileSync(marker, `${oid} ${stagedDigest(s)}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
+    const before = stagedDigest(s);
+    if (!before) return park('commit_failed', 'the index could not be read: nothing is committed');
+    try { writeFileSync(marker, `${oid} ${before}\n`); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
     const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
