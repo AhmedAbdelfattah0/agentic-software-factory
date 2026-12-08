@@ -2367,6 +2367,63 @@ test('ASTF-144: a crash at the init boundary and a restart still yield exactly o
   assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'and it proceeds to BUILD');
 });
 
+test('ASTF-168 (V-08, BRD 18.3): a reopened session lists the unfinished run in plain words and changes nothing; the explicit resume it names continues it without repeating a stage', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps, manifest } = initWorld(t);
+  const list = () => { const r = spawnSync(process.execPath, [join(HERE, 'run-engine.mjs'), 'list', '--repo', fx.repo], { encoding: 'utf8', env: fx.env }); assert.equal(r.status, 0, r.stderr); return { text: r.stdout, ...JSON.parse(r.stdout) }; };
+  assert.deepEqual(list().runs, []);
+  assert.equal(killedTick(fx, o, manifest, 'after-release').signal, 'SIGKILL'); // the session ends with its operation uncollected
+  await waitOps();
+  const CANARY = 'ghp_CANARYsecret0123456789';
+  const j = JSON.parse(readFileSync(journalPaths(o.stateDir, J().wave_id).file, 'utf8'));
+  writeFileSync(journalPaths(o.stateDir, j.wave_id).file, JSON.stringify({ ...j, blocked: { 'T-1': { code: 'x', reason: CANARY } } }));
+  const snapshot = () => [fx.repo, o.stateDir].flatMap((root) => readdirSync(root, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+    .map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((f) => `${f} ${readFileSync(f).toString('base64')}`));
+  const before = snapshot();
+  const seen = list();
+  assert.deepEqual(snapshot(), before, 'listing writes, locks and starts nothing');
+  assert.equal(seen.runs.length, 1, seen.text);
+  const [row] = seen.runs;
+  assert.deepEqual([row.ticket, row.run_id, row.wave_id], ['T-1', 'run-1', j.wave_id], seen.text);
+  assert.match(row.summary, /^T-1: /);
+  assert.ok(row.resume.endsWith(` run --wave '${o.manifestPath}' --state-dir '${o.stateDir}'`), row.resume);
+  assert.doesNotMatch(seen.text, /CANARY/);
+  assert.match(row.summary, /blocked \(x\)/, 'the Blocked ticket\'s own record was read: its code is shown, its text is not');
+  writeFileSync(journalPaths(o.stateDir, j.wave_id).file, JSON.stringify(j));
+  for (let i = 0; i < 2; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await waitOps(); } // the explicit resume
+  assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'the finished init is not repeated');
+});
+
+test('ASTF-168 (BRD 17.3, 18.4): a runner attempt a dead gate left `running` is settled by the supervisor itself, never parked for the owner', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps } = initWorld(t);
+  const step = async () => { const r = await (await fx.runModule('supervisor.mjs')).tick(o, deps); await waitOps(); return r; };
+  await step();
+  for (let i = 0; i < 8 && !Object.values(J().ops).some((x) => x.op === 'drive' && x.state === 'recorded'); i++) await step();
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  fx.editState((S) => S.attempts.push({ attempt_id: 'att-dead', kind: 'proof', node: 'x', status: 'running', resources: [], pid: dead, pgid: dead }));
+  const seen = [];
+  for (let i = 0; i < 6 && fx.readState().attempts.find((x) => x.attempt_id === 'att-dead').status === 'running'; i++) { const r = await step(); seen.push([r.out.decisions, r.out.tickets]); }
+  assert.equal(fx.readState().attempts.find((x) => x.attempt_id === 'att-dead').status, 'abandoned', JSON.stringify(seen.slice(-2)));
+  assert.deepEqual(J().blocked, {});
+});
+
+test('ASTF-168 (BRD 17.3, 18.4): a drive and its worker killed mid-build are recovered by the next ticks, with no owner step', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { fx, deps, o, J, waitOps } = initWorld(t);
+  const tick1 = async () => (await (await fx.runModule('supervisor.mjs')).tick(o, deps));
+  fx.behave({ a: { hang: true } });
+  await tick1(); await waitOps(); // init
+  await tick1(); // the drive, whose worker hangs
+  await waitFor(() => { try { return fx.readState().attempts.some((x) => x.pgid && x.status === 'launched'); } catch { return false; } }, 'the worker launched', { ms: 60000 });
+  const drive = Object.values(J().ops).find((x) => x.op === 'drive'), worker = fx.readState().attempts.find((x) => x.status === 'launched');
+  for (const g of [drive.pgid, worker.pgid]) try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
+  await waitFor(() => !alive(worker.pgid) && !alive(drive.pgid), 'both groups gone', { ms: 30000 });
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } } });
+  const seen = [];
+  for (let i = 0; i < 8 && fx.readState().attempts.some((x) => x.status === 'launched'); i++) { const r = await tick1(); seen.push([r.out.decisions, r.out.tickets]); await waitOps(); }
+  const S = fx.readState();
+  assert.ok(!S.attempts.some((x) => x.status === 'launched'), `the lost attempt was settled: ${JSON.stringify(seen.slice(-3))}`);
+  assert.deepEqual(J().blocked, {});
+});
+
 test('ASTF-144: a DAG whose digest the approved plan does not bind is refused by init, writes no state, and parks only that ticket', { skip: SKIP, timeout: 300000 }, async (t) => {
   const { fx, deps, o, J, waitOps } = initWorld(t, { dagTamper: true });
   const sup = await fx.runModule('supervisor.mjs');

@@ -1063,8 +1063,8 @@ export async function reconcileDeadlines(ctx) {
     const swept = [];
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
-      if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
-      const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
+      if (!LIVE.includes(a.status) || a.pid === undefined || a.pid === null) continue;
+      const m = a.deadline ? observe(a.deadline, clock) : { charged_ms: null, measured: false }; // telemetry only: charged_ms is recorded, nothing is decided from it
       const row = { attempt_id: a.attempt_id, kind: a.kind, charged_ms: m.charged_ms, measured: m.measured };
       if (m.boot_ended) { // boot identity proves the group gone: its saved pgid is never probed (after a reboot it may be anyone's)
         if (runner(a) || E.foreign) {
@@ -1075,7 +1075,16 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, identity: 'gone_by_boot', action: 'settled', status: a.status });
         continue;
       }
-      swept.push({ ...row, identity: groupIdentity(a, E.alive), action: 'none', status: a.status });
+      const identity = groupIdentity(a, E.alive);
+      // ASTF-168: a group proven gone is settled here as a resume would settle it (nothing is signalled or dispatched)
+      if (identity === 'gone' && !E.foreign) {
+        // settled without probing again (`bootEnded`: proven gone), so a process group id reused meanwhile is never signalled
+        if (runner(a)) await retire(E.S, a, E.alive, 'abandoned', { bootEnded: true });
+        else await settle(E, a, { bootEnded: true });
+        swept.push({ ...row, identity, action: 'settled', status: a.status });
+        continue;
+      }
+      swept.push({ ...row, identity, action: 'none', status: a.status });
     }
     const measurement = swept.every((r) => r.measured !== false) ? 'measured' : 'partial'; // an unreadable boot id measures nothing: never reported as measured
     if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
@@ -1254,6 +1263,10 @@ export async function main(argv) {
     const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
     if (held) return { gate: 'challenge', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
     return challenge({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
+  }
+  if (cmd === 'list') { // ASTF-168 (BRD 18.3): read-only, no run id
+    if (!flags.repo || Object.keys(flags).length !== 1) throw new Error('Usage: run-engine.mjs list --repo <dir>');
+    return (await import('./engine-list.mjs')).listRuns({ repoRoot: resolve(flags.repo) });
   }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));
