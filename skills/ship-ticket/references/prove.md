@@ -286,7 +286,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
 - **A failure is corrected, not parked.** On a supervised run a verification failure becomes a recorded technical
   deviation, one per DAG node in turn, whose brief names the failed commands and forbids weakening them; from the third
   failure of the same checks it asks for the root cause and a different approach. When every node's correction left the
-  code unchanged the ticket is Blocked `proof_correction_no_effect`. A mandatory security check left unverified is
+  code unchanged the ticket is Blocked `proof_correction_no_effect`. Once every node has
+  had its root-cause correction and the same checks still print the same report (numbers ignored) since the last passing
+  proof, it is Blocked `proof_correction_no_progress`; a check that prints nothing to stdout gives no evidence of that. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or

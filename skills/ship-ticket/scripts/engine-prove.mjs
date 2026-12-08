@@ -250,7 +250,11 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
 export async function recordResult(E, sink, name, a, result) {
   if (!result || (result.exitCode === 0 && !result.timedOut)) return;
   const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined) || typeof result.spawn_error === 'string';
-  sink.rec = recordProofFailure(E, sink.rec, [{ name, exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
+  // ASTF-126: what the check reported, numbers and the repository path ignored (timings, ports): the evidence of whether a correction changed anything
+  // stdout only (the runner discards stderr); a silent check leaves no evidence
+  const said = String(result.stdout ?? '').trim();
+  const output = said ? sha(said.split(E.ctx.repoRoot).join('.').replace(/\d+/g, '#')) : null;
+  sink.rec = recordProofFailure(E, sink.rec, [{ name, ...(output ? { output } : {}), exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
     ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.spawn_error ? { spawn_error: result.spawn_error } : {}), attempt_id: a.attempt_id,
     class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);
   await E.commit();

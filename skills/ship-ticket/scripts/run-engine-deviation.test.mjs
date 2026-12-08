@@ -1255,7 +1255,8 @@ test('ASTF-126: corrections that change bytes without fixing never starve the no
 test('ASTF-126: corrections that keep changing bytes while the same check fails escalate, ask for a root cause, then Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const built = { a: { write: { 'src/a.txt': 'BROKEN' } } };
   // two strong models: escalation never takes the only model left to review the work
-  const w = await defaultRun(t, built, { strong: ['claude-strong-x', 'claude-strong-y'] });
+  const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'if (require("node:fs").readFileSync("src/a.txt", "utf8").includes("BROKEN")) { console.log("src/a.txt is broken"); process.exit(1); }'] } };
+  const w = await defaultRun(t, built, { strong: ['claude-strong-x', 'claude-strong-y'], testCommands });
   const behave = () => w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `BROKEN again ${w.fx.readState().deviations?.length ?? 0}` } } });
   await w.drive((journal) => { behave(); return journal?.blocked?.['T-1']; });
   assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
@@ -1288,6 +1289,21 @@ test('ASTF-126: corrections whose failing check set keeps changing continue past
   const S = w.fx.readState();
   assert.equal(S.deviations.length, 5, J({ deviations: S.deviations.map((d) => d.reason), journal: w.Jd().blocked }));
   assert.ok(S.review_chain?.length, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
+});
+
+test('ASTF-126: one check whose report keeps improving is never stopped as no progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  // four failing items, then three, two, one: the same command name and exit code every round
+  const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const s = require("node:fs").readFileSync("src/a.txt", "utf8"); if (s === "fixed") process.exit(0); console.log(s); process.exit(1)'] } };
+  const built = { a: { write: { 'src/a.txt': 'alpha beta gamma delta' } } };
+  const w = await defaultRun(t, built, { testCommands });
+  const rounds = ['alpha beta gamma', 'alpha beta', 'alpha', 'omega', 'fixed'];
+  await w.drive((journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    if (n) w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': rounds[n - 1] } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+  });
+  assert.ok(w.fx.readState().review_chain?.length, J(w.Jd().blocked));
+  assert.equal(w.fx.readState().deviations.length, 5);
 });
 
 test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by a technical deviation, not parked', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
