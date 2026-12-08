@@ -1985,14 +1985,14 @@ for (const drop of [true, 'always']) test(`ASTF-156: the supervisor republishes 
     review_chain: [...S.review_chain, { review_execution: 'rx-dev-ci-1', kind: 'original', outcome: 'PASS', candidate_id: X2, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }],
     freeze: { ...S.freeze, candidate: X2 }, local_proof: { candidate_id: X2, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { ...S.ship_ready, candidate_id: X2, seq: S.seq + 2 } });
   // an op that stays ambiguous is probed on every tick, so that world never reads as settled: its ticks run out instead
-  const J = await settleAll(w.dir).catch((e) => { if (drop !== 'always') throw e; return journal(w.dir); });
+  const J = await settleAll(w.dir).catch((e) => { if (drop !== 'always' || e.message !== 'world did not settle') throw e; return journal(w.dir); });
   const head = sh(w.wt, 'rev-parse', 'HEAD');
   assert.deepEqual(sh(w.wt, 'rev-list', '--parents', '-n', '1', head).split(' ').slice(1), [w.commit], 'one follow-up commit, parented on the published head');
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), head, 'fast-forwarded');
   assert.ok(pushes(w.dir).every((p) => !p.argv.some((a) => /^(-f|--force.*|\+.*)$/.test(a))));
   assert.deepEqual(ghState(w.dir).prs.map((p) => [p.number, p.headRefOid]), [[100, head]], 'the SAME PR');
   assert.deepEqual([count(w.dir, 'gh:edit'), J.blocked], [2, {}], 'the lost edit was made again, once');
-  if (drop === 'always') return assert.ok(Object.values(J.ops).some((o) => /\.r1$/.test(o.op_id) && o.state === 'ambiguous'), 'the second attempt stays ambiguous: reported, never a third write');
+  if (drop === 'always') return assert.ok(Object.values(J.ops).some((o) => /\.r1$/.test(o.op_id) && o.state === 'ambiguous' && o.probes > 0), 'the second attempt stays ambiguous: reported, never a third write');
   assert.equal(count(w.dir, 'gh:create'), 1);
   assert.equal(J.ship_ready.T1.publication.pr.number, 100);
 });
