@@ -1084,7 +1084,10 @@ async function reassessGate(E, input, candidate) {
     return gateNo(res.code, res.reasons ?? []);
   }
   const relied = used.classifications.filter(c => claimsOn(S) && c.no_boundary !== undefined && declaredUsed.classifications.includes(c.signal_id));
-  if (relied.length) declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary })); // ASTF-199
+  if (relied.length) { // ASTF-199: resting on a claim, the review judges every classification used, one the gate input gave included
+    declaredUsed.classifications = res.classifications_used;
+    declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary }));
+  }
   S.security ??= {};
   if (res.outcome === 'REAPPROVAL') {
     if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add

@@ -26,14 +26,16 @@ const TESTS = ['apps/api/test/parser.test.js', 'apps/api/test/limits.test.js'];
 // the manifest sits under apps/api/ too, so its path also raises new-route
 const CLAIMED = [...TESTS, 'apps/api/package.json'];
 const SIGNALS = CLAIMED.map(p => `new-route@${p}`).sort();
-const SERVER_CODE = "import parser from 'body-parser';\nexport function handler(app) { app.use(parser.json()); }\n";
+const SERVER_CODE = "export function handler(body) {\n  if (body.length > 64) return 413;\n  try { JSON.parse(body); return 200; } catch { return 400; }\n}\n";
 const TEST_CODE = "import { handler } from '../src/server.js';\nexport const parses = () => handler;\n";
 const claim = (path) => ({ signal_id: `new-route@${path}`, reason: 'a test: nothing imports or registers it; the server file is the only parsing entry', no_boundary: `${SERVER}:handler` });
 const CLAIMS = CLAIMED.map(claim);
 const depClaim = { signal_id: 'new-dependency@apps/api/package.json', reason: 'body-parser patch release; the parsing boundary is the approved surface' };
 const tap = (file) => ({ cmd: process.execPath, args: ['--test', '--test-reporter=tap', file], format: 'tap' });
-const specFor = (ids) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
-  + `for (const id of ${J(ids)}) test(id, () => { assert.ok(fs.existsSync('apps/api/package.json'), 'not updated'); });\n`;
+// each control drives the real parsing boundary (oversized and malformed bodies) on the updated dependency
+const specFor = (ids) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nimport { handler } from '../${SERVER}';\n`
+  + `for (const id of ${J(ids)}) test(id, () => {\n  assert.deepEqual([handler('x'.repeat(65)), handler('{'), handler('{}')], [413, 400, 200]);\n`
+  + `  assert.match(fs.readFileSync('apps/api/package.json', 'utf8'), /1\\.20\\.3/);\n});\n`;
 const pkg = (v) => J({ name: 'api', dependencies: { 'body-parser': v } }) + '\n';
 const build = (classifications, extra = {}) => ({ write: { 'apps/api/package.json': pkg('1.20.3'), [TESTS[0]]: TEST_CODE, [TESTS[1]]: TEST_CODE, ...extra },
   ...(classifications ? { report: { security: { classifications } } } : {}) });
@@ -48,7 +50,7 @@ function apiRun(t, behaviour, { config = {} } = {}) {
     config: { width: 1, testCommands: { unit: tap(SEC_SPEC) }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov,
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' }, ...config },
     nodes: [{ id: 'spec', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['spec'], writes: ['apps'] }],
-    behaviour: { spec: { write: { [SEC_SPEC]: specFor(ids).replace("fs.existsSync('apps/api/package.json')", "fs.readFileSync('apps/api/package.json', 'utf8').includes('1.20.3')") } },
+    behaviour: { spec: { write: { [SEC_SPEC]: specFor(ids) } },
       ...behaviour } });
   for (const [p, text] of [[SERVER, SERVER_CODE], ['apps/api/package.json', pkg('1.20.0')]]) {
     spawnSync('mkdir', ['-p', join(fx.repo, p, '..')]);
@@ -194,3 +196,11 @@ test('A9 cited code that goes away is a new correction request', { skip: WIN_SKI
   assert.equal(fx.readState().security.pending.stale.length, SIGNALS.length, 'a citation that verified before is a new request');
 });
 
+
+test('A10 a classification given to the gate itself is judged by the reviewer too', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build(CLAIMS) });
+  toBuilt(fx);
+  ok(fx.gate('reassess', { classifications: [depClaim] }));
+  refused(fx.gate('review', review(fx, { security_rows: secRows(fx, SIGNALS) })), 'security_rows_missing');
+  ok(fx.gate('review', review(fx, { security_rows: secRows(fx, [depClaim.signal_id, ...SIGNALS]) })));
+});
