@@ -1053,8 +1053,9 @@ export async function reconcileDeadlines(ctx) {
       const identity = groupIdentity(a, E.alive);
       // ASTF-168: a group proven gone is settled here as a resume would settle it (nothing is signalled or dispatched)
       if (identity === 'gone' && !E.foreign) {
-        if (runner(a)) await retire(E.S, a, E.alive, 'abandoned');
-        else await settle(E, a);
+        // settled without probing again (`bootEnded`: proven gone), so a process group id reused meanwhile is never signalled
+        if (runner(a)) await retire(E.S, a, E.alive, 'abandoned', { bootEnded: true });
+        else await settle(E, a, { bootEnded: true });
         swept.push({ ...row, identity, action: 'settled', status: a.status });
         continue;
       }
