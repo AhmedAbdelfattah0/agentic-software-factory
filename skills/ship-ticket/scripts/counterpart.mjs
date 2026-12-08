@@ -50,7 +50,10 @@ export function counterpartEnv(provider, base = process.env, { cli = null } = {}
 /** A model run (`exec`, `exec resume`) gets the read-only role's arguments; `--version` and `login status` pass through. */
 export function codexArgs(args, env) {
   const at = args.findIndex((a) => a === 'exec' || a === 'e');
-  return at === -1 ? args : [...args.slice(0, at + 1), ...codexRoleArgs(true, 'subscription', env, process.cwd()), ...args.slice(at + 1)];
+  if (at === -1) return args;
+  const cd = args.findIndex((a) => a === '-C' || a === '--cd');
+  const target = cd === -1 ? args.find((a) => a.startsWith('--cd='))?.slice(5) : args[cd + 1];
+  return [...args.slice(0, at + 1), ...codexRoleArgs(true, 'subscription', env, resolve(target ?? '.')), ...args.slice(at + 1)];
 }
 
 /** A .cmd shim's arguments are quoted here: their paths may hold spaces, never quotes or expansions. */

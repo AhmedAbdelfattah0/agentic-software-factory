@@ -33,20 +33,21 @@ test('codex: a reviewer runs without the person\'s config; a builder keeps their
   for (const c of ['approval_policy.granular.mcp_elicitations=true', 'approval_policy.granular.sandbox_approval=false', 'approval_policy.granular.rules=false', 'approval_policy.granular.request_permissions=false', 'approvals_reviewer=auto_review', 'model_provider=openai']) assert.ok(builder.includes(c), c);
 });
 
-test('codex rules: an allow rule never escapes the sandbox and a repository restriction is never dropped silently', (t) => {
+test('codex rules: a personal rule never reaches a reviewer and a repository rule is never dropped silently', (t) => {
   const d = tmp(t), repo = join(d, 'repo'), nested = join(repo, 'packages', 'api');
   mkdirSync(join(repo, '.git'), { recursive: true });
   mkdirSync(nested, { recursive: true });
-  const person = (rules) => { const home = join(d, `p${Math.random()}`); mkdirSync(join(home, '.codex', 'rules'), { recursive: true }); writeFileSync(join(home, '.codex', 'rules', 'a.rules'), rules); return { HOME: home }; };
-  const allows = person('prefix_rule(pattern=["git", "push"], decision="allow")\nprefix_rule(pattern=["rm"], decision="forbidden")\n');
-  const bare = person('prefix_rule(pattern=["git", "push"])\n'), forbids = person('prefix_rule(pattern=["rm"], decision="forbidden")\n');
+  const person = join(d, 'person'), bare = join(d, 'bare');
+  mkdirSync(join(person, '.codex', 'rules'), { recursive: true });
+  writeFileSync(join(person, '.codex', 'rules', 'a.rules'), 'prefix_rule(pattern=["git", "push"])\n');
   const ignores = (readOnly, env, dir) => codexRoleArgs(readOnly, 'subscription', env, dir).includes('--ignore-rules');
-  assert.deepEqual([ignores(false, allows, nested), ignores(false, bare, nested), ignores(false, forbids, nested), ignores(true, forbids, nested)], [true, true, false, true]);
+  assert.deepEqual([ignores(false, { HOME: person }, nested), ignores(false, { HOME: bare }, nested), ignores(true, { HOME: bare }, nested)], [true, false, true]);
   mkdirSync(join(repo, '.codex', 'rules'), { recursive: true });
-  writeFileSync(join(repo, '.codex', 'rules', 'r.rules'), 'prefix_rule(pattern=["terraform"], decision="forbidden")\n');
-  assert.equal(ignores(false, forbids, nested), false, 'nothing of the person\'s can escape: every rule applies');
-  for (const [readOnly, env] of [[false, allows], [false, bare], [true, forbids]]) assert.throws(() => codexRoleArgs(readOnly, 'subscription', env, nested), /restricting \.codex rules/);
-  if (process.platform !== 'win32') { symlinkSync(nested, join(d, 'link')); assert.throws(() => codexRoleArgs(false, 'subscription', allows, join(d, 'link')), /restricting/); }
+  writeFileSync(join(repo, '.codex', 'rules', 'r.rules'), 'network_rule(host="x", decision="deny")\n');
+  assert.equal(ignores(false, { HOME: bare }, nested), false, 'nothing of the person\'s to escape with: every rule applies');
+  for (const [readOnly, env] of [[false, { HOME: person }], [true, { HOME: bare }]]) assert.throws(() => codexRoleArgs(readOnly, 'subscription', env, nested), /\.codex rules/);
+  assert.throws(() => codexArgs(['exec', '--cd', nested, '-'], { HOME: bare }), /\.codex rules/, 'the folder the run is pointed at');
+  if (process.platform !== 'win32') { symlinkSync(nested, join(d, 'link')); assert.throws(() => codexRoleArgs(false, 'subscription', { HOME: person }, join(d, 'link')), /\.codex rules/); }
 });
 
 test('no routed agent gets a separate Codex home; a claude one gets no advisor and no auto memory', () => {

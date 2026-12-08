@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
@@ -77,33 +77,27 @@ export function claudeRoleArgs(readOnly, billing, env = process.env, platform = 
   return readOnly ? [...args, '--tools', 'Read,Grep,Glob'] : args;
 }
 
-/** The text of every `.rules` file of one rules folder. */
-function rulesIn(dir) {
-  let names = [];
-  try { names = readdirSync(dir); } catch { return ''; }
-  return names.filter((n) => n.endsWith('.rules')).map((n) => readOwn(join(dir, n)) ?? '').join('\n');
-}
-const RESTRICTS = /["'](forbidden|prompt)["']/g;
+const hasRules = (dir) => { try { return readdirSync(dir).some((n) => n.endsWith('.rules')); } catch { return false; } };
 
 /**
  * Codex takes `.rules` files all or none. An `allow` rule of the person's runs its command outside the sandbox, and a
- * repository's restrictions must never be dropped silently: `--ignore-rules` where only the first is at stake, a refusal
- * where both are. A read-only agent loads no repository rules at all (it ignores the config that records their trust).
+ * repository's restrictions must never be dropped silently. What a rule file says is not read: `--ignore-rules` where only the
+ * person has rules, a refusal where the repository has rules that would be dropped or would bring the person's with them. A
+ * read-only agent loads no repository rules at all (it ignores the config that records their trust).
  */
 function codexRuleArgs(readOnly, codexHome, workdir) {
-  let restricted = false;
+  let repository = false;
   let d = null;
   try { d = workdir && realpathSync(workdir); } catch { /* no such folder: the launch itself refuses it */ }
   for (; d; d = dirname(d)) {
-    restricted ||= RESTRICTS.test(rulesIn(join(d, '.codex', 'rules')));
-    RESTRICTS.lastIndex = 0;
+    repository ||= hasRules(join(d, '.codex', 'rules'));
     if (existsSync(join(d, '.git')) || d === dirname(d)) break;
   }
-  const own = codexHome ? rulesIn(join(codexHome, 'rules')) : '';
-  const allows = (own.match(/_rule\s*\(/g)?.length ?? 0) > (own.match(RESTRICTS)?.length ?? 0); // a rule that restricts nothing allows
-  if (restricted && (readOnly || allows))
-    fail('codex: this repository has restricting .codex rules that cannot apply to this agent' + (readOnly ? ' (read-only)' : ' without also applying your allow rules') + '; use another route');
-  return readOnly || allows ? ['--ignore-rules'] : [];
+  // a relative CODEX_HOME is read from the agent's folder
+  const person = codexHome ? hasRules(resolve(workdir ?? '.', codexHome, 'rules')) : false;
+  if (repository && (readOnly || person))
+    fail('codex: this repository has .codex rules that cannot apply to this agent' + (readOnly ? ' (read-only)' : ' without also applying your own rules') + '; use another route');
+  return readOnly || person ? ['--ignore-rules'] : [];
 }
 
 /** Codex reads only the first 32 KiB of a repository's instructions unless told otherwise. */

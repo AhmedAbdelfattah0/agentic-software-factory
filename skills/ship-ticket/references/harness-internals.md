@@ -62,9 +62,9 @@ headless agent CLI that this harness relies on.
   Every Claude agent runs without the advisor tool (a second model would answer) and without auto memory (one agent's
   conclusions would reach the next). Codex agents read the repository's instructions whole.
 
-  Codex takes `.rules` files all or none. Your `allow` rules run their commands outside the sandbox, so they are ignored; a
-  repository's restricting rules are never dropped silently: where a builder cannot have one without the other, or a
-  read-only agent would lose them, the Codex dispatch is refused with that reason (use another route).
+  Codex takes `.rules` files all or none. Your `allow` rules run their commands outside the sandbox, so your rules are
+  ignored; a repository's rules are never dropped silently: where a builder cannot have them without yours, or a read-only
+  agent would lose them, the Codex dispatch is refused with that reason (use another route).
 
   Limits, none of them a boundary to rely on:
   - The deny rules match the plain commands only. Delivery is the engine's: ownership is checked from the work-tree diff, and

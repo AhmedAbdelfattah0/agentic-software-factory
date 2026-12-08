@@ -7,7 +7,7 @@ Factory enforces model routing, role permissions and reviewer independence with 
 | Defect | Switch |
 |---|---|
 | A personal `advisorModel` made a second model answer a routed review (ASTF-200) | `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` |
-| A personal Codex `allow` rule ran a command outside a read-only or workspace-write sandbox (ASTF-202, reproduced here) | `--ignore-rules`; a dispatch is refused where that would drop a repository's restricting rules |
+| A personal Codex `allow` rule ran a command outside a read-only or workspace-write sandbox (ASTF-202, reproduced here) | `--ignore-rules`; a dispatch is refused where that would drop a repository's rules |
 | A model alias in user settings served another model than the routed one | builder `--settings` sets that variable empty |
 | A personal MCP server (outside the sandbox) started for a Codex reviewer | `--ignore-user-config` |
 
