@@ -72,7 +72,7 @@ export function declaredInputs(S, { approved = [], input = {}, dropped = new Set
   const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
   const classifications = [];
   for (const [source, c] of claimSources(S)) {
-    if (taken.has(c.signal_id) || rejected.has(c.no_boundary === undefined ? c.signal_id : claimId(c)) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
+    if (taken.has(c.signal_id) || rejected.has(claimsOn(S) && c.no_boundary !== undefined ? claimId(c) : c.signal_id) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
     taken.add(c.signal_id);
     classifications.push(c);
   }
@@ -106,7 +106,10 @@ export function surfaceClaims(S, { read, cited }) {
     S.security ??= {};
     const was = (S.security.claims ??= {})[key] ??= now;
     if (was !== now) changed.add(`${c.signal_id}:${now}`);
-    if (was !== now || !nonEmpty(c.reason) || !cited(c.no_boundary)) stale.add(key);
+    const real = cited(c.no_boundary);
+    if (real) (S.security.cited ??= {})[key] = true;
+    else if (S.security.cited?.[key]) changed.add(`${c.signal_id}:lost:${c.no_boundary}`); // it verified before: a new request
+    if (was !== now || !nonEmpty(c.reason) || !real) stale.add(key);
   }
   return { stale, changed: [...changed].sort() };
 }

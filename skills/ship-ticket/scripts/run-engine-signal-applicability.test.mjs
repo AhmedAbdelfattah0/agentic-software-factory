@@ -90,7 +90,7 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SECURITY_ADDENDUM'));
 });
 
-test('A2 [S201] [S203] a reason alone, a missing citation or a docs citation never closes a surface signal', { skip: WIN_SKIP }, (t) => {
+test('A2 [S203] a reason alone, a missing citation or a docs citation never closes a surface signal', { skip: WIN_SKIP }, (t) => {
   for (const bad of [{ no_boundary: undefined }, { no_boundary: 'apps/api/src/gone.js' }, { no_boundary: `${SERVER}:notThere` }, { no_boundary: 'README.md' }]) {
     const claims = CLAIMS.map(c => JSON.parse(J({ ...c, ...bad })));
     const fx = apiRun(t, { impl: build([...claims, depClaim]) });
@@ -198,5 +198,11 @@ test('A9 [S206] cited code removed under an unchanged diff (a rebase) reopens th
   assert.match(J(r.out.reasons), /no longer verifies/);
   assert.equal(fx.readState().security.reassessed, undefined);
   refused(fx.gate('reassess', {}), 'reassess_unclassified');
-  assert.equal(fx.readState().security.pending.stale, undefined, 'no file changed under a claim: the request keeps its identity');
+  assert.equal(fx.readState().security.pending.stale.length, SIGNALS.length, 'a citation that verified before is a new request');
+  // the cited code returns: the reassessment passes and the earlier review refusal no longer holds the run
+  writeFileSync(join(fx.repo, SERVER), SERVER_CODE);
+  g('add', SERVER); assert.equal(g('commit', '-q', '-m', 'restored').status, 0);
+  ok(fx.gate('reassess', {}));
+  const next = fx.cli('next');
+  assert.doesNotMatch(next.stdout, /reassess_stale/, next.stdout);
 });
