@@ -9,7 +9,7 @@
  *   1. the repository's declared working-tree early checks: the T0 declaration `.ship-ticket/t0.json` read from the trusted base
  *      (fast-checks.mjs prepare: the same declaration, scan set and argv as a builder's T0, no second format), each check under
  *      the engine's durable runner protocol with its declared `timeout_ms`. The record (S.early_checks) holds names, enums,
- *      numbers and each check's executable path and identity digest (ASTF-191) only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
+ *      numbers and each check's command name and executable identity digest (ASTF-191) only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
  *   2. the bounded proof: the same runProof, each entry with its own deadline (`timeoutMs`, default config.timeoutMs), in the
  *      declaration order (never reordered: D8). A timed-out entry is named; the next prove re-runs only the entries whose earlier
  *      result is not a reusable pass, plus their declared `after` setups and the teardowns of their resources. B59 (ASTF-183): a
@@ -181,7 +181,9 @@ function interpreterOf(p, env, cwd, platform) {
   if (!/(^|\/)env$/.test(interp)) return resolveExecutable(interp.includes('/') ? interp : './' + interp, env, cwd, platform, false);
   const at = args.findIndex(x => !x.startsWith('-'));
   if (at < 0 || args.slice(0, at).some(x => x !== '-S') || /["'\\$=]/.test(args[at])) return null;
-  return resolveExecutable(args[at], env, cwd, platform, false);
+  // both files exec runs: env itself and the name it finds
+  const launcher = resolveExecutable(interp, env, cwd, platform, false), target = resolveExecutable(args[at], env, cwd, platform, false);
+  return launcher && target ? { ...target, env: launcher } : null;
 }
 
 /** The run's base commit, or null when it cannot be resolved (then nothing is ever reused). */
