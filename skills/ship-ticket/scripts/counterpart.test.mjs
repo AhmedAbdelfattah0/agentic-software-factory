@@ -36,6 +36,8 @@ test('codex: a reviewer runs without the person\'s config; a builder keeps their
 test('codex rules: a personal rule never reaches a reviewer and a repository rule is never dropped silently', (t) => {
   const d = tmp(t), repo = join(d, 'repo'), nested = join(repo, 'packages', 'api');
   mkdirSync(join(repo, '.git'), { recursive: true });
+  writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  mkdirSync(join(repo, 'packages', '.git'), { recursive: true }); // not a repository: no HEAD
   mkdirSync(nested, { recursive: true });
   const person = join(d, 'person'), bare = join(d, 'bare');
   mkdirSync(join(person, '.codex', 'rules'), { recursive: true });
@@ -47,6 +49,7 @@ test('codex rules: a personal rule never reaches a reviewer and a repository rul
   assert.equal(ignores(false, { HOME: bare }, nested), false, 'nothing of the person\'s to escape with: every rule applies');
   for (const [readOnly, env] of [[false, { HOME: person }], [true, { HOME: bare }]]) assert.throws(() => codexRoleArgs(readOnly, 'subscription', env, nested), /\.codex rules/);
   assert.throws(() => codexArgs(['exec', '--cd', nested, '-'], { HOME: bare }), /\.codex rules/, 'the folder the run is pointed at');
+  assert.throws(() => codexArgs(['--cd', d, 'exec', '--cd', nested, '-'], { HOME: bare }), /\.codex rules/, 'the last --cd wins');
   if (process.platform !== 'win32') { symlinkSync(nested, join(d, 'link')); assert.throws(() => codexRoleArgs(false, 'subscription', { HOME: person }, join(d, 'link')), /\.codex rules/); }
 });
 

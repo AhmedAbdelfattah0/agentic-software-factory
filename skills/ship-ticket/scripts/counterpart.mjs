@@ -51,8 +51,8 @@ export function counterpartEnv(provider, base = process.env, { cli = null } = {}
 export function codexArgs(args, env) {
   const at = args.findIndex((a) => a === 'exec' || a === 'e');
   if (at === -1) return args;
-  const cd = args.findIndex((a) => a === '-C' || a === '--cd');
-  const target = cd === -1 ? args.find((a) => a.startsWith('--cd='))?.slice(5) : args[cd + 1];
+  // the last one wins, as in Codex
+  const target = args.flatMap((a, i) => (a === '-C' || a === '--cd' ? [args[i + 1]] : a.startsWith('--cd=') ? [a.slice(5)] : [])).at(-1);
   return [...args.slice(0, at + 1), ...codexRoleArgs(true, 'subscription', env, resolve(target ?? '.')), ...args.slice(at + 1)];
 }
 

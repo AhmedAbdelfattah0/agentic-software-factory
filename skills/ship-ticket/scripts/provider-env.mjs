@@ -4,7 +4,7 @@
  * .cmd/.bat shim resolution. Moved out of carrier.mjs unchanged (re-exported there). Node built-ins only.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -91,7 +91,9 @@ function codexRuleArgs(readOnly, codexHome, workdir) {
   try { d = workdir && realpathSync(workdir); } catch { /* no such folder: the launch itself refuses it */ }
   for (; d; d = dirname(d)) {
     repository ||= hasRules(join(d, '.codex', 'rules'));
-    if (existsSync(join(d, '.git')) || d === dirname(d)) break;
+    // the repository's top: a `.git` file (a linked worktree) or folder with a HEAD; Codex walks past any other
+    const marker = join(d, '.git');
+    if (existsSync(join(marker, 'HEAD')) || statSync(marker, { throwIfNoEntry: false })?.isFile() || d === dirname(d)) break;
   }
   // a relative CODEX_HOME is read from the agent's folder
   const person = codexHome ? hasRules(resolve(workdir ?? '.', codexHome, 'rules')) : false;
