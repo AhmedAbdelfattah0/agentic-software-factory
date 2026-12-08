@@ -1,0 +1,145 @@
+/**
+ * ASTF-197 (BRD 6.2, 7.1-7.3): init corrects an approved §3a surface that no node writes, as a recorded ASTF-133 deviation bound to
+ * the approved objective. The plan, START, the DAG bytes and their digests are untouched; what a deviation may never name still
+ * refuses. Driven through the real engine and the real supervisor tick.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { POSIX, fixture, passReview, primaryReview, runStateEvents, BEGIN } from './engine-test-fixture.mjs';
+import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
+import { groupAlive } from './engine-io.mjs';
+import * as SP from './security-plan.mjs';
+
+const SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
+const J = JSON.stringify;
+const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
+const initFails = (r, re) => { assert.equal(r.status, 1, r.stdout + r.stderr); assert.match(r.stderr, re); };
+const CATALOG = SP.loadCatalog();
+const BOOLS = Object.entries(CATALOG.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+const SPEC = 'spec/sec.test.mjs';
+const OUTSIDE = 'lib/orders.ts'; // nodes write spec/ and src/ only
+const specText = (ids) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
+  + `for (const id of ${J(ids)}) test(id, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
+const digestOf = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+function secFx(t, { surfacePath = OUTSIDE, config = {}, impl = {}, narrative, modelMap = {} } = {}) {
+  const sel = SP.selectControls(CATALOG, { security_policy: 2,
+    surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: surfacePath, principals: ['service'] }],
+    facts: Object.fromEntries(BOOLS.map((k) => [k, false])), evidence: Object.fromEntries(BOOLS.map((k) => [k, 'src/orders.ts:handler'])) });
+  assert.equal(sel.ok, true, J(sel));
+  const cov = sel.pairs.map((p) => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SPEC, name: p.pair_id }] }));
+  const ids = cov.map((c) => `${c.boundary}:${c.control}`);
+  const fx = fixture(t, { commit: true, narrativeExtra: (narrative ? narrative(sel) : SP.renderSection3a(sel)) + '\n\n',
+    config: { width: 1, modelMap, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' } },
+      securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...config },
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap((c) => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'], ...impl }],
+    behaviour: { api: { write: { [SPEC]: specText(ids) } }, impl: { write: { 'src/impl.txt': 'done', [OUTSIDE]: 'export const orders = 1;\n' } } } });
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
+  return Object.assign(fx, { ids, g });
+}
+const initOf = (fx) => fx.cli('init', { dag: fx.dagFile });
+const narrativeOf = (fx) => readFileSync(fx.planFile, 'utf8').split(BEGIN)[0];
+
+test('ASTF-197: init adds an approved surface no node writes to the implementation node as a recorded deviation; approval and DAG are untouched', { skip: SKIP }, (t) => {
+  const fx = secFx(t);
+  const before = { dag: digestOf(fx.dagFile), narrative: narrativeOf(fx), start: runStateEvents(fx.planFile).find((e) => e.event === 'START') };
+  ok(initOf(fx), 'init');
+  const S = fx.readState();
+  assert.equal(S.deviations.length, 1);
+  const [d] = S.deviations;
+  assert.deepEqual([d.actor, d.authorized_by, d.node, d.paths, d.objective], ['factory', 'factory:init', 'impl', [OUTSIDE], S.plan_digest]);
+  assert.deepEqual(S.nodes.impl.writes, ['src', OUTSIDE]);
+  assert.deepEqual(S.nodes.api.writes, ['spec'], 'the RED node never gets implementation code');
+  assert.equal(digestOf(fx.dagFile), before.dag);
+  assert.equal(S.dag_digest, `sha256:${before.dag}`);
+  assert.equal(narrativeOf(fx), before.narrative);
+  assert.deepEqual(runStateEvents(fx.planFile).find((e) => e.event === 'START'), before.start);
+  ok(fx.cli('resume'), 'the original approval still binds');
+});
+
+test('ASTF-197: the corrected run builds, keeps the surface\'s security obligations, and one review covers the correction', { skip: SKIP }, (t) => {
+  const fx = secFx(t);
+  ok(initOf(fx));
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'api' }), 'RED');
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}), 'no REAPPROVAL: the corrected path is inside the Design Contract');
+  const cand = fx.candidate();
+  const rows = [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...fx.ids.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: SPEC }))];
+  const review = (extra) => ({ ...passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: rows }) }), ...extra });
+  const without = fx.gate('review', review({}));
+  assert.equal(without.status, 2, without.stdout);
+  assert.match(without.stdout, /deviation/);
+  const id = fx.readState().deviations[0].id;
+  ok(fx.gate('review', review({ deviation_rows: [{ id, outcome: 'PASS', evidence: `${OUTSIDE}:1` }] })), 'review');
+  ok(fx.gate('ship-ready', {}), 'ship-ready needs no further review of the correction');
+});
+
+test('ASTF-197: a surface path a deviation may never name still refuses, and nothing is written', { skip: SKIP }, (t) => {
+  for (const [name, over, code] of [
+    ['plan artifacts', { surfacePath: '.specs/plans/other.ts' }, /deviation_path_protected/],
+    ['a git directory', { surfacePath: 'lib/.git/hooks.ts' }, /deviation_path_protected/],
+    ['a pinned exclusion', { surfacePath: 'session-log.md' }, /deviation_path_protected/],
+    ['another owner\'s path', { impl: { othersOwned: ['lib'] } }, /deviation_path_protected/],
+    ['a directory', { surfacePath: 'docs' }, /deviation_invalid/],
+  ]) {
+    const fx = secFx(t, over);
+    initFails(initOf(fx), /run-engine: security_pairs_mismatch:/);
+    initFails(initOf(fx), code);
+    assert.notEqual(fx.cli('status').status, 0, `${name}: no state`);
+  }
+});
+
+test('ASTF-197: a changed approval is never a correction (edited narrative, rebound DAG, forged records)', { skip: SKIP }, (t) => {
+  const edited = secFx(t);
+  writeFileSync(edited.planFile, 'Also add refunds.\n' + readFileSync(edited.planFile, 'utf8'));
+  initFails(initOf(edited), /approval_mismatch/);
+
+  const rebound = secFx(t);
+  writeFileSync(rebound.dagFile, readFileSync(rebound.dagFile, 'utf8').replace('"src"', '"src",\n        "billing"'));
+  initFails(initOf(rebound), /dag_unbound/);
+
+  const forged = secFx(t);
+  const plan = readFileSync(forged.planFile, 'utf8');
+  writeFileSync(forged.planFile, plan.replace(BEGIN, `${BEGIN}\n- ${J({ run_id: 'run-1', event: 'DEVIATION_RECORDED', node: 'impl', paths: ['billing/pay.ts'], authorized_by: 'owner' })}`));
+  const r = initOf(forged);
+  if (r.status === 0) assert.deepEqual(forged.readState().nodes.impl.writes, ['src', OUTSIDE], 'a plan line grants nothing');
+  else assert.match(r.stderr, /run_state_malformed/);
+});
+
+test('ASTF-197: preflight still refuses the same plan before approval', { skip: SKIP }, async (t) => {
+  const fx = secFx(t);
+  const engine = await fx.engine();
+  await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'security_pairs_mismatch');
+});
+
+test('ASTF-197: the supervisor initializes the corrected plan and builds it with no owner step', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const fx = secFx(t, { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' } });
+  const dagRel = '.specs/plans/T-1.dag.json';
+  writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile));
+  appendFileSync(join(fx.repo, '.git', 'info', 'exclude'), '\n.specs/\n');
+  fx.g('add', '-A', '-f'); fx.g('commit', '-q', '-m', 'dag');
+  const branch = fx.g('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+  const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'W-I', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [CODEX_ROUTE],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch, deps: [], dep_mode: 'merged', resources: [], dag: dagRel }] };
+  const D = 'sha256:' + '3'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: () => ({ file: process.execPath, args: ['-e', ''], shell: false }) };
+  const o = { manifestPath: join(fx.root, 'W-I.wave.json'), stateDir: join(fx.root, 'journal') };
+  const journal = () => JSON.parse(readFileSync(join(o.stateDir, 'W-I', 'journal.json'), 'utf8'));
+  const settle = async () => {
+    for (const x of Object.values(journal().ops)) while (x.pgid && groupAlive(x.pgid, process.platform) && !existsSync(x.files.envelope)) await new Promise((r) => setTimeout(r, 50));
+  };
+  for (let i = 0; i < 4; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await settle(); }
+  const ops = Object.values(journal().ops);
+  assert.equal(ops.filter((x) => x.op === 'init').length, 1, J(ops.map((x) => [x.op, x.result?.outcome, x.result?.cause])));
+  assert.ok(ops.some((x) => x.op === 'drive'), J(ops.map((x) => x.op)));
+  const S = fx.readState();
+  assert.deepEqual([S.deviations?.[0]?.authorized_by, S.deviations?.[0]?.paths], ['factory:init', [OUTSIDE]]);
+});

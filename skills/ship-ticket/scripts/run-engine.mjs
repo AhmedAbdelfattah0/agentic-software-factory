@@ -437,7 +437,7 @@ async function deliver(E) {
  * Contract (designContract of the DAG nodes, matched by reassess itself: else the first gate reassess ends in
  * a permanent REAPPROVAL; security_pairs_mismatch naming the path).
  */
-async function bindSecurity(ctx, config, nodes, start, text, narrative) {
+async function bindSecurity(ctx, config, nodes, start, text, narrative, { correct = false } = {}) {
   if (config.securityPolicy === undefined) {
     if (!legacyApproval(start)) throw coded('security_policy_required', 'a run approved after the security policy cutoff needs config.securityPolicy 2 with catalogDigest and controlCoverage');
     return;
@@ -460,8 +460,61 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative) {
   // Fail closed: an approved block reassess cannot reassess would bind here and refuse at the first gate.
   if (!res.ok) throw coded('security_pairs_mismatch', `the approved §3a security-plan block cannot be reassessed (${res.code}): ${(res.reasons ?? []).join('; ')}`);
   const outside = res.reapproval_basis.filter(b => b.kind === 'out-of-plan-path').map(b => b.path);
+  // ASTF-197: init only. Each such path is a surface the approved narrative names, so it joins a node's write set as a recorded
+  // deviation; every check above and below then runs again on those write sets.
+  if (outside.length && correct) {
+    const corrections = surfaceCorrections(outside, block, config, nodes);
+    const widened = nodes.map(n => ({ ...n, writes: [...n.writes, ...(corrections.find(c => c.node === n.id)?.paths ?? [])] }));
+    await bindSecurity(ctx, config, widened, start, text, narrative);
+    return corrections;
+  }
   if (outside.length) throw coded('security_pairs_mismatch', `the approved §3a surface path(s) ${outside.join(', ')} lie outside every node's writes (the Design Contract); re-plan and re-approve`);
   if (block.policy === 3) await bindObligations(sp, cat, block, nodes, ctx.repoRoot, config);
+  return [];
+}
+
+/**
+ * ASTF-197: which node writes each approved §3a surface path that no node writes: an implementation node (no redSpecs, so a
+ * spec-writing node never gets the code it must see fail) that covers the surface's boundary or follows the node that does, the one
+ * writing closest to the path, else the first in DAG order. recordDeviation judges the path itself (protected, directory, owned).
+ */
+function surfaceCorrections(paths, block, config, nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const follows = (n, ids) => ids.has(n.id) || (n.deps ?? []).some(d => follows(byId.get(d), ids));
+  const near = (n, path) => Math.max(0, ...n.writes.map(w => { const a = w.split('/'), b = path.split('/'); let i = 0; while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++; return i; }));
+  const out = [];
+  for (const path of paths) {
+    const boundaries = block.surfaces.filter(s => s.path.replace(/^\.\//, '') === path).map(s => s.boundary_id);
+    const covering = new Set((config.controlCoverage ?? []).filter(p => boundaries.includes(p.boundary)).map(p => p.node));
+    const builds = nodes.filter(n => !n.redSpecs?.length), linked = builds.filter(n => follows(n, covering));
+    const pool = linked.length ? linked : builds.length ? builds : nodes;
+    const node = pool.reduce((best, n) => (near(n, path) > near(best, path) ? n : best)).id;
+    const c = out.find(x => x.node === node) ?? out[out.push({ node, paths: [], boundaries: [] }) - 1];
+    c.paths.push(path);
+    c.boundaries.push(...boundaries.filter(b => !c.boundaries.includes(b)));
+  }
+  return out;
+}
+
+/**
+ * ASTF-197 (BRD 6.2, 7.1-7.3): record init's technical corrections as ASTF-133 deviations bound to the approved objective, in the
+ * commit that creates the state. The plan, START, the DAG bytes and their digests are untouched. A path a deviation may never name
+ * refuses the whole init, nothing written.
+ */
+function recordCorrections(E, corrections, objective) {
+  for (const c of corrections) {
+    const out = recordDeviation(E, { id: `init-${c.node}`.slice(0, 51) + '-' + sha(c.paths.join('\n')).slice(-12), objective, authorized_by: 'factory:init', node: c.node, paths: c.paths,
+      reason: `${c.paths.join(', ')}: approved §3a surface(s) of ${c.boundaries.join(', ')} that no node of the approved DAG writes; added to node ${c.node} at init so the approved plan can run` },
+    { binding: [], candidate: null });
+    if (!out.ok) throw coded('security_pairs_mismatch', `the approved §3a surface path(s) ${c.paths.join(', ')} lie outside every node's writes and cannot be added (${out.code}): ${out.reasons.join('; ')}`);
+  }
+}
+
+/** ASTF-165: every mandatory check has a source, or a formatted runner an added verification can use (preflight and init). */
+function requireCheckSources(config) {
+  if (config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => config.securityChecks?.[c])
+    && !Object.values(config.testCommands ?? {}).some(e => e.format))
+    throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
 }
 
 /** File-shaped DAG writes (a basename with an extension): the plan-time paths the surface inventory checks, path-only (L4: lines, extensionless and directory writes are checked at reassess, within its limits). */
@@ -522,6 +575,7 @@ export async function preflight(ctx) {
   const b = text.indexOf(BEGIN), e = text.indexOf(END);
   const narrative = b >= 0 && e > b ? text.slice(0, b) + text.slice(e) : text;
   await bindSecurity(ctx, dag.config, dag.nodes, null, text, narrative);
+  requireCheckSources(dag.config);
   const sp = await securityPlan();
   const block = sp.parsePlanSecurityBlock(text);
   const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx)), block);
@@ -666,7 +720,7 @@ async function initLocked(ctx, placement) {
     let dag = validateEngineDag({ ...doc, config: asWritten ? doc.config : defaults.config }, { ticket: ctx.ticket }); // the admitted config
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
-    await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);
+    const corrections = await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? [];
     const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
     const obligations = dag.config.securityPolicy === 2 && (await securityPlan()).parsePlanSecurityBlock(text)?.policy === 3;
     // S-28a: trust on first use from ONE snapshot of the remote's URLs (engine-identity.mjs bindIdentity): remote_ambiguous, or
@@ -700,9 +754,7 @@ async function initLocked(ctx, placement) {
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
     // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
-    if (dag.config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => dag.config.securityChecks?.[c])
-      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
-      throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
+    requireCheckSources(dag.config);
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
@@ -731,6 +783,7 @@ async function initLocked(ctx, placement) {
       if (pin.local !== undefined && pin.local !== pin.base.merge_base)
         note(E.S, 'BASE_LOCAL_DIVERGED', { advisory: true, ref: dag.config.base, expected: pin.base.merge_base, observed: pin.local });
     }
+    recordCorrections(E, corrections, digest);
     E.observe(); // no attempt exists yet: every authority line present at init is trusted
     conflict(); // S1 (Codex 3): revalidated under the reservation lock right before publication
     await E.commit();

@@ -594,6 +594,15 @@ START. Digests are written `sha256:<hex>` (the skill's form); the legacy
 (`run_mismatch`) and both digests (`approval_mismatch`, `dag_mismatch`); a mismatch
 mutates nothing.
 
+**A technical refusal after approval is corrected, not re-approved.** When the approved
+§3a block names a surface no node writes, `init` adds that exact path to one
+implementation node's write set and records an ASTF-133 deviation
+(`authorized_by: factory:init`) in the commit that creates the state. The plan, START,
+the DAG bytes and both digests stay as approved; the review rules on the deviation like
+any other. A path a deviation may never name (a candidate exclusion, a plan root, a git
+directory, another owner's path, a directory) still refuses. Never edit the DAG or the
+plan to answer an `init` refusal. `preflight` still refuses before approval.
+
 **Authority classes (ASTF-133, B-08).** `init` records `authority_model: 2`. `authorized_by` is then a
 recorded declaration from a closed vocabulary (engine-authority.mjs `ACTOR`: `owner` or `factory`,
 optionally `:<detail>`), not proof of identity: whether a line is authority at all stays the trust rule's
