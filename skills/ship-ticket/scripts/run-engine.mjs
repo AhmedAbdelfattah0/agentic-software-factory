@@ -51,7 +51,7 @@ import { redChanges, invalidateRed } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
 import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
-import { defaultRecovery, suppliedPin, sameFileAt } from './engine-base-read.mjs';
+import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -62,7 +62,7 @@ import { debateEvidence } from './brief.mjs';
 import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
+import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
@@ -453,13 +453,13 @@ async function deliver(E) {
  * Contract (designContract of the DAG nodes, matched by reassess itself: else the first gate reassess ends in
  * a permanent REAPPROVAL; security_pairs_mismatch naming the path).
  */
-async function bindSecurity(ctx, config, nodes, start, text, narrative) {
+async function bindSecurity(ctx, config, nodes, start, text, narrative, { correct = false } = {}) {
   if (config.securityPolicy === undefined) {
     if (!legacyApproval(start)) throw coded('security_policy_required', 'a run approved after the security policy cutoff needs config.securityPolicy 2 with catalogDigest and controlCoverage');
     return;
   }
   const sp = await securityPlan();
-  const cat = sp.loadCatalog(catalogOptions(ctx));
+  const cat = sp.loadCatalog(catalogOptions(ctx, start ? config : undefined)); // preflight (no START): the installed catalog only
   if (!cat.ok) throw coded('catalog_unavailable', `${cat.code}: ${(cat.reasons ?? []).join('; ')}`);
   if (cat.digest !== config.catalogDigest) throw coded('catalog_unavailable', `config.catalogDigest ${config.catalogDigest} is not the installed catalog ${cat.digest}; re-select and re-approve`);
   const known = new Set(cat.catalog.controls.map(c => c.id));
@@ -476,8 +476,71 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative) {
   // Fail closed: an approved block reassess cannot reassess would bind here and refuse at the first gate.
   if (!res.ok) throw coded('security_pairs_mismatch', `the approved §3a security-plan block cannot be reassessed (${res.code}): ${(res.reasons ?? []).join('; ')}`);
   const outside = res.reapproval_basis.filter(b => b.kind === 'out-of-plan-path').map(b => b.path);
+  // ASTF-197: init only. Each such path is a surface the approved narrative names, so it joins a node's write set as a recorded
+  // deviation; every check above and below then runs again on those write sets.
+  if (outside.length && correct) {
+    const corrections = surfaceCorrections(outside, block, config, nodes);
+    const widened = nodes.map(n => ({ ...n, writes: [...n.writes, ...(corrections.find(c => c.node === n.id)?.paths ?? [])] }));
+    await bindSecurity(ctx, config, widened, start, text, narrative);
+    return corrections;
+  }
   if (outside.length) throw coded('security_pairs_mismatch', `the approved §3a surface path(s) ${outside.join(', ')} lie outside every node's writes (the Design Contract); re-plan and re-approve`);
   if (block.policy === 3) await bindObligations(sp, cat, block, nodes, ctx.repoRoot, config);
+  return [];
+}
+
+/**
+ * ASTF-197: which node writes each approved §3a surface path that no node writes: an implementation node (BUILD with no redSpecs,
+ * so a spec-writing node never gets the code it must see fail, whenever the DAG has such a node) that covers the surface's boundary or follows the node that does, the one
+ * writing closest to the path, else the first in DAG order. recordDeviation judges the path itself (protected, directory, owned).
+ */
+function surfaceCorrections(paths, block, config, nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const follows = (n, ids, seen) => { if (!seen.has(n.id)) seen.set(n.id, ids.has(n.id) || (n.deps ?? []).some(d => follows(byId.get(d), ids, seen))); return seen.get(n.id); };
+  const near = (n, path) => Math.max(0, ...n.writes.map(w => { const a = w.split('/'), b = path.split('/'); let i = 0; while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++; return i; }));
+  const out = [];
+  for (const path of paths) {
+    const boundaries = block.surfaces.filter(s => s.path.replace(/^(\.\/)+/, '') === path).map(s => s.boundary_id);
+    const covering = new Set((config.controlCoverage ?? []).filter(p => boundaries.includes(p.boundary)).map(p => p.node));
+    const builds = nodes.filter(n => !n.redSpecs?.length && (n.phase ?? 'BUILD') === 'BUILD'), seen = new Map();
+    const linked = builds.filter(n => follows(n, covering, seen));
+    const coding = nodes.filter(n => (n.phase ?? 'BUILD') === 'BUILD');
+    const pool = linked.length ? linked : builds.length ? builds : coding.length ? coding : nodes;
+    const node = pool.reduce((best, n) => (near(n, path) > near(best, path) ? n : best)).id;
+    const c = out.find(x => x.node === node) ?? out[out.push({ node, paths: [], boundaries: [] }) - 1];
+    c.paths.push(path);
+    c.boundaries.push(...boundaries.filter(b => !c.boundaries.includes(b)));
+  }
+  return out;
+}
+
+/**
+ * ASTF-197 (BRD 6.2, 7.1-7.3): record init's technical corrections as ASTF-133 deviations bound to the approved objective, in the
+ * commit that creates the state. The plan, START, the DAG bytes and their digests are untouched. A path a deviation may never name
+ * refuses the whole init, nothing written.
+ */
+function recordCorrections(E, corrections, objective) {
+  for (const c of corrections) {
+    const out = recordDeviation(E, { ...c, objective, authorized_by: 'factory:init' }, { binding: [], candidate: null, statement: true });
+    if (!out.ok) throw coded(c.paths.length ? 'security_pairs_mismatch' : out.code, `the init correction ${c.id}${c.paths.length ? ` (${c.paths.join(', ')}, outside every node's writes)` : ''} cannot be recorded (${out.code}): ${out.reasons.join('; ')}`);
+  }
+}
+/** The deviation of one surfaceCorrections entry. */
+const surfaceDeviation = ({ node, paths, boundaries }) => ({ id: `init-${node}`.slice(0, 51) + '-' + sha(paths.join('\n')).slice(-12), node, paths,
+  reason: `${paths.join(', ')}: approved §3a surface(s) of ${boundaries.join(', ')} that no node of the approved DAG writes; added to node ${node} at init so the approved plan can run` });
+
+const LOCKFILES = [['package-lock.json', 'npm', ['ci']], ['npm-shrinkwrap.json', 'npm', ['ci']], ['pnpm-lock.yaml', 'pnpm', ['install', '--frozen-lockfile']], ['yarn.lock', 'yarn', ['install', '--frozen-lockfile']]];
+/** ASTF-197: the setup steps of a fresh checkout of the base (what RED prepares), from the lockfile committed there. */
+export function lockfileSetup(repoRoot, base) {
+  const found = LOCKFILES.find(([file]) => hasFileAt(repoRoot, file, base));
+  return found ? [{ cmd: found[1], args: found[2] }] : [];
+}
+
+/** ASTF-165: every mandatory check has a source, or a formatted runner an added verification can use (preflight and init). */
+function requireCheckSources(config) {
+  if (config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => config.securityChecks?.[c])
+    && !Object.values(config.testCommands ?? {}).some(e => e.format))
+    throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
 }
 
 /** File-shaped DAG writes (a basename with an extension): the plan-time paths the surface inventory checks, path-only (L4: lines, extensionless and directory writes are checked at reassess, within its limits). */
@@ -543,6 +606,7 @@ export async function preflight(ctx) {
   const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx)), block);
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
+  requireCheckSources(dag.config); // after the stage rules, as init orders them
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
   // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run follows its base (succession declared, or supplied by init) and can run RED declares
   // how a checkout of its base is prepared for RED (the one predicate, lib/red-environment.mjs); init applies it only to a START after
@@ -661,8 +725,12 @@ async function initLocked(ctx, placement) {
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
     validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
-    // ASTF-135 (D2): the RED-environment rule of preflight, for a plan approved after it existed (earlier ones run as approved)
-    if (redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)) throw coded('red_environment_required', REDENV_ADVICE);
+    // ASTF-135 (D2) / ASTF-197: preflight refuses a RED-capable plan that follows its base with no declared RED environment. Once such a
+    // plan is approved, init supplies the environment in the effective config (the lockfile's frozen install, else none), so base
+    // following, RCA, RED and every other check stay. A setup that does not suffice makes RED refuse, never pass. Recorded below.
+    let unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)
+      ? { setup: [] } : null; // its steps are read from the pinned base below
+    if (unprepared) doc = { ...doc, config: { ...doc.config, redEnvironment: unprepared } };
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
     let defaults = defaultRecovery(ctx.repoRoot, doc, E.P.placement);
@@ -682,7 +750,11 @@ async function initLocked(ctx, placement) {
     let dag = validateEngineDag({ ...doc, config: asWritten ? doc.config : defaults.config }, { ticket: ctx.ticket }); // the admitted config
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
-    await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);
+    const corrections = (await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? []).map(surfaceDeviation);
+    const anchor = (dag.nodes.find(n => n.redSpecs?.length) ?? dag.nodes[0]).id;
+    const kept = dag.config.securityPolicy === 2 ? storedCatalog(ctx.repoRoot, ctx.ticket, dag.config.catalogDigest) : null;
+    if (kept && (await securityPlan()).loadCatalog(catalogOptions(ctx)).digest !== dag.config.catalogDigest) corrections.push({ id: 'init-approved-catalog', node: anchor, paths: [],
+      reason: `the installed control catalog changed after approval: this run reads the approved catalog ${dag.config.catalogDigest}, so its security obligations are exactly the approved ones` });
     const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
     const obligations = dag.config.securityPolicy === 2 && (await securityPlan()).parsePlanSecurityBlock(text)?.policy === 3;
     // S-28a: trust on first use from ONE snapshot of the remote's URLs (engine-identity.mjs bindIdentity): remote_ambiguous, or
@@ -704,6 +776,12 @@ async function initLocked(ctx, placement) {
       }
       if (defaults.skipped === null) { dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); pin = supplied ?? pin; }
     }
+    if (unprepared) { // the commit RED prepares: the pinned merge base, else the named base when the pin was skipped
+      unprepared = { setup: lockfileSetup(ctx.repoRoot, pin?.base.merge_base ?? namedBase(dag.config) ?? 'HEAD') };
+      dag = { ...dag, config: { ...dag.config, redEnvironment: unprepared } };
+      corrections.push({ id: 'init-red-environment', node: anchor, paths: [],
+        reason: `the approved DAG declares no config.redEnvironment: init prepares RED's base checkout with ${unprepared.setup.length ? unprepared.setup.map(s => [s.cmd, ...s.args].join(' ')).join('; ') : 'no setup step (no lockfile)'}` });
+    }
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
     if (debate.errors.length) throw coded(debate.errors[0].code, debate.errors.map((e) => e.message).join('; '));
@@ -716,9 +794,7 @@ async function initLocked(ctx, placement) {
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
     // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
-    if (dag.config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => dag.config.securityChecks?.[c])
-      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
-      throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
+    requireCheckSources(dag.config);
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
@@ -749,6 +825,7 @@ async function initLocked(ctx, placement) {
       if (pin.local !== undefined && pin.local !== pin.base.merge_base)
         note(E.S, 'BASE_LOCAL_DIVERGED', { advisory: true, ref: dag.config.base, expected: pin.base.merge_base, observed: pin.local });
     }
+    recordCorrections(E, corrections, digest);
     E.observe(); // no attempt exists yet: every authority line present at init is trusted
     conflict(); // S1 (Codex 3): revalidated under the reservation lock right before publication
     await E.commit();

@@ -163,6 +163,7 @@ export function defaultRecovery(root, doc, placement) {
  * ASTF-135: whether the file `path` is the same at commits `a` and `b` (the same blob, or absent at both). Hardened reads only.
  * Used for the test-kinds declaration of an earlier approval: a supplied pin is applied only where it reads what admission read.
  */
+export const hasFileAt = (root, path, ref) => underHardenedGit(() => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`]).status === 0);
 export function sameFileAt(root, path, a, b) {
   return underHardenedGit(() => {
     const blob = (ref) => { const r = authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`]); return r.status === 0 ? r.stdout.trim() : null; };

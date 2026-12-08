@@ -159,7 +159,7 @@ process.stdout.write(JSON.stringify(r.out));
     }
     return existsSync(killed);
   };
-  return { fx, o, deps, opts, J, S, art, ops, run, land, read, killTick, wt, wtGit, wtSha, candidate };
+  return { fx, o, deps, opts, manifest, J, S, art, ops, run, land, read, killTick, wt, wtGit, wtSha, candidate };
 }
 
 const reviewOp = (J, rx) => Object.values(J.ops).find((x) => x.op === 'review.primary' && (!rx || x.gen === rx || x.op_id.endsWith(`:${rx}`)));
@@ -270,6 +270,52 @@ test('ASTF-135 scenario 4: drift AFTER review and verification: SHIP_READY is re
   assert.deepEqual([done.local_proof.base_commit, Number.isInteger(done.succession.generations[0].renewed.local_proof), done.succession.generations[0].renewed.review], [tip, true, 'rx-g1']);
   assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
   assert.equal(w.J().blocked['T-1'], undefined);
+});
+
+/** A SHIP_READY run whose base then moves and breaks the repository's own check; ticks until the Factory has recorded its correction deviation. */
+async function brokenByBase(t) {
+  // once main carries docs/rule.txt, the task's file must satisfy it
+  const CHECK = { cmd: process.execPath, args: ['-e', "const fs=require('fs');if(fs.existsSync('docs/rule.txt')&&!fs.readFileSync('src/a.txt','utf8').includes('rule')){console.log('not ok 1 - rule');process.exit(1)}"] };
+  const w = driftWave(t, { publication: 'pull_request', config: { testCommands: { proof: CHECK, unit: CHECK } } });
+  const first = passingReview(w, 'original', 'rx-1', { cand: predicted(w, { 'src/a.txt': 'a1\n' }) });
+  await w.run(() => Boolean(w.S().ship_ready), 40);
+  const tip = w.land({ 'docs/rule.txt': 'every a.txt names the rule\n' });
+  await w.run((J) => (w.S().deviations ?? []).length > 0 || Boolean(J.blocked['T-1']), 40);
+  const dev = w.S().deviations[0].id;
+  w.fx.behave({ unknown: { write: { 'src/a.txt': 'a1 rule\n' } } }); // the supervisor's own correction brief carries no NODE= line
+  const cand = predicted(w, { 'src/a.txt': 'a1 rule\n' });
+  passingReview(w, 'original', 'rx-g2', { cand, rows: [{ id: dev, outcome: 'PASS', evidence: 'src/a.txt satisfies the rule' }] });
+  return { w, first, tip, cand, dev };
+}
+
+test('ASTF-203: a check broken by the moved base is corrected after the base generation: the correction is re-recorded, re-proved and reviewed on the corrected candidate; stale evidence never ships; an independent ticket keeps running', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w, first, tip, cand } = await brokenByBase(t);
+  const other = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, candidateExclusions: ['.specs/plans/T-2.md', 'session-log.md'], testCommands: { proof: PASS_CMD, unit: PASS_CMD } } });
+  const sh = (...a) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: other.repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  writeFileSync(join(other.repo, '.specs', 'plans', 'T-2.md'), readFileSync(other.planFile));
+  writeFileSync(join(other.repo, '.specs', 'plans', 'T-2.dag.json'), readFileSync(other.dagFile));
+  sh('add', '-A'); sh('commit', '-q', '-m', 'T-2 base');
+  w.manifest.heavy_slots = 2;
+  w.manifest.tickets.push({ key: 'T-2', plan: '.specs/plans/T-2.md', run_id: 'run-1', worktree: other.repo, branch: sh('rev-parse', '--abbrev-ref', 'HEAD'), deps: [], dep_mode: 'merged', resources: [], dag: '.specs/plans/T-2.dag.json' });
+  await w.run((J) => Boolean(w.S().ship_ready) || Boolean(J.blocked['T-1']), 40);
+  const done = w.S();
+  assert.equal(w.J().blocked['T-1'], undefined);
+  assert.deepEqual(done.succession.generations.map((g) => [g.kind, g.renewed.review]), [['base', null], ['correction', 'rx-g2']], "the base generation's review never ran; the correction's did");
+  assert.equal(reviewOp(w.J(), 'rx-g1'), undefined);
+  assert.deepEqual(done.review_chain.map((r) => [r.candidate_id, r.outcome]), [[first, 'PASS'], [cand, 'PASS']], 'the old review is history; the corrected candidate has its own');
+  assert.deepEqual([done.ship_ready.candidate_id, done.local_proof.candidate_id, done.local_proof.base_commit], [cand, cand, tip]);
+  assert.ok(w.ops().some((x) => x.ticket === 'T-2' && x.op === 'drive' && x.result?.outcome === 'ran'), 'the independent ticket was built meanwhile');
+  assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
+});
+
+test('ASTF-203: a change no recorded work explains is never adopted into a new generation: nothing is reviewed into SHIP_READY', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w } = await brokenByBase(t);
+  await w.run(() => Boolean(w.S().deviations[0].bound), 40);
+  writeFileSync(join(w.wt, 'src', 'a.txt'), 'a1 rule, then an unrecorded edit\n');
+  await w.run((J, out) => out.tickets?.['T-1']?.parked === 'gate_refused' || Boolean(J.blocked['T-1']), 40);
+  const S = w.S();
+  assert.deepEqual([S.succession.generations.map((g) => g.kind), S.ship_ready, S.review_chain.length], [['base'], undefined, 1]);
+  assert.equal(S.events.findLast((e) => e.type === 'GATE').code, 'stale_candidate');
 });
 
 test('ASTF-135 scenario 5: protected user work: an uncommitted change outside the approved writes that the incoming change touches, or an ignored file it would overwrite, Blocks only this ticket and nothing is written', { skip: SKIP, timeout: 600000 }, async (t) => {
@@ -1140,7 +1186,7 @@ test('ASTF-135 C3 (ship-ready path): a challenge owed after an accepted one-revi
   assert.ok(!w.S().challenges[0].source.startsWith(`${old.op_id} `), `the answer given on the old base is never recorded: ${w.S().challenges[0].source}`);
 });
 
-test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succession: preflight and wave.mjs one refuse both; init (durable placement) refuses a plan approved after the cutoff, parked and never retried as is, and runs an earlier one as approved', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succession: preflight and wave.mjs one refuse both; init (durable placement) starts a plan approved after the cutoff with the environment supplied, recorded as a deviation (ASTF-197), and runs an earlier one as approved', { skip: SKIP, timeout: 900000 }, async (t) => {
   const WAVE = join(dirname(fileURLToPath(import.meta.url)), 'wave.mjs');
   const one = (w) => spawnSync(process.execPath, [WAVE, 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', w.wt, '--branch', BRANCH, '--dag', '.specs/plans/T-1.dag.json', '--publication', 'none'], { encoding: 'utf8' });
   for (const declared of [false, true]) {
@@ -1149,10 +1195,9 @@ test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succe
     await assert.rejects(() => preflightOf(late), (e) => e.code === 'red_environment_required', `declared ${declared}: preflight`);
     const o = one(late);
     assert.deepEqual([o.status, JSON.parse(o.stdout).problems?.[0]?.code], [2, 'red_environment_required'], `declared ${declared}: wave.mjs one: ${o.stdout}`);
-    await late.run((J, out) => out.tickets?.['T-1']?.parked === 'init_refused', 4);
-    assert.deepEqual([initOp(late.J()).result.outcome, initOp(late.J()).result.cause], ['nothing_ran', 'red_environment_required'], `declared ${declared}: init after the cutoff`);
-    assert.equal(Object.values(late.J().ops).filter((x) => x.op === 'init').length, 1, 'parked: the same plan and DAG are never relaunched');
-    assert.equal(existsSync(late.fx.stateFile()), false);
+    await late.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
+    assert.deepEqual([late.S().config.succession, late.S().config.redEnvironment, late.S().deviations.map((d) => d.id)], [{ version: 1 }, { setup: [] }, ['init-red-environment']], `declared ${declared}: init after the cutoff`);
+    assert.equal(Object.values(late.J().ops).filter((x) => x.op === 'init').length, 1);
     const early = await p2Wave(t, { ...RED_RUN, startAt: '2026-12-01T00:00:00Z', config });
     await early.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
     const S = early.S();

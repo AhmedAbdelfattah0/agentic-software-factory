@@ -9,6 +9,7 @@
  *   (security_policy_required). Policy 2 -> the installed catalog loads and equals config.catalogDigest
  *   (catalog_unavailable), every control is in it (dag_invalid), the narrative carries the
  *   security-pairs line of exactly the DAG's pairs and a verified §3a block with them (security_pairs_mismatch).
+ *   ASTF-197: a block surface no node writes is added to a write set as a factory:init deviation (preflight still refuses it).
  * verifyBinding: a legacy config under a non-legacy trusted START -> judgment security_policy_required;
  *   a recorded REAPPROVAL -> judgment security_reapproval (drive and every gate stop).
  * gate reassess { classifications } (policy 2 only, else bad_input): security-plan.mjs reassess over the
@@ -189,13 +190,15 @@ test('[S13] C9 init binds the narrative pairs line and §3a block to the DAG bot
   initFails(initOf(secFx(t, { coverage: (c) => c.map((p, i) => (i ? p : { ...p, control: 'VAPT-API-99' })) })), 'dag_invalid'); // control not in the catalog
 });
 
-test('[S39] init refuses an approved §3a surface outside every node\'s writes (security_pairs_mismatch, naming the path); its twin inside a node\'s writes binds', { skip: WIN_SKIP }, (t) => {
+test('[S39] preflight refuses an approved §3a surface outside every node\'s writes (security_pairs_mismatch, naming the path); init, after approval, records it as a deviation (ASTF-197)', { skip: WIN_SKIP }, async (t) => {
   const outside = secFx(t, { surfacePath: 'lib/orders.ts' }); // nodes write spec/ and src/ only
-  const r = outside.cli('init', { dag: outside.dagFile });
-  initFails(r, 'security_pairs_mismatch');
-  assert.match(r.stderr, /lib\/orders\.ts/, 'the message names the surface path');
+  await assert.rejects((await outside.engine()).preflight({ repoRoot: outside.repo, ticket: 'T-1', dagFile: outside.dagFile }),
+    (e) => e.code === 'security_pairs_mismatch' && /lib\/orders\.ts/.test(e.message));
+  ok(outside.cli('init', { dag: outside.dagFile }), 'the approved surface joins a write set');
+  assert.deepEqual(outside.readState().deviations.map((d) => d.paths), [['lib/orders.ts']]);
   const inside = secFx(t, { surfacePath: 'src/orders.ts' });
   ok(inside.cli('init', { dag: inside.dagFile }), 'the twin: the surface is under node impl\'s writes');
+  assert.equal(inside.readState().deviations, undefined);
 });
 
 test('[S40] init refuses an approved §3a block that reassess refuses (fail closed: security_pairs_mismatch with the reassess code); its valid twin binds', { skip: WIN_SKIP }, (t) => {
