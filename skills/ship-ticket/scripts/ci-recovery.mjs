@@ -153,7 +153,9 @@ export function correctionShape(S, paths, { exists = () => false } = {}) {
   const red = nodes.flatMap(([id, n]) => (n.redSpecs ?? []).filter((sp) => paths.some((p) => overlap(sp.file, p))).map((sp) => `${sp.file} (node ${id})`));
   if (red.length && !S?.succession) return { ok: false, code: 'ci_correction_red_spec', reason: `the correction changes RED spec(s) ${red.join(', ')}: on this run RED cannot be re-established once the implementation exists, so the owner decides` };
   const owner = (p) => nodes.find(([id, n]) => owns(S, p, n.writes ?? [], null, id))?.[0] ?? null;
-  const covered = [...new Set(paths.map(owner).filter(Boolean))];
+  const held = paths.filter(owner);
+  const one = nodes.find(([id, n]) => held.every((p) => owns(S, p, n.writes ?? [], null, id)))?.[0]; // ASTF-196: a shared path counts for either writer
+  const covered = held.length && one ? [one] : [...new Set(paths.map(owner).filter(Boolean))];
   if (covered.length > 1) return { ok: false, code: 'ci_correction_unsupported', reason: `the correction spans the write sets of nodes ${covered.join(', ')}: one corrective work item writes one node's set` };
   const outside = paths.filter((p) => !owner(p)).map((p) => [p, exists(p)]);
   const unknown = outside.filter(([, e]) => e !== true && e !== false).map(([p]) => p);

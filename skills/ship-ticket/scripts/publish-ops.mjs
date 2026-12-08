@@ -73,7 +73,7 @@ import { opId } from './supervisor-journal.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { planNarrativeDigest, proofShipBlock } from './engine-dag.mjs';
 import { runStateEvents, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
-import { deviationReadiness } from './engine-deviation.mjs'; // ASTF-133
+import { deviationReadiness, exactFor } from './engine-deviation.mjs'; // ASTF-133
 
 export const PUBLISH_SCHEMA = 'ship-ticket-publish-v1';
 export const PUBLISH_OPS = fileURLToPath(import.meta.url);
@@ -267,7 +267,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('## Objective', '', objective || NR, '');
   // ASTF-133: recorded technical deviations (engine state) are listed apart from the approved write set they joined
   const devs = (Array.isArray(S.deviations) ? S.deviations : []).filter((d) => isObj(d) && typeof d.id === 'string');
-  const added = new Set(devs.flatMap((d) => (Array.isArray(d.added) ? d.added : [])));
+  const added = exactFor({ nodes: isObj(S.nodes) ? S.nodes : {}, deviations: devs }); // ASTF-196: a planned path a deviation also names stays approved
   const writes = [...new Set(Object.values(isObj(S.nodes) ? S.nodes : {}).flatMap((n) => (Array.isArray(n?.writes) ? n.writes : [])).filter((w) => typeof w === 'string' && !added.has(w)))].sort();
   out.push('## Changes', '', `The reviewed candidate \`${X}\` on \`${target.branch}\` into \`${target.base}\` of ${target.identity}.`,
     writes.length ? `Approved write set: ${joinCapped(capList(writes.map((w) => `\`${w}\``)), ', ')}.` : `Approved write set: ${NR}.`, `Plan: \`${t.plan}\`.`);

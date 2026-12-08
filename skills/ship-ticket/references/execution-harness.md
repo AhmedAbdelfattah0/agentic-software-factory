@@ -1193,6 +1193,9 @@ A path another node writes (the same file, or inside its directory) is not refus
 after that node is done (a node already ordered after `node` is not waited for), other ready work continues, and the shared
 write is no drift of the other writer. The order is derived from engine state, so a restarted drive keeps it. A second
 spelling of a declared path (case) is `deviation_invalid`.
+An `othersOwned` entry that a node of the run writes is ordered the same way; one no node writes stays refused. Corrective work
+waits for every other unfinished writer of its shared paths, also one that depends on `node`. When the other writer runs again,
+the node that waited for it runs again after it.
 
 **`mark`** accepts only `failed->pending` (counted in the node's `retries`: telemetry, never refused by a count, D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate

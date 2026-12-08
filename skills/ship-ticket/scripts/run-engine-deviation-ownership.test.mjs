@@ -107,7 +107,9 @@ test('independent work runs while the deviating node waits, and a drive killed d
   assert.ok(await waitUntil(() => fx.readState().nodes.d.state === 'done' && fx.runs('b').length === 1, 60000), 'd finished while b still runs');
   assert.equal(fx.readState().nodes.a.state, 'pending', 'a waits for b');
   assert.equal(fx.runs('a').length, 1);
+  const exited = new Promise((r) => child.on('exit', r));
   child.kill('SIGKILL');
+  await exited; // reaped: its engine lock is a dead owner's
   const live = fx.readState().attempts.find((x) => x.node === 'b');
   process.kill(-live.pgid, 'SIGKILL');
   assert.ok(await waitUntil(() => { try { process.kill(-live.pgid, 0); return false; } catch { return true; } }, 30000));
@@ -150,4 +152,64 @@ test('corrective work on a path of an unfinished node runs after that node', { s
   assert.equal(readFileSync(join(fx.repo, shared), 'utf8'), 'from-b+fix');
   assert.equal(fx.cli('drive').status, 0);
   assert.deepEqual(['b', 'fix'].map((n) => fx.runs(n).length), [1, 1]);
+});
+
+const record = (fx, doc) => {
+  const input = join(fx.root, `${doc.id}.json`);
+  writeFileSync(input, J({ objective: fx.readState().plan_digest, authorized_by: 'factory', reason: 'needed for the objective', ...doc }));
+  return fx.cli('deviate', { input });
+};
+
+test('corrective work on a finished node waits for a writer that depends on it, which would otherwise overwrite it', { skip: WIN_SKIP, timeout: 120000 }, (t) => {
+  const shared = 'src/gen/x.txt';
+  const fx = run(t, { shared, bWrites: 'src/gen', deps: { b: { deps: ['a'] } } });
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, b: { write: { [shared]: 'from-b' } }, c: { write: { 'src/c.txt': 'c1' } }, d: { write: { 'src/d.txt': 'd1' } }, fix: { write: { [shared]: 'from-b+fix' } } });
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
+  assert.equal(record(fx, { id: 'dev-fix', node: 'a', paths: [shared], brief: fx.prompt('fix') }).status, 0);
+  fx.cli('drive', { until: 'a' });
+  assert.equal(fx.runs('fix').length, 0, 'not before b');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(readFileSync(join(fx.repo, shared), 'utf8'), 'from-b+fix');
+});
+
+test('the node that waited writes again when the writer it waited for re-runs; a scoped drive runs what it waits for', { skip: WIN_SKIP, timeout: 120000 }, (t) => {
+  const shared = 'src/gen/x.txt';
+  const fx = run(t, { shared, bWrites: 'src/gen' });
+  const behaviour = (c) => ({ a: { write: { 'src/a.txt': 'a1', [shared]: 'from-b+a' } }, b: { write: { [shared]: 'from-b' } }, c: { write: { 'src/c.txt': c } }, d: { write: { 'src/d.txt': 'd1' } } });
+  fx.behave(behaviour('c1'));
+  assert.equal(record(fx, { id: 'dev-a', node: 'a', paths: [shared] }).status, 0);
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
+  assert.equal(fx.readState().nodes.a.state, 'done');
+  assert.equal(fx.cli('drive').status, 0);
+  writeFileSync(join(fx.repo, 'src/c.txt'), 'changed outside'); // c, and b after it, run again
+  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  assert.deepEqual(states(fx.readState()), ALL_DONE);
+  assert.equal(readFileSync(join(fx.repo, shared), 'utf8'), 'from-b+a');
+  assert.deepEqual(['a', 'b'].map((n) => fx.runs(n).length), [2, 2]);
+});
+
+test('a path listed as owned by others is scheduled when a node of this run writes it, and refused when none does', { skip: WIN_SKIP, timeout: 120000 }, (t) => {
+  const fx = run(t, { shared: 'src/gen/x.txt', bWrites: 'src/gen', deps: { a: { othersOwned: ['src/gen', 'vendor'] } } });
+  fx.behave({ a: { write: { 'src/a.txt': 'a1', 'src/gen/x.txt': 'from-b+a' } }, b: { write: { 'src/gen/x.txt': 'from-b' } }, c: { write: { 'src/c.txt': 'c1' } }, d: { write: { 'src/d.txt': 'd1' } } });
+  assert.equal(record(fx, { id: 'dev-v', node: 'a', paths: ['vendor/x.js'] }).out.code, 'deviation_path_protected');
+  assert.equal(record(fx, { id: 'dev-a', node: 'a', paths: ['src/gen/x.txt'] }).status, 0);
+  const r = fx.cli('drive');
+  assert.equal(r.status, 0, r.stdout);
+  assert.deepEqual(states(fx.readState()), ALL_DONE);
+});
+
+test('ordering follows units, a live writer\'s shared change is not yet drift, and only writers ordered before are rebound', async () => {
+  const { deviationWaits, sharedRebinds, inFlightShared } = await import('./engine-deviation.mjs');
+  const node = (writes, more = {}) => ({ deps: [], writes, state: 'done', fps: Object.fromEntries(writes.map((w) => [w, 'x'])), ...more });
+  const unit = { nodes: { a: node(['src/a', 'src/b/y']), b: node(['src/b'], { deps: ['c'] }), c: node(['src/c'], { unit: 'u' }), d: node(['src/d'], { unit: 'u', deps: ['a'] }) },
+    deviations: [{ id: '1', node: 'a', added: ['src/b/y'] }] };
+  assert.deepEqual([...deviationWaits(unit)], [], 'b needs the unit, the unit needs a');
+  const S = { nodes: { a: node(['src/a', 'src/gen/x']), b: node(['src/gen']), r: { ...node(['src/r']), fps: { 'src/gen': 'x' } } }, deviations: [{ id: '1', node: 'a', added: ['src/gen/x'] }] };
+  S.nodes.a.deps = ['r'];
+  assert.deepEqual(sharedRebinds(S, 'a', ['src/gen/x']), [['b', ['src/gen']]], 'the reader r is not rebound');
+  assert.deepEqual(sharedRebinds(S, 'b', ['src/gen/x']), [], 'a waited for b: it goes stale and writes again');
+  S.attempts = [{ kind: 'node', node: 'a', status: 'launched', allowed: S.nodes.a.writes }];
+  assert.deepEqual(inFlightShared(S), ['src/gen/x']);
 });

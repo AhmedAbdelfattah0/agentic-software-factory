@@ -54,13 +54,15 @@ function canonical(d) {
 export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(readFileSync(file)).digest('hex');
 
 /** Why `p` may never be a deviation path: a pinned exclusion, a plan root, a git dir or another owner's path. Null when allowed. */
-function protectedPath(S, p) {
+function protectedPath(S, p, node) {
   const low = p.toLowerCase();
   const same = (x) => overlap(low, x.toLowerCase()); // a case-insensitive work tree names one file two ways (ASTF-197)
   if ((S.pinned_exclusions ?? []).some(same)) return 'a pinned candidate exclusion';
   if (PLAN_ROOTS.some(r => low === r || low.startsWith(r + '/'))) return 'a plan artifact root';
   if (p.split('/').some(x => x.toLowerCase() === '.git')) return 'a git directory';
-  if (Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(same))) return 'a path the approved plan names as owned by others';
+  // ASTF-196: "others" that are a node of THIS run (it writes the path) are ordered, not refused (deviationWaits)
+  const inRun = Object.entries(S.nodes).some(([id, n]) => id !== node && (n.writes ?? []).some(w => under(low, [w.toLowerCase()])));
+  if (!inRun && Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(same))) return 'a path the approved plan names as owned by others';
   return null;
 }
 
@@ -125,7 +127,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   const n = S.nodes[d.node];
   if (!n || !Object.hasOwn(S.nodes, d.node)) return no('deviation_invalid', [`node ${d.node} is not a node of this run`]);
   for (const p of d.paths) {
-    const why = protectedPath(S, p);
+    const why = protectedPath(S, p, d.node);
     if (why) return no('deviation_path_protected', [`${p} is ${why}: never a technical deviation`], { judgment_point: true });
     // a deviation names files: a directory (existing, or the parent of another node's writes) would widen a whole subtree
     let dir = false;
@@ -386,7 +388,7 @@ export function exactFor(S, node = null) {
  * widened the node's set (a named file covered by the node's directory never becomes a directory the work may write under).
  */
 export function owns(S, p, allowed, work = null, node = null) {
-  const exact = exactFor(S, node);
+  const exact = node ? exactFor(S, node) : exactPaths(S); // a repair keeps every grant exact, an inherited one included
   const named = new Set(work ? (S?.deviations ?? []).find(d => d.work === work)?.paths ?? [] : []);
   return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
 }
@@ -394,26 +396,35 @@ export function owns(S, p, allowed, work = null, node = null) {
 const clash = (a, b) => overlap(a.toLowerCase(), b.toLowerCase());
 
 /**
+ * Whether `m` cannot finish before `id` does: it needs `id`, by deps or an added wait. Needing a node of another unit needs that
+ * whole unit (a unit is verified, and its dependents released, only when all its nodes are done).
+ */
+function orderedAfter(S, m, id, waits) {
+  const seen = new Set(), todo = [m];
+  while (todo.length) {
+    const at = todo.pop(), own = S.nodes[at]?.unit;
+    const next = [...(S.nodes[at]?.deps ?? []), ...(waits.get(at) ?? [])].flatMap(x => {
+      const u = S.nodes[x]?.unit;
+      return u && u !== own ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === u) : [x];
+    });
+    for (const x of next) {
+      if (x === id) return true;
+      if (!seen.has(x)) { seen.add(x); todo.push(x); }
+    }
+  }
+  return false;
+}
+
+/**
  * ASTF-196 (BRD 7.2, 21.5): the order recorded deviations add to the DAG's, derived from engine state alone: node -> the nodes it
  * waits for. A node given a path that another node writes (the same file, or inside its directory) starts only after that node.
  * A node already ordered after it (by deps, its unit or an earlier wait) cannot be waited for: it runs later anyway.
  */
 export function deviationWaits(S) {
-  const waits = new Map(), nodes = Object.entries(S?.nodes ?? {});
-  const before = (id) => [...(S.nodes[id]?.deps ?? []), ...(waits.get(id) ?? [])];
-  const after = (m, id) => { // whether m cannot start before `id` (or a node of its unit) is done
-    const unit = S.nodes[id].unit, seen = new Set(), todo = [m];
-    while (todo.length) {
-      for (const x of before(todo.pop())) {
-        if (x === id || (unit && S.nodes[x]?.unit === unit && S.nodes[m].unit !== unit)) return true;
-        if (!seen.has(x)) { seen.add(x); todo.push(x); }
-      }
-    }
-    return false;
-  };
+  const waits = new Map();
   for (const d of S?.deviations ?? []) for (const p of d.added ?? []) {
-    for (const [m, x] of nodes) {
-      if (m === d.node || x.state === 'cancelled' || !(x.writes ?? []).some(w => clash(w, p)) || after(m, d.node)) continue;
+    for (const [m, x] of Object.entries(S.nodes)) {
+      if (m === d.node || x.state === 'cancelled' || !(x.writes ?? []).some(w => clash(w, p)) || orderedAfter(S, m, d.node, waits)) continue;
       waits.set(d.node, new Set([...(waits.get(d.node) ?? []), m]));
     }
   }
@@ -424,24 +435,41 @@ export function deviationWaits(S) {
 export const deviationReady = (S, node, waits = deviationWaits(S)) => [...(waits.get(node) ?? [])].every(m => ['done', 'cancelled'].includes(S.nodes[m].state));
 
 /**
- * After node `id` changed `changed`: the paths among them that a deviation shares are an authorized write, so they are no drift of
- * the other done writers, nor of done nodes `id` depends on (re-running either would only undo the other, without end).
+ * Corrective work of deviation `id` writes after every other node that writes a shared path it names is done: unlike its node, it
+ * does not run again after them, so one ordered later would overwrite it.
+ */
+export function workReady(S, id) {
+  const d = S.deviations.find(x => x.id === id), added = [...exactPaths(S)];
+  const shared = d.paths.filter(p => added.some(q => clash(p, q)));
+  return Object.entries(S.nodes).every(([m, n]) => m === d.node || ['done', 'cancelled'].includes(n.state) || !(n.writes ?? []).some(w => shared.some(p => clash(w, p))));
+}
+
+/** The paths a deviation shares that `writes` may change. */
+const sharedOf = (S, paths) => { const added = [...exactPaths(S)]; return paths.filter(p => added.some(q => clash(p, q))); };
+
+/**
+ * After node `id` changed `changed`: a shared path among them is an authorized write, so it is no drift of the done nodes that write
+ * it and ran before `id`. One ordered after `id` is left to go stale and write again; a node that only reads it always is.
  * -> the [node, fingerprint keys] to re-read.
  */
 export function sharedRebinds(S, id, changed) {
-  const added = [...exactPaths(S)];
-  const shared = changed.filter(p => added.some(q => clash(p, q)));
-  if (!shared.length) return [];
-  const up = new Set(), todo = [id];
-  while (todo.length) for (const x of S.nodes[todo.pop()]?.deps ?? []) if (!up.has(x)) { up.add(x); todo.push(x); }
-  const out = [];
+  const shared = sharedOf(S, changed), waits = deviationWaits(S), out = [];
   for (const [m, x] of Object.entries(S.nodes)) {
-    if (m === id || x.state !== 'done' || !x.fps) continue;
-    const keys = Object.keys(x.fps).filter(k => shared.some(p => clash(k, p) && (up.has(m) || (x.writes ?? []).some(w => clash(w, p)))));
+    if (m === id || x.state !== 'done' || !x.fps || orderedAfter(S, m, id, waits)) continue;
+    const keys = Object.keys(x.fps).filter(k => shared.some(p => clash(k, p) && (x.writes ?? []).some(w => clash(w, p))));
     if (keys.length) out.push([m, keys]);
   }
   return out;
 }
+
+/**
+ * The shared paths node attempts still in flight may write: a change there is theirs until they settle (sharedRebinds), so it makes
+ * no other node stale in a command that runs meanwhile (a `resume` beside a live worker).
+ */
+export const inFlightShared = (S) => (S.attempts ?? []).filter(a => a.kind === 'node' && LIVE.includes(a.status)).flatMap(a => {
+  const added = [...exactPaths(S)];
+  return added.filter(q => (a.allowed ?? []).some(w => clash(w, q)));
+});
 
 /**
  * The supervisor's read: the first failed node of a classed run whose builder recorded what it needs outside its write set
