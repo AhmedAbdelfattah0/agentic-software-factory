@@ -890,11 +890,13 @@ export async function rebind(ctx) {
     const unbound = verifyBinding(E);
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
     const takeover = ctx.head !== undefined;
-    if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed', 'a taken-over run keeps committed hand edits only before its first review');
+    // a reviewed run keeps nothing by take-over: with no drift that is a no-op, and drift after the review stays the engine's
+    // post_freeze_drift path (never re-bound here)
+    if (takeover && (S.freeze || S.review_chain.length)) return { ...view(E), takeover: { kept: [], restored: [], reviewed: true } };
     // the same predicate as the take-over binding (wave.mjs adoptionProblem): the run's trusted START, approved before the cutoff
     if (takeover && !recoveryDefaultsLegacy(approvedPlan(ctx, E.P, S).start)) throw coded('rebind_takeover_ineligible', 'only a run approved before the recovery-defaults cutoff is taken over: its plan carries a wave line, and its hand edits are not kept by rebind --head');
     if (!takeover && !S.freeze) throw coded('rebind_no_freeze', 'no review freeze: before it a drifted node is re-run (stale), not rebound');
-    if (hasUnits(S)) throw coded('rebind_units', 'rebind does not cover runs with units (their evidence bindings are not re-bound)');
+    if (!takeover && hasUnits(S)) throw coded('rebind_units', 'rebind does not cover runs with units (their evidence bindings are not re-bound)');
     const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
     if (live.length) throw coded('rebind_attempts_live', `attempts still live: ${live.join(', ')}`);
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
@@ -923,6 +925,7 @@ export async function rebind(ctx) {
     }
     if (!nodes.length && takeover) return { ...view(E), takeover: { kept: [], restored: [] } }; // nothing to keep: no event, never a refusal
     if (!nodes.length) throw coded('rebind_nothing_drifted', 'no done node has drifted input or output');
+    if (hasUnits(S)) throw coded('rebind_units', 'rebind does not cover runs with units (their evidence bindings are not re-bound)');
     if (takeover) {
       const drifted = [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))];
       const st = git(['status', '--porcelain', '--untracked-files=all', '--', ...drifted]);

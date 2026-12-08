@@ -341,6 +341,12 @@ const unix = (b) => String(b ?? '').replace(/\r\n/g, '\n');
 export const evidenceOf = (body) => { const b = unix(body), i = b.lastIndexOf(EVIDENCE_MARK); return i < 0 ? null : b.slice(i + EVIDENCE_MARK.length).replace(/^\n+/, ''); };
 /** The author's part of a body (above the FIRST mark; the whole body without one), trailing space trimmed. */
 export const authorOf = (body) => { const b = unix(body), i = b.indexOf(EVIDENCE_MARK); return (i < 0 ? b : b.slice(0, i)).replace(/\s+$/, ''); };
+/**
+ * Whether an evidence part is one the Factory wrote for ticket `key` (publishBody's own header line and footer): a later take-over of
+ * the same PR (a new wave, so no recorded digest) replaces it; anything else below the mark is not the Factory's and is never overwritten.
+ */
+export const factoryEvidence = (evidence, key) => typeof evidence === 'string' && typeof key === 'string'
+  && evidence.startsWith(`Ticket ${key} (reference only: this PR closes no ticket), run `) && evidence.includes('\n---\nOpened by the ship-ticket Factory.');
 /** The kept-author body: the author's text, the mark, then the evidence. */
 export const keptBody = (current, evidence) => `${authorOf(current) ? `${authorOf(current)}\n\n` : ''}${EVIDENCE_MARK}\n${evidence}`;
 
@@ -806,7 +812,7 @@ function successorPr(mode, s, prs, url) {
   // ASTF-173 (keep_author, the inherited PR of a run taken over): only the evidence part below the mark is the Factory's; the author's
   // text above it is theirs (it may change and is kept). No evidence yet, or the recorded one, is the body the Factory may update.
   const ev = (b) => (s.keep_author ? bodyDigest(evidenceOf(b ?? '') ?? '') : bodyDigest(b ?? ''));
-  const priorHolds = s.keep_author ? evidenceOf(p.body ?? '') === null || ev(p.body) === s.prior_body_sha256 : live === s.prior_body_sha256;
+  const priorHolds = s.keep_author ? evidenceOf(p.body ?? '') === null || ev(p.body) === s.prior_body_sha256 || factoryEvidence(evidenceOf(p.body ?? ''), s.ticket) : live === s.prior_body_sha256;
   if (ev(p.body) === s.body_sha256) return { outcome: mode === 'probe' ? 'match' : 'adopted', facts: facts(p) };
   // a probe that reads the recorded predecessor body proves the edit did not land (a crash before it): a new attempt may make it
   if (mode === 'probe') return priorHolds ? { outcome: 'unapplied' } : { outcome: 'inconclusive' };

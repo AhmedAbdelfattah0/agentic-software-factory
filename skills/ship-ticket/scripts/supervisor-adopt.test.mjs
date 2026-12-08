@@ -18,7 +18,7 @@ import { listRuns } from './engine-list.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { verifyWave, adoptionProblem, checkPlanBinding } from './wave.mjs';
 import { RECOVERY_DEFAULTS_CUTOFF } from './lib/red-environment.mjs';
-import { EVIDENCE_MARK, keptBody, evidenceOf, authorOf } from './publish-ops.mjs';
+import { EVIDENCE_MARK, keptBody, evidenceOf, authorOf, factoryEvidence, publishBody } from './publish-ops.mjs';
 import { mutationTest, importMutant, runMutantAsync, classify } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -570,7 +570,7 @@ test('ASTF-173 rebind --head: a changed RED spec of a node with a done dependent
   assert.deepEqual(r.out.takeover.kept, ['r']);
 });
 
-test('ASTF-173 rebind --head refuses another head and a reviewed run; with nothing drifted it is a no-op, never a refusal', { skip: SKIP, timeout: 600000 }, (t) => {
+test('ASTF-173 rebind --head refuses another head; with nothing drifted, or on a reviewed run, it keeps nothing and never refuses', { skip: SKIP, timeout: 600000 }, (t) => {
   const { fx, git, hand, rebind, ok } = engineRun(t);
   const none = rebind(git('rev-parse', 'HEAD'));
   ok(none);
@@ -578,8 +578,12 @@ test('ASTF-173 rebind --head refuses another head and a reviewed run; with nothi
   const head = hand({ 'src/a.txt': 'a1 (edited by hand)\n' });
   assert.equal(codeOf(rebind('0'.repeat(40))), 'rebind_takeover_head');
   const raw = readFileSync(fx.stateFile(), 'utf8');
+  // a reviewed run keeps nothing by take-over: drift after the review stays the engine's post_freeze_drift path (no rebind, no refusal)
   fx.editState((x) => { x.review_chain = [{ review_execution: 'rx-0', kind: 'original', outcome: 'FAIL' }]; });
-  assert.equal(codeOf(rebind(head)), 'rebind_takeover_reviewed');
+  const reviewed = rebind(head);
+  ok(reviewed);
+  assert.deepEqual([reviewed.out.takeover.kept, reviewed.out.takeover.reviewed], [[], true]);
+  assert.equal(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).nodes.a.fps['src/a.txt'], JSON.parse(raw).nodes.a.fps['src/a.txt'], 'nothing re-bound');
   writeFileSync(fx.stateFile(), raw);
   ok(rebind(head));
 });
@@ -593,8 +597,27 @@ test('ASTF-173 rebind --head: kept hand bytes of a light (low + STANDARD) run ra
   assert.ok(S.events.some((e) => e.type === 'CLASSIFICATION_RAISED' && e.point === 'takeover-hand-edits'));
 });
 
+test('ASTF-173 rebind --head on an already reviewed run with nothing drifted is a no-op, so its take-over is not refused', { skip: SKIP, timeout: 600000 }, (t) => {
+  const { fx, git, rebind, ok } = engineRun(t);
+  fx.editState((x) => { x.review_chain = [{ review_execution: 'rx-0', kind: 'original', outcome: 'PASS' }]; });
+  const r = rebind(git('rev-parse', 'HEAD'));
+  ok(r);
+  assert.deepEqual(r.out.takeover.kept, []);
+});
+
+test('ASTF-173 factoryEvidence: the Factory\'s own evidence below the mark (a later take-over of the same PR) is recognised and replaced; anything else is not', () => {
+  const body = publishBody({ key: 'T-1', run_id: 'run-1', plan: '.specs/plans/T-1.md' }, { candidate: 'c'.repeat(64), ship_ready_seq: 3 }, { branch: BRANCH, base: 'main', identity: 'github.com/acme/widget' }, {}, '');
+  const kept = keptBody(AUTHOR_BODY, body);
+  assert.equal(factoryEvidence(evidenceOf(kept), 'T-1'), true);
+  assert.equal(factoryEvidence(evidenceOf(kept), 'T-2'), false, 'another ticket\'s evidence is not this one\'s');
+  assert.equal(factoryEvidence('someone wrote this below the mark\n---\nOpened by the ship-ticket Factory.', 'T-1'), false);
+  assert.equal(factoryEvidence(evidenceOf(keptBody(kept, 'NEW EVIDENCE\n')), 'T-1'), false);
+  assert.equal(authorOf(keptBody(kept, body)), AUTHOR_BODY.trimEnd(), 'replacing it keeps the author\'s text');
+});
+
 // ---- test effectiveness: each guard of the take-over, planted as a mutant, is killed by an assertion ----
 const PURE_MUTANTS = [
+  ['publish-ops.mjs', 'factory evidence of any ticket', "evidence.startsWith(`Ticket ${key} (reference only: this PR closes no ticket), run `)", "evidence.startsWith('Ticket ')", (p) => { const b = p.publishBody({ key: 'T-2', run_id: 'r', plan: 'p' }, { candidate: 'c'.repeat(64) }, { branch: BRANCH, base: 'main', identity: 'github.com/a/b' }, {}, ''); assert.equal(p.factoryEvidence(b, 'T-1'), false); }],
   ['wave.mjs', 'cutoff dropped', "  if (!recoveryDefaultsLegacy(start)) return 'adopt_start_after_cutoff';\n", '', checkAdoptionProblem],
   ['wave.mjs', 'state run id not compared', "facts?.state_run_id !== ticket.run_id", 'false', checkAdoptionProblem],
   ['wave.mjs', 'branch not compared', "facts?.head_branch !== ticket.branch", 'false', checkAdoptionProblem],
@@ -615,14 +638,15 @@ const SKILLS = join(HERE, '..', '..'), REL = join('ship-ticket', 'scripts', 'sup
 const RUN_MUTANTS = [
   ['supervisor.mjs', 'gh repo doubled', "'--repo', `github.com/${g.owner}/${g.repo}`,", "'--repo', `github.com/${idr.identity}`,", 'the composite shape'],
   ['run-engine.mjs', 'changed RED kept', '        if (what?.changed.length) invalidateRed(E, d, what);\n      }\n      // kept bytes', '      }\n      // kept bytes', 'changed RED spec'],
-  ['run-engine.mjs', 'reviewed run rebound', "    if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed'", "    if (false) throw coded('rebind_takeover_reviewed'", 'refuses another head'],
+  ['run-engine.mjs', 'reviewed run refused', "    if (takeover && (S.freeze || S.review_chain.length)) return { ...view(E), takeover: { kept: [], restored: [], reviewed: true } };", "    if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed', 'x');", 'on an already reviewed run'],
+  ['run-engine.mjs', 'reviewed run rebound', "    if (takeover && (S.freeze || S.review_chain.length)) return { ...view(E), takeover: { kept: [], restored: [], reviewed: true } };", '', 'refuses another head'],
   ['run-engine.mjs', 'another head rebound', "head !== ctx.head) throw coded('rebind_takeover_head'", "false) throw coded('rebind_takeover_head'", 'refuses another head'],
   ['run-engine.mjs', 'nothing drifted refused', '    if (!nodes.length && takeover) return { ...view(E), takeover: { kept: [], restored: [] } };', '', 'refuses another head'],
   ['run-engine.mjs', 'kept bytes not raised', "      if (kept.length && S.classification && S.classification.complexity === 'low') {", '      if (false) {', 'raise it to two'],
   ['supervisor.mjs', 'later hand commit followed', '  if (!now || ok.has(now)) return null;', '  return null;', 'a later hand commit'],
   ['supervisor.mjs', 'unreconciled ticket stepped', "        if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) {", '        if (false) {', 'adopt_not_reconciled'],
   ['supervisor.mjs', 'two open PRs taken', '  if (mine.length !== 1) return no(', '  if (mine.length < 1) return no(', 'adopt_pr_ambiguous'],
-  ['publish-ops.mjs', 'inherited PR body taken as recorded only', "  const priorHolds = s.keep_author ? evidenceOf(p.body ?? '') === null || ev(p.body) === s.prior_body_sha256 : live === s.prior_body_sha256;", '  const priorHolds = live === s.prior_body_sha256;', 'the composite shape'],
+  ['publish-ops.mjs', 'inherited PR body taken as recorded only', "  const priorHolds = s.keep_author ? evidenceOf(p.body ?? '') === null || ev(p.body) === s.prior_body_sha256 || factoryEvidence(evidenceOf(p.body ?? ''), s.ticket) : live === s.prior_body_sha256;", '  const priorHolds = live === s.prior_body_sha256;', 'the composite shape'],
   ['publish-ops.mjs', 'kept-author body verified whole', "  const ev = (b) => (s.keep_author ? bodyDigest(evidenceOf(b ?? '') ?? '') : bodyDigest(b ?? ''));", "  const ev = (b) => bodyDigest(b ?? '');", 'the composite shape'],
   ['wave.mjs', 'older pinned version handed over', '  const older = takeoverRuntimeProblem(manifestPath);\n  if (older) return older;\n', '', 'pinned to another'],
   ['supervisor.mjs', 'committed hand edits not kept', '  const r = ctx.deps.rebindTakeover(t, head);\n', '  const r = { ok: true, kept: [], restored: [], rerun: [] };\n', 'the composite shape'],
