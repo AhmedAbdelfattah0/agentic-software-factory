@@ -682,6 +682,31 @@ test('ASTF-137 e2e (real engine): a unit review is dispatched by the supervisor,
   assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id)).length, 1);
 });
 
+test('ASTF-200 (BRD 17.4, real engine): a primary reviewer that keeps answering with no artifact is told why, asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => (now += 60_000);
+  await w.run(() => Boolean(w.evidence()), 12);
+  w.art('primary-original', 'I reviewed it and it looks fine.');
+  await w.run((J) => Boolean(J.blocked['T-1']), 30);
+  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  const legs = Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id));
+  assert.equal(legs.length, 3);
+  assert.deepEqual(legs.map((o) => /previous reply could not be read/.test(readFileSync(o.files.prompt, 'utf8'))), [false, true, true]);
+});
+
+test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering with no artifact is asked three times, then the ticket is Blocked with no review accepted', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => (now += 60_000);
+  await w.run(() => Boolean(w.evidence()), 12);
+  w.art('primary-original', unitPrimary(w.evidence()));
+  await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
+  w.art('primary-original', primaryReview(w.fx.candidate())); w.art('second-original', 'Looks good to me.');
+  await w.run((J) => Boolean(J.blocked['T-1']), 40);
+  assert.equal(w.J().blocked['T-1'].code, 'second_opinion_unavailable', JSON.stringify(w.J().blocked));
+  assert.equal(w.launches().filter((l) => l.startsWith('second ')).length, 3);
+  assert.equal(w.S().review_chain.length, 0, 'nothing was accepted without the second review');
+});
+
 const stampedFail = (id) => { const primary = primaryReview(id, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
   return { primary, stamped: { ...primary, reviewer_identity: 'claude:claude-strong-x' } }; };
 test('ASTF-137 e2e (real engine): a unit FAIL -> its finding-bound repair (drive) -> the targeted unit confirmation, all dispatched by the supervisor', { skip: SKIP, timeout: 900000 }, async (t) => {

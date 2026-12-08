@@ -1118,6 +1118,11 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
 const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
+/**
+ * ASTF-200 (BRD 17.4): the provider ran and answered, but not with an artifact. Unlike a provider failure (paced, never a Block),
+ * asking the same model the same thing again is bounded: ENVIRONMENT_RETRIES such replies, each retry told why.
+ */
+const unreadableReply = (o) => o?.state === 'recorded' && o.result?.outcome === 'ran' && !agentFailed(o) && !isObj(agentJson(o));
 /** ASTF-141: the agent route of one configured candidate, on the run's billing. */
 const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }, billing: S?.config?.billing });
 /**
@@ -1196,9 +1201,15 @@ async function challengeStep(J, ctx, t, S, facts) {
   // one asked before a base move (or any later generation) is never recorded for the successor candidate: it is asked again
   const asked = { base: S.base?.merge_base ?? null, g: S.succession?.g ?? 0 };
   const stale = (x) => isObj(x?.asked) && (x.asked.base !== asked.base || x.asked.g !== asked.g);
-  let k = 0, o = null;
+  let k = 0, o = null, unread = [];
   // a failed or unusable attempt stays as evidence and the next generation asks again, paced
-  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && (stale(o) || !(answerOf(o) && readAnswer(S, answerOf(o)).ok))) continue; break; }
+  for (;; k++) {
+    o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`));
+    if (o?.state !== 'recorded') break;
+    if (stale(o)) continue;
+    if (answerOf(o) && readAnswer(S, answerOf(o)).ok) break;
+    if (o.result?.outcome === 'ran' && !agentFailed(o)) unread.push(o);
+  }
   const prior = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k - 1}`));
   // ...and routine drift is recovered BEFORE a challenge is asked or its answer recorded (its generation then makes that answer stale)
   if (!o || !live(o)) {
@@ -1212,6 +1223,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     }
   }
   if (!o) {
+    if (unread.length >= ENVIRONMENT_RETRIES) return { blocked: await J.block(t.key, 'planning_challenge_unreadable', `${unread.length} challenge replies did not answer the contract`, { op_id: unread.at(-1).op_id }) }; // ASTF-200
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
     const c = pool[(at + k) % pool.length];
@@ -1219,7 +1231,8 @@ async function challengeStep(J, ctx, t, S, facts) {
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
-        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}` })] };
+        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
+        + (unread.length ? `\n${FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
   const stamp = launchStamp(o);
@@ -1267,13 +1280,43 @@ export function owedRemedies(S, { unit = null, kind, rca = null }) {
   const remedies = [rca, devRca].filter(Boolean).map(note);
   return remedies.length > 1 ? remedies : remedies[0] ?? null;
 }
+/** Whether the prose before a reply's object holds no other JSON object and no unclosed or unopened bracket. */
+function plainProse(p) {
+  const open = [];
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === '{' || p[i] === '[') open.push(i);
+    else if (p[i] === '}' || p[i] === ']') {
+      const a = open.pop();
+      if (a === undefined) return false;
+      if (p[a] === '{') { try { JSON.parse(p.slice(a, i + 1)); return false; } catch { /* braces in prose */ } }
+    }
+  }
+  return !open.length;
+}
+/**
+ * ASTF-200: the one JSON value a reply gives, or null. The whole message (fences stripped), or the one object the message ENDS with
+ * after prose. Anything that leaves a choice is null: a second object, text after the object, a broken or truncated enclosing one.
+ */
+export function replyJson(text) {
+  const s = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
+  try { return JSON.parse(s); } catch { /* prose around it */ }
+  if (!s.endsWith('}')) return null;
+  for (let i = s.indexOf('{'); i >= 0; i = s.indexOf('{', i + 1)) {
+    let v;
+    try { v = JSON.parse(s.slice(i)); } catch { continue; }
+    return plainProse(s.slice(0, i)) ? v : null;
+  }
+  return null;
+}
+/** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
+const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
   const text = readText(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
   if (msg.is_error || typeof msg.text !== 'string') return null;
-  try { return JSON.parse(msg.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch { return null; }
+  return replyJson(msg.text);
 }
 
 /**
@@ -1412,6 +1455,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const pickPrimary = (name, pool) => {
     const { o, k, failed } = attemptsOf(name);
     if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
+    const unread = failed.filter(unreadableReply);
+    if (unread.length >= ENVIRONMENT_RETRIES) return { o: null, k, failed, unread };
     const c = chooseRoute(pool, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
     return { o: null, k, failed, route: c.route, wait: c.route ? null : { parked: 'provider_failed', leg: name, attempts: failed.length, retry_after_ms: c.retry_after_ms } };
   };
@@ -1427,18 +1472,26 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
     return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
   }
+  const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `${R.unread.length} replies in a row held no readable JSON artifact`, { op_id: R.unread.at(-1).op_id }) });
   const P = pickPrimary('primary', pool);
+  if (P.unread) return unreadable(P);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
     if (P.wait) return P.wait;
     started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
-      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) }));
+      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) + (P.failed.some(unreadableReply) ? FORMAT_NOTE : '') }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
   // A route a builder's default model makes ineligible never gets an attempt: it is spent from the start. A route the carrier refuses for a
   // permanent reason is never spent: the round stays, and the ticket is Blocked below.
-  const eligible = secondEligible(P.route);
+  // ASTF-200: a route that answered unreadably ENVIRONMENT_RETRIES times is not asked again; with none left the ticket is Blocked below
+  const unreadOf = (i) => { const found = []; for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return found; if (unreadableReply(o)) found.push(o); } };
+  const open = secondEligible(P.route);
+  const mute = open.filter((i) => unreadOf(i).length >= ENVIRONMENT_RETRIES);
+  const taking = (i) => { for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return false; if (o.state !== 'recorded' || secondVerdict(o).usable || secondVerdict(o).mismatch) return true; } };
+  const eligible = open.filter((i) => !mute.includes(i) || taking(i));
+  if (open.length && !eligible.length) return { blocked: await J.block(t.key, 'second_opinion_unavailable', `no approved second-opinion route gave a readable review in ${ENVIRONMENT_RETRIES} replies (${mute.map((i) => `${routeId(soRoutes[i])}: ${unreadOf(i).at(-1).op_id}`).join('; ')})`) };
   let soRound = 0;
   for (; eligible.length; soRound++) if (!eligible.every((i) => spent(leg(soName(i), soRound)))) break;
   if (soRound > 0 && eligible.every((i) => !leg(soName(i), soRound))) {
@@ -1452,12 +1505,13 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     const o = leg(soName(i), soRound);
     // an ineligible route (it built, or it is the primary reviewer itself) is never launched, and an artifact it already left never counts
     if (!eligible.includes(i) && !(o && !live(o) && secondVerdict(o).mismatch)) {
+      if (mute.includes(i)) continue;
       attempts.push({ op_id: o?.op_id ?? null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${P.route ? routeId(P.route) : '(none)'}` });
       continue;
     }
     if (!o) {
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
-        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
+        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) + (unreadOf(i).length ? FORMAT_NOTE : '') }));
       so = 'started';
     } else if (live(o)) so = 'live';
     else {
@@ -1510,9 +1564,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   }
   const R = pickPrimary('reconcile', [P.route, ...primaries.filter((c) => routeId(c) !== routeId(P.route))]), r = R.o;
   if (!r) {
+    if (R.unread) return unreadable(R);
     if (R.wait) return R.wait;
     return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: routeOf(S, R.route), nodeId: `${prefix}-reconcile`,
-      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) })] };
+      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) + (R.failed.some(unreadableReply) ? FORMAT_NOTE : '') })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;

@@ -4,7 +4,7 @@
  * .cmd/.bat shim resolution. Moved out of carrier.mjs unchanged (re-exported there). Node built-ins only.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
@@ -21,10 +21,33 @@ export const BILLING_ENV = Object.freeze({
   antigravity: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS'],
 });
 
-/** Child environment: provider billing variables removed (case-insensitively) unless API billing is authorized. */
+/** ASTF-200: what of the person's own Claude settings an isolated agent still needs to reach and authenticate to the provider. */
+const NETWORK_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'CLAUDE_CODE_CERT_STORE', 'CLAUDE_CODE_CLIENT_CERT',
+  'CLAUDE_CODE_CLIENT_KEY', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE', 'CLAUDE_CODE_OAUTH_TOKEN'];
+function userSettings(env) {
+  const home = env.HOME ?? env.USERPROFILE;
+  const dir = env.CLAUDE_CONFIG_DIR ?? (home ? join(home, '.claude') : null);
+  try { return JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) ?? {}; } catch { return {}; }
+}
+/** Under authorized API billing, the person's apiKeyHelper is their authentication: passed on alone, never the rest of the file. */
+export function userAuthArgs(billing, env = process.env) {
+  const helper = billing === 'api' ? userSettings(env).apiKeyHelper : undefined;
+  return typeof helper === 'string' ? ['--settings', JSON.stringify({ apiKeyHelper: helper })] : [];
+}
+
+/**
+ * Child environment: provider billing variables removed (case-insensitively) unless API billing is authorized. A claude child
+ * (ASTF-200) loads no auto memory, and gets the connection and authentication variables its user settings would have set.
+ */
 export function childEnv(provider, billing, base = process.env) {
   const env = { ...base };
   delete env[SUPERVISOR_ENV]; // ASTF-152: no model (a reviewer, a worker) inherits the supervisor's authority over the run's engine commands
+  if (provider === 'claude') {
+    env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+    const own = userSettings(base).env ?? {};
+    const keep = new Set([...NETWORK_ENV, ...(billing === 'api' ? BILLING_ENV.claude : [])]);
+    for (const [k, v] of Object.entries(own)) if (keep.has(k.toUpperCase()) && typeof v === 'string' && env[k] === undefined) env[k] = v;
+  }
   if (billing !== 'subscription') return env;
   const deny = new Set(BILLING_ENV[provider].map(k => k.toUpperCase()));
   for (const key of Object.keys(env)) if (deny.has(key.toUpperCase())) delete env[key];
