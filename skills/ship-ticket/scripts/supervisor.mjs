@@ -92,6 +92,7 @@
  * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
  * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
+import { examSubjects, probeRunner } from './engine-adversarial.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -1049,6 +1050,9 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
     ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest?), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
+    // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
+    ...(leg === 'primary' && kind === 'original' && facts.adversarial_subjects?.length ? [`Adversarial examination (BRD 10): try to break the BUILT behaviour of this candidate; do not repeat the existing tests. Add "adversarial_rows" to your artifact, one { "subject", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence", "probe"? } per subject ${JSON.stringify(facts.adversarial_subjects)}: inputs-boundaries (invalid, boundary and negative inputs), repeat-concurrency (duplicate requests, races), partial-failure (a failure part way through, recovery, integration errors), authority-integrity (authorization, tenancy, data integrity, abuse), behaviour (all of these, proportionally), test-effectiveness (tests that pass despite wrong behaviour: weak assertions, excessive mocking, missing scenarios). Evidence says what you examined. Report only defects you can show; never invent one. A FAIL needs your FAIL outcome and a finding to fix.`
+      + (facts.adversarial_runner ? ` A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation.` : '')] : []),
     ''].join('\n\n');
 }
 
@@ -1251,7 +1255,11 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // nothing is lost or reviewed away, and the gate still judges the whole. Repeats are paced like a provider hold, never counted
   // into a Block. Only a refused input that cannot be carried (unreadable) Blocks.
   const refused = refusedReviews(J, repo, t, prefix, opx0);
-  const earlier = refused.map(refusedInput);
+  // ASTF-166 (BRD 10.4): a probe the engine saw pass is unsupported, so that row is not carried (its finding is, for reconciliation)
+  const earlier = refused.map((o) => {
+    const i = refusedInput(o), gone = o.result?.code === 'adversarial_probe_unsupported' ? readJsonFile(o.files.out)?.subject : null;
+    return i && gone ? { ...i, adversarial_rows: list(i.adversarial_rows).filter((r) => r?.subject !== gone) } : i;
+  });
   if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
   const opx = refused.length ? `${opx0}.f${refused.length}` : opx0;
   if (refused.length) {
@@ -1354,15 +1362,17 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
   const pRaw = agentJson(p);
   if (!isObj(pRaw)) return { blocked: await J.block(t.key, 'review_leg_unreadable', 'a review leg left no JSON artifact', { op_id: p.op_id }) };
-  const { deviation_rows: devRows, security_rows: secRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
+  const { deviation_rows: devRows, security_rows: secRows, adversarial_rows: advRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
   const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
-    ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}) }; // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
+    ...(!unit && S && securitySubjects(S, kind) && secRows !== undefined ? { security_rows: secRows } : {}),
+    ...(!unit && S && kind === 'original' && examSubjects(S) && advRows !== undefined ? { adversarial_rows: advRows } : {}) }; // ASTF-166 // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   if (facts.refused) { // ASTF-165: what the refused review(s) found goes with the fresh one (rows only for subjects still owed)
-    const was = facts.refused.carried, kept = preserve({ ...artifacts, ...rows }, { ...was, security_rows: list(was.security_rows).filter((r) => (securitySubjects(S, kind) ?? []).includes(r.subject)) });
+    const was = facts.refused.carried, kept = preserve({ ...artifacts, ...rows }, { ...was, security_rows: list(was.security_rows).filter((r) => (securitySubjects(S, kind) ?? []).includes(r.subject)),
+      adversarial_rows: list(was.adversarial_rows).filter((r) => (kind === 'original' ? examSubjects(S) ?? [] : []).includes(r.subject)) });
     artifacts.primary = kept.primary;
     if (!light) artifacts.second_opinion = kept.second_opinion;
-    for (const k of ['security_rows', 'deviation_rows']) if (kept[k]) rows[k] = kept[k];
+    for (const k of ['security_rows', 'deviation_rows', 'adversarial_rows']) if (kept[k]?.length) rows[k] = kept[k];
   }
   // provenance of the collected second opinion, recorded on the collect op (never a cross-provider claim for one provider)
   const lift = kind !== 'original' ? {} : { ...(isObj(pArt.graded_artifacts) ? { graded_artifacts: pArt.graded_artifacts } : {}),
@@ -1417,7 +1427,7 @@ const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; re
 const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true };
 const negative = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && v !== undefined && (!Array.isArray(v) || v.length > 0))
   || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => negative(x, key))));
-const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion'], coverage_partitions: ['identity'], revalidated_rejections: ['finding_id', 'source'], security_rows: ['subject'], deviation_rows: ['id'] };
+const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion'], coverage_partitions: ['identity'], revalidated_rejections: ['finding_id', 'source'], security_rows: ['subject'], deviation_rows: ['id'], adversarial_rows: ['subject'] };
 /** A refused review's input, or null when what it found cannot be carried (unreadable, or a negative list that is not a list). */
 export const refusedInput = (o) => {
   const i = readJsonFile(o.files.input);
@@ -1492,7 +1502,7 @@ const notLess = (fresh, old, k) => {
 /** `next` ({ primary, second_opinion, security_rows, deviation_rows }) with everything negative `old` held. */
 export const preserve = (next, old) => {
   const out = { ...next };
-  for (const k of ['primary', 'second_opinion', 'security_rows', 'deviation_rows']) if (old[k] !== undefined && negative(old[k], k)) out[k] = notLess(out[k], old[k], k);
+  for (const k of ['primary', 'second_opinion', 'security_rows', 'deviation_rows', 'adversarial_rows']) if (old[k] !== undefined && negative(old[k], k)) out[k] = notLess(out[k], old[k], k);
   return out;
 };
 
@@ -1526,10 +1536,12 @@ function fixFindings(input) {
  * repair needs `repair_prompt_file`). Written once in the run directory from the collected findings; deterministic bytes.
  * The NODE line names the repair (the repair writer's prompt id). UNQUALIFIED: the brief text for a real repair writer.
  */
-function repairBrief(t, rx, findings) {
+function repairBrief(t, rx, findings, probes = []) {
   return [`NODE=repair-${rx}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
     'Fix exactly these review findings, inside the paths they name; change nothing else.',
-    ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`), ''].join('\n');
+    ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
+    // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair commits them and makes them pass
+    ...probes.map((p) => `\nCommit this test unchanged as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');
 }
 
 /**
@@ -1562,7 +1574,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
     if (findings.length) {
       const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
       mkdirSync(dirname(brief), { recursive: true });
-      if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings), { mode: 0o600 });
+      if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe)), { mode: 0o600 });
       full = { ...input, repair_prompt_file: brief };
     }
   }
@@ -1747,7 +1759,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [] }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, adversarial_subjects: !unit && S && kind === 'original' ? examSubjects(S) : null, adversarial_runner: S && probeRunner(S.config) ? (({ name, cmd, args }) => ({ name, cmd, args }))(probeRunner(S.config)) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [] }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

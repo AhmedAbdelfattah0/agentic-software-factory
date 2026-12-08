@@ -24,6 +24,7 @@
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
  *        obligation matrix, 1 with `run-engine: <code>: ...` (F12a).
  */
+import { restoreProbe } from './engine-adversarial.mjs';
 import { faultOf } from './factory-defect.mjs'; // ASTF-171
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readdirSync, renameSync, rmSync, realpathSync, cpSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -657,6 +658,7 @@ async function initLocked(ctx, placement) {
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
+      adversarial: 1, // ASTF-166: the original review examines the built behaviour; ship-ready requires the record
       ...(dag.config.securityPolicy === 2 ? { security_checks: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
@@ -1084,7 +1086,8 @@ export async function gate(ctx) {
   const rowsGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'deviation_rows');
   // ASTF-134: `security_rows` (gate review) exists only on a classed policy-2 run; elsewhere the same frozen unknown-field refusal
   const secRowsGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'security_rows');
-  const raw = (rowsGiven || secRowsGiven) ? (({ deviation_rows: _r, security_rows: _s, ...r }) => r)(ctx.input) : ctx.input;
+  const examGiven = ctx.gate === 'review' && isObj(ctx.input) && Object.hasOwn(ctx.input, 'adversarial_rows'); // ASTF-166
+  const raw = (rowsGiven || secRowsGiven || examGiven) ? (({ deviation_rows: _r, security_rows: _s, adversarial_rows: _a, ...r }) => r)(ctx.input) : ctx.input;
   const generation = ctx.gate === 'review' && isObj(raw) && Object.hasOwn(raw, 'generation');
   const input = generation ? (() => { const { generation: g, ...rest } = raw; try { return { ...gateInput(ctx.gate, rest), generation: g }; } catch { return gateInput(ctx.gate, raw); } })()
     : gateInput(ctx.gate, raw);
@@ -1093,6 +1096,7 @@ export async function gate(ctx) {
       if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
       if (rowsGiven && !E.S.deviations?.length) gateInput(ctx.gate, ctx.input); // ASTF-133: the same frozen bad_input
       if (secRowsGiven && !(securityOn(E.S) && classedAuthority(E.S))) gateInput(ctx.gate, ctx.input); // ASTF-134
+      await restoreProbe(E); // ASTF-166: before the candidate is read, a probe an interrupted gate left is removed
       const unbound = verifyBinding(E);
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
@@ -1107,6 +1111,7 @@ export async function gate(ctx) {
       const evBefore = E.S.events?.length ?? 0;
       E.securityRows = secRowsGiven ? ctx.input.security_rows : undefined; // ASTF-134: judged inside the review gate
       E.deviationRows = rowsGiven ? ctx.input.deviation_rows : undefined; // ASTF-133: judged inside the review gate (engine-gates.mjs reviewGate)
+      E.adversarialRows = examGiven ? ctx.input.adversarial_rows : undefined; // ASTF-166: likewise
       const devNo = deviationGateRefusal(E.S, ctx.gate, input, rowsGiven ? ctx.input.deviation_rows : undefined); // ASTF-133
       const decided = drifted.length ? gateNo(drifted[0].code, drifted.map(j => `${j.node}: ${j.reason}`), { judgment_point: true })
         : devNo ?? (c.candidate_id ? await GATES[ctx.gate](E, input, c.candidate_id)

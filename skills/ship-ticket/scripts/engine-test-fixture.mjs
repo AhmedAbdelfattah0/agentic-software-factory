@@ -3,6 +3,7 @@
  * Not a test file: it builds a temp git repo with an approved plan, a bound DAG, prompts and a
  * fake `claude` CLI on PATH, and helpers that drive the REAL engine CLI (`node run-engine.mjs`).
  */
+import { examSubjects } from './engine-adversarial.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -209,6 +210,8 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     if (kind !== 'review' || input === null || typeof input !== 'object' || Array.isArray(input) || !['original', 'confirmation'].includes(input.kind)) return input;
     let S = null;
     try { S = fx.readState(); } catch { return input; }
+    // ASTF-166: an original review owes the adversarial examination: a test that names no rows gets a PASS row per subject
+    if (input.kind === 'original' && input.adversarial_rows === undefined && examSubjects(S) && !fx.noExamRows) input = { ...input, adversarial_rows: examRows(S) };
     if (!(S?.authority_model === 2 && S.config?.securityPolicy === 2)) return input;
     const given = input.security_rows;
     if (given !== undefined && !Array.isArray(given)) return input;
@@ -478,3 +481,6 @@ export const failReview = (rx, candidate, path, promptFile, row = { distinct: tr
 /** A targeted confirmation of `rx` on the repaired candidate. */
 export const confirmReview = (rx, candidate) => ({ review_execution: rx, kind: 'confirmation',
   primary: { reviewer_identity: 'opus:review', candidate_id: candidate, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } });
+
+/** ASTF-166: a PASS adversarial row for each subject the run's review owes. */
+export const examRows = (S) => examSubjects(S).map((subject) => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the built behaviour' }));

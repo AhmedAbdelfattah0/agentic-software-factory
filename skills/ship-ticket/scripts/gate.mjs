@@ -302,7 +302,7 @@ export async function gateRed(input, deps) {
   // Where accepted evidence lands: the node's RED (default) or, under security policy 2, one trusted
   // addendum's RED for this node (key '<addendum_id>/<node>'). The engine sets it; never an input.
   const slot = input.slot ?? { map: 'red', key: node };
-  if (!['red', 'red_addendum'].includes(slot?.map) || typeof slot.key !== 'string' || !slot.key) throw new TypeError(`gateRed: unknown evidence slot ${JSON.stringify(slot)}`);
+  if (!['red', 'red_addendum', 'red_adversarial'].includes(slot?.map) || typeof slot.key !== 'string' || !slot.key) throw new TypeError(`gateRed: unknown evidence slot ${JSON.stringify(slot)}`);
   state.gates[slot.map] ??= {};
   const snapshot = () => structuredClone(state);
 
