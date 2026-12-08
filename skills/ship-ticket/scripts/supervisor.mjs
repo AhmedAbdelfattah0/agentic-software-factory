@@ -828,10 +828,11 @@ function classifyOutcome(ctx, o, env) {
  * its output; for an engine command also the engine's own records (the event seq, the CPU and output of every live worker attempt the
  * run reports, the ticket's owned-path fingerprint). null when any signal cannot be read: unknown is never a stall.
  */
-function opSignature(ctx, o) {
+function opSignature(ctx, o, leftover = false) {
   const { deps } = ctx, cpuOf = deps.groupCpu ?? groupCpu;
   const size = (f) => { try { return statSync(f).size; } catch { return -1; } };
-  const cpu = cpuOf(o.pgid);
+  // ASTF-168: a leftover group's own CPU is no progress (an orphaned polling loop starts a new `sleep` every turn): only what it writes
+  const cpu = leftover ? '' : cpuOf(o.pgid);
   if (cpu == null) return null;
   const parts = [cpu, size(o.files.out)];
   const t = ctx.ticket(o.ticket);
@@ -875,9 +876,9 @@ const workerAttempt = (a) => a.kind === 'node' || a.kind === 'repair';
  * Whether verified-live op `o` is a CONFIRMED stall: an agent task or an engine command whose signature has not moved for the quiet
  * window. The observation is persisted on the op (`progress`) so the window spans ticks and restarts; any change restarts it.
  */
-async function stalledOp(J, ctx, o) {
+async function stalledOp(J, ctx, o, leftover = false) {
   if (o.spec_kind !== 'agent' && o.spec_kind !== 'engine') return false; // publication and merge ops keep their own settle
-  const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
+  const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o, leftover), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
   if (JSON.stringify(rec) !== JSON.stringify(o.progress)) await J.update(o.op_id, { progress: rec });
   return stalled;
 }
@@ -989,6 +990,15 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   // whose group is proven GONE, which no later probe can resolve, keeps the evidence-carrying Block at MAX_PROBES (the owner's
   // hand-off, like a succession call).
   const reprobe = async (note) => { await J.probe(o.op_id, note); return J.op(o.op_id); };
+  // ASTF-168 (BRD 17.4, 21.5): an op that is not verifiably running and cannot be settled is still waited for while anything of it
+  // moves; once nothing it writes (its output, the run's files and records, a live engine worker) changed for the quiet window it is `silent`: no longer counted as running work by
+  // `run`, which then reports it. Nothing is signalled, replayed or Blocked, and any later movement or result counts again.
+  const unsettled = async (note) => {
+    await J.probe(o.op_id, note);
+    const silent = await stalledOp(J, ctx, J.op(o.op_id), true);
+    if (silent !== Boolean(J.op(o.op_id).silent)) await J.update(o.op_id, { silent });
+    return J.op(o.op_id);
+  };
   const bounded = async (code, note) => {
     if (J.doc.blocked[o.ticket]) return o; // Blocked (the actual Block, not the count: probes counted while `unknown` must still Block once gone)
     if (await J.probe(o.op_id, note)) await J.block(o.ticket, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`, { op_id: o.op_id });
@@ -1002,7 +1012,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.pgid && deps.isAlive(o.pgid) !== false) {
       // D10: a completed op with a valid result is never stalled on cleanup: recorded with a leftover_process note
       // (telemetry, not a Block or a warning); nothing is signalled. Without a valid result the bounded probes stay.
-      if (!VALID_OUTCOMES.has(result.outcome)) return reprobe('envelope written but its process group is still alive');
+      if (!VALID_OUTCOMES.has(result.outcome)) return unsettled('envelope written but its process group is still alive');
       return J.move(o.op_id, 'recorded', { result: { ...result, leftover_process: { pgid: o.pgid } } });
     }
     return J.move(o.op_id, 'recorded', { result });
@@ -1011,7 +1021,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
     return cancelStalled(J, ctx, o, reprobe);
   }
-  if (id === 'gone' && o.cancel_survivors?.some((g) => deps.isAlive(g) !== false && !(deps.zombieOnly ?? zombieOnly)(g))) return reprobe('a group a cancel could not end is still alive'); // the root going first does not settle what outlived the cancel
+  if (id === 'gone' && o.cancel_survivors?.some((g) => deps.isAlive(g) !== false && !(deps.zombieOnly ?? zombieOnly)(g))) return unsettled('a group a cancel could not end is still alive'); // the root going first does not settle what outlived the cancel
   if ((o.state === 'acted' || o.op === 'init') && id === 'gone') { // init is idempotent (state_exists), so it is decided from the engine's record even before its release
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -1020,7 +1030,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
     return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
   }
-  if (o.state === 'acted') return reprobe(`group identity ${id}: neither verified running nor proven gone`);
+  if (o.state === 'acted') return unsettled(`group identity ${id}: neither verified running nor proven gone`);
   return id === 'gone' ? bounded('ambiguous_unresolved', `no envelope; group ${id}`) : reprobe(`no envelope; group ${id}`);
 }
 
@@ -1834,6 +1844,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
+      J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
@@ -2181,6 +2192,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // an op whose effect may or may not have happened (a lost response) is probed read-only by every tick and never replayed (D11): it is
     // reported as such, not as work in progress
     const unsure = (k) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.state === 'ambiguous');
+    const silent = (k) => Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.silent && o.state !== 'recorded'); // ASTF-168
     // the one deliberate, self-ending wait is an admission back-off (the host claim store holds the command; the pacing says when it is
     // retried). A refusal (`init_refused`) is parked with its cause, and a slot or reservation hold is another ticket's work: it stalls
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
@@ -2190,9 +2202,10 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k));
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
-    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
+    const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : silent(k).length ? 'unsettled' : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : dl(k) ? dl(k).why ?? null
+      : silent(k).length ? { unsettled: silent(k).map((o) => ({ op: o.op_id, pgid: o.pgid, note: o.last_probe })) }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
         : waits(k) ? { held: parkedOf(k) === 'environment_fault' ? 'environment' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
@@ -2201,7 +2214,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
-    const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of;
+    const running = (o) => (o.state === 'acted' || (o.state === 'intent' && o.pid)) && !o.probe_of && !o.silent;
     // a Blocked ticket's, or an environmentally held one's, finished and unsettled op moves nothing
     const stopped = (o) => doc.blocked?.[o.ticket] || [o.op_id, o.ticket].some((k) => doc.environment?.[k]?.count >= ENVIRONMENT_RETRIES);
     const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(stopped(o) && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
@@ -2235,11 +2248,12 @@ export function operatorView(manifest, doc) {
   const ops = Object.values(doc?.ops ?? {});
   const rows = Object.fromEntries((manifest.tickets ?? []).map((t) => {
     const rec = doc?.ship_ready?.[t.key], bl = doc?.blocked?.[t.key], mine = ops.filter((o) => o.ticket === t.key && !o.probe_of);
+    const silent = mine.find((o) => o.silent && o.state !== 'recorded');
     const live = mine.find((o) => o.state === 'acted' || (o.state === 'intent' && o.pid));
     const waiting = mine.find((o) => o.wait?.cause);
     const unmet = (t.deps ?? []).filter((d) => doc?.ship_ready?.[d]?.merge !== 'merged');
     const state = bl ? 'blocked' : rec ? (rec.merge === 'merged' ? 'merged' : rec.shipped === true ? 'shipped' : 'owner')
-      : mine.some((o) => o.state === 'ambiguous') ? 'ambiguous' : live ? `running:${live.op}` : waiting && waiting.state !== 'recorded' ? `waiting:${waiting.wait.cause}`
+      : mine.some((o) => o.state === 'ambiguous') ? 'ambiguous' : silent ? `unsettled:${silent.op}` : live ? `running:${live.op}` : waiting && waiting.state !== 'recorded' ? `waiting:${waiting.wait.cause}`
         : doc?.base_sync?.[t.key] ? `waiting:${doc.base_sync[t.key].code}` : unmet.length ? `waiting:dependency:${unmet.join(',')}` : 'pending';
     return [t.key, { wave: t.wave ?? null, deps: t.deps ?? [], state, pr: rec?.publication?.pr?.number ?? null, merge: rec?.merge ?? null,
       ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}) }];

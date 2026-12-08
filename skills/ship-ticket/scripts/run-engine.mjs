@@ -1183,6 +1183,10 @@ export async function main(argv) {
     if (held) return { gate: 'challenge', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
     return challenge({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
   }
+  if (cmd === 'list') { // ASTF-168 (BRD 18.3): read-only, no run id
+    if (!flags.repo || Object.keys(flags).length !== 1) throw new Error('Usage: run-engine.mjs list --repo <dir>');
+    return (await import('./engine-list.mjs')).listRuns({ repoRoot: resolve(flags.repo) });
+  }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');

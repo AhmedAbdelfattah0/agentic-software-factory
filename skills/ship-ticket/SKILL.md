@@ -194,32 +194,44 @@ The orchestrator owns shared seams, barriers, reconciliation and Git operations.
 
 ### Never wait on a notification alone
 
-A delegated agent's completion message can be lost (host sleep, a stopped
-sub-worker, an interrupted handback). This adds recovery evidence. It does **not**
-add a yield condition: the turn still ends only in the states of the continuation
-table, and an in-flight worker is not one of them.
+A completion message can be lost (host sleep, a stopped sub-worker, an
+interrupted handback), and a host task list can keep showing "Running" after the
+process ended. Neither is evidence. Continuation comes from the process's actual
+exit, its durable result and the Engine's record. This adds no yield condition:
+the turn still ends only in the states of the continuation table.
 
-- **Fresh, bound markers.** Each dispatch names a fresh marker path that must not
-  exist yet. The marker lives outside candidate paths, and the dispatch records
-  its run, node, execution ID and candidate ID. Writing workers write their own
-  marker (a `result.json`, a gate summary ending in `ALLDONE`, a RUN-STATE event
-  carrying that execution ID). For read-only delegates the carrier owns the marker
-  (for example the relay's result file, or the orchestrator persisting the
-  returned schema). A marker from another dispatch, execution or candidate is
-  ignored.
-- **Watch only where the host can wake you.** Preflight whether the host
-  re-invokes the orchestrator when a background command exits (`run_in_background`
-  on Claude Code). If it does, arm one watcher per in-flight item: it exits when
-  its marker appears, or after 20 minutes without a marker or owned-path change.
-  If it doesn't, use the carrier's supported bounded wait inside the active turn,
-  and declare recovery degraded.
-- **On re-invocation, validate before advancing.** This covers a watcher exit, a
-  host wake-up (date jump, `sleep` errors) or a user "status?". Read the markers
-  first. A marker only lets you *collect* the result. The phase advances only
-  after the substantive result passes its normal exit conditions: the REVIEW
-  schema and PASS rules in [references/review.md](references/review.md), or the
-  PROVE gate rules. A missing or invalid result uses that phase's bounded recovery
-  budget.
+- **The Engine's work needs no watcher.** `supervisor.mjs run` reads each
+  operation's process, result and engine record itself. If it ended, was killed or
+  you cannot tell, run it again: a second `run` beside a live one only reports
+  `busy`, a finished operation is collected from its result, and nothing is
+  repeated. Never write a marker, a polling loop or a `sleep` watcher around it.
+  Its answer names what is left: `stalled` with each ticket's blocker, or
+  `unsettled` (a leftover process group that stopped moving and left no usable
+  result; it is not signalled and the operation is not replayed).
+- **A delegate you started yourself** (research, a planning debate, any task
+  outside the Engine) is collected from its process exit and the result it was
+  asked to produce (the relay's result file, the returned schema). Run it as a
+  command whose own exit is the completion; do not wait for a marker string.
+- **Never wait for expected output text.** An `until grep …; do sleep …; done`
+  loop never ends when the command prints something else (`ok`, not `ok 1`) or
+  dies before its summary. Wait for the process to exit, then read its exit status
+  and output; missing output is a failed or missing result, not a reason to keep
+  waiting. Any other wait you write ends by itself when that process is gone.
+- **Waiters are yours to stop.** A delegate stops the background commands and
+  loops it started before it reports (say so in its brief). Before you report
+  nothing is stuck, or finish, look at the actual background tasks and processes,
+  not at memory of them, and stop the ones you can identify as this run's
+  (`TaskStop` on Claude Code). Never stop one you cannot identify.
+- **On any re-invocation or "status?", check before answering.** Check the process
+  and read the result. A process that ended without a valid result is a missing
+  result: use that phase's bounded recovery. A result lets you *collect*; the
+  phase advances only when it passes its normal exit conditions (the REVIEW schema
+  and PASS rules in [references/review.md](references/review.md), or the PROVE
+  gate rules). A result from another dispatch, execution or candidate is ignored.
+  Stop only waiters you started and can identify.
+- **The host's wake-up is not guaranteed.** The Factory cannot wake an idle
+  session whose completion notification was lost; the work and its record are
+  safe, and the next invocation collects them. Say so; never claim otherwise.
 - **Inactivity is a diagnostic, not proof of death.** Read-only reviewers and
   long tests may not write anything. Before replacing a worker, check its
   carrier/process status and verify the old worker has stopped (cancellation:
@@ -233,8 +245,8 @@ table, and an in-flight worker is not one of them.
   infrastructure timeouts stay (lock acquisition, connection and handshake
   failures, short git/ps reads). A slow attempt and a hung one cannot be told
   apart; a hung one keeps waiting until the owner ends it (accepted limitation).
-- A reply of "still running" is valid only if a watcher or an active bounded
-  wait covers that item.
+- A reply of "still running" is valid only after the process was just checked and
+  is alive.
 
 ## Invariants
 
@@ -969,11 +981,23 @@ message look like completion.
 
 ## Resume
 
-- Sprint or extended run: run `supervisor.mjs run --wave <manifest>` again. It reads the wave journal and the engine state, reuses the approvals and the completed work, and reports every ticket's state ([references/sprint.md](references/sprint.md) "Operator view").
-- Approved plan, no review result: recheck ticket ownership and resume the phase
-  that stopped. Do not repeat the planning debate. Run `supervisor.mjs run --wave <manifest>`
-  again: the Engine reconciles attempts, staleness and pending events, never starts a second
-  writer and repeats no stage. Then take `skill_dir` from
+- **Reopened session** (BRD 18.3): the earlier session ended and the user has not
+  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only) and,
+  for a listed wave, `supervisor.mjs status`. Tell the user in plain language what
+  is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
+  nothing and change nothing outside until then. A request that itself says to
+  resume or continue that work is the resume. Never ask them to repeat the task or
+  to approve an approved plan again.
+- **Active execution** (BRD 18.4): a lost notification, a context compaction, an
+  interrupted subagent or process inside the session that is already executing is
+  recovered at once, with no question.
+- To resume: run `supervisor.mjs run --wave <manifest>` again (the command `list`
+  prints). It reconciles the journal, the engine state, Git, the PR, CI and delivery,
+  reuses approvals and completed work, never starts a second writer, repeats no
+  stage and reports every ticket's state ([references/sprint.md](references/sprint.md)
+  "Operator view").
+- Approved plan, no review result: recheck ticket ownership and resume. Do not
+  repeat the planning debate. After `run`, take `skill_dir` from
   `run-engine.mjs runtime` again (the run's pinned version).
   `runtime_unavailable` or `runtime_mismatch` is a stop for the owner. Never
   work around it with the installed scripts.

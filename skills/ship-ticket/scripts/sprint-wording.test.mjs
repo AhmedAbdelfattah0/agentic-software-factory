@@ -202,7 +202,7 @@ test('extended-run preflight and cold resume', () => {
   has(sprint, 'Before the first ticket starts, verify that a second reviewer can run (Codex; else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted.');
   has(sprint, 'If either check fails, do not start.');
   has(sprint, 'Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.');
-  has(sprint, 'A fresh session with no conversation context runs `supervisor.mjs run --wave <manifest>` again.');
+  has(sprint, 'A fresh session with no conversation context first lists what is unfinished (`run-engine.mjs list --repo <repo>`, read-only) and waits for the user\'s explicit resume');
 });
 
 test('SKILL.md additions', () => {
@@ -210,7 +210,8 @@ test('SKILL.md additions', () => {
   has(skill, 'ask ONCE for the delivery choice');
   has(skill, 'on resume read the recorded choice and never ask again');
   has(skill, 'Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.');
-  has(skill, 'Sprint or extended run: run `supervisor.mjs run --wave <manifest>` again. It reads the wave journal and the engine state, reuses the approvals and the completed work, and reports every ticket\'s state');
+  has(skill, 'Tell the user in plain language what is unfinished, then **WAIT_FOR_USER** for an explicit resume.');
+  has(skill, 'To resume: run `supervisor.mjs run --wave <manifest>` again');
 });
 
 test('plan.md, understand.md and cross-model.md additions', () => {

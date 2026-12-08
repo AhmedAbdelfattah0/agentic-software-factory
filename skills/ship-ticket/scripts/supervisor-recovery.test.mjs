@@ -1,0 +1,66 @@
+/**
+ * ASTF-168 (BRD 17.4, 21.2, 21.5): continuation comes from the process, its durable result and the engine record, never from a
+ * host notification or a marker; and an operation that can no longer be settled never leaves `run` waiting forever.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as SUP from './supervisor.mjs';
+import { makeWorld, worldDeps, opts, effects, journal } from './supervisor.test-helper.mjs';
+import { waitFor } from './test-wait.test-helper.mjs';
+
+const SKIP = process.platform === 'win32' ? 'process groups and the durable launcher are POSIX here' : false;
+
+function world(t, tickets) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sup168-')));
+  t.after(() => {
+    for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return makeWorld(dir, tickets).dir;
+}
+/** `run` with a virtual clock that moves one minute per pause; ends the test instead of hanging when `run` never returns. */
+function bounded(dir, over = {}, max = 40, each = () => {}) {
+  let now = 1e12, pauses = 0;
+  const sleep = async () => {
+    if (++pauses > max) throw new Error('RUN_NEVER_ENDED');
+    now += 60_000;
+    each();
+    await waitFor(() => Object.values(journal(dir)?.ops ?? {}).every((o) => !o.pid || o.state === 'recorded' || o.probes > 0 || done(o)), 'work ended', { ms: 5000 }).catch(() => {});
+  };
+  return SUP.run(opts(dir), { ...worldDeps(dir, { now: () => now, fingerprint: () => 'f', ...over }), sleep, runPaceMs: 0 });
+}
+const done = (o) => { try { process.kill(o.pid, 0); return false; } catch { return true; } };
+
+test('ASTF-168: a finished operation nothing can settle (a leftover process, no valid result, no progress) ends `run` stalled and names it, without signalling or replaying it; independent tickets ship', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
+  let turn = 0; // as an orphaned `until grep …; do sleep …; done` loop looks: a new process at every look, nothing written
+  const r = await bounded(dir, { stallQuietMs: 3 * 60_000, groupCpu: () => String(++turn) }, 14);
+  assert.deepEqual([r.code, r.out.outcome], [2, 'stalled'], JSON.stringify(r.out));
+  const d = journal(dir).ops['rtest:T1:drive:s1'];
+  assert.deepEqual(r.out.reasons.T1.unsettled.map((u) => [u.op, u.pgid]), [[d.op_id, d.pgid]]);
+  assert.doesNotThrow(() => process.kill(-d.pgid, 0), 'the leftover group is not signalled');
+  assert.equal(effects(dir).filter((e) => e.kind === 'drive' && e.ticket === 'T1').length, 1, 'never replayed');
+  assert.ok(journal(dir).ship_ready.T2, 'the independent ticket continued');
+});
+
+test('ASTF-168: a leftover process that is still working is waited for, however long (never cancelled or reported for elapsed time)', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }]);
+  const writes = () => { const o = journal(dir)?.ops['rtest:T1:drive:s1']; if (o) appendFileSync(o.files.out, '.'); };
+  await assert.rejects(bounded(dir, { stallQuietMs: 3 * 60_000 }, 12, writes), /RUN_NEVER_ENDED/);
+});
+
+test('ASTF-168: a completion nobody was told about (the host lost its notification) is collected from the durable result by the next `run`, and each effect happens once', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await SUP.tick(opts(dir), worldDeps(dir)); // launches the drive; nothing waits for it and nothing is notified
+  const [launched] = Object.values(journal(dir).ops);
+  await waitFor(() => done(launched), 'the work finished', { ms: 20000 });
+  assert.notEqual(journal(dir).ops[launched.op_id].state, 'recorded', 'precondition: the result is not collected yet');
+  const r = await bounded(dir);
+  assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
+  const kinds = effects(dir).filter((e) => e.ticket === 'T1').map((e) => e.kind);
+  assert.equal(kinds.filter((k) => k === 'drive').length, 1, kinds.join());
+  assert.equal(kinds.filter((k) => k === 'gate ship-ready').length, 1, kinds.join());
+});
