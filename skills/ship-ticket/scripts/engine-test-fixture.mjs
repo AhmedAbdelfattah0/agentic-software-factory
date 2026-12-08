@@ -17,6 +17,9 @@ import { resolvePinned, isSelf } from './engine-runtime.mjs';
 import { earlyChecksPassed } from './engine-prove.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 
+// ASTF-202: no test run builds an agent home beside the developer's own Codex home (this path never exists).
+process.env.CODEX_HOME = '/nonexistent/ship-ticket-test-codex-home';
+
 export const POSIX = process.platform !== 'win32';
 /** ASTF-126: make an initialized run one recorded without config.earlyChecks (a run started before it became the default). */
 export const asLegacyRun = (fx) => fx.editState((S) => { delete S.config.earlyChecks; S.policy_version -= 100; });
@@ -66,6 +69,7 @@ const ROOT = ${JSON.stringify(root)};
 const prompt = readFileSync(0, 'utf8');
 const node = /NODE=(\\S+)/.exec(prompt)?.[1] ?? 'unknown';
 appendFileSync(join(ROOT, 'runs.log'), node + '\\n');
+appendFileSync(join(ROOT, 'prompts.log'), prompt + '\\n');
 let b = {};
 try { b = JSON.parse(readFileSync(join(ROOT, 'behaviour.json'), 'utf8'))[node] ?? {}; } catch {}
 // ASTF-141: which model actually launched, and a model the provider says it cannot serve now (down.json lists them)
