@@ -194,6 +194,10 @@ export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEG
 export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
 const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length)));
 
+/** A DAG resource name as a claimable one: the DAG admits characters and lengths a claim name does not (`cache:@scope/pkg`). The same
+ *  name always maps the same way, so two runs that declare it still exclude each other; two names mapping together only wait. */
+const claimName = (r) => String(r).replace(/^([a-z]+:)(.*)$/s, (_, prefix, name) => prefix + name.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 100));
+
 // ---- manifest ---------------------------------------------------------------------------------------------------
 /** Digest of the manifest file text: `sha256:<hex>` over the bytes. Throws `wave_manifest_crlf` on a CR (no normalisation: the bytes are what was approved). */
 export function manifestDigest(text) {
@@ -943,7 +947,7 @@ export function main(argv) {
     if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
     const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication,
       // ASTF-185: what the plan's DAG nodes declare exclusive is the ticket's claim too, bound by the one approval
-      resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])))].sort() });
+      resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])).map(claimName))].sort() });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;
   }

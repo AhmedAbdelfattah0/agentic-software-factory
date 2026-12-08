@@ -1043,10 +1043,10 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
 test('ASTF-185: the one-ticket manifest declares what the plan\'s DAG nodes declare exclusive, so two single-ticket runs exclude each other', () => {
   const repo = mkdtempSync(join(tmpdir(), 'wave-one-'));
   try {
-    writeFileSync(join(repo, 'dag.json'), JSON.stringify({ config: {}, nodes: [{ id: 'a', resources: ['db:integration', 'port:3000'] }, { id: 'b', resources: ['db:integration'] }, { id: 'c' }] }));
+    writeFileSync(join(repo, 'dag.json'), JSON.stringify({ config: {}, nodes: [{ id: 'a', resources: ['db:integration', 'port:3000'] }, { id: 'b', resources: ['db:integration'] }, { id: 'c', resources: ['cache:@acme/ui'] }] }));
     const r = spawnSync(process.execPath, [join(HERE, 'wave.mjs'), 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', repo, '--branch', 'feat/T-1-a', '--dag', 'dag.json', '--publication', 'none'], { encoding: 'utf8', timeout: 60000 });
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.deepEqual(JSON.parse(JSON.parse(r.stdout).text).tickets[0].resources, ['db:integration', 'port:3000']);
+    assert.deepEqual(JSON.parse(JSON.parse(r.stdout).text).tickets[0].resources, ['cache:_acme/ui', 'db:integration', 'port:3000']);
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
 
