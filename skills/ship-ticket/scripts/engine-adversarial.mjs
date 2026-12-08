@@ -136,7 +136,8 @@ async function withProbe(E, probe, blocked, fn) {
   try {
     mkdirSync(dirname(path), { recursive: true });
     try { writeFileSync(path, probe.source, { flag: 'wx' }); } catch (e) {
-      if (e.code !== 'EEXIST') rmSync(path, { force: true }); // a partial write is ours to remove, here and now
+      if (e.code === 'EEXIST') delete E.S.adversarial_overlay; // someone else's file: nothing here to clean up
+      else rmSync(path, { force: true }); // a partial write is ours to remove, here and now
       throw e;
     }
     ours = true;
