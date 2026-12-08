@@ -18,7 +18,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, withOrigin, withGitShim, passReview, failReview, confirmReview, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
+import { POSIX, fixture, withOrigin, withGitShim, passReview, failReview, confirmReview, BEGIN, END, narrativeDigest, asLegacyRun } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -90,7 +90,7 @@ test('[I8] [I14] [I23] R1 only a github.com repository binds: a local path, anot
   ok(fx.cli('init', { dag: fx.dagFile }), 'the scp form of a github.com URL binds');
   const S = fx.readState();
   assert.equal(S.base.identity, 'github.com/acme/app');
-  assert.equal(S.policy_version, 9, 'a repoIdentity run records the identity policy version (5 + identity)');
+  assert.equal(S.policy_version, 109, 'a repoIdentity run records the identity policy version (5 + identity)');
   assert.deepEqual(S.events.filter(e => e.type === 'IDENTITY_BOUND').map(({ remote, identity }) => ({ remote, identity })), [{ remote: 'origin', identity: 'github.com/acme/app' }]);
 });
 
@@ -132,6 +132,7 @@ test('[I1] R2 reassess: a re-pointed origin is identity_changed (reachable or no
 test('[I2] [I15] [I16] R3 review original: a re-pointed origin is identity_changed before anything is frozen; restored, the original freezes the base', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
+  ok(fx.gate('prove', {})); // ASTF-126: proved before the review, so a refused review writes only its GATE line
   const cand = candidate(fx);
   o.repoint('evil/other');
   const before = fx.readState();
@@ -174,6 +175,7 @@ test('[I3] [I6] [I16] R4 R9 review confirmation: the repair re-freeze keeps the 
   const S = fx.readState();
   assert.notEqual(S.freeze.candidate, frozen.candidate, 'the repair re-froze the candidate');
   assert.deepEqual(S.freeze.base, frozen.base, 'and kept the base of record');
+  ok(fx.gate('prove', {})); // ASTF-126: proved before the review, so a refused review writes only its GATE line
   o.repoint('evil/other');
   const before = fx.readState();
   refused(fx.gate('review', confirmReview('rx-1', c2)), 'identity_changed');
@@ -188,6 +190,7 @@ test('[I3] [I6] [I16] R4 R9 review confirmation: the repair re-freeze keeps the 
 test('[I4] [I16] R5 ship-ready: a re-pointed origin is identity_changed before the proof runs; restored, the run is SHIP_READY', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
+  asLegacyRun(fx); // the subject is ship-ready's own proof run
   ok(fx.gate('review', passReview('rx-1', candidate(fx))));
   o.repoint('evil/other');
   const before = fx.readState();
@@ -277,6 +280,7 @@ test('R8 a pinned run without securityPolicy: a local base branch moved after th
 test('R13 a second fetch URL appearing mid-run is remote_ambiguous at review, nothing frozen', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
+  ok(fx.gate('prove', {})); // ASTF-126: proved before the review, so a refused review writes only its GATE line
   o.git('config', '--add', 'remote.origin.url', o.ghUrl('acme/app'));
   const before = fx.readState();
   refused(fx.gate('review', passReview('rx-1', candidate(fx))), 'remote_ambiguous');
@@ -286,6 +290,7 @@ test('R13 a second fetch URL appearing mid-run is remote_ambiguous at review, no
 test('R16 offline at review and at ship-ready is base_remote_unavailable, nothing written; back online both pass', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
+  ok(fx.gate('prove', {})); // ASTF-126: proved before the review, so a refused review writes only its GATE line
   const cand = candidate(fx);
   renameSync(o.origin, o.origin + '.away');
   let before = fx.readState();
@@ -353,7 +358,7 @@ test('R15 flag off on a GitHub-shaped origin (v5, S.base.identity non-null) runs
   const { fx, o } = idFx(t, { config: { repoIdentity: undefined } });
   started(fx);
   let S = fx.readState();
-  assert.equal(S.policy_version, 5);
+  assert.equal(S.policy_version, 105);
   assert.equal(S.base.identity, 'github.com/acme/app', 'a v5 run on a GitHub origin records an identity (the invariant is one-way)');
   assert.ok(!S.events.some(e => ['IDENTITY_BOUND', 'BASE_FROZEN'].includes(e.type)));
   o.repoint('evil/other');
@@ -376,9 +381,30 @@ function proofFx(t, args) {
   return r;
 }
 
-test('[I12] P1 a proof command that re-points origin is identity_changed at ship-ready: the proof is dropped, nothing is SHIP_READY', { skip: WIN_SKIP }, (t) => {
+test('[I12] P1 a proof command that re-points origin is identity_changed at the pre-review prove: the proof is dropped, nothing is SHIP_READY', { skip: WIN_SKIP }, (t) => {
   const { fx } = proofFx(t, ['remote', 'set-url', 'origin', 'https://github.com/evil/other.git']);
   started(fx);
+  const r = refused(fx.gate('prove', {}), 'identity_changed');
+  assert.equal(r.out.observed, 'github.com/evil/other');
+  const S = fx.readState();
+  assert.equal(S.ship_ready, undefined);
+  assert.deepEqual([S.local_proof?.candidate_id, S.local_proof?.dropped], [null, ['identity_changed']], 'the proof is bound to no candidate');
+});
+
+test('[I12] P1 a proof command that moves the local base branch is base_moved_local at the pre-review prove: the proof is dropped', { skip: WIN_SKIP }, (t) => {
+  const { fx, o } = proofFx(t, ['branch', '-f', 'main', 'sibling']); // the proof moves main onto commits the pin lacks (ASTF-135: merely behind is accepted)
+  o.git('branch', 'sibling', o.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~1', '-m', 'diverged local base'));
+  started(fx);
+  refused(fx.gate('prove', {}), 'base_moved_local');
+  const S = fx.readState();
+  assert.equal(S.ship_ready, undefined);
+  assert.deepEqual([S.local_proof?.candidate_id, S.local_proof?.dropped], [null, ['base_moved_local']]);
+});
+
+test('[I12] P1 legacy run: a proof command that re-points origin is identity_changed at ship-ready: the proof is dropped, nothing is SHIP_READY', { skip: WIN_SKIP }, (t) => {
+  const { fx } = proofFx(t, ['remote', 'set-url', 'origin', 'https://github.com/evil/other.git']);
+  started(fx);
+  asLegacyRun(fx);
   ok(fx.gate('review', passReview('rx-1', candidate(fx))));
   const r = refused(fx.gate('ship-ready', {}), 'identity_changed');
   assert.equal(r.out.observed, 'github.com/evil/other');
@@ -387,10 +413,11 @@ test('[I12] P1 a proof command that re-points origin is identity_changed at ship
   assert.deepEqual([S.local_proof?.candidate_id, S.local_proof?.dropped], [null, ['identity_changed']], 'the proof is bound to no candidate');
 });
 
-test('[I12] P1 a proof command that moves the local base branch is base_moved_local at ship-ready: the proof is dropped', { skip: WIN_SKIP }, (t) => {
+test('[I12] P1 legacy run: a proof command that moves the local base branch is base_moved_local at ship-ready: the proof is dropped', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = proofFx(t, ['branch', '-f', 'main', 'sibling']); // the proof moves main onto commits the pin lacks (ASTF-135: merely behind is accepted)
   o.git('branch', 'sibling', o.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~1', '-m', 'diverged local base'));
   started(fx);
+  asLegacyRun(fx);
   ok(fx.gate('review', passReview('rx-1', candidate(fx))));
   refused(fx.gate('ship-ready', {}), 'base_moved_local');
   const S = fx.readState();
@@ -513,6 +540,7 @@ test('R15 flag off, byte replay: v1 and v5 (pinned, GitHub origin) runs give the
       const step = (r) => { assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout)); };
       step(run('init', { dag: fx.dagFile }));
       fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
+      if (fx.readState().config.earlyChecks) asLegacyRun(fx); // the replay is of a run without the ASTF-126 default
       step(run('drive'));
       step(gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
       step(run('drive'));
@@ -523,12 +551,11 @@ test('R15 flag off, byte replay: v1 and v5 (pinned, GitHub origin) runs give the
       // replaced by its position in the fixture's own history (every SHA slot is still compared, as that commit)
       const commits = o.git('rev-list', '--all', '--topo-order', '--reverse').split('\n').filter(Boolean);
       const label = (v) => commits.reduce((x, c, i) => x.split(c).join(`<commit-${i}>`), v);
-      const N = (v) => JSON.parse(label(JSON.stringify(normal(v, fx.root))));
+      const N = (v) => JSON.parse(label(JSON.stringify(normal(v, fx.root))).replace(/"prove_repair_batches":0,/g, '')); // ASTF-126 removed the dead counter
       const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs
-      // ASTF-156: this engine adds two keys origin/main's has not: every original's second_opinion_outcome, and an unpinned freeze's merge_base
-      // each key is stripped from whichever engine has it (origin/main has both since ASTF-156 merged)
-      { for (const r of [...(st.review_chain ?? []), ...outs.map((o) => o?.record).filter(Boolean)].filter((r) => r.kind === 'original')) { if (cli !== mainCli) assert.ok(Object.hasOwn(r, 'second_opinion_outcome'), 'the original records the verdict'); delete r.second_opinion_outcome; }
-        if (st.freeze && Object.hasOwn(st.freeze, 'merge_base')) { assert.equal(st.base, undefined, 'only an unpinned run'); assert.match(st.freeze.merge_base, /^[0-9a-f]{40}$/); delete st.freeze.merge_base; } }
+      // ASTF-156 adds two keys (every original's second_opinion_outcome, an unpinned freeze's merge_base); the base engine may predate them
+      for (const r of [...(st.review_chain ?? []), ...outs.map((o) => o?.record).filter(Boolean)].filter((r) => r.kind === 'original')) { if (cli !== mainCli) assert.ok(Object.hasOwn(r, 'second_opinion_outcome'), 'the original records the verdict'); delete r.second_opinion_outcome; }
+      if (st.freeze && Object.hasOwn(st.freeze, 'merge_base')) { assert.equal(st.base, undefined, 'only an unpinned run'); assert.match(st.freeze.merge_base, /^[0-9a-f]{40}$/); delete st.freeze.merge_base; }
       return { outs: N(outs), state: N(st), log: N(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))) };
     };
     const before = scenario(mainCli), after = scenario(join(SCRIPTS, 'run-engine.mjs'));
@@ -554,6 +581,7 @@ test('[I26] A2-1 one git config process per check: init, review original, confir
   ok(fx.cli('init', { dag: fx.dagFile }));
   oneRead(shim, 'init'); lsBy(shim, url, 'init');
   ok(fx.cli('drive'));
+  asLegacyRun(fx); // the subject includes ship-ready's own proof run
   shim.reset();
   ok(fx.gate('review', failReview('rx-1', candidate(fx), 'src/a.txt', fx.prompt('fix'))));
   oneRead(shim, 'review original'); lsBy(shim, url, 'review original');
@@ -603,6 +631,7 @@ test('[I12] [I16] A2-3 gates: a flip on the one snapshot is identity_changed bef
   const { fx, o } = idFx(t);
   o.evil('evil/other');
   started(fx);
+  asLegacyRun(fx); // the subject includes ship-ready's own proof run
   const shim = withGitShim(fx), cand = candidate(fx), evil = o.ghUrl('evil/other');
   for (const restore of [true, false]) {
     shim.reset().flip(1, { to: evil, restore });
@@ -632,7 +661,9 @@ test('[I22] A2-4 push values: a push URL that changes, names another repository,
   o.git('config', 'remote.origin.pushurl', 'git@github.com:acme/app.git');
   ok(fx.cli('init', { dag: fx.dagFile }), 'the same repository in scp form is one identity');
   ok(fx.cli('drive'));
-  const shim = withGitShim(fx).flip(1, { key: 'remote.origin.pushurl', to: o.ghUrl('evil/other') });
+  const shim = withGitShim(fx);
+  ok(fx.gate('prove', {})); // in the shim's environment (a PATH change would unbind the proof)
+  shim.reset().flip(1, { key: 'remote.origin.pushurl', to: o.ghUrl('evil/other') }); // aimed at the review's own read
   refused(fx.gate('review', passReview('rx-1', candidate(fx))), 'remote_ambiguous');
   oneRead(shim, 'review with a flipped push value');
   assert.deepEqual(shim.lsRemotes(), []);
@@ -804,8 +835,8 @@ test('R11b every version 9-12 by a REAL init; an S-12 engine (rows 1-8) refuses 
     noState(fx);
     await (await fx.engine()).init(fx.ctx());
     const S = fx.readState();
-    assert.equal(S.policy_version, v, `a real init records v${v}`);
-    assert.deepEqual(POLICY_SEMANTICS[v].repoIdentity, true);
+    assert.equal(S.policy_version, v + 100, `a real init records v${v} plus early checks`);
+    assert.deepEqual(POLICY_SEMANTICS[v + 100].repoIdentity, true);
     assert.equal(S.base.identity, 'github.com/acme/app');
     await assert.rejects((await fx.engine()).status(fx.ctx({ policy: s12 })), (e) => e.code === 'policy_version_unsupported', `v${v}: the S-12 engine refuses on load`);
     await (await fx.engine()).status(fx.ctx());

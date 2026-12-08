@@ -189,7 +189,7 @@ test('ASTF-135 scenario 1: an UNRELATED change lands on main during BUILD: the s
   await w.run(() => Boolean(w.S().ship_ready), 40);
   const done = w.S();
   assert.equal(done.ship_ready.candidate_id, done.review_chain.at(-1).candidate_id, 'SHIP_READY of the reviewed candidate');
-  assert.deepEqual([done.base.merge_base, done.local_proof.base_commit, done.local_proof.generation], [tip, tip, 1], 'the proof ran on the current base, in the generation');
+  assert.deepEqual([done.base.merge_base, done.local_proof.base_commit, Number.isInteger(done.succession.generations[0].renewed.local_proof)], [tip, tip, true], 'the proof ran on the current base, in the generation');
   assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.kind, r.outcome]), [['rx-1', 'original', 'PASS']]);
   // the reviewer is given the run's verified merge base (the moved pin), never a range from a local base branch
   for (const leg of ['review.primary', 'review.second']) {
@@ -223,7 +223,7 @@ test('ASTF-135 scenario 2: an incoming change to a file the task also changed me
   await w.run(() => Boolean(w.S().ship_ready), 40);
   const done = w.S();
   assert.deepEqual([done.ship_ready.candidate_id, done.review_chain.at(-1).candidate_id], [cand, cand], 'the merged candidate is the reviewed and SHIP_READY one');
-  assert.deepEqual([done.local_proof.base_commit, done.local_proof.generation], [tip, 1]);
+  assert.deepEqual([done.local_proof.base_commit, Number.isInteger(done.succession.generations[0].renewed.local_proof)], [tip, true]);
   assert.equal(w.J().blocked['T-1'], undefined);
 });
 
@@ -267,7 +267,7 @@ test('ASTF-135 scenario 4: drift AFTER review and verification: SHIP_READY is re
   await w.run(() => Boolean(w.S().ship_ready), 40);
   const done = w.S();
   assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.outcome, r.generation ?? 0]), [['rx-1', 'PASS', 0], ['rx-g1', 'PASS', 1]], 'exactly one fresh review, authorized by the generation');
-  assert.deepEqual([done.local_proof.base_commit, done.local_proof.generation, done.succession.generations[0].renewed.review], [tip, 1, 'rx-g1']);
+  assert.deepEqual([done.local_proof.base_commit, Number.isInteger(done.succession.generations[0].renewed.local_proof), done.succession.generations[0].renewed.review], [tip, true, 'rx-g1']);
   assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
   assert.equal(w.J().blocked['T-1'], undefined);
 });

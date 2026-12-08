@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, mkdirSync, existsSync, chmodSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, runStateEvents } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, runStateEvents, asLegacyRun } from './engine-test-fixture.mjs';
 import { preflight } from './run-engine.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups (proof runners end in quiescence_unknown judgments on Windows)';
@@ -81,7 +81,7 @@ test('E1 [342] the declared working-tree secrets check fails `gate prove` before
   assert.ok(files.some(f => f.endsWith('.envelope.json')), 'the attempt files were looked at');
   assert.deepEqual(files.filter(f => readFileSync(f, 'utf8').includes('SECRET-abc123')), [], 'scanner output (which echoes a secret) is never kept');
   // REVIEW is refused: no review record, no freeze.
-  refused(fx.gate('review', passReview('rx-1', cand)), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', cand), { prove: false }), 'prove_required');
   assert.deepEqual(fx.readState().review_chain, []);
   assert.equal(fx.readState().freeze ?? null, null);
   // The builder removes the secret: prove passes on the new candidate, then REVIEW is accepted.
@@ -129,6 +129,7 @@ test('E3a [D8, legacy pinned] without the opt-in the declaration order decides t
     const cmds = order === 'reset-first' ? { reset: reset(holder.root), read: reader(holder.root) } : { read: reader(holder.root), reset: reset(holder.root) };
     const fx2 = fixture(t, { commit: true, config: { testCommands: cmds } });
     ok(fx2.cli('init', { dag: fx2.dagFile }));
+    asLegacyRun(fx2);
     ok(fx2.cli('drive'));
     ok(fx2.gate('review', passReview('rx-1', fx2.candidate())));
     fx2.gate('ship-ready', {});
@@ -241,14 +242,14 @@ test('E5 a pre-review proof is reused at ship-ready only while candidate, base, 
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('prove', {}));
     fx.env.PATH = join(fx.root, 'other-bin') + (POSIX ? ':' : ';') + fx.env.PATH;
-    refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+    refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   });
   await t.test('the base moved (an empty commit on config.base HEAD) -> review refuses the stale prove', async (t) => {
     const { fx } = toolFixture(t);
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('prove', {}));
     git(fx.repo, 'commit', '-q', '--allow-empty', '-m', 'base moves');
-    refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+    refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   });
 });
 
@@ -257,6 +258,7 @@ test('E5 a pre-review proof is reused at ship-ready only while candidate, base, 
 test('E6 without config.earlyChecks: no prove gate, no per-entry fields, review accepted without a prove (unchanged)', async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['-e', ''] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  asLegacyRun(fx);
   const p = fx.gate('prove', {});
   assert.equal(p.status, 1, p.stdout + p.stderr);
   assert.match(p.stderr, /bad_input/);
@@ -267,4 +269,63 @@ test('E6 without config.earlyChecks: no prove gate, no per-entry fields, review 
   assert.equal(r.status, 1);
   assert.match(r.stderr, /dag_invalid/, 'a per-entry field needs the opt-in');
   assert.deepEqual(runStateEvents(fx.planFile).filter(e => e.event === 'SHIP_READY'), []);
+});
+
+// ------------------------------------------------------------------ ASTF-126: a new run proves before review, by default
+
+/** A new run whose DAG names no earlyChecks, built, proved and reviewed; its one proof command logs each execution. */
+function defaultReviewed(t, body = '') {
+  const fx = fixture(t, { commit: true, behaviour: { a: { write: { 'src/a.txt': 'one' } } },
+    config: { testCommands: { unit: { cmd: process.execPath, args: ['-e', `require('fs').appendFileSync('../proof.log', 'unit\\n');${body}`] } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  return fx;
+}
+
+test('ASTF-126 a changed candidate never ships on the earlier proof', { skip: WIN_SKIP }, (t) => {
+  const fx = defaultReviewed(t);
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'two');
+  assert.equal(fx.gate('ship-ready', {}).status, 2);
+  assert.equal(fx.readState().ship_ready ?? null, null);
+  assert.deepEqual(proofLog(fx), ['unit']);
+});
+
+test('ASTF-126 a proof whose environment moved is run again by ship-ready, once, and a failure there ships nothing', { skip: WIN_SKIP }, (t) => {
+  const passing = defaultReviewed(t);
+  passing.env.ASTF126_MOVED = '1';
+  ok(passing.gate('ship-ready', {}));
+  assert.deepEqual(proofLog(passing), ['unit', 'unit']);
+
+  const failing = defaultReviewed(t, "if (process.env.ASTF126_MOVED) process.exit(1);");
+  failing.env.ASTF126_MOVED = '1';
+  refused(failing.gate('ship-ready', {}), 'proof_failed');
+  assert.equal(failing.readState().ship_ready ?? null, null);
+});
+
+test('ASTF-126 a re-proof that rewrites a git-ignored declared node input records no SHIP_READY', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', reads: ['docs/cache.txt'], writes: ['src/a.txt'] }],
+    config: { testCommands: { unit: { cmd: process.execPath, args: ['-e', "if (process.env.ASTF126_MOVED) require('fs').writeFileSync('docs/cache.txt', 'rewritten')"] } } } });
+  writeFileSync(join(fx.repo, '.gitignore'), 'docs/cache.txt\n');
+  writeFileSync(join(fx.repo, 'docs', 'cache.txt'), 'v1');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  fx.env.ASTF126_MOVED = '1';
+  refused(fx.gate('ship-ready', {}), 'post_freeze_drift');
+  assert.equal(fx.readState().ship_ready ?? null, null);
+});
+
+test('ASTF-126 an accepted authorized-retry original rebinds the corrected files: no manual rebind before ship', { skip: WIN_SKIP }, (t) => {
+  const fx = defaultReviewed(t);
+  writeFileSync(join(fx.repo, 'src', 'a.txt'), 'corrected');
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', passReview('rx-2', fx.candidate())));
+  assert.deepEqual(fx.readState().events.filter(e => e.type === 'REBIND').map(e => e.nodes), [['a']]);
+  ok(fx.gate('ship-ready', {}));
+  assert.deepEqual(proofLog(fx), ['unit', 'unit'], 'one proof per candidate; ship-ready reused the second');
 });

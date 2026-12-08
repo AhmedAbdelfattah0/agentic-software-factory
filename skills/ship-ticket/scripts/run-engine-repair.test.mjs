@@ -69,7 +69,8 @@ import { WORKER_FAILURE_BOUND_MS, processGone, shadowLowMemoryVmStat, lowMemoryV
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
 const injected = () => Object.assign(new Error('injected fault'), { code: 'injected' });
-const FAILING_SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails on assertion', () => { assert.equal(1, 2); });\n`;
+/** RED fails until the flag outside the repo exists, so the same runner can also prove the candidate (ASTF-126) without moving it. */
+const FAILING_SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('fails on assertion', () => { assert.ok(existsSync('../green')); });\n`;
 const RED_SPECS = [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }];
 const TAP_RUNNER = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
 
@@ -92,6 +93,7 @@ const refused = (r, code) => { assert.equal(r.status, 2, r.stdout + r.stderr); a
 test('R1 gate commands re-verify run identity and the approved plan and DAG digests before any mutation', async (t) => {
   const fx = redFixture(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
+  writeFileSync(join(fx.root, 'green'), ''); // the pre-review proof passes
   const cand = fx.candidate();
   const plan = readFileSync(fx.planFile, 'utf8');
   writeFileSync(fx.planFile, plan.replace('Approved narrative.', 'Edited after approval.'));
@@ -305,7 +307,9 @@ test('R5 barrier applies to repairs: a repair over a node whose RED evidence is 
   ok(fx.cli('drive'));
   // The spec changes before the freeze (a spec edit after it is post_freeze_drift, never absorbed by the repair).
   writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), FAILING_SPEC + '// repair spec\n');
+  writeFileSync(join(fx.root, 'green'), '');
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/p.txt', fx.prompt('fix'))));
+  rmSync(join(fx.root, 'green'));
   const blocked = fx.cli('drive');
   assert.equal(blocked.status, 2, blocked.stdout + blocked.stderr);
   assert.ok(codes(blocked.out).includes('red_invalidated'), JSON.stringify(blocked.out.judgments));
@@ -398,6 +402,8 @@ test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair recor
   assert.equal(record.new_candidate, c2);
   assert.deepEqual(record.write_set, ['src/a.txt']);
 
+  refused(fx.gate('ship-ready', {}), 'prove_required'); // ASTF-126: the repaired candidate is not proven yet
+  ok(fx.gate('prove', {}));
   refused(fx.gate('ship-ready', {}), 'review_not_accepted');
   ok(fx.gate('review', confirmReview('rx-1', c2)));
   const ship = fx.gate('ship-ready', {});
@@ -452,10 +458,12 @@ test('R10 local proof is produced by the engine running every bound testCommands
     bad: { cmd: process.execPath, args: ['-e', 'process.exit(3)'] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.ok(r.out.reasons.includes('missing_local_proof'), r.stdout);
+  const r = fx.gate('prove', {}); // ASTF-126: the engine-run proof is produced here
+  refused(r, 'proof_failed');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
+  const ship = fx.gate('ship-ready', {});
+  assert.equal(ship.status, 2, ship.stdout);
+  assert.ok(ship.out.reasons.includes('missing_local_proof'), ship.stdout);
   const proof = fx.readState().local_proof;
   assert.deepEqual(proof.commands.map(c => [c.name, c.result, c.exit_code]).sort(), [['bad', 'fail', 3], ['ok', 'pass', 0]]);
 });
@@ -464,8 +472,10 @@ test('R10 a proof command that changes the work tree is refused; SHIP_READY is n
   const fx = fixture(t, { commit: true, config: { testCommands: { gen: { cmd: process.execPath, args: ['-e', "require('fs').writeFileSync('gen.txt', 'x')"] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  refused(fx.gate('ship-ready', {}), 'candidate_mismatch');
+  refused(fx.gate('prove', {}), 'candidate_mismatch'); // ASTF-126: the proof runs here
+  assert.equal(fx.readState().local_proof.candidate_id, null, 'bound to no tree');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
   assert.deepEqual(runStateEvents(fx.planFile).filter(e => e.event === 'SHIP_READY'), []);
   assert.equal(fx.readState().local_proof.candidate_id, null, 'a proof that changed the tree is bound to no tree (PR #38 4505924540)');
 });

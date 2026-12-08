@@ -30,7 +30,7 @@ import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proofInputs, sameInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
+import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
@@ -338,6 +338,7 @@ async function reviewGate(E, given, candidate) {
   if (retry) {
     S.review_chain.push({ review_execution: input.review_execution, kind: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by });
     for (const r of S.repairs) if (r.review_execution === retry.predecessor && ['pending', 'failed'].includes(r.state)) { r.state = 'cancelled'; r.reason = 'superseded by retry'; }
+    if (input.kind === 'original') refreshReviewed(E, candidate); // ASTF-126
   }
   if (successionOn(S)) recordReviewed(E, v.record, candidate, baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? []); // PR-4b
   if (byGeneration?.g !== undefined) recordRenewal(S, 'review', null, input.review_execution);
@@ -359,6 +360,24 @@ async function reviewGate(E, given, candidate) {
 }
 
 /**
+ * ASTF-126: an accepted authorized-retry original reviewed the corrected tree, so the done nodes' fingerprints that drifted with the
+ * correction follow it (the check `rebind` makes by hand: only paths the reviewed candidate covers). Units keep their own bindings.
+ */
+function refreshReviewed(E, candidate) {
+  const S = E.S;
+  if (S.unit_checks) return;
+  const c = baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions);
+  if (c.candidate_id !== candidate) return;
+  const covered = new Set(c.paths ?? []), nodes = [];
+  for (const [id, n] of Object.entries(S.nodes)) {
+    if (n.state !== 'done' || !n.fps) continue;
+    const now = io.fingerprints(E.ctx.repoRoot, Object.keys(n.fps)), drifted = Object.keys(n.fps).filter(p => n.fps[p] !== now[p]);
+    if (drifted.length && drifted.every(p => covered.has(p))) { n.fps = now; nodes.push(id); }
+  }
+  if (nodes.length) note(S, 'REBIND', { review: candidate, nodes });
+}
+
+/**
  * Run every DAG testCommands entry under the durable runner protocol and return the commands, or
  * `{ refusal }`. A runner reaches 'exited' only through retire() (whole group proven gone);
  * otherwise it stays 'unknown' with a durable quiescence_unknown judgment and nothing is recorded.
@@ -377,7 +396,7 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
     const args = c.evidence ? (c.args ?? []).filter(x => x !== '{files}').map(x => x.replace('{report}', REPORT_FD)) : c.args ?? [];
     let result;
     try {
-      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: (resolved && Object.hasOwn(resolved, name) ? resolved[name] : null) ?? c.cmd, args }, env: proofEnv(E.ctx.env ?? process.env), // B02: the digested environment
+      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: (resolved && Object.hasOwn(resolved, name) ? resolved[name] : null) ?? c.cmd, args }, env: proofEnv(E.ctx.env ?? process.env), diagnostics: true, // B02: the digested environment
         ...(c.evidence ? { report: true } : {}) }); // D10: no time limit
       Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
       armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
@@ -520,6 +539,12 @@ async function shipReadyGate(E, input, candidate) {
   if (tk && !tk.ok) return tk;
   // S5: passing early checks; a proof with changed inputs is unbound. B02 (ASTF-125): without config.earlyChecks the proof is
   // bound to its base commit, environment and command identities too (the candidate id is a delta digest: a moved base keeps it)
+  if (!owed && earlyChecksOn(S) && proveMoved(E, candidate)) { // ASTF-126: affected proof refreshed here, once
+    const again = await checkedProve(E, input.proof_diagnosis ? { proof_diagnosis: input.proof_diagnosis } : {}, candidate);
+    if (!again.ok) return again;
+    // the proof ran repository commands: every ship-ready check is evaluated again on what it left
+    return shipReadyGate(E, { ...input, proof_diagnosis: undefined }, candidate);
+  }
   const early = earlyChecksOn(S) ? staleProofRefusal(E, candidate) : unbindStaleProof(E, candidate);
   if (early) return owed ? { ...early, reasons: [...early.reasons, ...owed.reasons] } : early; // ASTF-124: an owed RED is never hidden
   const reclass = await reclassify(E, 'S1');
@@ -634,6 +659,9 @@ async function shipReadyGate(E, input, candidate) {
   const exam = v.ok ? examSummary(S) : [];
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
+  // ASTF-126: a proof this gate ran can rewrite a node's declared (even ignored) input or output without moving the candidate
+  const left = v.ok ? E.nodeDrift?.() ?? [] : [];
+  if (left.length) return gateNo(left[0].code, left.map(j => `${j.node}: ${j.reason}`), { judgment_point: true });
   if (v.ok && S.ship_ready?.candidate_id !== candidate) {
     note(S, 'SHIP_READY', { candidate_id: candidate });
     S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}) };
@@ -1144,6 +1172,38 @@ export function securityJudgments(S) {
 }
 
 /** S5: what engine-prove.mjs needs from this module, passed in (no import cycle): the proof runner and ship-ready's control-pair predicate. */
+/**
+ * gate prove, then what ship-ready re-reads after its own proof (ASTF-126): a proof command can re-point the remote, move the local
+ * base or rewrite a leaf's ignored spec without moving the candidate, so such a proof is bound to nothing.
+ */
+async function checkedProve(E, input, candidate) {
+  // only what the proof itself changed is refused here; a change already there is reported by the gate that follows, as before
+  const identity = () => { const v = identityStage(E, E.S.freeze?.base ? 'confirmation' : 'review'); return v && !v.ok ? v : null; };
+  const owedBefore = leafRedRefusal(E), movedBefore = identity();
+  const r = await proveGate(E, input, candidate, proveHooks);
+  // ASTF-165 as at ship-ready: commands that passed but left a mandatory check unverified are owed the verification, not a code correction
+  const unchecked = E.S.local_proof?.candidate_id === candidate && E.S.local_proof.commands.every(c => c.result === 'pass') ? checkUnprovenRefusal(E.S, E.S.local_proof) : null;
+  if (unchecked) {
+    recordPending(E.S, candidate, { kind: 'checks', categories: unverifiedChecks(unchecked.security_checks).map(c => c.category), unproven: unverifiedChecks(unchecked.security_checks).map(c => `${c.category} ${c.status}`) });
+    await E.commit();
+    return unchecked;
+  }
+  if (!r.ok) return r;
+  const refusal = (movedBefore ? null : identity()) ?? (owedBefore ? null : leafRedRefusal(E));
+  if (!refusal) {
+    if (successionOn(E.S)) { // PR-4b: this proof is the generation's proof, bound to its base as ship-ready binds its own
+      E.S.local_proof = { ...E.S.local_proof, base_commit: E.S.local_proof.inputs?.merge_base ?? E.S.base.merge_base };
+      recordRenewal(E.S, 'local_proof', null, E.S.seq);
+      await E.commit();
+    }
+    return r;
+  }
+  E.S.local_proof = { ...E.S.local_proof, candidate_id: null, dropped: [refusal.code] };
+  Object.assign(E.S.prove_generation, { state: 'failed', ok: false, code: refusal.code });
+  await E.commit();
+  return refusal;
+}
+
 const proveHooks = { runProof, unprovenControls: async (E, candidate) => {
   const sec = await securityContext(E, candidate);
   if (!sec.catalog.ok) return ['(catalog unavailable)'];
@@ -1167,4 +1227,4 @@ async function failedControls(E, candidate, commands, spec_results, never = new 
     ...unverifiedChecks(checkResults(E.S, { commands, spec_results })).filter(c => c.source?.specs).map(c => ({ name: `check ${c.category} (${c.status})`, exit_code: null, class: 'verification' }))];
 }
 
-export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: (E, input, candidate) => proveGate(E, input, candidate, proveHooks) };
+export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: checkedProve };

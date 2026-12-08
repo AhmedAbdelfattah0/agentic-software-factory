@@ -211,7 +211,8 @@ test('[P6-N5] a failed CURRENT-stage control can never be deferred: an available
   const red = stageRun(t, { extra: { testCommands: { proof: { cmd: process.execPath, args: ['-e', 'process.exit(1)'] } } } });
   okc(red.cli('init', { dag: red.dagFile }), 'init');
   okc(red.cli('drive'), 'drive');
-  okc(red.gate('review', passReview('review-1', red.candidate())), 'review');
+  assert.equal(red.gate('prove', {}).out?.code, 'proof_failed'); // ASTF-126: the current-stage control fails before review
+  assert.equal(red.gate('review', passReview('review-1', red.candidate()), { prove: false }).out?.code, 'prove_required');
   const sr = red.gate('ship-ready', {});
   assert.notEqual(sr.status, 0, 'a failed local proof is never shipped');
   assert.equal(runStateEvents(red.planFile).filter((e) => e.event === 'SHIP_READY').length, 0);
@@ -366,7 +367,7 @@ test('[P6-OFF] without config.stagePolicy every frozen semantics holds: prefligh
   lg.editState((s) => { delete s.adversarial; }); // frozen semantics predate the examination (ASTF-166)
   const st = lg.readState();
   assert.equal('stage' in st, false, 'an approved line without the flag binds nothing');
-  assert.ok(st.policy_version >= 1 && st.policy_version <= 24, `non-stage run keeps its core version (${st.policy_version})`);
+  assert.ok(st.policy_version >= 101 && st.policy_version <= 124, `non-stage run keeps its core version (${st.policy_version})`);
   okc(lg.cli('drive'), 'drive');
   okc(lg.gate('review', passReview('review-1', lg.candidate())), 'review');
   const sr = lg.gate('ship-ready', {});
@@ -470,8 +471,8 @@ test('[P6-R3] a stage run records a distinguishable policy version (core v+24); 
   const fx = stageRun(t);
   okc(fx.cli('init', { dag: fx.dagFile }), 'init');
   const v = fx.readState().policy_version;
-  assert.ok(v >= 25 && v <= 48, `stage run version ${v}`);
-  assert.deepEqual(POL.POLICY_SEMANTICS[v], { ...POL.POLICY_SEMANTICS[v - 24], stageObligations: true });
+  assert.ok(v >= 125 && v <= 148, `stage run version ${v}`); // ASTF-126: a new run also carries early checks (+100)
+  assert.deepEqual(POL.POLICY_SEMANTICS[v], { ...POL.POLICY_SEMANTICS[v - 124], stageObligations: true, earlyChecks: true });
   for (let w = 1; w <= 24; w++) {
     assert.deepEqual(POL.POLICY_SEMANTICS[w + 24], { ...POL.POLICY_SEMANTICS[w], stageObligations: true }, `v${w + 24}`);
     assert.equal(POL.POLICY_SEMANTICS[w].stageObligations, undefined);
@@ -486,7 +487,7 @@ test('[P6-R3] a stage run records a distinguishable policy version (core v+24); 
   await rejects(status(fx.ctx({ policy: before })), 'policy_version_unsupported');
   const plain = stageRun(t, { flag: false, line: false });
   okc(plain.cli('init', { dag: plain.dagFile }), 'init plain');
-  assert.ok(plain.readState().policy_version <= 24, 'a non-stage run keeps its core version');
+  assert.ok(plain.readState().policy_version >= 101 && plain.readState().policy_version <= 124, 'a non-stage run keeps its core version');
   plain.editState((st) => { st.policy_version += 24; });
   assert.match(plain.cli('status').stderr, /stage_state_missing/, 'version and stage record come together');
 });

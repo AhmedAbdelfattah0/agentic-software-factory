@@ -810,7 +810,7 @@ Limits:
   DAG with `config.stagePolicy`; an engine without PR-3 refuses such a run (`policy_version_unsupported`). The flag,
   `config.stagePolicy` and `S.stage` must agree at every load (`stage_state_missing` otherwise).
 - S5: every core version v (< 100) has an early-checks twin v + 100 (the same flags plus `earlyChecks`), derived from the
-  core table, so it composes with any later core flag. `init` records it for a DAG with `config.earlyChecks`; an engine
+  core table, so it composes with any later core flag. `init` records it for every new run; an engine
   without S5 refuses such a run (`policy_version_unsupported`). The flag and `config.earlyChecks` must agree at every load
   (`early_checks_state_missing` otherwise). The offset is a ceiling on the core table: building the table refuses
   (`policy_table_ceiling`) a core row at or above 100, so a later doubling that grows the core past 99 rows must move the
@@ -1137,8 +1137,8 @@ inherits the prerequisites of every node whose writes it overlaps) like a node.
 two consecutive rounds without progress stop it; the round total is counted and reported, never a
 stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
-as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
-`prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
+as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation
+([prove.md](prove.md)). REVIEW
 keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
 Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
 which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the
@@ -1165,7 +1165,7 @@ not list goes to the OWNER (fail closed).
 | `review_terminal` (an overflow FAIL) | Factory (a security finding included, ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling` persisted by an older engine; D11: no count raises it now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and `unit_check_failed`: before the freeze `mark failed->pending`, after it an original review FAIL (a RETRY) whose repair changes the bound work; either is re-checked automatically, and unchanged failed work is never re-run (ASTF-133) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); a persisted `unit_invalidation_storm` is no judgment; `drive`/`resume` record its drop ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling` persisted by an older engine; D11: no count raises it now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and `unit_check_failed`: before the freeze `mark failed->pending`, after it a recorded deviation whose work changes the bound code (a run without early checks may also use an original review FAIL (a RETRY) and its repair); either is re-checked automatically, and unchanged failed work is never re-run (ASTF-133) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); a persisted `unit_invalidation_storm` is no judgment; `drive`/`resume` record its drop ([units.md](units.md)) |
 | `addendum_required`, `addendum_outside_contract`, `reassess_unclassified` (an additive control or a classification inside the approved objective) | Factory (ASTF-134) | add the control: its spec (a recorded deviation when the path is outside the node's writes), a factory-class `SECURITY_ADDENDUM` or a deviation carrying `controls` naming it, its own RED, the implementation, then reassess, proof and review; an unclassified signal gets corrective work whose builder classifies it or declares its boundary. The supervisor does all of this itself from `S.security.pending` (security-risk.md section 7a); an addendum only adds (re-pointing or restating an effective pair is `addendum_conflict`) |
 | `security_rows_missing`, `security_rows_unbacked`, `security_omission_open`, `security_unjudged`, `addendum_not_owed`, `surface_inventory_incomplete` (format 3, after BUILD) | Factory (ASTF-134) | every original review and confirmation carries the reviewer's own `security_rows` for every current subject (review.md); a FAIL row is a fix finding, an open omission or gap is corrective work that declares the boundary, controls are added on the current candidate's reassessment, then implemented and proven, and the next review judges them |
 | `security_check_missing`, `security_check_unproven` | Factory (ASTF-165) | a mandatory check with no source is corrective work that adds a test running the project's tool and declares it (security-risk.md 7b); a failed, skipped or missing result is a proof failure to remediate |
@@ -1413,8 +1413,8 @@ provider facts, not token budgets.
   `THREAD_ID` or `_PID`); every other variable, provider and tool configuration included, is passed and
   bound. An identifier the list misses costs a re-run (or, with `config.earlyChecks`, a `gate prove` from the
   same session as ship-ready); it never lets a stale proof through. With `config.earlyChecks`, early checks
-  that ran on another merge base or environment make ship-ready refuse `prove_required` (a rebase can add
-  a declared check), so `gate prove` runs again. Git-ignored
+  that ran on another merge base or environment are run again by ship-ready itself, once (a rebase can add
+  a declared check); a failure there is corrected like a pre-review one. Git-ignored
   inputs (`node_modules`, caches) are not bound (stated limit). A proof command that changes the approval binding (the excluded plan
   narrative or the DAG bytes) is refused with that binding code and its proof dropped; no
   `SHIP_READY` is recorded. A proof runner without proven quiescence records no proof

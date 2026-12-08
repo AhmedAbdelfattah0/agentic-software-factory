@@ -25,7 +25,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
 import { examRows } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
@@ -69,6 +69,9 @@ function secRun(t, behaviour = {}, { runners = ['added'], checks } = {}) {
     behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, 'src/impl.txt') } },
       impl: { write: { 'src/impl.txt': 'done', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\n" } }, ...behaviour } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  // ASTF-126: the proof runs before review, so every declared runner's spec file exists at base (a later correction fills it in)
+  mkdirSync(join(fx.repo, 'spec'), { recursive: true });
+  for (const r of runners) writeFileSync(join(fx.repo, 'spec', `${r}.test.mjs`), "import { test } from 'node:test';\ntest('placeholder', () => {});\n");
   g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
   const delta = (boundary) => ids.map(id => id.replace(/^orders-api:/, `${boundary}:`));
   return Object.assign(fx, { ids, delta });
@@ -655,10 +658,11 @@ test('C2 supervised: a missing check nothing adds never ships; the ticket is Blo
   assert.ok(!shipped(fx));
 });
 
-test('C3 a skipped check is not a verified one: the proof runs, ship-ready refuses security_check_unproven naming it', { skip: WIN_SKIP }, (t) => {
+for (const legacy of [false, true]) test(`C3${legacy ? ' legacy run' : ''} a skipped check is not a verified one: the proof runs and refuses it by name`, { skip: WIN_SKIP }, (t) => {
   const skipped = specFor(['check:sca'], 'src/impl.txt') + "test('check:sast', { skip: 'tool unavailable' }, () => {});\n";
   const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
   toBuilt(fx);
+  if (legacy) asLegacyRun(fx);
   const r = refused(fx.gate('reassess', {}), 'security_check_missing');
   assert.deepEqual(r.out.categories, ['sca', 'sast']);
   ok(deviate(fx, { id: 'dev-checks', node: 'api', brief: fx.prompt('checks-work') }));
@@ -666,6 +670,15 @@ test('C3 a skipped check is not a verified one: the proof runs, ship-ready refus
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
   const S = fx.readState();
+  if (!legacy) { // ASTF-126: the proof runs at gate prove, and REVIEW is held
+    const proved = refused(fx.gate('prove', {}), 'security_check_unproven');
+    assert.deepEqual(proved.out.security_checks.map(c => [c.category, c.status]), [['sca', 'verified'], ['secrets', 'verified'], ['sast', 'skipped']]);
+    const rows = fx.readState().deviations.map(d => ({ id: d.id, outcome: 'PASS', evidence: 'adds the verification only' }));
+    refused(fx.gate('review', review(fx, 'rx-1', fx.ids, { deviation_rows: rows }), { prove: false }), 'prove_required');
+    assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+    assert.ok(!shipped(fx));
+    return;
+  }
   ok(fx.gate('review', review(fx, 'rx-1', fx.ids, { deviation_rows: S.deviations.map(d => ({ id: d.id, outcome: 'PASS', evidence: 'adds the verification only' })) })));
   const ship = refused(fx.gate('ship-ready', {}), 'security_check_unproven');
   assert.deepEqual(ship.out.security_checks.map(c => [c.category, c.status]), [['sca', 'verified'], ['secrets', 'verified'], ['sast', 'skipped']]);

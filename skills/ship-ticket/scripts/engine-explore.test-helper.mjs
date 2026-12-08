@@ -10,6 +10,8 @@ import { readFileSync, writeFileSync, cpSync, rmSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path';
 import { fixture, warmFakeClaude, passReview, failReview, confirmReview, primaryReview, examRows } from './engine-test-fixture.mjs';
 import { Oracle, cliAsync } from './engine-oracle.test-helper.mjs';
+import { earlyChecksPassed } from './engine-prove.mjs';
+import { baseCandidate } from './engine-base-read.mjs';
 
 const J = JSON.stringify;
 export const PASS_CMD = { cmd: process.execPath, args: ['-e', ''] };
@@ -106,6 +108,15 @@ export class Driver {
   }
   async gate(action, kind, input) {
     if (this.capture) { this.capture = false; return { prepared: { action, kind, input } }; }
+    // ASTF-126: a review follows a passing prove of the candidate (as engine `next` names it); a refused prove leaves the review refused
+    if (kind === 'review') {
+      const S = this.raw(), c = baseCandidate(this.fx.repo, S, S.pinned_exclusions).candidate_id;
+      if (S.config.earlyChecks && c && !earlyChecksPassed(S, c)) {
+        const empty = join(this.fx.root, 'prove-input.json');
+        writeFileSync(empty, '{}');
+        await cliAsync(this.fx, 'gate prove', { input: empty });
+      }
+    }
     const file = join(this.fx.root, `in-${this.mem.trace.length}-${++this.mem.rx}.json`);
     writeFileSync(file, J(input));
     return this.run(action, `gate ${kind}`, { input: file });

@@ -280,7 +280,7 @@ test('D9 (b) guard: token telemetry has exactly its passive readers, and no engi
   assert.match(dispatch, /if \(!fits\(E, n, running\.keys\(\)\)\) continue;/, 'width and ownership conflicts (fits) still gate dispatch');
   assert.doesNotMatch(dispatch, /budget|usage|token/i);
   const repairs = attempts.slice(attempts.indexOf('export async function runRepairs'));
-  assert.match(repairs, /const auth = authorize\(S, r, batchOpen\);/, 'bounded repair authorization still gates repairs');
+  assert.match(repairs, /const auth = authorize\(S, r\);/, 'bounded repair authorization still gates repairs');
   assert.doesNotMatch(repairs.slice(0, repairs.indexOf('const onLaunch')), /budget|usage|token/i);
   const accepted = src('engine-accepted.mjs');
   assert.match(accepted, /D9: statusOut\.budget \(token estimate\/actual\/delta\) is passive telemetry and never a blocker/);
