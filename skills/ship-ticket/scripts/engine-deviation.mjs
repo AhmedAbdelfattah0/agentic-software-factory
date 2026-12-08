@@ -54,10 +54,11 @@ export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(rea
 /** Why `p` may never be a deviation path: a pinned exclusion, a plan root, a git dir or another owner's path. Null when allowed. */
 function protectedPath(S, p) {
   const low = p.toLowerCase();
-  if ((S.pinned_exclusions ?? []).some(x => overlap(p, x))) return 'a pinned candidate exclusion';
+  const same = (x) => overlap(low, x.toLowerCase()); // a case-insensitive work tree names one file two ways (ASTF-197)
+  if ((S.pinned_exclusions ?? []).some(same)) return 'a pinned candidate exclusion';
   if (PLAN_ROOTS.some(r => low === r || low.startsWith(r + '/'))) return 'a plan artifact root';
   if (p.split('/').some(x => x.toLowerCase() === '.git')) return 'a git directory';
-  if (Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(o => overlap(p, o)))) return 'a path the approved plan names as owned by others';
+  if (Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(same))) return 'a path the approved plan names as owned by others';
   return null;
 }
 
@@ -129,7 +130,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     try { dir = statSync(join(E.ctx.repoRoot, p)).isDirectory(); } catch { dir = false; }
     if (dir || Object.values(S.nodes).some(x => (x.writes ?? []).some(w => w.startsWith(p + '/'))))
       return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
-    const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).includes(p)); // D2: never another node's declared write
+    const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).some(w => w.toLowerCase() === p.toLowerCase())); // D2: never another node's declared write
     if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
     // N5: never re-claims or widens over another deviation's paths; ASTF-156: corrective work (a brief) naming a path its node already
     // writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)

@@ -68,6 +68,7 @@ test('ASTF-197: the corrected run builds, keeps the surface\'s security obligati
   ok(fx.cli('drive'));
   ok(fx.gate('red', { node: 'api' }), 'RED');
   ok(fx.cli('drive'));
+  assert.match(readFileSync(join(fx.root, 'prompts.log'), 'utf8'), /Also owned: recorded technical deviations[\s\S]*`lib\/orders\.ts`/, 'the builder is told it owns the path');
   ok(fx.gate('reassess', {}), 'no REAPPROVAL: the corrected path is inside the Design Contract');
   const cand = fx.candidate();
   const rows = [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...fx.ids.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: SPEC }))];
@@ -87,6 +88,7 @@ test('ASTF-197: a surface path a deviation may never name still refuses, and not
     ['a pinned exclusion', { surfacePath: 'session-log.md' }, /deviation_path_protected/],
     ['another owner\'s path', { impl: { othersOwned: ['lib'] } }, /deviation_path_protected/],
     ['a directory', { surfacePath: 'docs' }, /deviation_invalid/],
+    ['another owner\'s path in another case', { surfacePath: 'lib/Orders.ts', impl: { othersOwned: ['lib/orders.ts'] } }, /deviation_path_protected/],
   ]) {
     const fx = secFx(t, over);
     initFails(initOf(fx), /run-engine: security_pairs_mismatch:/);
@@ -118,8 +120,8 @@ test('ASTF-197: preflight still refuses the same plan before approval', { skip: 
   await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'security_pairs_mismatch');
 });
 
-test('ASTF-197: the supervisor initializes the corrected plan and builds it with no owner step', { skip: SKIP, timeout: 300000 }, async (t) => {
-  const fx = secFx(t, { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' } });
+/** One approved ticket with no engine state, supervised by real ticks. */
+function supervised(fx) {
   const dagRel = '.specs/plans/T-1.dag.json';
   writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile));
   appendFileSync(join(fx.repo, '.git', 'info', 'exclude'), '\n.specs/\n');
@@ -136,10 +138,33 @@ test('ASTF-197: the supervisor initializes the corrected plan and builds it with
   const settle = async () => {
     for (const x of Object.values(journal().ops)) while (x.pgid && groupAlive(x.pgid, process.platform) && !existsSync(x.files.envelope)) await new Promise((r) => setTimeout(r, 50));
   };
-  for (let i = 0; i < 4; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await settle(); }
+  const tick = async (n) => { for (let i = 0; i < n; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await settle(); } };
+  return { journal, tick };
+}
+const MODELS = { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' };
+
+test('ASTF-197: the supervisor initializes the corrected plan and builds it with no owner step', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const fx = secFx(t, { modelMap: MODELS });
+  const { journal, tick } = supervised(fx);
+  for (let i = 0; i < 12 && !(existsSync(fx.stateFile()) && fx.readState().nodes.impl.state === 'done'); i++) await tick(1);
   const ops = Object.values(journal().ops);
   assert.equal(ops.filter((x) => x.op === 'init').length, 1, J(ops.map((x) => [x.op, x.result?.outcome, x.result?.cause])));
-  assert.ok(ops.some((x) => x.op === 'drive'), J(ops.map((x) => x.op)));
   const S = fx.readState();
   assert.deepEqual([S.deviations?.[0]?.authorized_by, S.deviations?.[0]?.paths], ['factory:init', [OUTSIDE]]);
+  assert.equal(S.nodes.impl.state, 'done', J([S.nodes.impl, ops.map((x) => [x.op, x.result?.outcome, x.result?.cause])]));
+  assert.deepEqual(journal().blocked, {});
+});
+
+test('ASTF-197: a refusal no correction may answer parks the ticket once, never retried on the same approval', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const fx = secFx(t, { modelMap: MODELS, impl: { othersOwned: ['lib'] } });
+  const { journal, tick } = supervised(fx);
+  await tick(4);
+  const inits = Object.values(journal().ops).filter((x) => x.op === 'init');
+  assert.deepEqual(inits.map((x) => [x.result?.outcome, x.result?.cause]), [['nothing_ran', 'security_pairs_mismatch']]);
+});
+
+test('ASTF-197: the check-source rule init applies is refused by preflight too', { skip: SKIP }, async (t) => {
+  const fx = secFx(t, { surfacePath: 'src/orders.ts', config: { securityChecks: {}, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+  const engine = await fx.engine();
+  await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'dag_invalid' || e.code === 'red_runner_missing');
 });

@@ -474,19 +474,20 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative, { correc
 }
 
 /**
- * ASTF-197: which node writes each approved §3a surface path that no node writes: an implementation node (no redSpecs, so a
- * spec-writing node never gets the code it must see fail) that covers the surface's boundary or follows the node that does, the one
+ * ASTF-197: which node writes each approved §3a surface path that no node writes: an implementation node (BUILD with no redSpecs,
+ * so a spec-writing node never gets the code it must see fail, whenever the DAG has such a node) that covers the surface's boundary or follows the node that does, the one
  * writing closest to the path, else the first in DAG order. recordDeviation judges the path itself (protected, directory, owned).
  */
 function surfaceCorrections(paths, block, config, nodes) {
   const byId = new Map(nodes.map(n => [n.id, n]));
-  const follows = (n, ids) => ids.has(n.id) || (n.deps ?? []).some(d => follows(byId.get(d), ids));
+  const follows = (n, ids, seen) => { if (!seen.has(n.id)) seen.set(n.id, ids.has(n.id) || (n.deps ?? []).some(d => follows(byId.get(d), ids, seen))); return seen.get(n.id); };
   const near = (n, path) => Math.max(0, ...n.writes.map(w => { const a = w.split('/'), b = path.split('/'); let i = 0; while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++; return i; }));
   const out = [];
   for (const path of paths) {
-    const boundaries = block.surfaces.filter(s => s.path.replace(/^\.\//, '') === path).map(s => s.boundary_id);
+    const boundaries = block.surfaces.filter(s => s.path.replace(/^(\.\/)+/, '') === path).map(s => s.boundary_id);
     const covering = new Set((config.controlCoverage ?? []).filter(p => boundaries.includes(p.boundary)).map(p => p.node));
-    const builds = nodes.filter(n => !n.redSpecs?.length), linked = builds.filter(n => follows(n, covering));
+    const builds = nodes.filter(n => !n.redSpecs?.length && (n.phase ?? 'BUILD') === 'BUILD'), seen = new Map();
+    const linked = builds.filter(n => follows(n, covering, seen));
     const pool = linked.length ? linked : builds.length ? builds : nodes;
     const node = pool.reduce((best, n) => (near(n, path) > near(best, path) ? n : best)).id;
     const c = out.find(x => x.node === node) ?? out[out.push({ node, paths: [], boundaries: [] }) - 1];
@@ -575,12 +576,12 @@ export async function preflight(ctx) {
   const b = text.indexOf(BEGIN), e = text.indexOf(END);
   const narrative = b >= 0 && e > b ? text.slice(0, b) + text.slice(e) : text;
   await bindSecurity(ctx, dag.config, dag.nodes, null, text, narrative);
-  requireCheckSources(dag.config);
   const sp = await securityPlan();
   const block = sp.parsePlanSecurityBlock(text);
   const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx)), block);
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
+  requireCheckSources(dag.config); // after the stage rules, as init orders them
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
   // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run follows its base (succession declared, or supplied by init) and can run RED declares
   // how a checkout of its base is prepared for RED (the one predicate, lib/red-environment.mjs); init applies it only to a START after

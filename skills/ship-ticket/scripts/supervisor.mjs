@@ -132,7 +132,7 @@ import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mj
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
-import { deviationRequest, openDeviations, deviationPaths } from './engine-deviation.mjs'; // ASTF-133
+import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { securityRequest, securitySubjects, checkResults, exactRel } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
@@ -2331,9 +2331,6 @@ async function stepTicket(J, ctx, t) {
     // first (a remote advanced to a commit not yet fetched would otherwise stop the gate before any recovery check). Only while
     // nothing of the run is owed or live (a succession transition needs that; otherwise the next check point recovers it)
     const firstBuild = cmd === 'drive' && !(S?.attempts ?? []).length;
-    // ASTF-197: a path init added to a write set waits, like a deviation's, while another ticket holds it
-    const held = firstBuild && S?.deviations?.length ? ctx.reservedBy?.(t.key, deviationPaths(S)) : null;
-    if (held) return { parked: 'held_reservation', by: held, paths: deviationPaths(S) };
     if (runQuiet(S) && (BASE_GATES.includes(cmd) || firstBuild)) {
       const drift = await baseSyncStep(J, ctx, t, S, cmd);
       if (drift) return drift;
