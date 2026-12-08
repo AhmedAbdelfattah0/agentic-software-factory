@@ -8,8 +8,8 @@
  * hung entry was bounded only by the run-wide timeout. `gate prove` runs, BEFORE REVIEW and in this order:
  *   1. the repository's declared working-tree early checks: the T0 declaration `.ship-ticket/t0.json` read from the trusted base
  *      (fast-checks.mjs prepare: the same declaration, scan set and argv as a builder's T0, no second format), each check under
- *      the engine's durable runner protocol with its declared `timeout_ms`. The record (S.early_checks) holds names, enums and
- *      numbers only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
+ *      the engine's durable runner protocol with its declared `timeout_ms`. The record (S.early_checks) holds names, enums,
+ *      numbers and each check's executable path and identity digest (ASTF-191) only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
  *   2. the bounded proof: the same runProof, each entry with its own deadline (`timeoutMs`, default config.timeoutMs), in the
  *      declaration order (never reordered: D8). A timed-out entry is named; the next prove re-runs only the entries whose earlier
  *      result is not a reusable pass, plus their declared `after` setups and the teardowns of their resources. B59 (ASTF-183): a
@@ -438,7 +438,7 @@ function earlyExeDigest(E, cmd) {
 /**
  * ASTF-191: the early checks of record `ec` that ran (attempt_id) whose executable no longer matches, by name:
  *   changed     its identity differs from the recorded one, either side is unresolved while the other is not, or the check ran
- *               without a recorded identity (before ASTF-191): a fresh `gate prove` is due;
+ *               without a recorded identity (before ASTF-191): REVIEW refuses prove_required; ship-ready proves again itself;
  *   unresolved  unresolved when it ran and now. Never equal: it is not reused. REVIEW binds it, as it binds an unresolved proof
  *               entry (the prove just ran it), and ship-ready proves again itself (proveMoved) unless these early checks ran in
  *               this same engine call (E.earlyFresh), as a fresh proof run binds.
@@ -567,9 +567,10 @@ export function proveMoved(E, candidate) {
   const S = E.S, ec = S.early_checks;
   if (!earlyChecksPassed(S, candidate)) return false;
   if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) return true;
-  // ASTF-191: an early check whose tool cannot be fingerprinted is never reused: proved again here, once (a changed one is refused)
+  // ASTF-191: an early check whose tool changed since it ran, ran without a recorded identity, or cannot be fingerprinted is never
+  // reused: proved again here, once (as a moved merge base is; a ship-ready prove_required latches the supervisor's `next`)
   const x = earlyExe(E, ec);
-  return !x.fresh && x.changed.length === 0 && x.unresolved.length > 0;
+  return !x.fresh && (x.changed.length > 0 || x.unresolved.length > 0);
 }
 
 /**
@@ -587,7 +588,7 @@ export function staleProofRefusal(E, candidate) {
     return gateNo('prove_required', ['config.earlyChecks: the early checks ran on another merge base or environment (run gate prove)']);
   }
   // ASTF-191: an early check's tool rewritten since it ran (or one that ran without a recorded identity) needs a fresh prove; so
-  // does an unresolved one, unless it ran in this engine call (proveMoved proves it again first; an owed RED skips that)
+  // does an unresolved one, unless it ran in this engine call. Reached when proveMoved did not prove it again (an owed RED)
   const x = earlyExe(E, ec), moved = [...x.changed, ...(x.fresh ? [] : x.unresolved)];
   if (moved.length) return gateNo('prove_required', [`config.earlyChecks: ${exeReason(moved)}`]);
   unbindStaleProof(E, candidate);

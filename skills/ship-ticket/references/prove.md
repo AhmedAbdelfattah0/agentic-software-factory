@@ -306,10 +306,11 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   script unresolved. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
   is never reusable: a proof that just ran still binds its REVIEW, and ship-ready runs it again. Not fingerprinted: files
   reached through a command's arguments; the file can still change between the fingerprint and the exec.
-- **Early-check executables.** Each early check records its executable's fingerprint when it runs. REVIEW and ship-ready
-  refuse `prove_required` when it changed since, or when the check ran without one (a prove from before this record: one
-  fresh `gate prove`). An early check whose tool cannot be fingerprinted binds its REVIEW and is never reused: ship-ready
-  proves again itself, once. A proof that rewrites an early check's tool while it runs binds nothing (`proof_inputs_changed`).
+- **Early-check executables.** Each early check records its executable's fingerprint when it runs. REVIEW refuses
+  `prove_required` when it changed since, or when the check ran without one (a prove from before this record). Ship-ready
+  never reuses such an early check: it proves again itself, as for a moved merge base (`prove_required` only while a RED is
+  owed). An early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at every ship-ready. A proof
+  that rewrites an early check's tool while it runs binds nothing (`proof_inputs_changed`).
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs
   fresh. The environment identity is UNQUALIFIED: platform, architecture, Node version, the inherited environment minus

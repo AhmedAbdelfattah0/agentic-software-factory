@@ -37,10 +37,12 @@
  *   B18 (ASTF-191) a `#!` script's interpreter is part of its identity: one replaced behind a PATH symlink re-runs the proof, an
  *       unchanged one reuses it; (pure) rewritten in place it changes the identity, a byte-identical reinstall does not, and one
  *       that does not resolve leaves the script unresolved.
- *   B19 (ASTF-191) config.earlyChecks: an early check's tool rewritten after prove makes ship-ready refuse prove_required; a
- *       byte-identical reinstall does not; a check recorded without an identity (before ASTF-191) costs one fresh prove.
+ *   B19 (ASTF-191) config.earlyChecks: an early check's tool rewritten after prove is never reused at ship-ready, which proves
+ *       again itself (as for a moved merge base); a byte-identical reinstall reuses it; a check recorded without an identity
+ *       (before ASTF-191) is proved once more.
  *   B20 (ASTF-191) a proof entry that rewrites an early check's tool while ship-ready runs the proof binds nothing.
- *   B21 (ASTF-191) an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again once at ship-ready.
+ *   B21 (ASTF-191) an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at each ship-ready.
+ *   B22 (ASTF-191) the same rewrite while gate prove runs binds nothing.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -510,26 +512,25 @@ function earlyRun(t, { name = 'lint.sh', testCommands = { unit: PROOF } } = {}) 
 }
 const reinstall = (f, bytes) => { unlinkSync(f); writeFileSync(f, bytes); chmodSync(f, 0o755); utimesSync(f, 1700000000, 1700000000); };
 
-test('B19 config.earlyChecks: an early check rewritten after prove makes ship-ready refuse prove_required; a byte-identical reinstall does not; a fresh prove recovers', { skip: WIN_SKIP }, (t) => {
+test('B19 config.earlyChecks: an early check rewritten after prove is never reused at ship-ready (proved again: the new tool fails it); a byte-identical reinstall reuses it', { skip: WIN_SKIP }, (t) => {
   const { fx, tool } = earlyRun(t);
   writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
   assert.equal(fx.gate('prove', {}).out?.ok, true);
   assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  const proved = fx.readState().early_checks.generation;
   reinstall(tool, '#!/bin/sh\nexit 0\n');
   const same = fx.gate('ship-ready', {});
   assert.equal(same.out?.code, 'ship_ready', JSON.stringify(same.out));
-  writeFileSync(tool, '#!/bin/sh\n# another version of the tool\nexit 0\n');
-  const r = fx.gate('ship-ready', {});
-  assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
-  assert.match(r.out.reasons.join(' '), /executable of early check\(s\) lint changed/);
-  assert.equal(fx.gate('prove', {}).out?.ok, true);
-  const again = fx.gate('ship-ready', {});
-  assert.equal(again.out?.code, 'ship_ready', JSON.stringify(again.out));
-  // a run proved before ASTF-191 (no recorded identity) is proved once more, then ships
+  assert.equal(fx.readState().early_checks.generation, proved, 'a byte-identical reinstall (new mtime) reuses the early checks');
+  // a run proved before ASTF-191 (no recorded identity) is proved once more by ship-ready itself, then ships
   fx.editState((S) => { S.early_checks.checks = S.early_checks.checks.map(({ exe, ...c }) => c); });
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'prove_required');
-  assert.equal(fx.gate('prove', {}).out?.ok, true);
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.notEqual(fx.readState().early_checks.generation, proved, 'proved again');
+  assert.equal(typeof fx.readState().early_checks.checks[0].exe, 'string', 'and its identity recorded');
+  writeFileSync(tool, '#!/bin/sh\n# another version of the tool\nexit 1\n');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'early_check_failed', JSON.stringify(r.out)); // the old pass was not reused: the new tool ran
+  assert.equal(fx.readState().events.filter(e => e.type === 'GATE' && e.gate === 'ship-ready').at(-1).ok, false);
 });
 
 test('B20 config.earlyChecks: a proof entry that rewrites an early check\'s tool while ship-ready runs it binds nothing', { skip: WIN_SKIP }, (t) => {
@@ -547,7 +548,7 @@ test('B20 config.earlyChecks: a proof entry that rewrites an early check\'s tool
   assert.equal(fx.readState().local_proof.candidate_id, null);
 });
 
-test('B21 config.earlyChecks: an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again once at ship-ready (never reused, never stuck)', { skip: NOREAD_SKIP }, (t) => {
+test('B21 config.earlyChecks: an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at each ship-ready (never reused, never stuck)', { skip: NOREAD_SKIP }, (t) => {
   const { fx, tool } = earlyRun(t, { name: 'lint' });
   copyFileSync('/usr/bin/true', tool); chmodSync(tool, 0o111); // execute-only: it runs, but cannot be fingerprinted
   assert.equal(fx.gate('prove', {}).out?.ok, true);
@@ -556,6 +557,22 @@ test('B21 config.earlyChecks: an early check whose tool cannot be fingerprinted 
   const before = fx.readState().early_checks.generation;
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
-  assert.notEqual(fx.readState().early_checks.generation, before, 'ship-ready proved it again rather than reusing it');
+  const after = fx.readState().early_checks.generation;
+  assert.notEqual(after, before, 'ship-ready proved it again rather than reusing it');
+  const again = fx.gate('ship-ready', {});
+  assert.equal(again.out?.code, 'ship_ready', JSON.stringify(again.out));
+  assert.notEqual(fx.readState().early_checks.generation, after, 'each ship-ready call proves it again (never reused), and ships');
+});
+
+test('B22 config.earlyChecks: a proof entry that rewrites an early check\'s tool while gate prove runs binds nothing', { skip: WIN_SKIP }, (t) => {
+  const { fx, tool } = earlyRun(t, { testCommands: { unit: { cmd: './unit.sh' } } });
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'unit.sh\n');
+  writeFileSync(join(fx.repo, 'unit.sh'), `#!/bin/sh\nprintf '#!/bin/sh\\n# rewritten\\nexit 0\\n' > '${tool}'\nexit 0\n`); chmodSync(join(fx.repo, 'unit.sh'), 0o755);
+  const r = fx.gate('prove', {});
+  assert.equal(r.out?.code, 'proof_inputs_changed', JSON.stringify(r.out));
+  assert.match(r.out.reasons.join(' '), /early check\(s\) lint changed while prove ran/);
+  assert.equal(fx.readState().local_proof.candidate_id, null);
+  assert.equal(fx.readState().prove_generation.state, 'failed', 'nothing of this generation is eligible for REVIEW');
 });
 

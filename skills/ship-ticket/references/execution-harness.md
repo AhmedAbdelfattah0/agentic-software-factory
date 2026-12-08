@@ -1394,8 +1394,8 @@ provider facts, not token budgets.
   unresolved); the default path runs the declared command (argv[0] unchanged), which
   that lookup resolves to the same file (a change between fingerprint and exec is the stated limit). With
   `config.earlyChecks` each early check records its executable's fingerprint as it runs; a changed or missing one makes
-  REVIEW and ship-ready refuse `prove_required`, an unresolved one is proved again by ship-ready, and ship-ready's
-  post-run binding covers them too (ASTF-191).
+  REVIEW refuse `prove_required`, ship-ready proves again itself for a changed, missing or unresolved one (never reused),
+  and the post-run binding of prove and ship-ready covers them too (ASTF-191).
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
   `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,
