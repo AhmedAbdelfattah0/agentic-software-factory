@@ -95,14 +95,14 @@ function linked(fx, name, plan = readFileSync(fx.planFile, 'utf8')) {
 
 // ---------------------------------------------------------------- the default is durable (M1)
 
-test('M1 a new run started as today (no config.durableRun) is durable: common-dir state, policy 13, recorded worktree, persisted deadlines', { skip: SKIP }, async (t) => {
+test('M1 a new run started as today (no config.durableRun) is durable: common-dir state, policy 113, recorded worktree, persisted deadlines', { skip: SKIP }, async (t) => {
   const fx = fixture(t, { config: {} });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.ok(existsSync(durableState(fx.repo)), 'the state lives in <git-common-dir>/ai-skills/ship-ticket/runs/T-1/');
   assert.equal(existsSync(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json')), false, 'nothing in the per-worktree placement');
   assert.equal(fx.cli('drive').status, 0);
   const s = readJson(durableState(fx.repo));
-  assert.equal(s.policy_version, 13);
+  assert.equal(s.policy_version, 113); // ASTF-126: +100, a new run proves before review
   assert.equal(typeof s.durable?.worktree, 'string');
   assert.ok(s.attempts[0].deadline, 'the attempt carries a persisted deadline');
 });
@@ -116,7 +116,7 @@ for (const [hatch, opts] of [['config.durableRun: false', { config: { durableRun
     assert.ok(existsSync(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json')));
     assert.equal(existsSync(durableState(fx.repo)), false);
     const s = readJson(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json'));
-    assert.equal(s.policy_version, 1);
+    assert.equal(s.policy_version, 101);
     assert.equal(s.durable, undefined);
     assert.equal(s.attempts[0].deadline, undefined);
     const r = fx.cli('reconcile', { deadlines: 'true' });
@@ -611,12 +611,12 @@ await acquireLock({ lockFile: ${JSON.stringify(lockFile)}, runId: 'run-1' }); wr
   });
 }
 
-test('C-M1: a pre-S1 / escape-hatch archive (policy 1-12) is adoptable into a new default (durable, 13-24) run', { skip: SKIP }, async (t) => {
+test('C-M1: a pre-S1 / escape-hatch archive (policy 101-112) is adoptable into a new default (durable, 113-124) run', { skip: SKIP }, async (t) => {
   const fx = fixture(t, { config: {}, commit: true });
   fx.env.SHIP_TICKET_PLACEMENT = 'legacy';
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(readJson(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json')).policy_version, 1);
+  assert.equal(readJson(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json')).policy_version, 101);
   const arch = fx.cli('archive', { retire: 'true' });
   assert.equal(arch.status, 0, arch.stderr);
   delete fx.env.SHIP_TICKET_PLACEMENT;
@@ -624,7 +624,7 @@ test('C-M1: a pre-S1 / escape-hatch archive (policy 1-12) is adoptable into a ne
   fx.appendRunState({ run_id: 'run-2', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(readFileSync(fx.planFile, 'utf8')) });
   const init2 = fx.cli('init', { dag: fx.dagFile }, { runId: 'run-2' });
   assert.equal(init2.status, 0, init2.stderr);
-  assert.equal(readJson(durableState(fx.repo)).policy_version, 13, 'the new run is a default durable run');
+  assert.equal(readJson(durableState(fx.repo)).policy_version, 113, 'the new run is a default durable run');
   const a = fx.cli('adopt', { from: arch.out.archive }, { runId: 'run-2' });
   assert.equal(a.status, 0, a.stdout + a.stderr);
   assert.equal(a.out.outcome, 'adopted');

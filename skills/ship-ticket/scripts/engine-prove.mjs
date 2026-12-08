@@ -1,6 +1,7 @@
 /**
- * S5 (P5a, STAB stabilization): the pre-review `gate prove` and its early checks, active only with the digest-bound opt-in
- * `config.earlyChecks { version: 1 }` (engine-dag.mjs earlyChecksOn). A run without it never reaches this module's decisions.
+ * S5 (P5a, STAB stabilization): the pre-review `gate prove` and its early checks, active with
+ * `config.earlyChecks { version: 1 }` (engine-dag.mjs earlyChecksOn), which `init` sets on every new run (ASTF-126). A run
+ * started without it never reaches this module's decisions.
  *
  * Old path replaced (CONSOLIDATED §6.1 P5 row / §14.1 S5): `runProof` was reachable only from ship-ready, after REVIEW
  * (engine-gates.mjs shipReadyGate), and repository checks ran only at commit time, so 342's secret surfaced after SHIP_READY and a
@@ -422,7 +423,6 @@ export async function proveGate(E, input, candidate, hooks) {
   for (const c of timedOut) reasons.push(`proof entry ${c.name} timed out at its ${c.timeout_ms} ms deadline: a failure like any other (B59): remediate the code, or diagnose it transient_infrastructure to re-run it with its dependency closure`);
   for (const c of commands.filter(x => x.result !== 'pass' && x.timed_out !== true)) reasons.push(`proof entry ${c.name} failed (exit ${c.exit_code})`);
   if (!commands.length) reasons.push('the DAG declares no testCommands entry: nothing proves the candidate');
-  for (const n of before.unresolved) reasons.push(`proof entry ${n}: its executable did not resolve (missing, not executable, or Windows), so this proof cannot bind a REVIEW`);
   // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective pair spec must be
   // 'pass' in this proof with its RED still binding; a skipped, missing or truncated spec result is not a pass.
   const unproven = securityOn(S) ? await hooks.unprovenControls(E, candidate) : [];
@@ -457,9 +457,19 @@ export async function proveRefusal(E, candidate, hooks) {
   else if (!EARLY_OK.includes(ec.result)) why.push(...earlyReasons(ec));
   if (why.length) return gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]);
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
-  else if (!sameInputs(S.local_proof.inputs, proofInputs(E, candidate))) why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
+  else if (!sameBinding(S.local_proof.inputs, proofInputs(E, candidate))) // an unfingerprinted executable (Windows, execute-only) binds its review and is re-run at ship-ready
+    why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
   else if (securityOn(S)) for (const p of await hooks.unprovenControls(E, candidate)) why.push(`control ${p} is not proven by the prove of this candidate`);
   return why.length ? gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]) : null;
+}
+
+/**
+ * ASTF-126: whether a passing prove of THIS candidate stands but its merge base or environment moved (another session, a rebase that
+ * kept the delta): ship-ready then proves again itself, as it re-runs a moved proof, instead of refusing for good.
+ */
+export function proveMoved(E, candidate) {
+  const S = E.S, ec = S.early_checks;
+  return earlyChecksPassed(S, candidate) && (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E));
 }
 
 /**

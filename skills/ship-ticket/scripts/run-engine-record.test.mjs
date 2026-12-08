@@ -43,7 +43,7 @@ import { evaluateRun } from './eval.mjs';
 import { buildRun } from './run-summary.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { POSIX, fixture as rawFixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents, waitUntil, gitPath } from './engine-test-fixture.mjs';
-import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion, asLegacyRun } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
 legacyPlacement();
@@ -333,6 +333,7 @@ function goldenRun(t, config) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   fx.editState((st) => { delete st.adversarial; }); // these records predate the examination (ASTF-166)
+  asLegacyRun(fx); // the golden is a run without the ASTF-126 default
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -350,6 +351,7 @@ function goldenRun(t, config) {
   delete state.policy_version; delete state.skill_commit;
   assert.equal(state.authority_model, 2, 'ASTF-133: init records classed authority'); delete state.authority_model; // the golden predates it
   dropProofInputs(state);
+  assert.deepEqual(Object.keys(state.rounds), ['review_repairs'], 'ASTF-126 removed the dead PROVE counter');
   return normalizer(fx.root)({ outputs: outs, state: withoutRunVersion(state), engine_log: runLogEvents(fx.engineLog()), run_state: runStateEvents(fx.planFile) });
 }
 
@@ -363,7 +365,7 @@ test('[R9] the golden file hash is pinned (main plus the one proof started_at li
   // The scenario runs with the failure-bound worker budget (load-safe); the golden was recorded with the 10 s fixture default.
   assert.equal(got.state.config.timeoutMs, WORKER_FAILURE_BOUND_MS);
   got.state.config.timeoutMs = 10000;
-  assert.equal(J(got, null, 1), J(JSON.parse(text), null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');
+  assert.equal(J(got, null, 1), J(JSON.parse(text, (k, v) => (k === 'prove_repair_batches' ? undefined : v)), null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');
 });
 
 // ---- [R2] switch on: each verdict and the reconciliation are recoverable; nothing else moves
@@ -608,7 +610,8 @@ test('[R4] GATE lines: switch on, the state event and the engine log row gain re
     const accepted = fx.gate('review', passReview(longRx, c1));
     ok(accepted, 'an oversize review_execution is accepted by the gate as before');
     ok(fx.gate('ship-ready', {}));
-    const events = gateEvents(fx.readState()), rows = gateRows(fx);
+    // ASTF-126: the fixture's pre-review prove writes its own GATE line; the four review and ship-ready lines are the subject
+    const events = gateEvents(fx.readState()).filter(e => e.gate !== 'prove'), rows = gateRows(fx).filter(r => r.gate !== 'prove');
     assert.equal(events.length, 4);
     assert.equal(rows.length, 4);
     if (mode !== true) {
@@ -797,6 +800,7 @@ test('[R5] ctx.now is accepted by every command that takes a context; the CLI ha
   assert.equal((await drive(ctx())).nodes.a.state, 'done');
   assert.equal((await resume(ctx())).run_id, 'run-1');
   await assert.rejects(rebind(ctx({ reason: 'r' })), { code: 'rebind_no_freeze' });
+  assert.equal((await gate(ctx({ gate: 'prove', input: {} }))).code, 'proved');
   assert.equal((await gate(ctx({ gate: 'review', input: passReview('rx-1', fx.candidate()) }))).code, 'review_accepted');
   assert.match((await archive(ctx())).archive, /run-1-1$/);
   for (const [where, at] of stamps(fx.readState())) assert.ok(c.given.includes(at), `${where}: ${at}`);
@@ -971,7 +975,7 @@ test('[R8] untrusted text in summary, reasons and identifiers round-trips as JSO
   // State: the summary and the GATE line fields are exactly the submitted text.
   const s = fx.readState();
   assert.equal(s.review_chain[0].reconciliation, EVIL);
-  const line = gateEvents(s)[0];
+  const line = gateEvents(s).filter(e => e.gate !== 'prove')[0]; // ASTF-126: the fixture proves before the review
   assert.equal(line.review_execution, rx);
   assert.equal(line.reasons[0], `primary reviewed ${EVIL}, frozen is ${c1}`.slice(0, 500));
   // The files: every line is one JSON value; control characters are escaped (no raw ESC, BEL or CR in the bytes).
@@ -984,7 +988,7 @@ test('[R8] untrusted text in summary, reasons and identifiers round-trips as JSO
   const logText = readFileSync(fx.engineLog(), 'utf8');
   for (const ch of ['\u0085', '\u2028', '\u2029']) assert.equal(logText.includes(ch), false, `engine log: no raw ${J(ch)}`);
   const lines = splitLines(logText).filter(Boolean);
-  const rows = lines.map(l => JSON.parse(l));
+  const rows = lines.map(l => JSON.parse(l)).filter(r => r.gate !== 'prove'); // ASTF-126: the fixture's pre-review prove has its own row
   assert.equal(rows.find(r => r.event === 'GATE' && r.code === 'stale_candidate').review_execution, rx, 'the engine log row round-trips');
   assert.deepEqual(rows.map(r => r.event), ['GATE', 'GATE', 'SHIP_READY', 'GATE'], 'no injected START, RETRY or SHIP_READY row');
   assert.equal(rows[2].event_id, `ship-ready-${c1}`, 'the one SHIP_READY is the engine\'s own');
@@ -1091,7 +1095,8 @@ test('[P0] a proof attempt records started_at; the verdicts are the same with an
   }
   assert.equal(off.r.out.code, 'ship_ready');
   assert.equal(on.r.out.code, off.r.out.code, 'decision unchanged');
-  assert.equal(J(off.state.local_proof.commands), J(on.state.local_proof.commands));
+  const commands = (x) => J(x.state.local_proof.commands.map(({ attempt_id: _a, ...c }) => c)); // a prove-phase row names its (random) attempt
+  assert.equal(commands(off), commands(on));
   assert.equal(off.state.attempts.find(a => a.kind === 'proof').ended_at, undefined, 'ended_at stays audit-only');
   assert.equal(typeof on.state.attempts.find(a => a.kind === 'proof').ended_at, 'string');
 });

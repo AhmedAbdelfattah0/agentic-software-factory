@@ -249,11 +249,11 @@ worker's own claim: re-run `run` yourself before freeze.
 call `verify` at freeze and the carrier does not require `t0`. That freeze integration and mutation validity are
 separate slices (S-01b2, S-01c); the risk-triggered test kinds are below.
 
-## Early checks and the pre-review proof (`gate prove`, opt-in)
+## Early checks and the pre-review proof (`gate prove`)
 
-A DAG with `config.earlyChecks: { version: 1 }` (bound by the DAG digest, never defaulted) moves the working-tree checks
-and the bounded proof before REVIEW. Without it nothing on this page changes: ship-ready runs the proof after review, as
-before. With it, after the builders finish and after every repair, the Engine runs (the supervisor issues it when `next` names it; never by hand on a supervised run):
+Every new run has `config.earlyChecks: { version: 1 }` (set by `init`; the DAG bytes and their digest are unchanged), so
+the working-tree checks and the bounded proof run before REVIEW. A run started before this keeps its recorded semantics:
+without the flag, ship-ready runs the proof after review. After the builders finish and after every repair, the Engine runs (the supervisor issues it when `next` names it; never by hand on a supervised run):
 
 ```text
 node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id> --input <file holding {}>
@@ -283,11 +283,19 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   cannot be proven gone gets one best-effort retire and is then recorded with a `leftover_process` note, its lock released
   (D10); a failing runner (a non-zero exit is a failed check) or one without a valid result whose group cannot be proven
   gone stays `unknown` (`quiescence_unknown`), as before.
+- **A failure is corrected, not parked.** On a supervised run a verification failure becomes a recorded technical
+  deviation, one per DAG node in turn, whose brief names the failed commands and forbids weakening them; from the third
+  failure of the same checks it asks for the root cause and a different approach. When every node's correction left the
+  code unchanged the ticket is Blocked `proof_correction_no_effect`. A mandatory security check left unverified is
+  refused `security_check_unproven` and routed to its verification instead.
+- **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
+  accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
+  environment moved it proves again once and re-evaluates every ship-ready check.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, walked physically, the first regular file with the execute bit; no PATH: unresolved), that
   file is fingerprinted (path, physical path, size, mtime and a hash of its whole content), and the engine runs that
   resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
-  is never reusable and its proof cannot bind a REVIEW. Not fingerprinted: a script's interpreter and files reached
+  is never reusable: a proof that just ran still binds its REVIEW, and ship-ready runs it again. Not fingerprinted: a script's interpreter and files reached
   through its arguments; the file can still change between the fingerprint and the exec.
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs

@@ -87,7 +87,7 @@ test('R1 TICKET-B replica, flag on: a local main 26 behind origin is ACCEPTED (A
   ok(fx.cli('init', { dag: fx.dagFile }), 'init');
   const S = fx.readState();
   assert.deepEqual({ ...S.base, pinned_at_seq: undefined }, { remote: 'origin', identity: null, ref: 'main', sha: tip, merge_base: tip, pinned_at_seq: undefined });
-  assert.equal(S.policy_version, 5, 'a pinned run records the pinned-base policy version');
+  assert.equal(S.policy_version, 105, 'a pinned run records the pinned-base policy version');
   assert.equal(S.events.some(e => e.type === 'BASE_LOCAL_DIVERGED'), false, 'a local main merely behind the pin is no divergence');
   ok(fx.cli('drive'), 'drive impl (the run proceeds on the pinned base)');
   const st = fx.cli('status');
@@ -323,7 +323,7 @@ test('flag off: a run without config.pinnedBase records no base, no BASE_* event
   const st = fx.cli('status');
   const S = fx.readState();
   assert.equal(Object.hasOwn(S, 'base'), false);
-  assert.equal(S.policy_version, 1);
+  assert.equal(S.policy_version, 101);
   assert.equal(Object.hasOwn(st.out, 'base'), false);
   assert.doesNotMatch(JSON.stringify(S.events), /BASE_/);
 });

@@ -25,7 +25,7 @@ import { readFileSync, writeFileSync, cpSync, mkdirSync, existsSync, rmSync } fr
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { fixture, POSIX } from './engine-test-fixture.mjs';
+import { fixture, POSIX, asLegacyRun } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -48,10 +48,11 @@ function initialised(t) {
 
 // ------------------------------------------------------------------ AC3: what init records
 
-test('[AC3] init records policy_version 1 and the commit of the skill repository that tracks the engine (not the target repo)', (t) => {
+test('[AC3] init records policy_version 101 (1 plus early checks) and the commit of the skill repository that tracks the engine (not the target repo)', (t) => {
   const fx = initialised(t);
   const S = fx.readState();
-  assert.equal(S.policy_version, 1);
+  assert.equal(S.policy_version, 101);
+  assert.deepEqual(S.config.earlyChecks, { version: 1 });
   const skill = head(SCRIPTS);
   assert.match(skill, /^[0-9a-f]{40}$/, 'this test runs from a git checkout of the skill');
   assert.equal(S.skill_commit, skill, 'the HEAD of the checkout run-engine.mjs is tracked in');
@@ -71,7 +72,7 @@ test('[AC3] a copy install outside any git repository records skill_commit "unkn
   const r = initFromCopy(fx, join(fx.root, 'copy-install', 'scripts'));
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(fx.readState().skill_commit, 'unknown');
-  assert.equal(fx.readState().policy_version, 1);
+  assert.equal(fx.readState().policy_version, 101);
 });
 
 test('[AC3] a copy nested UNTRACKED inside another git repository records "unknown", not that repository\'s HEAD', (t) => {
@@ -170,6 +171,7 @@ test('[seam] runPolicy: a missing key is version 1 (oldest); a present key is ta
 
 test('[AC1] a v1 run driven, resumed and read by an upgraded engine (v2 injected) stays v1: never re-stamped, and v1 semantics are resolved (no v1/v2 behaviour differs yet, so this pins the version, not a behaviour)', { skip: WIN_SKIP }, async (t) => {
   const fx = initialised(t);
+  asLegacyRun(fx);
   const engine = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const v2 = { current: 2, semantics: { 1: Object.freeze({}), 2: Object.freeze({ strictThing: true }) } };
   const ctx = fx.ctx({ policy: v2 });
@@ -185,8 +187,8 @@ test('[AC1] a v1 run driven, resumed and read by an upgraded engine (v2 injected
 
 test('[AC1] a NEW run initialised by the upgraded engine records the upgraded version', async (t) => {
   const fx = fixture(t, { commit: true });
-  await engine.init(fx.ctx({ policy: { current: 2, semantics: { 1: {}, 2: {} } } }));
-  assert.equal(fx.readState().policy_version, 2);
+  await engine.init(fx.ctx({ policy: { current: 2, semantics: { 1: {}, 2: {}, 102: { earlyChecks: true } } } }));
+  assert.equal(fx.readState().policy_version, 102);
 });
 
 // ------------------------------------------------------------------ AC2: downgrade refuses, fail closed, at every entry command
@@ -217,15 +219,15 @@ test('[AC2] an engine without v49 (it supports 1 to 48 and their early-checks tw
   // The v49 run is created by an injected v49 engine (a real upgrade), then every command runs through the installed CLI (the downgrade).
   // S-12: not v5, since 5-8 (a pinned remote base) are supported by this engine; S-28a: v49, since 9-12 (repoIdentity), S1: 13-24 (durableRun) and PR-3: 25-48 (stageObligations) are too.
   const fx = fixture(t, { commit: true });
-  await engine.init(fx.ctx({ policy: { current: 49, semantics: { 1: {}, 2: {}, 3: {}, 4: {}, 49: {} } } }));
+  await engine.init(fx.ctx({ policy: { current: 49, semantics: { 1: {}, 2: {}, 3: {}, 4: {}, 49: {}, 149: { earlyChecks: true } } } }));
   const before = readFileSync(fx.stateFile());
-  assert.equal(JSON.parse(before).policy_version, 49);
+  assert.equal(JSON.parse(before).policy_version, 149);
   for (const [name, run, exit] of ENTRY) {
     const r = run(fx);
     assert.equal(r.status, exit, `${name}: exit ${r.status}\n${r.stdout}${r.stderr}`);
     const text = r.stderr + (r.out ? JSON.stringify(r.out) : '');
     assert.match(text, /policy_version_unsupported/, `${name}: coded refusal\n${r.stdout}${r.stderr}`);
-    assert.match(text, /policy_version 49/, `${name}: names the run's version`);
+    assert.match(text, /policy_version 149/, `${name}: names the run's version`);
     assert.match(text, /supports policy_version 1\b/, `${name}: names the engine's version`);
     if (exit === 2) assert.deepEqual([r.out.ok, r.out.code, r.out.judgment_point], [false, 'policy_version_unsupported', true], name);
     assert.deepEqual(readFileSync(fx.stateFile()), before, `${name}: state bytes unchanged`);
@@ -284,6 +286,7 @@ test('[AC2] the carrier refuses to authorize a REPAIR from the engine state of a
 
 test('[Neg] a state without policy_version (every existing run) keeps working as version 1 and is never back-filled', { skip: WIN_SKIP }, (t) => {
   const fx = initialised(t);
+  asLegacyRun(fx);
   fx.editState((s) => { delete s.policy_version; delete s.skill_commit; });
   const d = fx.cli('drive');
   assert.equal(d.status, 0, d.stdout + d.stderr);
@@ -318,8 +321,8 @@ test('[crash] SIGKILL before the init rename leaves no state; SIGKILL after it l
   rmSync(join(fx.root, 'init-crash-driver.mjs'));
   await initKilledAt(fx, 'dir-fsync'); // the stale lock of the first kill is recovered by acquireLock
   const S = fx.readState();
-  assert.deepEqual([S.policy_version, S.skill_commit], [1, head(SCRIPTS)], 'the installed snapshot carries both fields');
+  assert.deepEqual([S.policy_version, S.skill_commit], [101, head(SCRIPTS)], 'the installed snapshot carries both fields');
   const r = fx.cli('resume');
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual([fx.readState().policy_version, fx.readState().skill_commit], [1, head(SCRIPTS)], 'resume after the kill keeps them');
+  assert.deepEqual([fx.readState().policy_version, fx.readState().skill_commit], [101, head(SCRIPTS)], 'resume after the kill keeps them');
 });

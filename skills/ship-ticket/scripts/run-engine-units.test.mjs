@@ -62,7 +62,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, failReview, confirmReview, runStateEvents, runLogEvents } from './engine-test-fixture.mjs';
-import { legacyPlacement, withoutRunVersion } from './engine-test-fixture.mjs';
+import { legacyPlacement, withoutRunVersion, asLegacyRun } from './engine-test-fixture.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -114,6 +114,9 @@ function dropProofInputs(state) {
   return state;
 }
 
+/** The golden, minus the PROVE repair-batch counter ASTF-126 removed (no run records it any more). */
+const goldenWant = () => JSON.parse(readFileSync(GOLDEN, 'utf8'), (k, v) => (k === 'prove_repair_batches' ? undefined : v));
+
 /** A fixed v1 run with no unit fields: build, stale rebuild, FAIL review, repair, confirmation, ship-ready, resume. */
 function goldenRun(t, { legacy = false } = {}) {
   const fx = fixture(t, { commit: true,
@@ -126,6 +129,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
   fx.editState((st) => { assert.equal(st.adversarial, 1, 'ASTF-166'); delete st.adversarial; }); // the golden predates the examination
+  asLegacyRun(fx); // the frozen golden predates ASTF-126: a run recorded without config.earlyChecks
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
   if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; delete st.authority_model; }); // ASTF-131: nor the runtime pin; ASTF-133: nor the classed authority
   step('drive-1', fx.cli('drive'));
@@ -154,7 +158,7 @@ test('golden: a v1 DAG without unit fields yields the pre-Wave-2a state, events 
   assert.equal(got.outputs.find(o => o.name === 'ship-ready').status, 0, J(got.outputs.at(-3)));
   if (process.env.UPDATE_GOLDEN === '1') { writeFileSync(GOLDEN, J(got, null, 1) + '\n'); return; }
   assert.ok(existsSync(GOLDEN), 'golden file present');
-  const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
+  const want = goldenWant();
   assert.equal(J(got, null, 1), J(want, null, 1), 'byte-identical after normalization');
   assert.equal(J(got).includes('unit'), false, 'no unit vocabulary leaks into a unit-less run');
 });
@@ -167,7 +171,7 @@ test('golden (S-27-min legacy): a state WITHOUT policy_version/skill_commit runs
   assert.equal(Object.hasOwn(record.state, 'authority_model'), false, 'ASTF-133: authority_model is not back-filled (a legacy run keeps its rule)');
   dropProofInputs(record.state); // ASTF-125's proof inputs only: the legacy run must otherwise equal the golden as it stands
   const got = normalizer(fx.root)(record);
-  const want = JSON.parse(readFileSync(GOLDEN, 'utf8'));
+  const want = goldenWant();
   assert.equal(J(got, null, 1), J(want, null, 1), 'every output, state key, event, engine log line and RUN-STATE event as the golden');
 });
 
@@ -616,6 +620,8 @@ test('ASTF-133 (b, c): a failed unit check on unchanged work is never re-run (a 
     nodes: [node('a', { unit: 'api', checks: ['good'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  // ASTF-126: legacy run. A new run's REVIEW needs a passing proof, which the failing check refuses; its recovery is the next test but one.
+  asLegacyRun(fx);
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const r = fx.cli('drive');
   assert.ok(r.out.judgments.some(j => j.code === 'unit_check_failed' && j.node === 'api'), J(r.out.judgments));
@@ -652,6 +658,8 @@ test('ASTF-133: after the freeze an original FAIL waits for a unit the drive can
     nodes: [node('a', { unit: 'api', checks: ['good'] }), node('b', { deps: ['a'], unit: 'web', checks: ['ok'] }), node('c', { unit: 'cli', reads: ['docs/in.txt'], checks: ['ok'] })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'b' } }, c: { write: { 'src/c.txt': 'c' } }, fix: { write: { 'src/a.txt': 'broken by repair' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  // ASTF-126: legacy run. A new run's REVIEW needs a passing proof, which the failing check refuses; its recovery is the next test but one.
+  asLegacyRun(fx);
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const r = fx.cli('drive');
   assert.equal(r.status, 2, r.stdout + r.stderr);
@@ -667,6 +675,27 @@ test('ASTF-133: after the freeze an original FAIL waits for a unit the drive can
   assert.equal(fx.cli('status').out.units.cli.state, 'verified');
   assert.deepEqual(['api', 'web', 'cli'].map(u => checkRuns(fx, u).length), [2, 1, 1], 'unchanged failed work and the unit behind it are not re-run');
   ok(fx.gate('review', rx2()), 'failed api and the web stale behind it do not refuse an original FAIL');
+});
+
+test('ASTF-126: in a new run a failed unit check after the freeze refuses the proof and REVIEW, and a recorded deviation recovers it to SHIP_READY', { skip: WIN_SKIP }, (t) => {
+  const good = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt','utf8').startsWith('a1')?0:1)"] };
+  const fx = fixture(t, { commit: true, config: { testCommands: { good } }, nodes: [node('a', { unit: 'api', checks: ['good'] })],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'broken by repair' } }, dev: { write: { 'src/a.txt': 'a1 corrected' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
+  assert.equal(fx.cli('drive').status, 2);
+  fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'factory:bounded-retry' });
+  assert.equal(fx.gate('prove', {}).out?.code, 'proof_failed');
+  assert.equal(fx.gate('review', failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix')), { prove: false }).out?.code, 'prove_required');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'units_unverified');
+  const file = join(fx.root, 'dev.json');
+  writeFileSync(file, J({ id: 'dev', objective: fx.readState().plan_digest, authorized_by: 'factory', node: 'a', brief: fx.prompt('dev'), reason: 'the proof failed' }));
+  ok(fx.cli('deviate', { input: file }));
+  const fixed = fx.cli('drive');
+  ok(fixed);
+  assert.equal(fixed.out.units.api.state, 'verified');
+  ok(fx.gate('review', { ...passReview('rx-2', fx.candidate()), deviation_rows: [{ id: 'dev', outcome: 'PASS', evidence: 'src/a.txt:1' }] }));
+  ok(fx.gate('ship-ready', {}));
 });
 
 test('2b B12: output past the 32 MiB cap is flagged truncated with its byte count; the outcome is unchanged', { skip: WIN_SKIP }, (t) => {

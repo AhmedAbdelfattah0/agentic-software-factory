@@ -683,8 +683,7 @@ test('proof: a typed runner refusal is recorded on the LOCAL_PROOF command with 
   const fx = fixture(t, { commit: true, config: { testCommands: { surv: SURVIVOR_CMD } } });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).status, 0);
-  const r = fx.gate('ship-ready', {});
+  const r = fx.gate('prove', {}); // ASTF-126: the proof first runs at the pre-review prove
   assert.equal(r.status, 2, r.stdout + r.stderr);
   const cmd = fx.readState().local_proof?.commands?.find(c => c.name === 'surv');
   assert.ok(cmd, J(fx.readState().local_proof));

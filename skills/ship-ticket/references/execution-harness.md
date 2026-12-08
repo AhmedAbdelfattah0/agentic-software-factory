@@ -796,7 +796,7 @@ Limits:
   DAG with `config.stagePolicy`; an engine without PR-3 refuses such a run (`policy_version_unsupported`). The flag,
   `config.stagePolicy` and `S.stage` must agree at every load (`stage_state_missing` otherwise).
 - S5: every core version v (< 100) has an early-checks twin v + 100 (the same flags plus `earlyChecks`), derived from the
-  core table, so it composes with any later core flag. `init` records it for a DAG with `config.earlyChecks`; an engine
+  core table, so it composes with any later core flag. `init` records it for every new run; an engine
   without S5 refuses such a run (`policy_version_unsupported`). The flag and `config.earlyChecks` must agree at every load
   (`early_checks_state_missing` otherwise). The offset is a ceiling on the core table: building the table refuses
   (`policy_table_ceiling`) a core row at or above 100, so a later doubling that grows the core past 99 rows must move the
@@ -1123,8 +1123,8 @@ inherits the prerequisites of every node whose writes it overlaps) like a node.
 two consecutive rounds without progress stop it; the round total is counted and reported, never a
 stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
-as an edit plus a gate re-run. The engine keeps a backstop counter `rounds.prove_repair_batches` (cap 2) for a
-`prove`-kind repair item; no production path enqueues one today, so it never limits routine correction. REVIEW
+as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation
+([prove.md](prove.md)). REVIEW
 keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
 Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
 which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the

@@ -156,6 +156,7 @@ async function s3(meter) {
   const early = refusal(w.gate('ship-ready', supplied));
   const red = w.gate('red', { node: 'spec', command: 'unit' });
   const after = w.cli('drive');
+  w.gate('prove', {});
   const late = refusal(w.gate('ship-ready', supplied));
   const bare = refusal(w.gate('ship-ready', { risk_evidence: [] })); // an explicit empty list replaces the stored evidence
   const shows = { drive_before_red: { outcome: before.out?.outcome ?? null, red_pending: before.out?.red_pending ?? [], impl_runs: implRunsBeforeRed },
@@ -165,7 +166,7 @@ async function s3(meter) {
     executions: { red_spec: w.executions().red, proof_command: w.executions().proof } };
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   return { shows, ok: shows.drive_before_red.red_pending.includes('spec') && implRunsBeforeRed === 0
-    && early.exit === 2 && early.reasons.includes('missing_risk_evidence') && same(early.missing, evidence)
+    && early.exit === 2 && early.code === 'prove_required' && early.reasons.some(r => r.includes('RED'))
     && shows.red_gate === 'red_accepted' && shows.drive_after_red.outcome === 'done'
     && !late.reasons.includes('missing_risk_evidence') && late.missing.length === 0 && late.reasons.includes('review_not_accepted') && late.reasons.includes('missing_local_proof')
     && bare.reasons.includes('missing_risk_evidence') && same(bare.missing, evidence) };
@@ -261,12 +262,13 @@ async function s7(meter) {
   // `ui` is a ticket-level label: a node's own `risk` rejects it at init (dag_invalid), config.riskLabels carries it.
   const w = world(meter, { config: { riskLabels: ['ui'] }, nodes: [node('screen')] });
   w.fx.behave(plain('screen'));
-  w.init(); const d = w.cli('drive');
+  w.init(); const d = w.cli('drive'); w.gate('prove', {});
   const refusal = (r) => ({ exit: r.status, code: r.out?.code ?? null, reasons: r.out?.reasons ?? [], missing: r.out?.missing ?? [] });
   const without = refusal(w.gate('ship-ready', {}));
   // Complement: a non-spec kind needs an existing artifact (gate.mjs gateShipReady; engine-io.mjs evidenceExists); supplying one clears the reason.
   const artifact = 'parity-measurements.json';
   writeFileSync(join(w.fx.repo, artifact), '{}');
+  w.gate('prove', {}); // the artifact moved the candidate
   const withEvidence = refusal(w.gate('ship-ready', { risk_evidence: [{ kind: 'parity-measurements', path: artifact }] }));
   const shows = { drive_outcome: d.out?.outcome ?? null, ship_ready: without, ship_ready_with_parity_evidence: withEvidence };
   return { shows, ok: shows.drive_outcome === 'done' && without.exit === 2 && without.reasons.includes('missing_risk_evidence')

@@ -214,9 +214,9 @@ function validateSecurity(nodes, c, bad) {
     bad('config.controlCoverage needs a formatted config.testCommands runner (the proof parses each pair spec\'s result)');
 }
 /**
- * S5 (P5a): `config.earlyChecks` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) enables the pre-review
+ * S5 (P5a): `config.earlyChecks` (exactly { version: 1 }; ASTF-126: `init` sets it on every new run) enables the pre-review
  * `gate prove` (engine-prove.mjs): the repository's declared working-tree early checks and the bounded proof, both before REVIEW.
- * Only with it may a testCommands entry carry the per-entry fields below; a DAG without it is validated and run as before.
+ * Only a DAG that names it may carry the per-entry testCommands fields below; a run started without it keeps its semantics.
  *   timeoutMs  the entry's own duration estimate (1 s .. 1 h; default config.timeoutMs): telemetry only, never a limit (D10)
  *   resource, role ('setup' | 'consumer' | 'teardown'), after [entry names]: the D8 setup/consumer/teardown contract.
  * The run order is the declaration order (bound by the DAG digest): the engine never reorders entries. `after` may name only an

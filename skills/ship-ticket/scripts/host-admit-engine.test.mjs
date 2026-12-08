@@ -78,7 +78,7 @@ test('P frozen: a run WITHOUT config.hostClaimRequired drives through the CLI wi
   const dir = tmpStore(t);
   fx.env.AI_SKILLS_HOST_RESOURCES_DIR = dir;
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.readState().policy_version, 13, 'the durable core version, no twin');
+  assert.equal(fx.readState().policy_version, 113, 'the durable core version + early checks 100, no twin');
   const r = fx.cli('drive');
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fx.readState().nodes.a.state, 'done');
@@ -88,7 +88,7 @@ test('P frozen: a run WITHOUT config.hostClaimRequired drives through the CLI wi
 test('P init records the twin; the flag and config.hostClaimRequired must come together on every load', { skip: SKIP }, async (t) => {
   const fx = fixture(t, { config: REQUIRED });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
-  assert.equal(fx.readState().policy_version, 213, 'durable 13 + HOST_CLAIM_OFFSET 200');
+  assert.equal(fx.readState().policy_version, 313, 'durable 13 + early checks 100 + HOST_CLAIM_OFFSET 200');
   fx.editState((s) => { delete s.config.hostClaimRequired; });
   const r = fx.cli('status');
   assert.notEqual(r.status, 0);

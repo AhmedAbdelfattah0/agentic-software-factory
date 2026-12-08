@@ -80,8 +80,8 @@ test('S3 an auth-sensitive change: ship-ready needs accepted RED and the risk ev
   assert.deepEqual(before.red_pending, ['spec']);
   assert.equal(before.impl_runs, 0, 'production work waits for accepted RED');
   assert.equal(early.exit, 2);
-  assert.ok(early.reasons.includes('missing_risk_evidence'), 'evidence for an unaccepted RED does not count');
-  assert.deepEqual(early.missing, both);
+  assert.equal(early.code, 'prove_required', 'ASTF-126: nothing was proved yet');
+  assert.ok(early.reasons.some(x => x.includes('without accepted RED')), 'the owed RED is never hidden');
   assert.equal(r.shows.red_gate, 'red_accepted');
   assert.equal(r.shows.drive_after_red.outcome, 'done');
   assert.ok(!late.reasons.includes('missing_risk_evidence'), 'accepted RED plus the evidence clears the reason: ' + late.reasons.join());
@@ -89,8 +89,8 @@ test('S3 an auth-sensitive change: ship-ready needs accepted RED and the risk ev
   assert.ok(late.reasons.includes('review_not_accepted') && late.reasons.includes('missing_local_proof'), 'what still blocks is the absent review and proof');
   assert.ok(bare.reasons.includes('missing_risk_evidence'), 'accepted RED without evidence is not enough');
   assert.deepEqual(bare.missing, both);
-  assert.equal(r.shows.executions.red_spec, 1);
-  assert.equal(r.metrics.proof_runs, 1, 'the RED spec ran once; the refused ship-ready ran no proof command');
+  assert.equal(r.shows.executions.red_spec, 2, 'the RED gate and the pre-review prove');
+  assert.equal(r.metrics.proof_runs, 3, 'the RED gate once and the two commands of the pre-review prove; no ship-ready ran a command');
   assert.ok(r.metrics.reference_bytes > referenceBytes({}), 'a security shape loads security-risk.md as well');
   assert.equal(r.metrics.reference_bytes, referenceBytes({ security: true }));
 });
@@ -229,7 +229,7 @@ test('S10 baseline: with config.base unset (HEAD) a branch-tip move over a node-
   assert.equal(s.evidence.node_a_state_after, 'done', 'node a evidence is kept');
   assert.equal(s.evidence.red_invalid_recorded, false);
   assert.equal(s.evidence.upstream_bytes_overwritten_by_node_b, true, 'node b overwrote the upstream change; nothing flagged it');
-  assert.equal(s.ship_ready.code, 'review_not_accepted', 'ship-ready is refused only for the absent review and proof, not for the base move');
+  assert.equal(s.ship_ready.code, 'prove_required', 'ship-ready is refused only for the absent review and proof, not for the base move');
   assert.equal(r.metrics.reference_bytes, referenceBytes({}));
 });
 

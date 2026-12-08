@@ -1125,6 +1125,27 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
   return { deviated: id };
 }
 /**
+ * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
+ * dispatched, through the same technical deviation; the changed candidate is proved again. A correction that changed nothing leaves
+ * the same failure of the same code, so the ticket Blocks with it (a transient failure takes a proof_diagnosis, never a blind re-run).
+ * Null when no verification failure of this code stands (the engine's own stop applies).
+ */
+async function proofCorrectionStep(J, ctx, t, S, key) {
+  const failures = S?.proof_failures ?? [];
+  const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && r.failed.some((x) => x.class === 'verification'));
+  if (!f) return null;
+  const names = [...new Set(f.failed.filter((x) => x.class === 'verification').map((x) => x.name))].sort();
+  // each node's own write set in turn: the defect may lie in any of them
+  const node = Object.keys(S.nodes).find((n) => !(S.deviations ?? []).some((d) => d.id === `${f.id}-${n}`));
+  if (!node) return { blocked: await J.block(t.key, 'proof_correction_no_effect', `no correction of proof failure ${f.id} (${names.join(', ')}) changed the code: diagnose it`) };
+  const id = `${f.id}-${node}`;
+  // BRD 12.8-12.10: the third failure of the same checks asks for a root cause and a different approach
+  const again = failures.filter((r) => r !== f && r.failed.some((x) => names.includes(x.name))).length;
+  const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
+  return factoryDeviation(J, ctx, t, S, id, node, `The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 ? `These checks have now failed ${again + 1} times: state the root cause first and change the approach.\n` : ''}`,
+    `pre-review proof failed: ${names.join(', ')}`);
+}
+/**
  * ASTF-140 (BRD 4.4, 12.2): a task raised AFTER a one-reviewer original review was accepted owes two reviews of it. A recorded deviation
  * authorizes one fresh original review of the same objective (the existing ASTF-133 route), so ship-ready is never refused for good.
  */
@@ -2137,6 +2158,10 @@ async function stepTicket(J, ctx, t) {
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective', 'unit_review_terminal'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  if (n.code === 'gate_refused' && n.facts?.key?.gate === 'prove' && n.facts.key.code !== 'security_check_unproven') {
+    const r = await proofCorrectionStep(J, ctx, t, S, n.facts.key);
+    if (r) return r;
+  }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
