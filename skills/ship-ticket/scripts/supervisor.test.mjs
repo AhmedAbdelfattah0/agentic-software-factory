@@ -707,6 +707,26 @@ test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering w
   assert.equal(w.S().review_chain.length, 0, 'nothing was accepted without the second review');
 });
 
+test('ASTF-200 (real engine): an error envelope printed with exit 0 is a provider failure: paced past three attempts and never Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => (now += 60 * 60_000);
+  await w.run(() => Boolean(w.evidence()), 12);
+  w.art('primary-original', { provider_error: 'usage limit reached' });
+  await w.run(() => w.launches().length >= 5, 30);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+});
+
+test('ASTF-200 (BRD 17.4, real engine): a reconciler that keeps answering with no artifact is asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = unitWave(t);
+  let now = Date.now(); w.deps.now = () => (now += 60_000);
+  await w.run(() => Boolean(w.evidence()), 12);
+  w.art('primary-original', stampedFail(w.evidence()).primary);
+  w.art('reconcile-original', 'I agree with the finding.');
+  await w.run((J) => Boolean(J.blocked['T-1']), 30);
+  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  assert.equal(w.launches().filter((l) => l.startsWith('reconcile ')).length, 3);
+});
+
 const stampedFail = (id) => { const primary = primaryReview(id, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
   return { primary, stamped: { ...primary, reviewer_identity: 'claude:claude-strong-x' } }; };
 test('ASTF-137 e2e (real engine): a unit FAIL -> its finding-bound repair (drive) -> the targeted unit confirmation, all dispatched by the supervisor', { skip: SKIP, timeout: 900000 }, async (t) => {
@@ -1768,7 +1788,7 @@ function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { or
     if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'error', message: 'usage limit reached' }) + '\\n'); process.exit(3); }
     // each provider's final-message shape (the second opinion runs on the manifest's codex route)
     process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
-      : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
+      : JSON.stringify({ type: 'result', is_error: out.includes('provider_error'), result: out })); });`);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
     agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider, plan.model], shell: false }) };
@@ -2518,7 +2538,7 @@ test('ASTF-152 V-01: a single task is a batch of one: the Engine takes it from a
     const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
     const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
     process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
-      : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
+      : JSON.stringify({ type: 'result', is_error: out.includes('provider_error'), result: out })); });`);
   deps.agentSpec = (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false });
   const S = () => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
   let last = null;

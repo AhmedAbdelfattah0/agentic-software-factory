@@ -606,6 +606,9 @@ const waitOf = (file) => {
 };
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
+/** ASTF-200: a finished agent's whole output (a Codex transcript passes OUTPUT_CAP long before its final message). */
+function readReply(file) { try { const b = readFileSync(file); return b.length > 64 * OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
+
 /** The op's files in its ticket's run directory (deterministic from the op id). */
 export function opFiles(dir, id) {
   const flat = id.replace(/:/g, '__');
@@ -1232,7 +1235,7 @@ async function challengeStep(J, ctx, t, S, facts) {
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
         + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
-        + (unread.length ? `\n${FORMAT_NOTE}` : '') })] };
+        + (unread.length ? `\n${answerOf(unread.at(-1)) ? `Your previous reply did not answer the contract: ${((r) => r.why ?? r.code)(readAnswer(S, answerOf(unread.at(-1))))}.` : FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
   const stamp = launchStamp(o);
@@ -1264,7 +1267,7 @@ function strongRoute(S, failed, now) {
  */
 function agentFailed(o) {
   if (o?.result?.outcome !== 'ran') return true;
-  const text = readText(o.files.out);
+  const text = readReply(o.files.out);
   if (text === null) return true;
   const msg = finalMessage(o.route.provider, text);
   return msg.is_error === true || typeof msg.text !== 'string';
@@ -1280,30 +1283,36 @@ export function owedRemedies(S, { unit = null, kind, rca = null }) {
   const remedies = [rca, devRca].filter(Boolean).map(note);
   return remedies.length > 1 ? remedies : remedies[0] ?? null;
 }
-/** Whether the prose before a reply's object holds no other JSON object and no unclosed or unopened bracket. */
+/** Whether the prose before a reply's object starts no JSON object of its own and leaves no bracket unclosed or unopened. */
 function plainProse(p) {
-  const open = [];
-  for (let i = 0; i < p.length; i++) {
-    if (p[i] === '{' || p[i] === '[') open.push(i);
-    else if (p[i] === '}' || p[i] === ']') {
-      const a = open.pop();
-      if (a === undefined) return false;
-      if (p[a] === '{') { try { JSON.parse(p.slice(a, i + 1)); return false; } catch { /* braces in prose */ } }
-    }
+  if (/\{\s*["}]/.test(p)) return false;
+  let depth = 0;
+  for (const c of p) { if (c === '{' || c === '[') depth++; else if ((c === '}' || c === ']') && depth-- === 0) return false; }
+  return depth === 0;
+}
+/** Whether valid JSON text names one key twice in one object (JSON.parse would silently keep the last verdict). */
+function repeatsKey(json) {
+  const seen = [];
+  for (const m of json.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?|[{}]/g)) {
+    if (m[0] === '{') seen.push(new Set());
+    else if (m[0] === '}') seen.pop();
+    else if (m[2]) { const k = JSON.parse(m[1]), keys = seen.at(-1); if (keys?.has(k)) return true; keys?.add(k); }
   }
-  return !open.length;
+  return false;
 }
 /**
  * ASTF-200: the one JSON value a reply gives, or null. The whole message (fences stripped), or the one object the message ENDS with
- * after prose. Anything that leaves a choice is null: a second object, text after the object, a broken or truncated enclosing one.
+ * after prose. Anything that leaves a choice is null: a second object, text after the object, a broken or truncated enclosing one,
+ * a repeated key.
  */
 export function replyJson(text) {
   const s = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
-  try { return JSON.parse(s); } catch { /* prose around it */ }
+  const read = (json) => { const v = JSON.parse(json); return repeatsKey(json) ? null : v; };
+  try { return read(s); } catch { /* prose around it */ }
   if (!s.endsWith('}')) return null;
   for (let i = s.indexOf('{'); i >= 0; i = s.indexOf('{', i + 1)) {
     let v;
-    try { v = JSON.parse(s.slice(i)); } catch { continue; }
+    try { v = read(s.slice(i)); } catch { continue; }
     return plainProse(s.slice(0, i)) ? v : null;
   }
   return null;
@@ -1312,7 +1321,7 @@ export function replyJson(text) {
 const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
-  const text = readText(o.files.out);
+  const text = readReply(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
   if (msg.is_error || typeof msg.text !== 'string') return null;
@@ -1325,7 +1334,7 @@ function agentJson(o) {
  * would drop (empty, whitespace, over-length) stays in the list, so it fails the every-model equality (round 2).
  */
 function reportedModels(o) {
-  const text = readText(o.files.out);
+  const text = readReply(o.files.out);
   if (text === null) return null;
   try { const names = reportedModelNames(o.route.provider, text); return Array.isArray(names) && names.length ? names : null; } catch { return null; }
 }
@@ -1456,8 +1465,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     const { o, k, failed } = attemptsOf(name);
     if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
     const unread = failed.filter(unreadableReply);
-    if (unread.length >= ENVIRONMENT_RETRIES) return { o: null, k, failed, unread };
-    const c = chooseRoute(pool, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
+    const answers = pool.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+    if (unread.length && !answers.length) return { o: null, k, failed, unread };
+    const c = chooseRoute(answers, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
     return { o: null, k, failed, route: c.route, wait: c.route ? null : { parked: 'provider_failed', leg: name, attempts: failed.length, retry_after_ms: c.retry_after_ms } };
   };
   const secondEligible = (p) => soRoutes.map((r, i) => i).filter((i) => !built(soRoutes[i]) && (!p || pairs(p, soRoutes[i])));
@@ -1472,7 +1482,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
     return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
   }
-  const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `${R.unread.length} replies in a row held no readable JSON artifact`, { op_id: R.unread.at(-1).op_id }) });
+  const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all)`, { op_id: R.unread.at(-1).op_id }) });
   const P = pickPrimary('primary', pool);
   if (P.unread) return unreadable(P);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
@@ -1781,6 +1791,8 @@ async function recover(J, ctx, t, S) {
       if (r || !legRetryable(o)) break;
       failed_.push(o);
     }
+    const unread = failed_.filter(unreadableReply); // ASTF-200
+    if (!o && unread.length >= ENVIRONMENT_RETRIES) return { blocked: await J.block(t.key, 'rca_unreadable', `${unread.length} RCA replies held no readable record`, { op_id: unread.at(-1).op_id }) };
     if (!o) {
       let strong;
       try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `rca: ${e.message}`) }; }
@@ -1794,6 +1806,7 @@ async function recover(J, ctx, t, S) {
           ...(remedy.edited ? [`It had already changed ${JSON.stringify(remedy.changed ?? 'the work (the paths are unknown)')}: those edits are in the work tree now. Diagnose why it failed, keep what is valid of them and say what must change; never revert the tree wholesale.`] : [])] : []),
         ...(refusal ? [`Your previous RCA was refused by the engine: ${refusal}. Fix exactly that.`] : []),
         'Find why the earlier attempts failed (symptom or cause, misunderstood requirement, wrong approach, insufficient verification, model capability) and name a CHANGED approach: restating the earlier repair in other words is not a change.',
+        ...(unread.length ? [FORMAT_NOTE] : []),
         'Reply with ONLY JSON { "cause": string (why the earlier attempts failed), "evidence": [string] (cite EACH finding you answer by its key above, e.g. "rx-1:F1 failed twice because ..."; a record id or a path alone is no evidence), "remedy": string (what now changes, concretely), "verification": string (how the change is verified), "paths": [string] (the files the remedy may change), "finding_keys": [string] (optional: when given, exactly the keys above; one RCA answers them all), "path": "succession" | "blocked" }.', ''].join('\n\n');
       return { rca: await launch(J, ctx, t, { op: 'rca', gen: k ? `${rx}.r${k}` : rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
         // BRD 12.12, 17.3: the diagnosis of a repeat runs on the strong tier (a reviewer-class role: it builds nothing, so no builder identity is created)
