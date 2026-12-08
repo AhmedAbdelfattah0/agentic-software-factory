@@ -952,7 +952,7 @@ async function noteSilence(J, ctx, o, probesBefore) {
   if (!o || o.state !== 'acted') return;
   // a leader still running (only its identity unreadable) may yet deliver: never silent. With it gone and no envelope, or its
   // envelope already written, nothing more of this op's result can come from what is left
-  const over = () => existsSync(o.files.envelope) || !processInfo(o.pgid).alive;
+  const over = () => Boolean(ctx.deps.opResult(o).env) || !processInfo(o.pgid).alive; // only a validated envelope: a foreign one proves nothing
   const silent = (o.probes ?? 0) > probesBefore && over() && await stalledOp(J, ctx, o, true);
   if (silent !== Boolean(o.silent)) await J.update(o.op_id, { silent });
 }

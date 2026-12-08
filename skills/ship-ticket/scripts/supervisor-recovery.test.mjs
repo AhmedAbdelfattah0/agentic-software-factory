@@ -102,4 +102,8 @@ test('ASTF-168: `list` names a dependent ticket of the wave that nothing was dis
   const { runs } = listRuns({ repoRoot: repo });
   assert.deepEqual(runs.map((r) => [r.ticket, r.status]).filter(([k]) => k === 'T2'), [['T2', 'not_started']], JSON.stringify(runs));
   assert.ok(runs.find((r) => r.ticket === 'T2').resume.includes('--state-dir'), 'resumed on the journal that records it');
+  const other = join(dir, 'other');
+  mkdirSync(other);
+  spawnSync('git', ['init', '-q'], { cwd: other });
+  assert.deepEqual(listRuns({ repoRoot: other }).runs, [], 'another repository sees none of this wave');
 });

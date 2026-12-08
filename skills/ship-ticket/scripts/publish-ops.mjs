@@ -561,14 +561,16 @@ export async function settlePublish(J, ctx, o, sup) {
     // a probe op that never ran is one inconclusive probe of its ambiguous parent (its parent probes again next tick)
     return o.probe_of ? J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'never_released' } }) : publishLaunchFailed(J, o, 'never_released');
   }
+  let leftover = {};
   const { env } = (deps.opResult ?? opResult)(o); // D10 (RCA-D10-ROUND2): the one owner of a launch op's result
   if (env) {
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
-    // ASTF-168: the command's own conclusive success is not held by a process it left behind (D10: noted, never signalled)
+    // ASTF-168: the command's own conclusive success (or a read-only probe's answer) is not held by a process it left behind
+    // (D10: noted, never signalled)
     if (o.pgid && deps.isAlive(o.pgid) !== false) {
-      const left = o.probe_of ? null : readOut(o.files.out);
-      if (!['done', 'adopted'].includes(left?.outcome)) return probeOnce(J, o, 'envelope written but its process group is still alive'); // re-probed next tick
-      return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: left.outcome, ...(left.facts ?? {}), leftover_process: { pgid: o.pgid } } }, o.op === 'commit' ? 'after-commit-record' : undefined);
+      const left = readOut(o.files.out);
+      if (!(o.probe_of ? left : ['done', 'adopted'].includes(left?.outcome))) return probeOnce(J, o, 'envelope written but its process group is still alive'); // re-probed next tick
+      leftover = { leftover_process: { pgid: o.pgid } };
     }
   } else {
     const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
@@ -579,9 +581,9 @@ export async function settlePublish(J, ctx, o, sup) {
   }
   const out = readOut(o.files.out);
   const marker = existsSync(o.files.act);
-  if (o.probe_of) return J.move(o.op_id, 'recorded', { result: out ? { outcome: out.outcome, code: out.code ?? null, facts: out.facts ?? {} } : { outcome: 'lost' } });
+  if (o.probe_of) return J.move(o.op_id, 'recorded', { result: out ? { outcome: out.outcome, code: out.code ?? null, facts: out.facts ?? {}, ...leftover } : { outcome: 'lost' } });
   if (out && ['done', 'adopted'].includes(out.outcome))
-    return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: out.outcome, ...(out.facts ?? {}) } }, o.op === 'commit' ? 'after-commit-record' : undefined);
+    return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: out.outcome, ...(out.facts ?? {}), ...leftover } }, o.op === 'commit' ? 'after-commit-record' : undefined);
   if (out?.outcome === 'refused') { // the outcome and the ticket-local Block are ONE commit
     blockIn(J, o.ticket, out.code ?? 'publish_refused', `${o.op_id}: ${out.reason ?? out.code}`, { op_id: o.op_id });
     return J.move(o.op_id, 'recorded', { result: { outcome: 'refused', code: out.code, reason: out.reason ?? null } }, 'after-publish-refused');

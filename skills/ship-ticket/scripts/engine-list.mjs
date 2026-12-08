@@ -48,7 +48,7 @@ function resumeCommand(manifest, journal) {
   return `node ${quote(SUPERVISOR)} run --wave ${quote(manifest)}${stateDir === DEFAULT_STATE_DIR() ? '' : ` --state-dir ${quote(stateDir)}`}`;
 }
 
-const commonDir = (dir) => { try { return realpathSync(dirname(dirname(dirname(durablePaths(dir, 'x').dir)))); } catch { return null; } };
+const commonDir = (dir) => { try { return realpathSync(dirname(dirname(dirname(dirname(durablePaths(dir, 'x').dir))))); } catch { return null; } };
 
 /**
  * The tickets a wave of this repository has not dispatched yet (a dependent waiting its turn): in its manifest, with no engine
@@ -64,7 +64,7 @@ function waiting(repoRoot, all) {
     if (!J || typeof J.manifest_path !== 'string') continue;
     const m = read(J.manifest_path);
     const tickets = Array.isArray(m?.tickets) ? m.tickets : [];
-    if (!named.includes(journal) && !tickets.some((t) => typeof t?.worktree === 'string' && commonDir(t.worktree) === here)) continue; // another repository's wave
+    if (!named.includes(journal) && !tickets.some((t) => typeof t?.worktree === 'string' && here !== null && commonDir(t.worktree) === here)) continue; // another repository's wave
     for (const t of tickets) {
       const key = word(t?.key);
       if (!key || known.has(key) || J.ship_ready?.[key]) continue;
