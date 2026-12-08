@@ -3,7 +3,7 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -108,6 +108,10 @@ test('A8 a probe cannot leave the repository, keep a changed tree, or see a cred
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, name: 'env', source: leak })]) ), 'adversarial_probe_unsupported') ;
   const writes = PROBE.source.replace("test('", "(await import('node:fs')).writeFileSync('src/extra.txt', 'x');\ntest('");
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: writes })])), 'adversarial_probe_unsupported');
+  rmSync(join(fx.repo, 'src/extra.txt'), { force: true });
+  const grows = "import { appendFileSync } from 'node:fs';\nappendFileSync('test/duplicate.test.mjs', '//x\\n');\n" + PROBE.source;
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: grows })])), 'adversarial_probe_unsupported');
+  assert.ok(!existsSync(join(fx.repo, PROBE.file)), 'a probe that rewrote itself is still removed');
   assert.deepEqual(fx.readState().review_chain, []);
 });
 
@@ -270,3 +274,17 @@ for (const [label, committed, recorded] of [
     assert.notEqual(fx.gate('ship-ready', {}).status, 0);
   });
 }
+
+test('A13 a probe directory replaced by a link after the review is not followed and does not ship', { skip: SKIP }, (t) => {
+  const fx = built(t);
+  ok(fx.gate('review', examine(fx, [row(PROBE)])));
+  ok(fx.cli('drive'));
+  const outside = join(fx.repo, '..', 'outside-dir');
+  mkdirSync(outside);
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  rmSync(join(fx.repo, 'test'), { recursive: true });
+  symlinkSync(outside, join(fx.repo, 'test'));
+  fx.gate('review', confirmReview('rx-1', fx.candidate()));
+  assert.deepEqual(readdirSync(outside), []);
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+});

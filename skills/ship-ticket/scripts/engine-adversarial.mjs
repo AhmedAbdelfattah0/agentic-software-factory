@@ -103,12 +103,15 @@ export function examRefusal(S, root, input, rows) {
   return null;
 }
 
-/** Remove the probe file an interrupted gate left (recorded before it is written). */
-export async function restoreProbe(E) {
+/**
+ * Remove a probe file (recorded before it is written). `own`: this gate created it and is still running, so it goes whatever
+ * the test did to it. After an interruption, only the exact bytes written are removed.
+ */
+export async function restoreProbe(E, own = false) {
   const o = E.S?.adversarial_overlay;
   if (!o) return;
   const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file), at = entry(path);
-  const kept = at?.isDirectory() || (at?.isFile() && o.wrote !== undefined && readFileSync(path, 'utf8') !== o.wrote); // anything but our exact bytes is kept
+  const kept = at?.isDirectory() || (!own && at?.isFile() && o.wrote !== undefined && readFileSync(path, 'utf8') !== o.wrote);
   if (realDirs(root, parent) && !kept) {
     rmSync(path, { force: true }); // a link put there since is removed itself
     // only the directories the probe made, and only while empty: nothing is ever deleted recursively
@@ -136,7 +139,7 @@ async function withProbe(E, probe, blocked, fn) {
       throw e;
     }
     return await fn();
-  } finally { await restoreProbe(E); }
+  } finally { await restoreProbe(E, true); }
 }
 
 /** A free name beside `file` for the recorded source: same directory (relative imports) and same suffix (the runner's rules). */
