@@ -173,7 +173,8 @@ function phases(R) {
   const f = isObj(R.freshness) ? R.freshness : {};
   const moved = [...(f.plan === false ? ['approval_mismatch'] : []), ...(f.dag === false ? ['dag_mismatch'] : [])];
   out.push(binding.length ? P('INIT', 'not_accepted', `the drive output reports a binding judgment: ${binding.map(j => j.code).join(', ')}`, lastEv, { code: binding[0].code })
-    : moved.length ? P('INIT', 'not_accepted', `the approval binding moved: ${moved.join(', ')} (plan narrative or DAG bytes differ from the digests bound at init)`, [at(['plan_digest'], S.plan_digest), at(['dag_digest'], S.dag_digest)], { code: moved[0] })
+    : moved.length ? P('INIT', 'not_accepted', f.dag_missing && f.plan !== false ? `the DAG file recorded at init (${S.dag_file}) is gone, so the bound DAG cannot be read: dag_mismatch; pass a file with the bound digest ${S.dag_digest} with --dag (the supervisor passes its manifest's DAG)`
+      : `the approval binding moved: ${moved.join(', ')} (plan narrative or DAG bytes differ from the digests bound at init)`, [at(['plan_digest'], S.plan_digest), at(['dag_digest'], S.dag_digest)], { code: moved[0] })
     : L.usable ? P('INIT', 'accepted', 'a fresh drive output re-verified the approval binding (no binding judgment)', [at(['run_id'], S.run_id), ...lastEv])
     : P('INIT', 'unknown', `the binding (plan narrative, DAG digest, trusted START) is verified only inside drive/resume/gate (${L.reason}); ${UNSETTLED}`, [at(['run_id'], S.run_id)], { settle: 'drive' }));
 
@@ -529,17 +530,21 @@ export function nextStep(v) {
 
 // ---------------------------------------------------------------------------- I/O
 
-/** The binding and node-file freshness, read the way the engine checks them (verifyBinding digests, drift fingerprints). */
-function readFreshness(repoRoot, S, planFile) {
+/**
+ * The binding and node-file freshness, read the way the engine checks them (verifyBinding digests, drift fingerprints). `dagFile`: the
+ * DAG the caller hands the engine with `--dag` (ASTF-173: the supervisor's, when the recorded dag_file is gone), digest-checked as there.
+ */
+function readFreshness(repoRoot, S, planFile, dagFile) {
   try {
     const text = existsSync(planFile) ? readFileSync(planFile, 'utf8') : null;
     let plan = false;
     try { plan = text !== null && planNarrativeDigest(text) === S.plan_digest; } catch { plan = false; }
-    const dagRaw = typeof S.dag_file === 'string' && existsSync(S.dag_file) ? readFileSync(S.dag_file) : null;
+    const dag_file = dagFile ?? S.dag_file;
+    const dagRaw = typeof dag_file === 'string' && existsSync(dag_file) ? readFileSync(dag_file) : null;
     const dag = dagRaw !== null && sha(dagRaw) === S.dag_digest;
     const drifted = Object.entries(S.nodes ?? {}).filter(([, n]) => n.state === 'done' && isObj(n.fps)
       && Object.entries(fingerprints(repoRoot, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f)).map(([id]) => id);
-    return { plan, dag, drifted };
+    return { plan, dag, drifted, ...(dagRaw === null ? { dag_missing: true } : {}) };
   } catch (e) { return { plan: false, dag: false, drifted: [], error: `freshness unreadable: ${e.message}` }; }
 }
 
@@ -566,7 +571,7 @@ function addendumFreshness(repoRoot, S, sec) {
 }
 
 /** Read the run and return the accepted-view. */
-export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = status }) {
+export async function readRun({ repoRoot, ticket, runId, lastFile, dagFile, statusFn = status }) {
   if (!SAFE_ID.test(ticket ?? '') || !SAFE_ID.test(runId ?? '') || typeof repoRoot !== 'string') throw new Error('repo, a safe ticket and run id are required');
   // ASTF-131: a pinned run's accepted view (its status, catalog and freshness checks) is computed by its pinned copy, whole.
   // A pin that cannot be resolved falls to the code below, whose status is then refused by the engine's runtime guard.
@@ -575,7 +580,7 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = st
   try { pinned = resolvePinned(repoRoot, ticket, import.meta.url); } catch (e) { unpinnable = { code: e.code ?? 'runtime_unavailable', message: e.message }; }
   if (pinned && !isSelf(pinned.dir, import.meta.url))
     return (await import(pathToFileURL(join(pinned.dir, 'scripts', 'engine-accepted.mjs')).href)).readRun({ repoRoot, ticket, runId, lastFile,
-      ...(statusFn === status ? {} : { statusFn }) });
+      ...(dagFile === undefined ? {} : { dagFile }), ...(statusFn === status ? {} : { statusFn }) });
   // S1: the one placement resolver (legacy per-worktree or durable common-dir run directory); ambiguity is status's refusal
   let placed = null;
   try { placed = enginePaths(repoRoot, ticket, { prefer: 'legacy' }); } catch { /* status refuses state_placement_ambiguous below */ }
@@ -593,7 +598,7 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, statusFn = st
   input.S = JSON.parse(input.raw);
   input.logText = existsSync(files.log) ? readFileSync(files.log, 'utf8') : '';
   input.candidate = baseCandidate(repoRoot, input.S, input.S.pinned_exclusions ?? []);
-  input.freshness = readFreshness(repoRoot, input.S, resolve(repoRoot, '.specs', 'plans', `${ticket}.md`));
+  input.freshness = readFreshness(repoRoot, input.S, resolve(repoRoot, '.specs', 'plans', `${ticket}.md`), dagFile);
   input.sec = securityOn(input.S) ? await readSecurity(input.S) : null;
   input.addendum_red = addendumFreshness(repoRoot, input.S, input.sec);
   if (lastFile !== undefined) {
