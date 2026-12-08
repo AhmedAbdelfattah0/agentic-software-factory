@@ -15,7 +15,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { adoptable, sourceRefusal, sourceState, archiveFinality, computedJudgments, windowRefusal, readArchive, applyAdoption, retireRefusal, ADOPT_NODE_FIELDS } from './engine-adopt.mjs';
+import { spawn } from 'node:child_process';
+import { adoptable, sourceRefusal, sourceState, archiveFinality, computedJudgments, windowRefusal, readArchive, applyAdoption, retireRefusal, legacyQuiescence, groupGoneProbe, ADOPT_NODE_FIELDS } from './engine-adopt.mjs';
 import { BEGIN, END } from './engine-test-fixture.mjs';
 
 const LINK_SKIP = process.platform === 'win32' ? 'symlinks need a privilege on Windows' : false;
@@ -218,6 +219,52 @@ test('retireRefusal: a LIVE, unknown or unretired attempt blocks retire; termina
   assert.equal(retireRefusal({ attempts: [{ attempt_id: 'a', status: 'exited', quiesced: true }] }), null);
   assert.equal(retireRefusal({}), null);
   for (const a of [{ status: 'running' }, { status: 'unknown' }, { status: 'exited' }]) assert.match(retireRefusal({ attempts: [{ attempt_id: 'a', ...a }] }) ?? '', /a/);
+});
+
+test('[D24] [D25] [D26] [D27] [D28] [D29] [D30] ASTF-173 legacyQuiescence: only a recorded process group whose probe answers false proves a legacy attempt gone (its LIVE attempts too); retire and adoption honour exactly that proof', () => {
+  const S = { attempts: [{ attempt_id: 'gone', status: 'exited', pid: 11, pgid: 11 }, { attempt_id: 'live', status: 'exited', pid: 12, pgid: 12 },
+    { attempt_id: 'unknown', status: 'exited', pid: 13, pgid: 13 }, { attempt_id: 'nopid', status: 'exited', pid: null, pgid: null },
+    { attempt_id: 'init', status: 'exited', pid: 1, pgid: 1 }, { attempt_id: 'huge', status: 'exited', pid: 2 ** 31, pgid: 2 ** 31 },
+    { attempt_id: 'quiet', status: 'exited', pid: 14, pgid: 14, quiesced: true }, { attempt_id: 'running', status: 'running', pid: 15, pgid: 15 },
+    { attempt_id: 'launched', status: 'launched', pid: 16, pgid: 16 }] };
+  const probed = [];
+  const q = legacyQuiescence(S, (g) => { probed.push(g); const m = { 11: false, 12: true, 13: null, 16: true }; return g in m ? m[g] : false; });
+  assert.deepEqual(q.proven, [{ attempt_id: 'gone', pgid: 11, proof: 'group_gone' }, { attempt_id: 'running', pgid: 15, proof: 'group_gone' }],
+    'F1: in a legacy state a LIVE attempt takes the same proof (resume refuses the state)');
+  assert.deepEqual(q.unproven.map(u => u.attempt_id), ['live', 'unknown', 'nopid', 'init', 'huge', 'launched']);
+  assert.deepEqual(probed, [11, 12, 13, 15, 16], 'no probe for pid null, pgid 1 or an out-of-range pgid; a quiesced attempt is not legacy');
+  // retire: a proven attempt no longer blocks; the rest are named with why, and a legacy state is never pointed at resume
+  const why = retireRefusal(S, q);
+  for (const id of ['live', 'unknown', 'nopid', 'launched']) assert.match(why, new RegExp(id));
+  assert.doesNotMatch(why.split(' are live')[0], /gone|running,/);
+  assert.match(why, /still running.*cannot be read.*records no process group/);
+  assert.doesNotMatch(why, /resume/, 'F1: a state load refuses is never sent to resume');
+  assert.match(retireRefusal({ attempts: [{ attempt_id: 'r', status: 'running', pid: 5, pgid: 5 }] }) ?? '', /resume/, 'a loadable state keeps its resume advice');
+  assert.deepEqual(legacyQuiescence({ attempts: [{ attempt_id: 'r', status: 'running', pid: 5, pgid: 5 }] }, () => false), { proven: [], unproven: [] },
+    'a LIVE attempt of a state the engine loads is resume\'s, never proven here');
+  const one = { attempts: [S.attempts[0]] };
+  assert.equal(retireRefusal(one, legacyQuiescence(one, () => false)), null);
+  assert.match(retireRefusal(one) ?? '', /gone/, 'without a proof it still blocks');
+  // adoption: the retire record's proof holds only for the same attempt AND pgid, and only while the group still probes gone
+  const old = archived(GRAPH(), { attempts: [{ attempt_id: 'w', status: 'exited', pid: 9, pgid: 9 }] });
+  old.authority.through = 1;
+  const proof = (over = {}) => ({ final: { ...FINAL, legacy_quiesced: [{ attempt_id: 'w', pgid: 9, proof: 'group_gone', ...over }] } });
+  assert.equal(refusal(old, fresh(), proof()), null);
+  assert.equal(refusal(old, fresh(), { final: { ...FINAL } })?.code, 'adopt_source_live');
+  assert.equal(refusal(old, fresh(), proof({ pgid: 10 }))?.code, 'adopt_source_live', 'C2: a proof of another pgid proves nothing');
+  assert.equal(sourceRefusal(sourceState({ state: old }, { planText: '', isAlive: () => false, probe: () => true, ...proof() }), fresh())?.code, 'adopt_source_live',
+    'C2: the group is probed again at adoption');
+});
+
+test('ASTF-173 groupGoneProbe: only a definite ESRCH is gone; pgid 1, out-of-range values and Windows are unknown', { skip: process.platform === 'win32' }, async () => {
+  for (const g of [0, 1, -5, 2 ** 31, 1.5, null, undefined]) assert.equal(groupGoneProbe(g), null, String(g));
+  const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
+  const exited = new Promise((r) => c.once('exit', r)); // ends when the process exits (bounded by its own 30 s life)
+  assert.equal(groupGoneProbe(c.pid), true, 'a live group');
+  assert.equal(groupGoneProbe(c.pid, 'win32'), null);
+  process.kill(-c.pid, 'SIGKILL');
+  await exited;
+  assert.equal(groupGoneProbe(c.pid), false, 'an exited and reaped group is gone');
 });
 
 // ------------------------------------------------------------------ readArchive: containment and manifest
