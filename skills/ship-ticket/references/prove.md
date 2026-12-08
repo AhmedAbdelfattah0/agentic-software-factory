@@ -291,7 +291,8 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   only adds lines, is not progress), judged on their failure lines from stdout
   and the last 64 KiB of stderr, with times, ids, temp paths and source positions removed, order ignored. Only digests are
   stored, never the text. Once every node has had a root-cause correction without progress the ticket is Blocked
-  `proof_correction_no_progress`. A mandatory security check left unverified is
+  `proof_correction_no_progress`; a report that first only adds to an earlier one gets one more root-cause correction before
+  that. On a taken-over run that kept hand edits the correction is targeted: the brief requires keeping them. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or

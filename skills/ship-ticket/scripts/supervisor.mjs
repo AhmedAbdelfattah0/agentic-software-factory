@@ -1214,6 +1214,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
+    ...(leg !== 'reconcile' && facts.hand_head ? [`A person's hand edits are committed at ${facts.hand_head}. Compare the candidate with it (git diff ${facts.hand_head}): corrections must be targeted; a hand change that was dropped, reverted or rewritten without need is a FAIL finding.`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
@@ -1284,15 +1285,20 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   const said = (r) => new Set(r.failed.filter((x) => x.class === 'verification').flatMap((x) => [x.name, ...(x.output?.split(' ') ?? []).map((l) => `${x.name} ${l}`)]));
   const passedAt = (S.events ?? []).findLast((e) => e.type === 'GATE' && e.ok && (e.gate === 'prove' || e.gate === 'ship-ready'))?.seq ?? 0;
   const seen = [];
-  let stalled = 0;
+  let stalled = 0, added = 0, repeat = false; // of the current streak without progress: rounds that only ADDED to a report
   for (const r of failures.filter((x) => x.seq > passedAt && x.failed.some((y) => y.class === 'verification'))) {
     const now = said(r);
-    stalled = seen.some((old) => [...old].every((i) => now.has(i))) ? stalled + 1 : 0;
+    const covered = seen.filter((old) => [...old].every((i) => now.has(i)));
+    repeat = covered.some((old) => old.size === now.size);
+    if (covered.length) { stalled += 1; if (!repeat) added += 1; } else { stalled = 0; added = 0; }
     seen.push(now);
   }
-  if (stalled >= 2 + Object.keys(S.nodes).length) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
+  // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
+  if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
-  return factoryDeviation(J, ctx, t, S, id, node, `The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 ? `These checks have now failed ${again + 1} times: state the root cause first and change the approach.\n` : ''}`,
+  // ASTF-173 (BRD 15.2): hand edits kept at a take-over are remediated in place, never rebuilt
+  const hand = J.doc.adopted?.[t.key]?.kept?.length ? `Files of this work hold edits a person made by hand and committed (HEAD and its history). Make only the targeted change the failure needs: keep their intended behaviour and every one of their changes; never revert, regenerate or rewrite those files.\n` : '';
+  return factoryDeviation(J, ctx, t, S, id, node, `${hand}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 ? `These checks have now failed ${again + 1} times: state the root cause first and change the approach.\n` : ''}`,
     `pre-review proof failed: ${names.join(', ')}`);
 }
 /**
@@ -1583,6 +1589,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
     return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
   }
+  // ASTF-173 (BRD 15.2): a diff from the merge base cannot show a hand edit a later correction dropped, so the reviewers get the head that holds them
+  const taken0 = J.doc.adopted?.[t.key];
+  if (taken0?.kept?.length) facts = { ...facts, hand_head: taken0.head };
   const P = pickPrimary('primary', pool);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {

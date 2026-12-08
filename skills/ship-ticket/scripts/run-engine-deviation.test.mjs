@@ -1390,10 +1390,10 @@ test('ASTF-126 supervised: a silent failing check reaches the blocker', { skip: 
   assert.deepEqual([r.code, r.S.deviations.length], ['proof_correction_no_progress', 3]);
 });
 
-test('ASTF-126 supervised: A, A, A, A+B: adding a failure to an unchanged one is not progress, so it Blocks', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126 supervised: A, A, A, A+B: a first added failure is not progress but gets its own root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const reports = ['A', 'A', 'A', 'A+B'];
-  const r = await corrections(t, 'for (const x of s.split("#")[0].split("+")) console.log("error " + x); process.exit(1)', (n) => `${reports[n] ?? 'A'}#${n}`);
-  assert.deepEqual([r.code, r.S.deviations.length, r.S.proof_failures.length], ['proof_correction_no_progress', 3, 4]);
+  const r = await corrections(t, 'for (const x of s.split("#")[0].split("+")) console.log("error " + x); process.exit(1)', (n) => `${reports[n] ?? 'A+B'}#${n}`);
+  assert.deepEqual([r.code, r.S.deviations.length, r.S.proof_failures.length], ['proof_correction_no_progress', 4, 5]);
 });
 
 test('ASTF-126 supervised: stderr text reaches no file and no Block reason', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
