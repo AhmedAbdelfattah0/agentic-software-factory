@@ -1165,8 +1165,8 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   // BRD 12.12, 17.4: no further cycle once EVERY node has had its root-cause correction and the same checks still fail
   // with the same report (a different failing set or report is progress; with no report there is no evidence, so it continues)
   const checks = (r) => [...new Set(r.failed.filter((x) => x.class === 'verification').map((x) => `${x.name} ${x.output ?? ''}`))].sort().join('\n');
-  // only the current chain counts: a passing proof ends it
-  const passedAt = (S.events ?? []).findLast((e) => e.type === 'LOCAL_PROOF' && e.passed)?.seq ?? 0;
+  // only the current chain counts: an ACCEPTED proof ends it (passing commands alone do not: an early check or control may still fail)
+  const passedAt = (S.events ?? []).findLast((e) => e.type === 'GATE' && e.ok && (e.gate === 'prove' || e.gate === 'ship-ready'))?.seq ?? 0;
   const reported = f.failed.every((x) => x.class !== 'verification' || x.output);
   if (reported && failures.filter((r) => r.seq > passedAt && checks(r) === checks(f)).length >= 3 + Object.keys(S.nodes).length) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')} still fail with the same output after a root-cause correction of every node: the failure is not resolved by changing the code this way (proof failure ${f.id})`) };
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });

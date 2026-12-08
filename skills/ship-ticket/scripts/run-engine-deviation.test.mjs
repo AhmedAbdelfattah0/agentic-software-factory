@@ -1187,10 +1187,15 @@ test('Codex-2/N8: next counts only a PASSING prove (a completed failing generati
 // ASTF-126: the default supervised path (no config.earlyChecks in the approved DAG)
 const CHECK = { proof: { cmd: process.execPath, args: ['-e', 'process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").includes("BROKEN") ? 1 : 0)'] } };
 
-async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], testCommands = CHECK, strong = 'claude-strong-x' } = {}) {
+async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], testCommands = CHECK, strong = 'claude-strong-x', early = null } = {}) {
   const fx = fixture(t, { commit: true, config: { testCommands, modelMap: { strong, inherit: 'claude-inherit-x' } },
     nodes, behaviour });
   writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  if (early) { // a T0 declaration committed at the merge base, before init
+    mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true });
+    writeFileSync(join(fx.repo, '.ship-ticket', 't0.json'), J({ checks: early }));
+    for (const a of [['add', '.ship-ticket'], ['commit', '-q', '-m', 'declare early checks']]) assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo }).status, 0);
+  }
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
     review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
@@ -1275,6 +1280,23 @@ test('ASTF-126: corrections that keep changing bytes while the same check fails 
   assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
 });
 
+test('ASTF-126: an early check that keeps failing the same way Blocks as no progress although every test command passes', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const built = { a: { write: { 'src/a.txt': 'a1' } } };
+  const early = [{ name: 'lint', kind: 'lint', cmd: [process.execPath, '-e', 'console.log("src/a.txt: lint error"); process.exit(1)'], files: false, timeout_ms: 30000 }];
+  const w = await defaultRun(t, built, { early, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, strong: ['claude-strong-x', 'claude-strong-y'] });
+  // the drive is capped: without the stop the corrections would go on for ever
+  await w.drive((journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `harmless ${n}` } } });
+    return journal?.blocked?.['T-1'] || n > 5;
+  });
+  const S = w.fx.readState();
+  assert.equal(w.Jd().blocked?.['T-1']?.code, 'proof_correction_no_progress', J({ blocked: w.Jd().blocked, failures: S.proof_failures?.map((r) => r.failed), events: S.events.slice(-8) }));
+  assert.ok(S.events.some((e) => e.type === 'LOCAL_PROOF' && e.passed), 'every test command passed');
+  assert.equal(S.deviations.length, 3);
+  assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
+});
+
 test('ASTF-126: corrections whose failing check set keeps changing continue past that point', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const check = (mark) => ({ cmd: process.execPath, args: ['-e', `process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").includes("${mark}") ? 1 : 0)`] });
   const built = { a: { write: { 'src/a.txt': 'X' } } };
@@ -1294,9 +1316,9 @@ test('ASTF-126: corrections whose failing check set keeps changing continue past
 test('ASTF-126: one check whose report keeps improving is never stopped as no progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   // four failing items, then three, two, one: the same command name and exit code every round
   const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const s = require("node:fs").readFileSync("src/a.txt", "utf8"); if (s === "fixed") process.exit(0); console.log(s); process.exit(1)'] } };
-  const built = { a: { write: { 'src/a.txt': 'alpha beta gamma delta' } } };
+  const built = { a: { write: { 'src/a.txt': '4 tests failed' } } };
   const w = await defaultRun(t, built, { testCommands });
-  const rounds = ['alpha beta gamma', 'alpha beta', 'alpha', 'omega', 'fixed'];
+  const rounds = ['3 tests failed', '2 tests failed', '1 tests failed', 'other failure', 'fixed'];
   await w.drive((journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     if (n) w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': rounds[n - 1] } } });

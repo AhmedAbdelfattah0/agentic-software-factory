@@ -247,13 +247,15 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
  * judgment or crash can come first), it adds the row to the run's record (`sink.rec`, opened on the first failure) and commits.
  * A pass writes nothing. 'infrastructure': nothing was verified (a spawn error, or a typed refusal before the launcher started).
  */
+const TIMING = /duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|s|sec|seconds)\b|\d{4}-\d\d-\d\dT[\d:.]+Z?/g;
 export async function recordResult(E, sink, name, a, result) {
   if (!result || (result.exitCode === 0 && !result.timedOut)) return;
   const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined) || typeof result.spawn_error === 'string';
-  // ASTF-126: what the check reported, numbers and the repository path ignored (timings, ports): the evidence of whether a correction changed anything
+  // ASTF-126: what the check reported, repository path ignored: the evidence of whether a correction changed anything
+  // only timings are ignored: a count that falls ("4 tests failed" -> "3") is progress
   // stdout only (the runner discards stderr); a silent check leaves no evidence
   const said = String(result.stdout ?? '').trim();
-  const output = said ? sha(said.split(E.ctx.repoRoot).join('.').replace(/\d+/g, '#')) : null;
+  const output = said ? sha(said.split(E.ctx.repoRoot).join('.').replace(TIMING, '#')) : null;
   sink.rec = recordProofFailure(E, sink.rec, [{ name, ...(output ? { output } : {}), exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
     ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.spawn_error ? { spawn_error: result.spawn_error } : {}), attempt_id: a.attempt_id,
     class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);
