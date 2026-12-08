@@ -1,0 +1,142 @@
+/**
+ * ASTF-173 (BRD 18, 23.4, 23.5): execution state an earlier engine left behind is recovered without deleting it.
+ * - A state from before quiescence tracking (`legacy_state`) names the way out (retire it, adopt its work in a new run) and never
+ *   tells anyone to delete it; `archive --retire` keeps every byte once each attempt it names is PROVEN gone (a recorded process
+ *   group that no longer exists) and refuses, changing nothing, while that is not proven; a new run of the same plan adopts the work.
+ * - A run whose recorded DAG file is gone continues under the supervisor (the normal entry: a real wave line, the real wave check),
+ *   which hands the engine the manifest's DAG; the engine checks its digest. Nothing is written into the worktree.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fixture, POSIX, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
+import { archiveRoot } from './engine-adopt.mjs';
+import { singleManifest } from './wave.mjs';
+import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
+import { waitFor } from './test-wait.test-helper.mjs';
+
+const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
+const spawn = (cmd, args, cwd) => spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+const ok = (r) => assert.equal(r.status, 0, r.stdout + r.stderr);
+const TWO = { nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }],
+  behaviour: { a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } } };
+
+/** A durable run whose node `a` is done, then rewritten as an engine before quiescence tracking left it (no `quiesced`). */
+function legacyRun(t) {
+  const fx = fixture(t, { commit: true, ...TWO });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive', { until: 'a' }));
+  assert.equal(fx.readState().nodes.a.state, 'done');
+  fx.editState((s) => { for (const a of s.attempts) delete a.quiesced; });
+  return fx;
+}
+const runDirs = (fx) => { const root = archiveRoot(fx.repo, 'T-1'); return existsSync(root) ? readdirSync(root).filter((d) => !d.startsWith('.')) : []; };
+
+test('ASTF-173 legacy_state: every entry names the way out and never says delete; retire keeps the whole state once its groups are gone; a new run adopts the done work through the CLI', { skip: SKIP }, (t) => {
+  const fx = legacyRun(t);
+  const before = readFileSync(fx.stateFile());
+  const attempt = fx.readState().attempts[0];
+  for (const cmd of ['status', 'resume', 'drive']) {
+    const r = fx.cli(cmd);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /legacy_state: .*archive --retire true.*adopt --from/, r.stderr);
+    assert.doesNotMatch(r.stderr, /delete the state|re-run init/i, 'no instruction to delete state');
+  }
+  assert.deepEqual(readFileSync(fx.stateFile()), before, 'a refused load changes nothing');
+
+  const retired = fx.cli('archive', { retire: 'true' });
+  ok(retired);
+  const dir = retired.out.archive;
+  // retire finishes the RUN-STATE observation and writes the state once before copying it (engine formatting): every value is kept
+  const json = (buf) => JSON.parse(buf.toString('utf8'));
+  assert.deepEqual(json(readFileSync(join(dir, 'state.json'))), json(before), 'the archive holds the whole state');
+  assert.deepEqual(readFileSync(join(dir, 'retired', 'state.json')), readFileSync(join(dir, 'state.json')), 'the live state was moved, not deleted');
+  assert.equal(existsSync(fx.stateFile()), false);
+  const rec = JSON.parse(readFileSync(join(dir, 'retired', 'retire.json'), 'utf8'));
+  assert.deepEqual(rec.legacy_quiesced, [{ attempt_id: attempt.attempt_id, pgid: attempt.pgid, proof: 'group_gone' }]);
+
+  // a new run of the same approved plan (its own trusted START, same narrative) adopts the done node and builds the rest
+  fx.appendRunState({ run_id: 'run-2', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(readFileSync(fx.planFile, 'utf8')) });
+  ok(fx.cli('init', { dag: fx.dagFile }, { runId: 'run-2' }));
+  const adopted = fx.cli('adopt', { from: dir }, { runId: 'run-2' });
+  ok(adopted);
+  assert.deepEqual(adopted.out.adoption.adopted, ['a'], JSON.stringify(adopted.out.adoption));
+  assert.equal(adopted.out.outcome, 'adopted');
+  ok(fx.cli('drive', {}, { runId: 'run-2' }));
+  const S = fx.readState();
+  assert.equal(S.run_id, 'run-2');
+  assert.deepEqual([S.nodes.a.state, S.nodes.b.state], ['done', 'done']);
+  assert.equal(fx.runs('a').length, 1, 'the adopted node is not built again');
+  assert.equal(S.nodes.a.adopted.run_id, 'run-1');
+});
+
+test('ASTF-173 legacy_state: retire refuses, changing nothing and creating no archive, while an attempt it names is not proven gone', { skip: SKIP }, async (t) => {
+  for (const [label, edit, alive, why] of [
+    ['live group', null, () => true, /still running/],
+    ['unknowable probe', null, () => null, /cannot be read/],
+    ['no recorded group (pid null)', (s) => { s.attempts[0].pid = null; s.attempts[0].pgid = null; }, () => false, /records no process group/],
+  ]) {
+    const fx = legacyRun(t);
+    if (edit) fx.editState(edit);
+    const before = readFileSync(fx.stateFile());
+    const E = await fx.engine();
+    await assert.rejects(E.archive(fx.ctx({ retire: true, groupAlive: alive })), (e) => {
+      assert.equal(e.code, 'retire_live_attempts', `${label}: ${e.message}`);
+      assert.match(e.message, why, label);
+      assert.doesNotMatch(e.message, /delete the state|re-run init/i);
+      return true;
+    });
+    assert.deepEqual(readFileSync(fx.stateFile()), before, `${label}: the state bytes are unchanged`);
+    assert.deepEqual(runDirs(fx), [], `${label}: no archive was made`);
+  }
+});
+
+// ------------------------------------------------------------------ the supervised continuation (normal entry)
+
+/**
+ * A run initialized by hand from a DAG outside the worktree (a scratch copy) that is gone now, then handed to the supervisor through
+ * the normal entry: `wave.mjs one`'s manifest and line in the approved plan, the real wave check, the manifest naming the committed DAG.
+ */
+function supervisedWithoutDag(t) {
+  const fx = fixture(t, { commit: true, ...TWO });
+  const dagRel = '.specs/plans/T-1.dag.json';
+  writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile)); // the approved DAG bytes in the worktree
+  const one = singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: fx.repo, branch: 'feature/T-1', dag: dagRel, routes: [CODEX_ROUTE], publication: 'none' });
+  assert.equal(one.ok, true, JSON.stringify(one));
+  const text = readFileSync(fx.planFile, 'utf8');
+  const narrative = `${text.slice(0, text.indexOf(BEGIN))}${one.wave_line}\n\n`;
+  writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${JSON.stringify({ run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`) })}\n${END}\n`);
+  const manifestPath = join(fx.repo, '.specs', 'plans', one.file);
+  writeFileSync(manifestPath, one.text);
+  for (const a of [['checkout', '-q', '-b', 'feature/T-1'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'plan']]) {
+    const r = spawn('git', a, fx.repo); assert.equal(r.status, 0, r.stderr);
+  }
+  ok(fx.cli('init', { dag: fx.dagFile })); // the scratch DAG: dag_file records a path outside the worktree
+  rmSync(fx.dagFile);
+  return { fx, manifestPath };
+}
+test('ASTF-173 a run whose recorded DAG file is gone continues under the supervisor: the manifest\'s DAG is handed over and digest-checked by the engine', { skip: SKIP }, async (t) => {
+  const { fx, manifestPath } = supervisedWithoutDag(t);
+  const opts = { manifestPath, stateDir: join(fx.root, 'journal') };
+  const journal = () => JSON.parse(readFileSync(join(opts.stateDir, 'T-1-run-1', 'journal.json'), 'utf8'));
+  t.after(() => { try { for (const o of Object.values(journal().ops)) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* no journal */ } });
+  const deps = { admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true };
+  const sup = await fx.runModule('supervisor.mjs');
+  const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  let last = null;
+  for (let i = 0; i < 6 && fx.readState().nodes.b.state !== 'done'; i++) {
+    const r = await sup.tick(opts, deps);
+    last = r.out;
+    assert.notEqual(r.out.outcome, 'refused', JSON.stringify(r.out));
+    // bounded, and ended by the launched group's exit (never by an output marker)
+    for (const o of Object.values(journal().ops)) if (o.kind === 'launch' && o.state !== 'recorded' && o.pgid) await waitFor(() => !alive(o.pgid), o.op_id);
+  }
+  const S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, S.nodes.b.state], ['done', 'done'], JSON.stringify({ last, judgments: S.judgments }));
+  assert.equal(S.dag_file, fx.dagFile, 'the recorded binding is unchanged');
+  const drives = Object.values(journal().ops).filter((o) => o.op === 'drive');
+  assert.ok(drives.length > 0 && drives.every((o) => o.argv.includes('--dag') && o.argv[o.argv.indexOf('--dag') + 1] === join(fx.repo, '.specs/plans/T-1.dag.json')), JSON.stringify(drives.map((o) => o.argv)));
+  assert.equal(spawn('git', ['status', '--porcelain', '--untracked-files=all', '--', '.specs'], fx.repo).stdout, '', 'nothing written into the worktree\'s plan directory');
+});

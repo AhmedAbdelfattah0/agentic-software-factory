@@ -485,7 +485,7 @@ const defaultDeps = () => ({
   readState: (t) => { try { const P = enginePaths(t.worktree, t.key); return P && existsSync(P.state) ? JSON.parse(readFileSync(P.state, 'utf8')) : null; } catch { return null; } },
   runDir: (t) => { const P = enginePaths(t.worktree, t.key, { prefer: 'durable' }); return P.placement === 'durable' ? join(P.dir, 'supervisor') : join(P.dir, `${t.key}.supervisor`); },
   repoOf: (t) => repoId(realpathSync(commonGitDir(t.worktree))),
-  next: async (t, lastFile) => nextStep(await readRun({ repoRoot: t.worktree, ticket: t.key, runId: t.run_id, lastFile })),
+  next: async (t, lastFile, dagFile) => nextStep(await readRun({ repoRoot: t.worktree, ticket: t.key, runId: t.run_id, lastFile, ...(dagFile ? { dagFile } : {}) })),
   admitted: admittedCommand,
   agentSpec: (plan, env) => spawnSpec(plan.executable, plan.args, process.platform, env),
   verifySubscription,
@@ -1616,7 +1616,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
       full = { ...input, repair_prompt_file: brief };
     }
   }
-  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
+  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t, dagFallback(t, S) ? ['--dag', dagFallback(t, S)] : []), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
     ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) };
 }
 
@@ -2019,7 +2019,8 @@ async function stepTicket(J, ctx, t) {
   const until = routeWait === null ? 0 : endedAt(lastDrive) + routeWait;
   if (until > deps.now()) return { parked: 'route_unavailable', retry_after_ms: Math.ceil(until - deps.now()) };
   if (routeWait !== null) lastDrive = undefined;
-  const n = await deps.next(t, lastDrive?.result.out);
+  const dagFile = dagFallback(t, S); // ASTF-173: the manifest's DAG when the one recorded at init is gone (the engine checks its digest)
+  const n = await deps.next(t, lastDrive?.result.out, dagFile ?? undefined);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
   const engineRun = async (cmd, input, extra = []) => {
     const op = cmd === 'drive' || cmd === 'init' ? cmd : `gate.${cmd.split(' ')[1]}`;
@@ -2052,7 +2053,8 @@ async function stepTicket(J, ctx, t) {
     if (cmd === 'init' && !prior) prefetchBase(deps, t); // ASTF-135 (C1)
     const pool = cmd === 'drive' ? secondPool(ctx, S) : [];
     const routes = cmd === 'drive' && (pool.length > 1 || ctx.secondRoutes?.length) ? ['--review-routes', pool.map(routeId).join(',')] : []; // a lone fallback model guards nothing
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
+    const dag = cmd !== 'init' && dagFile ? ['--dag', dagFile] : []; // ASTF-173
+    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...dag, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
@@ -2116,6 +2118,16 @@ async function stepTicket(J, ctx, t) {
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };
+}
+/**
+ * ASTF-173 (BRD 18): the DAG to hand the engine for the existing run of `t` (state `S`) when the dag_file recorded at its init is gone
+ * (its worktree was removed and added again, or it was read from a scratch path): the manifest's own `dag`, read as init reads it
+ * (inWorktreeFile). The engine verifies its digest against the bound one, as for init; nothing is written. null otherwise.
+ */
+function dagFallback(t, S) {
+  if (!S || typeof S.dag_file !== 'string' || typeof t.dag !== 'string') return null;
+  try { if (lstatSync(S.dag_file).isFile()) return null; } catch { /* gone: the manifest's DAG below */ }
+  return inWorktreeFile(t, t.dag) ? resolve(t.worktree, t.dag) : null;
 }
 /** A regular file whose real path is the worktree-relative path itself: lstat never blocks (a FIFO is refused unread), and a symlink anywhere in the path (also a parent) is refused. */
 function inWorktreeFile(t, rel) {

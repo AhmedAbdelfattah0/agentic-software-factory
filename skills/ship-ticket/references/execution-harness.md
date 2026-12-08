@@ -971,8 +971,10 @@ stdout; past it the envelope records `truncated: true` and the full `stdout_byte
 B12, owner decision: flag, do not fail). The attempt's outcome is decided exactly as without the
 flag; workers, RED, proof and unit-check runners carry it on their attempt envelope, and
 `status`/`eval` list them as `truncated_outputs` (`{attempt_id, kind, node, stdout_bytes}`). The state commit refuses (`unquiesced_exit`) to persist a terminal attempt that did not pass through it;
-a state file written before that rule is refused at load (`legacy_state`: confirm nothing of
-the run still runs, delete the state file, re-run `init`). Retries cover only spawn failures and provider errors with proven
+a state file written before that rule is refused at load (`legacy_state`; it is never deleted:
+`archive --retire true` moves it whole into the archive once the process group of every attempt it
+names is proven gone (a recorded process group that no longer exists; anything else leaves it as it
+is), and a new run of the same approved plan adopts its work with `adopt --from <archive>`). Retries cover only spawn failures and provider errors with proven
 quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
 attempt is ever ended by elapsed time).
 

@@ -45,7 +45,7 @@ import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, 
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
 import { ENGINE_POLICY_VERSION, POLICY_SEMANTICS, TEST_KINDS_POLICY_VERSION, recordedVersion, runPolicy, skillCommit, pinnedVersion, durableVersion } from './engine-policy.mjs';
 import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from './engine-base-read.mjs';
-import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState } from './engine-adopt.mjs';
+import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState, legacyQuiescence } from './engine-adopt.mjs';
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
@@ -233,8 +233,11 @@ function open(ctx, prefer) {
       E.S.rounds ??= { prove_repair_batches: 0, review_repairs: {} };
       // commit() never persists an unretired attempt, so one on disk predates the `quiesced` field.
       const legacy = unretired(E.S);
+      // ASTF-173 (BRD 18, 23.4): never deleted; it is retired whole (every byte kept in the archive) and its work adopted by a new run
       if (legacy.length) throw coded('legacy_state', `${P.state} predates quiescence tracking (attempts ${legacy.map(a => a.attempt_id).join(', ')} `
-        + 'are terminal without `quiesced`); confirm none of their processes still runs, delete the state file and re-run init');
+        + 'are terminal without `quiesced`), so this engine cannot resume it; nothing was changed. Retire it with `archive --retire true` '
+        + '(it moves the state into the archive, never deletes it, once each listed attempt\'s process group is proven gone), then start '
+        + 'a new run of the same approved plan and `adopt --from <the archive>` right after its init');
       return E.S;
     },
     /** Classify new RUN-STATE authority lines (the one writer of state.authority). */
@@ -324,7 +327,9 @@ function verifyBinding(E) {
     else throw e;
   }
   const raw = io.readIfExists(ctx.dagFile ?? S.dag_file);
-  if (raw === null || sha(raw) !== S.dag_digest) out.push(judgment('dag_mismatch', null, 'DAG bytes differ from the bound digest'));
+  // ASTF-173: a DAG file that is gone is named as gone (with what restores it), never as changed bytes
+  if (raw === null) out.push(judgment('dag_mismatch', null, `the DAG file ${ctx.dagFile ?? S.dag_file} is gone: pass a file with the bound digest ${S.dag_digest} with --dag`));
+  else if (sha(raw) !== S.dag_digest) out.push(judgment('dag_mismatch', null, 'DAG bytes differ from the bound digest'));
   if (securityOn(S) && S.security?.reapproval) out.push(judgment('security_reapproval', null,
     `reassessment of ${S.security.reapproval.candidate_id} needs REAPPROVAL (a new START and plan digest; WAIT_FOR_USER)`));
   return out;
@@ -970,7 +975,9 @@ export async function archive(ctx) {
     const foreign = foreignWorktree(raw, ctx.repoRoot);
     if (foreign && ctx.retire && existsSync(raw.durable.worktree))
       throw coded('worktree_mismatch', `engine state of ${ctx.ticket} belongs to the worktree ${raw.durable.worktree}, not ${ctx.repoRoot}; retire it from there`);
-    const busy = ctx.retire ? retireRefusal(raw) : null;
+    // ASTF-173: an attempt an engine before quiescence tracking left (legacy_state) is retired once its process group is proven gone
+    const legacy = ctx.retire ? legacyQuiescence(raw, E.alive) : null;
+    const busy = ctx.retire ? retireRefusal(raw, legacy) : null;
     if (busy) throw coded('retire_live_attempts', busy);
     // retire finishes the RUN-STATE observation first and persists it, so the archived (final) state has classified every line
     // from another worktree (its own gone) nothing is observed: the caller's plan is not the run's
@@ -1006,7 +1013,7 @@ export async function archive(ctx) {
     // S1: the run directory's attempts/ is renamed (never deleted) into the archive BEFORE the engine files (m8), so a new
     // run starts clean and a crash never strands a retired run's outputs beside a new run.
     const retired = await retireLive({ dir, files, sources: { 'state.json': E.P.state, 'engine.jsonl': E.P.log, 'usage.jsonl': E.P.usage }, hooks: ctx.hooks,
-      record: { run_id: runId, final_seq: raw.seq, authority_present: authorityPresent },
+      record: { run_id: runId, final_seq: raw.seq, authority_present: authorityPresent, ...(legacy.proven.length ? { legacy_quiesced: legacy.proven } : {}) },
       moveFirst: E.P.placement === 'durable' && existsSync(E.P.attempts) ? [[E.P.attempts, 'attempts']] : [] });
     return { archive: dir, files, retired };
   }, { load: false });

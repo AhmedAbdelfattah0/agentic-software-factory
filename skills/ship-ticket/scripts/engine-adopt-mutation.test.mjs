@@ -61,7 +61,7 @@ export const ADOPT_MUTANTS = [
     from: "  if (trusted.length) return { code: 'adopt_authority_untrusted'", to: "  if (false) return { code: 'adopt_authority_untrusted'" },
   // Attempt 2 (Codex R2 MAJOR, Opus R2 minors): a source is final, observed, and judged by the computed view
   { tag: 'D18', test: PURE, name: 'adopt does not observe the archived state first (a planted line left unclassified by a crash is trusted)', file: ADOPT,
-    from: '  observeAuthority(S, planText, isAlive);\n  const live = liveAttempts(S);', to: '  const live = liveAttempts(S);' },
+    from: '  observeAuthority(S, planText, isAlive);\n  const live = liveAttempts(S, final?.legacy_quiesced ?? []);', to: '  const live = liveAttempts(S, final?.legacy_quiesced ?? []);' },
   { tag: 'D19', test: CLI, name: 'retire does not finish the observation before archiving', file: ENGINE,
     from: '    const authorityPresent = ctx.retire ? retireObserve(raw, io.readIfExists(E.P.plan), E.alive) : null;', to: '    const authorityPresent = ctx.retire ? Boolean(raw.authority) : null;' },
   { tag: 'D20', test: PURE, name: 'finality dropped (an earlier or plain archive is a source)', file: ADOPT,
@@ -72,6 +72,13 @@ export const ADOPT_MUTANTS = [
     from: 'export function computedJudgments(S) {\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? []),', to: 'export function computedJudgments(S) {\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? [])];\n  return [...(withoutObsoleteTokenJudgments(S.judgments) ?? []),' },  // Merge with S-28a (R14): repository identity equality
   { tag: 'D23', test: PURE, name: 'repository identity check dropped (a repoIdentity run adopts work of another repository)', file: ADOPT,
     from: "oldId !== newS.base?.identity)", to: "false)" },
+  // ASTF-173: a legacy attempt (terminal, no `quiesced`) is retired only on proof that its process group is gone
+  { tag: 'D24', test: PURE, name: 'an unknowable group probe taken as proof that a legacy attempt is gone', file: ADOPT,
+    from: '    if (alive === false) proven.push(', to: '    if (alive !== true) proven.push(' },
+  { tag: 'D25', test: PURE, name: 'a legacy attempt with no recorded process group (pid null) taken as gone', file: ADOPT,
+    from: '    if (!Number.isInteger(pgid) || pgid <= 0) { unproven.push(', to: '    if (false) { unproven.push(' },
+  { tag: 'D26', test: PURE, name: 'the retire record\'s proof ignored (a retired legacy run is a live source forever)', file: ADOPT,
+    from: '  const live = liveAttempts(S, final?.legacy_quiesced ?? []);', to: '  const live = liveAttempts(S);' },
 ];
 
 const tagged = (tag) => ['--test-name-pattern', `\\[${tag}\\]`];

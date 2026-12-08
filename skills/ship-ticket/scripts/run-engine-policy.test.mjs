@@ -252,6 +252,25 @@ test('[AC2] archive stays open for an unsupported run (it copies bytes and appli
   assert.equal(JSON.parse(readFileSync(join(r.out.archive, 'state.json'), 'utf8')).policy_version, 49);
 });
 
+test('[ASTF-173] a v1 state from before quiescence tracking (legacy placement) is retired whole once its groups are gone, never deleted, and a new v1 run adopts its work', { skip: WIN_SKIP }, (t) => {
+  const fx = initialised(t);
+  assert.equal(fx.cli('drive').status, 0);
+  fx.editState((s) => { for (const a of s.attempts) delete a.quiesced; });
+  const before = fx.readState();
+  const r = fx.cli('status');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /legacy_state: .*archive --retire true/);
+  const ar = fx.cli('archive', { retire: 'true' });
+  assert.equal(ar.status, 0, ar.stdout + ar.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(ar.out.archive, 'retired', 'state.json'), 'utf8')), before, 'the version and every record are kept');
+  fx.appendRunState({ run_id: 'run-2', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: before.plan_digest });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }, { runId: 'run-2' }).status, 0);
+  const ad = fx.cli('adopt', { from: ar.out.archive }, { runId: 'run-2' });
+  assert.equal(ad.status, 0, ad.stdout + ad.stderr);
+  assert.deepEqual(ad.out.adoption.adopted, ['a']);
+  assert.equal(fx.readState().policy_version, 1, 'the adopting run keeps its own recorded version');
+});
+
 test('[AC2] the carrier refuses to authorize a REPAIR from the engine state of an unsupported run', async (t) => {
   const fx = initialised(t);
   const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes

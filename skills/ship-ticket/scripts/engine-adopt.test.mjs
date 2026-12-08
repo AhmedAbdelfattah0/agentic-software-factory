@@ -15,7 +15,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { adoptable, sourceRefusal, sourceState, archiveFinality, computedJudgments, windowRefusal, readArchive, applyAdoption, retireRefusal, ADOPT_NODE_FIELDS } from './engine-adopt.mjs';
+import { adoptable, sourceRefusal, sourceState, archiveFinality, computedJudgments, windowRefusal, readArchive, applyAdoption, retireRefusal, legacyQuiescence, ADOPT_NODE_FIELDS } from './engine-adopt.mjs';
 import { BEGIN, END } from './engine-test-fixture.mjs';
 
 const LINK_SKIP = process.platform === 'win32' ? 'symlinks need a privilege on Windows' : false;
@@ -218,6 +218,30 @@ test('retireRefusal: a LIVE, unknown or unretired attempt blocks retire; termina
   assert.equal(retireRefusal({ attempts: [{ attempt_id: 'a', status: 'exited', quiesced: true }] }), null);
   assert.equal(retireRefusal({}), null);
   for (const a of [{ status: 'running' }, { status: 'unknown' }, { status: 'exited' }]) assert.match(retireRefusal({ attempts: [{ attempt_id: 'a', ...a }] }) ?? '', /a/);
+});
+
+test('[D24] [D25] [D26] ASTF-173 legacyQuiescence: only a recorded process group whose probe answers false proves a legacy attempt gone; retire and adoption honour exactly that proof', () => {
+  const S = { attempts: [{ attempt_id: 'gone', status: 'exited', pid: 11, pgid: 11 }, { attempt_id: 'live', status: 'exited', pid: 12, pgid: 12 },
+    { attempt_id: 'unknown', status: 'exited', pid: 13, pgid: 13 }, { attempt_id: 'nopid', status: 'exited', pid: null, pgid: null },
+    { attempt_id: 'quiet', status: 'exited', pid: 14, pgid: 14, quiesced: true }, { attempt_id: 'running', status: 'running', pid: 15, pgid: 15 }] };
+  const probed = [];
+  const q = legacyQuiescence(S, (g) => { probed.push(g); const m = { 11: false, 12: true, 13: null }; return g in m ? m[g] : false; });
+  assert.deepEqual(q.proven, [{ attempt_id: 'gone', pgid: 11, proof: 'group_gone' }]);
+  assert.deepEqual(q.unproven.map(u => u.attempt_id), ['live', 'unknown', 'nopid']);
+  assert.deepEqual(probed, [11, 12, 13], 'only legacy attempts with a recorded group are probed (a quiesced or LIVE attempt is not legacy)');
+  // retire: a proven legacy attempt no longer blocks; the rest are named with why
+  const why = retireRefusal(S, q);
+  for (const id of ['live', 'unknown', 'nopid', 'running']) assert.match(why, new RegExp(id));
+  assert.doesNotMatch(why.split(' are live')[0], /gone/);
+  assert.match(why, /still running.*cannot be read.*records no process group/);
+  const one = { attempts: [S.attempts[0]] };
+  assert.equal(retireRefusal(one, legacyQuiescence(one, () => false)), null);
+  assert.match(retireRefusal(one) ?? '', /gone/, 'without a proof it still blocks');
+  // adoption: a final archive whose retire record proved the attempt gone is not a live source; a proof naming anything else proves nothing
+  const old = archived(GRAPH(), { attempts: [{ attempt_id: 'w', status: 'exited', pid: 9, pgid: 9 }] });
+  old.authority.through = 1;
+  assert.equal(refusal(old, fresh(), { final: { ...FINAL, legacy_quiesced: ['w'] } }), null);
+  assert.equal(refusal(old, fresh(), { final: { ...FINAL, legacy_quiesced: [] } })?.code, 'adopt_source_live');
 });
 
 // ------------------------------------------------------------------ readArchive: containment and manifest
