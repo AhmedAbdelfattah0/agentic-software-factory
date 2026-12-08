@@ -137,7 +137,8 @@ function supervised(fx) {
   const o = { manifestPath: join(fx.root, 'W-I.wave.json'), stateDir: join(fx.root, 'journal') };
   const journal = () => JSON.parse(readFileSync(join(o.stateDir, 'W-I', 'journal.json'), 'utf8'));
   const settle = async () => {
-    for (const x of Object.values(journal().ops)) while (x.pgid && groupAlive(x.pgid, process.platform) && !existsSync(x.files.envelope)) await new Promise((r) => setTimeout(r, 50));
+    // the launcher must have EXITED, not only written its envelope: the supervisor takes no result from a live launcher (ASTF-206)
+    for (const x of Object.values(journal().ops)) while (x.state !== 'recorded' && x.pgid && groupAlive(x.pgid, process.platform)) await new Promise((r) => setTimeout(r, 50));
   };
   const tick = async (n) => { for (let i = 0; i < n; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await settle(); } };
   return { journal, tick };
