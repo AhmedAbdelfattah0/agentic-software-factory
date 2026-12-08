@@ -286,7 +286,7 @@ export async function syncSuccessionViaEngine(t, step, { run = spawnSync, timeou
   if (step === 'corrected' && plan.new_candidate !== expect) return null; // a change no recorded work explains is never adopted: the review gate refuses it
   if ((step === 'base') !== (plan.kind === 'base')) throw coded('succession_record_mismatch', `the work tree asks for a ${plan.kind} generation, the base move records ${step}`);
   const record = plan.kind === 'base' ? { kind: 'base', reason: 'routine base drift: the ticket branch follows its moved base (ASTF-135)' }
-    : { kind: plan.kind, reason: step === 'corrected' ? 'recorded corrective work after the generation, inside the approved writes (ASTF-203)' : 'the base-drift conflict resolution, inside the approved writes (ASTF-135)', paths: plan.paths };
+    : { kind: plan.kind, reason: step === 'corrected' ? 'recorded corrective work after the generation, inside the approved writes (ASTF-203)' : 'the base-drift conflict resolution, inside the approved writes (ASTF-135)', paths: plan.paths, ...(step === 'corrected' ? { candidate: expect } : {}) };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
@@ -2347,6 +2347,7 @@ async function recordCorrection(J, ctx, t, S) {
     return v ? { generation: v.generation, recorded: 'correction' } : null;
   } catch (e) {
     if (e.fault) throw e;
+    if (e.code === 'succession_candidate_moved') return null; // edited between plan and record: not adopted, as above
     if (SYNC_WAIT.has(e.code)) return { waiting: 'correction_generation', code: e.code };
     return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message) };
   }
