@@ -928,12 +928,14 @@ test('U5 supervised: a missing tool at an ignored repository path is an external
   const { until, tick, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
   assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}]);
-  // history carried over from an adopted run has its own sequence numbers
-  fx.editState((S) => S.proof_failures.unshift({ id: 'proof-failure-0-adopted', candidate_id: 'adopted', seq: 99999, failed: [{ name: 'scan', class: 'verification' }] }));
-  const before = trail();
+  // history carried over from an adopted run has its own sequence numbers, on this candidate or another
+  const record = fx.readState().proof_failures.at(-1);
+  fx.editState((S) => S.proof_failures.unshift({ ...record, id: 'proof-failure-0-same', seq: 99999 }, { ...record, id: 'proof-failure-0-other', candidate_id: 'adopted', seq: 99998 }));
+  const ran = proveRuns(fx.readState());
   await tick();
-  assert.match(trail(), /proof_command_unavailable/, before);
-  assert.doesNotMatch(trail(), /supervisor_error|factory_fault/);
+  assert.equal(JSON.parse(trail()).last.at(-1).tickets['T-1'].parked, 'proof_command_unavailable', trail());
+  await tick();
+  assert.equal(proveRuns(fx.readState()), ran, 'still held, never relaunched');
 });
 
 test('U2 supervised: a scanner script the repository lacks is corrected by the Factory, proved, and judged by the independent reviewer before SHIP_READY', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {

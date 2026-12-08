@@ -1315,10 +1315,10 @@ function repoStart(t, S, x) {
 function startStep(ctx, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
-  const startOnly = (r) => r.candidate_id === key.candidate_id && r.failed.every(neverStarted);
-  // by position, never by seq: records carried over from an adopted run keep that run's sequence numbers
-  const first = S.proof_failures[S.proof_failures.findLastIndex((r) => !startOnly(r)) + 1];
-  const attempts = (S.events ?? []).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok && e.seq >= first.seq).length;
+  // counted on this run's events alone, by position: proof records carried over from an adopted run keep that run's sequence numbers
+  const events = S.events ?? [];
+  const from = Math.max(events.findIndex((e) => e.type === 'PROOF_FAILED' && e.candidate_id === key.candidate_id), 0);
+  const attempts = events.slice(from).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok).length;
   if (attempts < ENVIRONMENT_RETRIES || ctx.deps.newRun) return rerun(`gate ${key.gate}`, {});
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
   return { parked: 'proof_command_unavailable', attempts, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
