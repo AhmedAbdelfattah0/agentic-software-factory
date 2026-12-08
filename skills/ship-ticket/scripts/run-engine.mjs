@@ -712,8 +712,8 @@ async function initLocked(ctx, placement) {
     // ASTF-135 (D2) / ASTF-197: preflight refuses a RED-capable plan that follows its base with no declared RED environment. Once such a
     // plan is approved, init supplies the environment in the effective config (the lockfile's frozen install, else none), so base
     // following, RCA, RED and every other check stay. A setup that does not suffice makes RED refuse, never pass. Recorded below.
-    const unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)
-      ? { setup: lockfileSetup(ctx.repoRoot, namedBase(doc.config) ?? 'HEAD') } : null;
+    let unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)
+      ? { setup: [] } : null; // its steps are read from the pinned base below
     if (unprepared) doc = { ...doc, config: { ...doc.config, redEnvironment: unprepared } };
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
@@ -761,6 +761,10 @@ async function initLocked(ctx, placement) {
         supplied = null;
       }
       if (defaults.skipped === null) { dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); pin = supplied ?? pin; }
+    }
+    if (unprepared) { // the commit RED prepares: the pinned merge base, else the named base when the pin was skipped
+      unprepared = { setup: lockfileSetup(ctx.repoRoot, pin?.base.merge_base ?? namedBase(dag.config) ?? 'HEAD') };
+      dag = { ...dag, config: { ...dag.config, redEnvironment: unprepared } };
     }
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
