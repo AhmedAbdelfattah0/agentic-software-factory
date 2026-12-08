@@ -442,9 +442,13 @@ const claimCited = (sec, c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ 
  * never ships. Null for a format-2 block.
  */
 export function citationRefusal(sec, S) {
-  // ASTF-199: a claim's citation is re-read on the candidate too (a rebase can remove the cited code under an unchanged diff)
+  // ASTF-199: a claim's citation is re-read on the candidate too (a rebase can remove the cited code under an unchanged diff). The
+  // reassessment is dropped, so the next one reopens the signal and routes it to a builder
   const gone = (S?.security?.reassessed?.declared?.claims ?? []).filter(c => !claimCited(sec, c.no_boundary));
-  if (gone.length) return gateNo('citation_missing', gone.map(c => `${c.signal_id}: the claim's citation ${c.no_boundary} no longer verifies`));
+  if (gone.length) {
+    delete S.security.reassessed;
+    return gateNo('reassess_stale', gone.map(c => `${c.signal_id}: the claim's citation ${c.no_boundary} no longer verifies`));
+  }
   if (sec.block?.policy !== 3) return null;
   const cited = sec.sp.verifyCitations(sec.block, { root: sec.root });
   return cited.ok ? null : gateNo(cited.code, cited.reasons ?? []);

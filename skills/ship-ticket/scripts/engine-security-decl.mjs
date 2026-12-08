@@ -72,7 +72,7 @@ export function declaredInputs(S, { approved = [], input = {}, dropped = new Set
   const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
   const classifications = [];
   for (const [source, c] of claimSources(S)) {
-    if (taken.has(c.signal_id) || rejected.has(c.signal_id) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
+    if (taken.has(c.signal_id) || rejected.has(c.no_boundary === undefined ? c.signal_id : claimId(c)) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
     taken.add(c.signal_id);
     classifications.push(c);
   }
@@ -86,6 +86,10 @@ export function declaredInputs(S, { approved = [], input = {}, dropped = new Set
 export const claimsOn = (S) => declarationsOn(S) && S.security_applicability === 1;
 const claimSources = (S) => [...(claimsOn(S) ? (S.config?.notSurfaces ?? []).map(c => ['plan', c]) : []), ...decls(S).flatMap(d => d.classifications.map(c => [d.id, c]))];
 const claimKey = (source, c) => `${source}|${c.signal_id}`;
+// The review subject of a claim carries its own identity: a verdict binds to the reason and citation the reviewer was given, and a
+// rejection rejects that claim (new evidence is judged anew), while a plain classification is rejected for its signal (ASTF-134).
+const claimId = (c) => `${c.signal_id}#${h([c.signal_id, c.reason, c.no_boundary])}`;
+const idsOf = (declared) => (declared?.classifications ?? []).map(id => { const c = (declared.claims ?? []).find(x => x.signal_id === id); return c ? claimId(c) : id; });
 
 /**
  * gate reassess: check every claim against the candidate. `read(path)` returns the file's bytes or null; `cited(citation)` says
@@ -187,7 +191,7 @@ export function checkUnprovenRefusal(S, proof) {
 export function securitySubjects(S, kind = 'original') {
   if (!declarationsOn(S) || !['original', 'confirmation'].includes(kind)) return null;
   const r = S.security?.reassessed;
-  const surf = r?.declared?.surfaces ?? [], cls = r?.declared?.classifications ?? [];
+  const surf = r?.declared?.surfaces ?? [], cls = idsOf(r?.declared);
   return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : []), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
 }
 
@@ -226,8 +230,6 @@ export function securityRowsRefusal(S, input, rows) {
  */
 export function applySecurityRows(S, input, rows, record) {
   if (!securitySubjects(S, input?.kind) || !Array.isArray(rows)) return;
-  const claims = S.security?.reassessed?.declared?.claims; // ASTF-199: the verdicts are on exactly these claims
-  if (claims) record.claims = claims;
   record.security_rows = rows.map(r => ({ subject: r.subject, outcome: r.outcome, evidence: r.evidence, ...(r.paths ? { paths: [...r.paths] } : {}) }));
   S.security ??= {};
   const open = (paths, seq = S.seq ?? 0) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq }; list.push(o); return o; };
@@ -278,8 +280,7 @@ export function unjudgedRefusal(S) {
   const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
   const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
   const r = S?.security?.reassessed?.declared;
-  const reworded = (r?.claims ?? []).filter(c => !(last?.claims ?? []).some(x => JSON.stringify(x) === JSON.stringify(c))).map(c => `classification:${c.signal_id}`);
-  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS' || reworded.includes(k));
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...idsOf(r).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS');
   return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
 }
 
@@ -308,7 +309,7 @@ export function securityRequest(S) {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
     // ASTF-199: a rejected or outdated claim is a new request, not "no progress" on the old one
-    const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x)), p.stale ?? []] : [[], []];
+    const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? []] : [[], []];
     return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(again.flat().length ? [p.signals, again] : p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,

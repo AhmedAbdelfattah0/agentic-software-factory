@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
@@ -64,7 +65,9 @@ function toBuilt(fx) {
   ok(fx.cli('drive'));
 }
 const rows = (ids) => [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'apps/api/package.json' }, ...ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SEC_SPEC }))];
-const secRows = (ids, outcome = 'PASS') => [...ids.map(id => ({ subject: `classification:${id}`, outcome, evidence: 'read the file and searched for imports and registration' })),
+const subjectOf = (S, id) => { const c = S.security?.reassessed?.declared?.claims?.find(x => x.signal_id === id);
+  return `classification:${id}${c ? `#${createHash('sha256').update(J([c.signal_id, c.reason, c.no_boundary])).digest('hex').slice(0, 12)}` : ''}`; };
+const secRows = (fx, ids, outcome = 'PASS') => [...ids.map(id => ({ subject: subjectOf(fx.readState(), id), outcome, evidence: 'read the file and searched for imports and registration' })),
   { subject: 'omissions', outcome: 'PASS', evidence: 'examined every changed path for an undeclared boundary' }];
 const review = (fx, over) => { const c = fx.candidate(); return { ...passReview('rx-1', c, { primary: primaryReview(c, { rule_rows: rows(fx.ids) }) }), ...over }; };
 
@@ -75,14 +78,15 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   ok(re);
   assert.equal(re.out.outcome, 'UNCHANGED');
   const used = [depClaim.signal_id, ...SIGNALS];
-  // the claims are not conclusive: the review must judge each one
-  refused(fx.gate('review', review(fx, { security_rows: secRows([depClaim.signal_id]) })), 'security_rows_missing');
-  ok(fx.gate('review', review(fx, { security_rows: secRows(used) })));
+  // the claims are not conclusive: the review must judge each one, as claimed (a verdict naming another claim is refused)
+  refused(fx.gate('review', review(fx, { security_rows: secRows(fx, [depClaim.signal_id]).concat(SIGNALS.map(id => ({ subject: `classification:${id}#000000000000`, outcome: 'PASS', evidence: 'x' }))) })), 'security_rows_missing');
+  refused(fx.gate('review', review(fx, { security_rows: secRows(fx, [depClaim.signal_id]) })), 'security_rows_missing');
+  ok(fx.gate('review', review(fx, { security_rows: secRows(fx, used) })));
   ok(fx.gate('ship-ready', {}));
   const S = fx.readState();
   assert.deepEqual(S.local_proof.spec_results.filter(r => r.status === 'pass').map(r => r.name).sort(), [...fx.ids].sort(), 'exactly the approved parsing-boundary controls');
   assert.deepEqual(S.security.reassessed.declared.surfaces, []);
-  assert.deepEqual(S.review_chain.at(-1).claims.map(c => c.signal_id).sort(), SIGNALS, 'the verdicts are bound to the claims judged');
+  assert.equal(S.review_chain.at(-1).security_rows.filter(r => /^classification:new-route@.*#[0-9a-f]{12}$/.test(r.subject)).length, SIGNALS.length, 'the verdicts name the claims judged');
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SECURITY_ADDENDUM'));
 });
 
@@ -103,7 +107,7 @@ test('A3 [S204] a claim the reviewer rejects reopens the signal and the file the
   toBuilt(fx);
   ok(fx.gate('reassess', {}));
   const c = fx.candidate();
-  const fail = { ...review(fx, { security_rows: secRows([depClaim.signal_id, SIGNALS[0], SIGNALS[2]]).concat(secRows([SIGNALS[1]], 'FAIL')[0]) }), repair_prompt_file: fx.prompt('fix') };
+  const fail = { ...review(fx, { security_rows: secRows(fx, [depClaim.signal_id, SIGNALS[0], SIGNALS[2]]).concat(secRows(fx, [SIGNALS[1]], 'FAIL')[0]) }), repair_prompt_file: fx.prompt('fix') };
   refused(fx.gate('review', fail), 'security_rows_unbacked');
   fail.primary = primaryReview(c, { outcome: 'FAIL', rule_rows: rows(fx.ids), findings: [{ id: 'F1', severity: 'major', path: 'apps/api/test/limits.test.js' }],
     acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'the helper is registered by the server' }] });
@@ -113,6 +117,14 @@ test('A3 [S204] a claim the reviewer rejects reopens the signal and the file the
   ok(fx.cli('drive'));
   const again = refused(fx.gate('reassess', {}), 'reassess_unclassified');
   assert.deepEqual(again.out.unclassified, [SIGNALS[1]], 'declaring the same claim again does not close it');
+  // new evidence is a new claim: it closes the signal and is judged anew
+  const file = join(fx.root, 'dev.json');
+  fx.behave({ fresh: { write: { 'apps/web/note.txt': 'x' }, report: { security: { classifications: [{ ...claim(TESTS[1]), reason: 'the registration was removed; nothing imports it now' }] } } } });
+  writeFileSync(file, J({ id: 'dev-fresh', node: 'impl', brief: fx.prompt('fresh'), objective: fx.readState().plan_digest, authorized_by: 'factory', reason: 'new evidence' }));
+  ok(fx.cli('deviate', { input: file }));
+  ok(fx.cli('drive'));
+  const re = fx.gate('reassess', {});
+  assert.ok(!re.out.unclassified?.includes(SIGNALS[1]), re.stdout);
 });
 
 test('A4 [S202] a claim holds only for the bytes it was made on: a later real route in that file reopens it', { skip: WIN_SKIP }, (t) => {
@@ -173,13 +185,18 @@ test('A8 [S205] a reason-only classification never inherits the evidence of a dr
   assert.deepEqual([...r.out.unclassified].sort(), SIGNALS);
 });
 
-test('A9 [S206] a cited symbol removed after the reassessment stops review; a repeated bad claim is the same request', { skip: WIN_SKIP }, (t) => {
+test('A9 [S206] cited code removed under an unchanged diff (a rebase) reopens the signal; a repeated bad claim is the same request', { skip: WIN_SKIP }, (t) => {
   const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]) });
   toBuilt(fx);
   ok(fx.gate('reassess', {}));
-  writeFileSync(join(fx.repo, SERVER), "export const other = 1;\n");
-  const r = fx.gate('review', review(fx, { security_rows: secRows([depClaim.signal_id, ...SIGNALS]) }));
-  assert.notEqual(r.status, 0, r.stdout);
+  const rows = secRows(fx, [depClaim.signal_id, ...SIGNALS]), before = fx.candidate();
+  writeFileSync(join(fx.repo, SERVER), 'export const other = 1;\n');
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  g('add', SERVER); assert.equal(g('commit', '-q', '-m', 'upstream removes the symbol').status, 0);
+  assert.equal(fx.candidate(), before, 'the candidate diff is unchanged');
+  const r = refused(fx.gate('review', review(fx, { security_rows: rows })), 'reassess_stale');
+  assert.match(J(r.out.reasons), /no longer verifies/);
+  assert.equal(fx.readState().security.reassessed, undefined);
   refused(fx.gate('reassess', {}), 'reassess_unclassified');
   assert.equal(fx.readState().security.pending.stale, undefined, 'no file changed under a claim: the request keeps its identity');
 });

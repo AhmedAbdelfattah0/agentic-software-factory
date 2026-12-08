@@ -246,14 +246,15 @@ closed by a claim `{ signal_id, reason, no_boundary: <path[:symbol]> }`, from th
 input cannot make one. A claim counts only when all of these hold:
 
 - it has a reason and its citation names real code in the candidate (re-read at review and
-  ship-ready, so a rebase that removes the cited code is refused `citation_missing`);
+  ship-ready, so a rebase that removes the cited code is refused `reassess_stale` and the signal reopens);
 - the signalled file has the bytes it had when the claim was first used (a later edit
   reopens the signal, and a fresh claim or a surface is owed);
 - the independent reviewer PASSes its `classification:<signal_id>` row on the candidate,
   having checked content, imports or registration and production behaviour. A FAIL row
-  rejects the signal for good: only a surface closes it, even after a repair removed what
-  made it a boundary. The reviewer is given each claim's reason and citation, and the verdict
-  counts only for those.
+  rejects that claim: the same reason and citation never count again, and new evidence (for
+  example after a repair removed the registration) is judged anew. The reviewer is given each
+  claim's reason and citation, and the row's subject (`classification:<signal_id>#<claim>`)
+  binds the verdict to them.
 
 It is no filename exemption: the detector is unchanged, and a name or folder is never a
 reason. It removes no approved pair. A dependency update that changes how an existing
