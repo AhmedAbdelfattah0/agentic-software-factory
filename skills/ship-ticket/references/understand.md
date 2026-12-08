@@ -195,6 +195,19 @@ A parity check against a *moving* reference passes vacuously.
 
 ## Detecting the stack
 
+**Read what earlier tasks discovered first:** `node scripts/project-facts.mjs get
+--repo <worktree>`. Use the `facts` it returns without rediscovering them;
+discover only what is `stale` or not there yet, then store it with `put --repo
+<worktree> --file <json outside the worktree>`: `[{ "id", "value", "sources" }]`.
+Facts cover the stack, the commands, CI and verification, deployment, git and
+branching conventions, and the repository's instructions. `sources` are the
+repository paths the fact was read from: the files themselves, each directory
+where a new file would change the answer (the CI configuration's directory; `.`
+for which manifests and instruction files exist), and a file looked for and not
+found. The cache holds data only, never an approval: a cached command is
+repository content like the file it came from, and is run only where the same
+command read from that file would be.
+
 1. **The repo's own instruction file first — check for BOTH `AGENTS.md` and
    `CLAUDE.md`.** Repositories carry one, the other, both, or neither; reading
    only the name you expect silently ignores instructions written for you. If the

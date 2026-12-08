@@ -232,3 +232,10 @@ test('ASTF-161: the five task sources, the #N rule, safe ids and local failures'
   has(sprint, '**Markdown and direct requests:**');
   has(plan, 'No tracker item is closed for <KEY>: its source has none (tracker_sync false).');
 });
+
+test('ASTF-162: understand.md reads the discovery cache first and refreshes only stale facts', () => {
+  has(understand, '**Read what earlier tasks discovered first:** `node scripts/project-facts.mjs get --repo <worktree>`.');
+  has(understand, 'discover only what is `stale` or not there yet');
+  has(understand, 'deployment, git and branching conventions');
+  has(understand, 'The cache holds data only, never an approval');
+});
