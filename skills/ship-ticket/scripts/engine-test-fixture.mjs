@@ -59,7 +59,7 @@ export function gitPath(repo, rel) {
  *   git <[args]...> (runs `git <args>` after the writes: a worker that commits or stashes), killGroup, exit <code>, hang, delayMs <ms> (finishes normally after that long: a slow worker),
  *   startDelayMs <ms> (blocks that long before doing anything, writes and appends included: a slow start), waitFor <file>.
  */
-export const FAKE_CLI = (root) => `import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+export const FAKE_CLI = (root) => `import { chmodSync, readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 if (process.argv.slice(2).includes('auth')) {
@@ -82,6 +82,7 @@ if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'result'
 if (b.startDelayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, b.startDelayMs);
 for (const p of b.remove ?? []) rmSync(p, { recursive: true, force: true });
 for (const [p, c] of Object.entries(b.write ?? {})) { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, c); }
+for (const p of b.executable ?? []) chmodSync(p, 0o755);
 for (const g of b.git ?? []) spawnSync('git', ['-c', 'user.name=w', '-c', 'user.email=w@example.com', ...g], { stdio: 'ignore' }); // Q-F1: a worker running git
 const PLAN = '.specs/plans/T-1.md';
 if (b.appendRunState) writeFileSync(PLAN, readFileSync(PLAN, 'utf8').replace('${END}', '{"event":"NOTE","note":"worker"}\\n${END}'));
