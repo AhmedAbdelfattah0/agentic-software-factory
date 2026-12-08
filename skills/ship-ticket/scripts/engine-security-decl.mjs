@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { note, isObj, under, securityOn } from './engine-dag.mjs';
+import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
 const h = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
@@ -213,6 +214,8 @@ export function securityRowsRefusal(S, input, rows) {
   const got = rows.map(r => r.subject);
   const missing = want.filter(s => !got.includes(s)), unknown = got.filter(s => !want.includes(s)), dup = got.filter((s, i) => got.indexOf(s) !== i);
   if (missing.length || unknown.length || dup.length) return no('security_rows_missing', [`security_rows must name each subject exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
+  const partial = rows.filter(r => r.outcome === 'PASS' && omits(r)); // ASTF-164
+  if (partial.length) return no('security_rows_unbacked', [`security row(s) ${partial.map(r => r.subject).join(', ')} PASS with a non-empty omitted[]: what was left out is not verified`]);
   const omitted = rows.find(r => r.subject === 'omissions' && r.outcome === 'FAIL' && !(r.paths ?? []).length);
   if (omitted) return no('security_rows_missing', ['a FAIL omissions row names the undeclared boundary paths (paths)']);
   if (input.kind === 'confirmation') { // a FAILed classification or omission is routed (applySecurityRows, securityRequest); a FAILed surface has no route but the verdict
@@ -336,7 +339,7 @@ export function securityRequest(S) {
     const all = [...p.delta_pairs].sort();
     const node = ownerOfPair(all[0]);
     const delta = all.filter(k => ownerOfPair(k) === node);
-    const tag = delta[0].slice(0, delta[0].lastIndexOf(':'));
+    const tag = delta[0].slice(0, delta[0].lastIndexOf(':')).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 40); // a deviation id is a safe name (a boundary id may be 'POST /orders')
     // the specs: a declaration (of any later attempt) naming a spec for every delta pair
     const specOf = new Map();
     for (const d of decls(S).filter(x => x.node)) for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs }); // a node-less declaration names no spec owner
