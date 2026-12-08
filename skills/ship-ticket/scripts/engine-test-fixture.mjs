@@ -69,6 +69,7 @@ const ROOT = ${JSON.stringify(root)};
 const prompt = readFileSync(0, 'utf8');
 const node = /NODE=(\\S+)/.exec(prompt)?.[1] ?? 'unknown';
 appendFileSync(join(ROOT, 'runs.log'), node + '\\n');
+appendFileSync(join(ROOT, 'prompts.log'), prompt + '\\n');
 let b = {};
 try { b = JSON.parse(readFileSync(join(ROOT, 'behaviour.json'), 'utf8'))[node] ?? {}; } catch {}
 // ASTF-141: which model actually launched, and a model the provider says it cannot serve now (down.json lists them)

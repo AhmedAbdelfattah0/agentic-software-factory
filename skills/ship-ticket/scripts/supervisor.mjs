@@ -171,7 +171,7 @@ const RETRYABLE = new Set(['held', 'nothing_ran']);
  * changes; every other cause (a held lock, an unavailable remote, catalog or runtime, an uncoded failure) keeps its existing retry, because
  * its resolution is not visible in the worktree.
  */
-const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag_unbound', 'dag_invalid', 'plan_invalid', 'bad_input', 'run_mismatch', 'run_state_malformed', 'policy_version_unsupported',
+const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag_unbound', 'dag_invalid', 'security_pairs_mismatch', 'plan_invalid', 'bad_input', 'run_mismatch', 'run_state_malformed', 'policy_version_unsupported',
   'red_environment_required']); // ASTF-135: only a corrected (re-approved) DAG changes it: parked until the plan or DAG digest moves, never retried as is
 /**
  * What such a refusal depends on besides the engine state (whose seq is in every op id): the worktree's presence, HEAD, branch, the content of
