@@ -127,6 +127,7 @@ function finalRun(t, mode, soConfirm = 'PASS') {
     nodes: [{ id: 'a', writes: ['src/a.txt'] }],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.editState((st) => { delete st.adversarial; }); // these records predate the examination (ASTF-166)
   ok(fx.cli('drive'));
   const c1 = fx.candidate();
   const passWithFix = { ...passReview('rx-0', c1), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c1,
@@ -350,6 +351,7 @@ function goldenRun(t, config) {
   const outs = [];
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
+  fx.editState((st) => { delete st.adversarial; }); // these records predate the examination (ASTF-166)
   step('drive-1', fx.cli('drive'));
   step('status-1', fx.cli('status'));
   writeFileSync(`${fx.repo}/docs/in.txt`, 'input v2');
@@ -812,6 +814,7 @@ test('[R5] ctx.now is accepted by every command that takes a context; the CLI ha
   const c = clock();
   const ctx = (extra = {}) => fx.ctx({ now: c.now, ...extra });
   assert.equal((await init(ctx())).binding, 'plan');
+  fx.editState((st) => { delete st.adversarial; }); // the clock stamps are the subject, not the examination (ASTF-166)
   assert.equal((await status(ctx())).run_id, 'run-1');
   const marked = await mark(ctx({ node: 'z', transition: 'pending->cancelled', reason: 'out of scope' }));
   assert.equal(marked.nodes.z.state, 'cancelled');
@@ -848,6 +851,7 @@ async function scripted(t, mode) {
   const record = (out) => (out?.record ? { ...out, record: without(out.record, out.record.kind === 'original' ? NEW_ORIGINAL : ['primary_outcome']) } : out);
   const step = (name, r) => { outs.push({ name, status: r.status, out: record(r.out), stderr: r.stderr.split(fx.root).join('<root>') }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
+  fx.editState((st) => { delete st.adversarial; }); // these records predate the examination (ASTF-166)
   step('drive', fx.cli('drive'));
   const c1 = fx.candidate(); candidates.push(c1);
   step('malformed', fx.gate('review', { review_execution: 'rx-m', kind: 'original', primary: null }));

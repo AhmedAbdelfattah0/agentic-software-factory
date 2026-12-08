@@ -361,7 +361,9 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
     const outs = [];
     let n = 0;
     const gate = (kind, input) => { const f = join(fx.root, `in-${++n}.json`); writeFileSync(f, J(input)); return run(`gate ${kind}`, { input: f }); };
-    for (const r of [run('init', { dag: fx.dagFile }), run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
+    const first = run('init', { dag: fx.dagFile });
+    fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
+    for (const r of [first, run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));
     }
     const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs

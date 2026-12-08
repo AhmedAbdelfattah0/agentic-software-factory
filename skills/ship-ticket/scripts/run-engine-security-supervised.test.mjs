@@ -26,6 +26,7 @@ import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
+import { examRows } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
@@ -472,7 +473,7 @@ process.stdin.on('end', () => {
   } else if (leg === 'primary') out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/impl.txt'], reasoned_exclusions: [],
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...pairs.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: 'spec' }))],
-    parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: bad ? 'FAIL' : 'PASS',
+    adversarial_rows: ${JSON.stringify(examRows())}, parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: bad ? 'FAIL' : 'PASS',
     findings: carriedFail ? [{ id: 'F-sast', severity: 'major', path: 'src/impl.txt' }] : omit ? [{ id: 'F-omit', severity: 'major', path: 'src/lib/exporter.ts' }] : failNow ? [{ id: 'F-x', severity: 'major', path: 'src/lib/exporter.ts' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
     ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: 'PASS', evidence: 'serves the approved objective' })) } : {}),
     ...(subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omit

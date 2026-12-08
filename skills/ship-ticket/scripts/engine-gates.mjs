@@ -6,6 +6,7 @@
  * RUN-STATE RETRY event), the builder roster, the repair it enqueues, and the local proof (it runs
  * the DAG's testCommands itself). Inputs only select. `E` is run-engine.mjs's command context.
  */
+import { adversarialOn, examRefusal, probeDefects, confirmProbes, examShipRefusal, examSummary } from './engine-adversarial.mjs';
 import { challengeStands } from './engine-challenge.mjs';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -231,8 +232,8 @@ function confirmationPolicy(S, rx) {
  * predecessor. An accepted non-overflow FAIL with at least one finding to fix enqueues the finding-bound repair from
  * its write set; any other accepted FAIL enqueues none.
  */
-async function reviewGate(E, input, candidate) {
-  const S = E.S;
+async function reviewGate(E, given, candidate) {
+  let S = E.S, input = given;
   const units = unitsRefusal(E, { repair: input.kind === 'original' && input.primary?.outcome === 'FAIL' });
   if (units) return units;
   const unproved = earlyChecksOn(S) ? await proveRefusal(E, candidate, proveHooks) : null; // S5: no review before a passing pre-review prove
@@ -285,6 +286,8 @@ async function reviewGate(E, input, candidate) {
   const reclass = await reclassify(E, input.kind === 'confirmation' ? 'F4' : 'F1');
   const ob = classObligations(reclass.cls, S);
   const frozen = retry || byGeneration || !S.freeze ? candidate : S.freeze.candidate;
+  input = await confirmProbes(E, input, candidate); // ASTF-166: a still-shown defect fails the confirmation
+  S = E.S;
   const { units_consumed: consumedUnits, generation: _generation, ...review } = input;
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
@@ -313,9 +316,23 @@ async function reviewGate(E, input, candidate) {
     const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it
     if (cited) return cited;
   }
+  // ASTF-166: the post-BUILD adversarial examination; a FAIL row's probe must fail on this candidate before it counts
+  const unexamined = examRefusal(S, E.ctx.repoRoot, input, E.adversarialRows);
+  if (unexamined) return unexamined;
+  const exam = input.kind === 'original' && adversarialOn(S) ? structuredClone(E.adversarialRows) : null;
   const brief = input.repair_prompt_file;
   if (v.repair && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) {
     return gateNo('repair_prompt_missing', ['an accepted FAIL opens a repair: repair_prompt_file must be the absolute path of its brief']);
+  }
+  if (exam) {
+    const unsupported = await probeDefects(E, input, exam, candidate);
+    if (unsupported) return unsupported;
+    S = E.S; // the RED runner commits its own state
+    v.record.adversarial_rows = exam;
+    if (v.repair) { // the repair commits the probes: their files are part of its authorized write set
+      v.record.write_set = [...new Set([...v.record.write_set, ...exam.filter(r => r.first_failure).map(r => r.probe.file)])].sort();
+      v.repair.write_set = [...v.record.write_set];
+    }
   }
   if (retry) {
     S.review_chain.push({ review_execution: input.review_execution, kind: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by });
@@ -465,7 +482,7 @@ function leafRedRefusal(E) {
 
 /** Ship-ready: exclusions pinned, artifact digests and red_accepted derived; local proof run by the engine when it is all that is missing. */
 async function shipReadyGate(E, input, candidate) {
-  const S = E.S;
+  let S = E.S;
   const units = unitShipRefusal(E);
   if (units) return units;
   if (input.candidate_id !== undefined && input.candidate_id !== candidate) return gateNo('candidate_mismatch', [`input names ${input.candidate_id}, current is ${candidate}`]);
@@ -609,7 +626,11 @@ async function shipReadyGate(E, input, candidate) {
     recordPending(S, candidate, { kind: 'checks', categories: unverifiedChecks(unchecked.security_checks).map(c => c.category), unproven: unverifiedChecks(unchecked.security_checks).map(c => `${c.category} ${c.status}`) });
     return unchecked;
   }
+  const unfixed = v.ok ? await examShipRefusal(E, candidate) : null; // ASTF-166
+  if (unfixed) return unfixed;
+  S = E.S;
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
+  const exam = v.ok ? examSummary(S) : [];
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
   if (v.ok && S.ship_ready?.candidate_id !== candidate) {
@@ -617,10 +638,10 @@ async function shipReadyGate(E, input, candidate) {
     S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}) };
     // PR-4b: each generation's SHIP_READY is its own event (a clean rebase keeps the candidate id); without succession the event is unchanged
     const gen = successionOn(S) && S.succession.g > 0 ? S.succession.g : null;
-    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}),
+    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}),
       ...(successionOn(S) ? { generation: S.succession.g } : {}) });
   } else if (v.ok && idShip) S.ship_ready.base = idShip.base; // S-28a: a RETRY re-freeze of the same candidate moves the base of record
-  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
+  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
     matrix_digest: obligations.matrix_digest, matrix: obligations.matrix } } : {}) };
 }
 
