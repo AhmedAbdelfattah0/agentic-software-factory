@@ -207,7 +207,8 @@ the turn still ends only in the states of the continuation table.
   repeated. Never write a marker, a polling loop or a `sleep` watcher around it.
   Its answer names what is left: `stalled` with each ticket's blocker, or
   `unsettled` (a leftover process group that stopped moving and left no usable
-  result; it is not signalled and the operation is not replayed).
+  result; it is not signalled and the operation is not replayed). Report any
+  `leftover_processes` it names; do not say nothing is stuck while one is listed.
 - **A delegate you started yourself** (research, a planning debate, any task
   outside the Engine) is collected from its process exit and the result it was
   asked to produce (the relay's result file, the returned schema). Run it as a

@@ -2218,22 +2218,26 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // a Blocked ticket's, or an environmentally held one's, finished and unsettled op moves nothing
     const stopped = (o) => doc.blocked?.[o.ticket] || [o.op_id, o.ticket].some((k) => doc.environment?.[k]?.count >= ENVIRONMENT_RETRIES);
     const liveOps = doc ? Object.values(doc.ops ?? {}).some((o) => running(o) && !(stopped(o) && (depsIn.isAlive ?? groupAlive)(o.pgid) === false)) : true; // a Blocked ticket's finished, unsettled op moves nothing
+    // ASTF-168: a process a finished operation left behind is named, so "nothing is stuck" is never reported blind (it is not signalled: D10)
+    const leftovers = Object.values(doc?.ops ?? {}).filter((o) => o.result?.leftover_process && (depsIn.isAlive ?? groupAlive)(o.result.leftover_process.pgid) !== false)
+      .map((o) => ({ ticket: o.ticket, op: o.op_id, pgid: o.result.leftover_process.pgid }));
+    const notes = { ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), ...(leftovers.length ? { leftover_processes: leftovers } : {}) };
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } }; // the tracker could not be closed: handed over, never retried in a tight loop
+      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes } }; // the tracker could not be closed: handed over, never retried in a tight loop
     }
-    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
+    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes } };
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}) } };
+    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...notes } };
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }

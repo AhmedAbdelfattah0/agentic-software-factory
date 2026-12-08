@@ -4,12 +4,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as SUP from './supervisor.mjs';
 import { makeWorld, worldDeps, opts, effects, journal } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
+import { fixture } from './engine-test-fixture.mjs';
 
 const SKIP = process.platform === 'win32' ? 'process groups and the durable launcher are POSIX here' : false;
 
@@ -63,4 +64,27 @@ test('ASTF-168: a completion nobody was told about (the host lost its notificati
   const kinds = effects(dir).filter((e) => e.ticket === 'T1').map((e) => e.kind);
   assert.equal(kinds.filter((k) => k === 'drive').length, 1, kinds.join());
   assert.equal(kinds.filter((k) => k === 'gate ship-ready').length, 1, kinds.join());
+});
+
+// The ASTF-135 incident (orphaned `until grep` loops for hours) through the real Engine and a fake provider CLI.
+for (const [what, behaviour, state] of [
+  ['finishes', { write: { 'src/a.txt': 'a1' } }, 'done'],
+  ['ends without the summary it was to print', { noSummary: true }, 'failed'],
+]) test(`ASTF-168: a worker that ${what} and leaves its own polling loop behind: the Engine decides from the exit and result, and ends the loop it owns`, { skip: SKIP, timeout: 180000 }, async (t) => {
+  const fx = fixture(t, { behaviour: { a: {} } });
+  const pidFile = join(fx.root, 'waiter.pid');
+  fx.behave({ a: { ...behaviour, waiter: pidFile } });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  const r = fx.cli('drive', {}, { timeout: 120000 });
+  assert.ok(r.out, `drive returned: ${r.stderr}`);
+  assert.equal(fx.readState().nodes.a.state, state, r.stdout.slice(0, 600));
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  await waitFor(() => done({ pid }), 'the orphaned loop was ended', { ms: 10000 });
+});
+
+test('ASTF-168: a finished operation that left a process behind is named in the result of `run`, never silently, and the ticket continues', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger' } }]);
+  const r = await bounded(dir);
+  assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
+  assert.deepEqual(r.out.leftover_processes?.map((l) => [l.ticket, l.op]), [['T1', 'rtest:T1:drive:s1']], JSON.stringify(r.out));
 });
