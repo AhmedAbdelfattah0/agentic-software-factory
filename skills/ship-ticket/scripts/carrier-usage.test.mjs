@@ -67,7 +67,7 @@ test('PR-5 prepareAgentTask: a read-only REVIEW-phase task (review legs, RCA) ro
   assert.throws(() => prepareAgentTask(task({ provider: 'gemini', executable: 'gemini', args: ['x'] })), /strong tier requires modelMap.strong/);
   // codex: always the read-only sandbox, whatever the config says
   const x = prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', '-m', 'gpt-x', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', '--disable', 'apps', '--disable', 'plugins', '-m', 'gpt-x', '-']);
   assert.throws(() => prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' }, sandbox: 'workspace-write' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ permissionMode: 'acceptEdits' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ phase: 'BUILD' })), /REVIEW/);
@@ -106,7 +106,7 @@ test('verified adapters build exact verified flags and reject smuggled arguments
   const c = prepareDispatch(config(fx, { modelMap: { strong: 'opus' }, risk: ['auth'] }));
   assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, realpathSync(fx.repo)), '--model', 'opus']);
   const x = prepareDispatch(config(fx, { provider: 'codex', complexity: 'low', modelMap: { economy: 'gpt-mini' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', '-m', 'gpt-mini', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', '--disable', 'apps', '--disable', 'plugins', '-m', 'gpt-mini', '-']);
   assert.throws(() => prepareDispatch(config(fx, { args: ['--model', 'haiku'] })), /builds its own/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'bypassPermissions' })), /permissionMode/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'plan' })), /permissionMode/);

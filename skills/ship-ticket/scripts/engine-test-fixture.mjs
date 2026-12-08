@@ -15,6 +15,9 @@ import { spawnSpec } from './provider-env.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { resolvePinned, isSelf } from './engine-runtime.mjs';
 
+// ASTF-202: no test run builds an agent home beside the developer's own Codex home (this path never exists).
+process.env.CODEX_HOME = '/nonexistent/ship-ticket-test-codex-home';
+
 export const POSIX = process.platform !== 'win32';
 export const BEGIN = '<!-- RUN-STATE:BEGIN -->';
 export const END = '<!-- RUN-STATE:END -->';

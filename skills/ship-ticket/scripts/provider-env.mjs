@@ -4,8 +4,8 @@
  * .cmd/.bat shim resolution. Moved out of carrier.mjs unchanged (re-exported there). Node built-ins only.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 
@@ -68,10 +68,71 @@ export function claudeSettingsArgs(billing, env = process.env, platform = proces
   return ['--settings', file];
 }
 
+/** ASTF-202: what of the person's config.toml an isolated codex agent keeps: how it signs in, and what they already trust. */
+const CODEX_KEYS = ['cli_auth_credentials_store', 'forced_login_method', 'forced_chatgpt_workspace_id', 'chatgpt_base_url'];
+const CODEX_SECTIONS = ['projects.', 'hooks.state.'];
+export const CODEX_HOME_SUFFIX = '.ship-ticket';
+
+function codexConfig(text, billing) {
+  const keys = billing === 'api' ? [...CODEX_KEYS, 'model_provider'] : CODEX_KEYS; // authorized API billing may name its own provider
+  const sections = billing === 'api' ? [...CODEX_SECTIONS, 'model_providers.'] : CODEX_SECTIONS;
+  const top = ['project_doc_max_bytes = 1048576'], kept = []; // the repository's instructions whole, not Codex's first 32 KiB
+  let section = null, keep = false;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[\[?\s*([A-Za-z_][^=]*?)\s*\]\]?\s*(#.*)?$/.exec(line);
+    if (header) { section = header[1]; keep = sections.some((p) => section.startsWith(p)); }
+    if (keep) kept.push(line);
+    else if (section === null && keys.includes(/^\s*([a-z_]+)\s*=/.exec(line)?.[1])) top.push(line);
+  }
+  return [...top, ...kept];
+}
+
+/** The SKILL.md files under the person's own skills folder, by the path Codex finds them and by where a link leads. */
+function skillFiles(dir, depth = 0) {
+  let names = [];
+  try { names = readdirSync(dir).sort(); } catch { return []; }
+  return names.flatMap((name) => {
+    const path = join(dir, name);
+    try {
+      if (name === 'SKILL.md') return [...new Set([path, realpathSync(path)])];
+      return depth < 4 && !name.startsWith('.') && statSync(path).isDirectory() ? skillFiles(path, depth + 1) : [];
+    } catch { return []; }
+  });
+}
+
+/**
+ * ASTF-202: the Codex home of a routed agent, beside the person's own (which is only read). It holds a config.toml of the few
+ * keys above and a switch-off for each of their personal skills (those live under HOME, not under the Codex home), and a link
+ * to their login file, so a refreshed token is written to the one file. No AGENTS.md, rules, MCP servers or plugins.
+ * A keyring login belongs to the home's path: that person signs in to this home once. Returns null when they have no Codex home.
+ */
+export function codexAgentHome(env = process.env, billing = 'subscription', platform = process.platform) {
+  const given = env.CODEX_HOME || (homeOf(env) && join(homeOf(env), '.codex'));
+  if (!given) return null;
+  const own = given.replace(/[\\/]+$/, '').replace(new RegExp(`${CODEX_HOME_SUFFIX.replace('.', '\\.')}$`), ''); // a routed agent's own child
+  if (!existsSync(own)) return null;
+  const home = own + CODEX_HOME_SUFFIX;
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const place = (name, make) => { const tmp = join(home, `.${name}.${randomUUID()}`); make(tmp); renameSync(tmp, join(home, name)); }; // concurrent agents never see half a file
+  for (const name of ['AGENTS.md', 'AGENTS.override.md', 'rules']) rmSync(join(home, name), { recursive: true, force: true });
+  const skills = homeOf(env) ? skillFiles(join(homeOf(env), '.agents', 'skills')) : [];
+  const lines = [...codexConfig(readOwn(join(own, 'config.toml')) ?? '', billing), ...skills.flatMap((p) => ['[[skills.config]]', `path = ${JSON.stringify(p)}`, 'enabled = false'])];
+  place('config.toml', (tmp) => writeFileSync(tmp, `${lines.join('\n')}\n`, { mode: 0o600 }));
+  const login = join(own, 'auth.json'), linked = join(home, 'auth.json');
+  let now = null;
+  try { now = lstatSync(linked); } catch { /* none yet */ }
+  if (existsSync(login)) {
+    if (platform === 'win32') place('auth.json', (tmp) => linkSync(login, tmp)); // a symlink needs a privilege there
+    else if (!now?.isSymbolicLink() || readlinkSync(linked) !== login) place('auth.json', (tmp) => symlinkSync(login, tmp));
+  } else if (now?.isSymbolicLink()) rmSync(linked, { force: true }); // signed out; a login made in this home itself stays
+  return home;
+}
+
 /**
  * Child environment: provider billing variables removed (case-insensitively) unless API billing is authorized. A claude child
  * (ASTF-200) loads no auto memory, and gets the connection and authentication variables its user settings would have set
- * (under API billing the others too, but those choosing a model or switching a feature).
+ * (under API billing the others too, but those choosing a model or switching a feature). A codex child (ASTF-202) gets the
+ * isolated Codex home above.
  */
 export function childEnv(provider, billing, base = process.env) {
   const env = { ...base };
@@ -83,6 +144,12 @@ export function childEnv(provider, billing, base = process.env) {
     const named = process.platform === 'win32' ? (k) => k.toUpperCase() : (k) => k; // Windows names ignore case
     const taken = new Set([...Object.keys(env), SUPERVISOR_ENV].map(named)); // never over the process's own, never the supervisor's authority
     for (const [k, v] of Object.entries(own)) if (wanted(k) && typeof v === 'string' && !taken.has(named(k))) env[k] = v;
+  }
+  if (provider === 'codex') {
+    const home = codexAgentHome(base, billing);
+    if (home) env.CODEX_HOME = home;
+    // a terminal's `codex` wrapper on PATH adds its own MCP server and bypasses hook trust; these are its own opt-outs (cmux)
+    if (Object.keys(base).some((k) => k.startsWith('CMUX_'))) Object.assign(env, { CMUX_CODEX_HOOKS_DISABLED: '1', CMUX_COMPUTER_USE_MCP_DISABLED: '1' });
   }
   if (billing !== 'subscription') return env;
   const deny = new Set(BILLING_ENV[provider].map(k => k.toUpperCase()));
