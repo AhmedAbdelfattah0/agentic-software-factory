@@ -286,7 +286,8 @@ test('archive --retire after a crash between renames: the state stays live, a re
   assert.ok(readFileSync(fx.stateFile()).equals(state), 'the state, renamed last, is still live: retry is possible');
   const r = await (await fx.engine()).archive(fx.ctx({ retire: true }));
   assert.ok(readFileSync(join(r.archive, 'retired', 'state.json')).equals(state));
-  const first = join(r.archive, '..', 'run-1-1');
+  const first = join(r.archive, '..', 'run-1-2'); // ASTF-173: run-1-1 is the first attempt's untouched copy, run-1-2 its retire archive
+  assert.ok(readFileSync(join(r.archive, '..', 'run-1-1', 'state.json')).equals(state), 'the untouched copy made before anything else');
   assert.ok(readFileSync(join(first, 'retired', 'engine.jsonl')).equals(log), 'the engine log retired by the first attempt is kept');
   newStart(fx);
   ok(fx.cli('init', { dag: fx.dagFile }, R2));

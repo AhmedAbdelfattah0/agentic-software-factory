@@ -182,6 +182,7 @@ test('m2 a state written before `quiesced` existed is refused at load with an in
   for (const cmd of ['drive', 'status']) {
     const r = fx.cli(cmd);
     assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /legacy_state: .*re-run init/, r.stderr);
+    assert.match(r.stderr, /legacy_state: .*archive --retire true/, r.stderr); // ASTF-173: retired and adopted, never deleted
+    assert.doesNotMatch(r.stderr, /delete the state|re-run init/, r.stderr);
   }
 });
