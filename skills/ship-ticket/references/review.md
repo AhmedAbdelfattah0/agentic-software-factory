@@ -460,7 +460,7 @@ deviations: a later original drops a probe only by naming its file in a row's `w
 with an allow-listed environment and a temporary HOME (there is no filesystem or network sandbox), and one that changes
 the work tree does not count. A refused row that the engine could not accept is not carried into the fresh review; its
 finding is. Refusals: `adversarial_rows_missing`,
-`adversarial_rows_unbacked`, and at ship-ready `adversarial_unexamined`, `adversarial_unfixed`. The supervisor collects a
+`adversarial_rows_unbacked` (also a FAIL row with no probe that names no fix finding in `finding`), and at ship-ready `adversarial_unexamined`, `adversarial_unfixed`. The supervisor collects a
 refused review again. A probe uses test doubles and disposable data only, never a production system (BRD 10.6). Limits: a
 PASS row is the reviewer's judgment; without a formatted runner a FAIL row rests on its finding alone. Probes are separate
 from the planned RED evidence, which is unchanged.

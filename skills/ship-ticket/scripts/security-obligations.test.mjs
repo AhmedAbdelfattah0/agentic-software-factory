@@ -26,6 +26,7 @@
  *   so a test-named file that registers a route or sits on an auth path needs a surface like any other file.
  * =========================================================================
  */
+import { securityRequest } from './engine-security-decl.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, symlinkSync, realpathSync } from 'node:fs';
@@ -518,8 +519,15 @@ test('[S46] (h) end to end: a reviewer FAIL on a dropped pair cannot be cleared 
   okc(fx.gate('reassess', {}), 'reassess after repair');
   const c = fx.gate('review', confirmReview('rx-1', fx.candidate()));
   assert.equal(c.out?.code, 'security_na_disputed', c.stdout);
+  // ship-ready stays refused: the clean reassessment is dropped with the refused dispute
   const s = fx.gate('ship-ready', {});
-  assert.equal(s.out?.code, 'security_na_disputed', s.stdout);
+  assert.equal(s.out?.code, 'reassess_stale', s.stdout);
+  // ASTF-164: the refused dispute is owed work, not a park: the reassessment owes the disputed pair as a control, and the supervisor asks for its spec
+  const re = fx.gate('reassess', {});
+  assert.deepEqual([re.out?.code, re.out?.delta_pairs], ['addendum_required', [naId]], re.stdout);
+  const ask = securityRequest(fx.readState());
+  assert.match(ask?.id ?? '', /^sec-spec-/, JSON.stringify(ask));
+  assert.equal(fx.gate('ship-ready', {}).status, 2);
 });
 
 test('ship-ready of a format-3 run prints its obligation matrix; no exemption record exists anywhere (reassess output, recorded reassessment, ship-ready)', { skip: WIN_SKIP }, (t) => {

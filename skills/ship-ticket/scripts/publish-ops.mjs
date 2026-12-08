@@ -55,6 +55,7 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
+import { outcomeLines } from './engine-security-outcomes.mjs'; // ASTF-164
 import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -318,6 +319,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push('');
   const re = S.security?.reassessed;
   out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);
+  if (Array.isArray(S.ship_ready?.security_outcomes) && S.ship_ready.candidate_id === X) out.push(...outcomeLines(S.ship_ready.security_outcomes)); // ASTF-164 (BRD 14.8)
   // ship.md: "The PR body lists every applicable row that is not verified": every stage obligation deferred past this stage
   // (still open). ASTF-133 (BRD 7.4): no row is accepted unverified by a waiver, so there is no waived-rows line.
   const open = (Array.isArray(S.stage?.obligations) ? S.stage.obligations : []).filter((o) => o?.status === 'open');

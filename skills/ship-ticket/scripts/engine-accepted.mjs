@@ -340,7 +340,10 @@ function refusalOf(S, gate, ix, X = null) {
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
-    || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
+    || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
+    // ASTF-164: a disputed dropped pair is answered by the deviation that adds its control (add-only), judged by a fresh original
+    || (gate === 'review' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0)))
+    || (gate === 'ship-ready' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0))));
   // ASTF-126 (BRD 9.9): the FIRST review refused for a stale proof is answered by gate prove (review() names it), never a stop;
   // the same refusal again after that proof latches
   const reproved = (e) => gate === 'review' && e.code === 'prove_required' && e === firstStaleProof(S);

@@ -532,6 +532,26 @@ leaves a category open is refused at `init` unless it has one.
 Limit: a command source is judged by its exit status, the tool's own contract; a wrapper must exit non-zero when it did not scan. A tool that exits 0 without scanning is caught by the reviewer's
 `check:` row, not by the engine.
 
+### 7c. Outcomes, and who resolves what is not verified (ASTF-164; BRD 14.8, 14.9)
+
+`SHIP_READY`, a ship-ready refusal after the proof, and the PR body carry `security_outcomes`: one row per control pair,
+mandatory check, dropped pair and examination subject, each exactly one of `PASSED`, `FAILED`, `FIXED_AND_VERIFIED`,
+`NOT_APPLICABLE` (with its justification) or `NOT_VERIFIED`. The engine derives them from this candidate's proof and the
+recorded reviews, never from a claim. `FIXED_AND_VERIFIED` needs an earlier recorded failure and this candidate's passing
+evidence. `FAILED` and `NOT_VERIFIED` never ship.
+
+A proof that does not pass a control or a check is corrected by the supervisor before review (prove.md); a skipped or missing
+mandatory check is owed as in 7b. `gate prove` refusals carry the outcomes too.
+
+A dispute of a dropped pair that a confirmation or ship-ready refuses (`security_na_disputed`) is owed the same way: the
+next `gate reassess` owes the disputed pairs as added controls (`addendum_required`), and their specs, add-only addendum and
+implementation follow.
+
+An examination FAIL row without a probe names its fix finding in `finding` (`adversarial_rows_unbacked` otherwise); it is
+labelled `FIXED_AND_VERIFIED` on the confirmation of that finding, the reviewer's judgment, and the row's evidence says so.
+
+A review, or any of its rows, that carries a non-empty `omitted` and says PASS is refused: what was left out is not verified.
+
 ## 8. Freshness
 
 The recorded reassessment must match the tuple **candidate_id + approved plan
