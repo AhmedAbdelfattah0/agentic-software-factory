@@ -124,6 +124,7 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
@@ -227,8 +228,26 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // ---------------------------------------------------------------------------------------------------- seams (re-pointable)
 
-/** PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. */
-export const admittedCommand = (argv) => ({ file: process.execPath, args: [HOST_ADMIT, 'run', '--', ...argv], shell: false });
+/**
+ * PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. ASTF-185: each of
+ * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing, so two tickets in separate
+ * worktrees never run heavy work against one non-duplicable resource at once: the second is held (exit 75, held_resource).
+ */
+export const admittedCommand = (argv, resources = []) => ({ file: process.execPath,
+  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', `${r}:W`]), '--', ...argv], shell: false });
+/**
+ * ASTF-185: the resources a launch op claims: the manifest ticket's declared `resources` (wave.mjs, approval-bound), for a heavy
+ * engine command only (engine-host-claim.mjs heavyCommand: the commands that run the ticket's checks); a light command (init, a
+ * review collect without test kinds, reassess) touches none of them and is never held behind another ticket's work. Derived
+ * from the manifest at every launch, so an op launched after a restart claims the same resources.
+ */
+function claimedResources(ctx, o) {
+  const t = ctx.ticket(o.ticket), e = engineCommand(o.argv);
+  if (!e || !t?.resources?.length) return [];
+  let S = null;
+  try { S = ctx.deps.readState(t); } catch { /* unreadable: a review gate counts as light, as before init */ }
+  return heavyCommand(e.cmd, e.gateKind, S) ? t.resources : [];
+}
 
 /** The argv of an allowed engine command for ticket `t` (anything else is refused). */
 export function engineArgv(sub, t, extra = []) {
@@ -734,6 +753,13 @@ export function opFiles(dir, id) {
 }
 
 /**
+ * ASTF-185: a hold recorded with no cause was written before ASTF-185 (every exit 75 was recorded without one, so it may be an
+ * old host pressure hold, which ASTF-129 removed; every hold recorded since names its cause: a claim conflict, an identity
+ * hold, an engine refusal, a stall). Its cause cannot be told, so it is not paced: the next attempt is launched at once and
+ * the current claim store decides.
+ */
+const legacyHold = (o) => o?.result?.outcome === 'held' && o.result.cause === undefined;
+/**
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
  * deterministic). `nothing` counts the nothing-ran outcomes (telemetry) and `last` is the last retried op.
  */
@@ -746,7 +772,8 @@ function launchGen(J, repo, key, op, base) {
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
     if (out === 'ran' && op === 'drive' && (tokenOnly(o.result.out) || waitOf(o.result.out) !== null)) { prev = last; last = o; continue; } // (ASTF-141: a route wait did nothing; its pacing is checked before)
     if (!RETRYABLE.has(out)) return { gen, last, prev, held, firstHeld, nothing };
-    if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
+    if (out === 'held' && legacyHold(o)) { held = 0; firstHeld = null; } // ASTF-185: a pre-upgrade hold does not lengthen the pacing of later holds
+    else if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
     prev = last; last = o;
   }
 }
@@ -757,6 +784,7 @@ function launchGen(J, repo, key, op, base) {
  */
 function heldWait(ctx, g) {
   if (g.last?.result?.outcome !== 'held') return null;
+  if (legacyHold(g.last)) return null; // ASTF-185: rechecked now through the current claim store; that attempt's hold records its cause, so this happens once
   const now = ctx.deps.now(), at = g.last.result.at;
   const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
   const since = g.firstHeld?.result?.at;
@@ -787,7 +815,7 @@ async function act(J, ctx, o) {
     ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o)
       : o.spec_kind === 'publish' ? { spec: deps.publishCommand(o.mode, f.spec), env: deps.env }
         : o.spec_kind === 'direct' ? { spec: { file: o.argv[0], args: o.argv.slice(1), shell: false }, env: deps.env } // PR-6b: a merge-ops child (not admitted: not heavy)
-          : { spec: deps.admitted(o.argv), env: { ...deps.env, [SUPERVISOR_ENV]: ctx.manifest?.wave_id } });
+          : { spec: deps.admitted(o.argv, claimedResources(ctx, o)), env: { ...deps.env, [SUPERVISOR_ENV]: ctx.manifest?.wave_id } });
   }
   catch (e) { return sameOpRetry(o) ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
@@ -951,7 +979,8 @@ function classifyOutcome(ctx, o, env) {
   const out = readJsonFile(o.files.out);
   const cause = isObj(out) && typeof out.code === 'string' ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
   if (o.collect && inChain(S, o.collect)) return { outcome: 'collected' };
-  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now() }; // collect included (PR-5b)
+  // collect included (PR-5b). ASTF-185: the hold's cause is recorded (host-admit's `reason` on stdout, else the exit), never absent
+  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now(), cause: isObj(out) && typeof out.reason === 'string' && out.reason ? out.reason : cause };
   if (o.collect) {
     const refusal = (S?.events ?? []).find((e) => e.type === 'GATE' && e.gate === (o.collect.unit ? 'unit-review' : 'review') && e.ok === false && e.seq > (o.seq_at ?? 0)
       && (e.review_execution === undefined || e.review_execution === o.collect.rx));

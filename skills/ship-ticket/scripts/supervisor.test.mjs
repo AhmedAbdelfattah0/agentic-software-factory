@@ -1198,6 +1198,89 @@ test('admission held: nothing ran, re-tried under a derived generation (not a du
   assert.deepEqual(journal(dir).blocked, {});
 });
 
+// ASTF-185: the ticket's declared exclusive resources are claimed by its heavy engine commands (real host-admit, real claim store)
+const driveOf = (dir, key) => Object.values(journal(dir).ops).filter((o) => o.ticket === key && o.op === 'drive');
+const envelopeOf = (o) => (existsSync(o.files.envelope) ? JSON.parse(readFileSync(o.files.envelope, 'utf8')) : null);
+/** The op ended as the settle pass counts it: its envelope is written and its launcher leader is gone (D10). */
+const ended = (dir, o) => { const x = journal(dir).ops[o.op_id]; return Boolean(envelopeOf(x) && x.pid && !leaderAlive(x.pid)); };
+const seedHolder = async (dir, resource) => { // a live foreign writer of `resource` (this test process: never reclaimable while it runs)
+  const { claim } = await import('./host-claims.mjs');
+  const c = await claim({ dir: join(dir, 'host-resources'), opId: 'foreign-writer', cls: 'heavy', resources: [{ resource, mode: 'W' }] });
+  assert.equal(c.admit, true, JSON.stringify(c));
+};
+
+test('ASTF-185: a second ticket writing the same declared resource waits (exit 75, held_resource, nothing ran) while a ticket on another resource proceeds', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', resources: ['db:integration'], behaviour: { drive: 'hang' } }, { key: 'B', resources: ['db:integration'], behaviour: { drive: 'hang' } },
+    { key: 'C', resources: ['db:other'] }]);
+  await tick(opts(dir), worldDeps(dir));
+  // A and B race for db:integration: exactly one wins (and hangs holding it), the other is held before its command starts
+  const [a, b] = [driveOf(dir, 'A')[0], driveOf(dir, 'B')[0]];
+  const loser = await waitFor(() => [a, b].find((o) => ended(dir, o)), 'the held drive ended');
+  const winner = loser === a ? b : a;
+  await waitFor(() => ended(dir, driveOf(dir, 'C')[0]), 'C drive ended');
+  await waitFor(() => effects(dir).some((e) => e.kind === 'drive' && e.ticket === winner.ticket), 'the winner runs');
+  assert.equal(envelopeOf(loser).exit_code, 75, 'host-admit held it: ADMISSION_HELD_EXIT');
+  await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir);
+  assert.deepEqual([J.ops[loser.op_id].result.outcome, J.ops[loser.op_id].result.cause], ['held', 'held_resource'], JSON.stringify(J.ops[loser.op_id].result));
+  assert.equal(effects(dir).filter((e) => e.kind === 'drive' && e.ticket === loser.ticket).length, 0, 'nothing of the held ticket ran');
+  assert.equal(J.ops[winner.op_id].result, undefined, 'the writer still runs, holding the resource');
+  assert.equal(J.ops[driveOf(dir, 'C')[0].op_id].result.outcome, 'ran', 'a ticket on a different resource proceeds');
+  assert.deepEqual(J.blocked, {}, 'a resource hold is never a Block');
+});
+
+test('ASTF-185: only heavy engine commands claim the declared resources: a light review collect is never held behind another writer', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'R', phase: 'review_owed', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  const J = await settleAll(dir);
+  const ops = Object.values(J.ops).filter((o) => o.ticket === 'R');
+  assert.equal(ops.find((o) => o.op === 'review')?.result?.outcome, 'collected', 'the light `gate review` collect ran while the resource is held');
+  const ship = ops.filter((o) => o.op === 'gate.ship-ready');
+  assert.ok(ship.length && ship.every((o) => o.result?.outcome === 'held' && o.result.cause === 'held_resource'), JSON.stringify(ship.map((o) => o.result)));
+  assert.equal(effects(dir).filter((e) => e.kind === 'gate ship-ready').length, 0, 'the heavy gate waits for the resource');
+});
+
+test('ASTF-185: after a restart the relaunched heavy command still claims the ticket\'s declared resources', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'X', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  const r = child(dir, 'tick', 'after-receipt:1 kill'); // the session dies after the receipt, before anything was launched
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  const [o] = driveOf(dir, 'X');
+  assert.deepEqual([o.state, o.pid ?? null], ['intent', null], 'nothing was launched before the restart');
+  await tick(opts(dir), worldDeps(dir)); // the restarted supervisor launches the op through the manifest's resources
+  await waitFor(() => ended(dir, driveOf(dir, 'X')[0]), 'the relaunched drive ended');
+  await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([journal(dir).ops[o.op_id].result.outcome, journal(dir).ops[o.op_id].result.cause], ['held', 'held_resource']);
+  assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 0, 'nothing ran while the foreign writer holds the resource');
+});
+
+test('ASTF-185: a legacy hold with no recorded cause is rechecked once at once through the claim store; a fresh resource hold keeps its normal pacing', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'L', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  let now = 1e12;
+  const over = { now: () => now };
+  const step = async () => { await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); };
+  await step(); await step(); // s1 launched, held by the claim store, recorded
+  const [s1] = driveOf(dir, 'L');
+  assert.deepEqual([s1.result.outcome, s1.result.cause], ['held', 'held_resource']);
+  // a pre-upgrade journal: the same hold recorded without its cause (as every exit 75 was before ASTF-185)
+  const J0 = journal(dir); delete J0.ops[s1.op_id].result.cause; writeFileSync(journalFile(dir), JSON.stringify(J0));
+  const r = await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); // at the same instant: no backoff
+  assert.ok(r.out.tickets.L?.launched, `the legacy hold is rechecked now: ${JSON.stringify(r.out.tickets.L)}`);
+  await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir);
+  const drives = driveOf(dir, 'L');
+  assert.deepEqual(drives.map((o) => [o.gen, o.result?.outcome, o.result?.cause]), [['s1', 'held', undefined], ['s1.r1', 'held', 'held_resource']], 'the recheck records its cause');
+  // the recheck's fresh hold is paced from its first attempt (the legacy hold is not counted), and only once: no further launch
+  for (let i = 0; i < 2; i++) {
+    const p = await tick(opts(dir), worldDeps(dir, over));
+    assert.deepEqual([p.out.tickets.L?.held, p.out.tickets.L?.attempts, p.out.tickets.L?.retry_after_ms], ['admission', 1, SUP.HOLD_RETRY_BASE_MS], JSON.stringify(p.out.tickets.L));
+  }
+  assert.equal(driveOf(dir, 'L').length, 2, 'rechecked once, then paced');
+  now += SUP.HOLD_RETRY_BASE_MS;
+  assert.ok((await tick(opts(dir), worldDeps(dir, over))).out.tickets.L?.launched, 'the paced retry launches when its wait is over');
+  await waitLive(dir);
+});
+
 // ------------------------------------------------------------------------------------------------- launchd templates
 
 test('install/uninstall: print by default; --write touches only two LaunchAgents plists; no KeepAlive, no log paths, never launchctl', { skip: SKIP }, (t) => {

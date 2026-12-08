@@ -23,7 +23,7 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmS
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { groupAlive } from './engine-io.mjs';
-import { tick, sweep } from './supervisor.mjs';
+import { tick, sweep, admittedCommand, HOST_ADMIT } from './supervisor.mjs';
 import { manifestDigest } from './wave.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -169,7 +169,7 @@ process.stdin.on('end', () => {
 export const CODEX_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' });
 export const FABLE_ROUTE = Object.freeze({ role: 'second_opinion', provider: 'claude', model: 'claude-fable-5' });
 
-/** Create a world: tickets [{ key, deps?, phase?, behaviour? }]; `routes` = the manifest's review_routes; `publication` (PR-6a). Returns { dir, manifest }. */
+/** Create a world: tickets [{ key, deps?, phase?, behaviour?, resources? }]; `routes` = the manifest's review_routes; `publication` (PR-6a). Returns { dir, manifest }. */
 export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE], publication, slots, deployment } = {}) {
   mkdirSync(join(dir, 'state'), { recursive: true });
   mkdirSync(join(dir, 'runs'), { recursive: true });
@@ -179,7 +179,7 @@ export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE]
   writeFileSync(join(dir, 'clock'), '1000000000');
   const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: slots ?? Math.min(32, Math.max(1, tickets.length)), ...(merge_strategy ? { merge_strategy } : {}),
     ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}), ...(deployment ? { deployment } : {}),
-    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'merged', resources: [], ...(t.wave ? { wave: t.wave } : {}), ...(t.owns ? { owns: t.owns } : {}) })) };
+    tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'merged', resources: t.resources ?? [], ...(t.wave ? { wave: t.wave } : {}), ...(t.owns ? { owns: t.owns } : {}) })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   writeFileSync(join(dir, 'world.json'), JSON.stringify({ behaviour: Object.fromEntries(tickets.map((t) => [t.key, t.behaviour ?? {}])) }));
@@ -243,7 +243,15 @@ export function worldDeps(dir, over = {}) {
     runDir: (t) => join(dir, 'runs', t.key),
     repoOf: () => 'rtest',
     next: async (t) => fakeNext(dir, t),
-    admitted: (argv) => ({ file: process.execPath, args: [join(dir, 'fake-engine.cjs'), ...argv.slice(1)], shell: false }),
+    // ASTF-185: a launch that claims resources goes through the REAL builder and the REAL host-admit (a temp claim store in the
+    // world); the fake engine is not run-engine.mjs, so it is claimed as `--class heavy` with the flags the supervisor built
+    admitted: (argv, resources = []) => {
+      const fake = [join(dir, 'fake-engine.cjs'), ...argv.slice(1)];
+      if (!resources.length) return { file: process.execPath, args: fake, shell: false };
+      const spec = admittedCommand(argv, resources), dash = spec.args.indexOf('--');
+      if (spec.args[0] !== HOST_ADMIT || spec.args[1] !== 'run') throw new Error(`unexpected admitted command ${JSON.stringify(spec.args)}`);
+      return { file: spec.file, args: [HOST_ADMIT, 'run', '--class', 'heavy', ...spec.args.slice(2, dash), '--', process.execPath, ...fake], shell: false };
+    },
     agentSpec: (plan) => ({ file: process.execPath, args: [join(dir, 'fake-agent.cjs'), plan.provider, ...plan.args], shell: false }),
     verifySubscription: () => true,
     reportGh: () => ({ status: 1, stdout: '' }), // ASTF-172: GitHub is offline in every world; a test never reaches it
@@ -253,7 +261,7 @@ export function worldDeps(dir, over = {}) {
     sweepClock: worldClock(dir),
     reconcile: (t) => { appendFileSync(join(dir, 'effects.jsonl'), JSON.stringify({ kind: 'reconcile', ticket: t.key }) + '\n'); return { status: 0 }; },
     // PR-6a: a world with fake providers on PATH (publish-ops.test.mjs: a git shim and a fake gh in <world>/bin)
-    env: { ...process.env, SUP_WORLD: dir, ...(existsSync(join(dir, 'bin')) ? { PATH: `${join(dir, 'bin')}:${process.env.PATH}` } : {}) },
+    env: { ...process.env, SUP_WORLD: dir, AI_SKILLS_HOST_RESOURCES_DIR: join(dir, 'host-resources'), ...(existsSync(join(dir, 'bin')) ? { PATH: `${join(dir, 'bin')}:${process.env.PATH}` } : {}) },
     ...over,
   };
 }
