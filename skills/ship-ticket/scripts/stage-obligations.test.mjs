@@ -285,7 +285,23 @@ test('[ASTF-151] only a condition that surely keeps a job off pull requests make
     assert.equal(run(c), null, c);
   workflow(fx, 'on: pull_request\njobs:\n  t:\n    name: Browser (${{ matrix.b }})\n');
   assert.equal(availabilityRefusal({ ...policy, rows: [{ id: 'R1', check: 'Browser (chromium)' }] }, fx.repo)?.code, 'stage_deferral_invalid', 'a matrix leg');
-  assert.equal(availabilityRefusal(policy, fx.repo, ['0'.repeat(40)])?.code, 'stage_availability_unreadable', 'an unreadable base is never absent');
+  assert.equal(availabilityRefusal(policy, fx.repo, { merge_base: '0'.repeat(40) })?.code, 'stage_availability_unreadable', 'an unreadable base is never absent');
+  assert.equal(run("!(success() && github.event_name == 'push')"), 'stage_deferral_invalid');
+  assert.equal(run(">-2\n      github.event_name == 'push'"), null);
+  workflow(fx, "on: pull_request_target\njobs:\n  e2e:\n    if: github.ref == 'refs/heads/main'\n    environment: staging\n");
+  assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_deferral_invalid', 'the ref of pull_request_target is the target branch');
+  for (const text of ['on: pull_request\njobs:\n  t:\n    name: ${{ matrix.check }}\n', 'on: pull_request\njobs:\n  t:\n    environment: *e\n'])
+    { workflow(fx, text); assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_availability_unknown', text); }
+  workflow(fx, 'on: pull_request\njobs:\n  Browser:\n    runs-on: x\n');
+  assert.equal(availabilityRefusal({ ...policy, rows: [{ id: 'R1', check: 'Browser (chromium)' }] }, fx.repo), null, 'only a matrix job has legs');
+  // the target tip of a run's base record ({ merge_base, sha }) is read too
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  rmSync(join(fx.repo, '.github'), { recursive: true }); g('add', '-A'); g('commit', '-q', '-m', 'none');
+  const mergeBase = g('rev-parse', 'HEAD').stdout.trim();
+  workflow(fx, PR_STAGING); g('add', '-A'); g('commit', '-q', '-m', 'tip');
+  const sha = g('rev-parse', 'HEAD').stdout.trim();
+  rmSync(join(fx.repo, '.github'), { recursive: true });
+  assert.equal(availabilityRefusal(policy, fx.repo, { merge_base: mergeBase, sha })?.code, 'stage_deferral_invalid');
 });
 
 test('[ASTF-151] an open obligation travels with the ship record and holds the tracker closure', async () => {

@@ -405,7 +405,7 @@ of the work tree. A deferral of the `local` stage, of a stage or environment tha
 refused (`stage_deferral_invalid`); a job whose `if:` is a plain conjunction keeping it off open pull requests (branch,
 tag, push, merged) is a later stage. A remote reusable workflow, a computed or aliased environment or unreadable jobs in
 those workflows is `stage_availability_unknown` (only a plan with deferrals is affected; there is no override, so such a
-project cannot defer). While an obligation is open the ticket's tracker closure is not announced due. Limits: only GitHub workflow files are read, and a plan name that matches no
+project cannot defer). A workflow read that fails (`stage_availability_unreadable`) is an error, not a plan verdict. While an obligation is open the ticket's tracker closure is not announced due. Limits: only GitHub workflow files are read, and a plan name that matches no
 workflow name is taken as declared;
 a new-route signal raised by a client call such as `this.api.get(` stays unclassified (the ticket is Blocked, as before);
 recording an obligation does not enforce deployment. Section 3b status rules are unchanged; [ship.md](ship.md) names the open
