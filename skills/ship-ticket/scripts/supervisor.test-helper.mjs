@@ -66,7 +66,7 @@ if (sub === 'gate review') {
   // the real gate's rules that matter here: one record per execution; an accepted FAIL that opens a repair needs its brief
   const input = JSON.parse(fs.readFileSync(flag('input'), 'utf8'));
   const refuse = (code) => { note({ type: 'GATE', gate: 'review', ok: false, code }); save(); process.stdout.write(JSON.stringify({ gate: 'review', ok: false, code })); process.exit(2); };
-  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file'].includes(k));
+  const extra = Object.keys(input).filter((k) => !['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'repair_prompt_file', 'reviewed_merge_base'].includes(k));
   if (extra.length) { process.stderr.write('run-engine: bad_input: unknown input field(s) ' + extra.join(',')); process.exit(1); }
   if (S.review_chain.some((r) => r.review_execution === input.review_execution && r.kind === input.kind)) refuse('chain_broken');
   // the real gate refuses a same-provider second opinion when a builder ran on that provider's unresolved default model
@@ -92,6 +92,16 @@ if (sub === 'gate review') {
   return;
 }
 const next = { build: 'review_owed', repair_owed: 'confirmation_owed', ship_owed: 'published' };
+// ASTF-156: a corrected candidate (a CI correction's deviation) becomes the reviewed, proven and SHIP_READY one at ship-ready
+if (sub === 'gate ship-ready' && S.next_candidate) {
+  const X = S.next_candidate; delete S.next_candidate; delete S.dev_review;
+  const last = S.review_chain[S.review_chain.length - 1];
+  Object.assign(last, { candidate_id: X, second_opinion_route: 'codex', second_opinion_outcome: 'PASS', deviations_reviewed: (S.deviations || []).map((d) => d.id) });
+  // as the real engine: the proof of the corrected candidate runs against the same named base (merge-base(HEAD, config.base) is still the
+  // fork point after the follow-up commit), so the proof inputs the run recorded stay
+  S.freeze = { candidate: X, ...(S.freeze?.merge_base ? { merge_base: S.freeze.merge_base } : {}) }; S.local_proof = { candidate_id: X, commands: [{ name: 'test', result: 'pass', exit_code: 0 }], ...(S.local_proof?.inputs ? { inputs: S.local_proof.inputs } : {}) };
+  S.ship_ready = { ...(S.ship_ready || {}), candidate_id: X };
+}
 if (sub === 'drive' && S.phase === 'repair_owed') S.review_chain.push({ review_execution: 'rx-1', kind: 'repair' });
 if (next[S.phase]) S.phase = next[S.phase];
 note({ type: sub === 'drive' ? 'DISPATCH' : 'GATE', ...(sub === 'drive' ? {} : { gate: a[2], ok: true, code: 'ok' }) });
@@ -132,6 +142,15 @@ process.stdin.on('end', () => {
       out = beh.tamper ? { kind, review_execution: rx, primary: { reviewer_identity: 'forged', outcome: 'PASS' }, reconciliation: { dispositions } }
         : { reconciliation: { dispositions }, ...(beh.reorder ? { primary: reversed({ ...JSON.parse(fs.readFileSync(path.join(W, 'primary-' + key + '-' + kind + '.json'), 'utf8')), reviewer_identity: provider + ':' + args[args.indexOf('--model') + 1] }) } : {}), ...(beh.extra_key ? { notes: 'x' } : {}) };
     } else if (leg === 'rca') out = beh.rca || { hypothesis: 'h', evidence: [], differs: '', path: 'blocked' };
+    // ASTF-156: the CI diagnosis answers the k-th entry of beh.ci_diagnosis, k = the earlier corrected attempts the prompt shows (each
+    // with its "head"); repeats: '@first' names the first candidate identity the prompt shows
+    // (beh.ci_diagnosis_seq: one entry per call, in order, whatever the prompt)
+    else if (leg === 'ci_diagnosis') {
+      const k = (prompt.match(/"head":"[0-9a-f]{40}"/g) || []).length;
+      if (beh.ci_diagnosis_seq) { const f = path.join(W, 'diag-calls-' + key); const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0; fs.writeFileSync(f, String(n + 1)); out = beh.ci_diagnosis_seq[n]; }
+      else out = [].concat(beh.ci_diagnosis || [])[k] || { class: 'external', cause: 'unknown' };
+      if (out && out.repeats === '@first') out = { ...out, repeats: (/"identity":"([^"]+)"/.exec(prompt) || [])[1] };
+    }
     const once = (tag) => { const f = path.join(W, 'failonce-' + tag); if (fs.existsSync(f)) return false; fs.writeFileSync(f, '1'); return true; }; // ASTF-147: fails the FIRST time only
     if (beh['fail_' + leg] === 'once' ? once(key + '-' + leg) : beh['fail_' + leg]) process.exit(3);
     const sp = leg === 'second' ? (beh.second_provider || {})[provider] : undefined; // a second-opinion route that is unavailable
@@ -182,7 +201,8 @@ function fakeNext(dir, t) {
   const stop = (code, cls) => ({ action: 'stop', phase: 'X', command: null, code, stop_class: cls, reason: code, facts: {} });
   switch (S.phase) {
     case 'build': return go('run', 'drive');
-    case 'review_owed': return go('dispatch', 'gate review');
+    // ASTF-156: a recorded deviation names its own fresh original (the engine's `next` facts.deviation_review), no RETRY
+    case 'review_owed': return S.dev_review ? { ...go('dispatch', 'gate review', { kind: 'original', review_execution: S.dev_review }), facts: { candidate_id: 'cand', excluded_reviewers: S.builders ?? [], deviation_review: true } } : go('dispatch', 'gate review');
     case 'repair_owed': return go('run', 'drive');
     case 'confirmation_owed': return go('dispatch', 'gate review', { kind: 'confirmation', review_execution: 'rx-1' });
     case 'ship_owed': return go('run', 'gate ship-ready', {});
