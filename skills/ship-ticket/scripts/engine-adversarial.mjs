@@ -131,7 +131,10 @@ async function withProbe(E, probe, blocked, fn) {
   await E.commit();
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, probe.source, { flag: 'wx' });
+    try { writeFileSync(path, probe.source, { flag: 'wx' }); } catch (e) {
+      if (e.code !== 'EEXIST') rmSync(path, { force: true }); // a partial write is ours to remove, here and now
+      throw e;
+    }
     return await fn();
   } finally { await restoreProbe(E); }
 }
