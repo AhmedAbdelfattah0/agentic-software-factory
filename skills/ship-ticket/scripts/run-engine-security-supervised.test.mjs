@@ -54,7 +54,7 @@ const split = (id) => ({ boundary: id.slice(0, id.lastIndexOf(':')), control: id
 const report = (security) => ({ report: { security } });
 
 /** A classed policy-2 run (node api: the approved pair specs; node impl: the implementation and a new admin route). */
-function secRun(t, behaviour = {}, { runners = ['added'], checks } = {}) {
+function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {} } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
@@ -63,7 +63,7 @@ function secRun(t, behaviour = {}, { runners = ['added'], checks } = {}) {
   const ids = cov.map(c => `${c.boundary}:${c.control}`);
   const extra = Object.fromEntries(runners.map(r => [r, tap(`spec/${r}.test.mjs`)]));
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { width: 1, testCommands: { unit: tap(SEC_SPEC), ...extra }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
+    config: { width: 1, testCommands: { unit: tap(SEC_SPEC), ...extra, ...commands }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
     behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, 'src/impl.txt') } },
@@ -874,6 +874,51 @@ test('C15 supervised: a control correction that changes nothing Blocks the ticke
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 80), `blocked: ${trail()}`);
+  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
+  assert.ok(!shipped(fx));
+});
+
+// ASTF-205: a mandatory scanner that cannot start never passes, and never parks the run on a bare gate refusal
+const scanned = { secrets: { command: 'scan' }, sca: { notApplicable: 'no dependency' }, sast: { command: 'unit' } };
+const scanRun = (t, cmd, behaviour = {}) => secRun(t, { ...quiet, ...behaviour }, { runners: [], checks: scanned, commands: { scan: { cmd, args: [] } } });
+const proveRuns = (S) => (S.events ?? []).filter((e) => e.type === 'GATE' && e.gate === 'prove').length;
+
+test('U1 supervised: a scanner missing from the host is named as the external prerequisite after bounded starts, and the proof runs by itself once it is installed', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = scanRun(t, 'astf205-scanner');
+  const bin = join(fx.root, 'bin');
+  mkdirSync(bin, { recursive: true });
+  fx.env.PATH = `${bin}:${fx.env.PATH ?? process.env.PATH}`;
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, tick, Jd, trail } = await supervise(t, fx);
+  const parked = () => trail().includes('proof_command_unavailable');
+  assert.ok(await until(parked, 30), `the missing tool is named: ${trail()}`);
+  assert.match(trail(), /astf205-scanner/);
+  const ran = proveRuns(fx.readState());
+  assert.equal(ran, 3, 'the first run and two retries');
+  await tick(); await tick();
+  assert.equal(proveRuns(fx.readState()), ran, 'nothing changed: not run again');
+  assert.ok(!shipped(fx));
+  assert.deepEqual(Jd().blocked, {});
+  writeFileSync(join(bin, 'astf205-scanner'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.ok(await until(() => shipped(fx)), `ships once the tool is there: ${trail()}`);
+});
+
+test('U2 supervised: a scanner script the repository lacks is corrected by the Factory, proved, and judged by the independent reviewer before SHIP_READY', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = scanRun(t, './spec/tools/scan', { unknown: { write: { 'spec/tools/scan': '#!/bin/sh\nexit 0\n' }, executable: ['spec/tools/scan'] } }); // a proof correction's brief names no NODE
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const S = fx.readState();
+  const d = S.deviations.find((x) => x.id.startsWith('proof-failure-'));
+  assert.ok(d, J(S.deviations));
+  assert.ok(S.review_chain.find((r) => r.kind === 'original').deviation_rows.some((r) => r.id === d.id), 'the reviewer judged the correction');
+});
+
+test('U3 supervised: a repository scanner nothing makes runnable never ships; the ticket is Blocked with the evidence', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = scanRun(t, './spec/tools/scan');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
   assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
   assert.ok(!shipped(fx));
 });
