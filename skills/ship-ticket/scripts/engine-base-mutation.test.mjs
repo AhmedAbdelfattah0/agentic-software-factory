@@ -28,7 +28,7 @@ export const BASE_MUTANTS = [
   { tag: 'B1', name: 'accessor: baseRef falls back to config.base (the pin is never read)', file: 'ship-ticket/scripts/engine-dag.mjs',
     from: "export const baseRef = (S) => (pinnedBaseOn(S) ? pinnedMergeBase(S) : S?.config?.base ?? 'HEAD');", to: "export const baseRef = (S) => (S?.config?.base ?? 'HEAD');" },
   { tag: 'B2', name: 'reassess: the local base branch comparison is dropped (AC1 silent)', file: 'ship-ticket/scripts/engine-base-read.mjs',
-    from: 'if (local !== undefined && local !== B.merge_base) return moved(local,', to: 'if (false) return moved(local,' },
+    from: '    if (lm) return moved(lm.observed,', to: '    if (false) return moved(lm.observed,' },
   // Both multi-URL guards at once (remoteIdentity, and remoteUrl since Round 1): either alone is an equivalent mutant.
   { tag: 'B3', name: 'several fetch URLs are accepted (the first is taken)', file: 'ship-ticket/scripts/remote-identity.mjs',
     from: "  if (urls.values.length > 1) return no('remote_ambiguous', `remote ${given} has", to: "  if (false) return no('remote_ambiguous', `remote ${given} has",
@@ -49,8 +49,8 @@ export const BASE_MUTANTS = [
     from: 'export function wellFormedBase(B) {\n', to: 'export function wellFormedBase(B) {\n  return true;\n' },
   { tag: 'B11', name: 'remoteIdentity: a foreign push URL is skipped when the fetch URL names no GitHub repository', file: 'ship-ticket/scripts/remote-identity.mjs',
     from: 'if (push !== null && push !== url && !(id && sameRepository(repositoryOf(push), id)))', to: 'if (push !== null && push !== url && id && !sameRepository(repositoryOf(push), id))' },
-  { tag: 'B12', name: 'init: a branch with no upstream is pinned', file: 'ship-ticket/scripts/engine-base-read.mjs',
-    from: "    if (authGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']).status !== 0)\n", to: '    if (false)\n' },
+  // B12 (init refused a ticket branch with no upstream) is retired with its guard (ASTF-135): nothing read the upstream, and the Factory's
+  // own workspaces (workspace.mjs) and publication (by refspec) never set one; run-engine-base.test.mjs pins that such a branch is pinned.
   { tag: 'B13', name: 'S.base: sha is not required to be a string (a coercible array or object passes the regexp)', file: 'ship-ticket/scripts/engine-base-read.mjs',
     from: "typeof B.sha === 'string' && SHA.test(B.sha)", to: 'SHA.test(B.sha)' },
   { tag: 'B14', name: 'S.base: merge_base is not required to be a string (a coercible array or object passes the regexp)', file: 'ship-ticket/scripts/engine-base-read.mjs',

@@ -378,9 +378,11 @@ export function bindContent(s, { oid = null } = {}) {
   if (oid !== null && h.head !== oid) return { ok: false, outcome: 'refused', code: 'publish_head_moved', reason: `HEAD is ${h.head}, not the adopted ${oid}` };
   const facts = { delta: h.delta.slice(0, 200) }; // a parked wait's wake key watches these paths
   if (!h.on_branch) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'publish_branch_mismatch', reason: `HEAD is not refs/heads/${s.branch}`, facts };
-  if (oid === null && h.head === s.merge_base) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet and there is nothing to commit', facts };
-  if (h.parents.length !== 1 || h.parents[0] !== s.merge_base)
-    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded merge base ${s.merge_base}`, facts };
+  if (oid === null && h.head === shipParent(s)) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet and there is nothing to commit', facts };
+  if (h.parents.length !== 1 || h.parents[0] !== shipParent(s))
+    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded ${s.parent ? `branch head ${s.parent} (on the merge base ${s.merge_base})` : `merge base ${s.merge_base}`}`, facts };
+  const badParent = parentRefusal(s); // ASTF-135: a merge-commit parent is accepted only with exactly the merge base's tree
+  if (badParent) return { ok: false, outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent, facts };
   if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
   // ASTF-155: the SHIP commit message becomes merge-commit text; a closing reference or Smart Commit command in it would close
   // or transition a ticket on push or merge (ASTF-132). Parked before the push (amend the unpushed message), refused after.
@@ -475,13 +477,21 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   if (!pre.ok) return { blocked: await J.block(t.key, 'publish_preconditions_unmet', `no publication: ${pre.reason}`) };
   const target = publishTarget(S, t);
   if (!target.ok) return { blocked: await J.block(t.key, 'publish_target_unbound', target.reason) };
-  const repo = ctx.repo(t), gen = `c${pre.candidate}`;
+  // ASTF-135: keyed by the succession generation too: a routine base move keeps the candidate id (the same delta on a new base), so
+  // without it the earlier generation's recorded commit, push and PR would be handed over again for a SHIP_READY that no longer holds
+  const g0 = Number.isSafeInteger(S.succession?.g) ? S.succession.g : 0;
+  const repo = ctx.repo(t), gen = `c${pre.candidate}${g0 > 0 ? `.g${g0}` : ''}`;
   const cur = (op) => { const g = publishGen(J, repo, t.key, op, gen); return { g, prior: J.op(opId(repo, t.key, op, g.gen)) }; };
   // passive telemetry of a wait or of consecutive launch failures, from the ONE record of the waiting op
   const telemetry = (o) => ({ ...(o?.wait ? { waits: { count: o.wait.count, cause: o.wait.cause, since: o.wait.since, last: o.wait.last_at } } : {}),
     ...(o?.failures ? { launch_failures: { count: o.failures, last: o.last_failure ?? null } } : {}) });
   // the content binding every child re-checks: the engine's candidate inputs (pinned merge base, S.pinned_exclusions only)
+  // ASTF-135: after a base move of a branch that already carried commits, the branch head is the generation's merge commit (its tree IS
+  // the merge base's): the SHIP commit sits on it, so the branch stays a fast-forward of what was pushed. Every child re-checks it.
+  const genHead = (S.succession?.generations ?? []).at(-1)?.git?.new_head;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
+    ...(typeof genHead === 'string' && OID.test(genHead) && genHead !== target.merge_base ? { parent: genHead } : {}),
+    base_ref: target.base, // ASTF-135: every child re-reads the base before each remote write (a moved base never gets published on)
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
   // a new op, or the SAME op again after a wait (launch acts on an existing op at intent with no pid: same id, same files)
@@ -519,8 +529,13 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     // the body is deterministic for this candidate (a re-run rebuilds the same bytes) and its digest is in the intent: the PR
     // is adopted or recorded only when its body is this one (ASTF-155 "verified body")
     const body = publishBody(t, pre, target, S, planText);
+    // ASTF-135: the ONE PR an earlier generation of this ticket published (on this branch and base) is reused: the fast-forward push moved
+    // its head to this commit, and its body is brought to this generation's evidence (never another PR's, never a second PR)
+    const reuse = Object.values(J.doc.ops).filter((o) => o.ticket === t.key && o.op === 'pr' && o.op_id !== opId(repo, t.key, 'pr', g.gen) && o.result?.outcome === 'published'
+      && Number.isSafeInteger(o.result.number)).at(-1)?.result.number;
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
-      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body) }, body);
+      branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body), ...(reuse !== undefined ? { reuse } : {}),
+      base_ref: target.base, merge_base: target.merge_base }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
   // published: the record is handed to the merge step (PR-6b merge-ops.mjs mergeStep), which writes the ship-ready record with it
@@ -671,6 +686,19 @@ function remoteRef(s, url) {
   return parseLsRemote(r.stdout, ref);
 }
 
+/**
+ * ASTF-135: the remote base is read again right before each remote write (push, PR create or edit). Moved from the
+ * run's merge base, or unreadable -> a no-effect WAIT (no act marker): the supervisor's base re-validation recovers the drift first.
+ */
+function baseWait(s, url) {
+  if (typeof s.base_ref !== 'string') return null;
+  const ref = `refs/heads/${s.base_ref}`;
+  const r = git(s.worktree, ['ls-remote', '--', url, ref]);
+  const p = r.status === 0 ? parseLsRemote(r.stdout, ref) : { state: 'unavailable' };
+  if (p.state !== 'present') return { outcome: 'waiting', code: 'base_unreadable', reason: `the base ${s.base_ref} could not be read before the write (${p.state})` };
+  return p.oid === s.merge_base ? null : { outcome: 'waiting', code: 'base_moved', reason: `the base ${s.base_ref} is at ${p.oid}, the run is on ${s.merge_base}: the run follows it before anything is written` };
+}
+
 function pushChild(mode, s) {
   const rc = checkRemote(s);
   if (!rc.ok) return mode === 'probe' ? { outcome: 'inconclusive', code: rc.code } : { outcome: 'refused', code: rc.code, reason: rc.reason };
@@ -693,7 +721,7 @@ function pushChild(mode, s) {
     if (anc.status === 1 || !known) return { outcome: 'refused', code: 'push_requires_force', reason: `refs/heads/${s.branch} on ${s.identity} is ${before.oid}, not an ancestor of ${s.oid}: a non-force push cannot publish it, and force needs explicit owner authority` };
     if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
   } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
-  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long)
+  const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long); ASTF-135: and the base
   if (late) return late;
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
   // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
@@ -741,13 +769,27 @@ function prChild(mode, s) {
   const l = listPrs(s);
   if (!l.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
   listed = l.prs;
-  const v = movedPr(l.prs) ?? verdict(matchPrs(l.prs, target));
+  const m0 = matchPrs(l.prs, target);
+  const v = movedPr(l.prs) ?? verdict(m0);
+  // ASTF-135: the PR an earlier generation of THIS ticket published (s.reuse), now on the pushed head (the fast-forward moved it), keeps
+  // its number: its body becomes this generation's evidence body, then it is verified like a created one. No other PR is ever edited.
+  if (v?.code === 'pr_body_mismatch' && m0.kind === 'one' && Number.isSafeInteger(s.reuse) && m0.pr.number === s.reuse) {
+    const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the edit; ASTF-135: and the base
+    if (late) return late;
+    writeDurable(s.act_file, { op: 'pr', edit: s.reuse, repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
+    const e = gh(['pr', 'edit', String(s.reuse), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', s.body_file], s.worktree);
+    const after = listPrs(s);
+    if (after.ok) listed = after.prs;
+    const m = after.ok ? matchPrs(after.prs, { ...target, number: s.reuse }) : { kind: 'none' };
+    if (m.kind === 'one' && bodyOk(m)) return { outcome: 'done', facts: { number: m.pr.number, url: m.pr.url, body_sha256: s.body_sha256 ?? null, reused: true } };
+    return { outcome: 'ambiguous', reason: `pr edit exit ${e.status ?? e.error}; the PR list ${after.ok ? `shows ${m.kind}` : 'was unavailable'}` };
+  }
   if (v) return v;
   // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW
   const p2 = remoteRef(s, rc.url);
   if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
   if (p2.state !== 'present') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${p2.state}` };
-  const late = actProofRefusal(s); // B59: re-read IMMEDIATELY before the create
+  const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the create; ASTF-135: and the base
   if (late) return late;
   writeDurable(s.act_file, { op: 'pr', repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
   const c = gh(['pr', 'create', '--repo', `github.com/${s.owner}/${s.repo}`, '--head', s.branch, '--base', s.base, `--title=${s.title}`, '--body-file', s.body_file], s.worktree);
@@ -784,7 +826,7 @@ function approvedPlan(t, S) {
  * index lock, entries nobody staged move to the commit, other staged work is kept, and a staged entry that conflicts refuses the whole
  * update with nothing written. The work tree is never touched. `dry` only asks whether it would succeed.
  */
-const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.merge_base, oid], 60000);
+const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.parent ?? s.merge_base, oid], 60000);
 
 /**
  * The record that an index update is PENDING: the commit's id and what the index staged then, in this work tree's Git directory, written
@@ -800,12 +842,27 @@ function stagedDigest(s) {
   const r = spawnSync('git', ['-C', s.worktree, 'ls-files', '-s', '-v', '-z'], { env: CHILD_ENV(), timeout: 60000, maxBuffer: 1024 * 1024 * 1024 }); // a large repository's whole listing
   return r.status === 0 ? createHash('sha256').update(r.stdout).digest('hex') : null;
 }
+/**
+ * ASTF-135: the commit the SHIP commit sits on. The recorded merge base, or (spec `parent`) the branch head a routine base move made on a
+ * branch that already carried commits: a commit that descends from the merge base and has EXACTLY its tree (no content of its own), so
+ * the candidate measured from the merge base is unchanged and the branch stays a fast-forward. Anything else is not a parent.
+ */
+const shipParent = (s) => s.parent ?? s.merge_base;
+function parentRefusal(s) {
+  if (s.parent === undefined || s.parent === s.merge_base) return null;
+  if (!OID.test(s.parent ?? '')) return 'the recorded branch head is not a commit id';
+  const tree = (c) => git(s.worktree, ['rev-parse', '--verify', '--quiet', `${c}^{tree}`], 30000).stdout.trim();
+  if (git(s.worktree, ['merge-base', '--is-ancestor', s.merge_base, s.parent], 30000).status !== 0) return `the branch head ${s.parent} does not descend from the merge base ${s.merge_base}`;
+  const a = tree(s.parent), b = tree(s.merge_base);
+  return a && a === b ? null : `the branch head ${s.parent} carries content of its own (its tree is not the merge base's): never a SHIP commit parent`;
+}
+
 /** A crash (or a failed index update) after the branch moved leaves the index lagging HEAD: brought forward the same way. */
 function healIndex(s, h) {
   const marker = pendingIndex(s);
   let oid, staged;
   try { [oid, staged] = readFileSync(marker, 'utf8').trim().split(' '); } catch { return; }
-  if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== s.merge_base) return;
+  if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== shipParent(s)) return;
   const now = stagedDigest(s);
   if (!now) return; // unreadable: nothing is known, the record stays
   if (now !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
@@ -942,11 +999,13 @@ function attributeDrift(s, tree) {
 function createCommit(s) {
   const h = headFacts(s.worktree, s.branch, s.exclusions);
   if (h.ok && h.on_branch) healIndex(s, h);
-  if (!h.ok || !h.on_branch || h.head !== s.merge_base || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
+  if (!h.ok || !h.on_branch || h.head !== shipParent(s) || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
   const facts = { delta: h.delta.slice(0, 200) };
   const park = (code, reason) => ({ outcome: 'parked', code, reason, facts });
   const gone = liveRefusal(s); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
   if (gone) return gone;
+  const badParent = parentRefusal(s); // ASTF-135: a merge-commit parent only with exactly the merge base's tree
+  if (badParent) return { outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent };
   const candidate = () => { try { return baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { return { reason: e.message }; } };
   const same = (c) => c?.candidate_id === s.candidate;
   const first = candidate();
@@ -956,7 +1015,7 @@ function createCommit(s) {
   try {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
     const g = (args, timeout = 60000) => authGit(s.worktree, args, { timeout, env });
-    if (g(['read-tree', s.merge_base]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
+    if (g(['read-tree', shipParent(s)]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
     // core.fileMode=false: the exec bit lives only in the index (`update-index --chmod`), so the real index's modes are the reviewed ones
     if (git(s.worktree, ['config', '--bool', 'core.fileMode'], 30000).stdout.trim() === 'false') {
       const modes = (r) => new Map(r.stdout.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, 6)]));
@@ -987,7 +1046,7 @@ function createCommit(s) {
     const message = readFileSync(msgFile, 'utf8');
     if (!message.trim()) return park('commit_hook_failed', 'a commit-message hook left the message empty: nothing is committed');
     if (!same(candidate())) return park('awaiting_commit', 'the work tree changed during the commit hooks: nothing is committed');
-    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', s.merge_base, '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
+    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', shipParent(s), '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
     const oid = made.stdout.trim();
     if (made.status !== 0 || !OID.test(oid)) return park('commit_failed', `git commit-tree failed: ${String(made.stderr).trim().slice(0, 300)}`);
     // HEAD must still be this branch and the index must accept the commit BEFORE the ref moves (a held index lock, or staged content that
@@ -1002,7 +1061,7 @@ function createCommit(s) {
     const before = stagedDigest(s);
     if (!before) return park('commit_failed', 'the index could not be read: nothing is committed');
     try { writeFileSync(marker, `${oid} ${before}\n`, { flush: true }); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
-    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, s.merge_base], 30000);
+    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, shipParent(s)], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
     if (on.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the commit was made, but the work tree left ${s.branch}: its index is not written`);
