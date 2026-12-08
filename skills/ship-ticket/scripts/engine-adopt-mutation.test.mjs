@@ -76,7 +76,7 @@ export const ADOPT_MUTANTS = [
   { tag: 'D24', test: PURE, name: 'an unknowable group probe taken as proof that a legacy attempt is gone', file: ADOPT,
     from: '    if (alive === false) proven.push(', to: '    if (alive !== true) proven.push(' },
   { tag: 'D25', test: PURE, name: 'a legacy attempt with no recorded process group (pid null) taken as gone', file: ADOPT,
-    from: '    if (!Number.isInteger(pgid) || pgid <= 0) { unproven.push(', to: '    if (false) { unproven.push(' },
+    from: '    if (!probeable(pgid)) { unproven.push(', to: '    if (false) { unproven.push(' },
   { tag: 'D26', test: PURE, name: 'the retire record\'s proof ignored (a retired legacy run is a live source forever)', file: ADOPT,
     from: '  const live = liveAttempts(S, proven);', to: '  const live = liveAttempts(S);' },
   { tag: 'D27', test: PURE, name: 'a LIVE attempt of a legacy state left out of the proof (retire points a state load refuses at resume)', file: ADOPT,
