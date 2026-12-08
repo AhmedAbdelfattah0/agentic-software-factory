@@ -203,13 +203,60 @@ export function pinRuntime(repoRoot, skillDir, skillCommit, expected = null) {
   return { digest: `sha256:${hex}`, dir };
 }
 
+const catalogOf = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+const catalogPathOf = (repoRoot, ticket, digest) => join(dirname(runtimeRoot(repoRoot)), 'catalogs', ticket, `${digest.slice(7)}.json`);
+const isTicket = (t) => typeof t === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(t);
+const isDigest = (d) => typeof d === 'string' && /^sha256:[0-9a-f]{64}$/.test(d);
+const holds = (file, digest) => { try { return lstatSync(file).isFile() && catalogOf(readFileSync(file)) === digest; } catch { return false; } };
+
+/** The bytes of the control catalog `digest` retained for `ticket` (never another ticket's), or null (ASTF-197). */
+export function storedCatalog(repoRoot, ticket, digest) {
+  if (!isDigest(digest) || !isTicket(ticket)) return null;
+  let file;
+  try { file = catalogPathOf(repoRoot, ticket, digest); } catch { return null; }
+  return holds(file, digest) ? file : null;
+}
+
+/**
+ * ASTF-197 (BRD 6.2, 7.1, 7.4): a plan is approved against one control catalog, so an installed update before `init` must neither
+ * change what the run proves nor ask for a new approval. At `init`, the installed engine keeps the approved bytes, found by their
+ * digest alone in a pinned runtime of this repository or in the git history of the installed library. Nothing else can be chosen,
+ * and `init` still binds the digest to the approved narrative. Bytes that exist nowhere: init refuses as before.
+ */
+export function retainCatalog(repoRoot, ticket, skillDir, dagFile) {
+  let want;
+  try { want = JSON.parse(readRegular(dagFile, { follow: true }))?.config?.catalogDigest; } catch { return; }
+  if (!isDigest(want) || !isTicket(ticket) || storedCatalog(repoRoot, ticket, want)) return;
+  const vapt = join(dirname(skillDir), 'vapt');
+  if (holds(join(vapt, 'controls.json'), want)) return;
+  const root = runtimeRoot(repoRoot);
+  let bytes = null, names = [];
+  try { names = readdirSync(root).filter((n) => HEX.test(n)).sort(); } catch { /* no run pinned yet */ }
+  const pinned = names.map((n) => join(root, n, 'vapt', 'controls.json')).find((f) => holds(f, want));
+  if (pinned) bytes = readFileSync(pinned);
+  else {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+    const git = (...args) => spawnSync('git', args, { cwd: vapt, env, timeout: 15000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+    const log = git('log', '--format=%H', '--', 'controls.json');
+    for (const commit of log.status === 0 ? log.stdout.toString().split('\n').filter(Boolean) : []) {
+      const blob = git('cat-file', 'blob', `${commit}:./controls.json`);
+      if (blob.status === 0 && catalogOf(blob.stdout) === want) { bytes = blob.stdout; break; }
+    }
+  }
+  if (!bytes) return;
+  const file = catalogPathOf(repoRoot, ticket, want);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(`${file}.${process.pid}`, bytes);
+  renameSync(`${file}.${process.pid}`, file);
+}
+
 /** `--repo` and `--ticket` of a run-engine argv (flag/value pairs after the command and, for `gate`, its kind). */
 function argvContext(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === 'gate') rest.shift();
   const flags = {};
   for (let i = 0; i + 1 < rest.length; i += 2) if (rest[i]?.startsWith('--') && !Object.hasOwn(flags, rest[i])) flags[rest[i]] = rest[i + 1];
-  return { cmd, repo: flags['--repo'], ticket: flags['--ticket'] };
+  return { cmd, repo: flags['--repo'], ticket: flags['--ticket'], dag: flags['--dag'] };
 }
 
 const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
@@ -379,13 +426,14 @@ export const isSelf = (pinnedDir, selfUrl) => real(pinnedDir) === real(skillDirO
  * can still be copied out.
  */
 export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write(m), skillCommit = () => 'unknown' } = {}) {
-  const { cmd, repo, ticket } = argvContext(argv);
+  const { cmd, repo, ticket, dag: dagFile } = argvContext(argv);
   const entry = (d) => pathToFileURL(join(d, 'scripts', 'run-engine.mjs')).href;
   if (!cmd || UNPINNED.has(cmd) || typeof repo !== 'string' || typeof ticket !== 'string') return null;
   if (cmd === 'init') {
     let pin;
     try {
       const self = skillDirOf(selfUrl);
+      if (typeof dagFile === 'string') try { retainCatalog(resolve(repo), ticket, self, resolve(dagFile)); } catch { /* init refuses catalog_unavailable */ }
       pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')), ownDigest(selfUrl));
     } catch (e) {
       if (e?.code === 'runtime_source_changed') throw e;

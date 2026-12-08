@@ -5,9 +5,9 @@
  * routing and adapter code; it is not a writer and `dispatch` still refuses REVIEW.
  *
  * Provider adapters use only flags verified against the installed CLIs
- * (Claude Code 2.1.339, Codex CLI 0.166.0):
+ * (Claude Code 2.1.339, Codex CLI 0.173.0):
  *   claude -p --output-format json --no-session-persistence --permission-mode <m> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]
- *   codex exec --json --ephemeral -s <sandbox> [-m <id>] -        (prompt on stdin)
+ *   codex exec --json --ephemeral -s <sandbox> --disable apps --disable plugins [-m <id>] -        (prompt on stdin)
  * Gemini and Antigravity were not installed to verify; they run only from an
  * explicit trusted executable + argument template, with no model injection and
  * no usage parsing.
@@ -287,7 +287,8 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     if (config.args !== undefined || config.executable !== undefined) fail('codex adapter builds its own verified arguments');
     if (!CODEX_SANDBOXES.has(sandbox)) fail('unsupported codex sandbox');
     executable = 'codex';
-    args = ['exec', '--json', '--ephemeral', '-s', sandbox, ...(model ? ['-m', model] : []), '-'];
+    // ASTF-202: with the isolated CODEX_HOME of childEnv; the account's connectors and remote plugins are personal MCP servers too
+    args = ['exec', '--json', '--ephemeral', '-s', sandbox, '--disable', 'apps', '--disable', 'plugins', ...(model ? ['-m', model] : []), '-'];
   } else {
     // Unverified providers: trusted template only, never model injection.
     if (typeof config.executable !== 'string' || !/^[A-Za-z0-9_.\/:\\ -]{1,512}$/.test(config.executable))
