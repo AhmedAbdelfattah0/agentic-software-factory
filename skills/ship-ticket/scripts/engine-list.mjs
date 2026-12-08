@@ -107,7 +107,8 @@ function row({ ticket, state, marker }) {
       : !S ? ['not_started', 'approved, the engine has not started it']
         : [live ? 'interrupted_or_running' : 'unfinished', `${engineStage(S)}${live ? `; an operation (${word(live.op) ?? 'unknown'}) was started and its result is not collected yet` : ''}`];
   const manifest = typeof mine?.manifest_path === 'string' ? mine.manifest_path : null;
-  return { ...base, status, summary: `${ticket}: ${text}`, resume: manifest ? resumeCommand(manifest, m.journal) : null };
+  // ASTF-173: a run no supervisor manages has no resume command; it is taken over in place by a manifest (read-only hint)
+  return { ...base, status, summary: `${ticket}: ${text}`, resume: manifest ? resumeCommand(manifest, m.journal) : null, ...(S && !m ? { take_over: 'not supervised: take it over in place with a one-ticket manifest (ship-ticket SKILL.md "Resume")' } : {}) };
 }
 
 /** `run-engine.mjs list --repo <dir>`. */

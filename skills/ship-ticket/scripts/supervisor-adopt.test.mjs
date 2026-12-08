@@ -14,6 +14,7 @@ import { fixture, withOrigin, primaryReview, secondOpinion, BEGIN, END, narrativ
 import { prepareWorkspace } from './workspace.mjs';
 import { resolvePinned, isSelf } from './engine-runtime.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { listRuns } from './engine-list.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { verifyWave, adoptionProblem, checkPlanBinding } from './wave.mjs';
 import { RECOVERY_DEFAULTS_CUTOFF } from './lib/red-environment.mjs';
@@ -324,6 +325,9 @@ test('ASTF-173 an attempt an earlier boot left `launched` is settled by the engi
 
 test('ASTF-173 the take-over binding: every condition is needed, each alone refuses it; a plan approved after the cutoff, or with any wave line, never uses it', { skip: SKIP, timeout: 900000 }, async (t) => {
   const h = await adoptedRun(t, { removed: false, moved: false });
+  // `run-engine list` names such a run without a resume command, with the take-over hint (read-only)
+  const listed = listRuns({ repoRoot: h.wt }).runs.find((r) => r.ticket === 'T-1');
+  assert.deepEqual([listed?.resume, /take it over in place/.test(listed?.take_over ?? '')], [null, true], JSON.stringify(listed));
   const verify = (manifest = {}) => verifyWave(writeManifest(h, manifest));
   const base = verify();
   assert.equal(base.ok, true, JSON.stringify(base));
