@@ -3063,7 +3063,9 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
           try { u = await withJournal(paths, waveId, async (J) => { const x = unsaid(J.doc); if (x.fresh.length) await J.commit(); return x; }, { hooks: depsIn.hooks }); break; }
           catch (e) {
             if (left > 0 && e?.code === 'journal_busy') { await delay(200); continue; }
-            note(seen.ids); throw e; // not recorded as told: still new to the caller (said twice is better than never)
+            // mid-run it is announced on a later pass; only at the end of `run` is it still returned as new (twice is better than never)
+            if (stopped) note(seen.ids);
+            throw e;
           }
         }
         note(u.ids);
