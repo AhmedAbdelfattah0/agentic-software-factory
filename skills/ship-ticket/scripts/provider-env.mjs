@@ -4,7 +4,7 @@
  * .cmd/.bat shim resolution. Moved out of carrier.mjs unchanged (re-exported there). Node built-ins only.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -77,32 +77,54 @@ export function claudeRoleArgs(readOnly, billing, env = process.env, platform = 
   return readOnly ? [...args, '--tools', 'Read,Grep,Glob'] : args;
 }
 
-/** Whether the repository holding `workdir` has Codex rules of its own. */
-function repositoryRules(workdir) {
-  for (let d = workdir; d; d = dirname(d)) {
-    if (existsSync(join(d, '.codex', 'rules'))) return true;
+/** The text of every `.rules` file of one rules folder. */
+function rulesIn(dir) {
+  let names = [];
+  try { names = readdirSync(dir); } catch { return ''; }
+  return names.filter((n) => n.endsWith('.rules')).map((n) => readOwn(join(dir, n)) ?? '').join('\n');
+}
+const RESTRICTS = /["'](forbidden|prompt)["']/g;
+
+/**
+ * Codex takes `.rules` files all or none. An `allow` rule of the person's runs its command outside the sandbox, and a
+ * repository's restrictions must never be dropped silently: `--ignore-rules` where only the first is at stake, a refusal
+ * where both are. A read-only agent loads no repository rules at all (it ignores the config that records their trust).
+ */
+function codexRuleArgs(readOnly, codexHome, workdir) {
+  let restricted = false;
+  let d = null;
+  try { d = workdir && realpathSync(workdir); } catch { /* no such folder: the launch itself refuses it */ }
+  for (; d; d = dirname(d)) {
+    restricted ||= RESTRICTS.test(rulesIn(join(d, '.codex', 'rules')));
+    RESTRICTS.lastIndex = 0;
     if (existsSync(join(d, '.git')) || d === dirname(d)) break;
   }
-  return false;
+  const own = codexHome ? rulesIn(join(codexHome, 'rules')) : '';
+  const allows = (own.match(/_rule\s*\(/g)?.length ?? 0) > (own.match(RESTRICTS)?.length ?? 0); // a rule that restricts nothing allows
+  if (restricted && (readOnly || allows))
+    fail('codex: this repository has restricting .codex rules that cannot apply to this agent' + (readOnly ? ' (read-only)' : ' without also applying your allow rules') + '; use another route');
+  return readOnly || allows ? ['--ignore-rules'] : [];
 }
+
+/** Codex reads only the first 32 KiB of a repository's instructions unless told otherwise. */
+const WHOLE_DOC = ['-c', 'project_doc_max_bytes=1048576'];
 
 /**
  * The arguments of a codex agent's role, placed after `exec`. A read-only agent ignores the person's config.toml (MCP servers,
- * which run outside the sandbox), the account's connectors and plugins, and every `.rules` file (an allow rule runs its
- * command outside the sandbox; the read-only sandbox already refuses what a forbid rule would). It keeps only where their
- * sign-in is stored. A builder keeps all of their environment; Codex's own reviewer approves its MCP calls and no request
- * to leave the sandbox is granted. It ignores `.rules` only where the repository has none, so a repository's restrictions
- * are never dropped.
+ * which run outside the sandbox), the account's connectors and plugins, and `.rules` files; it keeps only where their sign-in
+ * is stored. A builder keeps their environment; Codex's own reviewer approves its MCP calls and no approval request to leave
+ * the sandbox is granted.
  */
 export function codexRoleArgs(readOnly, billing, env = process.env, workdir = null) {
+  const dir = env.CODEX_HOME || (homeOf(env) && join(homeOf(env), '.codex'));
+  const rules = codexRuleArgs(readOnly, dir, workdir);
   if (readOnly) {
-    const dir = env.CODEX_HOME || (homeOf(env) && join(homeOf(env), '.codex'));
     const top = (dir && readOwn(join(dir, 'config.toml')))?.split(/^\s*\[/m)[0] ?? '';
     const store = /^\s*cli_auth_credentials_store\s*=\s*["']([a-z]+)["']/m.exec(top)?.[1];
-    return ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', ...(store ? ['-c', `cli_auth_credentials_store=${store}`] : [])];
+    return ['--ignore-user-config', ...rules, '--disable', 'apps', '--disable', 'plugins', ...WHOLE_DOC, ...(store ? ['-c', `cli_auth_credentials_store=${store}`] : [])];
   }
   const granular = ['mcp_elicitations=true', 'sandbox_approval=false', 'rules=false', 'skill_approval=false', 'request_permissions=false'];
-  return [...(repositoryRules(workdir) ? [] : ['--ignore-rules']), ...[...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
+  return [...rules, ...WHOLE_DOC, ...[...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
     ...(billing === 'subscription' ? ['model_provider=openai'] : [])].flatMap((c) => ['-c', c])];
 }
 

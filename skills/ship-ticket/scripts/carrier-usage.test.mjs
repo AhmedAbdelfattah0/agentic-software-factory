@@ -67,7 +67,7 @@ test('PR-5 prepareAgentTask: a read-only REVIEW-phase task (review legs, RCA) ro
   assert.throws(() => prepareAgentTask(task({ provider: 'gemini', executable: 'gemini', args: ['x'] })), /strong tier requires modelMap.strong/);
   // codex: always the read-only sandbox, whatever the config says
   const x = prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', ...codexRoleArgs(true, 'subscription'), '-m', 'gpt-x', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', ...codexRoleArgs(true, 'subscription', process.env, fx.repo), '-m', 'gpt-x', '-']);
   assert.throws(() => prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' }, sandbox: 'workspace-write' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ permissionMode: 'acceptEdits' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ phase: 'BUILD' })), /REVIEW/);

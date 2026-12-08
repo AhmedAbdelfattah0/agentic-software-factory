@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,19 +23,30 @@ test('claude: a builder keeps the person\'s environment, may not deliver and run
   assert.deepEqual(claudeRoleArgs(true, 'subscription', {}, 'linux'), ['--setting-sources', 'project', '--strict-mcp-config', '--tools', 'Read,Grep,Glob']);
 });
 
-test('codex: a reviewer runs without the person\'s config or rules; a builder keeps their environment and any repository rules', (t) => {
+test('codex: a reviewer runs without the person\'s config; a builder keeps their environment; both read the whole instructions', (t) => {
   const d = tmp(t);
   mkdirSync(join(d, '.codex'));
   writeFileSync(join(d, '.codex', 'config.toml'), 'model = "mine"\ncli_auth_credentials_store = "keyring"\n[profiles.x]\ncli_auth_credentials_store = "file"\n');
-  assert.deepEqual(codexRoleArgs(true, 'subscription', { HOME: d }), ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', '-c', 'cli_auth_credentials_store=keyring']);
-  const repo = join(d, 'repo'), ruled = join(d, 'ruled');
-  mkdirSync(join(repo, '.git'), { recursive: true });
-  mkdirSync(join(ruled, '.git'), { recursive: true });
-  mkdirSync(join(ruled, '.codex', 'rules'), { recursive: true });
-  const builder = codexRoleArgs(false, 'subscription', { HOME: d }, repo).join(' ');
-  assert.ok(builder.startsWith('--ignore-rules ') && !builder.includes('--ignore-user-config') && !builder.includes('--disable'));
+  assert.deepEqual(codexRoleArgs(true, 'subscription', { HOME: d }), ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', '-c', 'project_doc_max_bytes=1048576', '-c', 'cli_auth_credentials_store=keyring']);
+  const builder = codexRoleArgs(false, 'subscription', { HOME: d }).join(' ');
+  assert.ok(builder.startsWith('-c project_doc_max_bytes=1048576 ') && !builder.includes('--ignore') && !builder.includes('--disable'));
   for (const c of ['approval_policy.granular.mcp_elicitations=true', 'approval_policy.granular.sandbox_approval=false', 'approval_policy.granular.rules=false', 'approval_policy.granular.request_permissions=false', 'approvals_reviewer=auto_review', 'model_provider=openai']) assert.ok(builder.includes(c), c);
-  assert.ok(!codexRoleArgs(false, 'subscription', { HOME: d }, ruled).includes('--ignore-rules'), 'a repository restriction is never dropped');
+});
+
+test('codex rules: an allow rule never escapes the sandbox and a repository restriction is never dropped silently', (t) => {
+  const d = tmp(t), repo = join(d, 'repo'), nested = join(repo, 'packages', 'api');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(nested, { recursive: true });
+  const person = (rules) => { const home = join(d, `p${Math.random()}`); mkdirSync(join(home, '.codex', 'rules'), { recursive: true }); writeFileSync(join(home, '.codex', 'rules', 'a.rules'), rules); return { HOME: home }; };
+  const allows = person('prefix_rule(pattern=["git", "push"], decision="allow")\nprefix_rule(pattern=["rm"], decision="forbidden")\n');
+  const bare = person('prefix_rule(pattern=["git", "push"])\n'), forbids = person('prefix_rule(pattern=["rm"], decision="forbidden")\n');
+  const ignores = (readOnly, env, dir) => codexRoleArgs(readOnly, 'subscription', env, dir).includes('--ignore-rules');
+  assert.deepEqual([ignores(false, allows, nested), ignores(false, bare, nested), ignores(false, forbids, nested), ignores(true, forbids, nested)], [true, true, false, true]);
+  mkdirSync(join(repo, '.codex', 'rules'), { recursive: true });
+  writeFileSync(join(repo, '.codex', 'rules', 'r.rules'), 'prefix_rule(pattern=["terraform"], decision="forbidden")\n');
+  assert.equal(ignores(false, forbids, nested), false, 'nothing of the person\'s can escape: every rule applies');
+  for (const [readOnly, env] of [[false, allows], [false, bare], [true, forbids]]) assert.throws(() => codexRoleArgs(readOnly, 'subscription', env, nested), /restricting \.codex rules/);
+  if (process.platform !== 'win32') { symlinkSync(nested, join(d, 'link')); assert.throws(() => codexRoleArgs(false, 'subscription', allows, join(d, 'link')), /restricting/); }
 });
 
 test('no routed agent gets a separate Codex home; a claude one gets no advisor and no auto memory', () => {
@@ -56,7 +67,7 @@ test('a codex relay\'s model run gets the reviewer limits, its probes do not, an
   assert.equal(r.status, 0, r.stderr);
   const [version, , exec, path] = readFileSync(seen, 'utf8').split('\n');
   assert.equal(version, '--version');
-  assert.equal(exec, 'exec --ignore-user-config --ignore-rules --disable apps --disable plugins -s read-only resume id');
+  assert.equal(exec, 'exec --ignore-user-config --ignore-rules --disable apps --disable plugins -c project_doc_max_bytes=1048576 -s read-only resume id');
   assert.ok(!path.includes('ship-ticket-codex-'));
   assert.deepEqual(codexArgs(['login', 'status'], {}), ['login', 'status']);
 });

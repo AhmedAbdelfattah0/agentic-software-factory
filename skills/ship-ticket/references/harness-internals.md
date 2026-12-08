@@ -56,17 +56,23 @@ headless agent CLI that this harness relies on.
 
   | Role | Claude | Codex |
   |---|---|---|
-  | Builder | user and project settings; deny `git commit` and `git push`; no fallback model or model alias | their config; Codex's auto reviewer approves MCP calls; no request to leave the sandbox is granted; `.rules` ignored only where the repository has none; provider pinned under subscription |
-  | Reviewer, challenger | project settings only, no MCP, only Read/Grep/Glob | read-only, their `config.toml` and every `.rules` file ignored, no account apps or plugins |
+  | Builder | user and project settings; deny `git commit` and `git push`; no fallback model or model alias | their config; Codex's auto reviewer approves MCP calls; no approval request to leave the sandbox is granted; `.rules` as below; provider pinned under subscription |
+  | Reviewer, challenger | project settings only, no MCP, only Read/Grep/Glob | read-only, their `config.toml` and `.rules` files ignored, no account apps or plugins |
 
   Every Claude agent runs without the advisor tool (a second model would answer) and without auto memory (one agent's
-  conclusions would reach the next). Limits, none of them a boundary to rely on:
+  conclusions would reach the next). Codex agents read the repository's instructions whole.
+
+  Codex takes `.rules` files all or none. Your `allow` rules run their commands outside the sandbox, so they are ignored; a
+  repository's restricting rules are never dropped silently: where a builder cannot have one without the other, or a
+  read-only agent would lose them, the Codex dispatch is refused with that reason (use another route).
+
+  Limits, none of them a boundary to rely on:
   - The deny rules match the plain commands only. Delivery is the engine's: ownership is checked from the work-tree diff, and
     review and publication bind the candidate.
   - A Claude builder has no OS sandbox (unchanged): Auto Mode is its control for writes outside the work tree, which the
     ownership check does not see.
-  - In a repository with its own `.codex/rules`, a Codex builder applies the person's rules too, their `allow` rules
-    included, as when they run Codex there themselves.
+  - A Claude builder runs your hooks and MCP servers, as when you run Claude yourself: they act outside the work tree
+    without the ownership check seeing it.
   - A Codex builder has network only if the person's config grants it to the sandbox. A Codex reviewer under API billing
     cannot use a custom `model_provider`.
 - A read-only counterpart the host launches itself (a PLAN or REVIEW delegate relay, or `codex exec`) goes through
