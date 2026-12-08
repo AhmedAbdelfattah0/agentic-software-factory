@@ -31,7 +31,7 @@ import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-
 import { tick, failedRounds } from './supervisor.mjs';
 import { findingRecurrence } from './gate.mjs';
 import { MAX_PROBES } from './supervisor-journal.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, readState } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, readState, unswept } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -153,13 +153,13 @@ async function waitLive(dir) {
   }
 }
 /** `n` ticks, recording how many NEW ops each tick created per ticket (the pacing evidence). */
-async function ticks(dir, n) {
+async function ticks(dir, n, over = {}) {
   const perTick = [];
   let out;
   for (let i = 0; i < n; i++) {
     await waitLive(dir);
     const before = new Set(Object.keys(journal(dir)?.ops ?? {}));
-    out = (await tick(opts(dir), worldDeps(dir))).out;
+    out = (await tick(opts(dir), worldDeps(dir, over))).out;
     perTick.push(Object.values(journal(dir).ops).filter(o => !before.has(o.op_id)));
   }
   await waitLive(dir);
@@ -191,7 +191,7 @@ test('C5b: two failed review rounds on one finding take the RCA path (no third r
 
 test('C6: a drive whose process group never quiesces is re-probed past MAX_PROBES, counted, never Blocked, and nothing is launched beside it', { skip: SKIP, timeout: 300000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }]);
-  const { J } = await ticks(dir, MAX_PROBES + 5);
+  const { J } = await ticks(dir, MAX_PROBES + 5, { startLauncher: unswept });
   const ops = Object.values(J.ops).filter(o => o.ticket === 'T1');
   assert.equal(ops.length, 1, `nothing replayed or launched beside the unsettled op: ${ops.map(o => o.op_id)}`);
   assert.notEqual(ops[0].state, 'recorded');

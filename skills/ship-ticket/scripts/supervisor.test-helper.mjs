@@ -22,7 +22,7 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { groupAlive } from './engine-io.mjs';
+import { groupAlive, startLauncher } from './engine-io.mjs';
 import { tick, sweep, admittedCommand, HOST_ADMIT } from './supervisor.mjs';
 import { manifestDigest } from './wave.mjs';
 
@@ -218,6 +218,8 @@ function fakeNext(dir, t) {
 }
 
 /** Deps of a supervisor over world `dir`; `over` replaces any of them. */
+/** ASTF-198: a launcher that could not sweep (an unreadable process table): what the supervisor does with a leftover it cannot own. */
+export const unswept = (a) => startLauncher({ ...a, spec: { ...a.spec, sweep: false } });
 export function worldDeps(dir, over = {}) {
   const manifestPath = join(dir, 'manifest.json');
   const text = readFileSync(manifestPath, 'utf8');

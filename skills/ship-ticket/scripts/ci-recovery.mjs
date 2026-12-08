@@ -239,12 +239,13 @@ function briefText(t, pub, failed, d, ev) {
  * Paced re-reads of the SAME head: never a Block, never elapsed-time; `run` reports the park (`parked`) and a later run continues.
  * The per-ticket record (J.doc.ci_recovery[key]) holds the head, the cause and the read count; the existing provider back-off paces it.
  */
-export async function pacedRecheck(J, ctx, key, head, { code, reason, parked = 'ci_external' }, recheck) {
+export async function pacedRecheck(J, ctx, key, head, { code, reason, parked = 'ci_external', maxStep = Infinity }, recheck) {
   const all = (J.doc.ci_recovery ??= {});
   let rec = all[key];
   const now = ctx.deps.now();
   if (!rec || rec.head !== head || rec.code !== code) { rec = all[key] = { head, code, reason, checks: 1, since: now, last_at: now }; await J.commit(); }
-  const w = ctx.providerWait(ctx, rec.checks, rec.last_at, code);
+  else if (rec.reason !== reason) { rec.reason = reason; await J.commit(); } // what is awaited changed (a run concluded)
+  const w = ctx.providerWait(ctx, Math.min(rec.checks, maxStep), rec.last_at, code);
   if (w) return { parked, cause: code, reason, retry_after_ms: w.retry_after_ms, checks: rec.checks };
   rec.checks += 1; rec.last_at = now;
   await J.commit();
@@ -357,7 +358,7 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   }
 }
 
-const unrecorded = (head, why) => `the CI correction of ${head} is not recorded yet: ${String(why ?? 'no reason read').slice(0, 300)}. Nothing is lost and no process is ended: let the holder finish, or check it, then run again`;
+const unrecorded = (head, why) => `the CI correction of ${head} is not recorded yet: ${String(why ?? 'no reason read').slice(0, 300)}. Nothing is lost and no process is ended: let the holder finish, or check it; the run retries by itself`;
 
 /** settle() of an interrupted correction call: recorded when the engine holds its deviation, else left for ciRecover (idempotent by id). */
 export async function settleCorrection(J, S, o) {
