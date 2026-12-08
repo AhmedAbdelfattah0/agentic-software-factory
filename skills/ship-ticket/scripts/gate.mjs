@@ -572,6 +572,12 @@ export const reviewRecordsOf = (S) => {
 /** review.md rows: non-empty, each an object with the named non-empty fields and an outcome from `outcomes`. */
 const rowsOk = (rows, keys, outcomes) => rows.length > 0 && rows.every((r) => isObj(r) && keys.every((k) => nonEmpty(r[k])) && outcomes.has(r.outcome));
 
+/** ASTF-164 (BRD 14.8, 19.7): a row or review that says it left something out (`omitted`, empty or absent only) is never a PASS. */
+export const omits = (r) => r?.omitted !== undefined && !(Array.isArray(r.omitted) && r.omitted.length === 0);
+const passesOver = (a) => [a, ...['coverage_partitions', 'acceptance_criteria', 'rule_rows'].flatMap((k) => (Array.isArray(a?.[k]) ? a[k] : []))]
+  .some((r) => omits(r) && [r.outcome, r.security_outcome, r.attack_review_outcome, r.parity_outcome].includes('PASS'));
+const OMITTED = 'a PASS with a non-empty omitted[] is refused: what was left out is not verified (report it FAIL, or verify it)';
+
 /** Contract gaps of an original primary review (the review.md output contract, nested rows and enums included). */
 function contractGaps(p) {
   if (!isObj(p)) return ['missing primary review artifact (counts or a route name are not a review)'];
@@ -678,6 +684,7 @@ export function gateReview(input, policy = {}) {
   const chain = state.review_chain ?? [];
   if (!nonEmpty(rx)) return no('incomplete_contract', ['missing review_execution']);
   if (input.kind === 'confirmation') {
+    if (passesOver(input.primary) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
     return confirm(input, state, rx, chain, policy.confirmationSecondOpinion ?? 'none', { recordVerdicts: policy.recordVerdicts === true });
   }
   if (input.kind !== 'original') return no('incomplete_contract', [`unknown review kind: ${String(input.kind)}`]);
@@ -685,6 +692,7 @@ export function gateReview(input, policy = {}) {
   const p = input.primary;
   const gaps = contractGaps(p);
   if (gaps.length) return no('incomplete_contract', gaps);
+  if (passesOver(p) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
   if (p.parity_outcome !== 'NOT_TRIGGERED' && !nonEmpty(input.graded_artifacts?.parity)) {
     return no('incomplete_contract', ['graded_artifacts.parity: the digest of the graded parity artifact is required when parity is triggered']);
   }

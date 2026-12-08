@@ -24,6 +24,7 @@ import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } f
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
+import { securityOutcomes } from './engine-security-outcomes.mjs'; // ASTF-164
 import { storedCatalog } from './engine-runtime.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
@@ -309,7 +310,7 @@ async function reviewGate(E, given, candidate) {
       ?? declRowsRefusal(S, input, E.securityRows); // ASTF-134: the reviewer's own judgment of the declarations and of omitted boundaries
     if (refusal) return refusal;
     const disputed = input.kind === 'confirmation' ? disputedRefusal(S, sec) : null; // F12a: a repair never clears a disputed drop
-    if (disputed) return disputed;
+    if (disputed) return owedDispute(S, candidate, disputed);
     // What this review covered: ship-ready refuses once the catalog or the addendum set moves past it.
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
     if (input.kind === 'original') disputes = naDisputes(input, sec);
@@ -527,6 +528,7 @@ async function shipReadyGate(E, input, candidate) {
   if (securityOn(S)) {
     sec = await securityContext(E, candidate);
     const refusal = shipSecurityRefusal(S, sec);
+    if (refusal?.code === 'security_na_disputed') owedDispute(S, candidate, refusal);
     if (refusal) return owed ? { ...refusal, reasons: [...refusal.reasons, ...owed.reasons] } : refusal; // ASTF-124: an owed RED is never hidden
     // F12a: a format-3 run ships only with a complete obligation matrix, which the decision prints.
     const shipped = shipObligations(sec);
@@ -646,17 +648,21 @@ async function shipReadyGate(E, input, candidate) {
     return gateNo('proof_diagnosis_invalid', [...(v.ok ? [] : v.reasons), `proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : 'see the other reasons'})`],
       { judgment_point: true, ...(v.ok ? {} : { missing: v.missing }) }); // ASTF-124: an owed RED (red_missing) stays among the reasons
   }
+  // ASTF-164 (BRD 14.8, 19.7): every security subject's outcome on this candidate's proof, reported with a refusal and with SHIP_READY
+  const outcomesOf = () => (sec && E.S.local_proof?.candidate_id === candidate
+    ? securityOutcomes(E.S, { candidate, pairs: controlPairs(E, sec, candidate), specs: sec.events.pairs, dropped: sec.na }) : []);
   // ASTF-165 (BRD 14.8, 14.9): every mandatory check is verified by THIS proof or judged not applicable; the outcomes are kept
   const unchecked = v.ok ? checkUnprovenRefusal(S, S.local_proof) : null;
   if (unchecked) { // the supervisor routes it: the verification is made to run (a failed command is already a proof failure)
     recordPending(S, candidate, { kind: 'checks', categories: unverifiedChecks(unchecked.security_checks).map(c => c.category), unproven: unverifiedChecks(unchecked.security_checks).map(c => `${c.category} ${c.status}`) });
-    return unchecked;
+    return { ...unchecked, security_outcomes: outcomesOf() };
   }
   const unfixed = v.ok ? await examShipRefusal(E, candidate) : null; // ASTF-166
   if (unfixed) return unfixed;
   S = E.S;
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
   const exam = v.ok ? examSummary(S) : [];
+  const outcomes = outcomesOf();
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
   // ASTF-126: a proof this gate ran can rewrite a node's declared (even ignored) input or output without moving the candidate
@@ -664,13 +670,13 @@ async function shipReadyGate(E, input, candidate) {
   if (left.length) return gateNo(left[0].code, left.map(j => `${j.node}: ${j.reason}`), { judgment_point: true });
   if (v.ok && S.ship_ready?.candidate_id !== candidate) {
     note(S, 'SHIP_READY', { candidate_id: candidate });
-    S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}) };
+    S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}) };
     // PR-4b: each generation's SHIP_READY is its own event (a clean rebase keeps the candidate id); without succession the event is unchanged
     const gen = successionOn(S) && S.succession.g > 0 ? S.succession.g : null;
-    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}),
+    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}),
       ...(successionOn(S) ? { generation: S.succession.g } : {}) });
   } else if (v.ok && idShip) S.ship_ready.base = idShip.base; // S-28a: a RETRY re-freeze of the same candidate moves the base of record
-  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
+  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
     matrix_digest: obligations.matrix_digest, matrix: obligations.matrix } } : {}) };
 }
 
@@ -950,6 +956,15 @@ export const naDisputes = (input, sec) => {
   return [...new Set([...primary, ...second])].sort();
 };
 
+/**
+ * ASTF-164 (BRD 14.9): a refused dispute is the Factory's to resolve, add-only: the next reassessment owes the disputed pairs as
+ * controls (ADD_CONTROLS), so their specs, addendum and implementation follow like any added pair.
+ */
+function owedDispute(S, candidate, refusal) {
+  if (declarationsOnRun(S)) { S.security.dispute_owed = true; recordPending(S, candidate, null); delete S.security.reassessed; }
+  return refusal;
+}
+
 /** Add `disputes` to the run-wide dispute list: add-only, sorted, never replaced by a later review (a RETRY cannot launder one). */
 export function recordDisputes(S, disputes, reviewExecution) {
   if (!disputes.length) return;
@@ -1130,6 +1145,9 @@ async function reassessGate(E, input, candidate) {
     declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary }));
   }
   S.security ??= {};
+  const disputedOwed = S.security.dispute_owed && res.outcome !== 'REAPPROVAL'
+    ? (S.security.disputed_na ?? []).filter(k => !securityEvents(S).pairs.some(p => pairKey(p) === k)) : [];
+  if (disputedOwed.length) res = { ...res, outcome: 'ADD_CONTROLS', delta_pairs: [...new Set([...(res.delta_pairs ?? []), ...disputedOwed])] };
   if (res.outcome === 'REAPPROVAL') {
     if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add
     S.security.reapproval = { candidate_id: candidate, basis: res.reapproval_basis, seq: S.seq ?? 0 };
@@ -1227,4 +1245,12 @@ async function failedControls(E, candidate, commands, spec_results, never = new 
     ...unverifiedChecks(checkResults(E.S, { commands, spec_results })).filter(c => c.source?.specs).map(c => ({ name: `check ${c.category} (${c.status})`, exit_code: null, class: 'verification' }))];
 }
 
-export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: checkedProve };
+/** ASTF-164 (BRD 14.8): a gate prove refusal over a proof of this candidate reports the security outcomes too. */
+async function reportingProve(E, input, candidate) {
+  const v = await checkedProve(E, input, candidate);
+  if (v.ok || !securityOn(E.S) || E.S.local_proof?.candidate_id !== candidate) return v;
+  const sec = await securityContext(E, candidate);
+  return sec.catalog.ok ? { ...v, security_outcomes: securityOutcomes(E.S, { candidate, pairs: controlPairs(E, sec, candidate), specs: sec.events.pairs, dropped: sec.na }) } : v;
+}
+
+export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: reportingProve };
