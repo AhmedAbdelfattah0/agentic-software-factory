@@ -166,7 +166,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   else writeFileSync(join(bin, 'claude.cmd'), `@node "%~dp0fake-claude.mjs" %*\r\n`);
   const sep = POSIX ? ':' : ';';
   const { NODE_TEST_CONTEXT: _nested, ...base } = process.env; // a nested `node --test` must not report to this runner
-  const env = { ...base, CODEX_HOME: join(root, 'codex-home'), PATH: bin + sep + process.env.PATH, Path: bin + sep + (process.env.Path ?? process.env.PATH), ...(fixtureLegacy ? { SHIP_TICKET_PLACEMENT: 'legacy' } : {}) };
+  const env = { ...base, PATH: bin + sep + process.env.PATH, Path: bin + sep + (process.env.Path ?? process.env.PATH), ...(fixtureLegacy ? { SHIP_TICKET_PLACEMENT: 'legacy' } : {}) };
   const warmedUp = warmFakeClaude(bin, env);
 
   const promptFor = (id) => { const p = join(root, `prompt-${id}.txt`); writeFileSync(p, `NODE=${id}\n`); return p; };

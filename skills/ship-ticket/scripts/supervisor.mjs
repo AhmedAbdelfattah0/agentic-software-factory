@@ -829,7 +829,7 @@ async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
 function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), ...(env.truncated ? { truncated: true } : {}), out: o.files.out };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
@@ -1267,7 +1267,7 @@ function strongRoute(S, failed, now) {
  */
 function agentFailed(o) {
   if (o?.result?.outcome !== 'ran') return true;
-  if (o.result.truncated) return false; // ASTF-200: it answered at length; what was cut off is unreadable, not a provider fault
+  if (cutOff(o)) return false; // ASTF-200: it answered at length; what was cut off is unreadable, not a provider fault
   const text = readReply(o.files.out);
   if (text === null) return true;
   const msg = finalMessage(o.route.provider, text);
@@ -1320,9 +1320,11 @@ export function replyJson(text) {
 }
 /** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
 const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
+/** Whether the launcher cut this op's output at its capture cap: read from its own envelope, so an op recorded earlier counts too. */
+const cutOff = (o) => readJsonFile(o.files.envelope)?.truncated === true;
 /** The final message of a finished agent op as JSON, or null. */
 export function agentJson(o) {
-  if (o.result?.truncated) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
+  if (cutOff(o)) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
   const text = readReply(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
