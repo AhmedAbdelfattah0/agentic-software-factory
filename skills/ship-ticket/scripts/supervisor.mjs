@@ -2037,7 +2037,7 @@ async function stepTicket(J, ctx, t) {
   if (routeWait !== null) lastDrive = undefined;
   const n = await deps.next(t, lastDrive?.result.out);
   if ((n.action === 'run' || n.action === 'dispatch') && !existsSync(t.worktree)) return { parked: 'worktree_missing' }; // ASTF-147: idle, no launch; a restored worktree continues at once
-  const engineRun = async (cmd, input, extra = [], tag = '') => {
+  const engineRun = async (cmd, input, extra = []) => {
     const op = cmd === 'drive' || cmd === 'init' ? cmd : `gate.${cmd.split(' ')[1]}`;
     if (!LAUNCHED.includes(cmd)) return { parked: `${cmd}_not_supervised` };
     // ASTF-140: what a later raise added (the challenge, a second review) is met BEFORE ship-ready could refuse it for good
@@ -2052,7 +2052,7 @@ async function stepTicket(J, ctx, t) {
       const drift = await baseSyncStep(J, ctx, t, S, cmd);
       if (drift) return drift;
     }
-    const base = cmd === 'init' ? `s${seqOf(S)}-${initDigest(t)}` : `s${seqOf(S)}${tag}`;
+    const base = cmd === 'init' ? `s${seqOf(S)}-${initDigest(t)}` : `s${seqOf(S)}`;
     const g = launchGen(J, ctx.repo(t), t.key, op, base);
     const gen = g.gen;
     const prior = J.op(opId(ctx.repo(t), t.key, op, gen));
@@ -2107,9 +2107,10 @@ async function stepTicket(J, ctx, t) {
   }
   // stop
   // ASTF-168 (BRD 17.3, 18.4): attempts the engine still records as live whose process groups are all proven gone (a killed drive or
-  // gate): nothing but `drive` settles them, and it is the supervisor's to run. A group that may still live keeps the stop.
+  // gate) are settled by the engine's own recovery pass, which dispatches nothing: the next tick takes the ordinary next step. A
+  // group that may still live keeps the stop; a refused pass (a held or foreign lock) changes nothing and is reported as that stop.
   const dead = n.code === 'attempts_live' ? (S?.attempts ?? []).filter((a) => LIVE.includes(a.status)) : [];
-  if (dead.length && dead.every((a) => a.pgid && deps.isAlive(a.pgid) === false)) return engineRun('drive', undefined, [], `.lost-${createHash('sha256').update(dead.map((a) => a.attempt_id).join()).digest('hex').slice(0, 8)}`);
+  if (dead.length && S.durable && dead.every((a) => a.pgid && deps.isAlive(a.pgid) === false) && deps.reconcile(t).status === 0) return { reconciled: dead.map((a) => a.attempt_id) };
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
   // ---- PR-6a publication, then PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented" ----
   if (n.code === 'owner_publish') {

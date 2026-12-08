@@ -478,6 +478,7 @@ const STATE_RESOLVERS = Object.freeze({
   'engine-host-claim.mjs': 'the engine CLI entry check, executed by the pinned engine',
   'engine-supervised.mjs': 'the engine CLI entry check, executed by the pinned engine; it locates the run directory and reads only the supervision marker, never the state',
   'carrier.mjs': 'dispatch and REPAIR authorization are guarded (readRunState / checkRuntime)',
+  'engine-list.mjs': 'read-only listing of runs of any version (ASTF-168): it reads recorded bytes and acts on no run',
   'check-pr-scope.mjs': 'tests only whether engine state exists (manual-mode evidence); it never reads it',
   'eval.mjs': 'read-only measurement report across runs of any version; it acts on no run',
   'supervisor.mjs': 'waveRuntime picks the version before the wave is read; stepTicket is readRunState-guarded',

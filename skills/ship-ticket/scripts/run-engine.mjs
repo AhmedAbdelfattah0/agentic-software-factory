@@ -1038,8 +1038,8 @@ export async function reconcileDeadlines(ctx) {
     const swept = [];
     const runner = (a) => RUNNER_KINDS.includes(a.kind);
     for (const a of E.S.attempts) {
-      if (!LIVE.includes(a.status) || !a.deadline || a.pid === undefined || a.pid === null) continue;
-      const m = observe(a.deadline, clock); // telemetry only: charged_ms is recorded, nothing is decided from it
+      if (!LIVE.includes(a.status) || a.pid === undefined || a.pid === null) continue;
+      const m = a.deadline ? observe(a.deadline, clock) : { charged_ms: null, measured: false }; // telemetry only: charged_ms is recorded, nothing is decided from it
       const row = { attempt_id: a.attempt_id, kind: a.kind, charged_ms: m.charged_ms, measured: m.measured };
       if (m.boot_ended) { // boot identity proves the group gone: its saved pgid is never probed (after a reboot it may be anyone's)
         if (runner(a) || E.foreign) {
@@ -1050,7 +1050,15 @@ export async function reconcileDeadlines(ctx) {
         swept.push({ ...row, identity: 'gone_by_boot', action: 'settled', status: a.status });
         continue;
       }
-      swept.push({ ...row, identity: groupIdentity(a, E.alive), action: 'none', status: a.status });
+      const identity = groupIdentity(a, E.alive);
+      // ASTF-168: a group proven gone is settled here as a resume would settle it (nothing is signalled or dispatched)
+      if (identity === 'gone' && !E.foreign) {
+        if (runner(a)) await retire(E.S, a, E.alive, 'abandoned');
+        else await settle(E, a);
+        swept.push({ ...row, identity, action: 'settled', status: a.status });
+        continue;
+      }
+      swept.push({ ...row, identity, action: 'none', status: a.status });
     }
     const measurement = swept.every((r) => r.measured !== false) ? 'measured' : 'partial'; // an unreadable boot id measures nothing: never reported as measured
     if (swept.length) note(E.S, 'DEADLINE_SWEEP', { measurement, swept: swept.map(r => ({ attempt_id: r.attempt_id, action: r.action, status: r.status })) });
