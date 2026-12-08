@@ -901,11 +901,11 @@ export function waveLabels(manifest) {
  * the `wave:` line in the plan narrative BEFORE the one plan approval, so the approval binds it exactly as for any wave.
  * `routes` = the owner's ordered second-opinion routes [{ provider, model }]. -> { ok, wave_id, file, text, digest, wave_line } | { ok: false, problems }
  */
-export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request' }) {
+export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request', resources = [] }) {
   const wave_id = `${ticket}-${runId}`.slice(0, 64);
   const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
     review_routes: (routes ?? []).map((r) => ({ role: r.role ?? 'second_opinion', provider: r.provider, model: r.model })), publication,
-    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources: [], ...(dag ? { dag } : {}) }] };
+    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources, ...(dag ? { dag } : {}) }] };
   const text = JSON.stringify(manifest, null, 2) + '\n';
   const parsed = parseManifest(text);
   return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}` } : { ok: false, problems: parsed.problems };
@@ -941,7 +941,9 @@ export function main(argv) {
     }
     // ASTF-135 (BRD 6.6): the RED-environment rule of preflight and init (one predicate, declared or defaulted succession), before approval
     if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
-    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication });
+    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication,
+      // ASTF-185: what the plan's DAG nodes declare exclusive is the ticket's claim too, bound by the one approval
+      resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])))].sort() });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;
   }

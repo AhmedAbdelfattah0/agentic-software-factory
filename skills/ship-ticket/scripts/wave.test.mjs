@@ -1040,6 +1040,16 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
 });
 
+test('ASTF-185: the one-ticket manifest declares what the plan\'s DAG nodes declare exclusive, so two single-ticket runs exclude each other', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wave-one-'));
+  try {
+    writeFileSync(join(repo, 'dag.json'), JSON.stringify({ config: {}, nodes: [{ id: 'a', resources: ['db:integration', 'port:3000'] }, { id: 'b', resources: ['db:integration'] }, { id: 'c' }] }));
+    const r = spawnSync(process.execPath, [join(HERE, 'wave.mjs'), 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', repo, '--branch', 'feat/T-1-a', '--dag', 'dag.json', '--publication', 'none'], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(JSON.parse(r.stdout).text).tickets[0].resources, ['db:integration', 'port:3000']);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
 // ASTF-139 (BRD 4.4, 5.7): the supervised path verifies every ticket's START through the existing brief.mjs start-check, so the planning
 // debate evidence is checked once, at wave verification, and a placeholder cannot stand in for it; only an explicit low + STANDARD plan skips it.
 test('wave binding: a post-cutoff plan needs verified debate evidence unless it records explicit low + STANDARD', () => {
