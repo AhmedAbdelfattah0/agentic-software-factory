@@ -98,7 +98,7 @@
 import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { scrubbedGitEnv } from './lib/git-env.mjs';
+import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
@@ -3448,7 +3448,7 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
 export function syncBase(t, { merge, remote, base, pinned = false }) {
   const no = (reason) => ({ ok: false, code: 'base_sync_failed', reason });
   const g = (args) => spawnSync('git', ['-C', t.worktree, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS,
-    env: scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' }) }); // no GIT_DIR/GIT_INDEX_FILE/... override
+    env: strictGitEnv({ GIT_TERMINAL_PROMPT: '0' }) }); // no GIT_* at all, as before ASTF-192 (a base sync)
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(merge ?? '')) return no('the dependency has no recorded merge commit');
   if (!BRANCH_RE.test(String(t.branch)) || !REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base))) return no('the merge target is not a valid remote and branch');
   const on = g(['symbolic-ref', '-q', 'HEAD']);

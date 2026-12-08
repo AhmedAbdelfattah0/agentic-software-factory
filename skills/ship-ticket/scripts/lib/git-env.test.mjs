@@ -10,12 +10,13 @@ import { devNull } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { scrubbedGitEnv } from './git-env.mjs';
+import { scrubbedGitEnv, strictGitEnv } from './git-env.mjs';
 import { hardenedGitEnv } from '../engine-base-read.mjs';
 import { changedFiles } from '../base-drift.mjs';
 import { remoteUrl } from '../remote-identity.mjs';
 import { tmpDir } from './test-tmp.test-helper.mjs';
 import { fixture } from '../engine-test-fixture.mjs';
+import { childEnv } from '../provider-env.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = join(HERE, '..');
@@ -23,17 +24,20 @@ const WIN = process.platform === 'win32';
 
 // ------------------------------------------------------------------------------------------------ (1) the environment
 
-test('scrubbedGitEnv drops every repository-selecting GIT_* (any case), keeps transport, identity, user config files and off-switches, and extra wins', () => {
+test('scrubbedGitEnv drops every repository-selecting GIT_* (any case), keeps transport, identity, config and off-switches, and extra wins', () => {
   const from = { PATH: '/bin', HOME: '/h', SSH_AUTH_SOCK: '/s', GIT_DIR: '/d', git_common_dir: '/c', GIT_WORK_TREE: '/w', GIT_INDEX_FILE: '/i',
     GIT_OBJECT_DIRECTORY: '/o', GIT_ALTERNATE_OBJECT_DIRECTORIES: '/a', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.worktree', GIT_CONFIG_VALUE_0: '/w',
     GIT_CONFIG_PARAMETERS: "'core.worktree'='/w'", GIT_CONFIG_GLOBAL: '/g', GIT_CEILING_DIRECTORIES: '/', GIT_REPLACE_REF_BASE: 'refs/x/', GIT_GRAFT_FILE: '/grafts',
-    GIT_SSH_COMMAND: 'ssh -i k', GIT_ASKPASS: '/ask', SSH_ASKPASS: '/sask', GIT_AUTHOR_NAME: 'a', GIT_COMMITTER_EMAIL: 'c@x', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
+    GIT_SSH_COMMAND: 'ssh -i k', GIT_ASKPASS: '/ask', SSH_ASKPASS: '/sask', GIT_SSL_CAINFO: '/ca', GIT_HTTP_USER_AGENT: 'ua', GIT_CURL_VERBOSE: '1',
+    GIT_TRACE_CURL: '1', GIT_PROXY_COMMAND: '/px', GIT_ALLOW_PROTOCOL: 'https', GIT_PROTOCOL_FROM_USER: '0', GIT_CONFIG_SYSTEM: '/sys', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'a', GIT_COMMITTER_EMAIL: 'c@x', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
   const env = scrubbedGitEnv({ GIT_INDEX_FILE: '/tmp-index' }, { from, platform: 'linux' });
-  for (const k of ['GIT_DIR', 'git_common_dir', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT',
-    'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS', 'GIT_CEILING_DIRECTORIES', 'GIT_REPLACE_REF_BASE', 'GIT_GRAFT_FILE']) {
+  for (const k of ['GIT_DIR', 'git_common_dir', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_CONFIG_PARAMETERS', 'GIT_CEILING_DIRECTORIES', 'GIT_REPLACE_REF_BASE', 'GIT_GRAFT_FILE']) {
     assert.equal(Object.hasOwn(env, k), false, `${k} is dropped`);
   }
-  for (const k of ['PATH', 'HOME', 'SSH_AUTH_SOCK', 'GIT_CONFIG_GLOBAL', 'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_AUTHOR_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_TERMINAL_PROMPT', 'GIT_NO_REPLACE_OBJECTS']) {
+  for (const k of ['PATH', 'HOME', 'SSH_AUTH_SOCK', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0',
+    'GIT_CONFIG_VALUE_0', 'GIT_SSL_CAINFO', 'GIT_HTTP_USER_AGENT', 'GIT_CURL_VERBOSE', 'GIT_TRACE_CURL', 'GIT_PROXY_COMMAND', 'GIT_ALLOW_PROTOCOL',
+    'GIT_PROTOCOL_FROM_USER', 'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_AUTHOR_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_TERMINAL_PROMPT', 'GIT_NO_REPLACE_OBJECTS']) {
     assert.equal(env[k], from[k], `${k} is kept`);
   }
   assert.equal(env.GIT_INDEX_FILE, '/tmp-index', "the caller's deliberate setting wins over the dropped ambient one");
@@ -41,9 +45,20 @@ test('scrubbedGitEnv drops every repository-selecting GIT_* (any case), keeps tr
   assert.equal(Object.getPrototypeOf(env), Object.prototype, 'a plain object: callers spread it');
 });
 
-test('hardenedGitEnv is scrubbedGitEnv plus replace objects and grafts off', () => {
-  const env = hardenedGitEnv({ PATH: '/bin', git_dir: '/d', GIT_COMMON_DIR: '/c', GIT_SSH_COMMAND: 'ssh' });
-  assert.deepEqual({ ...env }, { PATH: '/bin', GIT_SSH_COMMAND: 'ssh', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull });
+test('strictGitEnv and hardenedGitEnv drop every GIT_* (transport and config too), as the hardened reads did before ASTF-192', () => {
+  const from = { PATH: '/bin', SSH_ASKPASS: '/sask', git_dir: '/d', GIT_COMMON_DIR: '/c', GIT_SSH_COMMAND: 'ssh', GIT_CONFIG_GLOBAL: '/g', GIT_CONFIG_SYSTEM: '/s',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url./mirror.insteadOf', GIT_CONFIG_VALUE_0: 'https://x/', GIT_SSL_NO_VERIFY: '1' };
+  assert.deepEqual(strictGitEnv({ GIT_TERMINAL_PROMPT: '0' }, { from }), { PATH: '/bin', SSH_ASKPASS: '/sask', GIT_TERMINAL_PROMPT: '0' });
+  assert.deepEqual({ ...hardenedGitEnv(from) }, { PATH: '/bin', SSH_ASKPASS: '/sask', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull });
+});
+
+test('childEnv (builder and reviewer processes) carries no repository-selecting GIT_*', () => {
+  const base = { PATH: '/bin', HOME: '/h', GIT_DIR: '/d', GIT_COMMON_DIR: '/c', GIT_WORK_TREE: '/w', git_index_file: '/i', GIT_SSH_COMMAND: 'ssh' };
+  for (const provider of ['claude', 'codex']) {
+    const env = childEnv(provider, 'subscription', base);
+    for (const k of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'git_index_file']) assert.equal(Object.hasOwn(env, k), false, `${provider}: ${k}`);
+    assert.equal(env.GIT_SSH_COMMAND, 'ssh', `${provider}: transport kept`);
+  }
 });
 
 // ------------------------------------------------------------------------------------------------ (2) the source scan
@@ -60,11 +75,10 @@ const acorn = pinsOk ? await import(pathToFileURL(join(VENDOR, 'acorn.mjs')).hre
 const EXEMPT = {
   'lib/git-exec.mjs': 'the hermetic runner: composeEnv builds every child env from scrubAmbient itself',
   'lib/git-capability.mjs': 'probes `git --version` of a resolved binary with every GIT_* removed (case-insensitively), before any repository is named',
-  'engine-test-fixture.mjs': 'test tooling imported only by tests: creates and drives its own temporary repositories',
   'engine-base.mjs': 'the pinned S-12 port (engine-base.test.mjs checks its bytes): authGit spawns git with its caller\'s env (process.env when none is given). Every authGit call elsewhere must pass scrubbedGitEnv (WRAPPERS), and its own verifyBase runs only inside underHardenedGit (UNDER_HARDENED)',
 };
 const CHILD = new Set(['spawnSync', 'execFileSync', 'spawn', 'execFile']);
-const HELPERS = new Set(['scrubbedGitEnv', 'hardenedGitEnv']);
+const HELPERS = new Set(['scrubbedGitEnv', 'strictGitEnv', 'hardenedGitEnv']);
 /** Functions that spawn git with an `env` taken from their caller: their call sites are checked like spawns. [options arg index] */
 const WRAPPERS = new Map([['authGit', 2]]);
 /**
@@ -305,7 +319,8 @@ test('behaviour: run-log writes to and reads from the named repository under an 
 }));
 
 test('behaviour: the engine (init, drive) under an ambient GIT_DIR/GIT_COMMON_DIR runs the ticket\'s own repository', POSIX_ONLY, (t) => {
-  const own = fixture(t, { commit: true }), decoy = repo(t, 'decoy', 'decoy.txt');
+  // the builder runs git itself (the fake CLI's `git` behaviour, under childEnv): its config write must land in the ticket repository
+  const own = fixture(t, { commit: true, behaviour: { a: { write: { 'src/a.txt': 'a1' }, git: [['config', 'astf192.probe', 'builder']] } } }), decoy = repo(t, 'decoy', 'decoy.txt');
   const before = snapshot(decoy);
   Object.assign(own.env, decoyEnv(decoy)); // every engine child of this fixture inherits the decoy
   const init = own.cli('init', { dag: own.dagFile });
@@ -316,5 +331,7 @@ test('behaviour: the engine (init, drive) under an ambient GIT_DIR/GIT_COMMON_DI
   assert.equal(S.nodes.a.state, 'done', 'the node ran against the ticket repository');
   assert.equal(readFileSync(join(own.repo, 'src', 'a.txt'), 'utf8'), 'a1');
   assert.equal(existsSync(join(decoy, 'src')), false, 'nothing was built in the decoy');
+  assert.equal(git(own.repo, 'config', '--get', 'astf192.probe'), 'builder', 'the builder\'s own git call wrote the ticket repository');
+  assert.equal(spawnSync('git', ['config', '--get', 'astf192.probe'], { cwd: decoy, env: scrubbedGitEnv() }).status, 1, 'and not the decoy');
   assert.deepEqual(snapshot(decoy), before, 'the decoy repository is untouched: same HEAD, same refs, no ai-skills state');
 });

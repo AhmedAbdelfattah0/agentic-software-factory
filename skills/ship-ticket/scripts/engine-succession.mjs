@@ -34,7 +34,6 @@
  */
 import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { fileURLToPath } from 'node:url';
 import { reconcileRedRunners, unansweredFailedRecords } from './gate.mjs';
 import { remedyForGeneration } from './engine-rca.mjs';
@@ -60,7 +59,7 @@ const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const digest = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: true, reasons, ...extra });
-const git = (root, args, { maxBuffer } = {}) => underHardenedGit(() => authGit(root, args, { maxBuffer, env: scrubbedGitEnv() }));
+const git = (root, args, { maxBuffer } = {}) => underHardenedGit(() => authGit(root, args, { maxBuffer, env: hardenedGitEnv() }));
 
 // ---------------------------------------------------------------------------
 // Delta manifests
@@ -184,7 +183,7 @@ export function candidateReader(root, commit, exclusions = []) {
   if (idx.status !== 0) throw coded('candidate_unavailable', `git ls-files: ${idx.stderr.trim()}`);
   const index = new Set(idx.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')));
   const outside = list.filter(e => e.kind === 'file' && !index.has(canonPath(e.path) ?? e.path)).map(e => e.path);
-  const ign = outside.length ? underHardenedGit(() => spawnSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], { input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() })) : null;
+  const ign = outside.length ? underHardenedGit(() => spawnSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], { input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: hardenedGitEnv() })) : null;
   if (ign && ign.status !== 0 && ign.status !== 1) throw coded('candidate_unavailable', `git check-ignore: ${String(ign.stderr).trim()}`);
   const ignored = new Set((ign?.status === 0 ? ign.stdout.split('\0').filter(Boolean) : []).map(p => canonPath(p) ?? p));
   const read = (rel) => {

@@ -24,7 +24,7 @@ import * as io from './engine-io.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { remoteIdentity, remoteUrl, resolveBaseRef } from './remote-identity.mjs';
 import { validIdentityRecord } from './github-identity.mjs';
-import { scrubbedGitEnv } from './lib/git-env.mjs';
+import { strictGitEnv } from './lib/git-env.mjs';
 
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: true, reasons, ...extra });
 /**
@@ -37,9 +37,9 @@ export const movedRoute = (S) => (S?.config?.succession !== undefined
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const SAFE_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-/** The environment of a hardened base read: `env` scrubbed (lib/git-env.mjs, ASTF-192), replace refs and grafts off. */
+/** The environment of a hardened base read: `env` without any GIT_* variable (lib/git-env.mjs strictGitEnv), replace refs and grafts off. */
 export function hardenedGitEnv(env = process.env) {
-  return scrubbedGitEnv({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull }, { from: env });
+  return strictGitEnv({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull }, { from: env });
 }
 
 /**
@@ -121,10 +121,10 @@ function localPin(root, config, record) {
   if (!id.ok) return refuse(id.code, 'remote_unresolved', id.reasons.join('; '));
   const u = snap !== undefined ? { ok: true, url: snap.url } : remoteUrl(root, remote);
   if (!u.ok) return refuse(u.code, 'remote_unresolved', u.reasons.join('; '));
-  if (authGit(root, ['symbolic-ref', '-q', 'HEAD'], { env: scrubbedGitEnv() }).status !== 0)
+  if (authGit(root, ['symbolic-ref', '-q', 'HEAD'], { env: hardenedGitEnv() }).status !== 0)
     return refuse('base_unverified', 'head_detached', 'HEAD is detached: a pinned base is recorded for a branch, so check out the ticket branch, then init');
   const base = namedBase(config);
-  if (base !== null && authGit(root, ['check-ref-format', `refs/heads/${base}`], { env: scrubbedGitEnv() }).status !== 0)
+  if (base !== null && authGit(root, ['check-ref-format', `refs/heads/${base}`], { env: hardenedGitEnv() }).status !== 0)
     return refuse('base_unverified', 'base_not_a_branch', `config.base ${JSON.stringify(base)} is not a valid branch name: no remote can have it`);
   return { ok: true, id, u };
 }
@@ -138,7 +138,7 @@ export function pinLocalRefusal(root, config) {
   return underHardenedGit(() => {
     const l = localPin(root, config);
     if (!l.ok) return { code: l.skip, reason: `${l.code}: ${l.reason}` };
-    const has = (ref) => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { env: scrubbedGitEnv() }).status === 0;
+    const has = (ref) => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { env: hardenedGitEnv() }).status === 0;
     const base = namedBase(config);
     if (base !== null && !has(`refs/heads/${base}`) && has(`refs/remotes/${base}`))
       return { code: 'base_not_a_branch', reason: `config.base ${JSON.stringify(base)} names the remote-tracking ref refs/remotes/${base}, not a branch of ${config.pinnedBase.remote}` };
@@ -163,10 +163,10 @@ export function defaultRecovery(root, doc, placement) {
  * ASTF-135: whether the file `path` is the same at commits `a` and `b` (the same blob, or absent at both). Hardened reads only.
  * Used for the test-kinds declaration of an earlier approval: a supplied pin is applied only where it reads what admission read.
  */
-export const hasFileAt = (root, path, ref) => underHardenedGit(() => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`], { env: scrubbedGitEnv() }).status === 0);
+export const hasFileAt = (root, path, ref) => underHardenedGit(() => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`], { env: hardenedGitEnv() }).status === 0);
 export function sameFileAt(root, path, a, b) {
   return underHardenedGit(() => {
-    const blob = (ref) => { const r = authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`], { env: scrubbedGitEnv() }); return r.status === 0 ? r.stdout.trim() : null; };
+    const blob = (ref) => { const r = authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`], { env: hardenedGitEnv() }); return r.status === 0 ? r.stdout.trim() : null; };
     return blob(a) === blob(b);
   });
 }
@@ -186,7 +186,7 @@ export function suppliedPin(root, config) {
     const base = namedBase(config);
     const absent = base !== null && underHardenedGit(() => {
       const u = remoteUrl(root, config.pinnedBase.remote);
-      return u.ok && authGit(root, ['ls-remote', '--exit-code', '--', u.url, `refs/heads/${base}`], { env: scrubbedGitEnv() }).status === 2;
+      return u.ok && authGit(root, ['ls-remote', '--exit-code', '--', u.url, `refs/heads/${base}`], { env: hardenedGitEnv() }).status === 2;
     });
     if (!absent) throw e;
     return { skip: { code: 'base_ref_missing', reason: `${config.pinnedBase.remote} has no branch ${base}: ${e.message}` } };
@@ -205,9 +205,9 @@ export function suppliedPin(root, config) {
 export function localMergeBase(root, config) {
   const b = config?.base;
   if (!b || b === 'HEAD') return undefined;
-  const ref = authGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${b}^{commit}`], { env: scrubbedGitEnv() });
+  const ref = authGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${b}^{commit}`], { env: hardenedGitEnv() });
   if (ref.status !== 0) return undefined;
-  const mb = authGit(root, ['merge-base', 'HEAD', ref.stdout.trim()], { env: scrubbedGitEnv() });
+  const mb = authGit(root, ['merge-base', 'HEAD', ref.stdout.trim()], { env: hardenedGitEnv() });
   return mb.status === 0 ? mb.stdout.trim() : null;
 }
 
@@ -221,8 +221,8 @@ export function localMergeBase(root, config) {
 export function localBaseMoved(root, config, pin) {
   const local = localMergeBase(root, config);
   if (local === undefined || local === pin) return null;
-  const tip = authGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${config.base}^{commit}`], { env: scrubbedGitEnv() });
-  if (tip.status === 0 && authGit(root, ['merge-base', '--is-ancestor', tip.stdout.trim(), pin], { env: scrubbedGitEnv() }).status === 0) return null; // behind the pin only
+  const tip = authGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${config.base}^{commit}`], { env: hardenedGitEnv() });
+  if (tip.status === 0 && authGit(root, ['merge-base', '--is-ancestor', tip.stdout.trim(), pin], { env: hardenedGitEnv() }).status === 0) return null; // behind the pin only
   return { observed: local };
 }
 
@@ -266,11 +266,11 @@ export function baseStatus(E) {
   const B = E.S.base, root = E.ctx.repoRoot;
   return underHardenedGit(() => {
     const advisory = [], u = remoteUrl(root, B.remote);
-    const ls = u.ok ? authGit(root, ['ls-remote', '--', u.url, `refs/heads/${B.ref}`], { timeout: 15000, env: scrubbedGitEnv() }) : null;
+    const ls = u.ok ? authGit(root, ['ls-remote', '--', u.url, `refs/heads/${B.ref}`], { timeout: 15000, env: hardenedGitEnv() }) : null;
     const now = ls?.status === 0 ? ls.stdout.split('\n').map(l => l.split(/\s+/)).find(([, name]) => name === `refs/heads/${B.ref}`)?.[0] ?? null : null;
     if (!now) advisory.push({ code: 'base_remote_unavailable', reason: u.ok ? `ls-remote ${B.remote} refs/heads/${B.ref} gave no commit` : u.reasons[0] });
     else if (now !== B.sha) {
-      const anc = (a, b) => authGit(root, ['merge-base', '--is-ancestor', a, b], { env: scrubbedGitEnv() }).status;
+      const anc = (a, b) => authGit(root, ['merge-base', '--is-ancestor', a, b], { env: hardenedGitEnv() }).status;
       const fwd = anc(B.sha, now), back = fwd === 0 ? 1 : anc(now, B.sha);
       const code = fwd === 0 ? 'base_advanced' : back === 0 ? 'base_rewound' : fwd === 1 && back === 1 ? 'base_diverged' : 'base_remote_changed';
       advisory.push({ code, pinned: B.sha, remote_now: now });
