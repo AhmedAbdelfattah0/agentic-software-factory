@@ -2812,7 +2812,7 @@ export function operatorView(manifest, doc) {
       : mine.some((o) => o.state === 'ambiguous') ? 'ambiguous' : silent ? `unsettled:${silent.op}` : live ? `running:${live.op}` : waiting && waiting.state !== 'recorded' ? `waiting:${waiting.wait.cause}`
         : doc?.base_sync?.[t.key] ? `waiting:${doc.base_sync[t.key].code}` : unmet.length ? `waiting:dependency:${unmet.join(',')}` : 'pending';
     return [t.key, { wave: t.wave ?? null, deps: t.deps ?? [], state, pr: rec?.publication?.pr?.number ?? null, merge: rec?.merge ?? null,
-      ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}), ...(!bl && !rec && doc?.waits?.[t.key]?.report ? { persistent_wait: doc.waits[t.key].report } : {}) }];
+      ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}), ...(!bl && doc?.waits?.[t.key]?.report ? { persistent_wait: doc.waits[t.key].report } : {}) }];
   }));
   return { schema: SUPERVISOR_SCHEMA, wave_id: manifest.wave_id, publication: manifest.publication ?? null, slots: manifest.heavy_slots ?? null,
     in_slots: Array.isArray(doc?.slots) ? doc.slots.length : 0, tickets: rows };
