@@ -47,7 +47,7 @@ import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconci
 import { ENGINE_POLICY_VERSION, POLICY_SEMANTICS, TEST_KINDS_POLICY_VERSION, recordedVersion, runPolicy, skillCommit, pinnedVersion, durableVersion } from './engine-policy.mjs';
 import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from './engine-base-read.mjs';
 import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState, legacyQuiescence, groupGoneProbe } from './engine-adopt.mjs';
-import { redChanges } from './engine-attempts.mjs';
+import { redChanges, invalidateRed } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
 import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
@@ -891,6 +891,8 @@ export async function rebind(ctx) {
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
     const takeover = ctx.head !== undefined;
     if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed', 'a taken-over run keeps committed hand edits only before its first review');
+    // the same predicate as the take-over binding (wave.mjs adoptionProblem): the run's trusted START, approved before the cutoff
+    if (takeover && !recoveryDefaultsLegacy(approvedPlan(ctx, E.P, S).start)) throw coded('rebind_takeover_ineligible', 'only a run approved before the recovery-defaults cutoff is taken over: its plan carries a wave line, and its hand edits are not kept by rebind --head');
     if (!takeover && !S.freeze) throw coded('rebind_no_freeze', 'no review freeze: before it a drifted node is re-run (stale), not rebound');
     if (hasUnits(S)) throw coded('rebind_units', 'rebind does not cover runs with units (their evidence bindings are not re-bound)');
     const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
@@ -898,22 +900,30 @@ export async function rebind(ctx) {
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
     if (!takeover && (!c.candidate_id || c.candidate_id !== S.freeze.candidate))
       throw coded('rebind_not_frozen_tree', `work tree is ${c.candidate_id ?? c.reason}, frozen is ${S.freeze.candidate}: revert the edit or record an owner RETRY for a new review`);
+    const git = (args) => spawnSync('git', ['-C', ctx.repoRoot, ...args], { encoding: 'utf8', timeout: 60000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
+    if (takeover) {
+      const head = git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(ctx.head)) || head !== ctx.head) throw coded('rebind_takeover_head', `HEAD is ${head || 'unreadable'}, not the inherited head ${ctx.head}`);
+    }
     const nodes = [];
     // take-over: a built node a hand drive already made stale (or whose re-run an earlier boot abandoned, writing nothing) is the same
     // built node; it is restored to done once its files are the committed bytes. Nothing else (a failed or never-built node) is.
     const lastOf = (id) => S.attempts.filter(a => a.node === id && a.kind === 'node').at(-1);
     const builtBefore = (id, n) => n.state === 'stale' || (n.state === 'pending' && lastOf(id)?.status === 'abandoned');
     for (const [id, n] of Object.entries(S.nodes)) {
+      // a node no rule restores (failed, or pending after another outcome) whose recorded files hold other bytes now: a builder would
+      // run over them, so the take-over stops naming it (never silently overwritten)
+      if (takeover && n.fps && n.state !== 'done' && !builtBefore(id, n)
+        && Object.entries(io.fingerprints(ctx.repoRoot, Object.keys(n.fps))).some(([q, f]) => n.fps[q] !== f))
+        throw coded('rebind_takeover_unrestorable', `node ${id} is ${n.state} and its files hold bytes its builder did not write: a re-run would overwrite them; finish ${id} by hand (or revert its files), then run again`);
       if (!n.fps || !(n.state === 'done' || (takeover && builtBefore(id, n)))) continue;
       const now = io.fingerprints(ctx.repoRoot, Object.keys(n.fps));
       const paths = Object.keys(n.fps).filter(q => n.fps[q] !== now[q]).map(q => ({ path: q, from: n.fps[q] ?? null, to: now[q] ?? null }));
       if (paths.length || n.state !== 'done') nodes.push({ node: id, paths, fps: now });
     }
+    if (!nodes.length && takeover) return { ...view(E), takeover: { kept: [], restored: [] } }; // nothing to keep: no event, never a refusal
     if (!nodes.length) throw coded('rebind_nothing_drifted', 'no done node has drifted input or output');
     if (takeover) {
-      const git = (args) => spawnSync('git', ['-C', ctx.repoRoot, ...args], { encoding: 'utf8', timeout: 60000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
-      const head = git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
-      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(ctx.head)) || head !== ctx.head) throw coded('rebind_takeover_head', `HEAD is ${head || 'unreadable'}, not the inherited head ${ctx.head}`);
       const drifted = [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))];
       const st = git(['status', '--porcelain', '--untracked-files=all', '--', ...drifted]);
       if (st.status !== 0 || st.stdout.trim()) throw coded('rebind_takeover_uncommitted', `drifted done-node paths differ from the inherited head ${ctx.head} (uncommitted or unexplained bytes are never accepted): ${st.stdout.trim().split('\n').slice(0, 5).join('; ') || 'git status failed'}; commit and push them, or remove them`);
@@ -923,14 +933,29 @@ export async function rebind(ctx) {
     const outside = takeover ? [] : [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))].filter(p => !covered.has(p));
     if (outside.length) throw coded('rebind_uncovered', `drifted paths the frozen candidate does not cover (excluded or unchanged from the base) are never rebound: ${outside.join(', ')}; revert them`);
     const restored = nodes.filter(n => S.nodes[n.node].state !== 'done').map(n => n.node);
+    const kept = nodes.filter(n => n.paths.length).map(n => n.node);
     for (const n of nodes) { S.nodes[n.node].fps = n.fps; if (takeover) S.nodes[n.node].state = 'done'; }
+    if (takeover) {
+      // RED of a node whose spec or RED inputs drifted is invalidated whatever its dependents (the ordinary owed path re-proves it)
+      for (const [d, ev] of Object.entries(S.gates?.red ?? {})) {
+        let what;
+        try { what = redChanges(E, ev); } catch { what = { changed: Object.keys(ev?.spec_digests ?? {}), moved: false }; }
+        if (what?.changed.length) invalidateRed(E, d, what);
+      }
+      // kept bytes have no recorded builder: they owe two independent reviews (the raise-only classification; no record is already two)
+      if (kept.length && S.classification && S.classification.complexity === 'low') {
+        const from = { complexity: S.classification.complexity, severity: S.classification.severity };
+        S.classification = { ...S.classification, complexity: 'medium' };
+        note(S, 'CLASSIFICATION_RAISED', { point: 'takeover-hand-edits', from, to: { complexity: 'medium', severity: from.severity }, signals: kept });
+      }
+    }
     const ev = { run_id: S.run_id, event: 'REBIND', event_id: 'rebind-' + randomUUID(), candidate_id: c.candidate_id ?? null, reason: ctx.reason, ...(takeover ? { takeover_head: ctx.head, ...(restored.length ? { restored } : {}) } : {}),
       nodes: nodes.map(({ node, paths }) => ({ node, paths })), timestamp: new Date().toISOString() };
     note(S, 'REBIND', { event_id: ev.event_id, nodes: nodes.map(n => n.node) });
     S.outbox.push(ev);
     await E.commit();
     await deliver(E);
-    return view(E);
+    return takeover ? { ...view(E), takeover: { kept, restored } } : view(E);
   });
 }
 

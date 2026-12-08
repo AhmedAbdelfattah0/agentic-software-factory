@@ -1479,13 +1479,21 @@ and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second e
   second opinion (`adopt_review_route_missing`), and under `pull_request` local commits never pushed (`adopt_unpushed_commits`),
   a remote someone else moved (`adopt_remote_diverged`) or not exactly one open PR (`adopt_pr_missing`, `adopt_pr_ambiguous`)
   refuse the wave with the action; fix it and run again (the journal stays unbound, so nothing is stranded). Otherwise
-  `doc.adopted[key]` records the PR number, the inherited published head and `rerun`: the done nodes the engine will re-run
-  (their recorded files changed outside it) and their dependents.
+  `doc.adopted[key]` records the PR number, the head the run was taken over at, and what the engine's take-over rebind
+  answered: `kept`, `restored` and `rerun` (nodes still to be built). The `gh` reads name `--repo github.com/<owner>/<repo>`.
+- **The branch after the take-over** may carry only that head and the commits the Factory recorded (a base-move merge commit,
+  the SHIP commit). A commit made by hand afterwards parks the ticket (`adopt_branch_moved`) before any base move or
+  publication: remove it, or push it to its PR yourself and take the run over again in a new wave.
 - **User work is kept** (BRD 15.2). Before anything runs, a done node whose files differ from what its builder recorded only by
   hand edits COMMITTED at the inherited head keeps those bytes as its output: the engine's `rebind --head <oid>` (take-over mode,
   before any review) re-binds its fingerprints, records a REBIND event with the head, and restores to done a node a hand drive had
   made stale or whose re-run an earlier boot abandoned. No builder runs over them. Uncommitted or unexplained bytes are never
-  accepted (`rebind_takeover_uncommitted`: commit and push them, or remove them). Every verification still runs on those bytes:
+  accepted (`rebind_takeover_uncommitted`: commit and push them, or remove them), and a node no rule restores whose files hold
+  other bytes stops the take-over (`rebind_takeover_unrestorable`). `--head` is refused on a reviewed run
+  (`rebind_takeover_reviewed`), a run approved after the cutoff (`rebind_takeover_ineligible`) and another head
+  (`rebind_takeover_head`). Kept bytes have no recorded builder, so they raise the classification (raise-only, recorded
+  `CLASSIFICATION_RAISED`) to two independent reviews on different models. RED whose spec or RED inputs changed is
+  invalidated, whatever its dependents, and re-proven on the ordinary owed path. Every verification still runs on those bytes:
   the one independent review of the whole candidate, the proof (a failing check stops the ticket, the bytes kept), RED where a
   spec changed (`gate red`), and the post-BUILD adversarial examination a run initialised since ASTF-166 owes. An attempt an
   earlier boot left recorded is settled first, on the first tick, by the engine's sweep (`reconcile --deadlines`).
@@ -1494,8 +1502,12 @@ and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second e
   base move, on the generation merge commit above it), or the inherited head itself is published when it already is the
   reviewed candidate. The push is a fast-forward; the inherited PR is reused and its body keeps the author's text above an
   evidence mark (only the part below it is the evidence a re-run verifies and replaces). If that PR is no longer open, no
-  other PR is opened (`adopt_pr_gone`). A run pinned to an earlier Factory copy is verified and supervised by that copy
-  (runtime pinning), which has no take-over.
+  other PR is opened (`adopt_pr_gone`). The author's body is read again right before the edit, and its digest is kept in the
+  act marker: an interrupted edit whose PR still shows exactly that body is proven not applied and runs again (a new
+  generation), never a permanent `pr_body_mismatch`.
+- **A run pinned to another Factory version** is executed only by that version (INV-26), which may have no take-over: such a
+  ticket is refused by name before any hand-over (`adopt_runtime_pinned`). Finish it with its own version, or archive it and
+  start a new run of the approved plan.
 
 ## Known limits
 

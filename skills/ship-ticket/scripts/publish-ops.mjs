@@ -657,6 +657,8 @@ async function reprobe(J, ctx, o, sup) {
   if (p.state !== 'recorded') return o;
   const r = p.result ?? {};
   if (r.outcome === 'match') return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: 'probe', via: p.op_id, ...(r.facts ?? {}) } });
+  // ASTF-173: the probe proved the interrupted edit had no effect: recorded as nothing ran, so the next generation (`.r<k>`) edits again
+  if (r.outcome === 'not_applied' && r.code === 'edit_not_applied' && o.op === 'pr') return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', cause: 'edit_not_applied', via: p.op_id } });
   if (r.outcome === 'refused') { // a refusal, not a count: the probe and the Block in ONE commit; the op stays ambiguous
     blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id });
     return probeOnce(J, o, `${p.op_id}: refused ${r.code}`);
@@ -792,7 +794,13 @@ function prChild(mode, s) {
     const l = listPrs(s);
     if (!l.ok) return { outcome: 'inconclusive' };
     listed = l.prs;
-    return movedPr(l.prs) ?? verdict(matchPrs(l.prs, target)) ?? { outcome: 'absent' };
+    const m = matchPrs(l.prs, target);
+    // ASTF-173: an interrupted edit of the inherited PR: the PR is the reused one, on the pushed head, and its body is still exactly the
+    // body read right before the edit (its digest is in the act marker): the edit provably had no effect, so it may run again
+    const act = readJson(s.act_file);
+    if (s.keep_author && m.kind === 'one' && m.pr.number === s.reuse && !bodyOk(m) && act?.edit === s.reuse && act.oid === s.oid
+      && typeof act.before_sha256 === 'string' && bodyDigest(bodyOf(m)) === act.before_sha256) return { outcome: 'not_applied', code: 'edit_not_applied' };
+    return movedPr(l.prs) ?? verdict(m) ?? { outcome: 'absent' };
   }
   const p = remoteRef(s, rc.url);
   if (p.state !== 'present' || p.oid !== s.oid) return p.state === 'present' ? { outcome: 'refused', code: 'pr_head_unpushed', reason: `refs/heads/${s.branch} is ${p.oid}, not the pushed ${s.oid}` }
@@ -807,10 +815,19 @@ function prChild(mode, s) {
   if (v?.code === 'pr_body_mismatch' && m0.kind === 'one' && Number.isSafeInteger(s.reuse) && m0.pr.number === s.reuse) {
     const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the edit; ASTF-135: and the base
     if (late) return late;
-    // ASTF-173: a kept-author PR gets the author's current text, the mark and this evidence (any earlier evidence below the mark is replaced)
-    let bodyFile = s.body_file;
-    if (s.keep_author) { bodyFile = `${s.body_file}.kept`; writeFileSync(bodyFile, keptBody(bodyOf(m0), readFileSync(s.body_file, 'utf8'))); }
-    writeDurable(s.act_file, { op: 'pr', edit: s.reuse, repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
+    // ASTF-173: a kept-author PR gets the author's CURRENT text (read again right before the edit, so a concurrent change of theirs is
+    // not erased), the mark and this evidence (any earlier evidence below the mark is replaced)
+    let bodyFile = s.body_file, before = null;
+    if (s.keep_author) {
+      const fresh = listPrs(s);
+      const mf = fresh.ok ? matchPrs(fresh.prs, { ...target, number: s.reuse }) : { kind: 'none' };
+      if (mf.kind !== 'one') return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'the reused PR could not be read again right before the edit' };
+      listed = fresh.prs;
+      before = bodyOf(mf);
+      bodyFile = `${s.body_file}.kept`;
+      writeFileSync(bodyFile, keptBody(before, readFileSync(s.body_file, 'utf8')));
+    }
+    writeDurable(s.act_file, { op: 'pr', edit: s.reuse, repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid, ...(before !== null ? { before_sha256: bodyDigest(before) } : {}) });
     const e = gh(['pr', 'edit', String(s.reuse), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', bodyFile], s.worktree);
     const after = listPrs(s);
     if (after.ok) listed = after.prs;

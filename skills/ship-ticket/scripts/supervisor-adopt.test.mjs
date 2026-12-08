@@ -40,6 +40,10 @@ const a = process.argv.slice(2), flag = (k) => { const i = a.indexOf('--' + k); 
 const st = fs.existsSync(${JSON.stringify(store)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(store)}, 'utf8')) : { prs: [], next: 100, calls: [] };
 st.calls.push(a.slice(0, 2).join(' '));
 const save = () => fs.writeFileSync(${JSON.stringify(store)}, JSON.stringify(st));
+// as gh: a --repo that is not [HOST/]OWNER/REPO is an error (a doubled host is not a repository)
+if (flag('repo') !== undefined && !/^(github\\.com\\/)?[^/\\s]+\\/[^/\\s]+$/.test(flag('repo'))) { save(); process.stderr.write('fake gh: malformed --repo ' + flag('repo')); process.exit(1); }
+// an edit interrupted before it took effect, once (the test arms it)
+if (a[0] === 'pr' && a[1] === 'edit' && fs.existsSync(${JSON.stringify(store)} + '.fail-edit')) { fs.rmSync(${JSON.stringify(store)} + '.fail-edit'); save(); process.stderr.write('fake gh: interrupted'); process.exit(1); }
 const head = (b) => (spawnSync(${JSON.stringify(git)}, ['--git-dir', ${JSON.stringify(bare)}, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + b], { encoding: 'utf8' }).stdout || '').trim();
 if (a[0] === 'pr' && a[1] === 'list') { for (const p of st.prs) if (p.state === 'OPEN') p.headRefOid = head(p.headRefName) || p.headRefOid; save(); process.stdout.write(JSON.stringify(st.prs)); process.exit(0); }
 if (a[0] === 'pr' && a[1] === 'create') {
@@ -467,6 +471,128 @@ test('ASTF-173 a check that fails on the kept hand bytes stops the ticket by nam
   assert.deepEqual(attemptsOf(s.S()).a, attempts0.a);
 });
 
+// ---- review round 1 (ASTF-173) ----
+
+test('ASTF-173 after the take-over the branch carries only the inherited head and the Factory\'s recorded commits: a later hand commit parks it by name before any move or publication', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s } = await takeOver(t, { removed: false });
+  const first = await s.tick();
+  assert.notEqual(first.out.outcome, 'refused', JSON.stringify(first.out));
+  writeFileSync(join(h.wt, 'src/b.txt'), 'b1 (committed later by hand)\n');
+  h.wg('add', 'src/b.txt'); h.wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'later, not pushed');
+  const later = h.wg('rev-parse', 'HEAD');
+  const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'adopt_branch_moved', 8);
+  assert.match(out.tickets['T-1'].reason, /never moved or published silently/);
+  assert.equal(Object.values(s.J().ops).some((o) => ['basesync', 'commit', 'push', 'pr'].includes(o.op)), false, 'no base move, nothing published');
+  assert.equal(h.wg('rev-parse', 'HEAD'), later, 'the hand commit is untouched');
+});
+
+test('ASTF-173 a ticket bound without its first-tick record parks adopt_not_reconciled; two open PRs refuse adopt_pr_ambiguous', { skip: SKIP, timeout: 900000 }, async (t) => {
+  {
+    const { s } = await takeOver(t, { moved: false });
+    assert.notEqual((await s.tick()).out.outcome, 'refused');
+    const f = join(s.opts.stateDir, 'T-1-run-1', 'journal.json'), doc = JSON.parse(readFileSync(f, 'utf8'));
+    delete doc.adopted; writeFileSync(f, JSON.stringify(doc));
+    const r = await s.tick();
+    assert.equal(r.out.tickets['T-1'].parked, 'adopt_not_reconciled', JSON.stringify(r.out));
+  }
+  {
+    const { h, s } = await takeOver(t, { moved: false });
+    const st = s.gh(); st.prs.push({ ...st.prs[0], number: 42, url: 'https://github.com/acme/widget/pull/42' }); writeFileSync(join(h.fx.root, 'gh.json'), JSON.stringify(st));
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_pr_ambiguous'], JSON.stringify(r.out));
+    assert.match(r.out.reason, /#41, #42/);
+  }
+});
+
+test('ASTF-173 an interrupted edit of the inherited PR (its body still the one read before the edit) is proven not applied and runs again; the author\'s text is kept', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s } = await takeOver(t, { moved: false });
+  writeFileSync(join(h.fx.root, 'gh.json.fail-edit'), '1');
+  s.passing('original', 'rx-1', predicted(h, s, {}));
+  await s.run(() => Boolean(s.journal()?.ship_ready?.['T-1']) || Object.keys(s.journal()?.blocked ?? {}).length > 0);
+  const J = s.J();
+  assert.deepEqual(J.blocked, {}, 'never a permanent pr_body_mismatch');
+  assert.ok(Object.values(J.ops).some((o) => o.op === 'pr' && o.result?.cause === 'edit_not_applied'), 'the interrupted edit is recorded as not applied');
+  assert.equal(J.ship_ready['T-1'].publication.pr.number, 41);
+  const body = s.gh().prs[0].body;
+  assert.ok(body.startsWith(AUTHOR_BODY.trimEnd()) && body.includes(EVIDENCE_MARK));
+  assert.equal(s.gh().calls.includes('pr create'), false);
+});
+
+test('ASTF-173 a run pinned to another Factory version is refused adopt_runtime_pinned by name (INV-26), before any hand-over', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s, manifestPath } = await takeOver(t, { moved: false });
+  const f = stateFile(h.wt), S = JSON.parse(readFileSync(f, 'utf8'));
+  writeFileSync(f, JSON.stringify({ ...S, runtime: { digest: 'sha256:' + 'e'.repeat(64) } }));
+  const v = verifyWave(manifestPath);
+  assert.equal(v.code, 'adopt_runtime_pinned', JSON.stringify(v));
+  assert.match(v.problems[0].detail, /INV-26.*archive it/);
+  const r = await (await import('./supervisor.mjs')).tick(s.opts, {});
+  assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_runtime_pinned'], JSON.stringify(r.out));
+});
+
+// ---- the engine's `rebind --head` (take-over mode), through its CLI ----
+const FAILING_SPEC = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails on assertion', () => { assert.equal(1, ${n}); });\n`;
+const TAP_RUNNER = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
+/** A hand-driven run with its work committed by hand (`files` committed over it, as hand edits): -> { fx, git, rebind }. */
+function engineRun(t, { red = false, classified = false } = {}) {
+  const nodes = red ? [{ id: 'r', writes: ['src/r.txt', 'spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'p', deps: ['r'], writes: ['src/p.txt'] }]
+    : [{ id: 'a', writes: ['src/a.txt'] }];
+  const behaviour = red ? { r: { write: { 'src/r.txt': 'r1\n' } }, p: { write: { 'src/p.txt': 'p1\n' } } } : { a: { write: { 'src/a.txt': 'a1\n' } } };
+  const fx = fixture(t, { commit: true, nodes, behaviour, config: red ? { testCommands: { unit: TAP_RUNNER } } : {} });
+  const git = (...a) => { const r = spawnSync('git', ['-c', 'user.name=h', '-c', 'user.email=h@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  if (red) { mkdirSync(join(fx.repo, 'spec'), { recursive: true }); writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), FAILING_SPEC(2)); }
+  if (classified) { // a light (low + STANDARD) plan: its START binds the classification lines
+    const at = git('rev-parse', 'HEAD').slice(0, 12), text = readFileSync(fx.planFile, 'utf8');
+    const narrative = `${text.slice(0, text.indexOf(BEGIN))}risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none\nclassification: complexity=low\n\n`;
+    writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${JSON.stringify({ run_id: 'run-1', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`) })}\n${END}\n`);
+  }
+  git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const ok = (r) => assert.equal(r.status, 0, r.stdout + r.stderr);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  if (red) { ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive')); }
+  git('add', '-A'); git('commit', '-q', '-m', 'work by hand');
+  const hand = (files) => { for (const [p, c] of Object.entries(files)) writeFileSync(join(fx.repo, p), c); git('add', '-A'); git('commit', '-q', '-m', 'hand edit'); return git('rev-parse', 'HEAD'); };
+  const rebind = (head) => fx.cli('rebind', { reason: 'take-over', head });
+  return { fx, git, hand, rebind, ok };
+}
+const codeOf = (r) => /\b(rebind_[a-z_]+)\b/.exec(r.stdout + r.stderr)?.[1] ?? null;
+
+test('ASTF-173 rebind --head: a changed RED spec of a node with a done dependent is invalidated (owed again), never left as old evidence', { skip: SKIP, timeout: 600000 }, (t) => {
+  const { fx, hand, rebind, ok } = engineRun(t, { red: true });
+  const S0 = fx.readState();
+  assert.ok(S0.gates.red.r && S0.nodes.p.state === 'done', 'RED accepted, and r has a done dependent');
+  const head = hand({ 'spec/red.test.mjs': FAILING_SPEC(3) }); // the hand edit changes the RED spec
+  const r = rebind(head);
+  ok(r);
+  const S = fx.readState();
+  assert.equal(S.gates.red.r, undefined, 'the old RED evidence is not kept for the changed spec');
+  assert.ok(S.gates.red_invalid?.r, 'recorded invalid: the ordinary owed path re-proves it');
+  assert.deepEqual(r.out.takeover.kept, ['r']);
+});
+
+test('ASTF-173 rebind --head refuses another head and a reviewed run; with nothing drifted it is a no-op, never a refusal', { skip: SKIP, timeout: 600000 }, (t) => {
+  const { fx, git, hand, rebind, ok } = engineRun(t);
+  const none = rebind(git('rev-parse', 'HEAD'));
+  ok(none);
+  assert.deepEqual([none.out.takeover.kept, none.out.takeover.restored], [[], []], 'nothing drifted: nothing kept, no refusal');
+  const head = hand({ 'src/a.txt': 'a1 (edited by hand)\n' });
+  assert.equal(codeOf(rebind('0'.repeat(40))), 'rebind_takeover_head');
+  const raw = readFileSync(fx.stateFile(), 'utf8');
+  fx.editState((x) => { x.review_chain = [{ review_execution: 'rx-0', kind: 'original', outcome: 'FAIL' }]; });
+  assert.equal(codeOf(rebind(head)), 'rebind_takeover_reviewed');
+  writeFileSync(fx.stateFile(), raw);
+  ok(rebind(head));
+});
+
+test('ASTF-173 rebind --head: kept hand bytes of a light (low + STANDARD) run raise it to two independent reviews (raise-only, recorded)', { skip: SKIP, timeout: 600000 }, (t) => {
+  const { fx, hand, rebind, ok } = engineRun(t, { classified: true });
+  assert.equal(fx.readState().classification.complexity, 'low');
+  ok(rebind(hand({ 'src/a.txt': 'a1 (edited by hand)\n' })));
+  const S = fx.readState();
+  assert.equal(S.classification.complexity, 'medium');
+  assert.ok(S.events.some((e) => e.type === 'CLASSIFICATION_RAISED' && e.point === 'takeover-hand-edits'));
+});
+
 // ---- test effectiveness: each guard of the take-over, planted as a mutant, is killed by an assertion ----
 const PURE_MUTANTS = [
   ['wave.mjs', 'cutoff dropped', "  if (!recoveryDefaultsLegacy(start)) return 'adopt_start_after_cutoff';\n", '', checkAdoptionProblem],
@@ -487,10 +613,22 @@ for (const [file, name, from, to, check] of PURE_MUTANTS) {
 // the supervised guards: the mutated tree is copied whole (the run pins that copy at init), and only the killing test runs
 const SKILLS = join(HERE, '..', '..'), REL = join('ship-ticket', 'scripts', 'supervisor-adopt.test.mjs');
 const RUN_MUTANTS = [
-  ['supervisor.mjs', 'committed hand edits not kept', '  if (drifted.length) {\n', '  if (false) {\n', 'the composite shape'],
+  ['supervisor.mjs', 'gh repo doubled', "'--repo', `github.com/${g.owner}/${g.repo}`,", "'--repo', `github.com/${idr.identity}`,", 'the composite shape'],
+  ['run-engine.mjs', 'changed RED kept', '        if (what?.changed.length) invalidateRed(E, d, what);\n      }\n      // kept bytes', '      }\n      // kept bytes', 'changed RED spec'],
+  ['run-engine.mjs', 'reviewed run rebound', "    if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed'", "    if (false) throw coded('rebind_takeover_reviewed'", 'refuses another head'],
+  ['run-engine.mjs', 'another head rebound', "head !== ctx.head) throw coded('rebind_takeover_head'", "false) throw coded('rebind_takeover_head'", 'refuses another head'],
+  ['run-engine.mjs', 'nothing drifted refused', '    if (!nodes.length && takeover) return { ...view(E), takeover: { kept: [], restored: [] } };', '', 'refuses another head'],
+  ['run-engine.mjs', 'kept bytes not raised', "      if (kept.length && S.classification && S.classification.complexity === 'low') {", '      if (false) {', 'raise it to two'],
+  ['supervisor.mjs', 'later hand commit followed', '  if (!now || ok.has(now)) return null;', '  return null;', 'a later hand commit'],
+  ['supervisor.mjs', 'unreconciled ticket stepped', "        if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) {", '        if (false) {', 'adopt_not_reconciled'],
+  ['supervisor.mjs', 'two open PRs taken', '  if (mine.length !== 1) return no(', '  if (mine.length < 1) return no(', 'adopt_pr_ambiguous'],
+  ['publish-ops.mjs', 'interrupted edit never retried', "  if (r.outcome === 'not_applied' && r.code === 'edit_not_applied' && o.op === 'pr')", '  if (false)', 'interrupted edit'],
+  ['publish-ops.mjs', 'kept-author body verified whole', 'bodyDigest(s.keep_author ? evidenceOf(bodyOf(m)) ?? \'\' : bodyOf(m))', 'bodyDigest(bodyOf(m))', 'the composite shape'],
+  ['wave.mjs', 'older pinned version handed over', '  const older = takeoverRuntimeProblem(manifestPath);\n  if (older) return older;\n', '', 'pinned to another'],
+  ['supervisor.mjs', 'committed hand edits not kept', '  const r = ctx.deps.rebindTakeover(t, head);\n', '  const r = { ok: true, kept: [], restored: [], rerun: [] };\n', 'the composite shape'],
   ['run-engine.mjs', 'uncommitted bytes accepted', "      if (st.status !== 0 || st.stdout.trim()) throw coded('rebind_takeover_uncommitted'", "      if (false) throw coded('rebind_takeover_uncommitted'", 'a remote someone else moved'],
   ['run-engine.mjs', 'a stale built node not restored', "    const builtBefore = (id, n) => n.state === 'stale' || (n.state === 'pending' && lastOf(id)?.status === 'abandoned');", '    const builtBefore = () => false;', 'an attempt an earlier boot left'],
-  ['supervisor.mjs', 'an earlier boot\'s attempt not settled first', '  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) { ctx.deps.reconcile(t); S = ctx.deps.readState(t) ?? S; }\n', '', 'an attempt an earlier boot left'],
+  ['supervisor.mjs', 'an earlier boot\'s attempt not settled first', "  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) ctx.deps.reconcile(t); // an earlier boot's attempt: the engine's own sweep\n", '', 'an attempt an earlier boot left'],
   ['supervisor.mjs', 'unpushed commits published', "      return no('adopt_unpushed_commits',", "      if (false) return no('adopt_unpushed_commits',", 'what cannot be taken over'],
   ['supervisor.mjs', 'no independent primary needed', "  if (!primaries.length) return { code: 'adopt_review_route_missing'", "  if (false) return { code: 'adopt_review_route_missing'", 'what cannot be taken over'],
   ['supervisor.mjs', 'manifest primary routes ignored', "  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')])", "  strong = distinctRoutes([...strong])", 'part of the work is still uncommitted'],

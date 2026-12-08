@@ -1015,6 +1015,7 @@ message look like completion.
   Re-create a removed worktree at its recorded path with `workspace.mjs`, then run `supervisor.mjs run --wave <manifest>`.
   The wave check binds it only when its START was approved before the recovery-defaults cutoff ([execution-harness.md](references/execution-harness.md), Take-over).
   A first-tick refusal names its action (push or remove unpushed commits, reconcile a moved remote, add a route); fix it and run again.
+  A run pinned to another Factory version is refused `adopt_runtime_pinned` (INV-26): finish it with that version, or archive it and start a new run.
 - Repeated failure: when a finding or failure repeats, do not keep patching.
   Determine whether the cause is the plan, the implementation, the test or
   validation mechanism, the review finding itself, or the technical approach.

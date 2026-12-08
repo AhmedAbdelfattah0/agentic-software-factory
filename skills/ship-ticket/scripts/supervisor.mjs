@@ -106,9 +106,9 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
-import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding, closure } from './engine-dag.mjs';
+import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -116,7 +116,7 @@ import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
 import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
-import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary, fingerprints } from './engine-io.mjs';
+import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo, groupCpu, descendantGroups, zombieOnly, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
@@ -596,10 +596,9 @@ export function adoptRouteProblem(manifest, t, S) {
  * Under `publication: pull_request` the branch must already carry exactly one OPEN same-repository PR (the evidence that delivery to a
  * PR was part of this work) and the local branch must equal the published remote head: unpushed local commits are never published
  * silently, and a remote that moved on is never overwritten. The record (`doc.adopted[key]`, written with the binding) also names
- * the done nodes the engine will re-run, so nothing is renewed silently. -> { rec } | { code, reason }.
+ * what the engine's take-over rebind kept and restored and the nodes it still builds. -> { rec } | { code, reason }.
  */
-export function adoptRecord(ctx, t, S0, publication) {
-  let S = S0;
+export function adoptRecord(ctx, t, S, publication) {
   if (S?.run_id !== t.run_id) return { code: 'adopt_state_unreadable', reason: `the engine state of ${t.key} is not run ${t.run_id}: nothing of it is acted on` };
   const rec = {};
   if (publication === 'pull_request') {
@@ -607,20 +606,33 @@ export function adoptRecord(ctx, t, S0, publication) {
     if (!d.ok) return { code: d.code, reason: `${t.key}: ${d.reason}` };
     rec.pr = d.pr; rec.head = d.head;
   }
-  // BRD 15.2: hand edits the author COMMITTED to done nodes' files are kept as those nodes' output (the engine's own rebind, take-over
-  // mode: only bytes equal to the inherited head; nothing uncommitted); the review, proof and RED then run on them. Never a builder over them.
-  // an attempt an earlier boot left recorded is settled first by the engine's own sweep (`reconcile --deadlines`: by boot identity)
-  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) { ctx.deps.reconcile(t); S = ctx.deps.readState(t) ?? S; }
-  const drifted = rerunOf(S, t);
-  if (drifted === null) return { code: 'adopt_state_unreadable', reason: `${t.key}: its done nodes' files could not be read` };
-  if (drifted.length) {
-    const head = rec.head ?? gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
-    const r = ctx.deps.rebindTakeover(t, head);
-    if (!r.ok) return { code: r.code, reason: `${t.key}: ${r.reason}` };
-    rec.kept = drifted.filter((x) => x.why === CHANGED).map((x) => x.node); // their committed bytes are now their output
-  }
-  rec.rerun = rerunOf(ctx.deps.readState(t) ?? S, t) ?? []; // what the engine still re-runs (nothing, once every hand edit is kept)
+  // BRD 15.2: hand edits the author COMMITTED to done nodes' files are kept as those nodes' output: the engine's rebind, take-over mode
+  // (only bytes equal to the inherited head; nothing uncommitted), whose answer is the one record of what is kept and what still runs
+  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) ctx.deps.reconcile(t); // an earlier boot's attempt: the engine's own sweep
+  const head = rec.head ?? gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+  rec.head = head; // the branch head this run was taken over at: only it and the Factory's own recorded commits may follow (adoptedBranchMoved)
+  const r = ctx.deps.rebindTakeover(t, head);
+  if (!r.ok) return { code: r.code, reason: `${t.key}: ${r.reason}` };
+  if (r.kept.length) rec.kept = r.kept;
+  if (r.restored.length) rec.restored = r.restored;
+  rec.rerun = r.rerun; // nodes not done after it (never built): the engine builds them
   return { rec };
+}
+
+/**
+ * ASTF-173 (BRD 15.2, 15.6): a taken-over branch may carry only the head it was taken over at and the commits the Factory recorded
+ * since (a base-move merge commit, the SHIP commit). Anything else is a commit made by hand afterwards: never moved onto a new base or
+ * published silently. -> null | { parked, reason }.
+ */
+export function adoptedBranchMoved(J, t, S) {
+  const rec = J.doc.adopted?.[t.key];
+  // a base move or a commit in flight is settled by its own path first (its result names the commit it made)
+  if (!rec?.head || syncOpen(J, t.key) || Object.values(J.doc.ops).some((o) => o.ticket === t.key && o.op === 'commit' && o.state !== 'recorded')) return null;
+  const ok = new Set([rec.head, ...(S?.succession?.generations ?? []).map((g) => g?.git?.new_head),
+    ...Object.values(J.doc.ops).filter((o) => o.ticket === t.key).flatMap((o) => [o.result?.commit, o.result?.head])].filter((x) => typeof x === 'string'));
+  const now = gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`]).stdout.trim();
+  if (!now || ok.has(now)) return null;
+  return { parked: 'adopt_branch_moved', reason: `${t.branch} is at ${now}: neither the head it was taken over at (${rec.head}) nor a commit the Factory recorded; a commit made after the take-over is never moved or published silently: remove it, or push it to its PR yourself and take the run over again in a new wave` };
 }
 
 /** ASTF-173: the engine's `rebind --head` (take-over mode), one bounded call -> { ok } | { ok: false, code, reason }. */
@@ -628,21 +640,15 @@ export function rebindTakeover(t, head, { run = spawnSync, timeout = SUCCEED_BOU
   const r = run(process.execPath, [RUN_ENGINE, 'rebind', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--head', head,
     '--reason', 'take-over: the hand edits committed to the inherited head are kept as the nodes\' output (BRD 15.2); reviewed and proved as the candidate'],
   { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
-  if (r.status === 0) return { ok: true };
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if (r.status === 0 && out?.takeover) return { ok: true, kept: out.takeover.kept, restored: out.takeover.restored,
+    rerun: Object.entries(out.nodes ?? {}).filter(([, n]) => n?.state !== 'done').map(([id]) => id) };
   let code = null;
   try { code = JSON.parse(r.stdout)?.code ?? null; } catch { /* not JSON */ }
   return { ok: false, code: code ?? 'adopt_rebind_failed', reason: String(r.stderr ?? '').trim().split('\n').at(-1) || `run-engine rebind exited ${r.status}` };
 }
 
-/** The done nodes whose recorded files changed outside the engine (re-run: their bytes changed) and their dependents (re-run: an input changed). */
-function rerunOf(S, t) {
-  let changed = [];
-  try { changed = Object.entries(S.nodes ?? {}).filter(([, n]) => ['done', 'stale', 'pending'].includes(n?.state) && isObj(n.fps) && Object.entries(fingerprints(t.worktree, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f)).map(([id]) => id); } catch { return null; }
-  let all = changed;
-  try { all = [...closure(S, changed)]; } catch { /* the changed nodes alone */ }
-  return all.filter((id) => ['done', 'stale', 'pending'].includes(S.nodes[id]?.state) && S.nodes[id]?.fps).map((id) => ({ node: id, why: changed.includes(id) ? CHANGED : 'a node it depends on is re-run' }));
-}
-const CHANGED = 'its recorded files changed after it was built';
 
 /** The default `adoptDelivery`: the inherited branch and PR, read once (bounded remote reads, gh read-only). */
 export function adoptDelivery(t, S, { gh = ghRunner(process.env) } = {}) {
@@ -663,7 +669,7 @@ export function adoptDelivery(t, S, { gh = ghRunner(process.env) } = {}) {
     return no('adopt_remote_diverged', `${remote}/${t.branch} is at ${rp.oid}, which the local ${t.branch} (${local || 'unreadable'}) does not contain: someone pushed other work; reconcile the branch yourself (never forced), then run again`);
   }
   const g = strictGithub(`https://${idr.identity}`);
-  const r = gh(['pr', 'list', '--repo', `github.com/${idr.identity}`, '--head', t.branch, '--state', 'open', '--limit', '100', '--json', PR_FIELDS]);
+  const r = gh(['pr', 'list', '--repo', `github.com/${g.owner}/${g.repo}`, '--head', t.branch, '--state', 'open', '--limit', '100', '--json', PR_FIELDS]);
   let prs = null;
   try { prs = r.status === 0 ? JSON.parse(r.stdout) : null; } catch { prs = null; }
   if (!Array.isArray(prs)) return no('adopt_pr_unreadable', 'gh pr list failed: checked again next tick');
@@ -2381,8 +2387,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // inherits are checked BEFORE the journal is bound, so every problem is a refusal the owner fixes, never a journal bound to it
       const adoptedRecs = {};
       if (!J.doc.binding) for (const k of w.adopted) {
-        const t = byKey.get(k), S = deps.readState(t);
-        const r = adoptRouteProblem(w.manifest, t, S) ?? adoptRecord(ctx, t, S, w.publication);
+        const t = byKey.get(k);
+        const a = adoptRecord(ctx, t, deps.readState(t), w.publication);
+        const r = a.rec ? adoptRouteProblem(w.manifest, t, deps.readState(t)) ?? a : a; // routes after the rebind: kept bytes may owe two reviews
         if (!r.rec) { J.doc.tick = null; await J.commit(); return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: r.code, reason: r.reason } }; }
         adoptedRecs[k] = r.rec;
       }
@@ -2578,6 +2585,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         }
         // ASTF-173: a run taken over is acted on only with the record its first tick made (one bound later never was reconciled)
         if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) { out.tickets[key] = { parked: 'adopt_not_reconciled', reason: `${key} was bound without a wave line after this wave started, so the delivery state it inherits was never reconciled: take it over in a wave of its own` }; release(key); return; }
+        if (J.doc.adopted?.[key] && !J.doc.ship_ready[key]) { const m = adoptedBranchMoved(J, byKey.get(key), deps.readState(byKey.get(key))); if (m) { out.tickets[key] = m; release(key); return; } }
         // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
         for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
           const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
@@ -2955,6 +2963,8 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  */
 function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
+  const older = takeoverRuntimeProblem(manifestPath, import.meta.url); // ASTF-173: never handed to a version that cannot take it over
+  if (older) return refused(older.code, older.problems[0].detail);
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
   if (!found) return null;

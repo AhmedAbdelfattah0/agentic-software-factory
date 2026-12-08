@@ -30,7 +30,7 @@
  * approved later can never use it), the engine state of that run id exists, the worktree is on the ticket branch, and the manifest adds
  * nothing the START did not approve (no dependency, Owner Merge, no deployment, Manual release). The manifest is then the orchestrator's
  * host configuration (review routes, publication), re-checked at every verify; `publication: pull_request` additionally needs the
- * branch's one open same-repository PR, which the supervisor checks and records before it acts (supervisor.mjs adoptGate).
+ * branch's one open same-repository PR, which the supervisor checks and records on its first tick (supervisor.mjs adoptRecord).
  *
  * ONE APPROVED BATCH (ASTF-142): a manifest holds the WHOLE approved batch under one digest, so every ticket is bound to the one
  * approval. A ticket's optional `wave` is a PRESENTATION label (`waveLabels`): dependencies are validated across the whole batch
@@ -61,7 +61,7 @@ import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { redEnvironmentMissing, REDENV_ADVICE, recoveryDefaultsLegacy } from './lib/red-environment.mjs'; // ASTF-135: pure (no engine internals)
-import { resolvePinned, isSelf, waveRuntimeChoice, readRegular } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
+import { resolvePinned, isSelf, waveRuntimeChoice, readRegular, ownDigest } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
 /** ASTF-154: v1 manifests were approved under the retired per-class scope; they stay valid for Manual only (see validateManifest). */
@@ -348,7 +348,7 @@ function adoptBinding(planText, { runId, now, repo, adopt }) {
   let sc;
   try { sc = startCheckInRepo(planText, { runId, now, repo }); } catch (e) { return missing(String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed'); }
   if (!sc.ok) return missing('start_check_failed:' + sc.errors.map((x) => x.code).join(','));
-  const start = parseRunState(planText)?.events.find((e) => e.event === 'START' && e.run_id === runId);
+  const start = parseRunState(planText)?.events.filter((e) => e.event === 'START' && e.run_id === runId).at(-1); // the START startCheck verified (the last of the run)
   const why = adoptionProblem({ ...adopt, start });
   return why ? missing(why) : { ok: true, reason: null, plan_digest: sc.digest, adopted: true };
 }
@@ -653,7 +653,37 @@ function pinnedWave(cmd, manifestPath) {
   try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
 }
 
+/**
+ * ASTF-173 (INV-26, BRD 23.4-23.6): a run pinned to ANOTHER Factory version is supervised only by that version, which may have no
+ * take-over, so a listed ticket whose plan has no wave line and whose run is pinned to a version other than this one is refused by
+ * name, before anything is handed over. -> null | { ok: false, code: 'adopt_runtime_pinned', problems }.
+ */
+export function takeoverRuntimeProblem(manifestPath, selfUrl = import.meta.url) {
+  let tickets;
+  try { tickets = JSON.parse(readRegular(manifestPath, { follow: true }))?.tickets; } catch { return null; }
+  if (!Array.isArray(tickets)) return null;
+  let mine = null;
+  for (const t of tickets) {
+    if (typeof t?.worktree !== 'string' || typeof t?.plan !== 'string' || typeof t?.key !== 'string' || !existsSync(t.worktree)) continue;
+    const text = readText(join(t.worktree, t.plan));
+    if (text === null || waveLines(text).lines.length || waveLines(text).malformed) continue;
+    const P = enginePath(t.worktree, t.key, 'state.json');
+    let S = null;
+    try { S = typeof P === 'string' ? JSON.parse(readRegular(P)) : null; } catch { S = null; }
+    const pinned = typeof S?.runtime?.digest === 'string' ? S.runtime.digest : null;
+    if (!pinned) continue;
+    try { mine ??= `sha256:${ownDigest(selfUrl)}`; } catch { mine = 'unreadable'; }
+    if (pinned !== mine) {
+      const detail = `${t.key}: its run is pinned to Factory runtime ${pinned} (skill_commit ${S.skill_commit ?? 'unknown'}), not this version (${mine}); a pinned run is executed only by its own version (INV-26), which cannot take over a run without a wave line. Finish it with that version, or archive it (run-engine.mjs archive --retire true) and start a new run of the approved plan`;
+      return { ok: false, code: 'adopt_runtime_pinned', problems: [{ code: 'adopt_runtime_pinned', detail }] };
+    }
+  }
+  return null;
+}
+
 export function verifyWave(manifestPath) {
+  const older = takeoverRuntimeProblem(manifestPath);
+  if (older) return older;
   const handed = pinnedWave('verify', manifestPath);
   if (handed) return handed;
   const text = readText(manifestPath, { follow: true }); // the owner's own file: an alias of it is allowed, a FIFO still never blocks here
