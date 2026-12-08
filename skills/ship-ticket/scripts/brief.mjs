@@ -29,6 +29,7 @@
  * RUN-STATE block, unreadable file, invalid JSON, a refused --out), 2 a usage error or a DAG or recon
  * field that contains a newline, control character or backtick.
  */
+import { NOT_A_BOUNDARY } from './engine-security-decl.mjs'; // ASTF-199
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync, mkdirSync, existsSync, renameSync, rmSync, readdirSync, openSync, fstatSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
@@ -1408,7 +1409,7 @@ const WORKER_RULES = [
   'Never print or store a home directory path, user name or email address in any repository file.',
 ];
 /** ASTF-134: only a security-policy-2 run takes builder declarations (engine-security-decl.mjs); every other brief stays byte-identical. */
-const SECURITY_DECLARATION_RULE = 'If your change introduces or changes a trust boundary (a route, an input, an auth path, a data store), declare it in your report under "security": { "surfaces": [{ "boundary_id", "kind", "path", "principals" }], "classifications": [...], "controls": [...] }. A declaration only adds; an independent reviewer judges it against the code.';
+const SECURITY_DECLARATION_RULE = 'If your change introduces or changes a trust boundary (a route, an input, an auth path, a data store), or a dependency update changes how an existing one behaves (request parsing, authorization), declare it in your report under "security": { "surfaces": [{ "boundary_id", "kind", "path", "principals" }], "classifications": [...], "controls": [...] }. A declaration only adds; an independent reviewer judges it against the code. ' + NOT_A_BOUNDARY;
 
 const REPORT_EXAMPLE = [
   '```ship-ticket-report',

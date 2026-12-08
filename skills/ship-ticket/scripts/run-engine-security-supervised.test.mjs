@@ -616,6 +616,24 @@ const declaredChecks = checkIds.map(id => ({ category: id.slice('check:'.length)
 const ONLY_SECRETS = { secrets: { command: 'unit' } }; // the plan names no composition or static analysis: the repo has no audit job
 const quiet = { impl: { write: { 'src/impl.txt': 'done' } } };
 
+test('S5 supervised end to end (ASTF-199): a dependency update with a test under api/ is claimed no boundary, judged, and ships on the approved controls only', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const files = ['src/api/package.json', 'src/api/test/parser.test.js'];
+  const fx = secRun(t, { impl: { write: { 'src/impl.txt': 'done', 'src/orders.ts': 'export const handler = 1;\n', [files[0]]: pkg('body-parser'), [files[1]]: 'export const parses = true;\n' } } }, { runners: [] });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-classify-impl': report({ classifications: [{ signal_id: `new-dependency@${files[0]}`, reason: 'a patch release; the parsing boundary is the approved surface' },
+      ...files.map(p => ({ signal_id: `new-route@${p}`, reason: 'nothing imports or registers it', no_boundary: 'src/orders.ts:handler' }))] }) });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const S = fx.readState();
+  assert.deepEqual(securityEvents(S).pairs.map(p => `${p.boundary}:${p.control}`).sort(), [...fx.ids].sort(), 'no control was added for a file that is no boundary');
+  assert.deepEqual(securityEvents(S).addenda, []);
+  const rows = S.review_chain.find(r => r.kind === 'original').security_rows;
+  assert.equal(rows.filter(r => /^classification:new-route@.*#[0-9a-f]{12}$/.test(r.subject) && r.outcome === 'PASS').length, files.length, 'the reviewer judged each claim');
+  assert.ok(S.deviations.every(d => d.authorized_by === 'factory:supervisor'));
+  assert.deepEqual(Jd().blocked, {});
+});
+
 test('C1 supervised: a repository with no audit job gets composition and static analysis from its own tooling, without an owner line, and SHIP_READY records each result', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
   fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),

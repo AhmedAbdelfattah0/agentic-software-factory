@@ -24,7 +24,7 @@ const VAPT = join(HERE, '..', '..', 'vapt');
 const SKIP = !POSIX ? 'POSIX process groups (known limit D4)'
   : process.env.ENGINE_MUTATION !== '1' && process.env.ENGINE_SECURITY_MUTATION !== '1'
     ? 'slow: runs with ENGINE_MUTATION=1 (engine-properties CI job) or ENGINE_SECURITY_MUTATION=1' : false;
-const TESTS = ['gate-security.test.mjs', 'run-engine-security.test.mjs', 'security-plan.test.mjs', 'security-obligations.test.mjs'];
+const TESTS = ['gate-security.test.mjs', 'run-engine-security.test.mjs', 'security-plan.test.mjs', 'security-obligations.test.mjs', 'run-engine-signal-applicability.test.mjs'];
 const CONCURRENCY = 4;
 const RUN_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -81,21 +81,21 @@ export const SECURITY_MUTANTS = [
   { tag: 'S24', name: 'addenda: an addendum without a reason is honoured', file: 'engine-authority.mjs',
     from: '|| !nonEmpty(e.reason) ', to: '' },
   { tag: 'S25', name: 'reassess: any classification dismisses a surface-introducing signal off every approved surface (no SURFACE_SIGNALS guard)', file: 'security-plan.mjs',
-    from: 'const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));',
+    from: 'const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));',
     to: 'const dismissed = (s) => byId.has(s.id);' },
   { tag: 'S26', name: 'reassess: an inventory surface at a signal\'s path never closes it (a new boundary cannot be added)', file: 'security-plan.mjs',
     from: ": carries(at(inventorySurfaces), selectedHere, cls) ? 'inventory-surface' : null;", to: ': null;' },
   { tag: 'S27', name: 'reassess: only an empty-facts classification is held back, so a cited no-op fact dismisses a surface-introducing signal off every approved surface', file: 'security-plan.mjs',
-    from: 'const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));',
+    from: 'const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));',
     to: 'const dismissed = (s) => byId.has(s.id) && !(Object.keys(byId.get(s.id).facts).length === 0 && SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));' },
   { tag: 'S28', name: 'ship-ready (ASTF-125): proof reuse is not bound to the base, so a base moved during or after the proof keeps it bound', file: 'engine-prove.mjs',
     from: '  && a.base_commit === b.base_commit && a.merge_base === b.merge_base && a.environment_digest === b.environment_digest;', to: '  && a.environment_digest === b.environment_digest;' },
   { tag: 'S29', name: "reassess: the inventory surfaces are taken as given (no union with the approved surfaces, no redefinition refusal)", file: 'security-plan.mjs',
     from: "    const surfaces = withApprovedSurfaces(block.surfaces, validateSurfaces(inv.surfaces, vocab));\n", to: "    const surfaces = validateSurfaces(inv.surfaces, vocab);\n" },
   { tag: 'S30', name: "reassess: an approved surface whose path is a prefix of the signal path counts as an approved path", file: 'security-plan.mjs',
-    from: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));", to: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && ![...approvedPaths].some((p) => s.path.startsWith(p)));" },
+    from: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));", to: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && ![...approvedPaths].some((p) => s.path.startsWith(p)));" },
   { tag: 'S31', name: "reassess: one classification dismisses every open signal", file: 'security-plan.mjs',
-    from: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));", to: "const dismissed = (s) => byId.size > 0 && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));" },
+    from: "const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));", to: "const dismissed = (s) => byId.size > 0 && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));" },
   { tag: 'S32', name: "C7 attribution: any option (--import=, --require=, a reporter path) still lets a command count as running only the spec file", file: 'gate.mjs',
     from: "  if (!args.every((a) => typeof a !== 'string' || !a.startsWith('-') || soleOption(a))) return null;\n", to: "" },
   { tag: 'S33', name: "C7 path matching: a backslash in any result path is taken for a separator (POSIX aliasing)", file: 'gate.mjs',
@@ -117,6 +117,15 @@ export const SECURITY_MUTANTS = [
   // ---- F12a (block format 3: surface-level facts, dropped pairs, accountability, C5) ----
   { tag: 'S41', name: 'matrix: a dropped (not applicable) pair is counted as proven', file: 'security-plan.mjs',
     from: '    const effective = new Set([...block.pairs, ...addenda]);\n', to: '    const effective = new Set([...block.pairs, ...addenda, ...(block.na_pairs ?? []).map((n) => n.pair_id)]);\n' },
+  // ---- ASTF-199: a "not a trust boundary" claim ----
+  { tag: 'S202', name: 'a claim survives a change of the file it was made on', file: 'engine-security-decl.mjs',
+    from: 'if (was !== now || !nonEmpty(c.reason)', to: 'if (!nonEmpty(c.reason)' },
+  { tag: 'S203', name: 'a claim citing no real code is accepted', file: 'engine-security-decl.mjs',
+    from: ' || !real) stale.add(key);', to: ') stale.add(key);' },
+  { tag: 'S204', name: 'a claim the reviewer rejected closes the signal again', file: 'engine-security-decl.mjs',
+    from: '|| rejected.has(claimsOn(S) && c.no_boundary !== undefined ? claimId(c) : c.signal_id) ', to: '' },
+  { tag: 'S205', name: 'a reason-only classification inherits another claim\'s evidence', file: 'engine-gates.mjs',
+    from: 'd.classifications.filter(c => c.no_boundary !== undefined).map', to: 'd.classifications.map' },
   { tag: 'S42', name: 'block format 3: the selection digest does not cover the surfaces (facts, citations, path, principals)', file: 'security-plan.mjs',
     from: 'surfaces: v3.surfaces, ', to: '' },
   { tag: 'S43', name: 'select: an unknown (or false) change fact is lowered by a surface', file: 'security-plan.mjs',
