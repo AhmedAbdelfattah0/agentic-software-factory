@@ -1325,7 +1325,18 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
 
 const LEGS = ['primary', 'second', 'reconcile'];
 
-function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
+/**
+ * ASTF-180 (BRD 13.12, 14.5, 14.6): what a reviewer's scope is. Not only the added lines: the call paths the change reaches and the
+ * existing controls of each boundary it touches. A related pre-existing defect is a finding of this run (fixed by the repair or a
+ * recorded technical deviation, ASTF-133); an unrelated non-blocking one is recorded separately. Severity rules are unchanged.
+ */
+export const SCOPE_BRIEF = 'Scope (BRD 13.12, 14.5, 14.6): review the change, the call paths it reaches and the existing controls of every trust boundary it touches '
+  + '(authorization, tenancy, validation, error handling), not only the added lines; no project-wide audit. A pre-existing defect there that affects the approved '
+  + 'objective or makes delivery unsafe is a finding of this review, at its real severity: it is fixed in this run, by the repair or a recorded technical deviation. '
+  + 'A pre-existing problem unrelated to the objective is reported as such ("pre-existing, unrelated" in its evidence) and recorded separately for follow-up, never billed '
+  + 'to the change; a blocker or major finding is never shipped around, related or not.';
+
+export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
   const consumedLine = facts.units_consumed ? ` This final review consumes the verified unit evidence ${JSON.stringify(facts.units_consumed)}.` : '';
@@ -1350,6 +1361,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
     ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest? A classification of a new-route, auth-or-middleware-change or migration-or-rls-change signal claims the file is no trust boundary: PASS only if you checked its content, who imports or registers it and its production behaviour; FAIL when it serves or changes a boundary or you cannot tell, whatever its name or folder. For a new-dependency classification, find the existing code that uses the dependency: FAIL "omissions" if it handles requests, parsing or authorization and is no approved or declared surface), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_claims?.length ? [`No-boundary claims to verify (reason and cited code): ${JSON.stringify(facts.security_claims)}`] : []), ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
+    ...(leg !== 'reconcile' && kind === 'original' ? [SCOPE_BRIEF] : []), // ASTF-180: both reviewers of an original are told its scope (a confirmation stays targeted)
     // ASTF-167 (BRD 13): the quality rows the engine requires of an original primary (engine-quality.mjs), spelled exactly
     ...(leg === 'primary' && kind === 'original' && facts.quality_rows ? [QUALITY_BRIEF] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate

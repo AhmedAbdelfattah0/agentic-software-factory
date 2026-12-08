@@ -241,9 +241,11 @@ Rules:
   themselves (a long cohesive function passes; a short wrong one fails).
 - **Code with no stack reference** reports the `UNIVERSAL` and `AI-FM` rows
   plus one row per rule of the project's `.code-quality.md`, each with evidence.
-- **Scope discipline**: the pass verifies the diff, not the repo — pre-existing violations in
-  untouched files are flagged only in an explicit audit, marked `pre-existing`. Full findings
-  contract: `references/review-standard.md`.
+- **Scope discipline**: the pass verifies the diff and its affected call paths, not the whole
+  repo. A pre-existing problem on those paths, or in the existing controls of a boundary the
+  change touches, that affects the task is reported and fixed with it (BRD 13.12, 14.5); an
+  unrelated one is marked `pre-existing` and recorded separately, never billed to the change.
+  Full findings contract: `references/review-standard.md`.
 
 ---
 

@@ -3,7 +3,7 @@ name: vapt
 description: |
   Adversarial security testing of code that was just written — the runtime layer
   the static security skills structurally cannot reach. Enumerates the trust
-  boundaries a change introduces, attacks each one, and leaves the abuse cases
+  boundaries a change introduces or touches, attacks each one, and leaves the abuse cases
   behind as COMMITTED TESTS in the repo's own runners so CI re-runs them forever.
   Stack-agnostic: detects the runners and the harness, never prescribes them.
   Runs in two modes — GATE (the diff, during ship-ticket's PROVE phase) and AUDIT
@@ -101,6 +101,16 @@ changes any of:
 | `async-consumer` | Async consumer of external payloads | queue worker, cron, webhook receiver, event handler |
 | `security-config` | Security-relevant config | CORS, headers, cookie options, secret wiring, ACL/policy files |
 | `business-invariant` | Code that enforces a business rule, even with no request handler in the diff | RPC / SQL function / migration / trigger / service that enforces price, stock, fee, quota, entitlement, lifecycle or outbound sends. A client-callable RPC / SQL function is **also** tagged `request-handler`: a caller reaches it directly |
+
+**The touched boundary's existing controls are in scope too (GATE, BRD 14.5,
+14.6).** A boundary the change modifies or newly reaches is attacked as a
+whole: its existing authorization, tenancy and validation controls, not only the
+added lines. A pre-existing hole there (an IDOR in the route the change extends)
+is a finding of this run and is remediated in it (under ship-ticket, by a
+recorded technical deviation when the fix lies outside the planned paths). A
+vulnerability in a boundary the change does not touch is recorded separately
+for tracking and reported privately, as in AUDIT; GATE never becomes a
+project-wide pentest.
 
 **Explicitly out of scope:** pure functions over trusted input, type/DTO
 declarations, styling, copy, existing tests, build config that touches none of
@@ -438,7 +448,7 @@ failure, not a shortcut.
 
 ## Success criteria
 
-Working when: every trust boundary a change introduces has a committed,
+Working when: every trust boundary a change introduces or touches has a committed,
 rule-named abuse test that failed before the fix and passes after; every excluded
 file and degraded rule is named in the artifact; no `[NN]` finding ships unfixed
 or unwaived; the abuse tests run in existing CI; and artifact enforcement is
