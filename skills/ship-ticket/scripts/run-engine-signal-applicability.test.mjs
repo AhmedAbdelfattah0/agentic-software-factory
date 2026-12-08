@@ -26,7 +26,10 @@ const TESTS = ['apps/api/test/parser.test.js', 'apps/api/test/limits.test.js'];
 // the manifest sits under apps/api/ too, so its path also raises new-route
 const CLAIMED = [...TESTS, 'apps/api/package.json'];
 const SIGNALS = CLAIMED.map(p => `new-route@${p}`).sort();
-const SERVER_CODE = "export function handler(body) {\n  if (body.length > 64) return 413;\n  try { JSON.parse(body); return 200; } catch { return 400; }\n}\n";
+const SERVER_CODE = "import { parse } from '../../../packages/body-parser/index.js';\nexport function handler(body) { return parse(body); }\n";
+// the stand-in dependency: the base version has no body limit (the advisory), the update adds it
+const DEP = 'packages/body-parser/index.js';
+const parser = (limit) => `export function parse(body) {\n${limit ? '  if (body.length > 64) return 413;\n' : ''}  try { JSON.parse(body); return 200; } catch { return 400; }\n}\n`;
 const TEST_CODE = "import { handler } from '../src/server.js';\nexport const parses = () => handler;\n";
 const claim = (path) => ({ signal_id: `new-route@${path}`, reason: 'a test: nothing imports or registers it; the server file is the only parsing entry', no_boundary: `${SERVER}:handler` });
 const CLAIMS = CLAIMED.map(claim);
@@ -37,7 +40,7 @@ const specFor = (ids) => `import test from 'node:test';\nimport assert from 'nod
   + `for (const id of ${J(ids)}) test(id, () => {\n  assert.deepEqual([handler('x'.repeat(65)), handler('{'), handler('{}')], [413, 400, 200]);\n`
   + `  assert.match(fs.readFileSync('apps/api/package.json', 'utf8'), /1\\.20\\.3/);\n});\n`;
 const pkg = (v) => J({ name: 'api', dependencies: { 'body-parser': v } }) + '\n';
-const build = (classifications, extra = {}) => ({ write: { 'apps/api/package.json': pkg('1.20.3'), [TESTS[0]]: TEST_CODE, [TESTS[1]]: TEST_CODE, ...extra },
+const build = (classifications, extra = {}) => ({ write: { 'apps/api/package.json': pkg('1.20.3'), [DEP]: parser(true), [TESTS[0]]: TEST_CODE, [TESTS[1]]: TEST_CODE, ...extra },
   ...(classifications ? { report: { security: { classifications } } } : {}) });
 
 function apiRun(t, behaviour, { config = {} } = {}) {
@@ -49,10 +52,10 @@ function apiRun(t, behaviour, { config = {} } = {}) {
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
     config: { width: 1, testCommands: { unit: tap(SEC_SPEC) }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov,
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' }, ...config },
-    nodes: [{ id: 'spec', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['spec'], writes: ['apps'] }],
+    nodes: [{ id: 'spec', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['spec'], writes: ['apps', 'packages'] }],
     behaviour: { spec: { write: { [SEC_SPEC]: specFor(ids) } },
       ...behaviour } });
-  for (const [p, text] of [[SERVER, SERVER_CODE], ['apps/api/package.json', pkg('1.20.0')]]) {
+  for (const [p, text] of [[SERVER, SERVER_CODE], [DEP, parser(false)], ['apps/api/package.json', pkg('1.20.0')]]) {
     spawnSync('mkdir', ['-p', join(fx.repo, p, '..')]);
     writeFileSync(join(fx.repo, p), text);
   }
@@ -88,6 +91,8 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   const S = fx.readState();
   assert.deepEqual(S.local_proof.spec_results.filter(r => r.status === 'pass').map(r => r.name).sort(), [...fx.ids].sort(), 'exactly the approved parsing-boundary controls');
   assert.deepEqual(S.security.reassessed.declared.surfaces, []);
+  writeFileSync(join(fx.repo, DEP), parser(false));
+  assert.notEqual(spawnSync(process.execPath, ['--test', SEC_SPEC], { cwd: fx.repo, env: { ...process.env, NODE_TEST_CONTEXT: undefined } }).status, 0, 'the controls fail on the vulnerable dependency');
   assert.equal(S.review_chain.at(-1).security_rows.filter(r => /^classification:new-route@.*#[0-9a-f]{12}$/.test(r.subject)).length, SIGNALS.length, 'the verdicts name the claims judged');
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SECURITY_ADDENDUM'));
 });
