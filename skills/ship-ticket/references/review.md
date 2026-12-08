@@ -409,7 +409,7 @@ relies only on what the latest review judged on the current candidate (`security
 supervisor's primary-reviewer prompt names the subjects.
 
 A supervised review the gate refuses for its artifact (`security_rows_missing`, `security_rows_unbacked`,
-`security_row_escape`, `security_outcome_escape`, `incomplete_contract`) is collected again by fresh reviewers, told the code
+`security_row_escape`, `security_outcome_escape`, `incomplete_contract`, and the adversarial refusals below) is collected again by fresh reviewers, told the code
 and the gate's reasons. Every finding, FAIL row and FAIL verdict of the refused review(s) is carried into the new submission
 by the supervisor, so a later reviewer can only add to it; a carried finding is disposed of by reconciliation, with evidence.
 Repeated refusals are paced, never counted into a Block. Only a refused input that cannot be carried Blocks (`review_refused`).
@@ -441,6 +441,23 @@ or a current primary row of a dropped pair is `FAIL` (other recorded disputes bl
 confirmation and ship-ready instead), `NOT_APPLICABLE` is always rejected for an effective pair
 (no waiver exists, BRD 7.4), and `PASS` is rejected for a dropped pair. A disputed dropped pair
 is never cleared by repair and confirmation (`security_na_disputed`).
+
+**Adversarial rows (ASTF-166; BRD 9.4, 10, 13.7).** Every original review of a run initialised since ASTF-166 is also the
+post-BUILD adversarial examination: the independent primary reviewer tries to break the built behaviour of the frozen
+candidate and adds `adversarial_rows[]: subject · outcome (PASS | FAIL | NOT_APPLICABLE) · evidence · probe?`, one row per
+subject. Subjects follow the classification: an explicit low + STANDARD task owes `behaviour` and `test-effectiveness`; every
+other task owes `inputs-boundaries`, `repeat-concurrency`, `partial-failure`, `authority-integrity` and
+`test-effectiveness`. `test-effectiveness` (weak assertions, excessive mocking, missing scenarios) is never
+`NOT_APPLICABLE`, and neither is every scenario. A FAIL row needs the primary's FAIL and a finding to fix. A FAIL scenario
+row carries `probe: { file, name, source }`, a new test file asserting the required behaviour: the engine runs it on the
+candidate with the first formatted `testCommands` runner and it must fail by assertion; a probe that does not is refused
+(`adversarial_probe_unsupported`, BRD 10.4) and records nothing. The first failure stays in the review record. The repair
+commits the probe and fixes the cause; the confirmation (the engine turns a reviewer PASS into FAIL) and `gate ship-ready`
+require both the committed file and the recorded source to pass. Refusals: `adversarial_rows_missing`,
+`adversarial_rows_unbacked`, and at ship-ready `adversarial_unexamined`, `adversarial_unfixed`. The supervisor collects a
+refused review again. A probe uses test doubles and disposable data only, never a production system (BRD 10.6). Limits: a
+PASS row is the reviewer's judgment; without a formatted runner a FAIL row rests on its finding alone. Probes are separate
+from the planned RED evidence, which is unchanged.
 
 ## Reconcile once
 
