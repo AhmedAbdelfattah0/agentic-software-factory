@@ -1,0 +1,8 @@
+# ship-ticket original review, leg second
+
+ticket T-1, run run-1, review_execution rx-dev-ci-ebc1b5c3408a, candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3. The candidate is measured from the run's verified merge base b271dd8e1f8e08bf1555f691b969562384db4068: review exactly the changes since it (git diff b271dd8e1f8e08bf1555f691b969562384db4068, plus untracked files), never a range computed from a local base branch.
+
+Excluded reviewer identities (builders): ["claude:claude-sonnet-5-5"].
+
+Review per references/review.md. Reply with ONLY the JSON second_opinion artifact of gate review for candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3.
+

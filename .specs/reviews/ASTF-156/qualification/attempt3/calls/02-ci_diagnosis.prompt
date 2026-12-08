@@ -1,0 +1,58 @@
+# ship-ticket CI failure diagnosis: ticket T-1, run run-1 (leg ci_diagnosis)
+
+The required CI of the published head 47169e0a61e61077add3da6602a9cbe46adf65e1 (PR acme/widget#7, base main) is red. You are read-only: diagnose, change nothing.
+
+Failing checks: ["test","workflow:ci"].
+
+Failed jobs (steps executed, failed steps): [{"id":501,"name":"test","run_id":900,"conclusion":"failure","steps_executed":2,"failed_steps":["test"]}].
+
+Annotations:
+none
+
+Failed job logs (tails):
+--- 501.txt
+$ node --test spec/smoke.test.mjs test/total.test.mjs
+✔ totals a single item (0.303792ms)
+✖ multiplies price by quantity (0.645875ms)
+✔ is zero for no items (0.068667ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 2
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 36.367708
+
+✖ failing tests:
+
+test at test/total.test.mjs:4:1
+✖ multiplies price by quantity (0.645875ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  7 !== 19
+  
+      at TestContext.<anonymous> (file:///home/runner/work/widget/widget/test/total.test.mjs:4:53)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.start (node:internal/test_runner/test:944:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 7,
+    expected: 19,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+##[error]Process completed with exit code 1.
+
+
+The approved write set by node: {"a":["src/total.mjs"]}. RED specs (failing-first evidence): []. A correction may edit files of ONE node's write set and add new files; it names every file it changes.
+
+This ticket has no earlier corrected failure: a correction says "distinct": true (or nothing).
+
+Classify the cause: "implementation" (the change under review is wrong), "test" (a test of this change is wrong, not the product), "transient" (infrastructure flakiness: a re-run might pass) or "external" (outside this change: a service, a secret, a quota, the base branch, CI configuration). Never propose weakening, skipping or deleting a check or test to make CI pass, and never a CI definition change (.github/** and the like): name the cause external instead.
+
+Reply with ONLY JSON { "class": "implementation" | "test" | "transient" | "external", "cause": string, "evidence": [string] (quote the log line or annotation that shows it), "paths": [string] (the exact files a correction changes; empty unless implementation or test), "brief": string (the corrective instruction for the builder: what to change and how it is verified), "distinct": true }.
+

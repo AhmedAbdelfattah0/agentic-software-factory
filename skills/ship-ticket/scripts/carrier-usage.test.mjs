@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runStateAppendOnly, workerRunStateAppend, AUTHORITY_EVENTS, prepareDispatch, dispatch, childEnv, verifySubscription, verifyApproval, spawnSpec,
   ownershipViolations, orchestratorPathsChanged, verifyReviewExecution, BILLING_ENV, prepareAgentTask } from './carrier.mjs';
+import { claudeSettingsArgs } from './provider-env.mjs';
 import { extractUsage, summarizeUsage } from './usage.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { WORKER_FAILURE_BOUND_MS, waitFor, waitForFile, processGone } from './test-wait.test-helper.mjs';
@@ -59,7 +60,7 @@ test('PR-5 prepareAgentTask: a read-only REVIEW-phase task (review legs, RCA) ro
   assert.equal(c.model_tier, 'strong', 'routeModel: REVIEW is always strong');
   assert.equal(c.model, 'claude-opus-x', 'model = modelMap[tier]');
   assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk',
-    '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--model', 'claude-opus-x'], 'an explicit read-only tool surface: no inherited mutating tool or MCP connector');
+    '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, realpathSync(fx.repo)), '--tools', 'Read,Grep,Glob', '--model', 'claude-opus-x'], 'an explicit read-only tool surface and nothing of the person\'s own settings or MCP servers');
   assert.ok(!prepareDispatch(config(fx, { modelMap: { strong: 'x' } })).args.includes('--tools'), 'writers keep their tool surface');
   // the same unresolved-strong refusal as the writer carrier: no modelMap.strong, or an unverified adapter
   assert.throws(() => prepareAgentTask(task({ modelMap: {} })), /strong tier requires modelMap.strong/);
@@ -103,7 +104,7 @@ test('REPAIR redSpecs require non-empty RED evidence before dispatch', (t) => {
 test('verified adapters build exact verified flags and reject smuggled arguments', (t) => {
   const fx = fixture(t);
   const c = prepareDispatch(config(fx, { modelMap: { strong: 'opus' }, risk: ['auth'] }));
-  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--model', 'opus']);
+  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, realpathSync(fx.repo)), '--model', 'opus']);
   const x = prepareDispatch(config(fx, { provider: 'codex', complexity: 'low', modelMap: { economy: 'gpt-mini' } }));
   assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', '-m', 'gpt-mini', '-']);
   assert.throws(() => prepareDispatch(config(fx, { args: ['--model', 'haiku'] })), /builds its own/);

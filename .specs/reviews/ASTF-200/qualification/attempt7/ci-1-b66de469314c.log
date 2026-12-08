@@ -1,0 +1,14 @@
+$ node --test spec/smoke.test.mjs test/total.test.mjs
+✔ totals a single item (0.316666ms)
+✔ multiplies price by quantity (0.373667ms)
+✔ is zero for no items (0.055417ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 55.445583
+
+##[error]Process completed with exit code 0.
