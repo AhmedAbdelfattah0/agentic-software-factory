@@ -1,0 +1,161 @@
+/**
+ * ASTF-199 (BRD 4.2, 4.4, 7.1, 7.4, 14.2-14.4, 14.9, 21.5): a path or line signal asks for an investigation; it is not by itself a
+ * security surface. A synthetic API monorepo: a body-parser update with two ordinary tests under apps/api/. The approved plan holds
+ * the one real boundary (the server that uses the parser) and its controls.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
+import * as SP from './security-plan.mjs';
+import { parseWorkerReport } from './worker-report.mjs';
+
+const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
+const J = JSON.stringify;
+const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
+const refused = (r, code) => { assert.equal(r.status, 2, `want ${code}: ${r.stdout}${r.stderr}`); assert.equal(r.out?.code, code, r.stdout + r.stderr); return r; };
+
+const CATALOG = SP.loadCatalog();
+const BOOLS = Object.entries(CATALOG.catalog.fact_vocabulary).filter(([, v]) => v.type === 'bool').map(([k]) => k);
+const SEC_SPEC = 'spec/sec.test.mjs';
+const SERVER = 'apps/api/src/server.js';
+const TESTS = ['apps/api/test/parser.test.js', 'apps/api/test/limits.test.js'];
+// the manifest sits under apps/api/ too, so its path also raises new-route
+const CLAIMED = [...TESTS, 'apps/api/package.json'];
+const SIGNALS = CLAIMED.map(p => `new-route@${p}`).sort();
+const SERVER_CODE = "import parser from 'body-parser';\nexport function handler(app) { app.use(parser.json()); }\n";
+const TEST_CODE = "import { handler } from '../src/server.js';\nexport const parses = () => handler;\n";
+const claim = (path) => ({ signal_id: `new-route@${path}`, reason: 'a test: nothing imports or registers it; the server file is the only parsing entry', no_boundary: `${SERVER}:handler` });
+const CLAIMS = CLAIMED.map(claim);
+const depClaim = { signal_id: 'new-dependency@apps/api/package.json', reason: 'body-parser patch release; the parsing boundary is the approved surface' };
+const tap = (file) => ({ cmd: process.execPath, args: ['--test', '--test-reporter=tap', file], format: 'tap' });
+const specFor = (ids) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
+  + `for (const id of ${J(ids)}) test(id, () => { assert.ok(fs.existsSync('apps/api/package.json'), 'not updated'); });\n`;
+const pkg = (v) => J({ name: 'api', dependencies: { 'body-parser': v } }) + '\n';
+const build = (classifications, extra = {}) => ({ write: { 'apps/api/package.json': pkg('1.20.3'), [TESTS[0]]: TEST_CODE, [TESTS[1]]: TEST_CODE, ...extra },
+  ...(classifications ? { report: { security: { classifications } } } : {}) });
+
+function apiRun(t, behaviour, { config = {} } = {}) {
+  const sel = SP.selectControls(CATALOG, { security_policy: 2, surfaces: [{ boundary_id: 'api-body', kind: 'server-input', path: SERVER, principals: ['service'] }],
+    facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, `${SERVER}:handler`])) });
+  assert.equal(sel.ok, true, J(sel));
+  const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'spec', specs: [{ file: SEC_SPEC, name: p.pair_id }] }));
+  const ids = sel.pairs.map(p => p.pair_id);
+  const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
+    config: { width: 1, testCommands: { unit: tap(SEC_SPEC) }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov,
+      modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' }, ...config },
+    nodes: [{ id: 'spec', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['spec'], writes: ['apps'] }],
+    behaviour: { spec: { write: { [SEC_SPEC]: specFor(ids).replace("fs.existsSync('apps/api/package.json')", "fs.readFileSync('apps/api/package.json', 'utf8').includes('1.20.3')") } },
+      ...behaviour } });
+  for (const [p, text] of [[SERVER, SERVER_CODE], ['apps/api/package.json', pkg('1.20.0')]]) {
+    spawnSync('mkdir', ['-p', join(fx.repo, p, '..')]);
+    writeFileSync(join(fx.repo, p), text);
+  }
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
+  return Object.assign(fx, { ids });
+}
+function toBuilt(fx) {
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'spec', command: 'unit' }));
+  ok(fx.cli('drive'));
+}
+const rows = (ids) => [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'apps/api/package.json' }, ...ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SEC_SPEC }))];
+const secRows = (ids, outcome = 'PASS') => [...ids.map(id => ({ subject: `classification:${id}`, outcome, evidence: 'read the file and searched for imports and registration' })),
+  { subject: 'omissions', outcome: 'PASS', evidence: 'examined every changed path for an undeclared boundary' }];
+const review = (fx, over) => { const c = fx.candidate(); return { ...passReview('rx-1', c, { primary: primaryReview(c, { rule_rows: rows(fx.ids) }) }), ...over }; };
+
+test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_READY on its approved controls only: no invented surface, no extra spec, no owner', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]) });
+  toBuilt(fx);
+  const re = fx.gate('reassess', {});
+  ok(re);
+  assert.equal(re.out.outcome, 'UNCHANGED');
+  const used = [depClaim.signal_id, ...SIGNALS];
+  // the claims are not conclusive: the review must judge each one
+  refused(fx.gate('review', review(fx, { security_rows: secRows([depClaim.signal_id]) })), 'security_rows_missing');
+  ok(fx.gate('review', review(fx, { security_rows: secRows(used) })));
+  ok(fx.gate('ship-ready', {}));
+  const S = fx.readState();
+  assert.deepEqual(S.local_proof.spec_results.filter(r => r.status === 'pass').map(r => r.name).sort(), [...fx.ids].sort(), 'exactly the approved parsing-boundary controls');
+  assert.deepEqual(S.security.reassessed.declared.surfaces, []);
+  assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SECURITY_ADDENDUM'));
+});
+
+test('A2 [S201] [S203] a reason alone, a missing citation or a docs citation never closes a surface signal', { skip: WIN_SKIP }, (t) => {
+  for (const bad of [{ no_boundary: undefined }, { no_boundary: 'apps/api/src/gone.js' }, { no_boundary: `${SERVER}:notThere` }, { no_boundary: 'README.md' }]) {
+    const claims = CLAIMS.map(c => JSON.parse(J({ ...c, ...bad })));
+    const fx = apiRun(t, { impl: build([...claims, depClaim]) });
+    toBuilt(fx);
+    const r = refused(fx.gate('reassess', {}), 'reassess_unclassified');
+    assert.deepEqual([...r.out.unclassified].sort(), SIGNALS, J(bad));
+  }
+  const wrap = (c) => parseWorkerReport('```ship-ticket-report\n' + J({ tests: [], red_seen: [], blockers: [], needs_outside_ownership: [], security: { classifications: [c] } }) + '\n```');
+  assert.match(wrap({ signal_id: 'new-route@a.js', no_boundary: 'a.js', facts: {} }).failure, /^security_invalid/, 'a claim needs a reason');
+});
+
+test('A3 [S204] a claim the reviewer rejects reopens the signal and the file then needs a surface', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]), fix: { write: { [TESTS[1]]: `${TEST_CODE}// looked again\n` }, report: { security: { classifications: CLAIMS } } } });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  const c = fx.candidate();
+  const fail = { ...review(fx, { security_rows: secRows([depClaim.signal_id, SIGNALS[0], SIGNALS[2]]).concat(secRows([SIGNALS[1]], 'FAIL')[0]) }), repair_prompt_file: fx.prompt('fix') };
+  refused(fx.gate('review', fail), 'security_rows_unbacked');
+  fail.primary = primaryReview(c, { outcome: 'FAIL', rule_rows: rows(fx.ids), findings: [{ id: 'F1', severity: 'major', path: 'apps/api/test/limits.test.js' }],
+    acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'the helper is registered by the server' }] });
+  fail.reconciliation = { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', evidence: 'a real boundary', distinct: true }] };
+  ok(fx.gate('review', fail));
+  refused(fx.gate('ship-ready', {}), 'security_unjudged');
+  ok(fx.cli('drive'));
+  const again = refused(fx.gate('reassess', {}), 'reassess_unclassified');
+  assert.deepEqual(again.out.unclassified, [SIGNALS[1]], 'declaring the same claim again does not close it');
+});
+
+test('A4 [S202] a claim holds only for the bytes it was made on: a later real route in that file reopens it', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]) });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  writeFileSync(join(fx.repo, TESTS[0]), `${TEST_CODE}export function mount(app) { app.post('/admin', (q, s) => s.end()); }\n`);
+  const r = refused(fx.gate('reassess', {}), 'reassess_unclassified');
+  assert.deepEqual(r.out.unclassified, [`new-route@${TESTS[0]}`]);
+});
+
+test('A5 the plan may claim a written file is no boundary; without a claim format 3 still lists it', () => {
+  const files = CLAIMED;
+  assert.deepEqual(SP.inventoryGaps({ files }).map(g => g.path), [...CLAIMED].sort());
+  assert.deepEqual(SP.inventoryGaps({ files, notSurfaces: SIGNALS }), []);
+  // a claim names one signal: another kind at the same path stays open
+  assert.deepEqual(SP.inventoryGaps({ files: ['apps/api/src/auth.js'], notSurfaces: ['new-route@apps/api/src/auth.js'] })[0].kinds, ['auth-or-middleware-change']);
+});
+
+test('A6 a plan claim (config.notSurfaces) is judged like a builder\'s', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build([depClaim]) }, { config: { notSurfaces: CLAIMS } });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  assert.deepEqual([...fx.readState().security.reassessed.declared.classifications].sort(), [depClaim.signal_id, ...SIGNALS].sort());
+});
+
+test('A7 supervised: the unclaimed signals go to a builder, never to the owner', { skip: WIN_SKIP, timeout: 600000 }, async (t) => {
+  const fx = apiRun(t, { impl: build([depClaim]) });
+  toBuilt(fx);
+  writeFileSync(join(fx.root, 'fake-agent.cjs'), "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '{}' })));\n");
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: 'W-A', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '5'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }), admitted: (a) => ({ file: a[0], args: a.slice(1), shell: false }),
+    env: fx.env, verifySubscription: () => true, agentSpec: () => ({ file: process.execPath, args: [join(fx.root, 'fake-agent.cjs')], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-A.wave.json'), stateDir: join(fx.root, 'journal') };
+  const Jd = () => { try { return JSON.parse(readFileSync(join(so.stateDir, 'W-A', 'journal.json'), 'utf8')); } catch { return null; } };
+  const gone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  for (let i = 0; i < 4; i++) {
+    await sup.tick(so, deps);
+    for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => gone(o.pgid), 120000));
+  }
+  const S = fx.readState();
+  assert.ok((S.deviations ?? []).some(d => d.id.startsWith('sec-classify-') && d.authorized_by.startsWith('factory')), J(Jd()?.blocked));
+});

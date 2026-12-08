@@ -50,7 +50,7 @@ export function planNarrativeDigest(text) {
 export const DAG_SCHEMA = 'ship-ticket-engine-dag-v1';
 const CONFIG_FIELDS = ['provider', 'modelMap', 'permissionMode', 'billing', 'width', 'memoryBudgetMb', 'timeoutMs', 'budget',
   'candidateExclusions', 'testCommands', 'base', 'riskLabels', 'acceptanceIds', 'unitRecheckCeiling', 'unitReview',
-  'securityPolicy', 'catalogDigest', 'controlCoverage', 'securityChecks', 'auditRecord', 'testKinds', 'pinnedBase', 'repoIdentity', 'durableRun', 'earlyChecks', 'stagePolicy',
+  'securityPolicy', 'catalogDigest', 'controlCoverage', 'securityChecks', 'notSurfaces', 'auditRecord', 'testKinds', 'pinnedBase', 'repoIdentity', 'durableRun', 'earlyChecks', 'stagePolicy',
   'hostClaimRequired'];
 CONFIG_FIELDS.push('succession', 'redEnvironment'); // PR-4b (S3-min, P4): opt-in in-run succession and its declared RED environment
 
@@ -170,6 +170,9 @@ const J = JSON.stringify;
  * Secret scanning applies to every change. A project CI job is not a source.
  */
 function validateSecurityChecks(c, bad) {
+  const text = (v) => typeof v === 'string' && v.trim().length > 0;
+  if (c.notSurfaces !== undefined && !(Array.isArray(c.notSurfaces) && c.notSurfaces.every(x => isObj(x) && Object.keys(x).sort().join() === 'no_boundary,reason,signal_id' && Object.values(x).every(text))))
+    bad('config.notSurfaces must be [{ signal_id, reason, no_boundary: <path[:symbol]> }]'); // ASTF-199
   if (c.securityChecks === undefined) return;
   if (!isObj(c.securityChecks)) bad('config.securityChecks must map sca | secrets | sast to { command } or { notApplicable }');
   for (const [k, v] of Object.entries(c.securityChecks)) {
@@ -192,6 +195,7 @@ function validateSecurity(nodes, c, bad) {
   if (p !== 2) {
     if (c.controlCoverage !== undefined || c.catalogDigest !== undefined) bad('config.controlCoverage and config.catalogDigest need config.securityPolicy 2');
     if (c.securityChecks !== undefined) bad('config.securityChecks needs config.securityPolicy 2');
+    if (c.notSurfaces !== undefined) bad('config.notSurfaces needs config.securityPolicy 2');
     return;
   }
   if (typeof c.catalogDigest !== 'string' || !DIGEST_RE.test(c.catalogDigest)) bad('config.catalogDigest must be sha256:<hex> of the catalog the plan was approved against');

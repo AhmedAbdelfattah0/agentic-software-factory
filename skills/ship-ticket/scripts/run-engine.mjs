@@ -461,7 +461,7 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative) {
   if (!res.ok) throw coded('security_pairs_mismatch', `the approved §3a security-plan block cannot be reassessed (${res.code}): ${(res.reasons ?? []).join('; ')}`);
   const outside = res.reapproval_basis.filter(b => b.kind === 'out-of-plan-path').map(b => b.path);
   if (outside.length) throw coded('security_pairs_mismatch', `the approved §3a surface path(s) ${outside.join(', ')} lie outside every node's writes (the Design Contract); re-plan and re-approve`);
-  if (block.policy === 3) await bindObligations(sp, cat, block, nodes, ctx.repoRoot);
+  if (block.policy === 3) await bindObligations(sp, cat, block, nodes, ctx.repoRoot, config);
 }
 
 /** File-shaped DAG writes (a basename with an extension): the plan-time paths the surface inventory checks, path-only (L4: lines, extensionless and directory writes are checked at reassess, within its limits). */
@@ -475,11 +475,11 @@ const writtenFiles = (nodes) => [...new Set(nodes.flatMap(n => n.writes ?? []).f
  * signals and extensionless or directory writes are checked at reassess, within its limits (known limitation L4). Format 2 blocks are
  * not checked here (unchanged).
  */
-async function bindObligations(sp, cat, block, nodes, root) {
+async function bindObligations(sp, cat, block, nodes, root, config) {
   const m = sp.obligationMatrix(cat, block);
   if (!m.ok) throw coded(m.code, `the approved §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
-  const gaps = sp.inventoryGaps({ files: writtenFiles(nodes), surfacePaths: block.surfaces.map(s => s.path) });
-  if (gaps.length) throw coded('surface_inventory_incomplete', `DAG-written path(s) raise a surface signal but no §3a surface lists them: ${gaps.map(g => `${g.path} (${g.kinds.join(', ')})`).join('; ')}`);
+  const gaps = sp.inventoryGaps({ files: writtenFiles(nodes), surfacePaths: block.surfaces.map(s => s.path), notSurfaces: (config.notSurfaces ?? []).map(c => c.signal_id) });
+  if (gaps.length) throw coded('surface_inventory_incomplete', `DAG-written path(s) raise a surface signal but no §3a surface lists them, and config.notSurfaces does not claim with evidence that they are no boundary: ${gaps.map(g => `${g.path} (${g.kinds.join(', ')})`).join('; ')}`);
   // B3: plan time checks the repository tree; a cited file one of the nodes will write is deferred to gate review.
   const cited = sp.verifyCitations(block, { root, pending: [...new Set(nodes.flatMap(n => n.writes ?? []))] });
   if (!cited.ok) throw coded(cited.code, `a §3a surface-fact citation does not verify: ${(cited.reasons ?? []).join('; ')}`);
@@ -707,7 +707,7 @@ async function initLocked(ctx, placement) {
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       adversarial: 1, // ASTF-166: the original review examines the built behaviour; ship-ready requires the record
-      ...(dag.config.securityPolicy === 2 ? { security_checks: 1 } : {}), // ASTF-165: mandatory checks need a verified source
+      ...(dag.config.securityPolicy === 2 ? { security_checks: 1, security_applicability: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),

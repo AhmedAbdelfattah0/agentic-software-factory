@@ -940,7 +940,7 @@ function normFiles(files) {
 
 /**
  * Signal kinds that can introduce a new boundary: off every approved surface no classification (a reason or
- * cited facts) dismisses one; it closes only through an inventory surface at its path (see `reassess`).
+ * cited facts) dismisses one; it closes through an inventory surface at its path, or an engine-checked notSurfaces claim (see `reassess`).
  */
 export const SURFACE_SIGNALS = ['new-route', 'auth-or-middleware-change', 'migration-or-rls-change'];
 
@@ -999,9 +999,9 @@ function fileKinds(f, c5) {
  * path-only file-shaped DAG writes (L4); at reassess the changed files with the added lines the gate supplies
  * (engine-gates.mjs changedFiles: none for an untracked file over 1 MiB).
  */
-export function inventoryGaps({ files = [], surfacePaths = [] } = {}) {
-  const listed = new Set(surfacePaths.map(normPath));
-  const sigs = reassessSignals({ paths: files, c5: true }).filter((s) => SURFACE_SIGNALS.includes(s.kind) && !listed.has(s.path));
+export function inventoryGaps({ files = [], surfacePaths = [], notSurfaces = [] } = {}) {
+  const listed = new Set(surfacePaths.map(normPath)), claimed = new Set(notSurfaces);
+  const sigs = reassessSignals({ paths: files, c5: true }).filter((s) => SURFACE_SIGNALS.includes(s.kind) && !listed.has(s.path) && !claimed.has(s.id));
   const by = new Map();
   for (const s of sigs) by.set(s.path, uniqSorted([...(by.get(s.path) ?? []), s.kind]));
   return [...by].map(([path, kinds]) => ({ path, kinds })).sort((a, b) => (a.path < b.path ? -1 : 1));
@@ -1094,7 +1094,9 @@ function withApprovedSurfaces(approved, inventory) {
 /**
  * Reassess an approved plan against the candidate. input = { plan: <plan text>, catalog: loadCatalog() result,
  * inventory: {candidate_id?, surfaces[]} | surfaces[], changed: {contract_paths[], files: [path | {path, added?[]}]},
- * classifications?: [{signal_id, facts?, evidence?, reason?}], addenda?: [{pairs[], ...}], candidate_id? }.
+ * classifications?: [{signal_id, facts?, evidence?, reason?}], addenda?: [{pairs[], ...}], candidate_id?, notSurfaces? }.
+ * `notSurfaces` (ASTF-199) is the engine's alone (the CLI never passes it): signal ids whose "this is not a trust boundary" claim it
+ * has checked (engine-security-decl.mjs surfaceClaims) and its independent review must pass. Such a signal needs no surface.
  * REAPPROVAL (catalog digest changed, or a path outside the contract) precedes classification_missing; delta_pairs
  * is computed on every outcome.
  */
@@ -1159,7 +1161,7 @@ export function reassess(input = {}) {
     signals.sort((a, b) => (a.id < b.id ? -1 : 1));
     if (block.policy === 3 && !basis.length) {
       // C5 inventory completeness: a signalling path the plan writes (test-named or not) must be a listed surface (typed, before classification).
-      const gaps = inventoryGaps({ files: files.filter((f) => contract.some((re) => re.test(f.path))), surfacePaths: surfaces.map((s) => s.path) });
+      const gaps = inventoryGaps({ files: files.filter((f) => contract.some((re) => re.test(f.path))), surfacePaths: surfaces.map((s) => s.path), notSurfaces: input.notSurfaces ?? [] });
       if (gaps.length) inventoryGapList = gaps; // ASTF-134: structured, so the engine can route the correction
       if (gaps.length) refuse('surface_inventory_incomplete', ...gaps.map((g) => `${g.path}: ${g.kinds.join(', ')} with no surface at its path (add one to the inventory)`));
     }
@@ -1169,11 +1171,12 @@ export function reassess(input = {}) {
     const open = signals.filter((s) => s.kind !== 'out-of-plan-path' && s.class === null);
     // No classification (a reason, cited facts, or both) dismisses a surface-introducing signal off every approved
     // surface: the change may add a boundary, and facts never add one (boundaries and principals are derived from
-    // surfaces). Such a signal closes only through an inventory surface at its path that selects its control
+    // surfaces). Such a signal closes through a checked notSurfaces claim (ASTF-199) or an inventory surface at its path that selects its control
     // class (class 'inventory-surface' or 'approved-pairs' above). A classification still explains any other
     // signal, or one on an approved surface's path; its facts are merged below whether or not it closed anything.
     const approvedPaths = new Set(block.surfaces.map((s) => normPath(s.path)));
-    const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));
+    const notSurface = new Set(input.notSurfaces ?? []);
+    const dismissed = (s) => byId.has(s.id) && !(SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path) && !notSurface.has(s.id));
     const unclassified = open.filter((s) => !dismissed(s)).map((s) => s.id);
     if (!basis.length && unclassified.length) { unclassifiedSignals = { signals, unclassified }; refuse('classification_missing', ...unclassified.map((id) => `unclassified signal ${id}`)); }
     const used = classifications.filter((c) => signals.some((s) => s.id === c.signal_id));
