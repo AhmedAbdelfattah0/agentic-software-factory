@@ -27,6 +27,8 @@
  * Legacy runs: no new key, event or output (C3).
  * ======================================================================================
  */
+import { checkMissingRefusal, checkUnprovenRefusal } from './engine-security-decl.mjs';
+import { correctionState } from './engine-challenge.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
@@ -808,6 +810,13 @@ const C1_ROWS = {
   security_na_disputed: [() => disputedRefusal({ ...pureS(), security: { disputed_na: ['POST /b:VAPT-API-02'] } }, pureSec(pureS())),
     () => disputedRefusal({ ...pureS({ trusted: [PADD()] }), security: { disputed_na: ['POST /b:VAPT-API-02'] } }, pureSec(pureS({ trusted: [PADD()] })))],
 };
+// ASTF-165: one field: the secrets source (missing) / its command's result (unproven)
+const checkS = (securityChecks) => ({ authority_model: 2, security_checks: 1, config: { securityPolicy: 2, securityChecks } });
+const ALL_CHECKS = { sca: { notApplicable: 'n' }, secrets: { command: 'scan' }, sast: { notApplicable: 'n' } };
+Object.assign(C1_ROWS, {
+  security_check_missing: [() => checkMissingRefusal(checkS({ sca: ALL_CHECKS.sca, sast: ALL_CHECKS.sast }), []), () => checkMissingRefusal(checkS(ALL_CHECKS), [])],
+  security_check_unproven: [() => checkUnprovenRefusal(checkS(ALL_CHECKS), { commands: [{ name: 'scan', result: 'fail' }] }), () => checkUnprovenRefusal(checkS(ALL_CHECKS), { commands: [{ name: 'scan', result: 'pass' }] })],
+});
 const shipS = () => ({ ticket: 'AIS-1', pinned_exclusions: ['.specs/plans/AIS-1.md', 'session-log.md'], review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c1' }],
   local_proof: { candidate_id: 'c1', commands: [{ cmd: 'node', result: 'pass' }] } });
 const shipC = (proven) => ({ candidate_id: 'c1', exclusions: ['.specs/plans/AIS-1.md', 'session-log.md'], artifact_digests: {}, control_pairs: [{ boundary: 'GET /a/:id', control: 'VAPT-API-01', proven }] });
@@ -955,6 +964,74 @@ test('ASTF-139: a light plan with no planning debate that the changed paths rais
   const ship = fx.gate('ship-ready', {});
   assert.equal(ship.status, 2, ship.stdout);
   assert.ok(ship.out.reasons.includes('planning_debate_missing'), 'the raise owes the debate the plan never had: ' + ship.stdout);
+});
+
+test('ASTF-140: the post-START challenge is verified and recorded by the engine, and only then does ship-ready stop owing the debate; START and the plan are unchanged', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  const dir = mkdtempSync(join(tmpdir(), 'challenge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = (input) => { const f = join(dir, 'c.json'); writeFileSync(f, J(input)); return fx.cli('challenge', { input: f }); };
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const digest = fx.readState().plan_digest, plan = readFileSync(fx.planFile, 'utf8').split(BEGIN)[0];
+  const answer = (over = {}) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [], ...over });
+  const input = (over = {}) => ({ objective: digest, authorized_by: 'factory:supervisor', challenger: 'codex:codex-strong-5', response: answer(), ...over });
+  refused(call(input()), 'challenge_not_owed');
+  ok(fx.cli('drive')); ok(fx.cli('drive')); ok(fx.gate('reassess', {})); ok(fx.gate('review', secReview(fx, 'rx-1')), 'two reviews');
+  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'));
+  refused(call(input({ objective: `sha256:${'0'.repeat(64)}` })), 'objective_mismatch');
+  refused(call(input({ authorized_by: 'builder' })), 'actor_untrusted');
+  refused(call(input({ challenger: fx.readState().builders[0].identity })), 'challenge_not_independent');
+  refused(call(input({ response: answer({ plan_digest: `sha256:${'1'.repeat(64)}` }) })), 'debate_digest_mismatch');
+  refused(call(input({ response: answer({ findings: [{ id: 'C1', status: 'maintained' }] }) })), 'debate_response_invalid');
+  assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('planning_debate_missing'), 'no refused call satisfies anything');
+  ok(call(input()), 'recorded');
+  const ship = fx.gate('ship-ready', {});
+  assert.ok(!/planning_debate_missing/.test(ship.stdout), ship.stdout);
+  assert.equal(readFileSync(fx.planFile, 'utf8').split(BEGIN)[0], plan);
+  assert.equal(fx.readState().plan_digest, digest);
+});
+
+test('ASTF-140: requested changes persist the raise, need a recorded and carried-out correction before the next round, and cannot be dropped or relabelled by the AGREE', { skip: WIN_SKIP }, (t) => {
+  const fx = lightFx(t, { decl: true, implWrites: { 'src/ledger/entry.txt': 'g' } });
+  const dir = mkdtempSync(join(tmpdir(), 'challenge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = (input) => { const f = join(dir, 'c.json'); writeFileSync(f, J(input)); return fx.cli('challenge', { input: f }); };
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.cli('drive'));
+  const digest = fx.readState().plan_digest;
+  const answer = (over = {}) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: digest, verdict: 'AGREE', findings: [], ...over });
+  const input = (over = {}) => ({ objective: digest, authorized_by: 'factory:supervisor', challenger: 'codex:codex-strong-5', response: answer(), ...over });
+  ok(call(input({ response: answer({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) })), 'round 1 recorded');
+  assert.equal(fx.readState().classification.severity, 'ELEVATED', 'the raise is persisted with the round');
+  const second = (findings) => input({ response: answer({ request_id: 'post-start-2', plan_version: 'v2', findings }) });
+  refused(call(second([])), 'challenge_correction_open'); // no round before the correction is recorded
+  const bare = join(dir, 'bare.json'); writeFileSync(bare, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', paths: ['src/extra.txt'], reason: 'paths only' }));
+  { const probe = lightFx(t, { decl: true }); ok(probe.cli('init', { dag: probe.dagFile })); const d2 = probe.readState().plan_digest;
+    const send = (v) => { const f = join(dir, 'p.json'); writeFileSync(f, J(v)); return f; };
+    ok(probe.cli('drive'));
+    const a2 = (over) => J({ v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: d2, verdict: 'AGREE', findings: [], ...over });
+    const st = probe.readState(); writeFileSync(probe.stateFile(), J({ ...st, classification: { ...st.classification, complexity: 'medium' } }));
+    ok(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ verdict: 'CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new', severity: 'major' }] }) }) }));
+    ok(probe.cli('deviate', { input: send({ ...JSON.parse(readFileSync(bare, 'utf8')), objective: d2 }) }));
+    refused(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'confirmed' }] }) }) }), 'challenge_correction_open');
+    // the useless record blocks nothing for good: work under another id corrects the round, and a failed repair of another kind does not hold it
+    const note = join(dir, 'probe-fix.md'); writeFileSync(note, 'NODE=impl\n');
+    ok(probe.cli('deviate', { input: send({ id: 'challenge-fix-1-r2', objective: d2, authorized_by: 'factory:x', node: 'impl', brief: note, reason: 'round 1' }) }));
+    ok(probe.cli('drive'));
+    const done = probe.readState(); writeFileSync(probe.stateFile(), J({ ...done, repairs: [...done.repairs, { id: 'other', kind: 'review', state: 'failed', writes: [] }] }));
+    ok(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'confirmed' }] }) }) }), 'recorded');
+    const S = { repairs: [{ id: 'w', state: 'done' }, { id: 'p', state: 'replaced' }, { id: 'c', state: 'cancelled' }] }, last = { seq: 5 };
+    assert.deepEqual([{ work: 'w', seq: 6 }, { work: 'w', seq: 4 }, { work: 'p', seq: 6 }, { work: 'c', seq: 6 }, { work: null, seq: 6 }].map((d) => correctionState(S, d, last)), ['done', null, 'replaced', 'cancelled', null], 'only done work recorded after the round corrects it');
+    // a replaced correction whose successor was cancelled carried nothing out: the next round is refused
+    const cut = probe.readState(); cut.challenges.pop(); cut.repairs = cut.repairs.map((r) => (r.kind === 'deviation' ? { ...r, state: r.id === 'deviation-challenge-fix-1-r2' ? 'replaced' : 'cancelled' } : r));
+    cut.repairs.push({ id: 'successor', kind: 'deviation', state: 'cancelled', writes: [] }); writeFileSync(probe.stateFile(), J(cut));
+    refused(probe.cli('challenge', { input: send({ objective: d2, authorized_by: 'factory:x', challenger: 'codex:m', response: a2({ request_id: 'post-start-2', plan_version: 'v2', findings: [{ id: 'C1', status: 'conceded' }] }) }) }), 'challenge_correction_open'); }
+  const brief = join(dir, 'fix.md'); writeFileSync(brief, 'NODE=impl\n');
+  const dev = join(dir, 'dev.json'); writeFileSync(dev, J({ id: 'challenge-fix-1', objective: digest, authorized_by: 'factory:supervisor', node: 'impl', brief, reason: 'challenge round 1' }));
+  ok(fx.cli('deviate', { input: dev }));
+  refused(call(second([])), 'challenge_correction_open'); // recorded, not yet carried out
+  ok(fx.cli('drive'));
+  refused(call(second([])), 'debate_open_finding');
+  refused(call(second([{ id: 'C1', status: 'new', severity: 'minor' }])), 'debate_open_finding'); // never relabelled away
+  ok(call(second([{ id: 'C1', status: 'conceded' }])), 'recorded');
+  assert.equal(fx.readState().challenges.at(-1).verdict, 'AGREE');
 });
 
 test('ASTF-139: a trusted security addendum that adds an effective pair makes a recorded-light run sensitive: two reviewers', { skip: WIN_SKIP }, (t) => {

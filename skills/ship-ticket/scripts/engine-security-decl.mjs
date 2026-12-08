@@ -48,7 +48,7 @@ export function recordDeclaration(S, a, item, out) {
   const node = a.kind === 'node' ? a.node : dev?.node ?? null;
   S.security ??= {};
   (S.security.declarations ??= []).push({ id, source: item.id, kind: a.kind, node, writes: [...(item.writes ?? [])], seq: S.seq ?? 0,
-    surfaces: sec.surfaces ?? [], classifications: sec.classifications ?? [], controls: sec.controls ?? [] });
+    surfaces: sec.surfaces ?? [], classifications: sec.classifications ?? [], controls: sec.controls ?? [], ...(sec.checks?.length ? { checks: sec.checks } : {}) });
   note(S, 'SECURITY_DECLARED', { id, source: item.id });
 }
 
@@ -87,6 +87,65 @@ export function recordPending(S, candidate, owed) {
   S.security.pending = { ...owed, candidate_id: candidate, seq: S.seq ?? 0 };
 }
 
+// ---- ASTF-165: the mandatory checks the control pairs do not cover (BRD 11.2-11.4, 14.2-14.4, 14.8) ------------------
+
+/** Static analysis, composition and secret scanning. Behavioural and adversarial coverage is controlCoverage's. */
+export const CHECK_CATEGORIES = Object.freeze(['sca', 'secrets', 'sast']);
+/** Whether run `S` owes a verified source for every category (init records security_checks 1; an older run keeps its meaning). */
+export const checksOn = (S) => declarationsOn(S) && S.security_checks === 1;
+
+/**
+ * What answers `category` now: { command } | { specs } | { notApplicable } | null (nothing: missing). The approved DAG entry
+ * stands unless a review rejected it or a detected signal contradicts its notApplicable (a changed dependency manifest);
+ * then only a builder-declared spec recorded after that rejection answers. A project CI job is never a source.
+ */
+export function checkSource(S, category, signals = S?.security?.reassessed?.signals ?? []) {
+  const rejected = S?.security?.check_rejected?.[category];
+  const approved = S?.config?.securityChecks?.[category];
+  const contradicted = approved?.notApplicable !== undefined && category === 'sca' && signals.some(id => id.startsWith('new-dependency@'));
+  if (approved && rejected === undefined && !contradicted) return approved;
+  const declared = decls(S).filter(d => rejected === undefined || d.seq > rejected).flatMap(d => d.checks ?? []).filter(c => c.category === category).at(-1);
+  return declared ? { specs: declared.specs } : null;
+}
+
+/** The categories nothing answers. */
+export const checksOwed = (S, signals) => (checksOn(S) ? CHECK_CATEGORIES.filter(c => !checkSource(S, c, signals)) : []);
+/** The declared check specs the proof must read a result for. */
+export const checkSpecs = (S) => (checksOn(S) ? CHECK_CATEGORIES.flatMap(c => checkSource(S, c)?.specs ?? []) : []);
+
+/**
+ * Each category's outcome on one proof ({ commands, spec_results }): verified | failed | skipped | missing | not_applicable.
+ * A command is verified by its exit in this proof, a spec only by its own parsed 'pass'.
+ */
+export function checkResults(S, proof) {
+  if (!checksOn(S)) return [];
+  return CHECK_CATEGORIES.map(category => {
+    const source = checkSource(S, category);
+    if (!source) return { category, status: 'missing', source: null };
+    if (source.notApplicable !== undefined) return { category, status: 'not_applicable', source };
+    if (source.command !== undefined) {
+      const c = (proof?.commands ?? []).find(x => x.name === source.command);
+      return { category, status: !c ? 'missing' : c.result === 'pass' ? 'verified' : 'failed', source };
+    }
+    const got = source.specs.map(s => (proof?.spec_results ?? []).find(r => r.file === s.file && r.name === s.name)?.status ?? 'missing');
+    const status = got.every(x => x === 'pass') ? 'verified' : got.includes('fail') ? 'failed' : got.some(x => x.startsWith('skip')) ? 'skipped' : 'missing';
+    return { category, status, source };
+  });
+}
+export const unverifiedChecks = (results) => results.filter(r => !['verified', 'not_applicable'].includes(r.status));
+
+/** gate reassess: a mandatory check nothing answers is owed work (the supervisor routes it), never a clean reassessment. */
+export function checkMissingRefusal(S, signals) {
+  const owed = checksOwed(S, signals);
+  return owed.length ? { ...no('security_check_missing', owed.map(c => `security check ${c} has no accepted verification (config.securityChecks, or a declared check spec)`)), categories: owed } : null;
+}
+
+/** gate ship-ready (BRD 14.8, 14.9): every mandatory check is verified by this proof or judged not applicable. */
+export function checkUnprovenRefusal(S, proof) {
+  const results = checkResults(S, proof), open = unverifiedChecks(results);
+  return open.length ? { ...no('security_check_unproven', open.map(c => `security check ${c.category} is ${c.status} in the proof of this candidate`)), security_checks: results } : null;
+}
+
 // ---- the review: security_rows ----------------------------------------------------------------------------------------
 
 /**
@@ -98,10 +157,10 @@ export function securitySubjects(S, kind = 'original') {
   if (!declarationsOn(S) || !['original', 'confirmation'].includes(kind)) return null;
   const r = S.security?.reassessed;
   const surf = r?.declared?.surfaces ?? [], cls = r?.declared?.classifications ?? [];
-  return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
+  return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : []), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
 }
 
-const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p)
+export const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p)
   && !/[\\*?[\]{}\u0000-\u001f\u007f]/.test(p) && !p.split('/').some(x => x === '..' || x === '.' || !x);
 const no = (code, reasons) => ({ ok: false, code, judgment_point: false, reasons });
 const SHAPE = '[{ subject, outcome: "PASS" | "FAIL", evidence, paths? }]';
@@ -148,6 +207,9 @@ export function applySecurityRows(S, input, rows, record) {
     else if (r.subject.startsWith('classification:')) {
       S.security.rejected = [...new Set([...(S.security.rejected ?? []), r.subject.slice('classification:'.length)])];
       if (input.kind === 'confirmation') stale = true;
+    } else if (r.subject.startsWith('check:')) { // ASTF-165: a rejected source never answers again; a later declared spec may
+      (S.security.check_rejected ??= {})[r.subject.slice('check:'.length)] = S.seq ?? 0;
+      if (input.kind === 'confirmation') stale = true;
     } else if (r.subject === 'omissions') open(r.paths);
     // a FAILed declared surface stays declared: a surface only adds controls, so judging it wrong never removes one
   }
@@ -183,7 +245,7 @@ export function unjudgedRefusal(S) {
   const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
   const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
   const r = S?.security?.reassessed?.declared;
-  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`)].filter(k => row(k)?.outcome !== 'PASS');
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS');
   return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
 }
 
@@ -215,6 +277,18 @@ export function securityRequest(S) {
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         'Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.', ''].join('\n') });
+  }
+  if (p.kind === 'checks') {
+    const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];
+    const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e.format).map(([name, e]) => ({ name, cmd: e.cmd, args: e.args ?? [] }));
+    // a genuine missing prerequisite, said at once: no declared spec could ever be reported
+    if (!runners.length) return { blocked: `no formatted config.testCommands runner can report a verification of ${p.categories.join(', ')} (${p.candidate_id}): the plan needs a command that performs it, or a runner in a supported format`, deviation: null };
+    return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, `sec-check-${node}-${h([p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null), p.unproven ?? null])}`, { node,
+      reason: `mandatory security check(s) ${p.categories.join(', ')} are not verified: the builder adds or repairs the verification with the project's own tooling`,
+      brief_text: [`NODE=sec-check-${node}`, '# ship-ticket security verification',
+        `These mandatory security checks are not verified: ${JSON.stringify(p.unproven ?? p.categories)} (sca: dependency vulnerabilities; secrets: secret scanning; sast: static analysis).`,
+        `Using the project's own tooling, write one test per category under your write set that runs the real check over this change and fails on a finding. Never skip it when the tool is unavailable and never replace it with a stub: an independent reviewer judges what it runs. The proof runs these formatted commands: ${JSON.stringify(runners)}.`,
+        'Declare them in your ship-ticket-report under "security": { "checks": [{ "category", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
   }
   if (p.kind === 'add_controls') {
     // one owner's boundaries per round (its writes are the brief's); the next reassessment returns the rest

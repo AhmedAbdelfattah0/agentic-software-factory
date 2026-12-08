@@ -22,13 +22,16 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
+import { validateEngineDag } from './engine-dag.mjs';
+import { preserve, refusedInput } from './supervisor.mjs';
+import { tmpdir } from 'node:os';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -50,7 +53,7 @@ const split = (id) => ({ boundary: id.slice(0, id.lastIndexOf(':')), control: id
 const report = (security) => ({ report: { security } });
 
 /** A classed policy-2 run (node api: the approved pair specs; node impl: the implementation and a new admin route). */
-function secRun(t, behaviour = {}, { runners = ['added'] } = {}) {
+function secRun(t, behaviour = {}, { runners = ['added'], checks } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
@@ -59,7 +62,7 @@ function secRun(t, behaviour = {}, { runners = ['added'] } = {}) {
   const ids = cov.map(c => `${c.boundary}:${c.control}`);
   const extra = Object.fromEntries(runners.map(r => [r, tap(`spec/${r}.test.mjs`)]));
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { width: 1, testCommands: { unit: tap(SEC_SPEC), ...extra }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov,
+    config: { width: 1, testCommands: { unit: tap(SEC_SPEC), ...extra }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
     behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, 'src/impl.txt') } },
@@ -447,7 +450,18 @@ process.stdin.on('end', () => {
   if (failNow) fs.rmSync(failFlag);
   const omitConf = kind === 'confirmation' && leg === 'primary' && fs.existsSync(confFlag);
   if (omitConf) fs.rmSync(confFlag);
-  const bad = omit || failNow;
+  const carriedFail = kind === 'original' && leg === 'primary' && prompt.includes('is carried into this review') && prompt.includes('"subject":"check:sast","outcome":"FAIL"');
+  const bad = omit || failNow || carriedFail;
+  // ASTF-165: a primary that leaves its security rows out (once, or every time)
+  const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always'));
+  const dropRows = leg === 'primary' && (dropAlways || fs.existsSync(dropFlag));
+  if (dropRows && !dropAlways) fs.rmSync(dropFlag);
+  if (dropRows) subjects.length = 0;
+  if (leg === 'primary' && prompt.includes('refused the previous review')) fs.writeFileSync(path.join(root, 'told-refused'), '');
+  // ASTF-165: a primary that fails a check but passes the review (once): refused, and the FAIL must survive the retry
+  const unbackedFlag = path.join(root, 'unbacked-once');
+  const unbacked = leg === 'primary' && fs.existsSync(unbackedFlag);
+  if (unbacked) fs.rmSync(unbackedFlag);
   let out;
   if (kind === 'confirmation') {
     const ids = (S.review_chain.filter((r) => r.kind === 'original' && r.review_execution === rx).at(-1) || {}).fix_findings || [];
@@ -459,11 +473,11 @@ process.stdin.on('end', () => {
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'test' }],
     rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...pairs.map((id) => ({ subject_id: id, outcome: 'PASS', evidence: 'spec' }))],
     parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: bad ? 'FAIL' : 'PASS',
-    findings: omit ? [{ id: 'F-omit', severity: 'major', path: 'src/lib/exporter.ts' }] : failNow ? [{ id: 'F-x', severity: 'major', path: 'src/lib/exporter.ts' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
+    findings: carriedFail ? [{ id: 'F-sast', severity: 'major', path: 'src/impl.txt' }] : omit ? [{ id: 'F-omit', severity: 'major', path: 'src/lib/exporter.ts' }] : failNow ? [{ id: 'F-x', severity: 'major', path: 'src/lib/exporter.ts' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
     ...(devs.length ? { deviation_rows: devs.map((id) => ({ id, outcome: 'PASS', evidence: 'serves the approved objective' })) } : {}),
     ...(subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omit
       ? { subject: s, outcome: 'FAIL', evidence: 'src/lib/exporter.ts is an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
-      : { subject: s, outcome: 'PASS', evidence: 'examined the diff itself for ' + s })) } : {}) };
+      : { subject: s, outcome: unbacked && s === 'check:sast' ? 'FAIL' : 'PASS', evidence: 'examined the diff itself for ' + s })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
   else if (leg === 'reconcile') { // ASTF-140: the exchange decides only the disputed findings
     const disputed = JSON.parse(/Disputed findings: (\[[^\n]*\])/.exec(prompt)[1]);
@@ -481,7 +495,7 @@ async function supervise(t, fx) {
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '6'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
-    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
     agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root], shell: false }) };
   const so = { manifestPath: join(fx.root, `${SUP_WAVE}.wave.json`), stateDir: join(fx.root, 'journal') };
   const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
@@ -588,4 +602,196 @@ test('S4 supervised: a repair adds an undeclared boundary, its confirmation find
   for (const id of exp) assert.ok(effective.includes(id) && S.local_proof.spec_results.some(r => r.name === id && r.status === 'pass'), `${id} effective and proved`);
   assert.ok(!runStateEvents(fx.planFile).some(e => ['RETRY', 'SECURITY_ADDENDUM'].includes(e.event)), 'no authority line was written');
   assert.deepEqual(Jd().blocked, {});
+});
+
+// ------------------------------------------------------------------ ASTF-165: mandatory checks without a project CI audit job
+
+const CHECK_SPEC = 'spec/checks.test.mjs';
+const checkIds = ['check:sca', 'check:sast'];
+const declaredChecks = checkIds.map(id => ({ category: id.slice('check:'.length), specs: [{ file: CHECK_SPEC, name: id }] }));
+const ONLY_SECRETS = { secrets: { command: 'unit' } }; // the plan names no composition or static analysis: the repo has no audit job
+const quiet = { impl: { write: { 'src/impl.txt': 'done' } } };
+
+test('C1 supervised: a repository with no audit job gets composition and static analysis from its own tooling, without an owner line, and SHIP_READY records each result', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-check-api': { write: { [CHECK_SPEC]: specFor(checkIds, 'src/impl.txt') }, ...report({ checks: declaredChecks }) } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const ready = runStateEvents(fx.planFile).find(e => e.event === 'SHIP_READY');
+  assert.deepEqual(ready.security_checks.map(c => [c.category, c.status]), [['sca', 'verified'], ['secrets', 'verified'], ['sast', 'verified']], J(ready));
+  const first = fx.readState().review_chain.find(r => r.kind === 'original');
+  for (const c of ['sca', 'secrets', 'sast']) assert.ok(first.security_rows.some(r => r.subject === `check:${c}` && r.outcome === 'PASS'), `the reviewer judged ${c}`);
+  assert.ok(!runStateEvents(fx.planFile).some(e => ['RETRY', 'SECURITY_ADDENDUM'].includes(e.event)), 'no authority line was written');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C2 supervised: a missing check nothing adds never ships; the ticket is Blocked with the evidence', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [], checks: ONLY_SECRETS });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
+  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
+  assert.ok(!shipped(fx));
+});
+
+test('C3 a skipped check is not a verified one: the proof runs, ship-ready refuses security_check_unproven naming it', { skip: WIN_SKIP }, (t) => {
+  const skipped = specFor(['check:sca'], 'src/impl.txt') + "test('check:sast', { skip: 'tool unavailable' }, () => {});\n";
+  const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
+  toBuilt(fx);
+  const r = refused(fx.gate('reassess', {}), 'security_check_missing');
+  assert.deepEqual(r.out.categories, ['sca', 'sast']);
+  ok(deviate(fx, { id: 'dev-checks', node: 'api', brief: fx.prompt('checks-work') }));
+  fx.behave({ 'checks-work': { write: { [CHECK_SPEC]: skipped }, ...report({ checks: declaredChecks }) } });
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  const S = fx.readState();
+  ok(fx.gate('review', review(fx, 'rx-1', fx.ids, { deviation_rows: S.deviations.map(d => ({ id: d.id, outcome: 'PASS', evidence: 'adds the verification only' })) })));
+  const ship = refused(fx.gate('ship-ready', {}), 'security_check_unproven');
+  assert.deepEqual(ship.out.security_checks.map(c => [c.category, c.status]), [['sca', 'verified'], ['secrets', 'verified'], ['sast', 'skipped']]);
+  assert.ok(!shipped(fx));
+});
+
+test('C4 a check the reviewer rejects (a stub, an untrue not-applicable) never answers again: it is owed a new verification', { skip: WIN_SKIP }, (t) => {
+  const fx = secRun(t, { ...quiet, fix: { write: { 'src/impl.txt': 'done, fixed' } } }, { runners: [], checks: { ...ONLY_SECRETS, sca: { notApplicable: 'no dependency' }, sast: { command: 'unit' } } });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  ok(fx.gate('review', failWith(fx, 'rx-1', fx.ids, { security_rows: [{ subject: 'check:sast', outcome: 'FAIL', evidence: 'the command runs the control specs, no static analysis' }, omissionsPass] }, 'F1', 'src/impl.txt', 'fix')));
+  ok(fx.cli('drive'));
+  assert.deepEqual(refused(fx.gate('reassess', {}), 'security_check_missing').out.categories, ['sast']);
+});
+
+test('C5 the plan cannot waive secret scanning, name an unknown command, or point at a project CI job', () => {
+  const base = { securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: [], testCommands: { unit: tap(SEC_SPEC) } };
+  const dag = (securityChecks) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', modelMap: {}, billing: 'subscription', permissionMode: 'acceptEdits', width: 1, memoryBudgetMb: 4096, timeoutMs: 3600000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'], ...base, securityChecks },
+    nodes: [{ id: 'api', deps: [], reads: [], writes: ['src'], othersOwned: [], resources: [], risk: [], complexity: 'low', modelTier: 'inherit', estimatedMemoryMb: 64, promptFile: 'p', phase: 'BUILD', role: 'builder', evidence: [], redSpecs: [] }] });
+  const check = (d) => validateEngineDag(d, { ticket: 'T-1' });
+  assert.doesNotThrow(() => check(dag({ secrets: { command: 'unit' } })));
+  for (const bad of [{ secrets: { notApplicable: 'docs only' } }, { sca: { command: 'audit' } }, { sast: { ciJob: 'codeql' } }, { dast: { command: 'unit' } }])
+    assert.throws(() => check(dag(bad)), /securityChecks/, J(bad));
+});
+
+test('C6 supervised: a review the gate refuses is collected again by fresh reviewers told why; it never parks the ticket', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'drop-rows-once'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  assert.ok(existsSync(join(fx.root, 'told-refused')), 'the second reviewer was told of the refusal');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C7 supervised: reviews refused again and again are paced, never a permanent Block, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'drop-rows-always'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, tick, Jd, trail } = await supervise(t, fx);
+  const refusedOps = () => Object.values(Jd()?.ops ?? {}).filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length;
+  assert.ok(await until(() => refusedOps() >= 2, 40), `two refusals: ${trail()}`);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(refusedOps(), 2, `the third review waits its pace: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
+  assert.ok(!shipped(fx));
+  fx.clockOffset = 24 * 3600 * 1000; // a third and later refusal must not latch the review either
+  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
+  rmSync(join(fx.root, 'drop-rows-always'));
+  fx.clockOffset = 72 * 3600 * 1000;
+  assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
+});
+
+test('C8 supervised: a FAIL row of a refused review is carried into the fresh one and repaired, never reviewed away', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: ['checks'] });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'repair-rx-1': { write: { 'src/impl.txt': 'done, repaired' } },
+    'sec-check-api': { write: { [CHECK_SPEC]: specFor(['check:sast'], 'src/impl.txt') }, ...report({ checks: declaredChecks.filter(c => c.category === 'sast') }) } });
+  writeFileSync(join(fx.root, 'unbacked-once'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const first = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(first.outcome, 'FAIL', J(first));
+  assert.ok(first.security_rows.some(r => r.subject === 'check:sast' && r.outcome === 'FAIL'), J(first));
+  assert.ok(fx.readState().security.declarations.some(d => d.checks), 'the rejected check was replaced');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C10 supervised: a finding of a refused review survives a fresh review that does not report it', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), 'repair-rx-1': { write: { 'src/lib/exporter.ts': 'export const repaired = true;\n' } } });
+  writeFileSync(join(fx.root, 'fail-once'), '');
+  writeFileSync(join(fx.root, 'drop-rows-once'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  const first = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(first.outcome, 'FAIL', J(first));
+  assert.ok(first.fix_findings.includes('F-x'), J(first));
+  assert.ok(existsSync(join(fx.root, 'told-refused')), 'the first review was refused and a fresh one collected');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C9 supervised: a verification that is skipped at ship-ready is repaired by the Factory, never parked', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: ['checks'], checks: ONLY_SECRETS });
+  const skipped = specFor(['check:sca'], 'src/impl.txt') + "test('check:sast', { skip: 'tool unavailable' }, () => {});\n";
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-check-api': { write: { [CHECK_SPEC]: skipped }, ...report({ checks: declaredChecks }) } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  // the first correction leaves sast skipped; once ship-ready refused it, the repair writes a running one
+  assert.ok(await until(() => fx.readState().security?.pending?.unproven !== undefined), `ship-ready recorded what is owed: ${trail()}`);
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')),
+    'sec-check-api': { write: { [CHECK_SPEC]: specFor(checkIds, 'src/impl.txt') }, ...report({ checks: declaredChecks }) } });
+  assert.ok(await until(() => shipped(fx)), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C11 what a refused review found is only added to the fresh one: id clashes, second opinion, flags, and malformed items', (t) => {
+  const old = { primary: { outcome: 'FAIL', overflow: true, failed_findings: ['F9'], findings: [{ id: 'F1', path: 'src/a.ts', title: 'missing authorization' }],
+    rule_rows: [{ subject_id: 'r1', outcome: 'FAIL', evidence: '' }], revalidated_rejections: [{ finding_id: 'F2', source: 'primary', holds: false, evidence: 'x' }] },
+  second_opinion: { outcome: 'FAIL', findings: [{ id: 'P1', severity: 'major', paths: ['src/a.ts'] }] },
+  security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'an export', paths: ['/abs'] }] };
+  const fresh = { primary: { outcome: 'PASS', overflow: false, findings: [{ id: 'F1', path: 'src/a.ts', severity: 'critical', title: 'sql injection' }],
+    rule_rows: [{ subject_id: 'r1', outcome: 'PASS', evidence: 'src/a.ts:1' }] },
+  second_opinion: { outcome: 'PASS', findings: [{ id: 'P1', severity: 'major', paths: ['src/b.ts'] }] },
+  security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'looked', paths: ['src/x.ts'] }] };
+  const got = preserve(fresh, old);
+  assert.deepEqual(got.primary.findings.map(f => [f.id, f.severity, f.title]), [['F1', 'critical', 'sql injection'], ['F1~prior', 'major', 'missing authorization']]);
+  assert.deepEqual(got.second_opinion.findings.map(f => [f.id, f.paths]), [['P1', ['src/b.ts']], ['P1~prior', ['src/a.ts']]]);
+  assert.deepEqual([got.primary.outcome, got.second_opinion.outcome, got.primary.overflow, got.primary.failed_findings], ['FAIL', 'FAIL', true, ['F9']]);
+  assert.deepEqual(got.primary.rule_rows, [{ subject_id: 'r1', outcome: 'FAIL', evidence: 'src/a.ts:1' }]);
+  for (const k of ['parity_outcome', 'attack_review_outcome', 'security_outcome'])
+    assert.equal(preserve({ primary: { [k]: 'PASS' } }, { primary: { [k]: 'FAIL' } }).primary[k], 'FAIL', k);
+  const conf = (extra) => ({ primary: { outcome: 'FAIL', checked_findings: ['F1', 'F2'], ...extra } });
+  const failed = (fresh, was) => [...preserve(conf(fresh), conf(was)).primary.failed_findings].sort();
+  assert.deepEqual(failed({ failed_findings: ['F1'] }, {}), ['F1', 'F2'], 'a refused all-failed verdict is not narrowed');
+  assert.deepEqual(failed({}, { failed_findings: ['F1'] }), ['F1', 'F2'], 'a fresh all-failed verdict is not narrowed');
+  assert.deepEqual(failed({}, { failed_findings: ['NEW'] }), ['F1', 'F2', 'NEW'], 'a reported regression is not dropped');
+  const reopened = { revalidated_rejections: [{ finding_id: 'R1', source: 'primary', holds: false }] };
+  assert.deepEqual(failed({ failed_findings: [], ...reopened }, { failed_findings: ['F1'], ...reopened }), ['F1'], 'a fix that held is not counted as failed');
+  assert.equal(preserve({ primary: { outcome: 'PASS' } }, { primary: { overflow: true } }).primary.outcome, 'FAIL');
+  for (const bad of ['./src/a.ts', 'src/*.ts', 'src//a.ts', 'src\\a.ts', 'C:/x'])
+    assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: ['src/a.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'e', paths: [bad] }] }).security_rows[0].paths, ['src/a.ts'], `a path the gate refuses is not carried: ${bad}`);
+  assert.deepEqual(preserve({ security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'two', paths: ['src/a.ts', 'src/b.ts'] }] }, { security_rows: [{ subject: 'omissions', outcome: 'FAIL', evidence: 'one', paths: ['src/a.ts'] }] }).security_rows[0].paths, ['src/a.ts', 'src/b.ts']);
+  assert.equal(got.primary.revalidated_rejections[0].holds, false);
+  assert.deepEqual(got.security_rows, [{ subject: 'omissions', outcome: 'FAIL', evidence: 'an export | looked', paths: ['src/x.ts'] }]);
+  assert.deepEqual(preserve(got, old), got, 'carrying the same refusal again adds nothing');
+  const dir = join(tmpdir(), `astf165-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const input = (v) => { const f = join(dir, 'input.json'); writeFileSync(f, v); return { files: { input: f } }; };
+  assert.equal(refusedInput(input('{')), null);
+  assert.equal(refusedInput(input(J({ primary: { findings: ['a defect'] } }))), null);
+  assert.ok(refusedInput(input(J({ primary: { outcome: 'PASS', findings: [] } }))));
+});
+
+test('C12 a policy-2 run that leaves a check open and declares no runner is refused at init', { skip: WIN_SKIP }, (t) => {
+  const fx = secRun(t, quiet, { runners: [], checks: {} });
+  const bare = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(SP.selectControls(CATALOG, { security_policy: 2, surfaces: [], facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) })) + '\n\n',
+    config: { securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: [], securityChecks: {} } });
+  const r = bare.cli('init', { dag: bare.dagFile });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /leaves a mandatory check open/);
+  ok(fx.cli('init', { dag: fx.dagFile }));
 });

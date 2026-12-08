@@ -19,8 +19,11 @@ project-agnostic: it never encodes a stack, and the project names its own comman
   by the ticket's requirements, dependencies and risk, never from a fixed pipeline: a ticket
   that changes a schema or an access rule proves its database and authorization behaviour
   here; a styling ticket does not run database suites.
+- **Mandatory security checks (policy 2) are PROVE's, never CI's:** composition (SCA), secret
+  scanning and static analysis each have a source the proof runs, or a reviewed not-applicable
+  reason ([security-risk.md](security-risk.md) 7b). A CI job's name or a green run proves none.
 - **In the project's CI, run once:** whole-project lint, typecheck, build, regression and
-  database suites, static analysis and secret scans over the range. The Factory enumerates
+  database suites. The Factory enumerates
   these commands in UNDERSTAND and requires them green on the committed candidate before
   delivery (SHIP). It does not copy them into `testCommands`; one that a project-wide
   command already runs on the same inputs is left to that command.

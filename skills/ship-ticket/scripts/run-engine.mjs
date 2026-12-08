@@ -18,6 +18,7 @@
  *      run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]
  *        prints { gate, ok, code, judgment_point, reasons, candidate_id, ... }; exit 0 accepted,
  *        2 refused or judgment point (incl. lock_held), 1 usage error (incl. an invalid input file).
+ *      run-engine.mjs challenge --repo <dir> --ticket <key> --run-id <id> --input <challenge.json> (ASTF-140, engine-challenge.mjs)
  *      run-engine.mjs deviate --repo <dir> --ticket <key> --run-id <id> --input <deviation.json> (ASTF-133, engine-deviation.mjs)
  *      run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]
  *        plan-time dry run of init's plan and DAG checks (no START, state or write); exit 0 with the
@@ -56,6 +57,7 @@ import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CL
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
 import { debateEvidence } from './brief.mjs';
+import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
 import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
@@ -647,9 +649,15 @@ async function initLocked(ctx, placement) {
     const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
+    // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
+    // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
+    if (dag.config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => dag.config.securityChecks?.[c])
+      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
+      throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
+      ...(dag.config.securityPolicy === 2 ? { security_checks: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),
@@ -870,6 +878,23 @@ export async function deviate(ctx) {
   } catch (e) {
     if (!GATE_REFUSALS.has(e.code)) throw e;
     return { gate: 'deviation', ...gateNo(e.code, [e.message], { judgment_point: e.code !== 'lock_held' }) };
+  }
+}
+
+/** ASTF-140: record one round of a post-START planning challenge (engine-challenge.mjs), under the ticket lock like `deviate`. */
+export async function challenge(ctx) {
+  const { input, ...rest } = ctx;
+  try {
+    return await locked(rest, async (E) => {
+      const binding = verifyBinding(E);
+      const c = baseCandidate(rest.repoRoot, E.S, E.S.pinned_exclusions);
+      const out = recordChallenge(E, input, { binding, candidate: c.candidate_id ?? null });
+      if (out.ok && out.code === 'challenge_recorded') await E.commit();
+      return { gate: 'challenge', ...out };
+    });
+  } catch (e) {
+    if (!GATE_REFUSALS.has(e.code)) throw e;
+    return { gate: 'challenge', ...gateNo(e.code, [e.message], { judgment_point: e.code !== 'lock_held' }) };
   }
 }
 
@@ -1148,6 +1173,15 @@ export async function main(argv) {
     const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
     if (held) return { gate: 'deviation', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
     return deviate({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
+  }
+  if (cmd === 'challenge') { // ASTF-140: same flags and supervised ownership as deviate
+    const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'run-id', 'input'].includes(k));
+    if (extra.length || !flags.repo || !flags.ticket || !flags['run-id'] || !flags.input) throw new Error('Usage: run-engine.mjs challenge --repo <dir> --ticket <key> --run-id <id> --input <challenge.json>');
+    let input;
+    try { input = JSON.parse(readFileSync(flags.input, 'utf8')); } catch (e) { throw new Error(`challenge input ${flags.input}: ${e.message}`); }
+    const held = supervisedRefusal({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], cmd });
+    if (held) return { gate: 'challenge', ...gateNo(held.code, [held.reason], { judgment_point: false, holder: held.holder }) };
+    return challenge({ repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'], input });
   }
   if (cmd === 'preflight') { // F12a: plan-time, before approval: no run id, no state, no write
     const extra = Object.keys(flags).filter(k => !['repo', 'ticket', 'dag', 'plan'].includes(k));
