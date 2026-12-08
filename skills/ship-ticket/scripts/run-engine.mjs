@@ -1179,7 +1179,7 @@ export async function gate(ctx) {
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
       if ((ctx.gate === 'reassess' || input.addendum !== undefined) && !securityOn(E.S)) throw coded('bad_input', `gate ${ctx.gate}: needs a DAG with config.securityPolicy 2`);
-      if (ctx.gate === 'prove' && !earlyChecksOn(E.S)) throw coded('bad_input', 'gate prove: needs a DAG with config.earlyChecks { version: 1 } (S5)');
+      if (ctx.gate === 'prove' && !earlyChecksOn(E.S)) throw coded('bad_input', 'gate prove: needs a run with config.earlyChecks { version: 1 } (S5; every new run has it)');
       await deliver(E);
       reconcileReviews(E);
       const c = baseCandidate(ctx.repoRoot, E.S, E.S.pinned_exclusions);
@@ -1187,6 +1187,7 @@ export async function gate(ctx) {
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
       const evBefore = E.S.events?.length ?? 0;
+      E.nodeDrift = () => drift(E, { mutate: false }); // ASTF-126: ship-ready reads it again after any proof it ran itself
       E.securityRows = secRowsGiven ? ctx.input.security_rows : undefined; // ASTF-134: judged inside the review gate
       E.deviationRows = rowsGiven ? ctx.input.deviation_rows : undefined; // ASTF-133: judged inside the review gate (engine-gates.mjs reviewGate)
       E.adversarialRows = examGiven ? ctx.input.adversarial_rows : undefined; // ASTF-166: likewise

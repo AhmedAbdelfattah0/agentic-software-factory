@@ -76,6 +76,9 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'run_state_malformed', 'security_policy_required', 'security_reapproval']);
 /** Gate codes that record the gate's own acceptance (review_terminal is ok:true but never one). */
 const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
+/** ASTF-126: the codes of a proof that failed. A ship-ready one on an earlyChecks run (its own re-proof) is, like a prove
+ * refusal, scoped to the candidate it rejected. */
+export const PROOF_RED = new Set(['early_check_failed', 'proof_entry_timeout', 'proof_failed', 'control_unproven', 'proof_failure_unresolved', 'proof_remediation_required']);
 /** Event types that are progress between two refusals; every other type (RESUME, LOCAL_PROOF, ok:false GATE, ...) is not. */
 const PROGRESS = new Set(['DISPATCH', 'REPAIR_RECORDED', 'RED_ACCEPTED', 'RED_RESTORED', 'UNIT_CHECKED', 'UNIT_REVIEWED',
   'UNIT_REPAIR_RECORDED', 'SECURITY_REASSESSED', 'MARK', 'REBIND', 'ADOPTED', 'SHIP_READY']);
@@ -267,7 +270,9 @@ function review({ S, X, at }) {
   const gen = (S.succession?.generations ?? []).at(-1);
   // Codex-2 (BRD 9.8, 21.5): on an earlyChecks run a review needs a passing pre-review prove of X (the gate's predicate): next names gate prove
   // first, before a generation's fresh review too (D4: the generation keeps its precedence over the deviation route)
-  const proveFirst = earlyChecksOn(S) && !earlyChecksPassed(S, X) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
+  const stale = firstStaleProof(S);
+  const unanswered = stale && !(S.events ?? []).some(e => e.type === 'GATE' && e.gate === 'prove' && e.ok === true && e.seq > stale.seq);
+  const proveFirst = earlyChecksOn(S) && (!earlyChecksPassed(S, X) || unanswered) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
   if (gen?.review_required && !gen.renewed?.review) return proveFirst ?? P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
   if (!last) return proveFirst ?? P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
   // ASTF-133 (BRD 12.7): a deviation recorded after the last original opens ONE fresh original of the combined candidate, named for it;
@@ -319,20 +324,30 @@ export const ARTIFACT_REFUSALS = new Set(['security_rows_missing', 'security_row
   'adversarial_rows_missing', 'adversarial_rows_unbacked', 'adversarial_probe_unsupported']); // ASTF-166
 
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */
+/** The first review prove_required since the last accepted review or deviation (null: none). */
+function firstStaleProof(S) {
+  const events = S.events ?? [];
+  const from = events.findLastIndex(e => e.type === 'DEVIATION_RECORDED' || (e.type === 'GATE' && e.gate === 'review' && e.ok === true));
+  return events.slice(from + 1).find(e => e.type === 'GATE' && e.gate === 'review' && e.ok === false && e.code === 'prove_required') ?? null;
+}
+
 function refusalOf(S, gate, ix, X = null) {
   const events = S.events ?? [];
   // ASTF-133 (Codex-3/4, D1): a refusal whose cause is gone is filtered BEFORE the latch is selected, so it never masks a newer one: a deviation
   // refusal whose prerequisite no longer holds (deviationLatchHolds), and a prove refusal of another candidate than X (scoped to the proof it rejected)
   const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
-    || (gate === 'prove' && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
+    || ((gate === 'prove' || (gate === 'ship-ready' && earlyChecksOn(S) && PROOF_RED.has(e.code))) && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
+  // ASTF-126 (BRD 9.9): the FIRST review refused for a stale proof is answered by gate prove (review() names it), never a stop;
+  // the same refusal again after that proof latches
+  const reproved = (e) => gate === 'review' && e.code === 'prove_required' && e === firstStaleProof(S);
   // ASTF-165 (BRD 17.3, 17.4): a refusal of the reviewers' artifact on a classed run leaves the review dispatchable: the
   // supervisor collects it again, carrying what it found, paced
   const recollect = (e) => gate === 'review' && classedAuthority(S) && ARTIFACT_REFUSALS.has(e.code);
-  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e) && !(e.ok === false && recollect(e)));
+  const notes = events.filter(e => e.type === 'GATE' && e.gate === gate && !resolved(e) && !(e.ok === false && (recollect(e) || reproved(e))));
   const window = notes.slice(notes.findLastIndex(e => e.ok === true && ACCEPT_CODES.has(e.code)) + 1);
   const refusals = window.filter(e => e.ok === false);
   if (!refusals.length) return null;

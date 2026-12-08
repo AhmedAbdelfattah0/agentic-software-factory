@@ -650,6 +650,9 @@ async function shipReadyGate(E, input, candidate) {
   const exam = v.ok ? examSummary(S) : [];
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
+  // ASTF-126: a proof this gate ran can rewrite a node's declared (even ignored) input or output without moving the candidate
+  const left = v.ok ? E.nodeDrift?.() ?? [] : [];
+  if (left.length) return gateNo(left[0].code, left.map(j => `${j.node}: ${j.reason}`), { judgment_point: true });
   if (v.ok && S.ship_ready?.candidate_id !== candidate) {
     note(S, 'SHIP_READY', { candidate_id: candidate });
     S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}) };
@@ -1167,7 +1170,7 @@ async function checkedProve(E, input, candidate) {
   const refusal = (movedBefore ? null : identity()) ?? (owedBefore ? null : leafRedRefusal(E));
   if (!refusal) {
     if (successionOn(E.S)) { // PR-4b: this proof is the generation's proof, bound to its base as ship-ready binds its own
-      E.S.local_proof = { ...E.S.local_proof, base_commit: E.S.base.merge_base };
+      E.S.local_proof = { ...E.S.local_proof, base_commit: E.S.local_proof.inputs?.merge_base ?? E.S.base.merge_base };
       recordRenewal(E.S, 'local_proof', null, E.S.seq);
       await E.commit();
     }

@@ -305,6 +305,20 @@ test('ASTF-126 a proof whose environment moved is run again by ship-ready, once,
   assert.equal(failing.readState().ship_ready ?? null, null);
 });
 
+test('ASTF-126 a re-proof that rewrites a git-ignored declared node input records no SHIP_READY', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', reads: ['docs/cache.txt'], writes: ['src/a.txt'] }],
+    config: { testCommands: { unit: { cmd: process.execPath, args: ['-e', "if (process.env.ASTF126_MOVED) require('fs').writeFileSync('docs/cache.txt', 'rewritten')"] } } } });
+  writeFileSync(join(fx.repo, '.gitignore'), 'docs/cache.txt\n');
+  writeFileSync(join(fx.repo, 'docs', 'cache.txt'), 'v1');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  fx.env.ASTF126_MOVED = '1';
+  refused(fx.gate('ship-ready', {}), 'post_freeze_drift');
+  assert.equal(fx.readState().ship_ready ?? null, null);
+});
+
 test('ASTF-126 an accepted authorized-retry original rebinds the corrected files: no manual rebind before ship', { skip: WIN_SKIP }, (t) => {
   const fx = defaultReviewed(t);
   writeFileSync(join(fx.repo, 'src', 'a.txt'), 'corrected');

@@ -107,7 +107,7 @@ import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
-import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
+import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
@@ -1148,11 +1148,14 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
  */
 async function proofCorrectionStep(J, ctx, t, S, key) {
   const failures = S?.proof_failures ?? [];
-  const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && r.failed.some((x) => x.class === 'verification'));
+  if (!PROOF_RED.has(key.code)) return null; // a binding or identity refusal is not a defect of the code
+  const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && !r.rerun && r.failed.some((x) => x.class === 'verification'));
   if (!f) return null;
   const names = [...new Set(f.failed.filter((x) => x.class === 'verification').map((x) => x.name))].sort();
-  // each node's own write set in turn: the defect may lie in any of them
-  const node = Object.keys(S.nodes).find((n) => !(S.deviations ?? []).some((d) => d.id === `${f.id}-${n}`));
+  // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
+  // failure, and the defect may lie in any node
+  const tried = (n) => (S.deviations ?? []).filter((d) => d.id.startsWith('proof-failure-') && d.id.endsWith(`-${n}`)).length;
+  const node = Object.keys(S.nodes).filter((n) => !(S.deviations ?? []).some((d) => d.id === `${f.id}-${n}`)).sort((x, y) => tried(x) - tried(y))[0];
   if (!node) return { blocked: await J.block(t.key, 'proof_correction_no_effect', `no correction of proof failure ${f.id} (${names.join(', ')}) changed the code: diagnose it`) };
   const id = `${f.id}-${node}`;
   // BRD 12.8-12.10: the third failure of the same checks asks for a root cause and a different approach
@@ -2179,7 +2182,7 @@ async function stepTicket(J, ctx, t) {
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective', 'unit_review_terminal'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
-  if (n.code === 'gate_refused' && n.facts?.key?.gate === 'prove' && n.facts.key.code !== 'security_check_unproven') {
+  if (n.code === 'gate_refused' && (n.facts?.key?.gate === 'prove' || (n.facts?.key?.gate === 'ship-ready' && S?.config?.earlyChecks))) { // ship-ready: its own re-proof failed
     const r = await proofCorrectionStep(J, ctx, t, S, n.facts.key);
     if (r) return r;
   }

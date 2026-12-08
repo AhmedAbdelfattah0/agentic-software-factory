@@ -1120,9 +1120,9 @@ test('Codex-2/N8: next counts only a PASSING prove (a completed failing generati
 // ASTF-126: the default supervised path (no config.earlyChecks in the approved DAG)
 const CHECK = { proof: { cmd: process.execPath, args: ['-e', 'process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").includes("BROKEN") ? 1 : 0)'] } };
 
-async function defaultRun(t, behaviour) {
-  const fx = fixture(t, { commit: true, config: { testCommands: CHECK, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
-    nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour });
+async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], testCommands = CHECK } = {}) {
+  const fx = fixture(t, { commit: true, config: { testCommands, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
+    nodes, behaviour });
   writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
     review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
@@ -1166,6 +1166,58 @@ test('ASTF-126: a correction that changes nothing Blocks the ticket with the fai
   await w.drive((journal) => journal?.blocked?.['T-1']);
   assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_effect', J(w.Jd()));
   assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
+});
+
+test('ASTF-126: corrections that change bytes without fixing never starve the node that holds the defect', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'process.exit(require("node:fs").readFileSync("src/b.txt", "utf8").includes("BROKEN") ? 1 : 0)'] } };
+  const built = { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/b.txt': 'BROKEN' } } };
+  const w = await defaultRun(t, built, { testCommands, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/b.txt'] }] });
+  let n = 0;
+  await w.drive((journal) => {
+    // the next correction's worker follows the node it was recorded for: a's changes bytes only, b's fixes the defect
+    const last = w.fx.readState().deviations?.at(-1);
+    if (last) w.fx.behave({ ...built, unknown: { write: last.id.endsWith('-b') ? { 'src/b.txt': 'fixed' } : { 'src/a.txt': `a-again-${++n}` } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+  });
+  const S = w.fx.readState();
+  assert.deepEqual(S.deviations.map((d) => d.id.slice(-2)), ['-a', '-b'], J(S.deviations.map((d) => d.id)));
+  assert.notEqual(S.deviations[0].id.slice(0, -2), S.deviations[1].id.slice(0, -2), 'a\'s correction changed bytes: a new failure');
+  assert.ok(S.review_chain?.length, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
+});
+
+test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by a technical deviation, not parked', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const fs = require("node:fs"); process.exit(fs.existsSync("../strict") && !fs.readFileSync("src/a.txt", "utf8").includes("fixed") ? 1 : 0)'] } };
+  const w = await defaultRun(t, { a: { write: { 'src/a.txt': 'a1' } }, unknown: { write: { 'src/a.txt': 'fixed' } } }, { testCommands });
+  await w.drive(() => w.fx.readState().review_chain?.length);
+  assert.equal(w.fx.readState().ship_ready ?? null, null, 'reviewed, not yet shipped');
+  // the base moves (same candidate), so ship-ready runs the proof again, and now it fails
+  writeFileSync(join(w.fx.root, 'strict'), '');
+  assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base moves'], { cwd: w.fx.repo }).status, 0);
+  await w.drive((journal) => w.fx.readState().ship_ready || journal?.blocked?.['T-1']);
+  const S = w.fx.readState();
+  assert.equal(gates(S, 'ship-ready')[0]?.code, 'proof_failed', J(gates(S, 'ship-ready')));
+  assert.match(S.deviations?.[0]?.id ?? '', /^proof-failure-.*-a$/, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
+  assert.ok(S.ship_ready, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
+});
+
+test('ASTF-126: the first review refused for a stale proof is answered by gate prove; the same refusal again latches', { skip: WIN_SKIP }, (t) => {
+  const fx = earlyRun(t, { a: { write: { 'src/a.txt': 'a1' } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  const path = fx.env.PATH;
+  const stale = (dir) => {
+    fx.env.PATH = join(fx.root, dir) + ':' + path;
+    refused(fx.gate('review', review(fx, 'rx-1'), { prove: false }), 'prove_required');
+    return driveNext(fx).next;
+  };
+  const first = stale('other-bin');
+  assert.equal(first.command?.cmd, 'gate prove', J(first));
+  ok(fx.gate('prove', {}));
+  const proved = driveNext(fx).next;
+  assert.equal(proved.command?.cmd, 'gate review', J(proved));
+  const again = stale('third-bin');
+  assert.deepEqual([again.action, again.facts?.key?.code], ['stop', 'prove_required'], J(again));
 });
 
 test('D1: a prove refusal is scoped to the proof it rejected: after a later passing prove on changed work, a deviation\'s next names gate prove again', { skip: WIN_SKIP }, (t) => {
