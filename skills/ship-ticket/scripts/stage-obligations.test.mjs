@@ -295,6 +295,8 @@ test('[ASTF-151] only a condition that surely keeps a job off pull requests make
   for (const text of ['on: pull_request\njobs:\n  t:\n    name: ${{ matrix.check }}\n', 'on: pull_request\njobs:\n  t:\n    environment: *e\n'])
     { workflow(fx, text); assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_availability_unknown', text); }
   // judged under the events of its OWN workflow
+  assert.equal(run("${{ !(cancelled() || github.event_name == 'pull_request') }}"), null);
+  assert.equal(run("startsWith(github.head_ref || 'x', 'release/')"), 'stage_deferral_invalid');
   assert.equal(run("${{ !cancelled() && github.event_name == 'push' }}"), null);
   workflow(fx, 'on: pull_request_target\njobs:\n  label:\n    runs-on: x\n', 'label.yml');
   assert.equal(run("github.ref == 'refs/heads/main'"), null, 'another workflow\'s pull_request_target says nothing about this one');

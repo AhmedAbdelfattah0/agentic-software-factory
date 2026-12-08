@@ -151,12 +151,15 @@ const REF_NAME_PREFIX = { pull_request: '', merge_group: 'gh-readonly-queue/' };
  * unknown, and text it cannot parse is unknown.
  */
 function conditionUnder(condition, event) {
+  const TRUTHY = Symbol('truthy'); // true as a condition, its value unknown
   const tokens = condition.replace(/^\$\{\{|\}\}$/g, '').match(/'(?:[^']|'')*'|&&|\|\||==|!=|[!(),]|[A-Za-z0-9_.\-*[\]]+|\S/g) ?? [];
   let i = 0;
   const peek = () => tokens[i], take = () => tokens[i++];
   const bad = () => { throw new Error('unparsed'); };
   const truth = (v) => (v === undefined ? undefined : typeof v === 'object' ? true : Boolean(v));
-  const equal = (a, b) => {
+  const known = (v) => (v === TRUTHY ? undefined : v);
+  const equal = (left, right) => {
+    const a = known(left), b = known(right);
     for (const [x, y] of [[a, b], [b, a]]) if (x !== null && typeof x === 'object') return typeof y === 'string' && !y.toLowerCase().startsWith(x.prefix) ? false : undefined;
     return a === undefined || b === undefined ? undefined : String(a).toLowerCase() === String(b).toLowerCase();
   };
@@ -170,7 +173,7 @@ function conditionUnder(condition, event) {
       const args = [];
       while (peek() !== ')') { args.push(or()); if (peek() === ',') take(); else if (peek() !== ')') bad(); }
       take();
-      const [x, p] = args;
+      const [x, p] = args.map(known);
       if (t !== 'startsWith' || typeof p !== 'string' || x === undefined) return undefined;
       const want = p.toLowerCase(); // GitHub compares strings ignoring case
       if (typeof x !== 'object') return String(x).toLowerCase().startsWith(want);
@@ -205,7 +208,7 @@ function conditionUnder(condition, event) {
     while (peek() === '||') {
       take();
       const r = and();
-      v = truth(v) ? v : truth(v) === false ? r : undefined;
+      v = truth(v) ? v : truth(v) === false ? r : truth(r) ? TRUTHY : undefined;
     }
     return v;
   };
