@@ -325,8 +325,8 @@ reader uses); state in both placements for one ticket is refused (`state_placeme
 placement under the common run-directory lock and refuses (`state_exists`) when the ticket already has a state in the
 other placement in ANY worktree. A durable run records the worktree that started it: every command except `status`,
 `archive` and `reconcile --deadlines` is refused from another worktree (`worktree_mismatch`, before anything is observed or
-written); `archive --retire true` is allowed from another worktree only once the owning worktree no longer exists (and then
-observes no plan); `reconcile --deadlines` from another worktree never observes the caller's plan and records no result
+written); `archive --retire true` is allowed from another worktree only once the owning worktree no longer exists and the run's
+observation is complete (it then observes no plan; otherwise `retire_unobserved`); `reconcile --deadlines` from another worktree never observes the caller's plan and records no result
 against the caller's tree. Recovery in a durable run (resume, a later gate, the sweep) signals only a positively verified
 group (leader alive with the recorded start time); otherwise the attempt stays `unknown` with its locks
 (`quiescence_unknown`), including a dead leader whose group still has members, which then needs ending by hand. Start
@@ -972,9 +972,11 @@ B12, owner decision: flag, do not fail). The attempt's outcome is decided exactl
 flag; workers, RED, proof and unit-check runners carry it on their attempt envelope, and
 `status`/`eval` list them as `truncated_outputs` (`{attempt_id, kind, node, stdout_bytes}`). The state commit refuses (`unquiesced_exit`) to persist a terminal attempt that did not pass through it;
 a state file written before that rule is refused at load (`legacy_state`; it is never deleted:
-`archive --retire true` moves it whole into the archive once the process group of every attempt it
-names is proven gone (a recorded process group that no longer exists; anything else leaves it as it
-is), and a new run of the same approved plan adopts its work with `adopt --from <archive>`). Retries cover only spawn failures and provider errors with proven
+`archive --retire true` first refuses unless the process group of every attempt it names, and of each
+of its attempts in a live status, is proven gone (a recorded process group the probe definitely finds
+gone; anything else leaves it as it is), then copies the files out untouched (`original`), then makes
+the retire archive and moves the state into it; a new run of the same approved plan adopts its work
+with `adopt --from <archive>`). Retries cover only spawn failures and provider errors with proven
 quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
 attempt is ever ended by elapsed time).
 
@@ -1029,10 +1031,14 @@ live `attempts/` into `<archive>/retired/attempts/` before any engine file. Rete
 raw stdout (`.out`), which may contain secrets; they stay under the git common dir (never committed) until removed by hand,
 like the rest of the archive. `usage.jsonl` is copied as it stands: run `archive` when nothing is dispatching or importing usage,
 or its last line may be a partial record (the manifest hashes the copy, not a repaired file).
-`archive --retire true` (S-13a) is the one exception to "changes nothing": after the copy it refuses while any attempt is
-live or not proven quiescent (`retire_live_attempts`) or when the live bytes differ from the archived copy (`retire_mismatch`),
-first finishes the RUN-STATE authority observation of the live state and persists it (a crash after a quiescent commit and
-before a command's final observation leaves lines unclassified), copies, writes `<archive>/retired/retire.json` (run, final
+`archive --retire true` (S-13a) is the one exception to "changes nothing". In order: it refuses, before anything is copied or
+written, while any attempt is live or not proven quiescent (`retire_live_attempts`; ASTF-173: an attempt of a `legacy_state` is
+quiescent once its recorded process group is proven gone, recorded as `legacy_quiesced` in `retire.json`), and from another
+worktree while the RUN-STATE observation is not complete (`retire_unobserved`: add the worktree again at its recorded path and
+retire from there); then it copies the files out untouched (`original`, a plain archive of the original bytes); then it
+finishes the RUN-STATE authority observation of the live state and persists it (a crash after a quiescent commit and before a
+command's final observation leaves lines unclassified), makes the retire archive (refused when the live bytes differ from it:
+`retire_mismatch`), writes `<archive>/retired/retire.json` (run, final
 seq, state digest, whether an authority record existed), then RENAMES (never deletes) the live engine log, usage ledger and
 state, the state last, into `<archive>/retired/`, so a new run of the ticket can `init`. A crash between renames leaves the state live; `archive --retire true` again completes it.
 

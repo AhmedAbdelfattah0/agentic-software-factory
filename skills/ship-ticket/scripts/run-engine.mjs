@@ -975,6 +975,13 @@ export async function archive(ctx) {
     const foreign = foreignWorktree(raw, ctx.repoRoot);
     if (foreign && ctx.retire && existsSync(raw.durable.worktree))
       throw coded('worktree_mismatch', `engine state of ${ctx.ticket} belongs to the worktree ${raw.durable.worktree}, not ${ctx.repoRoot}; retire it from there`);
+    // ASTF-173: from another worktree nothing is observed, so a state whose RUN-STATE observation is not complete (attempts beyond
+    // `authority.through`) would be archived unobserved: every later line, a new run's START included, would read as one an attempt
+    // could have written, and the work could never be adopted. Refused before anything is copied or written, naming what works.
+    if (foreign && ctx.retire && !(isObj(raw.authority) && raw.authority.through === (raw.attempts ?? []).length))
+      throw coded('retire_unobserved', `the RUN-STATE observation of ${ctx.ticket} run ${runId} is not complete and its worktree ${raw.durable.worktree} is gone, `
+        + 'so retiring it from here would leave its work unadoptable; nothing was changed. Add the worktree again at that path on the run\'s branch '
+        + `(git worktree prune; git worktree add ${raw.durable.worktree} <branch>) and retire from there, before any new START is appended`);
     // ASTF-173: an attempt an engine before quiescence tracking left (legacy_state) is retired once its process group is proven gone
     // ASTF-173: a legacy proof is made by the strict probe (only a definite ESRCH is gone; a test injects ctx.groupAlive)
     const legacy = ctx.retire ? legacyQuiescence(raw, ctx.groupAlive ?? groupGoneProbe) : null;

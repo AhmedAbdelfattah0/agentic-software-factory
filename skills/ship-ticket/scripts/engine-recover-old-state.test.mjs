@@ -8,11 +8,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { fixture, POSIX, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import { archiveRoot } from './engine-adopt.mjs';
+import { enginePaths } from './lib/run-placement.mjs';
 import { singleManifest } from './wave.mjs';
 import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -200,4 +201,51 @@ test('ASTF-173 C4: a run already parked on dag_mismatch (its DAG unreadable) con
   for (let i = 0; i < 8 && fx.readState().nodes.b.state !== 'done'; i++) out = await tick();
   const S = fx.readState();
   assert.deepEqual([S.nodes.a.state, S.nodes.b.state], ['done', 'done'], JSON.stringify({ out, judgments: S.judgments }));
+});
+
+test('ASTF-173 a legacy run whose worktree is gone: retiring it from another worktree is refused before anything is written (it could not be observed); retired from its worktree added again at the recorded path, a new run adopts its work', { skip: SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, ...TWO });
+  const git = (cwd, ...a) => { const r = spawn('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], cwd); assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`); return r.stdout; };
+  const eng = (repo, runId, ...a) => {
+    const r = spawnSync(process.execPath, [join(import.meta.dirname, 'run-engine.mjs'), ...a, '--repo', repo, '--ticket', 'T-1', '--run-id', runId], { env: fx.env, encoding: 'utf8' });
+    let out = null; try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+    return { status: r.status, out, stderr: r.stderr, stdout: r.stdout };
+  };
+  const wt = join(fx.root, 'wt-T-1'), plan = join(wt, '.specs', 'plans', 'T-1.md');
+  git(fx.repo, 'worktree', 'add', '-q', '-b', 'feature/T-1', wt, 'HEAD');
+  mkdirSync(join(wt, '.specs', 'plans'), { recursive: true });
+  writeFileSync(plan, readFileSync(fx.planFile));
+  git(wt, 'add', '.specs'); git(wt, 'commit', '-q', '-m', 'plan');
+  ok(eng(wt, 'run-1', 'init', '--dag', fx.dagFile));
+  ok(eng(wt, 'run-1', 'drive', '--until', 'a'));
+  git(wt, 'add', 'src'); git(wt, 'commit', '-q', '-m', 'node a');
+  // the legacy shape: an attempt without `quiesced`, and a `running` attempt beyond the observed point whose group is gone
+  const c = spawnChild(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
+  await new Promise((r) => { c.once('exit', r); process.kill(-c.pid, 'SIGKILL'); });
+  const stateFile = enginePaths(wt, 'T-1').state;
+  const S0 = JSON.parse(readFileSync(stateFile, 'utf8'));
+  for (const a of S0.attempts) delete a.quiesced;
+  S0.attempts.push({ ...structuredClone(S0.attempts[0]), attempt_id: 'att-live', node: 'b', status: 'running', pid: c.pid, pgid: c.pid });
+  S0.nodes.b.state = 'running';
+  writeFileSync(stateFile, JSON.stringify(S0));
+  assert.ok(S0.attempts.length > S0.authority.through, 'the observation is not complete');
+  git(fx.repo, 'worktree', 'remove', '--force', wt);
+  const before = readFileSync(stateFile);
+  // from the surviving worktree: refused first, naming the way that works; nothing copied or written
+  const foreign = eng(fx.repo, 'run-1', 'archive', '--retire', 'true');
+  assert.equal(foreign.status, 1, foreign.stdout + foreign.stderr);
+  assert.match(foreign.stderr, /retire_unobserved: .*git worktree add .*wt-T-1/);
+  assert.deepEqual(readFileSync(stateFile), before);
+  assert.deepEqual(runDirs(fx), [], 'no archive was made');
+  // the working action: the worktree added again at its recorded path, retire from there, then the new run's START, init, adopt
+  git(fx.repo, 'worktree', 'prune');
+  git(fx.repo, 'worktree', 'add', '-q', wt, 'feature/T-1');
+  const retired = eng(wt, 'run-1', 'archive', '--retire', 'true');
+  ok(retired);
+  assert.deepEqual(readFileSync(join(retired.out.original, 'state.json')), before, 'the untouched copy');
+  writeFileSync(plan, readFileSync(plan, 'utf8').replace(END, JSON.stringify({ run_id: 'run-2', event: 'START', timestamp: '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(readFileSync(plan, 'utf8')) }) + '\n' + END));
+  ok(eng(wt, 'run-2', 'init', '--dag', fx.dagFile));
+  const adopted = eng(wt, 'run-2', 'adopt', '--from', retired.out.archive);
+  ok(adopted);
+  assert.deepEqual(adopted.out.adoption.adopted, ['a']);
 });
