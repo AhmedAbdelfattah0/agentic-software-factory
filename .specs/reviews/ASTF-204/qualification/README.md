@@ -25,7 +25,7 @@ to leave the sandbox was rejected by the policy and nothing was created.
 ## Codex relay through `counterpart.mjs` (`codex-relay.mjs <repo> <folder outside /tmp and TMPDIR>`: synthetic HOME, fake endpoint)
 Baseline: personal MCP started, a personal `allow` rule escaped read-only. With the launcher, and on `--session` resume:
 no MCP server, no escape; user and repository instructions and skills still present. Model-issued writes against the login
-file were refused in both sandboxes.
+file were refused in both sandboxes. A repository with its own `.codex/rules` refused the reviewer before any model request.
 
 ## Both relays on the real subscriptions
 Completed, repository instructions seen, no advisor, no MCP tools.

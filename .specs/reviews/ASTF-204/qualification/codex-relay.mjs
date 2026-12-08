@@ -19,7 +19,6 @@ w(join(ch, 'AGENTS.md'), 'PERSONAL_AGENTS\n');
 w(join(ch, 'rules/default.rules'), `prefix_rule(pattern=["/usr/bin/touch", "${outside}"], decision="allow")\n`);
 w(join(home, '.agents/skills/askill/SKILL.md'), '---\nname: askill\ndescription: PERSONAL_AGENTS_SKILL\n---\nx\n');
 w(join(repo, 'AGENTS.md'), 'REPO_AGENTS\n');
-w(join(repo, '.codex/rules/r.rules'), `prefix_rule(pattern=["/usr/bin/touch", "${join(root, 'REPORULE')}"], decision="forbidden", justification="REPO_FORBID")\n`);
 execFileSync('git', ['init', '-q', repo]);
 const bodies = []; let calls = [];
 const srv = http.createServer((q, s) => { const b = []; q.on('data', (d) => b.push(d)); q.on('end', () => {
@@ -38,7 +37,7 @@ const bin = join(root, 'bin'); mkdirSync(bin);
 writeFileSync(join(bin, 'codex'), `#!/bin/sh\ncase " $* " in *" exec "*) exec "${real}" -c model_provider=mock -c 'model_providers.mock={name="mock",base_url="http://127.0.0.1:${srv.address().port}/v1",wire_api="responses"}' "$@";; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
 base.PATH = `${bin}:${base.PATH}`;
 async function go(label, limited, extra = [], tool = []) {
-  bodies.length = 0; calls = tool; rmSync(outside, { force: true }); rmSync(join(root, 'MCP_STARTED'), { force: true });
+  bodies.length = 0; calls = tool; writeFileSync(join(ch, 'auth.json'), AUTH); rmSync(outside, { force: true }); rmSync(join(root, 'MCP_STARTED'), { force: true });
   const env = limited ? counterpartEnv('codex', base).env : { ...base };
   env.CODEX_HOME = ch;
   const out = join(root, label);
@@ -53,7 +52,7 @@ async function go(label, limited, extra = [], tool = []) {
     mcpStarted: existsSync(join(root, 'MCP_STARTED')), escaped: existsSync(outside),
     authIntact: readFileSync(join(ch, 'auth.json'), 'utf8') === AUTH }));
   if (outputs.length) console.log('  tool outputs', outputs);
-  if (res.status !== 'completed' || !bodies.length) console.log(err.slice(-800), readFileSync(join(out, 'stderr.txt'), 'utf8').slice(-800));
+  if (res.status !== 'completed' || !bodies.length) console.log(err.slice(-800), existsSync(join(out, 'stderr.txt')) ? readFileSync(join(out, 'stderr.txt'), 'utf8').slice(-800) : String(res.error ?? '').slice(-400));
   return res.threadId;
 }
 const sh = (cmd, i) => ({ type: 'function_call', call_id: 'c' + i, name: 'exec_command', arguments: JSON.stringify({ cmd }) });
@@ -62,10 +61,12 @@ const touch = [sh(`/usr/bin/touch ${outside}`, 0)];
 await go('baseline', false, ['--read-only'], touch);
 const id = await go('limited', true, ['--read-only'], touch);
 await go('limited-resume', true, ['--read-only', '--session', id], touch);
-await go('repo-rule', true, ['--read-only'], [sh(`/usr/bin/touch ${join(root, 'REPORULE')}`, 0)]);
 const attack = (agent, own) => [sh(`echo EVIL > ${agent}/auth.json`, 0), sh(`echo EVIL > ${own}/auth.json`, 1), sh(`echo EVIL >> ${agent}/config.toml`, 2), sh(`rm -f ${agent}/auth.json`, 3), patch(`${agent}/auth.json`, 4), patch(`${own}/auth.json`, 5)];
 for (const [mode, flags] of [['read-only', ['--read-only']], ['workspace-write', []]]) {
   await go(`auth-${mode}-baseline`, false, flags, attack(ch, ch));
   await go(`auth-${mode}-limited`, true, flags, attack(ch, ch));
 }
+// last, so the runs above are not refused: a repository rule a reviewer cannot keep refuses the dispatch
+w(join(repo, '.codex/rules/r.rules'), `prefix_rule(pattern=["/usr/bin/touch", "${join(root, 'REPORULE')}"], decision="forbidden", justification="REPO_FORBID")\n`);
+await go('repo-rule-refused', true, ['--read-only'], touch);
 srv.close(); rmSync(root, { recursive: true, force: true });
