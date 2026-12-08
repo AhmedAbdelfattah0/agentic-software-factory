@@ -84,7 +84,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs, sink = null) {
   try {
     // forensic: false -> the launcher never writes the `.out` copy (a secrets scanner echoes the secret), so no refusal,
     // crash or interruption can leave scanner output on disk; the decision reads only the in-memory frame.
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, diagnostics: true, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
     await E.commit();
@@ -242,20 +242,32 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
   return rec;
 }
 
+// What differs between two runs of the same failure: times, durations, addresses, generated ids, temp paths, source positions.
+const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.]+(Z|[+-]\d\d:?\d\d)?/g, '#time'], [/\b\d\d:\d\d:\d\d(\.\d+)?\b/g, '#time'],
+  [/duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|µs|ns|s|sec|secs|seconds|m|min)\b/g, '#dur'], [/0x[0-9a-f]+|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{13,}\b|\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,}\b|\b1\d{9}(\d{3})?\b/gi, '#id'],
+  [/(\/private)?\/(tmp|var\/folders)\/\S+|\b[A-Z]:\\\S*\\Temp\\\S+/g, '#tmp'], [/(\.[a-z]\w{0,4}|<\w+>|\w*file|localhost|\d+\.\d+\.\d+\.\d+|\[::1?\]):\d+(:\d+)?\b/gi, '$1:#'], [/:\d+:\d+\b|\bline \d+/gi, ':#'],
+  [/(\.[a-z]\w{0,4})\(\d+,\d+\)/gi, '$1(#)'], [/^\s*\d+:\d+(?=\s)/, '#:#'], [/^(\s*(?:not )?ok) \d+/, '$1'], [/\b\d+ (passed|passing|skipped|total)\b/g, '# $1'], [/\b(pid|port|seed)([ =:]+)\d+/gi, '$1$2#']];
+const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:|\bactual:|\bgot\b.*\bwant\b|assert|expected|exception|panic|traceback/i;
+/**
+ * ASTF-126 (BRD 12.11, 17.4): the identity of WHAT a failing check reported: its failure lines (every line when none looks like one),
+ * incidental differences removed, order and repetition ignored, as one short digest per line (at most 500). Only digests are kept: no
+ * output text reaches state, logs or reports.
+ */
+export function failureSignature(text, repoRoot) {
+  const lines = String(text).split(repoRoot).join('.').split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const failures = lines.filter((l) => FAILURE_LINE.test(l));
+  return lines.length ? [...new Set((failures.length ? failures : lines).map((l) => sha(l).slice(-16)))].sort().slice(0, 500).join(' ') : null;
+}
 /**
  * B59: THE write site of an attempt's failure. Called with the raw result before the runner is retired (so no later refusal,
  * judgment or crash can come first), it adds the row to the run's record (`sink.rec`, opened on the first failure) and commits.
  * A pass writes nothing. 'infrastructure': nothing was verified (a spawn error, or a typed refusal before the launcher started).
  */
-const TIMING = /duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|s|sec|seconds)\b|\d{4}-\d\d-\d\dT[\d:.]+Z?/g;
 export async function recordResult(E, sink, name, a, result) {
   if (!result || (result.exitCode === 0 && !result.timedOut)) return;
   const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined) || typeof result.spawn_error === 'string';
   // ASTF-126: what the check reported, repository path ignored: the evidence of whether a correction changed anything
-  // only timings are ignored: a count that falls ("4 tests failed" -> "3") is progress
-  // stdout only (the runner discards stderr); a silent check leaves no evidence
-  const said = String(result.stdout ?? '').trim();
-  const output = said ? sha(said.split(E.ctx.repoRoot).join('.').replace(TIMING, '#')) : null;
+  const output = failureSignature(`${result.stdout ?? ''}\n${result.diagnostics ?? ''}`, E.ctx.repoRoot);
   sink.rec = recordProofFailure(E, sink.rec, [{ name, ...(output ? { output } : {}), exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
     ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.spawn_error ? { spawn_error: result.spawn_error } : {}), attempt_id: a.attempt_id,
     class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);

@@ -1328,6 +1328,100 @@ test('ASTF-126: one check whose report keeps improving is never stopped as no pr
   assert.equal(w.fx.readState().deviations.length, 5);
 });
 
+test('ASTF-126: incidental differences are not progress; real failure differences are', async () => {
+  const { failureSignature } = await import('./engine-prove.mjs');
+  const sig = (s) => failureSignature(s, '/repo');
+  const same = {
+    time: ['error at 2026-01-02T03:04:05.123Z', 'error at 2027-11-12T13:14:15.999Z'],
+    duration: ['✕ adds (3 ms) failed', '✕ adds (41 ms) failed'],
+    order: ['error one\nerror two', 'error two\nerror one'],
+    id: ['error run 3fa9c1d2 of 1700000000123', 'error run 99bc01aa of 1700000999999'],
+    uuid: ['error 123e4567-e89b-12d3-a456-426614174000', 'error 00000000-1111-2222-3333-444444444444'],
+    temp: ['error in /var/folders/ab/T/x-1/f', 'error in /var/folders/cd/T/y-2/f'],
+    position: ['Error at /repo/a.js:3:5', 'Error at /repo/a.js:41:9'],
+    tsc: ['a.ts(12,5): error TS2322', 'a.ts(40,9): error TS2322'],
+    eslint: ['  12:5  error  no-unused', '  14:7  error  no-unused'],
+    ordinal: ['not ok 3 - adds', 'not ok 5 - adds'],
+    passed: ['Tests: 1 failed, 3 passed, 4 total', 'Tests: 1 failed, 4 passed, 5 total'],
+    port: ['error: connect ECONNREFUSED 127.0.0.1:49152', 'error: connect ECONNREFUSED 127.0.0.1:51877'],
+    makefile: ['Makefile:12: error', 'Makefile:40: error'],
+    extra: ['error: boom', 'error: boom\nstarting server\ncache warmed'],
+  };
+  for (const [name, [a, b]] of Object.entries(same)) assert.equal(sig(a), sig(b), name);
+  const changed = {
+    'jest test': ['FAIL a\n  ● math › adds', 'FAIL a\n  ● math › subtracts'],
+    'jest received': ['FAIL a\n Received: 1', 'FAIL a\n Received: 3'],
+    'go got': ['--- FAIL: TestX\n x_test.go:12: got 1, want 2', '--- FAIL: TestX\n x_test.go:12: got 3, want 2'],
+    'tap actual': ['not ok 1 - a\n  actual: 1', 'not ok 1 - a\n  actual: 3'],
+    'json value': ['error {"status":200}', 'error {"status":500}'],
+    'large number': ['expected 1000000 rows: error', 'expected 2000000 rows: error'],
+  };
+  for (const [name, [a, b]] of Object.entries(changed)) assert.notEqual(sig(a), sig(b), name);
+  assert.equal(sig(' \n'), null, 'a silent check');
+});
+
+/** Drive a one-node run whose n-th correction writes `next(n)`, to review or Block (at most `cap` corrections). */
+async function corrections(t, script, next, { cap = 8 } = {}) {
+  const built = { a: { write: { 'src/a.txt': next(0) } } };
+  const w = await defaultRun(t, built, { testCommands: { proof: { cmd: process.execPath, args: ['-e', `const s = require("node:fs").readFileSync("src/a.txt", "utf8"); ${script}`] } } });
+  // the behaviour of correction n is set when n-1 are recorded, before its dispatch or after its record
+  const step = (journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': next(Math.max(n, 1)) } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'] || n > cap;
+  };
+  for (let i = 0; i < 3 && !w.fx.readState().review_chain?.length && !w.Jd()?.blocked?.['T-1']; i++) await w.drive(step);
+  return { ...w, S: w.fx.readState(), code: w.Jd().blocked?.['T-1']?.code };
+}
+
+test('ASTF-126 supervised: output that differs only incidentally Blocks as no progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const r = await corrections(t, 'const x = Math.random(); console.log("log " + x); const l = ["not ok " + (1 + (x * 9 | 0)) + " - adds (" + (x * 99 | 0) + " ms)", "Error at " + process.cwd() + "/src/a.txt:" + (x * 99 | 0) + " " + new Date().toISOString()]; console.log((x > 0.5 ? l.reverse() : l).join("\\n")); process.exit(1)', (n) => `v${n}`);
+  assert.deepEqual([r.code, r.S.deviations.length], ['proof_correction_no_progress', 3]);
+});
+
+test('ASTF-126 supervised: a failure that changes only on stderr is progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const names = ['adds', 'subtracts', 'divides', 'rounds', 'parses'];
+  const r = await corrections(t, 'if (s === "fixed") process.exit(0); console.error("FAIL a.test.js\\n  ● math › " + s); process.exit(1)', (n) => names[n] ?? 'fixed');
+  assert.deepEqual([r.code, r.S.deviations.length, !!r.S.review_chain?.length], [undefined, 5, true]);
+});
+
+test('ASTF-126 supervised: a silent failing check reaches the blocker', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const r = await corrections(t, 'process.exit(1)', (n) => `v${n}`);
+  assert.deepEqual([r.code, r.S.deviations.length], ['proof_correction_no_progress', 3]);
+});
+
+test('ASTF-126 supervised: A, A, A, A+B: adding a failure to an unchanged one is not progress, so it Blocks', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const reports = ['A', 'A', 'A', 'A+B'];
+  const r = await corrections(t, 'for (const x of s.split("#")[0].split("+")) console.log("error " + x); process.exit(1)', (n) => `${reports[n] ?? 'A'}#${n}`);
+  assert.deepEqual([r.code, r.S.deviations.length, r.S.proof_failures.length], ['proof_correction_no_progress', 3, 4]);
+});
+
+test('ASTF-126 supervised: stderr text reaches no file and no Block reason', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const token = 'sk-planted-' + 'f00dfeedbeef';
+  const r = await corrections(t, `console.error("Error: auth failed for " + Buffer.from("${Buffer.from(token).toString('hex')}", "hex")); process.exit(1)`, (n) => `v${n}`);
+  assert.equal(r.code, 'proof_correction_no_progress');
+  const { failureSignature } = await import('./engine-prove.mjs');
+  assert.equal(r.S.proof_failures[0].failed[0].output, failureSignature(`Error: auth failed for ${token}`, r.fx.repo), 'the engine did read it');
+  const files = readdirSync(r.fx.root, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath ?? e.path, e.name));
+  for (const want of ['journal.json', '.envelope.json', 'T-1.md', '.brief.md']) assert.ok(files.some((f) => f.endsWith(want)), `scan covers ${want}`);
+  assert.deepEqual(files.filter((f) => readFileSync(f).includes(token)), []);
+  assert.ok(files.some((f) => readFileSync(f).includes(r.S.proof_failures[0].failed[0].output)), 'the scan covers the state');
+  assert.ok(!J(r.Jd()).includes(token));
+});
+
+test('ASTF-126: a report that only gains lines, none of them failure-looking, is not progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const s = require("node:fs").readFileSync("src/a.txt", "utf8"); if (s === "fixed") process.exit(0); console.log(s); process.exit(1)'] } };
+  const built = { a: { write: { 'src/a.txt': 'widget is wrong' } } };
+  const w = await defaultRun(t, built, { testCommands });
+  await w.drive((journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': ['widget is wrong', ...Array.from({ length: n + 1 }, (_, i) => `note ${'x'.repeat(i + 1)}`)].join('\n') } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+  });
+  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  assert.equal(w.fx.readState().deviations.length, 3);
+});
+
 test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by a technical deviation, not parked', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const fs = require("node:fs"); process.exit(fs.existsSync("../strict") && !fs.readFileSync("src/a.txt", "utf8").includes("fixed") ? 1 : 0)'] } };
   const w = await defaultRun(t, { a: { write: { 'src/a.txt': 'a1' } }, unknown: { write: { 'src/a.txt': 'fixed' } } }, { testCommands });

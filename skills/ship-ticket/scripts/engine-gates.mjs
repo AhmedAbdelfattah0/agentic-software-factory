@@ -395,7 +395,7 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
     const args = c.evidence ? (c.args ?? []).filter(x => x !== '{files}').map(x => x.replace('{report}', REPORT_FD)) : c.args ?? [];
     let result;
     try {
-      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: (resolved && Object.hasOwn(resolved, name) ? resolved[name] : null) ?? c.cmd, args }, env: proofEnv(E.ctx.env ?? process.env), // B02: the digested environment
+      const launch = await run({ attempt_id: a.attempt_id, command: { cmd: (resolved && Object.hasOwn(resolved, name) ? resolved[name] : null) ?? c.cmd, args }, env: proofEnv(E.ctx.env ?? process.env), diagnostics: true, // B02: the digested environment
         ...(c.evidence ? { report: true } : {}) }); // D10: no time limit
       Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
       armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)

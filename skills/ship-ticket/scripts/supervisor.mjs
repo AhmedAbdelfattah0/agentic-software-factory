@@ -1162,13 +1162,19 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   const id = `${f.id}-${node}`;
   // BRD 12.8-12.10: the third failure of the same checks asks for a root cause and a different approach
   const again = failures.filter((r) => r !== f && r.failed.some((x) => names.includes(x.name))).length;
-  // BRD 12.12, 17.4: no further cycle once EVERY node has had its root-cause correction and the same checks still fail
-  // with the same report (a different failing set or report is progress; with no report there is no evidence, so it continues)
-  const checks = (r) => [...new Set(r.failed.filter((x) => x.class === 'verification').map((x) => `${x.name} ${x.output ?? ''}`))].sort().join('\n');
-  // only the current chain counts: an ACCEPTED proof ends it (passing commands alone do not: an early check or control may still fail)
+  // BRD 12.8-12.12, 17.4: a failure is progress when something every earlier report of this chain (since the last ACCEPTED proof) said
+  // is gone: a repeated report, or one that only ADDS to an earlier one, is not. The rounds without progress get the root cause and a
+  // stronger model; once every node has had such a round, no safe recovery remains. No cap on rounds that make progress.
+  const said = (r) => new Set(r.failed.filter((x) => x.class === 'verification').flatMap((x) => [x.name, ...(x.output?.split(' ') ?? []).map((l) => `${x.name} ${l}`)]));
   const passedAt = (S.events ?? []).findLast((e) => e.type === 'GATE' && e.ok && (e.gate === 'prove' || e.gate === 'ship-ready'))?.seq ?? 0;
-  const reported = f.failed.every((x) => x.class !== 'verification' || x.output);
-  if (reported && failures.filter((r) => r.seq > passedAt && checks(r) === checks(f)).length >= 3 + Object.keys(S.nodes).length) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')} still fail with the same output after a root-cause correction of every node: the failure is not resolved by changing the code this way (proof failure ${f.id})`) };
+  const seen = [];
+  let stalled = 0;
+  for (const r of failures.filter((x) => x.seq > passedAt && x.failed.some((y) => y.class === 'verification'))) {
+    const now = said(r);
+    stalled = seen.some((old) => [...old].every((i) => now.has(i))) ? stalled + 1 : 0;
+    seen.push(now);
+  }
+  if (stalled >= 2 + Object.keys(S.nodes).length) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
   return factoryDeviation(J, ctx, t, S, id, node, `The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 ? `These checks have now failed ${again + 1} times: state the root cause first and change the approach.\n` : ''}`,
     `pre-review proof failed: ${names.join(', ')}`);
