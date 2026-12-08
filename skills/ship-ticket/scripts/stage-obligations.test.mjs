@@ -287,6 +287,8 @@ test('[ASTF-151] only a condition that surely keeps a job off pull requests make
   assert.equal(availabilityRefusal({ ...policy, rows: [{ id: 'R1', check: 'Browser (chromium)' }] }, fx.repo)?.code, 'stage_deferral_invalid', 'a matrix leg');
   assert.equal(availabilityRefusal(policy, fx.repo, { merge_base: '0'.repeat(40) })?.code, 'stage_availability_unreadable', 'an unreadable base is never absent');
   assert.equal(run("!(success() && github.event_name == 'push')"), 'stage_deferral_invalid');
+  for (const c of ["github.event_name == 'push'\n      || github.event_name == 'pull_request'", "startsWith(github.head_ref || github.ref, 'release/')", "startsWith(github.ref, 'refs/PULL/')"])
+    assert.equal(run(c), 'stage_deferral_invalid', c);
   assert.equal(run(">-2\n      github.event_name == 'push'"), null);
   workflow(fx, "on: pull_request_target\njobs:\n  e2e:\n    if: github.ref == 'refs/heads/main'\n    environment: staging\n");
   assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_deferral_invalid', 'the ref of pull_request_target is the target branch');

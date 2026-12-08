@@ -157,7 +157,7 @@ function conditionUnder(condition, event) {
   const bad = () => { throw new Error('unparsed'); };
   const truth = (v) => (v === undefined ? undefined : typeof v === 'object' ? true : Boolean(v));
   const equal = (a, b) => {
-    for (const [x, y] of [[a, b], [b, a]]) if (x !== null && typeof x === 'object') return typeof y === 'string' && !y.startsWith(x.prefix) ? false : undefined;
+    for (const [x, y] of [[a, b], [b, a]]) if (x !== null && typeof x === 'object') return typeof y === 'string' && !y.toLowerCase().startsWith(x.prefix) ? false : undefined;
     return a === undefined || b === undefined ? undefined : String(a).toLowerCase() === String(b).toLowerCase();
   };
   const value = () => {
@@ -172,8 +172,9 @@ function conditionUnder(condition, event) {
       take();
       const [x, p] = args;
       if (t !== 'startsWith' || typeof p !== 'string' || x === undefined) return undefined;
-      if (typeof x === 'string') return x.startsWith(p);
-      return x.prefix && x.prefix.startsWith(p) ? true : p.startsWith(x.prefix) ? undefined : false;
+      const want = p.toLowerCase(); // GitHub compares strings ignoring case
+      if (typeof x !== 'object') return String(x).toLowerCase().startsWith(want);
+      return x.prefix.startsWith(want) ? true : want.startsWith(x.prefix) ? undefined : false;
     }
     if (t === 'true' || t === 'false') return t === 'true';
     if (t === 'github.event_name') return event;
@@ -189,17 +190,25 @@ function conditionUnder(condition, event) {
     const op = take(), r = equal(a, not());
     return r === undefined || op === '==' ? r : !r;
   };
-  const chain = (next, op, decides) => () => {
-    let v = next();
-    while (peek() === op) {
+  // `&&` and `||` yield an OPERAND (GitHub's own rule), so `a.head_ref || github.ref` stays a value
+  const and = () => {
+    let v = compare();
+    while (peek() === '&&') {
       take();
-      const a = truth(v), b = truth(next());
-      v = a === decides || b === decides ? decides : a === undefined || b === undefined ? undefined : !decides;
+      const r = compare();
+      v = truth(v) === false || truth(r) === false ? false : truth(v) ? r : undefined;
     }
     return v;
   };
-  const and = chain(compare, '&&', false);
-  const or = chain(and, '||', true);
+  const or = () => {
+    let v = and();
+    while (peek() === '||') {
+      take();
+      const r = and();
+      v = truth(v) ? v : truth(v) === false ? r : undefined;
+    }
+    return v;
+  };
   try { const v = truth(or()); return i === tokens.length ? v : undefined; } catch { return undefined; }
 }
 // a later stage only when the condition is false for EVERY pre-merge event that starts its workflow
@@ -238,7 +247,7 @@ function jobsOf(lines) {
       const value = scalar(j.lines[at].replace(/^[^:]*:/, ''));
       const deeper = [];
       for (const l of j.lines.slice(at + 1)) { if (l.trim() && l.match(/^\s*/)[0].length <= child) break; deeper.push(l.trim()); }
-      return /^[>|][+\-0-9]*$/.test(value) || !value ? deeper.join(' ').trim() : value;
+      return [/^[>|][+\-0-9]*$/.test(value) ? '' : value, ...deeper].join(' ').trim(); // a plain scalar continues on deeper lines too
     };
     return { names: [j.id, field('name')].filter(Boolean), matrix: /^\s*matrix\s*:/m.test(j.lines.join('\n')), text: j.lines.join('\n'), inline: j.rest !== '', condition: field('if'), uses: field('uses') };
   });
