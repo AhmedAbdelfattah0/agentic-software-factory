@@ -1389,8 +1389,13 @@ provider facts, not token budgets.
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
   from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
   executable is found by walking PATH as the OS does (no PATH: unresolved) and fingerprinted by its path, physical
-  path and whole content, whatever its size; the default path runs the declared command (argv[0] unchanged), which
-  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit).
+  path and whole content, whatever its size (never its mtime), plus, for a `#!` script, its interpreter one level deep
+  (`env name` and `env -S name` resolved on PATH; an env assignment, any other option or a quoted name leaves it
+  unresolved); the default path runs the declared command (argv[0] unchanged), which
+  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit). With
+  `config.earlyChecks` each early check records its executable's fingerprint as it runs; a changed or missing one makes
+  REVIEW and ship-ready refuse `prove_required`, an unresolved one is proved again by ship-ready, and ship-ready's
+  post-run binding covers them too (ASTF-191).
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
   `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,

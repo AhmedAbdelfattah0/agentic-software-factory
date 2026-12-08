@@ -29,7 +29,7 @@ import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
+import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, earlyExe, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
@@ -593,6 +593,11 @@ async function shipReadyGate(E, input, candidate) {
     if (earlyChecksOn(S) && !sameBinding(inputsBefore, proofInputs(E, candidate))) { // a fresh run binds; only REUSE needs sameInputs
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
       return gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while the proof ran']);
+    }
+    const toolMoved = earlyChecksOn(S) ? earlyExe(E, S.early_checks).changed : []; // ASTF-191: ...and the early-check tools too
+    if (toolMoved.length) {
+      S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
+      return gateNo('proof_inputs_changed', [`the executable of early check(s) ${toolMoved.join(', ')} changed while the proof ran`]);
     }
     // S-28a Round 1: ...and the identity and the base must still hold: a proof command can re-point the remote or move the local
     // base, and no gate follows ship-ready, so they are read again before SHIP_READY binds them

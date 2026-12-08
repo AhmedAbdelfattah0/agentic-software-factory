@@ -14,7 +14,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync, chmodSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -204,6 +204,27 @@ test('B59 an early check that exits 1 and whose group cannot be proven gone keep
   assert.equal(r.code, 'quiescence_unknown', J(r));
   const rec = fx.readState().proof_failures?.[0];
   assert.deepEqual(rec?.failed.map(f => [f.name, f.class, f.exit_code]), [['early-check lint', 'verification', 1]], 'recorded before the judgment');
+});
+
+test('ASTF-191 REVIEW refuses a prove whose early-check executable changed since it ran, or that ran without a recorded identity; a byte-identical reinstall binds', { skip: WIN_SKIP }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { ...EARLY, testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
+  const tool = join(fx.root, 'lint.sh'), v1 = '#!/bin/sh\nexit 0\n';
+  writeFileSync(tool, v1); chmodSync(tool, 0o755);
+  declare(fx, [{ name: 'lint', kind: 'lint', cmd: [tool], files: false, timeout_ms: 30000 }]);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
+  const row = fx.readState().early_checks.checks[0];
+  assert.equal(row.cmd, tool); assert.match(row.exe, /^[0-9a-f]{64}$|^sha256:/, 'the identity is recorded when the check runs');
+  writeFileSync(tool, '#!/bin/sh\n# replaced\nexit 0\n');
+  const r = refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  assert.match(r.out.reasons.join(' '), /executable of early check\(s\) lint changed/);
+  ok(fx.gate('prove', {}), 'a fresh prove records the new identity');
+  fx.editState((S) => { S.early_checks.checks = S.early_checks.checks.map(({ exe, ...c }) => c); }); // a prove recorded before ASTF-191
+  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  ok(fx.gate('prove', {}), 'one fresh prove recovers it');
+  const bytes = readFileSync(tool);
+  rmSync(tool); writeFileSync(tool, bytes); chmodSync(tool, 0o755); utimesSync(tool, 1700000000, 1700000000); // reinstalled: same bytes, new mtime
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted', 'a byte-identical reinstall binds');
 });
 
 // ------------------------------------------------------------------ F4 + MINOR-5: no forensic copy; refusal unbinds and blocks
