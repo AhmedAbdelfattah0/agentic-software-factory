@@ -1,7 +1,7 @@
 /** ASTF-200: reading a reviewer's reply, and what of the person's own configuration reaches a routed agent. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { replyJson, agentJson } from './supervisor.mjs';
@@ -25,13 +25,12 @@ test('ASTF-200: an earlier message of a cut-off transcript is never the verdict'
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'out');
   writeFileSync(out, `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '{"outcome":"PASS"}' } })}\n`);
-  const envelope = join(dir, 'envelope');
-  const op = { route: { provider: 'codex' }, files: { out, envelope }, result: { outcome: 'ran' } };
-  writeFileSync(envelope, '{}');
-  assert.deepEqual(agentJson(op), { outcome: 'PASS' });
-  assert.equal(agentJson({ ...op, result: { outcome: 'ran', truncated: true } }), null, 'recorded');
-  writeFileSync(envelope, JSON.stringify({ truncated: true }));
-  assert.equal(agentJson(op), null, 'envelope');
+  const op = (result) => ({ route: { provider: 'codex' }, files: { out }, result: { outcome: 'ran', ...result } });
+  assert.deepEqual(agentJson(op({ truncated: false })), { outcome: 'PASS' });
+  assert.equal(agentJson(op({ truncated: true })), null);
+  appendFileSync(out, `${'x'.repeat(1024 * 1024)}\n`);
+  assert.deepEqual(agentJson(op({ truncated: false })), { outcome: 'PASS' }, 'a long complete transcript is read');
+  assert.equal(agentJson(op({})), null, 'recorded before the flag: a long one stays unread');
 });
 
 test('ASTF-200: a claude child loads no auto memory and keeps only the connection and authentication settings of the person', (t) => {

@@ -829,7 +829,7 @@ async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
 function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), ...(env.truncated ? { truncated: true } : {}), out: o.files.out };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), truncated: env.truncated === true, out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
@@ -1320,8 +1320,8 @@ export function replyJson(text) {
 }
 /** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
 const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
-/** Whether the launcher cut this op's output at its capture cap: as recorded, or as its own envelope says (an op recorded before the flag). */
-const cutOff = (o) => o.result?.truncated === true || readJsonFile(o.files.envelope)?.truncated === true;
+/** Whether the launcher cut this op's output at its capture cap, as recorded. One recorded before the flag keeps the old read limit. */
+const cutOff = (o) => o.result?.truncated ?? (o.result?.outcome === 'ran' && readText(o.files.out) === null);
 /** The final message of a finished agent op as JSON, or null. */
 export function agentJson(o) {
   if (cutOff(o)) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
