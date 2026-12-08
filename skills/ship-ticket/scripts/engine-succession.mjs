@@ -555,7 +555,7 @@ export const transitionPhase = (S) => (S.succession?.transition ? S.succession.t
 // The successor generation
 
 const KINDS = ['base', 'correction', 'mode'];
-const INPUT_KEYS = { base: ['kind', 'reason'], correction: ['kind', 'reason', 'paths'], mode: ['kind', 'reason', 'paths'] }; // ASTF-137: the RCA is not an input: the generation reads the engine's recorded RCA remedy (engine-rca.mjs)
+const INPUT_KEYS = { base: ['kind', 'reason'], correction: ['kind', 'reason', 'paths', 'candidate'], mode: ['kind', 'reason', 'paths', 'candidate'] }; // ASTF-137: the RCA is not an input: the generation reads the engine's recorded RCA remedy (engine-rca.mjs)
 
 /** The live base the run would pin now (re-read from the remote, hardened) or a refusal. */
 function nextPin(E) {
@@ -708,6 +708,8 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
   if (remedy?.refusal) return no(remedy.refusal.code, remedy.refusal.reasons);
   const t = plan(E, input.kind);
   if (!t.ok) return t;
+  // ASTF-203: a record that names the candidate it records (optional) is checked here, under the run lock: an edit since the caller planned is never recorded
+  if (input.candidate !== undefined && input.candidate !== t.new_candidate) return no('succession_candidate_moved', [`the record is of ${input.candidate}; the work tree is ${t.new_candidate}`]);
   // (F) and mode: the declared paths are exactly the changed paths. Every kind (a base move included): the candidate's own
   // changes stay inside the approved scope (some node's writes)
   const changed = t.candidate_delta.map(d => d.path);

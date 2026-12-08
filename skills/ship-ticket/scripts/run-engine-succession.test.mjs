@@ -189,6 +189,7 @@ test('P4-4 chmod after the freeze: no record -> refused; a mode record -> a reco
   refused(succeed(fx, {}), 'succession_record_missing');
   refused(succeed(fx, { kind: 'correction', reason: 'chmod', paths: ['src/impl.mjs'] }), 'succession_record_mismatch');
   refused(succeed(fx, { kind: 'mode', reason: 'chmod', paths: ['src/other.mjs'] }), 'succession_record_mismatch');
+  refused(succeed(fx, { kind: 'mode', reason: 'chmod', paths: ['src/impl.mjs'], candidate: '0'.repeat(64) }), 'succession_candidate_moved'); // ASTF-203: not the tree the caller named
   const g = succeed(fx, { kind: 'mode', reason: 'repair worker set the exec bit; recorded instead of an owner RETRY', paths: ['src/impl.mjs'] });
   ok(g);
   const gen = g.out.generation;
