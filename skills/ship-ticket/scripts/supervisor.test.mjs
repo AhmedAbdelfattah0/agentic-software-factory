@@ -2805,7 +2805,8 @@ test('ASTF-140: two clean reviews launch NO reconcile model (two launches, never
   const { dir } = cls140(t, {});
   const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
-  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
+  // the two legs launch concurrently, so their effect order is not fixed: exactly those two launches, in either order
+  assert.deepEqual(agentLegs(dir).sort(), ['primary:original', 'second:original']);
   assert.equal(J.ops['rtest:T1:review.reconcile:rx-1'], undefined, 'no reconcile op was ever created');
   assert.deepEqual(disputedIds(dir), []);
 });
