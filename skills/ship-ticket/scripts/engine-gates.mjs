@@ -24,6 +24,7 @@ import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } f
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
+import { securityOutcomes } from './engine-security-outcomes.mjs'; // ASTF-164
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
@@ -620,28 +621,32 @@ async function shipReadyGate(E, input, candidate) {
     return gateNo('proof_diagnosis_invalid', [...(v.ok ? [] : v.reasons), `proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : 'see the other reasons'})`],
       { judgment_point: true, ...(v.ok ? {} : { missing: v.missing }) }); // ASTF-124: an owed RED (red_missing) stays among the reasons
   }
+  // ASTF-164 (BRD 14.8, 19.7): every security subject's outcome on this candidate's proof, reported with a refusal and with SHIP_READY
+  const outcomesOf = () => (sec && E.S.local_proof?.candidate_id === candidate
+    ? securityOutcomes(E.S, { candidate, pairs: controlPairs(E, sec, candidate), specs: sec.events.pairs, dropped: sec.na }) : []);
   // ASTF-165 (BRD 14.8, 14.9): every mandatory check is verified by THIS proof or judged not applicable; the outcomes are kept
   const unchecked = v.ok ? checkUnprovenRefusal(S, S.local_proof) : null;
   if (unchecked) { // the supervisor routes it: the verification is made to run (a failed command is already a proof failure)
     recordPending(S, candidate, { kind: 'checks', categories: unverifiedChecks(unchecked.security_checks).map(c => c.category), unproven: unverifiedChecks(unchecked.security_checks).map(c => `${c.category} ${c.status}`) });
-    return unchecked;
+    return { ...unchecked, security_outcomes: outcomesOf() };
   }
   const unfixed = v.ok ? await examShipRefusal(E, candidate) : null; // ASTF-166
   if (unfixed) return unfixed;
   S = E.S;
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
   const exam = v.ok ? examSummary(S) : [];
+  const outcomes = outcomesOf();
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
   if (v.ok && S.ship_ready?.candidate_id !== candidate) {
     note(S, 'SHIP_READY', { candidate_id: candidate });
-    S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}) };
+    S.ship_ready = { candidate_id: candidate, seq: S.seq, ...(idShip ? { base: idShip.base } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}) };
     // PR-4b: each generation's SHIP_READY is its own event (a clean rebase keeps the candidate id); without succession the event is unchanged
     const gen = successionOn(S) && S.succession.g > 0 ? S.succession.g : null;
-    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}),
+    S.outbox.push({ run_id: S.run_id, event: 'SHIP_READY', event_id: 'ship-ready-' + candidate + (gen ? `-g${gen}` : ''), candidate_id: candidate, timestamp: new Date().toISOString(), ...(stage ?? {}), ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}),
       ...(successionOn(S) ? { generation: S.succession.g } : {}) });
   } else if (v.ok && idShip) S.ship_ready.base = idShip.base; // S-28a: a RETRY re-freeze of the same candidate moves the base of record
-  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
+  return { judgment_point: false, ...v, ...(checks.length ? { security_checks: checks } : {}), ...(exam.length ? { adversarial: exam } : {}), ...(outcomes.length ? { security_outcomes: outcomes } : {}), ...(stage ? { stage } : {}), ...(earlyChecksOn(S) ? { final_gates: 'required' } : {}), ...(obligations ? { obligations: { block_format: obligations.block_format, counts: obligations.counts,
     matrix_digest: obligations.matrix_digest, matrix: obligations.matrix } } : {}) };
 }
 

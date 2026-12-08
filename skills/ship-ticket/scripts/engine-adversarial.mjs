@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
-import { gateRed, specResults } from './gate.mjs';
+import { gateRed, specResults, omits } from './gate.mjs';
 import { note, estimateMs } from './engine-dag.mjs';
 import { retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { runnerDeps } from './engine-units.mjs';
@@ -88,6 +88,8 @@ export function examRefusal(S, root, input, rows) {
   const scenarios = rows.filter((r) => r.subject !== EFFECTIVENESS && want.includes(r.subject)); // an extra row never stands in for an owed one
   if (rows.some((r) => r.subject === EFFECTIVENESS && r.outcome === 'NOT_APPLICABLE') || scenarios.every((r) => r.outcome === 'NOT_APPLICABLE'))
     return missing('test-effectiveness is always applicable, and at least one scenario was examined');
+  const partial = rows.filter((r) => r.outcome === 'PASS' && omits(r)); // ASTF-164
+  if (partial.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${partial.map((r) => r.subject).join(', ')} PASS with a non-empty omitted[]: what was left out is not verified`]), subjects: partial.map((r) => r.subject) };
   const failed = rows.filter((r) => r.outcome === 'FAIL');
   const fixes = (input.reconciliation?.dispositions ?? []).filter((d) => d?.disposition === 'fix');
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))

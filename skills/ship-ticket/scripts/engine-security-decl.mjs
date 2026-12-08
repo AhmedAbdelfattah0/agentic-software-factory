@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { note, isObj, under, securityOn } from './engine-dag.mjs';
+import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
 const h = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
@@ -213,6 +214,8 @@ export function securityRowsRefusal(S, input, rows) {
   const got = rows.map(r => r.subject);
   const missing = want.filter(s => !got.includes(s)), unknown = got.filter(s => !want.includes(s)), dup = got.filter((s, i) => got.indexOf(s) !== i);
   if (missing.length || unknown.length || dup.length) return no('security_rows_missing', [`security_rows must name each subject exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
+  const partial = rows.filter(r => r.outcome === 'PASS' && omits(r)); // ASTF-164
+  if (partial.length) return no('security_rows_unbacked', [`security row(s) ${partial.map(r => r.subject).join(', ')} PASS with a non-empty omitted[]: what was left out is not verified`]);
   const omitted = rows.find(r => r.subject === 'omissions' && r.outcome === 'FAIL' && !(r.paths ?? []).length);
   if (omitted) return no('security_rows_missing', ['a FAIL omissions row names the undeclared boundary paths (paths)']);
   if (input.kind === 'confirmation') { // a FAILed classification or omission is routed (applySecurityRows, securityRequest); a FAILed surface has no route but the verdict
@@ -289,6 +292,40 @@ export function unjudgedRefusal(S) {
 
 // ---- the supervisor's read: what to record next ------------------------------------------------------------------------
 
+/**
+ * ASTF-164 (BRD 14.8, 14.9): the security rows of a proof failure ('control <boundary>:<control>', 'check <category>', or the
+ * command that is a check's source): mandatory evidence that is Failed or Not Verified.
+ */
+export function securityFailures(S, rec) {
+  const commands = new Set(CHECK_CATEGORIES.map(c => checkSource(S, c)?.command).filter(Boolean));
+  return (rec?.failed ?? []).filter(f => f.class === 'verification' && (/^(control|check) /.test(f.name) || commands.has(f.name))).map(f => f.name);
+}
+/**
+ * ASTF-164: a security verification the latest proof did not pass is the Factory's to resolve: corrective work through the same
+ * deviation channel. The same failure after that work (a new record, or the gate holding the unchanged code) is no progress.
+ */
+function proofRequest(S, ask) {
+  const rec = (S.proof_failures ?? []).findLast(r => !r.superseded_by && !r.rerun && r.failed.some(f => f.class === 'verification'));
+  if (!rec || (S.local_proof?.candidate_id ?? rec.candidate_id) !== rec.candidate_id) return null;
+  if (rec.diagnoses?.length && rec.diagnoses.every(d => d.classification === 'transient_infrastructure')) return null; // a diagnosed re-run is due
+  const failed = [...new Set(securityFailures(S, rec))].sort();
+  if (!failed.length) return null;
+  const node = fixerOf(S, failed);
+  return ask(Math.max(rec.seq, rec.held_seq ?? 0), `${failed.join(', ')} (${rec.candidate_id})`, `sec-proof-${node}-${h(failed)}`, { node,
+    reason: `mandatory security verification did not pass (${failed.join(', ')}): the builder fixes the cause and the proof runs again`,
+    brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
+      `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(failed)} (proof failure ${rec.id}).`,
+      'Find the cause and fix it: implement or repair the control, or repair the verification so that it really runs. Never skip, weaken or stub a verification: an independent reviewer judges the change. A file you must change outside your write set goes in needs_outside_ownership.', ''].join('\n') });
+}
+/** The node that implements what failed: the owner of a declared surface of the boundary, else the node built on the spec node. */
+function fixerOf(S, failed) {
+  const boundaries = new Set(failed.map(n => /^control (.+):[^:]+$/.exec(n)?.[1]).filter(Boolean));
+  const declared = decls(S).flatMap(d => d.surfaces).find(x => boundaries.has(x.boundary_id));
+  const ids = Object.keys(S.nodes ?? {});
+  const specNode = securityEvents(S).pairs.find(p => boundaries.has(p.boundary))?.node ?? S.config?.controlCoverage?.[0]?.node;
+  return (declared && ownerOf(S, declared.path)) ?? ids.findLast(id => (S.nodes[id].deps ?? []).includes(specNode)) ?? specNode ?? ids[0];
+}
+
 const ownerOf = (S, path) => Object.entries(S.nodes ?? {}).find(([, n]) => under(path, n.writes ?? []))?.[0] ?? null;
 const workDone = (S, d) => !d.work || ['done', 'replaced'].includes((S.repairs ?? []).find(r => r.id === d.work)?.state);
 
@@ -307,7 +344,7 @@ export function securityRequest(S) {
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };
   const p = S.security?.pending;
-  if (!p) return omissionRequest(S, ask);
+  if (!p) return proofRequest(S, ask) ?? omissionRequest(S, ask);
   if (p.kind === 'unclassified') {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];

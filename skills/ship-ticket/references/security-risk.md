@@ -531,6 +531,20 @@ leaves a category open is refused at `init` unless it has one.
 Limit: a command source is judged by its exit status, the tool's own contract; a wrapper must exit non-zero when it did not scan. A tool that exits 0 without scanning is caught by the reviewer's
 `check:` row, not by the engine.
 
+### 7c. Outcomes, and who resolves what is not verified (ASTF-164; BRD 14.8, 14.9)
+
+`SHIP_READY`, a ship-ready refusal after the proof, and the PR body carry `security_outcomes`: one row per control pair,
+mandatory check, dropped pair and examination subject, each exactly one of `PASSED`, `FAILED`, `FIXED_AND_VERIFIED`,
+`NOT_APPLICABLE` (with its justification) or `NOT_VERIFIED`. The engine derives them from this candidate's proof and the
+recorded reviews, never from a claim. `FIXED_AND_VERIFIED` needs an earlier recorded failure and this candidate's passing
+evidence. `FAILED` and `NOT_VERIFIED` never ship.
+
+When the proof does not pass a control or a mandatory check, the supervisor records a factory deviation
+(`sec-proof-<node>-<hash>`) whose builder fixes the cause; the changed candidate is reviewed and proven again. The same
+failure after that work Blocks the ticket (`security_no_progress`).
+
+A review, or any of its rows, that carries a non-empty `omitted` and says PASS is refused: what was left out is not verified.
+
 ## 8. Freshness
 
 The recorded reassessment must match the tuple **candidate_id + approved plan

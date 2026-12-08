@@ -328,7 +328,9 @@ function refusalOf(S, gate, ix, X = null) {
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
-    || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
+    || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
+    // ASTF-164: a proof refusal answered by the corrective work of a security verification that did not pass (securityRequest) is no latch
+    || ((gate === 'ship-ready' || gate === 'prove') && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > (e.seq ?? 0))));
   // ASTF-165 (BRD 17.3, 17.4): a refusal of the reviewers' artifact on a classed run leaves the review dispatchable: the
   // supervisor collects it again, carrying what it found, paced
   const recollect = (e) => gate === 'review' && classedAuthority(S) && ARTIFACT_REFUSALS.has(e.code);
