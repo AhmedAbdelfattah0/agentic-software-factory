@@ -55,7 +55,8 @@ headless agent CLI that this harness relies on.
   `~/.agents/skills` switched off. Your `AGENTS.md`, rules, model, reasoning effort, MCP servers and plugins are not read; the
   repository's `AGENTS.md` (whole), skills, and (when you already trust it) `.codex` config and rules are. Your own files are
   never written. An unmapped tier therefore runs the CLI's built-in default model, not yours. A keyring sign-in belongs to a
-  home's path: run `CODEX_HOME=~/.codex.ship-ticket codex login` once. API billing also keeps `model_provider(s)`. The PLAN
+  home's path: run `CODEX_HOME=~/.codex.ship-ticket codex login` once. API billing uses a second home (`…-api`) that also
+  keeps `model_provider(s)`. The PLAN
   and REVIEW relays (`codex-delegate`) are not routed agents and are unchanged.
 
 - **A routed Claude agent runs without the person's own configuration:** no user or local settings (`advisorModel`,
