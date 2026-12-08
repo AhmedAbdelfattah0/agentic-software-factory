@@ -247,10 +247,9 @@ const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.,]
   [/duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|µs|ns|s|sec|secs|seconds|m|min)\b/g, '#dur'], [/0x[0-9a-f]{12,}|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{13,}\b|\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,}\b|\b1\d{9}(\d{3})?\b/gi, '#id'],
   [/(\/private)?\/(tmp|var\/folders)\/\S+|\b[A-Z]:\\\S*\\Temp\\\S+/g, '#tmp'], [/(\.[a-z]\w{0,4}|<\w+>|\w*file|localhost|\d+\.\d+\.\d+\.\d+|\[::1?\]):\d+(:\d+)?\b/gi, '$1:#'], [/:\d+:\d+\b|\bline \d+/gi, ':#'],
   [/(\.[a-z]\w{0,4})\(\d+,\d+\)/gi, '$1(#)'], [/^\s*\d+:\d+(?=\s)/, '#:#'], [/^(\s*(?:not )?ok) \d+/, '$1'], [/\b\d+ (passed|passing|skipped|total)\b/g, '# $1'], [/\b(pid|port|seed)([ =:]+)\d+/gi, '$1$2#']];
-// a totals line of any runner ("# fail 2", "== 2 failed in 0.1s ==", "Tests: 2 failed, 4 total"): only counts and counting words. It moves
-// whenever a failure is added, so it identifies nothing beside the failures
-const COUNTING = /\b(tests?|suites?|files?|specs?|examples?|cases?|checks?|problems?|fail(ed|ing|s|ures?)?|pass(ed|ing)?|errors?|skipped|pending|todo|cancelled|warnings?|total|found|in|and|of)\b|#dur|#time|#/gi;
-const totalsLine = (l) => /\d/.test(l) && !/[a-z]/i.test(l.replace(COUNTING, ' ').replace(/ℹ/g, ' '));
+// a totals line of any runner carries a failure COUNT ("1 failed", "2 errors", "Failures: 1", "# fail 2"). It moves whenever a failure is
+// added, so beside the individual failure lines it identifies nothing. (A singular "Error 404" is a result, not a count.)
+const TOTALS = /\b\d+\s+(tests?\s+)?(fail(ed|ing|ures?|s)?|errors?)\b|\b(failures|errors|failed|fail)\b\s*[:=]?\s*\d+\b/i;
 const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:|\bactual:|\bgot\b.*\bwant\b|assert|expected|exception|panic|traceback/i;
 /**
  * ASTF-126 (BRD 12.11, 17.4): the identity of WHAT a failing check reported: its failure lines (every line when none looks like one),
@@ -259,7 +258,7 @@ const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:
  */
 export function failureSignature(text, repoRoot) {
   const lines = (repoRoot ? String(text).split(repoRoot).join('.') : String(text)).split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
-  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !totalsLine(l));
+  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !TOTALS.test(l));
   const failures = detail.length ? detail : found; // a runner that prints only a count is judged on the count
   return lines.length ? [...new Set((failures.length ? failures : lines).map((l) => sha(l).slice(-16)))].sort().slice(0, 500).join(' ') : null;
 }
